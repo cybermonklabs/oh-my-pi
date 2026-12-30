@@ -14,7 +14,7 @@ use super::{
 	Cx, Kernel,
 	builtins::history::io::{ErrKind, HistErr, HistOp},
 	glob::Walk,
-	proc::{Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
+	proc::{InputCounts, Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
 };
 use crate::bash::{
 	diag,
@@ -35,13 +35,13 @@ const READS_PER_TURN: u32 = 16 * 1024;
 /// ([`ScratchIo::gave_turn`](super::proc::ScratchIo::gave_turn)): input is
 /// still coming, so a builtin's op goes on with this probe before it runs
 /// the builtin again, which would replay every answer the builtin has. The
-/// probe keeps the `seen` delimiters of its input
-/// ([`ScratchIo::delims`](super::proc::ScratchIo::delims)), so it goes on
-/// without counting them again.
-fn yield_turn<T>(tcx: &Context<'_>, sc: &mut Scratch, seen: usize, key: T) -> T {
+/// probe keeps what it `counted` in its input
+/// ([`ScratchIo::counts`](super::proc::ScratchIo::counts)), so it goes on
+/// without counting it again.
+fn yield_turn<T>(tcx: &Context<'_>, sc: &mut Scratch, counted: InputCounts, key: T) -> T {
 	let io = sc.io();
 	io.gave_turn = true;
-	io.delims = Some(seen);
+	io.counts = Some(counted);
 	#[cfg(test)]
 	tally::TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	tcx.waker().wake_by_ref();
@@ -59,23 +59,92 @@ pub(crate) mod tally {
 	pub static TURNS: AtomicUsize = AtomicUsize::new(0);
 	/// The times an input probe waited for its input.
 	pub static WAITS: AtomicUsize = AtomicUsize::new(0);
-	/// The bytes [`super::delimiters_in`] has looked at.
+	/// The bytes [`super::Scan::recount`] has looked at.
 	pub static COUNTED: AtomicUsize = AtomicUsize::new(0);
+	/// The answers `select` took from its scratch again.
+	pub static REPLAYS: AtomicUsize = AtomicUsize::new(0);
+	/// The times a builtin gave the turn back after so many input parts.
+	pub static PART_TURNS: AtomicUsize = AtomicUsize::new(0);
+	/// The answers of input probes.
+	pub static ANSWERS: AtomicUsize = AtomicUsize::new(0);
 }
 
-/// The `delim` bytes in `input`, for an input probe that starts, or that a
-/// restored op starts over. A probe that goes on after a turn or a wait
-/// has its count ([`ScratchIo::delims`](super::proc::ScratchIo::delims)):
-/// counting the input again on each of the turns of one long line made its
-/// read quadratic in the length of the line.
-#[expect(clippy::naive_bytecount, reason = "bytecount is not a pi-shell dependency")]
-fn delimiters_in(input: &[u8], delim: Option<u8>) -> usize {
-	let Some(d) = delim else {
-		return 0;
-	};
-	#[cfg(test)]
-	tally::COUNTED.fetch_add(input.len(), std::sync::atomic::Ordering::Relaxed);
-	input.iter().filter(|&&c| c == d).count()
+/// How an input probe ([`Probe::Input`]) takes in the bytes it reads.
+#[derive(Clone, Copy)]
+struct Scan {
+	delim:       Option<u8>,
+	lines:       usize,
+	squeeze_nul: bool,
+	escapes:     Option<u8>,
+}
+
+impl Scan {
+	/// The counts of `input` for a probe that starts, or that a restored op
+	/// starts over. A probe that goes on after a turn or a wait has its
+	/// counts ([`ScratchIo::counts`](super::proc::ScratchIo::counts)):
+	/// counting the input again on each of the turns of one long line made
+	/// its read quadratic in the length of the line. What [`Self::take`]
+	/// keeps it takes again unchanged.
+	fn recount(self, input: &mut Vec<u8>) -> InputCounts {
+		let mut counts = InputCounts::default();
+		if self.delim.is_none() && !self.squeeze_nul && self.escapes.is_none() {
+			return counts;
+		}
+		#[cfg(test)]
+		tally::COUNTED.fetch_add(input.len(), std::sync::atomic::Ordering::Relaxed);
+		self.take(input, 0, &mut counts);
+		counts
+	}
+
+	/// Take in `input[start..]`, read just now, after the input `counts`
+	/// describes: count the delimiters and the bytes that are no
+	/// characters, keep a run of NULs as one (`squeeze_nul`), and drop a
+	/// vanishing `\` pair right after another (`escapes`). It stops after
+	/// the `lines`-th delimiter and drops what follows; it answers how many
+	/// of the bytes read it took in.
+	fn take(self, input: &mut Vec<u8>, start: usize, counts: &mut InputCounts) -> usize {
+		let (end, mut w, mut r) = (input.len(), start, start);
+		while r < end {
+			let c = input[r];
+			r += 1;
+			if counts.escaped {
+				counts.escaped = false;
+				let pair = Some(c) == self.escapes;
+				if pair && counts.after_pair {
+					// The `\` kept last goes with this byte.
+					w -= 1;
+					counts.uncounted -= 1;
+					continue;
+				}
+				counts.after_pair = pair;
+				// An escaped newline or NUL vanishes (bash `read`).
+				counts.uncounted += usize::from(pair || c == 0);
+			} else if self.escapes.is_some() && c == b'\\' {
+				counts.escaped = true;
+				counts.uncounted += 1;
+			} else if Some(c) == self.delim {
+				counts.after_pair = false;
+				counts.delims += 1;
+				if counts.delims >= self.lines {
+					input[w] = c;
+					w += 1;
+					break;
+				}
+			} else {
+				counts.after_pair = false;
+				if c == 0 && self.squeeze_nul {
+					if w > 0 && input[w - 1] == 0 {
+						continue;
+					}
+					counts.uncounted += 1;
+				}
+			}
+			input[w] = c;
+			w += 1;
+		}
+		input.truncate(w);
+		r - start
+	}
 }
 
 /// The error of a read past `limit` bytes
@@ -186,11 +255,11 @@ pub fn perform(
 	probe: &Probe,
 ) -> Result<ProbeResult, WaitKey> {
 	begin(sc, probe);
-	// The delimiters in the input of the probe that gave the turn back or
-	// waited for input; the mark of a turn given is for this perform alone.
+	// What the probe that gave the turn back or waited for input counted in
+	// its input; the mark of a turn given is for this perform alone.
 	let resumed = sc.io.as_mut().and_then(|io| {
 		io.gave_turn = false;
-		io.delims.take()
+		io.counts.take()
 	});
 	let mut tcx = Context::from_waker(&k.waker);
 	let res = match probe {
@@ -319,7 +388,7 @@ pub fn perform(
 				let mut reads = 0;
 				loop {
 					if reads == READS_PER_TURN {
-						return Err(yield_turn(&tcx, sc, 0, WaitKey::Read { fd }));
+						return Err(yield_turn(&tcx, sc, InputCounts::default(), WaitKey::Read { fd }));
 					}
 					reads += 1;
 					let mut buf = [0u8; 8192];
@@ -429,7 +498,17 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
+		Probe::Input {
+			fd,
+			delim,
+			lines,
+			nchars,
+			timeout_ns,
+			squeeze_nul,
+			escapes,
+			span_parts,
+			..
+		} => {
 			let handle = input_handle(k, vp, *fd);
 			let seekable = handle.kind() == Some(FileKind::Regular);
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
@@ -438,7 +517,12 @@ pub fn perform(
 			let console_lines = delim == &Some(b'\n')
 				&& handle.kind() == Some(FileKind::Tty)
 				&& k.engine.config().platform == Platform::Windows;
-			let squeeze_nul = *squeeze_nul && *delim != Some(0);
+			let scan = Scan {
+				delim:       *delim,
+				lines:       (*lines).max(1) as usize,
+				squeeze_nul: *squeeze_nul && *delim != Some(0),
+				escapes:     *escapes,
+			};
 			let limit = k.engine.config().input_limit;
 			// The parts of one read share the bound: what the earlier parts
 			// kept leaves less room for this one.
@@ -476,16 +560,21 @@ pub fn perform(
 			};
 			// The bytes so far, beside `sc.live` (the deadline).
 			let input = &mut sc.io.get_or_insert_with(Box::default).input;
-			let lines = (*lines).max(1) as usize;
-			// Delimiters read so far.
-			let mut seen = match resumed {
-				Some(seen) => seen,
-				None => delimiters_in(input, *delim),
+			// Bytes that are no characters do not count toward `nchars`, and
+			// a run of what keeps nothing is kept as one: NULs bash drops and
+			// continuation lines. Input of them alone stays one part that
+			// holds one or two bytes. When each NUL or continuation line ended
+			// a part, the builtin kept an answer for each and ran again over
+			// all of them, so `read -n 1 x < /dev/zero` and
+			// `yes '\' | read x` grew without end and kept nothing.
+			let mut counts = match resumed {
+				Some(counted) => counted,
+				None => scan.recount(input),
 			};
 			let mut reads = 0;
 			loop {
-				let done_len = nchars.is_some_and(|n| input.len() >= n);
-				let done_delim = delim.is_some() && seen >= lines;
+				let done_len = nchars.is_some_and(|n| input.len() - counts.uncounted >= n);
+				let done_delim = delim.is_some() && counts.delims >= scan.lines;
 				if done_len || done_delim {
 					break ProbeResult::Input {
 						data:      line_input(std::mem::take(input), console_lines),
@@ -501,7 +590,7 @@ pub fn perform(
 					break timed_out(input);
 				}
 				if reads == READS_PER_TURN {
-					return Err(yield_turn(&tcx, sc, seen, WaitKey::Read { fd: *fd }));
+					return Err(yield_turn(&tcx, sc, counts, WaitKey::Read { fd: *fd }));
 				}
 				reads += 1;
 				// On seekable fds read ahead, then give back what follows
@@ -512,7 +601,7 @@ pub fn perform(
 					(true, true) => 256,
 					(true, false) => 4096,
 				};
-				let want = nchars.map_or(want, |n| want.min(n - input.len()));
+				let want = nchars.map_or(want, |n| want.min(n - (input.len() - counts.uncounted)));
 				let start = input.len();
 				input.resize(start + want, 0);
 				let polled = handle.poll_read(&mut tcx, &mut input[start..]);
@@ -530,24 +619,10 @@ pub fn perform(
 						};
 					},
 					Poll::Ready(Ok(n)) => {
-						let mut cut = None;
-						if let Some(d) = *delim {
-							for (i, _) in input[start..].iter().enumerate().filter(|&(_, &c)| c == d) {
-								seen += 1;
-								if seen == lines {
-									cut = Some(i + 1);
-									break;
-								}
-							}
-						}
-						if let Some(c) = cut
-							&& c < n
-						{
-							input.truncate(start + c);
-							let _ = handle.seek(crate::bash::fs::SeekFrom::Current(c as i64 - n as i64));
-						}
-						if squeeze_nul {
-							squeeze_nul_runs(input, start);
+						let took = scan.take(input, start, &mut counts);
+						if took < n {
+							let _ =
+								handle.seek(crate::bash::fs::SeekFrom::Current(took as i64 - n as i64));
 						}
 						if input.len() > room {
 							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
@@ -570,7 +645,7 @@ pub fn perform(
 						}
 						// The bytes so far stay for the next perform, and their
 						// count with them.
-						sc.io().delims = Some(seen);
+						sc.io().counts = Some(counts);
 						#[cfg(test)]
 						tally::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 						return Err(WaitKey::Read { fd: *fd });
@@ -623,21 +698,6 @@ fn line_input(mut data: Vec<u8>, console: bool) -> BString {
 	BString::from(data)
 }
 
-/// Keep each run of NUL bytes in `input[start..]` as one NUL, joining a
-/// run that began before `start`.
-fn squeeze_nul_runs(input: &mut Vec<u8>, start: usize) {
-	let mut w = start;
-	for r in start..input.len() {
-		let c = input[r];
-		if c == 0 && w > 0 && input[w - 1] == 0 {
-			continue;
-		}
-		input[w] = c;
-		w += 1;
-	}
-	input.truncate(w);
-}
-
 /// [`perform`] for a builtin's probe ([`Need::Probe`](super::builtins::Need)):
 /// the fd-level probes ([`Probe::Fd`]) may install descriptors in `vp`'s
 /// fd table ([`super::fdprobe`]); everything else is [`perform`].
@@ -671,7 +731,7 @@ pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
 		io.walk = None;
 		io.input.clear();
 		io.gave_turn = false;
-		io.delims = None;
+		io.counts = None;
 		if let Some(z) = io.zsh.as_mut() {
 			z.stats.clear();
 		}
@@ -685,10 +745,14 @@ pub(super) fn finish(sc: &mut Scratch, r: ProbeResult) -> ProbeResult {
 	io.search = None;
 	io.walk = None;
 	io.gave_turn = false;
-	io.delims = None;
+	io.counts = None;
 	let probe = io.probing.take();
 	keep_deadline(&mut sc.live, probe.as_ref());
 	if let Some(p) = probe {
+		#[cfg(test)]
+		if matches!(p, Probe::Input { .. }) {
+			tally::ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
 		sc.io().probes.push((p, r.clone()));
 	}
 	r
@@ -734,7 +798,7 @@ fn read_file(
 			},
 			Live::File(f) => {
 				if reads == READS_PER_TURN {
-					return yield_turn(tcx, sc, 0, Poll::Pending);
+					return yield_turn(tcx, sc, InputCounts::default(), Poll::Pending);
 				}
 				reads += 1;
 				let mut buf = [0u8; 8192];

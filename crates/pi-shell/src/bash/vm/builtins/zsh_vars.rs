@@ -630,7 +630,10 @@ fn bytes_wanted(data: &[u8], n: usize, utf8: bool) -> usize {
 /// input ended first. As zsh's `read_poll`, the timeout only waits for
 /// input to be there: the first part asks for one byte by it, and the
 /// rest of the read has none, so input that is there is all read. The
-/// parts share the bound on input (`span_parts`).
+/// parts share the bound on input (`span_parts`). The probe takes a
+/// one-byte delimiter's continuation lines itself (`escapes`), so they
+/// stay one part; it starts with no `\` pending, so a part after a `\`
+/// the poll took takes the next byte alone.
 #[expect(clippy::too_many_arguments, reason = "zsh bin_read's input loop")]
 fn read_input(
 	ctx: &mut Ctx<'_, '_>,
@@ -647,14 +650,20 @@ fn read_input(
 	// The probe stops at the delimiter's last byte; the whole sequence
 	// must end the data.
 	let stop = delim.and_then(|d| d.last().copied());
+	// zsh ends a read at a `\` delimiter before it looks for escapes.
+	let pairs = delim
+		.filter(|d| d.len() == 1 && d[0] != b'\\' && !raw)
+		.map(|d| d[0]);
 	loop {
 		let want = nchars.map(|n| bytes_wanted(&data, n, utf8));
 		let polls = part == 0 && timeout_ns.is_some();
+		let pending = !raw && data.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
+		let one = polls || pending;
 		let probe = Probe::Input {
 			fd,
 			delim: stop,
 			lines: 1,
-			nchars: if polls {
+			nchars: if one {
 				Some(want.map_or(1, |w| w.min(1)))
 			} else {
 				want
@@ -662,6 +671,7 @@ fn read_input(
 			part,
 			timeout_ns: timeout_ns.filter(|_| polls),
 			squeeze_nul: false,
+			escapes: pairs.filter(|_| !one),
 			span_parts: true,
 		};
 		let answer = match ctx.probe(probe) {

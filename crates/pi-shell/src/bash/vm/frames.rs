@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 62;
+pub const FRAMES_VERSION: u32 = 63;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -1199,10 +1199,10 @@ impl Shell {
 								}),
 								var_fds: img.var_fds.map(Box::new),
 								// Not imaged ([`ScratchIo::child`],
-								// [`ScratchIo::gave_turn`], [`ScratchIo::delims`]).
+								// [`ScratchIo::gave_turn`], [`ScratchIo::counts`]).
 								child: None,
 								gave_turn: false,
-								delims: None,
+								counts: None,
 							}))
 						};
 						Some(Box::new(Scratch {

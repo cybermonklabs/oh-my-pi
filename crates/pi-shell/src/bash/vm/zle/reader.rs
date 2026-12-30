@@ -1089,6 +1089,7 @@ impl Reader {
 			part:        0,
 			timeout_ns:  None,
 			squeeze_nul: false,
+			escapes:     None,
 			span_parts:  false,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;

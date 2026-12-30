@@ -410,13 +410,13 @@ fn nuls_read_as_one_line_hold_no_memory() {
 	assert!(grew < 128 << 20, "the peak grew {} MiB", grew >> 20);
 }
 
-/// `read v` of `input` from a stdin that is a pipe always ready (a byte a
-/// read, never a wait): how long it took, and what it printed (`${#v}`).
-fn time_read(input: &[u8]) -> (Duration, String) {
+/// `src` (a `read v` and `echo ${#v}`) on `input` from a stdin that is a
+/// pipe always ready (a byte a read, never a wait): how long it took, and
+/// what it printed.
+fn time_read(src: &[u8], input: &[u8]) -> (Duration, String) {
 	use crate::testkit::{FakeHost, Fault, run_script};
 	let started = Instant::now();
-	let outcome =
-		run_script(FakeHost::new().with_stdin(input), b"read v; echo ${#v}", &[], Fault::None);
+	let outcome = run_script(FakeHost::new().with_stdin(input), src, &[], Fault::None);
 	let took = started.elapsed();
 	(took, String::from_utf8_lossy(&outcome.stdout).into_owned())
 }
@@ -438,12 +438,15 @@ fn continued_lines(parts: usize, len: usize) -> Vec<u8> {
 /// turn given back during the second part ran the builtin again, which
 /// replayed the first part: the second part cost its turns times the
 /// first part (round-4 review finding 5). The input is never waited for,
-/// so only the turns given back run the builtin again.
+/// so only the turns given back run the builtin again. The read is under
+/// Big5, where a `\` byte may end a character, so the probe does not take
+/// the continuation itself and each line is a part.
 #[test]
 fn going_on_after_a_turn_does_not_replay_earlier_parts() {
 	const LEN: usize = 4 << 20;
-	let (one, one_out) = time_read(&continued_lines(1, 2 * LEN));
-	let (two, two_out) = time_read(&continued_lines(2, LEN));
+	let src = b"export LC_ALL=zh_TW.big5; read v; echo ${#v}";
+	let (one, one_out) = time_read(src, &continued_lines(1, 2 * LEN));
+	let (two, two_out) = time_read(src, &continued_lines(2, LEN));
 	eprintln!("one line of {} MiB: {one:?}; two parts: {two:?}", (2 * LEN) >> 20);
 	assert_eq!(one_out, format!("{}\n", 2 * LEN));
 	assert_eq!(two_out, format!("{}\n", 2 * LEN));
@@ -521,4 +524,198 @@ fn going_on_after_a_wait_does_not_count_the_input_again() {
 	let (_, waits, counted) = count_while_reading(host, LEN);
 	assert_eq!(waits, LEN / EVERY, "the read waited {waits} times");
 	assert_eq!(counted, 0, "the count looked at {counted} bytes over {waits} waits");
+}
+
+/// `read -n 1` takes a run of NUL bytes and the character after it in one
+/// part: bash drops NUL bytes and does not count them, and the read keeps
+/// a run of them as one byte. Before, each NUL ended a part, whose answer
+/// the builtin kept and replayed each time it ran again, so
+/// `read -n 1 x < /dev/zero` grew without end while it kept nothing (6 MiB
+/// in its first 135 s, still growing, in a debug `obash`). The run holds
+/// over the turns the read gives back (40 Ki NULs) and the waits for input
+/// (a pause every 1,001 bytes). A `\` before the NULs still takes the run
+/// as the character it escapes, which vanishes. The tally is the
+/// process's, so the test runs in a process of its own.
+#[test]
+fn a_read_of_n_characters_takes_a_run_of_nul_bytes_in_one_part() {
+	use crate::{
+		bash::input_tally::ANSWERS,
+		testkit::{FakeHost, Fault, run_script},
+	};
+	const MARKER: &str = "PI_SHELL_TEST_NUL_RUN_ONE_PART";
+	if std::env::var_os(MARKER).is_none() {
+		in_own_process(
+			"shell::tests::read_runaway::a_read_of_n_characters_takes_a_run_of_nul_bytes_in_one_part",
+			MARKER,
+		);
+		return;
+	}
+	let nuls = [0; 4096];
+	let text = |nuls: usize| [&vec![0; nuls][..], b"ab"].concat();
+	for (input, pause, src, out) in [
+		(text(4096), None, "read -n 1 x; echo \"st=$? x=$x\"", "st=0 x=a\n"),
+		(text(40 << 10), None, "read -n 1 x; echo \"st=$? x=$x\"", "st=0 x=a\n"),
+		(text(4096), Some(1001), "read -n 1 x; echo \"st=$? x=$x\"", "st=0 x=a\n"),
+		([&b"\\"[..], &nuls, b"\nb"].concat(), None, "read -n 2 x; echo \"st=$? x=$x\"", "st=0 x=\n"),
+	] {
+		let mut host = FakeHost::new();
+		if let Some(every) = pause {
+			host = host.with_stdin_pauses(every);
+		}
+		let before = ANSWERS.load(Ordering::Relaxed);
+		let outcome = run_script(host.with_stdin(&input), src.as_bytes(), &[], Fault::None);
+		let answers = ANSWERS.load(Ordering::Relaxed) - before;
+		let shape = format!("{src} on {} bytes, pauses {pause:?}", input.len());
+		assert_eq!(String::from_utf8_lossy(&outcome.stdout), out, "{shape}");
+		assert_eq!(answers, 1, "{shape}: the read took {answers} parts");
+	}
+}
+
+/// The stdout of `src` run as zsh on `stdin` (`FakeHost`), with a pause
+/// every `pause` bytes of it.
+fn zsh_on(stdin: &[u8], pause: Option<usize>, src: &str) -> String {
+	use crate::{
+		bash::{ModeId, Script, ShellInit},
+		testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+	};
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	let mut host = FakeHost::new().with_stdin(stdin);
+	if let Some(every) = pause {
+		host = host.with_stdin_pauses(every);
+	}
+	let mut rig = Rig::new(host, init);
+	rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+}
+
+/// `read` takes `\` continued lines in one part, and of a run of `\`
+/// newlines it keeps one: they vanish, so the read keeps nothing of them.
+/// Before, each continued line ended a part, whose answer the builtin kept
+/// and replayed each time it ran again, so `yes '\' | read x` grew without
+/// end while it kept nothing (4.1 MiB in 75 s in a debug `obash`, still
+/// growing), and many continued lines took time quadratic in their count.
+/// The run holds over the turns the read gives back (40 Ki lines), the
+/// waits for input (a pause every 1,001 bytes), `-n 1`, and zsh's `read`.
+/// The tally is the process's, so the test runs in a process of its own.
+#[test]
+fn continued_lines_of_one_read_take_one_part() {
+	use crate::{
+		bash::input_tally::ANSWERS,
+		testkit::{FakeHost, Fault, run_script},
+	};
+	const MARKER: &str = "PI_SHELL_TEST_CONTINUED_ONE_PART";
+	if std::env::var_os(MARKER).is_none() {
+		in_own_process(
+			"shell::tests::read_runaway::continued_lines_of_one_read_take_one_part",
+			MARKER,
+		);
+		return;
+	}
+	let lines = |n: usize, end: &[u8]| [b"\\\n".repeat(n), end.to_vec()].concat();
+	let bash_read = "read x; echo \"st=$? x=$x\"";
+	let zsh_read = "read x; print -r -- \"st=$? x=$x\"";
+	for (input, pause, zsh, src, out) in [
+		(lines(4096, b"end\n"), None, false, bash_read, "st=0 x=end\n"),
+		(lines(40 << 10, b"end\n"), None, false, bash_read, "st=0 x=end\n"),
+		(lines(4096, b"end\n"), Some(1001), false, bash_read, "st=0 x=end\n"),
+		(b"a\\\nb\\\n\\\nc\n".to_vec(), None, false, bash_read, "st=0 x=abc\n"),
+		(lines(4096, b"ab"), None, false, "read -n 1 x; echo \"st=$? x=$x\"", "st=0 x=a\n"),
+		(lines(40 << 10, b"end\n"), None, true, zsh_read, "st=0 x=end\n"),
+		(b"a\\\nb\\\n\\\nc\n".to_vec(), None, true, zsh_read, "st=0 x=abc\n"),
+	] {
+		let before = ANSWERS.load(Ordering::Relaxed);
+		let stdout = if zsh {
+			zsh_on(&input, pause, src)
+		} else {
+			let mut host = FakeHost::new();
+			if let Some(every) = pause {
+				host = host.with_stdin_pauses(every);
+			}
+			let outcome = run_script(host.with_stdin(&input), src.as_bytes(), &[], Fault::None);
+			String::from_utf8_lossy(&outcome.stdout).into_owned()
+		};
+		let answers = ANSWERS.load(Ordering::Relaxed) - before;
+		let shape = format!("{src} (zsh: {zsh}) on {} bytes, pauses {pause:?}", input.len());
+		assert_eq!(stdout, out, "{shape}");
+		assert_eq!(answers, 1, "{shape}: the read took {answers} parts");
+	}
+}
+
+/// A NUL ends an open multibyte character of `read -N 1`, as in bash: in
+/// UTF-8, `\302` and a NUL are the character `\302`, and the `X` after the
+/// NUL is left for the next read. Before, the part that took the byte to
+/// end the character did not count the NUL, and took the `X` too.
+#[test]
+fn a_nul_ends_an_open_multibyte_character_of_read_n() {
+	use crate::testkit::{FakeHost, Fault, run_script};
+	let outcome = run_script(
+		FakeHost::new().with_stdin(b"\xc2\0X\n"),
+		b"export LC_ALL=C.UTF-8; read -r -N 1 x; read -r y; printf 'x=%s y=%s\\n' \"$x\" \"$y\"",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(String::from_utf8_lossy(&outcome.stdout), "x=\u{fffd} y=X\n");
+}
+
+/// `select` keeps no answer of an empty reply: it shows the menu and asks
+/// again with its scratch started over, so endless empty replies
+/// (`yes '' | select x in a b`) neither grow nor replay one another.
+/// Before, each empty reply was an answer kept and replayed each time the
+/// loop ran again after a wait: memory grew 17 MiB in 75 s in a debug
+/// `obash`. Here 2,000 empty replies come with a pause before each byte,
+/// and no answer is replayed. The tally is the process's, so the test runs
+/// in a process of its own.
+#[test]
+fn select_keeps_no_answer_of_an_empty_reply() {
+	use crate::{
+		bash::input_tally::REPLAYS,
+		testkit::{FakeHost, Fault, run_script},
+	};
+	const MARKER: &str = "PI_SHELL_TEST_SELECT_EMPTY_REPLIES";
+	if std::env::var_os(MARKER).is_none() {
+		in_own_process(
+			"shell::tests::read_runaway::select_keeps_no_answer_of_an_empty_reply",
+			MARKER,
+		);
+		return;
+	}
+	let input = [b"\n".repeat(2000), b"1\n".to_vec()].concat();
+	let before = REPLAYS.load(Ordering::Relaxed);
+	let outcome = run_script(
+		FakeHost::new().with_stdin(&input).with_stdin_pauses(1),
+		b"select x in a b; do echo \"x=$x r=$REPLY\"; break; done",
+		&[],
+		Fault::None,
+	);
+	let replays = REPLAYS.load(Ordering::Relaxed) - before;
+	assert_eq!(String::from_utf8_lossy(&outcome.stdout), "x=a r=1\n");
+	assert_eq!(replays, 0, "select replayed {replays} answers");
+}
+
+/// A builtin gives the turn back every 16 input parts, so a read whose
+/// parts never wait still reaches the engine's safepoint: zsh `read -d é`
+/// of `\é` lines ends a part at each, as the probe does not take a
+/// two-byte delimiter escaped. 101 parts give the turn back 6 times. The
+/// tally is the process's, so the test runs in a process of its own.
+#[test]
+fn a_read_of_many_parts_gives_the_turn_back() {
+	use crate::bash::input_tally::PART_TURNS;
+	const MARKER: &str = "PI_SHELL_TEST_PARTS_GIVE_THE_TURN_BACK";
+	if std::env::var_os(MARKER).is_none() {
+		in_own_process(
+			"shell::tests::read_runaway::a_read_of_many_parts_gives_the_turn_back",
+			MARKER,
+		);
+		return;
+	}
+	let input = format!("{}x\u{e9}", "\\\u{e9}".repeat(100));
+	let before = PART_TURNS.load(Ordering::Relaxed);
+	let out = zsh_on(
+		input.as_bytes(),
+		None,
+		"export LC_ALL=C.UTF-8; read -d \u{e9} x; print -r -- \"st=$? x=$x\"",
+	);
+	let turns = PART_TURNS.load(Ordering::Relaxed) - before;
+	assert_eq!(out, "st=0 x=x\n");
+	assert_eq!(turns, 101 / 16, "the read gave the turn back {turns} times");
 }

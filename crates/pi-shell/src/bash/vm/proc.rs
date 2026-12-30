@@ -2727,11 +2727,27 @@ pub struct ScratchIo {
 	/// imaged: a restored op runs its builtin again once, which is only
 	/// slower.
 	pub gave_turn: bool,
-	/// The delimiters in [`Self::input`] when the input probe in flight gave
-	/// the turn back or waited for more: its next perform goes on from this
-	/// count instead of counting the input again. Not imaged: a restored op
-	/// counts its input once.
-	pub delims:    Option<usize>,
+	/// What the input probe in flight had counted in [`Self::input`] when it
+	/// gave the turn back or waited for more: its next perform goes on from
+	/// these counts instead of counting the input again. Not imaged: a
+	/// restored op counts its input once.
+	pub counts:    Option<InputCounts>,
+}
+
+/// What an input probe has counted in its input so far
+/// ([`ScratchIo::counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputCounts {
+	/// The delimiters (that no `\` escapes).
+	pub delims:     usize,
+	/// The bytes kept that are no characters ([`Probe::Input`] `nchars`):
+	/// NULs it drops, each escaping `\`, and the escaped bytes that vanish.
+	pub uncounted:  usize,
+	/// The input ends with a `\` that escapes the next byte.
+	pub escaped:    bool,
+	/// The input ends with a `\` pair that vanishes ([`Probe::Input`]
+	/// `escapes`).
+	pub after_pair: bool,
 }
 
 impl ScratchIo {
@@ -2749,7 +2765,7 @@ impl ScratchIo {
 			var_fds,
 			child,
 			gave_turn,
-			delims,
+			counts,
 		} = self;
 		*redir = RedirProgress::default();
 		saved.clear();
@@ -2764,7 +2780,7 @@ impl ScratchIo {
 		*var_fds = None;
 		*child = None;
 		*gave_turn = false;
-		*delims = None;
+		*counts = None;
 	}
 
 	/// The op's zsh I/O progress, created on first use.
@@ -2894,10 +2910,17 @@ pub enum Probe {
 	/// whether or not the fd ever blocks. `squeeze_nul` keeps a run of NUL
 	/// bytes as one: bash's `read` drops NULs (a `\` before a run still
 	/// takes the first), so an endless NUL source (`/dev/zero`) is not kept.
+	/// `escapes` `Some(v)`: a `\` takes the byte after it as it is, so an
+	/// escaped delimiter does not end the input, and a `\` and `v` vanish
+	/// together (bash's `\` newline, zsh's `\` and its delimiter): a pair
+	/// right after another is not kept, so endless continuation lines are
+	/// not kept either, and they stay in one part. Under `nchars` the bytes
+	/// that are no characters do not count: dropped NULs, each escaping
+	/// `\`, and an escaped `v` or NUL.
 	/// `span_parts` makes the parts of one read share the deadline the first
 	/// sets and the bound on input: bash's `read -t` limits the whole
-	/// command, whose parts end at each continuation line and each NUL `-n`
-	/// drops, and `mapfile` with a count or a callback reads its lines in
+	/// command, whose parts end where a multibyte character leaves `-n`
+	/// short, and `mapfile` with a count or a callback reads its lines in
 	/// parts.
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
@@ -2913,6 +2936,7 @@ pub enum Probe {
 		part:        u32,
 		timeout_ns:  Option<u64>,
 		squeeze_nul: bool,
+		escapes:     Option<u8>,
 		span_parts:  bool,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).

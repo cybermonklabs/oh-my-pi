@@ -118,6 +118,28 @@ fn continuation_lines_of_one_read_share_the_input_limit() {
 	}
 }
 
+/// A run of `\` newlines with nothing between them keeps one: they vanish,
+/// so 4,096 of them (8 KiB) and a word read under a bound of 4 KiB, in
+/// bash and in zsh. The read takes them in one part; keeping each would
+/// pass the bound.
+#[test]
+fn continuation_lines_with_nothing_between_keep_nothing() {
+	let fs = MemFs::new();
+	fs.add_file(
+		"/tmp/lines",
+		[b"\\\n".repeat(4096), b"end\n".to_vec()]
+			.concat()
+			.as_slice(),
+		0o644,
+	);
+	let zsh = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	for init in [skeleton_init(&[]), zsh] {
+		let src = "read x < /tmp/lines; echo \"st=$? x=$x\"";
+		let (stdout, stderr, status) = run_with_limit(init, fs.clone(), 4096, src);
+		assert_eq!((stdout.as_str(), stderr.as_str(), status), ("st=0 x=end\n", "", 0));
+	}
+}
+
 /// A `select` reply past the bound is reported, and the loop ends with
 /// status 1. Before, the loop ended as at the end of input, with status 0
 /// and no message.

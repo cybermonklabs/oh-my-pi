@@ -1181,9 +1181,12 @@ async fn read_timeout_ends_on_input_that_never_blocks() {
 	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
 }
 
-/// The parts of one `read -t` share one deadline. Under `-n` and `-N` each
-/// NUL the read drops ends a part, and on `/dev/zero` each part ends at
-/// once.
+/// The parts of one `read -t` share one deadline. `read -N 2` of `é`, the
+/// second byte 1 s late, takes two parts: the first ends with the two
+/// bytes, one character, and the second waits for one more. The deadline
+/// at 2 s ends it before the `X` at 2.5 s; a second part with a deadline of
+/// its own, from 1 s, would take the `X`. `-n` and `-N` on `/dev/zero`,
+/// and endless `\` continued lines from `yes`, end on their deadline too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn read_timeout_spans_the_parts_of_one_read() {
@@ -1191,11 +1194,15 @@ async fn read_timeout_spans_the_parts_of_one_read() {
 	let _guard = shell_test_lock().lock().await;
 	let start = std::time::Instant::now();
 	let (result, output) = time::timeout(
-		Duration::from_secs(10),
+		Duration::from_secs(20),
 		capture_unlocked(
 			concat!(
+				"export LC_ALL=C.UTF-8\n",
+				"{ printf '\\303'; sleep 1; printf '\\251'; sleep 1.5; printf X; } | ",
+				"{ read -N 2 -t 2 x; echo \"parts=$? x=$x\"; }\n",
 				"read -n 1 -t 0.3 x < /dev/zero; echo \"n=$?\"\n",
-				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"",
+				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"\n",
+				"yes '\\' | { read -t 0.3 x; echo \"lines=$?\"; }",
 			),
 			None,
 			None,
@@ -1204,8 +1211,11 @@ async fn read_timeout_spans_the_parts_of_one_read() {
 	)
 	.await
 	.expect("read -t must end at its deadline");
-	assert_eq!((result.exit_code, output.as_str()), (Some(0), "n=142\nN=142\n"));
-	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "parts=142 x=é\nn=142\nN=142\nlines=142\n")
+	);
+	assert!(start.elapsed() < Duration::from_secs(10), "returned after {:?}", start.elapsed());
 }
 
 /// A cancel stops a `read` of endless input. Returning before the 2 s
@@ -1227,22 +1237,52 @@ async fn cancel_stops_an_endless_read() {
 	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
-/// A cancel stops `read -n 1` on `/dev/zero` too, whose parts end at once
-/// and never wait.
+/// A cancel stops a `read` of input that keeps nothing and never waits:
+/// endless `\` continued lines from `yes`, and `read -n 1` on `/dev/zero`.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn cancel_stops_a_read_whose_parts_never_wait() {
+async fn cancel_stops_a_read_of_input_that_keeps_nothing() {
+	for script in ["yes '\\' | read x", "read -n 1 x < /dev/zero"] {
+		// The clock starts once this run holds the shell test lock.
+		let _guard = shell_test_lock().lock().await;
+		let start = std::time::Instant::now();
+		let (result, output) = time::timeout(
+			Duration::from_secs(10),
+			capture_unlocked(script, None, None, CancelToken::new(Some(300))),
+		)
+		.await
+		.expect("the cancelled run must return");
+		assert!(result.timed_out, "{script}: {result:?} output {output:?}");
+		let took = start.elapsed();
+		assert!(took < Duration::from_millis(1500), "{script}: returned after {took:?}");
+	}
+}
+
+/// A cancel stops `select` of empty replies that never wait (a file of 16 Mi
+/// newlines): each shows the menu and asks again, and the loop gives the
+/// turn back every 16 of them, so the cancel reaches it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_select_of_endless_empty_replies() {
+	let replies = tempfile::NamedTempFile::new().expect("temp file");
+	std::fs::write(replies.path(), vec![b'\n'; 16 << 20]).expect("write the replies");
+	let script = format!(
+		"select x in a b; do :; done < '{}' 2>/dev/null; echo after",
+		replies.path().display()
+	);
 	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
 	let start = std::time::Instant::now();
 	let (result, output) = time::timeout(
-		Duration::from_secs(10),
-		capture_unlocked("read -n 1 x < /dev/zero", None, None, CancelToken::new(Some(300))),
+		Duration::from_secs(120),
+		capture_unlocked(&script, None, None, CancelToken::new(Some(300))),
 	)
 	.await
 	.expect("the cancelled run must return");
 	assert!(result.timed_out, "{result:?} output {output:?}");
-	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+	assert!(!output.contains("after"), "the script ran on: {output:?}");
+	let took = start.elapsed();
+	assert!(took < Duration::from_millis(1500), "returned after {took:?}");
 }
 
 /// `read` does not keep what it takes from an endless NUL source: bash

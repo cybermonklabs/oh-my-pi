@@ -129,6 +129,7 @@ impl<'a> Fsq<'a> {
 			part:        self.part,
 			timeout_ns:  None,
 			squeeze_nul: false,
+			escapes:     None,
 			span_parts:  false,
 		};
 		self.part += 1;

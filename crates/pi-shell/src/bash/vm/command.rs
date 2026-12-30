@@ -4600,8 +4600,9 @@ pub fn call_record(
 }
 
 /// Input parts one step of a builtin answers before it gives the turn
-/// back, so a read whose parts never wait (`read -n 1 x < /dev/zero`)
-/// still reaches the engine's safepoint.
+/// back, so a read whose parts never wait still reaches the engine's
+/// safepoint: zsh `read -d é` of endless `\é` lines, whose two-byte
+/// delimiter the probe does not take escaped, ends a part at each.
 const INPUT_PARTS_PER_STEP: u32 = 16;
 
 /// Count the answered probe `p` of a builtin's step: after
@@ -4616,6 +4617,8 @@ fn part_answered(k: &Kernel, p: &Probe, parts: &mut u32) -> Option<Flow> {
 		return None;
 	}
 	k.waker.wake_by_ref();
+	#[cfg(test)]
+	super::probe::tally::PART_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	Some(Flow::Block(WaitKey::Read { fd }))
 }
 

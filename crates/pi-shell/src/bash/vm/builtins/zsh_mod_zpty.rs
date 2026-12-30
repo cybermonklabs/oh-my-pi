@@ -246,6 +246,7 @@ const fn probe(fd: i32, part: u32) -> Probe {
 		part,
 		timeout_ns: None,
 		squeeze_nul: false,
+		escapes: None,
 		span_parts: false,
 	}
 }
@@ -706,6 +707,7 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
 			part:        0,
 			timeout_ns:  None,
 			squeeze_nul: false,
+			escapes:     None,
 			span_parts:  false,
 		};
 		match ctx.probe(input)? {
