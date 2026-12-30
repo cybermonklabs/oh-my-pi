@@ -459,6 +459,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retentionMs: number;
 	readonly #retainedArtifactsCleanupGraceMs: number;
 	readonly #retainedArtifactsCleanupMaxWaitMs: number;
+	/** Ends, at once, the grace wait of each retained cleanup still waiting one out (see {@link dispose}). */
+	readonly #retainedCleanupGraces = new Set<() => void>();
 	readonly #consumedResultEvictionMs: number;
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
@@ -1112,11 +1114,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
 		const agentIds = new Set<string>();
-		// Bypass the grace-period sleep: dispose has already drained/cancelled
+		// Bypass the grace-period wait: dispose has already drained/cancelled
 		// deliveries above, so there is nothing left for the model to read via
-		// `agent://<id>` — sleeping the retention window here would only leak
+		// `agent://<id>` — waiting out the retention window here would only leak
 		// temp dirs for up to `retainedArtifactsCleanupGraceMs` (or past
-		// process exit, since dispose does not await these cleanups).
+		// process exit, since dispose does not await these cleanups). That holds
+		// too for a job evicted earlier whose cleanup is waiting out its grace.
+		for (const endGrace of this.#retainedCleanupGraces) endGrace();
 		for (const job of this.#jobs.values()) {
 			this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
 			if (job.agentId !== undefined) agentIds.add(job.agentId);
@@ -1233,7 +1237,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * the commit hook, then starts the call). Running cleanup immediately
 	 * on settlement would delete the artifacts before the model's very next
 	 * turn has any chance to read the pointer via a tool call, so a grace
-	 * period covers that round trip.
+	 * period covers that round trip. {@link dispose} ends that period: after
+	 * it, nobody is left to read the pointer.
 	 * Errors are logged, not thrown — a failed disposal must not block job
 	 * eviction or manager teardown.
 	 */
@@ -1245,8 +1250,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const bypassGrace = options?.bypassGrace === true;
 		void this.#waitForJobDeliverySettledBounded(jobId)
 			.then(() =>
-				!bypassGrace && this.#retainedArtifactsCleanupGraceMs > 0
-					? Bun.sleep(this.#retainedArtifactsCleanupGraceMs)
+				// A cleanup whose delivery settled after dispose has nothing left to wait for.
+				!bypassGrace && !this.#disposed && this.#retainedArtifactsCleanupGraceMs > 0
+					? this.#retainedCleanupGrace(this.#retainedArtifactsCleanupGraceMs)
 					: undefined,
 			)
 			.then(cleanup)
@@ -1256,6 +1262,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			});
+	}
+
+	/** Wait `ms`, or less once {@link dispose} ends the wait and clears its timer, which then keeps no process alive. */
+	#retainedCleanupGrace(ms: number): Promise<void> {
+		const ended = Promise.withResolvers<void>();
+		const end = (): void => {
+			clearTimeout(timer);
+			this.#retainedCleanupGraces.delete(end);
+			ended.resolve();
+		};
+		const timer = setTimeout(end, ms);
+		this.#retainedCleanupGraces.add(end);
+		return ended.promise;
 	}
 
 	/**

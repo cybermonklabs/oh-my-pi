@@ -21,13 +21,13 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Pr
 	}
 }
 
-/** Resolve positive-duration sleeps immediately so grace-period waits don't cost real wall-clock time. */
-function mockPositiveSleepsImmediate() {
-	const realSleep = Bun.sleep.bind(Bun);
-	return vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) => {
-		if (typeof duration === "number" && duration > 0) return Promise.resolve();
-		return realSleep(duration ?? 0);
-	});
+/** Fire every timer of `graceMs` at once and record the durations asked for: the retained cleanup's grace is one. */
+function mockGraceTimersImmediate(graceMs: number) {
+	const realSetTimeout = globalThis.setTimeout;
+	return vi
+		.spyOn(globalThis, "setTimeout")
+		.mockImplementation(((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) =>
+			realSetTimeout(handler, timeout === graceMs ? 0 : timeout, ...args)) as typeof setTimeout);
 }
 
 describe("AsyncJobManager", () => {
@@ -282,7 +282,7 @@ describe("AsyncJobManager", () => {
 		// cleanup immediately on settlement raced ahead of the model's next
 		// turn reading the advertised `agent://` pointer (PR #10625 review).
 		const cleanupCalls: string[] = [];
-		const sleepSpy = mockPositiveSleepsImmediate();
+		const timerSpy = mockGraceTimersImmediate(45_000);
 		const manager = new AsyncJobManager({
 			retentionMs: 0,
 			retainedArtifactsCleanupGraceMs: 45_000,
@@ -301,7 +301,7 @@ describe("AsyncJobManager", () => {
 		await waitForCondition(() => cleanupCalls.length > 0);
 
 		expect(cleanupCalls).toEqual([jobId]);
-		expect(sleepSpy.mock.calls.some(([duration]) => duration === 45_000)).toBe(true);
+		expect(timerSpy.mock.calls.some(([, duration]) => duration === 45_000)).toBe(true);
 	});
 
 	test("bypasses the retained-artifacts grace period during dispose", async () => {
@@ -312,7 +312,7 @@ describe("AsyncJobManager", () => {
 		// exit since dispose does not await these cleanups (PR #10625
 		// review).
 		const cleanupCalls: string[] = [];
-		const sleepSpy = mockPositiveSleepsImmediate();
+		const timerSpy = mockGraceTimersImmediate(45_000);
 		const manager = new AsyncJobManager({
 			retainedArtifactsCleanupGraceMs: 45_000,
 			onJobComplete: async () => {},
@@ -329,7 +329,66 @@ describe("AsyncJobManager", () => {
 		await waitForCondition(() => cleanupCalls.length > 0);
 
 		expect(cleanupCalls).toEqual([jobId]);
-		expect(sleepSpy.mock.calls.some(([duration]) => duration === 45_000)).toBe(false);
+		expect(timerSpy.mock.calls.some(([, duration]) => duration === 45_000)).toBe(false);
+	});
+
+	test("ends at dispose the grace period of a job evicted before it, so its retained artifacts go then", async () => {
+		// A job evicted while its session goes on waits out the grace period before its cleanup. Dispose, at the
+		// session's end, must end that wait: the process exits soon after, and a cleanup still waiting would never run,
+		// which leaves the artifacts on disk.
+		const cleanupCalls: string[] = [];
+		const manager = new AsyncJobManager({
+			retentionMs: 0,
+			retainedArtifactsCleanupGraceMs: 45_000,
+			onJobComplete: async () => {},
+		});
+
+		const jobId = manager.register("task", "agent task", async () => "task done");
+		const job = manager.getJob(jobId);
+		job!.retainedArtifactsCleanup = async () => {
+			cleanupCalls.push(jobId);
+		};
+
+		await manager.waitForAll();
+		await waitForJobEviction(manager, jobId);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		await Bun.sleep(20);
+		expect(cleanupCalls).toEqual([]);
+
+		await manager.dispose();
+		await waitForCondition(() => cleanupCalls.length > 0);
+
+		expect(cleanupCalls).toEqual([jobId]);
+	});
+
+	test("runs at once the cleanup of a job evicted before dispose whose delivery settles only after it", async () => {
+		// Its cleanup was still waiting for the delivery when dispose ended the grace periods: once the delivery
+		// settles, nobody is left to read the job's `agent://` pointer, so it starts no grace period of its own.
+		const cleanupCalls: string[] = [];
+		const deliveryGate = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({
+			retentionMs: 0,
+			retainedArtifactsCleanupGraceMs: 45_000,
+			onJobComplete: async () => {
+				await deliveryGate.promise;
+			},
+		});
+
+		const jobId = manager.register("task", "agent task", async () => "task done");
+		const job = manager.getJob(jobId);
+		job!.retainedArtifactsCleanup = async () => {
+			cleanupCalls.push(jobId);
+		};
+
+		await manager.waitForAll();
+		await waitForJobEviction(manager, jobId);
+		await manager.dispose({ timeoutMs: 20 });
+		expect(cleanupCalls).toEqual([]);
+
+		deliveryGate.resolve();
+		await waitForCondition(() => cleanupCalls.length > 0);
+
+		expect(cleanupCalls).toEqual([jobId]);
 	});
 
 	test("bounds the wait for a hung delivery sink so retained artifacts cleanup still runs", async () => {
