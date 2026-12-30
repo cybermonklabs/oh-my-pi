@@ -9,6 +9,7 @@ import {
 	buildStructuredSubagentRecoveryHint,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
+	releaseResultWithSession,
 	reserveStructuredSubagentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -231,6 +232,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			async ({ signal, reportProgress, markRunning }) => {
 				markRunning();
 				let latestProgress: AgentProgress | undefined;
+				let releaseRetained: (() => Promise<void>) | undefined;
 				try {
 					const execution = await runStructuredSubagent({
 						session: options.session,
@@ -245,6 +247,9 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
+						onArtifactsRetained: release => {
+							releaseRetained = release;
+						},
 						keepAlive: true,
 						signal,
 						onProgress: progress => {
@@ -263,6 +268,8 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					throw error;
 				} finally {
 					releaseKernels();
+					// Handed to the session only now: building the result can still write recovery files there.
+					if (releaseRetained) releaseResultWithSession(options.session, releaseRetained, { agentId: id });
 				}
 			},
 			{ id, agentId: id, ownerId },
