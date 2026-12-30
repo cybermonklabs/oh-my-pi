@@ -2007,6 +2007,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
 			const gate = Promise.withResolvers<void>();
+			// oxlint-disable-next-line prefer-const -- captured by the session_switch hook before assignment
 			let outer: Promise<void> | undefined;
 			let first: Promise<unknown> | undefined;
 			let second: Promise<unknown> | undefined;
@@ -2059,6 +2060,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		try {
 			const gate1 = Promise.withResolvers<void>();
 			const gate2 = Promise.withResolvers<void>();
+			// oxlint-disable-next-line prefer-const -- captured by the session_switch hook before assignment
 			let outer: Promise<void> | undefined;
 			let second: Promise<unknown> | undefined;
 			let third: Promise<unknown> | undefined;
@@ -2126,6 +2128,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
 			const nestedInHook = Promise.withResolvers<void>();
+			// oxlint-disable-next-line prefer-const -- captured by the session_switch hook before assignment
 			let outer: Promise<void> | undefined;
 			let nested: Promise<void> | undefined;
 			let hookRuns = 0;

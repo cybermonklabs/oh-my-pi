@@ -1881,6 +1881,7 @@ describe("input that a transition, a second compaction or the end of the session
 	it.each(["/new", "a session switch"] as const)(
 		"keeps a taken follow-up in the session that %s leaves while the disk refuses its write and the repair",
 		async by => {
+			// oxlint-disable-next-line prefer-const -- read by the full-disk predicate before assignment
 			let watched: string | undefined;
 			const disk = installFullDisk(file => file === watched, false);
 			disk.dirs = false;
