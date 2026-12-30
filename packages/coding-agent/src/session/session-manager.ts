@@ -4129,12 +4129,11 @@ export class SessionManager {
 	/**
 	 * Keep the entries another writer added to `#sessionFile`, whose bytes now
 	 * measure `diskSize`. They join this session's tree as a side branch (their
-	 * parents are entries both writers loaded) at their place in the file, and
-	 * the active leaf stays this session's. When the file is exactly this
-	 * manager's first entries, at least the durable frontier's, followed by
-	 * them, the frontier extends over all of them, so this manager's next
-	 * entries follow as an append; otherwise the retried rewrite republishes
-	 * them with the rest. A `tool_result_prune` record among them blanks the
+	 * parents are entries both writers loaded). On an append they keep their place in storage.
+	 * A rewrite puts them after their last shared parent so a side branch does not take over on replay.
+	 * When the file is exactly this manager's first entries, at least the durable frontier's, followed
+	 * only by them in append order, the frontier extends over them and a later local entry can append.
+	 * A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
 	 * inline and the patch record empty. The entries a copy that only appends
@@ -4142,7 +4141,12 @@ export class SessionManager {
 	 * whatever else the host changed. `identity` is the file at the path right
 	 * before the read, so one that replaced it since is met as another.
 	 */
-	#adoptForeignEntries(found: ForeignEntries, diskSize: number, identity: string | undefined): void {
+	#adoptForeignEntries(
+		found: ForeignEntries,
+		diskSize: number,
+		identity: string | undefined,
+		republish = false,
+	): void {
 		// Foreign bytes have not passed the archive's content proof. Preserve
 		// normal conflict recovery, but never mint archive lineage from their ids.
 		this.#archiveLineage = undefined;
@@ -4165,6 +4169,7 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
+		let at = found.at;
 		if (lacking) {
 			const last = new Set(lacking);
 			this.#entries = [...this.#entries.filter(entry => !last.has(entry)), ...kept, ...lacking];
@@ -4176,7 +4181,18 @@ export class SessionManager {
 			this.#fileIsCurrent = true;
 			this.#rewriteRequired = false;
 		} else {
-			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+			// Only a whole rewrite can publish this order. Append-only copies keep the stored order.
+			if (republish && kept.length > 0) {
+				const parents = new Set(kept.map(entry => entry.parentId));
+				at = this.#entries.findLastIndex(entry => parents.has(entry.id)) + 1;
+			}
+			this.#entries = [...this.#entries.slice(0, at), ...kept, ...this.#entries.slice(at)];
+			if (at !== found.at) {
+				this.#index.rebuild(this.#entries);
+				this.#index.setLeaf(leaf);
+				this.#coldCutStale = true;
+				this.#recooled = undefined;
+			}
 		}
 		// The spliced entries move every later one: the indexes start afresh over the whole list.
 		this.#renoteEntries();
@@ -4199,7 +4215,7 @@ export class SessionManager {
 			this.#durable = durableFrontier(this.#entriesGeneration, this.#entries.length - lacking.length, diskSize);
 		} else {
 			this.#durable =
-				found.extendsFrontier && durable && kept.length === found.foreign.length
+				at === found.at && found.extendsFrontier && durable && kept.length === found.foreign.length
 					? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
 					: undefined;
 		}
@@ -4383,7 +4399,7 @@ export class SessionManager {
 			const found = scan.found();
 			if (!found) return this.#moveOffSessionFile("replaced");
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
-			this.#adoptForeignEntries(found, scan.bytes(), identity);
+			this.#adoptForeignEntries(found, scan.bytes(), identity, true);
 			return contested;
 		}
 	}
@@ -4420,7 +4436,7 @@ export class SessionManager {
 		// Every path from here retries or moves off: the conflict is this recovery's, not a failure.
 		if (error instanceof Error) this.#takenOverConflicts.add(error);
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
-		return this.#readSessionFileBack(contested);
+		return this.#readSessionFileBack(contested, true);
 	}
 
 	/**
@@ -4446,7 +4462,7 @@ export class SessionManager {
 	 * or `undefined` for a session that stops. A read that got no answer ({@link #readUnanswered}) rejects, and the
 	 * session stays at the file ({@link #unreadFile}).
 	 */
-	async #readSessionFileBack(contested: string): Promise<string | undefined> {
+	async #readSessionFileBack(contested: string, republish = false): Promise<string | undefined> {
 		this.#unreadFile = contested;
 		await this.#settleStoredSize(contested);
 		if (this.#sessionFile !== contested) return this.#sessionFile;
@@ -4496,7 +4512,7 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
-		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), identity);
+		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), identity, republish);
 		return contested;
 	}
 
