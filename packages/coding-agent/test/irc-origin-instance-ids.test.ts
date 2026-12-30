@@ -4387,6 +4387,71 @@ describe("the notice leaves with a switch after the sender's last check", () => 
 	}
 });
 
+describe("a notice that left the sender's conversation while its sink formatted it", () => {
+	// If this regresses, the sender's sink does not check the notice's binding again once it formatted it, and puts
+	// the notice in the sender's queue although it left the sender's conversation meanwhile. The queue's injection
+	// refuses it there, so the root still gets it, but the sender's queue takes the entry first.
+	it("goes to the root while the sender's queue holds", async () => {
+		// A cancel of everything the sender owns hands the notice to the root, with no change of conversation. The
+		// sender's queue holds every async result until the end, as a turn in progress does until its next yield point.
+		const { manager, root, owner, id, finishFormatting } = await failureDuringFormatting();
+		let queued = 0;
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => release.resolve());
+		const enqueue = owner.yieldQueue.enqueueWithReceipt.bind(owner.yieldQueue);
+		vi.spyOn(owner.yieldQueue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+			if (kind === "async-result") {
+				queued++;
+				await release.promise;
+			}
+			return await enqueue(kind, entry);
+		});
+		manager.cancelAll({ ownerId: "Sender" });
+		const handed = manager.getJob(id)?.ownerId;
+		finishFormatting.resolve();
+		// A notice in the held queue keeps its attempt in flight: the drain's bound ends then, and the root has nothing.
+		const drained = await manager.drainDeliveries({ timeoutMs: 3_000 });
+		expect({ handed, drained, queued }).toEqual({ handed: "Root", drained: true, queued: 0 });
+		await root.settleAsyncWork();
+		await root.waitForIdle();
+		expect(formattedNotices(root)).toBe(1);
+		release.resolve();
+		await settleNotices(manager, owner, root);
+		expect({
+			sender: formattedNotices(owner),
+			ancestor: formattedNotices(root),
+			pending: manager.isDeliveryPending(id),
+		}).toEqual({ sender: 0, ancestor: 1, pending: false });
+	}, 20_000);
+	for (const retentionMs of [undefined, 0] as const) {
+		it(`is not offered to the conversation a switch moved to (retention ${retentionMs ?? "default"})`, async () => {
+			// A switch to another file does not change the delivery epoch, so a switch that opens and commits while the
+			// sink formats leaves no transition to wait for and no epoch to compare: that check alone sees it.
+			const options = retentionMs === undefined ? {} : { retentionMs };
+			const { manager, tmp, root, owner, id, finishFormatting, settled } = await failureDuringFormatting(options);
+			const before = owner.instanceId;
+			expect(await owner.switchSession(SessionManager.createEmptySessionFile(tmp.path()))).toBe(true);
+			const moved = owner.instanceId !== before;
+			expect({ moved, changing: owner.instanceChanging }).toEqual({ moved: true, changing: false });
+			let queued = 0;
+			const enqueue = owner.yieldQueue.enqueueWithReceipt.bind(owner.yieldQueue);
+			vi.spyOn(owner.yieldQueue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+				if (kind === "async-result") queued++;
+				return await enqueue(kind, entry);
+			});
+			finishFormatting.resolve();
+			await settled.promise;
+			await settleNotices(manager, owner, root);
+			expect({
+				queued,
+				sender: formattedNotices(owner),
+				ancestor: formattedNotices(root),
+				pending: manager.isDeliveryPending(id),
+			}).toEqual({ queued: 0, sender: 0, ancestor: 1, pending: false });
+		}, 30_000);
+	}
+});
+
 describe("a retirement keeps the result a report holds for a notice it hands on", () => {
 	// If this regresses, a retirement of the sender's work that hands its failure notice to the next owner also drops
 	// the result the manager keeps for a report of that notice still out (retention evicted the row meanwhile): the
