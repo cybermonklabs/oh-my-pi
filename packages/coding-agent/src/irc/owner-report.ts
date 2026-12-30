@@ -233,6 +233,11 @@ export function sendLostOwnerReportNotice(
 	options: {
 		resultGone?: boolean;
 		noticeEnded?: (read: boolean) => void;
+		/**
+		 * Called once when the notice lands in a mailbox its owner reads from (the bus kept it), unless it ended first.
+		 * Until then the notice is still on its way: queued here, or on the bus while a session may be taking it in.
+		 */
+		noticeLanded?: () => void;
 		body?: string;
 		/** The name this notice carries, for a sender that must be able to take it back ({@link IrcBus.retract}). */
 		messageId?: string;
@@ -276,6 +281,7 @@ export function sendLostOwnerReportNotice(
 			options.messageId,
 		).then(fate => {
 			if (fate !== "kept") end(fate === "read");
+			else if (!ended) options.noticeLanded?.();
 			done.resolve();
 		});
 	});

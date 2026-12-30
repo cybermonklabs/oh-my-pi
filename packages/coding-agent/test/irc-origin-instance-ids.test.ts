@@ -5650,6 +5650,168 @@ describe("a loss notice's hold is its own, and a row changes owner only by its h
 		}, 20_000);
 	}
 
+	/**
+	 * Owner's task result, published with no push, and reports of it lost by hand (`lose`). Owner's session keeps each
+	 * notice in its mailbox, and holds the second one in admission until `releaseSecond`. The retention windows armed
+	 * are captured; `runWindow` runs the last of them.
+	 */
+	async function secondInAdmission(retentionMs: number) {
+		const owner = realSession("Owner", "owner");
+		register("Owner", owner);
+		const secondAdmitting = Promise.withResolvers<void>();
+		const releaseSecond = Promise.withResolvers<void>();
+		cleanups.push(() => releaseSecond.resolve());
+		let admissions = 0;
+		vi.spyOn(owner, "deliverIrcMessage").mockImplementation(async () => {
+			admissions++;
+			if (admissions === 2) {
+				secondAdmitting.resolve();
+				await releaseSecond.promise;
+			}
+			throw new Error("Owner keeps this in its mailbox");
+		});
+		const timers: (() => void)[] = [];
+		const actualTimer = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: Parameters<typeof setTimeout>[0],
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === retentionMs && typeof handler === "function") {
+				timers.push(() => (handler as (...rest: unknown[]) => void)(...args));
+			}
+			return actualTimer(handler, delay, ...args);
+		}) as typeof setTimeout);
+		const manager = new AsyncJobManager({ retentionMs });
+		cleanups.push(() => manager.dispose());
+		const id = manager.publishCompleted(
+			"task",
+			"two lost reports",
+			{ text: "payload", silent: true },
+			{ ownerId: "Owner", ownerInstanceId: "owner", ownerConversation: { instanceId: "owner" }, agentId: "Child" },
+		);
+		const registration = manager.getJob(id)?.registration;
+		if (registration === undefined) throw new Error("the result was not published");
+		const ref = { id, registration };
+		const lose = () => {
+			const attempt = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			if (!attempt.won) throw new Error(`a report could not take the result: ${attempt.reason}`);
+			attempt.settle(false);
+		};
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const receipts: Promise<IrcDeliveryReceipt>[] = [];
+		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+			const receipt = send(message, signal, onKept);
+			receipts.push(receipt);
+			return receipt;
+		});
+		/** The receipt of the `index`th message that went to the bus. */
+		const receiptOf = async (index: number): Promise<IrcDeliveryReceipt> => {
+			for (let i = 0; i < 50 && receipts.length <= index; i++) await Bun.sleep(1);
+			const receipt = receipts[index];
+			if (!receipt) throw new Error(`no message ${index} went to the bus`);
+			return await receipt;
+		};
+		const runWindow = () => {
+			const fire = timers.at(-1);
+			if (!fire) throw new Error("no retention window was armed for this row");
+			fire();
+		};
+		return {
+			id,
+			lose,
+			secondAdmitting,
+			releaseSecond,
+			receiptOf,
+			runWindow,
+			takeOne: () => bus.take("Owner", "Child", "owner")?.body,
+			readable: () => manager.inspectResult(ref, { instanceId: "owner", holdsEntry: undefined }).visible,
+		};
+	}
+
+	/** The first promise lands, the second is in Owner's admission, and Owner reads the first: its body. */
+	async function readFirstWhileSecondAdmits(f: Awaited<ReturnType<typeof secondInAdmission>>) {
+		f.lose();
+		expect((await f.receiptOf(0)).kept).toBe(true);
+		await Bun.sleep(0);
+		f.lose();
+		await f.secondAdmitting.promise;
+		return f.takeOne();
+	}
+
+	// If this regresses, Owner's read of the first promise ends the hold of the second while a session is still
+	// admitting it: the window that starts at the read removes the result, and the second promise lands afterwards
+	// saying `wait` takes a result that is gone, with no withdrawal. A copy still on its way keeps its hold, so the
+	// result stays for the promise that lands.
+	it("keeps the result for a promise that lands after the owner read another", async () => {
+		const f = await secondInAdmission(27_053);
+		const first = await readFirstWhileSecondAdmits(f);
+		f.releaseSecond.resolve();
+		expect((await f.receiptOf(1)).kept).toBe(true);
+		await Bun.sleep(0);
+		f.runWindow();
+		await Bun.sleep(0);
+		const readable = f.readable();
+		expect({ first, readable, late: f.takeOne(), after: f.takeOne() }).toEqual({
+			first: expect.stringContaining(keeps(f.id)),
+			readable: true,
+			late: expect.stringContaining(keeps(f.id)),
+			after: undefined,
+		});
+	});
+
+	// If this regresses, a promise stuck in a session's admission when Owner read another copy holds the result past
+	// the window that starts at the read, for as long as the admission takes: the result stays, and the late promise
+	// has no withdrawal after it. A copy that has not landed when that window ends counts as dropped, so the result
+	// goes and the withdrawal follows the copy.
+	it("withdraws the result of a promise still in admission when the row's window ends", async () => {
+		const f = await secondInAdmission(27_059);
+		const first = await readFirstWhileSecondAdmits(f);
+		f.runWindow();
+		await Bun.sleep(0);
+		const readableAtWindowEnd = f.readable();
+		f.releaseSecond.resolve();
+		expect((await f.receiptOf(1)).kept).toBe(true);
+		await f.receiptOf(2);
+		await Bun.sleep(0);
+		expect({ first, readableAtWindowEnd, late: f.takeOne(), after: f.takeOne() }).toEqual({
+			first: expect.stringContaining(keeps(f.id)),
+			readableAtWindowEnd: false,
+			late: expect.stringContaining(keeps(f.id)),
+			after: expect.stringContaining(withdrawn(f.id)),
+		});
+	});
+
+	// If this regresses, Owner's read after the row's last window ended starts no window for a promise still in
+	// admission: that promise holds the result for as long as the admission takes, and the promise that lands has no
+	// withdrawal after it. The read starts a window, and its end counts the copy as dropped.
+	it("withdraws the result of a promise stuck in admission after the row's last window ended", async () => {
+		const f = await secondInAdmission(27_067);
+		f.lose();
+		expect((await f.receiptOf(0)).kept).toBe(true);
+		await Bun.sleep(0);
+		// The row's window ends while the first promise, unread, holds the result.
+		f.runWindow();
+		await Bun.sleep(0);
+		f.lose();
+		await f.secondAdmitting.promise;
+		const first = f.takeOne();
+		f.runWindow();
+		await Bun.sleep(0);
+		const readableAtWindowEnd = f.readable();
+		f.releaseSecond.resolve();
+		expect((await f.receiptOf(1)).kept).toBe(true);
+		await f.receiptOf(2);
+		await Bun.sleep(0);
+		expect({ first, readableAtWindowEnd, late: f.takeOne(), after: f.takeOne() }).toEqual({
+			first: expect.stringContaining(keeps(f.id)),
+			readableAtWindowEnd: false,
+			late: expect.stringContaining(keeps(f.id)),
+			after: expect.stringContaining(withdrawn(f.id)),
+		});
+	});
+
 	// If this regresses, the notice read from the owner's mailbox names the conversation the row was bound to before a
 	// rebind: before the loss (the row evicted, its delivery rebound but not the row the loss brings back), or after
 	// it (the addressee read at the loss). With no rebind (the control) it names the sender's conversation.
