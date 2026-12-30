@@ -109,7 +109,8 @@ export interface GitViewState {
 
 /** Repository operations supplied by the command host. */
 export interface GitTuiModel extends GitViewState {
-	refresh(): Promise<boolean>;
+	/** Re-read the repository; an abort of `signal` ends the git children the read runs. */
+	refresh(signal?: AbortSignal): Promise<boolean>;
 	loadChangeStats(): Promise<boolean>;
 	loadHeadFiles(): Promise<boolean>;
 	streamContents(
