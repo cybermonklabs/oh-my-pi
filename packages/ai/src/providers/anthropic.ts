@@ -31,6 +31,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { countsTowardMessageIndex, isEmptyErrorTurn } from "../utils/empty-error-turn";
 import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
@@ -1684,7 +1685,8 @@ const streamAnthropicOnce = (
 					"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS was set after a refused turn that ran server tools; its fallback credit cannot be redeemed without the experimental fields the switch withholds.",
 				);
 			}
-			let controlRecords: AnthropicControlRecord[] | undefined;
+			// Collected once from the original history, before inserting wire controls.
+			let controlHistory: AnthropicControlHistory | undefined;
 			// Other models' reasoning the last build replayed as text, reported on a refusal.
 			let demotedReasoningBlocks = 0;
 			let prefixMismatchBehavior = transport
@@ -1934,7 +1936,7 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
-					controlRecords: (controlRecords ??= collectAnthropicControlRecords(context.messages)),
+					controlHistory: (controlHistory ??= collectAnthropicControlRecords(context.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
@@ -3820,8 +3822,13 @@ type AnthropicControlSpec = { toolChanges: AnthropicToolChange[]; effort?: Anthr
 
 type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControlSpec };
 
-/** An assistant message whose request declared controls; `live` while still at the index it was written at. */
+/**
+ * The controls an assistant message's request declared, even if it returned an empty error.
+ * `index` is its unfiltered slot; `live` compares its stored index with the count excluding empty error turns.
+ */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
+
+type AnthropicControlHistory = { records: AnthropicControlRecord[]; nextIndex: number };
 
 /** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
@@ -3834,24 +3841,28 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
+/** Reads every assistant's controls, an empty error's included; the stored index counts past empty errors. */
+function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
+	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.requestControls) {
 			records.push({
 				index,
-				live: message.requestControls.messageIndex === index,
+				live: message.requestControls.messageIndex === nextIndex,
 				controls: message.requestControls,
 			});
 		}
+		if (countsTowardMessageIndex(message)) nextIndex++;
 	}
-	return records;
+	return { records, nextIndex };
 }
 
 /**
  * Slot for an effort control of the request answered at `end`: before its user
  * message, or at `end` in a tool loop; never before a replayed compaction block.
+ * An empty error turn is no boundary: a rebuilt session omits it, and the slot must not move.
  */
 function anthropicEffortInsertIndex(
 	messages: readonly Message[],
@@ -3860,7 +3871,7 @@ function anthropicEffortInsertIndex(
 ): number {
 	for (let i = end - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message?.role === "assistant") return end;
+		if (message?.role === "assistant" && !isEmptyErrorTurn(message)) return end;
 		if (message?.role !== "user") continue;
 		if (!compactionReplay || !replaysAnthropicCompactionBlock(message.providerPayload, compactionReplay)) return i;
 		let next = end;
@@ -4040,7 +4051,7 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	const records = collectAnthropicControlRecords(messages);
+	const { records } = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
 	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
@@ -4134,8 +4145,8 @@ type AnthropicParamBuildOptions = {
 	/** Keep every breakpoint but emit no `ttl`/`scope`: the endpoint refused an option, not the field. */
 	dropCacheControlOptions?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	/** Control records of `context.messages`, when the caller already collected them. */
-	controlRecords?: readonly AnthropicControlRecord[];
+	/** Controls and the next stored index, collected before inserting wire markers. */
+	controlHistory: AnthropicControlHistory;
 	/** Sanitized server-side fallback entries. */
 	fallbacks?: AnthropicOptions["fallbacks"];
 	/** Whether the reached endpoint accepts server-side compaction (see {@link supportsAnthropicCompaction}). */
@@ -4296,7 +4307,7 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
-		controlRecords,
+		controlHistory: { records, nextIndex },
 		fallbacks,
 		compactionSupported,
 		forceThinkingOff,
@@ -4335,7 +4346,6 @@ function buildParams(
 
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
-	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
 	const signedReplay = compactionSupported && contextReplaysAnthropicCompaction(context.messages, model, "signed");
 	const compactionReplay: AnthropicCompactionReplay | undefined = compactionSupported
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
@@ -4473,7 +4483,7 @@ function buildParams(
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
 			? {
-					messageIndex: context.messages.length,
+					messageIndex: nextIndex,
 					...(toolPlan.record && { tools: toolPlan.record }),
 					...(effortPlan.record && { effort: effortPlan.record }),
 				}

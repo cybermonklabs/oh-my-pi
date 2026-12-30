@@ -2,6 +2,7 @@ import type { AssistantMessage, Context, Message, ResponsesToolControls, ToolCho
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { OpenAIStrictToolsScope } from "./openai-shared";
+import { countsTowardMessageIndex } from "../utils/empty-error-turn";
 import { declaredToolDefinitions, planToolChanges, type ToolTurn } from "../utils/tool-changes";
 
 /** Session-latch key for a model scope whose endpoint rejected `additional_tools` items. */
@@ -60,8 +61,12 @@ export function planResponsesToolControls(
 	if (!enabled || !context.tools) return { context, record: undefined };
 	const turns: ToolTurn[] = [];
 	let latest: ResponsesToolControls | undefined;
+	// A record stores its index counted past empty error turns, which a rebuilt session omits.
+	let counted = 0;
 	context.messages.forEach((message, index) => {
-		if (message.role !== "assistant" || message.responsesToolControls?.messageIndex !== index) return;
+		const at = counted;
+		if (countsTowardMessageIndex(message)) counted++;
+		if (message.role !== "assistant" || message.responsesToolControls?.messageIndex !== at) return;
 		latest = message.responsesToolControls;
 		turns.push({ index, added: latest.added, redefined: latest.redefined });
 	});
@@ -80,7 +85,7 @@ export function planResponsesToolControls(
 	});
 	const own = plan.steps.at(-1)?.index === end ? plan.steps.at(-1) : undefined;
 	const record: ResponsesToolControls = {
-		messageIndex: end,
+		messageIndex: counted,
 		declared,
 		added: own?.added.flatMap(({ name, definition }) => (definition ? [] : [name])) ?? [],
 		...(plan.redefined ? { redefined: plan.redefined } : {}),
