@@ -133,9 +133,10 @@ async function keepLegacyMessages(sessionFile: string): Promise<void> {
 			parentId = entry.id;
 			return linked;
 		});
-	// That release recorded no effort on its responses either.
+	// That release recorded neither the tool controls nor the effort of its responses.
+	const dropped = new Set(["responsesToolControls", "responsesEffortControls"]);
 	const legacy = (entry: unknown) =>
-		JSON.stringify(entry, (key, value: unknown) => (key === "responsesEffortControls" ? undefined : value));
+		JSON.stringify(entry, (key, value: unknown) => (dropped.has(key) ? undefined : value));
 	await Bun.write(sessionFile, [header, ...messages].map(legacy).join("\n") + "\n");
 }
 
