@@ -204,8 +204,8 @@ function relayReceipts(): Array<{ message: IrcMessage; receipt: IrcDeliveryRecei
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
 	const relays: Array<{ message: IrcMessage; receipt: IrcDeliveryReceipt }> = [];
-	vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
-		const receipt = await send(message, signal);
+	vi.spyOn(bus, "send").mockImplementation(async (message, signal, onKept) => {
+		const receipt = await send(message, signal, onKept);
 		if (message.wakeRelay) relays.push({ message: { ...message, id: "", ts: 0 }, receipt });
 		return receipt;
 	});
@@ -575,7 +575,11 @@ describe("a session that starts another conversation", () => {
 					during.push(session.deliverIrcMessage(messageTo("to the old id", original)));
 				}),
 			);
-			if (rollBack) vi.spyOn(session.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk full"));
+			// realSession made the manager here and does not return it. The cast reaches its writers.
+			if (rollBack)
+				vi.spyOn(session.sessionManager as SessionManager, "newSession").mockRejectedValueOnce(
+					new Error("disk full"),
+				);
 			await session.newSession().catch(() => undefined);
 			expect(await Promise.all(during)).toEqual(["refused", "refused"]);
 			expect(session.instanceId === original).toBe(rollBack);
@@ -649,11 +653,12 @@ describe("a transition admits no message from its start", () => {
 		// If this regresses, a switch that fails keeps the id of the conversation it never reached, and the session
 		// refuses messages addressed to the conversation it still runs.
 		const tmp = TempDir.createSync("@omp-instance-switch-back-");
-		const session = realSession("Worker", undefined, SessionManager.create(tmp.path(), tmp.path()));
+		const sessionManager = SessionManager.create(tmp.path(), tmp.path());
+		const session = realSession("Worker", undefined, sessionManager);
 		try {
 			register("Worker", session);
 			const original = session.instanceId;
-			vi.spyOn(session.sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("disk full"));
+			vi.spyOn(sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("disk full"));
 			await session.switchSession(SessionManager.createEmptySessionFile(tmp.path())).catch(() => undefined);
 			expect(session.instanceId).toBe(original);
 			expect(["injected", "woken"]).toContain(await session.deliverIrcMessage(messageTo("still here", original)));
@@ -828,7 +833,14 @@ describe("a wake-turn relay answers only the session instance whose message woke
 				{ instanceId: () => main.instanceId },
 			);
 			const child = idleSubagent("Child", { parentId: "Main", jobManager, deferWake: true });
-			expect((await IrcBus.global().send({ from: "Main", to: "Child", body: "work" })).outcome).toBe("woken");
+			// A real send stamps the conversation it came from; one the bus read from the name names none.
+			const sent = await IrcBus.global().send({
+				from: "Main",
+				to: "Child",
+				body: "work",
+				fromInstance: main.instanceId,
+			});
+			expect(sent.outcome).toBe("woken");
 			if (renew) await main.newSession();
 			child.wakeDeferred();
 			await child.settled();
@@ -1127,8 +1139,10 @@ describe("a worker proxy carries the addressed instance across the link", () => 
 	});
 
 	it("sentSince and recordReply carry the instance the bookkeeping is about", () => {
-		// If this regresses, `RemoteIrcBus.sentSince`/`recordReply` drop the instance, so on a worker a reply to one
-		// conversation of a name counts toward another, and a wake relay thinks it already answered when it did not.
+		// If this regresses, `RemoteIrcBus.sentSince`/`recordReply` drop the instance. `recordReply`'s instance keeps
+		// reply bookkeeping per conversation, so without it a reply on a worker to one conversation of a name counts
+		// toward another. `sentSince` stays only for workers older than this bus, which still ask it over RPC; the
+		// wake relay asks `repliesSince`.
 		const sentCalls: unknown[][] = [];
 		const replyCalls: unknown[][] = [];
 		const remote = {

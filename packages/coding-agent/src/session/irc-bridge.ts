@@ -6,7 +6,7 @@ import {
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcMessage, type IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -14,12 +14,12 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import { takeQueuedGroups } from "./queued-messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	planModeEnabled(): boolean;
@@ -51,8 +51,11 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
-	/** The session instance each parent steer's message came from (its `fromInstance`, captured at the send). */
-	readonly #parentSteerInstances = new WeakMap<AgentMessage, string>();
+	/**
+	 * The parent conversation each parent steer's message came from, as the send captured it: its instance
+	 * (`fromInstance`) and its session's id and title (`fromSession`).
+	 */
+	readonly #parentSteerOrigins = new WeakMap<AgentMessage, Pick<IrcMessage, "fromInstance" | "fromSession">>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -82,7 +85,12 @@ export class IrcBridge {
 
 	/** The session instance of the parent conversation that sent the steer `message`, when its message named one. */
 	parentSteerInstance(message: AgentMessage): string | undefined {
-		return this.#parentSteerInstances.get(message);
+		return this.#parentSteerOrigins.get(message)?.fromInstance;
+	}
+
+	/** The session id and title of the parent conversation that sent the steer `message`, when its message named them. */
+	parentSteerSession(message: AgentMessage): IrcSessionName | undefined {
+		return this.#parentSteerOrigins.get(message)?.fromSession;
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -239,7 +247,7 @@ export class IrcBridge {
 					continue;
 				}
 				const details = record.details;
-				if (!details || typeof details !== "object") {
+				if (!isRecord(details)) {
 					queue.remaining.push(record);
 					continue;
 				}
@@ -260,6 +268,9 @@ export class IrcBridge {
 					body,
 					ts: record.timestamp,
 					...(typeof replyTo === "string" ? { replyTo } : {}),
+					// A relay's typed fields: a `wait` that reads the record gets the relay as it was sent.
+					...(details.wakeRelay === true ? { wakeRelay: true } : {}),
+					...(typeof details.routeStop === "string" ? { routeStop: details.routeStop } : {}),
 					...(broadcast ? { broadcast: true } : {}),
 					...(progress ? { progress: true } : {}),
 				});
@@ -324,7 +335,12 @@ export class IrcBridge {
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				// A wake-turn relay answering this record goes to this session instance of the sender only.
 				...(msg.fromInstance ? { fromInstance: msg.fromInstance } : {}),
+				...(msg.fromInstanceGuessed ? { fromInstanceGuessed: true } : {}),
+				// The sender's session, which a report for that conversation names when it cannot reach it.
+				...(msg.fromSession ? { fromSession: msg.fromSession } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
+				// A relay's route stop stays typed in the recipient's transcript, apart from the body's prose.
+				...(msg.routeStop !== undefined ? { routeStop: msg.routeStop } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
@@ -339,13 +355,22 @@ export class IrcBridge {
 				const steer: AgentMessage = {
 					role: "user",
 					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
-					parentIrc: { from: msg.from, body: msg.body },
+					parentIrc: {
+						from: msg.from,
+						body: msg.body,
+						...(msg.routeStop !== undefined ? { routeStop: msg.routeStop } : {}),
+					},
 					attribution: "agent",
 					timestamp: msg.ts,
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
-				if (msg.fromInstance) this.#parentSteerInstances.set(steer, msg.fromInstance);
+				// The conversation the steer came from, as its send stamped it: an instance the bus read from the
+				// sender's name as the message entered it names none for sure.
+				const fromInstance = msg.fromInstanceGuessed ? undefined : msg.fromInstance;
+				if (fromInstance || msg.fromSession) {
+					this.#parentSteerOrigins.set(steer, { fromInstance, fromSession: msg.fromSession });
+				}
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);
@@ -354,8 +379,11 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
+			// Admission into the context decides the message's fate, so it is the last step: a journal write that throws
+			// admitted nothing, and the bus keeps the message for a later read; once admitted, nothing after it can throw
+			// and make the bus keep (and later deliver) a second copy.
 			this.#host.sessionManager.appendCustomMessage(record);
+			this.#host.agent.appendMessage(record);
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);

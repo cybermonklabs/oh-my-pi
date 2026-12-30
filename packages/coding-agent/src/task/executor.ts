@@ -8,13 +8,7 @@
 
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import type {
-	AgentEvent,
-	AgentEventOrder,
-	AgentIdentity,
-	AgentMessage,
-	AgentTelemetryConfig,
-} from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, eventOrderOf, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
@@ -32,9 +26,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	AsyncJobCancelledError,
 	AsyncJobError,
 	type AsyncJobManagerApi,
+	type AsyncJobRegistrationRef,
 	type AsyncJobRunResult,
+	NO_OWNER_CONVERSATION,
 } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -83,7 +80,15 @@ import {
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
+import { ircBusReads, isInstanceChangedRefusal, wakeRelaySender } from "../irc/bus";
+import {
+	admissionOf,
+	conversationOf,
+	type OwnerConversation,
+	REFUSED_REPORT_RESENDS,
+	sendUnconfirmedOwnerReport,
+} from "../irc/owner-report";
+import type { IrcDeliveryReceipt, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -109,11 +114,12 @@ import { type SessionStoreMask, settingsStoreMask, storeMaskingOf } from "../sec
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	isOwnRunEvent,
 	type Prewalk,
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
@@ -722,6 +728,12 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * The conversation of the spawning agent that spawned this subagent, read from that conversation's own session
+	 * at spawn. A wake turn counts it as an asker of the subagent's reports for as long as it holds the parent's
+	 * name ({@link IrcWakeTurnMonitorOptions.spawner}).
+	 */
+	spawner?: OwnerConversation;
 	/**
 	 * Id of the main session whose subagent tree this spawn joins: the spawning session's own when it is the main
 	 * one, else the root it was spawned under. Recorded on the agent's registry record (`history.rootSessionId`), where
@@ -1419,11 +1431,12 @@ interface RunMonitorArgs {
 	/** Fires each time a terminal `yield` is recorded for this run. */
 	onYieldAccepted?: () => void;
 	/**
-	 * Whether an event's run ({@link AgentEventOrder.run}) is one this monitor serves. A monitor is
-	 * subscribed to a session, not to a run, and a wake turn's monitor stays subscribed through the
-	 * post-turn settle: a drive that takes the session during it reaches this monitor too, and its
-	 * replies are that drive's, not this turn's. Left out, every run the monitor is subscribed for
-	 * is its own, which is what a monitor that owns the session for its whole drive wants.
+	 * Whether an event's run (its `AgentEventOrder.run`, read by {@link isOwnRunEvent}) is one this
+	 * monitor serves. A monitor is subscribed to a session, not to a run, and a wake turn's monitor
+	 * stays subscribed through the post-turn settle: a drive that takes the session during it
+	 * reaches this monitor too, and its replies are that drive's, not this turn's. Left out, every
+	 * run the monitor is subscribed for is its own, which is what a monitor that owns the session for
+	 * its whole drive wants.
 	 */
 	ownsRun?: (run: number) => boolean;
 	/**
@@ -1523,6 +1536,15 @@ interface SubagentRunMonitor {
 	 * delivers ({@link lastReportTurnText}). Later work that clears the report text does not take one back.
 	 */
 	answersGiven(): number;
+	/**
+	 * As {@link lastReportTurnText}, of the last request that was not cut off by an error, an abort or the output
+	 * bound: a retry or a resend goes on from an error or an abort, so its partial text is not the answer and neither
+	 * is a local call the run never made, and the report a finished request already gave still stands. A cut-off
+	 * request that carries work the provider already ran clears it: that work happened, so the prose before it is
+	 * stale. The output bound does not always end in a successor, so a truncated reply's text stands as the answer
+	 * when no finished request gave one.
+	 */
+	lastValidReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
 	/**
@@ -1546,18 +1568,6 @@ interface SubagentRunMonitor {
  */
 function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
-}
-
-/**
- * A synthetic event without an order retains its session-local behavior.
- * A stamped event or send belongs to the reader only within its run boundary.
- */
-function isOwnRunEvent(
-	order: Pick<AgentEventOrder, "run" | "external"> | undefined,
-	ownsRun?: (run: number) => boolean,
-): boolean {
-	if (order === undefined) return true;
-	return order.external !== true && (ownsRun === undefined || ownsRun(order.run));
 }
 
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
@@ -1660,6 +1670,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let answersGiven = 0;
 	// Yields recorded as the result, ever. Only grows.
 	let yieldsRecorded = 0;
+	// The same, of the last request that ended without an error or an abort (see `lastValidReportTurnText`).
+	let lastValidReportTurnText: string | undefined;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
@@ -2408,11 +2420,29 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// text after the last one is a report; without such text, prior
 						// prose predates that work and is invalidated.
 						const text = turnText.join("\n");
-						if (startedMoreWork || (!text.trim() && completedServerWork)) {
-							lastReportTurnText = undefined;
-						} else if (text.trim()) {
-							lastReportTurnText = text;
-							if (isRecord(event.message) && event.message.stopReason === "stop") answersGiven++;
+						const decided = startedMoreWork || completedServerWork || text.trim().length > 0;
+						if (decided) {
+							lastReportTurnText = !startedMoreWork && text.trim().length > 0 ? text : undefined;
+							const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+							if (lastReportTurnText !== undefined && stopReason === "stop") answersGiven++;
+							// A retry or a resend goes on from a request an error or an abort cut off, so that
+							// request's partial text never replaces the report a finished request already gave,
+							// and neither does a local call the run never made. Work the provider already ran
+							// did happen, cut-off stream or not, so the prose before it is stale.
+							const cutOff = stopReason === "error" || stopReason === "aborted" || stopReason === "length";
+							if (!cutOff) {
+								lastValidReportTurnText = lastReportTurnText;
+							} else if (completedServerWork) {
+								lastValidReportTurnText = undefined;
+							} else if (stopReason === "length" && lastValidReportTurnText === undefined) {
+								// The output bound does not always end in a successor: where the window is still
+								// open and the truncated text is a real deliverable, the session keeps the turn
+								// and schedules nothing (session/session-maintenance.ts, "keeping truncated
+								// turn"), since neither more room nor a retry would change the answer. That text
+								// is then the only answer there is, so it stands; a finished request's report
+								// still wins over it, and a call the run never made is still no answer.
+								lastValidReportTurnText = lastReportTurnText;
+							}
 						}
 					}
 					// A yield awaiting validation suppresses the budget check for
@@ -2803,6 +2833,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
 		answersGiven: () => answersGiven,
+		lastValidReportTurnText: () => lastValidReportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -3673,6 +3704,13 @@ export interface IrcWakeTurnMonitorOptions {
 	artifactsDir?: string;
 	/** The parent session's cwd, whose secrets mask the `<id>.md` and `<id>.json` a turn rewrites. */
 	storeMaskCwd: string;
+	/**
+	 * The parent conversation that spawned the agent, read from that conversation's own session at spawn. A wake
+	 * turn counts it as an asker of the agent's report while it holds the parent's name. The spawn spec stores it,
+	 * so a revive of the same record keeps it; once the parent has left that conversation (`/new`, a switch), a
+	 * report no conversation of the turn asked for goes to the parent by IRC, marked.
+	 */
+	spawner?: OwnerConversation;
 }
 
 /** Sender + message id of one `irc:incoming` record that woke a turn. */
@@ -3684,9 +3722,32 @@ interface WakeSource {
 	 * instance only. Undefined on a record without it, or for a waker no record names.
 	 */
 	fromInstance?: string;
+	/**
+	 * Whether the bus read {@link fromInstance} from the sender's name as the message entered it, instead of the
+	 * send stamping it where it started (`IrcMessage.fromInstanceGuessed`): the relay still answers it, but it
+	 * names no owner conversation that asked.
+	 */
+	instanceGuessed?: boolean;
+	/** The sender's session id and title, as its send captured them with {@link fromInstance}. */
+	fromSession?: IrcSessionName;
 }
 
+/** The wakers of a turn, one per sender session instance: the relay answers each once ({@link wakeAsks} keeps all). */
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
+	const sources: WakeSource[] = [];
+	for (const source of wakeAsks(records, selfId)) {
+		// Two agents that held one name in turn are two wakers, each owed its own answer.
+		if (sources.some(known => known.from === source.from && known.fromInstance === source.fromInstance)) continue;
+		sources.push(source);
+	}
+	return sources;
+}
+
+/**
+ * Every record that asked a turn for an answer, in order, one per record: a sender instance's records stay apart, so
+ * an owner binding reads where each of them asked ({@link wakeSources} collapses them for the relay).
+ */
+function wakeAsks(records: AgentMessage[], selfId: string): WakeSource[] {
 	const sources: WakeSource[] = [];
 	for (const record of records) {
 		if (record.role !== "custom") continue;
@@ -3695,8 +3756,7 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		if (typeof from !== "string" || from === selfId) continue;
 		const instance = details ? Reflect.get(details, "fromInstance") : undefined;
 		const fromInstance = typeof instance === "string" ? instance : undefined;
-		// Two agents that held one name in turn are two wakers, each owed its own answer.
-		if (sources.some(source => source.from === from && source.fromInstance === fromInstance)) continue;
+		const fromSession = details ? ircSessionName(Reflect.get(details, "fromSession")) : undefined;
 		// Automated wake-turn relays are answers, not wake sources: relaying one
 		// back would ping-pong two idle peers forever. A broadcast leg is not one
 		// either: it asks no one in particular, so relaying every woken peer's
@@ -3714,9 +3774,22 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 			from,
 			messageId: typeof messageId === "string" ? messageId : undefined,
 			...(fromInstance !== undefined ? { fromInstance } : {}),
+			...(details && Reflect.get(details, "fromInstanceGuessed") === true ? { instanceGuessed: true } : {}),
+			...(fromSession ? { fromSession } : {}),
 		});
 	}
 	return sources;
+}
+
+/** A record's `fromSession` when it has the shape a send stamps ({@link IrcSessionName}), its entry included. */
+function ircSessionName(value: unknown): IrcSessionName | undefined {
+	if (!isRecord(value) || typeof value.sessionId !== "string" || !value.sessionId) return undefined;
+	return {
+		sessionId: value.sessionId,
+		...(typeof value.title === "string" && value.title ? { title: value.title } : {}),
+		...(typeof value.entryId === "string" && value.entryId ? { entryId: value.entryId } : {}),
+		...(value.beforeFirstEntry === true && !value.entryId ? { beforeFirstEntry: true as const } : {}),
+	};
 }
 
 /**
@@ -3732,8 +3805,11 @@ async function relayWakeTurnOutput(args: {
 	id: string;
 	records: AgentMessage[];
 	turnStartTime: number;
-	/** Whether a run of this turn sent `peer` a message (to its session instance `toInstance`, when given). */
-	sentTo: (peer: string, toInstance?: string) => boolean;
+	/**
+	 * What this turn's own runs sent `peer`, and queued for it still in delivery, to its session instance
+	 * `toInstance` when given, read in one step ({@link IrcBusReads.repliesSince}).
+	 */
+	repliesTo: (peer: string, toInstance?: string) => TurnReplies;
 	yielded: boolean;
 	result: SingleResult | undefined;
 	turnText: string;
@@ -3743,20 +3819,29 @@ async function relayWakeTurnOutput(args: {
 	aborted: boolean;
 	/** Reason text for an aborted turn, from {@link SubagentRunMonitor.resolveAbortReasonText}. */
 	abortReason: string | undefined;
+	/**
+	 * The route stop the turn's own last run ended with, when that stop is the turn's outcome: each relay carries it
+	 * as {@link IrcMessage.routeStop}, the stop typed apart from the reply text.
+	 */
+	routeStop: string | undefined;
 	/** A {@link finalizeRunResult} throw, so the waiter is notified instead of stranded. */
 	finalizeError: unknown;
-	/** Waker already receiving this turn's outcome as an async job delivery. */
-	jobOwnerId: string | undefined;
+	/**
+	 * The owner, when this turn's report reaches it on the owner's own route (its wake job, or the marked report
+	 * by IRC): its records are answered there, not relayed.
+	 */
+	ownerReportedId: string | undefined;
 	/** Session-instance id of the woken session, read when its turn started: the relay's sender. */
 	fromInstance: string | undefined;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
-	const bus = IrcBus.global();
+	const bus = ircBusReads();
+	const sendToWaker = wakeRelaySender();
 	const sources = wakeSources(args.records, args.id);
 	if (sources.length === 0) return;
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
-		if (source.from === args.jobOwnerId) continue;
+		if (source.from === args.ownerReportedId) continue;
 		// The relay answers the session instance the waker's message came from. A record that does not say which
 		// one names nobody for sure: nothing is sent.
 		if (source.fromInstance === undefined) {
@@ -3766,48 +3851,121 @@ async function relayWakeTurnOutput(args: {
 			});
 			continue;
 		}
-		// Only a message of this turn's runs to the waker's own instance answered it: one to a later holder of its
-		// name did not.
-		const alreadyMessaged = args.sentTo(source.from, source.fromInstance);
-		if (alreadyMessaged && !failed) continue;
+		// Every reply this agent queued for the waker goes out before the relay, whatever run queued it: one sender's
+		// messages to one recipient keep their order. Read before the snapshot: a reply that leaves the queue between
+		// the two reads is in the snapshot's `sent`, never in neither.
 		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
+		// Only a message of this turn's runs to the waker's own instance answered it: one to a later holder of its
+		// name did not. Sent and queued are read together, so a reply delivered between them is not lost from both.
+		// Whether a queued reply is this turn's answer is the snapshot's `queued`: a reply another drive queued is
+		// that drive's, and "unchecked" means it could not be checked.
+		const replies = args.repliesTo(source.from, source.fromInstance);
+		if (replies.sent && !failed) continue;
+		// Only a failed relay says a message is still queued, as before; that it could not be checked is said either way.
+		const messagePending = replies.queued === "unchecked" ? "unchecked" : failed && replies.queued;
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged: replies.sent, messagePending });
 		if (!body) continue;
-		const send = async (sequence?: number): Promise<void> => {
-			const receipt = await bus.send({
+		/** One delivery of the relay; `sequence` is its reservation when it waited for this agent's queued replies. */
+		const deliver = (sequence?: number): Promise<IrcDeliveryReceipt> =>
+			sendToWaker({
 				from: args.id,
 				to: source.from,
 				body,
 				replyTo: source.messageId,
 				wakeRelay: true,
+				...(args.routeStop !== undefined ? { routeStop: args.routeStop } : {}),
 				sequence,
 				...(args.fromInstance !== undefined ? { fromInstance: args.fromInstance } : {}),
 				...(source.fromInstance !== undefined ? { toInstance: source.fromInstance } : {}),
 			});
-			if (receipt.outcome === "failed") {
-				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		// A waker that was changing conversation (`/new`, a switch, a branch) refused the relay and the bus kept nothing.
+		// It goes again once that change ends, as an owner report does, but only while the waker is still the
+		// conversation that asked: a change that committed left a conversation this relay does not answer.
+		const resend = async (first: IrcDeliveryReceipt, sequence?: number): Promise<void> => {
+			let receipt = first;
+			for (let resends = 0; receipt.outcome === "failed"; resends++) {
+				if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
+					logger.warn("IRC wake-turn relay failed", {
+						from: args.id,
+						to: source.from,
+						error: receipt.error,
+						resends,
+					});
+					return;
+				}
+				await admissionOf(receipt.to);
+				if (refInstanceId(AgentRegistry.global().get(receipt.to)) !== source.fromInstance) {
+					logger.debug("IRC wake-turn relay not sent again: the waker left the conversation that asked", {
+						from: args.id,
+						to: source.from,
+					});
+					return;
+				}
+				receipt = await deliver(sequence);
 			}
 		};
-		if (failed || pending.length === 0) {
-			await send();
+		// The relay goes at once only when nothing this agent sent the waker is still queued, by either read.
+		if (failed || (pending.length === 0 && replies.queued !== true)) {
+			const receipt = await deliver();
+			// Sent again apart from this loop: the next waker's relay does not wait for this waker's change to end.
+			if (receipt.outcome === "failed") {
+				args.deferReply(
+					resend(receipt).catch(error => {
+						logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+					}),
+				);
+			}
 			continue;
 		}
-		const fallback = Promise.all(pending)
-			.then(async () => {
-				if (!args.sentTo(source.from, source.fromInstance)) await send(sequence);
-			})
-			.catch(error => {
-				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
-			});
+		// Set below, before the fallback reads it: its first step awaits.
+		const order: { sequence?: number } = {};
+		const fallback = (async () => {
+			let waits = pending;
+			for (;;) {
+				await Promise.all(waits);
+				const now = args.repliesTo(source.from, source.fromInstance);
+				if (now.sent) return;
+				// A reply of this turn queued after the first read: wait for it too, then ask again.
+				if (now.queued !== true) break;
+				waits = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
+				if (waits.length === 0) break;
+			}
+			await resend(await deliver(order.sequence), order.sequence);
+		})().catch(error => {
+			logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+		});
 		// Keep reply waits open between the explicit send settling and the fallback's receipt.
-		const sequence = bus.trackQueuedSend(args.id, [source.from], fallback, { wakeRelay: true });
+		order.sequence = bus.trackQueuedSend(args.id, [source.from], fallback, { wakeRelay: true });
 		args.deferReply(fallback);
 	}
+}
+
+/**
+ * What a wake turn's own runs sent a peer, and queued for it still in delivery ({@link IrcBusReads.repliesSince}).
+ * `"unchecked"`: the queue could not be read (a main thread older than this worker); a queued reply then counts as
+ * no answer, and what the waker is told says it could not be checked.
+ */
+interface TurnReplies {
+	sent: boolean;
+	queued: boolean | "unchecked";
 }
 
 /** Whether a wake turn died on an error, a cancellation, or a finalization throw instead of completing. */
 function wakeTurnFailed(outcome: { error: string | undefined; aborted: boolean; finalizeError: unknown }): boolean {
 	return outcome.error !== undefined || outcome.aborted || outcome.finalizeError !== undefined;
+}
+
+/** The distinct, non-empty reasons, one per line. */
+function joinReasons(reasons: ReadonlyArray<string | undefined>): string {
+	return [
+		...new Set(reasons.filter((reason): reason is string => reason !== undefined && reason.trim().length > 0)),
+	].join("\n");
+}
+
+/** `text` closed as a sentence: a reason that already ends one (a route stop's does) gets no second period. */
+function asSentence(text: string): string {
+	const trimmed = text.trimEnd();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
 /**
@@ -3835,7 +3993,8 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
-	messagePending?: boolean;
+	/** Whether a message from this turn is still queued; `"unchecked"`: that could not be checked. */
+	messagePending?: boolean | "unchecked";
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -3846,7 +4005,7 @@ export function buildWakeRelayBody(args: {
 			: undefined;
 
 	const headline = args.error
-		? `Wake turn failed: ${args.error}.`
+		? `Wake turn failed: ${asSentence(args.error)}`
 		: args.aborted
 			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${args.abortReason.trim()}` : ""}.`
 			: undefined;
@@ -3854,11 +4013,15 @@ export function buildWakeRelayBody(args: {
 		if (summary) {
 			return `${headline} A result was recorded before the turn ended:\n\n${summary}\n\n${transcript}`;
 		}
-		const context = args.messagePending
-			? "A message from this turn is still queued."
-			: args.alreadyMessaged
-				? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
-				: "No answer was produced.";
+		const unchecked = args.messagePending === "unchecked";
+		const context =
+			args.messagePending === true
+				? "A message from this turn is still queued."
+				: `${
+						args.alreadyMessaged
+							? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
+							: "No answer was produced."
+					}${unchecked ? " Whether a message from this turn is still queued could not be checked." : ""}`;
 		return `${headline} ${context} ${transcript}`;
 	}
 
@@ -3870,11 +4033,14 @@ export function buildWakeRelayBody(args: {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
 	}
-	if (args.messagePending) {
+	if (args.messagePending === true) {
 		return `Wake turn completed; ${args.id} queued a message during this turn. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
+	}
+	if (args.messagePending === "unchecked") {
+		return `Wake turn produced no output, and whether ${args.id} queued a message during this turn could not be checked. ${transcript}`;
 	}
 	return `Wake turn produced no output. ${transcript}`;
 }
@@ -3938,42 +4104,178 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
-		// The parent receives this turn's outcome through an owner-routed job:
-		// ordinary async-result delivery, and what its `wait` blocks on. A
-		// parent wake owns the whole turn; a mid-turn parent request owns it only
-		// after its steer is consumed. Otherwise only an accepted yield registers
-		// a job, before the ref goes idle.
-		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		// The owner conversation this turn answers: the one the owner's name holds as the wake starts. In a batch
-		// that also holds records from a conversation the owner has left, the record of this one decides.
-		const ownerInstance = ownerId ? refInstanceId(AgentRegistry.global().get(ownerId)) : undefined;
+		// The owner gets this turn's report when its message woke the turn, its mid-turn request was consumed, the
+		// turn yielded, or a message result was written (`ownerDue` below). The report goes to the owner
+		// conversation that asked for it, bound by session instance, through an owner-routed job: ordinary
+		// async-result delivery, and what its `wait` blocks on. A parent wake owns the whole turn; a mid-turn parent
+		// request owns it only after its steer is consumed; otherwise only an accepted yield registers a job, before
+		// the ref goes idle. When two conversations of the owner asked, the report is for the one that holds the
+		// owner's name as the turn settles: a later asker's consumed steer rebinds the job to it. When the
+		// conversation that holds the owner's name did not ask, no job is registered and the report goes to the
+		// owner's name by IRC, marked as one whose conversation could not be confirmed.
+		const registry = AgentRegistry.global();
+		const ownerId = registry.get(id)?.parentId;
+		// The owner conversations that asked for this turn's report, by session instance, and every ask of each, oldest
+		// first, captured where it was made: the spawn of the agent, each message that woke the turn, and each steer
+		// that joined it. A conversation keeps all of its asks: a leaf move back past one leaves the others it holds.
+		// A message or a steer that named no conversation adds none, nor does an instance the bus read from the
+		// owner's name as the message entered it (`instanceGuessed`): that is whoever held the name then.
+		const askers = new Map<string, OwnerConversation[]>();
+		const addAsk = (ask: OwnerConversation): void => {
+			const asks = askers.get(ask.instanceId);
+			if (asks) asks.push(ask);
+			else askers.set(ask.instanceId, [ask]);
+		};
+		if (options.spawner) addAsk(options.spawner);
 		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
-		const ownerSource = ownerSources.find(source => source.fromInstance === ownerInstance) ?? ownerSources[0];
-		const ownerWoken = ownerSource !== undefined;
+		const namedAsker = (source: WakeSource | undefined): string | undefined =>
+			source?.instanceGuessed ? undefined : source?.fromInstance;
+		// Every ask of the owner's records, also two of one conversation that the relay answers once: each names where
+		// in that conversation it asked, and an ask whose entry was not read exempts none of them.
+		for (const source of wakeAsks(records, id)) {
+			const instance = source.from === ownerId ? namedAsker(source) : undefined;
+			if (instance !== undefined) addAsk({ instanceId: instance, ...source.fromSession });
+		}
+		const ownerWoken = ownerSources.length > 0;
+		// Whether the branch of the conversation `instanceId` names still holds each entry its asks were made at, read
+		// as the turn settles from that conversation's session when it is homed on another thread: its handle answers
+		// only by a call there (`readHoldsEntry`). A session homed on this thread is read at once ({@link newestHeldAsk}).
+		let askHolds: { instanceId: string; held: ReadonlyMap<string, boolean> } | undefined;
+		const readAskHolds = (): Promise<typeof askHolds> | undefined => {
+			const holder = ownerId === undefined ? undefined : registry.get(ownerId);
+			const instanceId = refInstanceId(holder);
+			const session = holder?.session;
+			const asks = instanceId === undefined ? undefined : askers.get(instanceId);
+			if (instanceId === undefined || !asks || !session?.readHoldsEntry || session.holdsEntry) return undefined;
+			const readHoldsEntry = session.readHoldsEntry.bind(session);
+			const held = new Map<string, boolean>();
+			const entries = new Set(asks.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
+			const reads = [...entries].map(async entryId => {
+				try {
+					held.set(entryId, await readHoldsEntry(entryId));
+				} catch (error) {
+					// Not read: the ask counts as held, as an entry the session cannot place does.
+					logger.warn("IRC wake-turn owner branch read failed", {
+						id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			});
+			return Promise.all(reads).then(() => ({ instanceId, held }));
+		};
+		// The newest ask of the conversation `instanceId` names that its branch still holds, read from `session`, which
+		// runs it: the ask a report for that conversation answers. An ask that named no entry, and an entry the session
+		// cannot place or whose read failed, count as held. None when the leaf moved back past every ask of that
+		// conversation: only then does it count as moved back past the turn that asked.
+		const newestHeldAsk = (
+			instanceId: string,
+			session: AgentSessionHandle | null | undefined,
+		): OwnerConversation | undefined => {
+			const read = askHolds?.instanceId === instanceId ? askHolds.held : undefined;
+			return askers
+				.get(instanceId)
+				?.findLast(
+					({ entryId }) =>
+						entryId === undefined || (read?.get(entryId) ?? session?.holdsEntry?.(entryId)) !== false,
+				);
+		};
+		// The latest owner request of the turn, which a marked report answers and names: its record's message,
+		// then a consumed steer. Without one, the report no owner message asked for is the spawning conversation's.
+		const lastOwnerSource = ownerSources.at(-1);
+		const lastAsker = namedAsker(lastOwnerSource);
+		let ownerRequest: { conversation: OwnerConversation | undefined; messageId?: string } | undefined =
+			lastOwnerSource && {
+				conversation: lastAsker === undefined ? undefined : askers.get(lastAsker)?.at(-1),
+				messageId: lastOwnerSource.messageId,
+			};
+		/**
+		 * The conversation a report that cannot reach the one it is for names: at the newest of its asks still on its
+		 * branch while it holds the owner's name, else at its newest ask.
+		 */
+		const reportedConversation = (): OwnerConversation | undefined => {
+			const asked = ownerRequest ? ownerRequest.conversation : options.spawner;
+			const holder = asked === undefined || ownerId === undefined ? undefined : registry.get(ownerId);
+			const held =
+				asked && refInstanceId(holder) === asked.instanceId
+					? newestHeldAsk(asked.instanceId, holder?.session)
+					: undefined;
+			return held ?? asked;
+		};
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
-		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
-		// The owner conversation a parent steer consumed mid-turn came from (captured at its send): set before the
-		// steer registers the job.
-		let steerInstance: string | undefined;
+		let wakeJob:
+			| {
+					ownerId: string;
+					ownerInstanceId: string;
+					/** The entry the bound conversation asked at ({@link OwnerConversation.entryId}), when named. */
+					entryId: string | undefined;
+					/** Every entry it asked at when more than one ({@link OwnerConversation.askedAt}), one per line. */
+					askedAt: string;
+					/** The job's registration, which a rebind names; unset when the manager did not read it back. */
+					ref: AsyncJobRegistrationRef | undefined;
+					outcome: PromiseWithResolvers<AsyncJobRunResult>;
+			  }
+			| undefined;
+		// The binding a report of this turn takes now, or none. A report goes to the conversation that holds the
+		// owner's name only when that conversation asked (it is among `askers`), bound to its instance, never to
+		// whichever holds the name when the result is delivered. An owner name no record holds has no conversation
+		// to receive a wrong result: its job is bound to none ({@link NO_OWNER_CONVERSATION}), so a session that
+		// takes the name later never takes it as its own.
+		const ownerBinding = (): { ownerInstanceId: string; ownerConversation?: OwnerConversation } | undefined => {
+			if (!ownerId) return undefined;
+			const holder = registry.get(ownerId);
+			if (!holder) {
+				const ownerConversation = reportedConversation();
+				return { ownerInstanceId: NO_OWNER_CONVERSATION, ...(ownerConversation ? { ownerConversation } : {}) };
+			}
+			// The report answers the newest ask of the conversation that holds the name still on its branch. A leaf move
+			// to before the message that started an asking turn leaves that ask; one back past every ask removes the
+			// asker, and the report is not its own. (A session homed on another thread is read as the turn settles, and
+			// its delivery sink checks the bound ask where it runs.)
+			const current = refInstanceId(holder);
+			const asker = current === undefined ? undefined : newestHeldAsk(current, holder.session);
+			if (current === undefined || !asker) return undefined;
+			// Every entry that conversation asked at, when it asked from more than one: the job stays its while its
+			// branch holds any of them (`holdsAnAsk`), so a leaf move after the turn settled that leaves the newest ask
+			// but keeps an older one does not take the report from it. An ask made at the root, before any entry of its
+			// branch (`beforeFirstEntry`: a new session, or a leaf reset to the root), is on every branch of its
+			// conversation: with one, the job stays that conversation's wherever its leaf moves, so the binding names no
+			// entry at all (neither `entryId` nor `askedAt`), and `holdsAnAsk` holds. An ask that names no entry for
+			// another reason (its leaf was not read) says nowhere it was made: it exempts no other ask, and the binding
+			// names the entries of the asks that named one.
+			const own = askers.get(current) ?? [];
+			const askedFromTheStart = own.some(ask => ask.beforeFirstEntry === true);
+			const entries = [...new Set(own.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])))];
+			const asks = !askedFromTheStart && entries.length > 1 ? { askedAt: entries } : {};
+			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
+			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made. An asker
+			// whose entry was not read is bound at the newest entry an ask of its conversation named.
+			const { entryId: askedEntry, beforeFirstEntry: _start, ...asked } = asker;
+			const boundEntry = askedFromTheStart ? undefined : (askedEntry ?? entries.at(-1));
+			const entry = boundEntry === undefined ? {} : { entryId: boundEntry };
+			const start = askedFromTheStart ? { beforeFirstEntry: true as const } : {};
+			if (asker.sessionId) {
+				return { ownerInstanceId: current, ownerConversation: { ...asked, ...entry, ...asks, ...start } };
+			}
+			const {
+				entryId: _now,
+				beforeFirstEntry: _nowStart,
+				...named
+			} = conversationOf(holder.session, current) ?? asker;
+			return { ownerInstanceId: current, ownerConversation: { ...named, ...entry, ...asks, ...start } };
+		};
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
-			if (!ownerId || !manager) return;
-			// The job's result goes to the owner conversation it is for, bound by instance: the one whose message
-			// woke the turn or whose steer joined it, or the owner as the job registers (an accepted yield nobody
-			// asked for). When the owner's name no longer holds the one that asked, no job is registered and the
-			// answer goes by IRC to the instance that asked, which refuses it.
-			const asked = ownerSource?.fromInstance ?? steerInstance;
-			const current = refInstanceId(AgentRegistry.global().get(ownerId));
-			if (asked !== undefined && asked !== current) return;
-			const ownerInstanceId = asked ?? current;
+			const binding = ownerBinding();
+			if (!ownerId || !manager || !binding) return;
+			const { ownerInstanceId, ownerConversation } = binding;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
-				manager.register(
+				const jobId = manager.register(
 					"task",
 					id,
 					({ signal, reportProgress }) => {
@@ -3988,7 +4290,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						agentId: id,
 						ownerId,
-						...(ownerInstanceId !== undefined ? { ownerInstanceId } : {}),
+						ownerInstanceId,
+						...(ownerConversation ? { ownerConversation } : {}),
 						widgetInputs: createTaskWidgetInputs({
 							manager,
 							agentId: id,
@@ -3997,9 +4300,53 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, outcome };
+				const registration = manager.getJob(jobId)?.registration;
+				wakeJob = {
+					ownerId,
+					ownerInstanceId,
+					entryId: ownerConversation?.entryId,
+					askedAt: ownerConversation?.askedAt?.join("\n") ?? "",
+					ref: registration === undefined ? undefined : { id: jobId, registration },
+					outcome,
+				};
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
+					id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		};
+		// A job bound before another asker took the owner's name goes to that asker, which holds the name now
+		// (`ownerBinding` binds only a conversation that asked): the report is for the asker that holds the name when
+		// the turn settles. So does one bound before the same conversation asked again from another entry: the
+		// report answers the newest ask still on that conversation's branch, so a job bound to an ask the leaf then
+		// moved back past goes, as the turn settles, to an older ask the branch still holds. Its row and its queued
+		// deliveries are rebound where the manager keeps them (on main for a worker), so the conversation bound before,
+		// or none, never takes it. With no asker under the name, the job keeps its binding: a conversation that asked
+		// is never unbound for one that did not.
+		const rebindWakeJob = (): void => {
+			const manager = session.asyncJobManager;
+			if (!wakeJob?.ref || !manager) return;
+			const binding = ownerBinding();
+			if (!binding || binding.ownerInstanceId === NO_OWNER_CONVERSATION) return;
+			const entryId = binding.ownerConversation?.entryId;
+			const askedAt = binding.ownerConversation?.askedAt?.join("\n") ?? "";
+			if (
+				binding.ownerInstanceId === wakeJob.ownerInstanceId &&
+				entryId === wakeJob.entryId &&
+				askedAt === wakeJob.askedAt
+			) {
+				return;
+			}
+			try {
+				const rebound = manager.rebindOwnerConversation(wakeJob.ref, binding);
+				if (rebound) {
+					wakeJob.ownerInstanceId = binding.ownerInstanceId;
+					wakeJob.entryId = entryId;
+					wakeJob.askedAt = askedAt;
+				}
+			} catch (error) {
+				logger.warn("IRC wake-turn job rebind failed", {
 					id,
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -4058,8 +4405,17 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// parent the owner of that drive's answer, never of this turn's reply.
 			if (!isOwnRunEvent(eventOrderOf(event), turn?.ownsRun)) return;
 			ownerPrompted = true;
-			steerInstance = session.parentIrcSteerInstance(event.message);
-			registerWakeJob();
+			// The steer's conversation, as its send captured it, asked for this turn's report.
+			const instance = session.parentIrcSteerInstance(event.message);
+			const conversation =
+				instance === undefined
+					? undefined
+					: { instanceId: instance, ...session.parentIrcSteerSession?.(event.message) };
+			if (conversation) addAsk(conversation);
+			ownerRequest = { conversation };
+			// A job bound before this steer goes to the steering conversation when it holds the owner's name.
+			if (wakeJob) rebindWakeJob();
+			else registerWakeJob();
 		});
 		// A focused-session user prompt is the operator driving this agent (#14428):
 		// like a parent follow-up, its message-result reply is the agent's new result.
@@ -4071,14 +4427,34 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// before then, and the bus forgets a parked agent's marks: without the
 		// hold the relay sends a waker the answer it already has, and revives it
 		// when it is parked.
-		const bus = IrcBus.global();
+		const bus = ircBusReads();
 		const releaseSentMarks = bus.holdSentMarks(id);
-		// A send of one of this turn's runs, and, with `toInstance`, to that session instance of `peer` only.
-		const sentTo = (peer: string, toInstance?: string): boolean =>
-			bus
-				.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance)
-				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
-		return async turnError => {
+		// What this turn's own runs sent `peer`, and queued for it still in delivery, with `toInstance` to that
+		// session instance of `peer` only: one read of the bus (`repliesSince`), so a reply delivered while the
+		// turn's end is processed counts once, as sent or as queued, and never falls between two reads. `queued`
+		// is "unchecked" when the queue could not be read: a main thread older than this worker serves no such
+		// read, and then only the sent half is asked, as that main can answer it; a queued reply counts as no answer.
+		const repliesTo = (peer: string, toInstance?: string): TurnReplies => {
+			const own = (run: number): boolean => isOwnRunEvent({ run }, turn?.ownsRun);
+			try {
+				const runs = bus.repliesSince(id, peer, turnStartTime, session.instanceKey, toInstance);
+				return { sent: runs.sent.some(own), queued: runs.queued.some(own) };
+			} catch (error) {
+				logger.warn("IRC reply query unavailable; queued replies of the wake turn cannot be checked", {
+					id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				try {
+					return {
+						sent: bus.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance).some(own),
+						queued: "unchecked",
+					};
+				} catch {
+					return { sent: false, queued: "unchecked" };
+				}
+			}
+		};
+		return async (turnError, end) => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			// The wake turn is this run, and its drive has ended, whatever the
@@ -4088,13 +4464,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			// The wake turn's own reply, from the monitor attached to it: a reply an earlier drive or
-			// an earlier wake left in the transcript is not this turn's answer and not its failure.
+			// an earlier wake left in the transcript is not this turn's answer and not its failure. The
+			// monitor reads every run of the turn's own recovery, so a retry that never reached a
+			// provider leaves the failed reply before it standing, alongside the route stop.
 			const lastAssistant = turnMonitor.lastOwnReply();
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
-			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+			// A stop, not a limit: the agent's user, an abort or the parent stopped the turn,
+			// or its recovery before the next request.
+			const cancelled =
+				!yielded &&
+				!runtimeLimitExceeded &&
+				!budgetExceeded &&
+				(end?.cancelled !== undefined || lastAssistant?.stopReason === "aborted");
+			const aborted = runtimeLimitExceeded || budgetExceeded || cancelled;
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
@@ -4110,22 +4494,32 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					? wakeFailure.reason
 					: undefined;
 			const attributedWake =
-				lastAssistant?.stopReason === "error"
+				!cancelled && lastAssistant?.stopReason === "error"
 					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
-			const providerError =
-				attributedWake === undefined ? undefined : wakeReason ? `${attributedWake}\n${wakeReason}` : attributedWake;
-			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			// A route stop fails the turn on its own. The other refusals say why the
+			// turn's recovery went no further, so they only add to a failure. Each reason is
+			// one line, given once: the session's retry reason can repeat the route stop or a refusal.
+			// The stop is the one the turn's own last run ended with, as the session recorded it for that run
+			// (`end`). `session.lastRouteStop` is the session's: a drive before the wake, or one that took the
+			// session during this turn's settle, can have left it there.
+			const routeStop = !aborted && !yielded ? end?.routeStop : undefined;
+			const refusals = !aborted && !yielded ? (end?.refusals ?? []) : [];
+			const providerReasons = attributedWake === undefined ? [] : [attributedWake, wakeReason];
+			const failure =
+				providerReasons.length > 0 || routeStop
+					? joinReasons([...providerReasons, routeStop, ...refusals])
+					: undefined;
+			const thrown = !aborted && failure === undefined && !yielded ? turnError : undefined;
 			const error =
-				providerError ??
+				failure ??
 				(thrown instanceof Error
 					? thrown.stack || thrown.message
 					: thrown === undefined
 						? undefined
 						: String(thrown));
 			const errorForPeer =
-				providerError ??
-				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
+				failure ?? (thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
 			turnMonitor.finish();
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
@@ -4133,20 +4527,29 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// even when the run-state mirror never delivers `idle`.
 				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
 			}
-			// Read the final report turn before finalization. Like a first run's
-			// message result, the answer is the final report turn; the session's
-			// last assistant text stands in only when the monitor saw no assistant
-			// message, never for narration it set aside. Peers get it verbatim; a
-			// parent-owned structured wake finalizes it, so its protocol warning
-			// reaches the parent's task job without changing peer conversation.
+			// The monitor's report of the last request that finished: not narration it discarded
+			// before a tool call, and not what a request an error or an abort cut off left behind,
+			// whether that was partial text or a tool call the run never made. An earlier report
+			// stands when a later run of the turn writes nothing. A turn that ended on a route stop
+			// sent no request after the stop and takes no salvaged text: what the session's last reply
+			// holds then can be the result of a run before the turn, and the turn's outcome is the stop.
+			const report = turnMonitor.lastValidReportTurnText();
 			const turnText =
-				turnMonitor.lastReportTurnText() ??
-				(turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ??
+				report ??
+				(routeStop !== undefined || turnMonitor.sawAssistantMessage()
+					? undefined
+					: turnMonitor.lastAssistantSalvageText()) ??
 				"";
 			// The parent owns this turn when its message woke the agent or its
 			// queued steer entered the turn a peer started.
 			const parentStructuredWake = (ownerWoken || ownerPrompted) && options.structured !== false;
-			const abortReason = aborted ? turnMonitor.resolveAbortReasonText() : undefined;
+			const abortReason = aborted
+				? ((turnMonitor.hasExplicitAbortReason()
+						? undefined
+						: (end?.cancelled ??
+							(lastAssistant?.stopReason === "aborted" ? errorDisplayText(lastAssistant) : undefined))) ??
+					turnMonitor.resolveAbortReasonText())
+				: undefined;
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
 			try {
@@ -4170,7 +4573,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
 					missingYield: parentStructuredWake ? "wake" : undefined,
-					rawOutput: options.structured !== false ? turnText : undefined,
+					rawOutput: turnText,
 					artifactsDir: options.artifactsDir,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
@@ -4193,46 +4596,83 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					error: caught instanceof Error ? caught.message : String(caught),
 				});
 			} finally {
-				// A focused-user result can complete without a registered wake job;
-				// enqueue its delivery without reserving an execution slot.
+				// A focused-user or parent prompt answered as a message result: the agent's new result.
 				const messageResult =
 					(userPrompted || ownerPrompted) && options.structured === false && result?.outputPath !== undefined;
-				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
-					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-					try {
-						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
-					} catch (error) {
-						logger.warn("User-resumed subagent result delivery failed", {
-							id,
-							error: error instanceof Error ? error.message : String(error),
-						});
-					}
-				}
-				// Once registered, the wake job carries this turn's outcome to the
-				// parent whatever it is: the yield result, the failure that
-				// superseded it, or a structured parent wake's finalized
-				// missing-yield warning. `agentOutputPublished` tells the
-				// delivery whether this turn wrote `<id>.md`: a turn that neither
-				// yielded nor produced a message result leaves the previous turn's
-				// output there, which `agent://<id>` must not be offered for.
+				// The owner is due this turn's report when its message woke the turn, its steer joined it, the turn
+				// yielded, or a message result was written; it gets it on its own route when the session has the
+				// owner-routed job manager: by the turn's wake job, or by one marked IRC message.
+				const ownerManager = session.asyncJobManager;
+				const ownerDue =
+					ownerId !== undefined &&
+					ownerManager !== undefined &&
+					(ownerWoken || ownerPrompted || yielded || messageResult);
+				// A session homed on another thread tells which asks its branch holds by a call there: read before the
+				// report is bound below. (One on this thread is read as each binding is made.)
+				const askHoldsRead = readAskHolds();
+				if (askHoldsRead) askHolds = await askHoldsRead;
+				// A report no job carries yet takes one when the owner rule binds it now (a message result is
+				// published below instead, without reserving an execution slot).
+				if (ownerDue && !wakeJob && !messageResult) registerWakeJob();
+				// A job registered earlier goes to the asker that holds the owner's name as the turn settles, at the
+				// newest of its asks still on its branch.
+				else rebindWakeJob();
+				// `agentOutputPublished` tells the delivery whether this turn wrote `<id>.md`: a turn that neither
+				// yielded nor produced a message result leaves the previous turn's output there, which
+				// `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
-				if (wakeJob && result && (yielded || messageResult || parentStructuredWake)) {
-					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-					const structured = result.structuredOutput;
-					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-						wakeJob.outcome.reject(new AsyncJobError(text, structured));
-					} else {
-						wakeJob.outcome.resolve({
-							text,
-							agentOutputPublished: outputPublished,
-							...(structured ? { structured } : {}),
-						});
-					}
-				} else if (wakeJob && yielded) {
+				// The conversation the report is for: the wake job's, else the one whose request the turn answers.
+				const reportInstance = wakeJob?.ownerInstanceId ?? ownerRequest?.conversation?.instanceId;
+				// Whatever the outcome, the owner's report carries it: the yield result, the failure that
+				// superseded it, or a structured parent wake's finalized missing-yield warning.
+				let ownerReport:
+					| { text: string; settle: (job: PromiseWithResolvers<AsyncJobRunResult>) => void }
+					| undefined;
+				if (result && (yielded || messageResult || parentStructuredWake)) {
+					const finished = result;
+					const text = formatTaskResultSummary(finished, { totalDurationMs: finished.durationMs });
+					const structured = finished.structuredOutput;
+					// A cancellation the parent did not make still reaches it: the job settles as
+					// cancelled and delivers why. A job the parent cancelled is already settled.
+					ownerReport = {
+						text,
+						settle: job => {
+							if (finished.aborted || finished.exitCode !== 0 || finished.error !== undefined) {
+								job.reject(
+									cancelled
+										? new AsyncJobCancelledError(text, structured)
+										: new AsyncJobError(text, structured),
+								);
+							} else {
+								job.resolve({
+									text,
+									agentOutputPublished: outputPublished,
+									...(structured ? { structured } : {}),
+								});
+							}
+						},
+					};
+				} else if (yielded) {
 					const message = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
-					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
-				} else if (wakeJob) {
+					const text = `Wake turn of ${id} failed to finalize: ${message}`;
+					ownerReport = { text, settle: job => job.reject(new Error(text)) };
+				} else if (wakeJob || ownerDue) {
 					const outcome = { error: errorForPeer, aborted, finalizeError };
+					// A send of a run this turn owns, to the owner conversation the report is for: a reply another
+					// drive sent the parent, or one sent to a later holder of its name, is not this turn's answer. A
+					// report for no known conversation (the owner held none, or its request named none) is answered by
+					// no message: an unknown instance would otherwise match every conversation of the owner's name. A
+					// reply this turn queued and the bus has not delivered yet is an answer too; one that could not be
+					// checked is not.
+					const replies: TurnReplies =
+						ownerId !== undefined && reportInstance !== undefined && reportInstance !== NO_OWNER_CONVERSATION
+							? repliesTo(ownerId, reportInstance)
+							: { sent: false, queued: false };
+					const alreadyMessaged = replies.sent;
+					const messagePending = replies.queued;
+					if (!wakeTurnFailed(outcome) && !turnText.trim() && !alreadyMessaged && messagePending !== true) {
+						outcome.error = joinReasons(["The subagent returned no report", ...refusals]);
+					}
 					const text = buildWakeRelayBody({
 						...outcome,
 						id,
@@ -4240,11 +4680,56 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: sentTo(wakeJob.ownerId),
-						messagePending: IrcBus.global().pendingReplyDeliveries(id, wakeJob.ownerId, turnStartTime).length > 0,
+						alreadyMessaged,
+						messagePending,
 					});
-					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
-					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
+					ownerReport = {
+						text,
+						settle: job => {
+							if (cancelled) job.reject(new AsyncJobCancelledError(text));
+							else if (wakeTurnFailed(outcome)) job.reject(new Error(text));
+							else job.resolve({ text, agentOutputPublished: outputPublished });
+						},
+					};
+				}
+				if (wakeJob && ownerReport) {
+					ownerReport.settle(wakeJob.outcome);
+				} else if (ownerDue && ownerReport && ownerId !== undefined && ownerManager !== undefined) {
+					// No job carries the report. A message result the owner rule binds is published to that
+					// conversation; any other report goes to the owner's name by IRC, marked as one whose
+					// conversation could not be confirmed: never to another conversation as its result.
+					const binding = messageResult ? ownerBinding() : undefined;
+					let published = false;
+					if (binding) {
+						try {
+							ownerManager.publishCompleted(
+								"task",
+								id,
+								{ text: ownerReport.text },
+								{
+									id,
+									agentId: id,
+									ownerId,
+									ownerInstanceId: binding.ownerInstanceId,
+									...(binding.ownerConversation ? { ownerConversation: binding.ownerConversation } : {}),
+								},
+							);
+							published = true;
+						} catch (error) {
+							logger.warn("User-resumed subagent result delivery failed", {
+								id,
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}
+					}
+					if (!published) {
+						const conversation = reportedConversation();
+						await sendUnconfirmedOwnerReport(id, ownerId, ownerReport.text, {
+							...(conversation ? { conversation } : {}),
+							...(ownerRequest?.messageId !== undefined ? { replyTo: ownerRequest.messageId } : {}),
+							...(wokenInstance !== undefined ? { fromInstance: wokenInstance } : {}),
+						});
+					}
 				}
 				const deferredReplies: Promise<void>[] = [];
 				// Unconditional: a failed, cancelled, empty, or even un-finalized
@@ -4255,15 +4740,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						records,
 						turnStartTime,
-						sentTo,
+						repliesTo,
 						yielded,
 						result,
 						turnText,
 						error: errorForPeer,
 						aborted,
 						abortReason,
+						routeStop,
 						finalizeError,
-						jobOwnerId: wakeJob?.ownerId,
+						ownerReportedId: wakeJob || ownerDue ? ownerId : undefined,
 						fromInstance: wokenInstance,
 						deferReply: reply => {
 							deferredReplies.push(reply);
@@ -5121,6 +5607,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		artifactsDir: options.artifactsDir,
 		sessionFile: subtaskSessionFile,
 		storeMaskCwd,
+		...(options.spawner ? { spawner: options.spawner } : {}),
 	};
 
 	/**

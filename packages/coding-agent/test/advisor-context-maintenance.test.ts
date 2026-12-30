@@ -448,9 +448,10 @@ describe("AgentSession advisor context maintenance", () => {
 			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
 			streamFn: primaryMock.stream,
 		});
+		const sessionManager = SessionManager.inMemory();
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings,
 			modelRegistry,
 			advisorTools: [],
@@ -477,7 +478,7 @@ describe("AgentSession advisor context maintenance", () => {
 		const prompt = session.prompt("small current update");
 		await compactionStarted.promise;
 		const failure = new Error("new session failed");
-		vi.spyOn(session.sessionManager, "newSession").mockRejectedValue(failure);
+		vi.spyOn(sessionManager, "newSession").mockRejectedValue(failure);
 		const transition = session.newSession();
 		try {
 			await expect(transition).rejects.toThrow(failure);

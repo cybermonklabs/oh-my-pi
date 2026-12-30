@@ -19,6 +19,7 @@ import { cfgRetryFallbackChains, cfgRetryModelFallback } from "@oh-my-pi/pi-codi
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 const definition = {
 	name: "Fixture",
@@ -76,10 +77,10 @@ describe("TurnRecovery.routeCandidates cache", () => {
 			getContextUsage: () => undefined,
 			configWarnings: [],
 		} as unknown as TurnRecoveryHost;
-		const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+		const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager);
 		/** What a walk with no cache answers now. */
 		const fresh = () =>
-			new TurnRecovery(host, { deferFallbackChainValidation: true }).routeCandidates(requested).map(c => c.spelling);
+			new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager).routeCandidates(requested).map(c => c.spelling);
 		return { settings, registry, authStorage, requested, router, recovery, fresh };
 	}
 

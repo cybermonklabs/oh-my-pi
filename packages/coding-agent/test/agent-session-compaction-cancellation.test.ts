@@ -400,7 +400,8 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 				if (mutation === "branch") {
 					const first = session.sessionManager.getBranch()[0];
 					if (!first) throw new Error("Expected seeded history");
-					session.sessionManager.branch(first.id);
+					// createSession does not return its manager. The session's manager is the same object, so the cast reaches its writers.
+					(session.sessionManager as SessionManager).branch(first.id);
 				} else {
 					cfgCompactionExperimentalContextManagement.override(session.settings, false);
 				}

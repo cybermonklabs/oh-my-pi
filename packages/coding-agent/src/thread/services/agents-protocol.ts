@@ -3,7 +3,14 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type {
+	IrcSend,
+	IrcWaitFilter,
+	KeptMessageFate,
+	QueuedSendOptions,
+	ReplyRuns,
+	UnansweredSend,
+} from "../../irc/bus";
 import type {
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
@@ -118,18 +125,23 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal], IrcDeliveryReceipt>;
+	/** An `onKept` fate crosses as a callback into the thread that sent. */
+	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal, onKept?: KeptMessageFate], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number, toInstance?: string], boolean>;
 	sentRunsSince: RpcMethod<
 		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
 		number[]
 	>;
-	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	unansweredSends: RpcMethod<[from: string, sinceTs: number, fromInstance?: string], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
 		number
 	>;
 	pendingReplyDeliveries: RpcMethod<[from: string, to: string, sinceTs: number], Promise<void>[]>;
+	repliesSince: RpcMethod<
+		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
+		ReplyRuns
+	>;
 	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	wait: RpcMethod<
 		[
@@ -142,6 +154,7 @@ export type IrcBusProtocol = {
 		IrcMessage | null
 	>;
 	take: RpcMethod<[agentId: string, from?: string, instanceId?: string], IrcMessage | undefined>;
+	retract: RpcMethod<[agentId: string, messageId: string], boolean>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string, toInstance?: string], void>;
 	forgetAgent: RpcMethod<[agentId: string], void>;

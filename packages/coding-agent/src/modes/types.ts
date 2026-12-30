@@ -44,7 +44,7 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 import type { RefreshSkillsOptions } from "../session/session-tools";
 import type { ShakeMode } from "../session/shake-types";
 import type { DictationTarget } from "../stt";
@@ -240,7 +240,7 @@ export interface InteractiveModeContext {
 
 	// Session access
 	session: AgentSession;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	/** The current session display name / title. */
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */

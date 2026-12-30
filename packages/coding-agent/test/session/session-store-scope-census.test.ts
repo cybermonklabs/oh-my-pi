@@ -24,7 +24,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	type SessionStorage,
@@ -122,7 +122,7 @@ function assistant(text: string) {
 }
 
 /** Append a turn to `manager` and wait until storage holds it. */
-async function writeTurn(manager: SessionManager, text: string): Promise<void> {
+async function writeTurn(manager: SessionJournalView, text: string): Promise<void> {
 	manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 	manager.appendMessage(assistant(`${text} reply`));
 	await manager.flush();

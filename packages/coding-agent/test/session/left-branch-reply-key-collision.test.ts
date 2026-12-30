@@ -215,7 +215,7 @@ describe("a reply written on the branch /tree left keeps a different reply with 
 		async (_case, heldOutside, shape) => {
 			using tempDir = TempDir.createSync("@omp-left-branch-key-outside-");
 			const session = await openA(tempDir);
-			const manager = session.sessionManager;
+			const manager = session.sessionManager as SessionManager;
 			const model = session.model;
 			if (!model) throw new Error("Expected the session's model");
 			const callId = "call_of_the_deferred_reply";
@@ -276,7 +276,7 @@ describe("a reply written on the branch /tree left keeps a different reply with 
 		async (_case, heldOutside, shape) => {
 			using tempDir = TempDir.createSync("@omp-left-branch-key-run-");
 			const session = await openA(tempDir);
-			const manager = session.sessionManager;
+			const manager = session.sessionManager as SessionManager;
 			const model = session.model;
 			if (!model) throw new Error("Expected the session's model");
 			const run: AssistantMessage = {

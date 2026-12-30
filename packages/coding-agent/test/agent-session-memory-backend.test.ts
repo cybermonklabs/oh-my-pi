@@ -350,7 +350,8 @@ describe("AgentSession memory backend lifecycle", () => {
 		const { current, complete } = await startMemoryCompletion([model]);
 		const pending = complete("Sam works at Globex.");
 		await started.promise;
-		await current.sessionManager.newSession();
+		// startMemoryCompletion does not return its manager. The session's manager is the same object, so the cast reaches its writers.
+		await (current.sessionManager as SessionManager).newSession();
 		response.resolve(memoryReply(model));
 
 		expect(await pending).toBe("Sam works at Globex.");
@@ -366,7 +367,8 @@ describe("AgentSession memory backend lifecycle", () => {
 		});
 		const { current, complete } = await startMemoryCompletion([model]);
 		const previousSessionId = current.sessionManager.getSessionId();
-		await current.sessionManager.newSession();
+		// startMemoryCompletion does not return its manager. The session's manager is the same object, so the cast reaches its writers.
+		await (current.sessionManager as SessionManager).newSession();
 		expect(current.sessionManager.getSessionId()).not.toBe(previousSessionId);
 		current.sessionManager.appendMessage({ role: "user", content: "Remember Sam's employer.", timestamp: 1 });
 		const leafBefore = current.sessionManager.getLeafId();

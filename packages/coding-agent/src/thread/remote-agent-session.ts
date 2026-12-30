@@ -160,6 +160,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		thinkingLevel: undefined,
 		sessionFile: undefined,
 		instanceId: undefined,
+		instanceChanging: false,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -563,6 +564,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.instanceId;
 	}
 
+	get instanceChanging(): boolean {
+		return this.#state.instanceChanging;
+	}
+
 	get model(): Model | undefined {
 		return this.#state.model;
 	}
@@ -899,7 +904,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined {
-		return this.#asyncJobs ? inspectAsyncJob(this.#asyncJobs, this.agentId, id) : undefined;
+		// The session's branch is on its own thread: the inspect checks the instance alone, not the asking turn.
+		return this.#asyncJobs
+			? inspectAsyncJob(this.#asyncJobs, this.agentId, id, { instanceId: this.instanceId, holdsEntry: undefined })
+			: undefined;
 	}
 
 	cancelAsyncJob(id: string): boolean {
@@ -1081,9 +1089,24 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("deliverIrcMessage", msg);
 	}
 
+	/** A session that is already gone admits nothing more: the wait is over. */
+	waitForIrcAdmission(): Promise<void> {
+		if (this.#closed !== undefined) return Promise.resolve();
+		return this.#command("waitForIrcAdmission");
+	}
+
 	waitForIrcReplies(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("waitForIrcReplies");
+	}
+
+	/**
+	 * One call to the session's thread (see `AgentSessionHandle.readHoldsEntry`). A session that is already gone
+	 * cannot place the entry, which counts as held, as `AgentSession.holdsEntry` counts one it cannot place.
+	 */
+	readHoldsEntry(entryId: string): Promise<boolean> {
+		if (this.#closed !== undefined) return Promise.resolve(true);
+		return this.#command("holdsEntry", entryId);
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {

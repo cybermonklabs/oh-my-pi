@@ -285,7 +285,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				// the active writer attached to the now-deleted path, so the next
 				// prompt would silently resurrect or corrupt the "deleted" file.
 				try {
-					await runtime.sessionManager.dropSession(sessionFile);
+					await runtime.session.dropActiveSession();
 				} catch (err) {
 					return usage(`Failed to delete session: ${errorMessage(err)}`, runtime);
 				}

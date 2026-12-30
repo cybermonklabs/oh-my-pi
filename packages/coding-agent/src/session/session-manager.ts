@@ -14212,6 +14212,38 @@ export class SessionManager {
 		parentId: string | null,
 		options?: { preserveActiveLeaf?: boolean },
 	): string {
+		return this.#appendToBranch(message, parentId, options);
+	}
+
+	/**
+	 * Append a message as a child of `parentId` and keep the current leaf: {@link appendMessageToBranch} without the
+	 * option that selects the new entry. A {@link SessionJournalView} has this method and not that one.
+	 */
+	appendMessageKeepingLeaf(
+		message:
+			| Message
+			| CustomMessage
+			| HookMessage
+			| BashExecutionMessage
+			| PythonExecutionMessage
+			| FileMentionMessage,
+		parentId: string | null,
+	): string {
+		return this.#appendToBranch(message, parentId);
+	}
+
+	/** The append of {@link appendMessageToBranch} and {@link appendMessageKeepingLeaf}. */
+	#appendToBranch(
+		message:
+			| Message
+			| CustomMessage
+			| HookMessage
+			| BashExecutionMessage
+			| PythonExecutionMessage
+			| FileMentionMessage,
+		parentId: string | null,
+		options?: { preserveActiveLeaf?: boolean },
+	): string {
 		// Before anything of the entry is recorded: the caller may append it again.
 		if (parentId !== null && !this.#index.has(parentId)) {
 			throw new SessionEntryRefusedError(`Entry ${parentId} not found`);
@@ -16341,6 +16373,41 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 	}
 	return init;
 }
+
+/**
+ * The {@link SessionManager} members that move the session's leaf, change the file it writes, or end its writes: the
+ * leaf moves, the file changes, {@link SessionManager.appendMessageToBranch} (its options can select the new entry as
+ * the leaf), {@link SessionManager.rollbackMove}, {@link SessionManager.releaseRetainedEntries} (it clears the
+ * transcript held in memory and seals the writer) and {@link SessionManager.seal} (every later write is a dropped
+ * no-op).
+ */
+export type SessionWrite =
+	| "branch"
+	| "resetLeaf"
+	| "branchWithSummary"
+	| "discardEntryDurably"
+	| "restoreState"
+	| "appendEntryCopies"
+	| "createBranchedSession"
+	| "fork"
+	| "appendMessageToBranch"
+	| "claimOpenedSession"
+	| "dropSession"
+	| "newSession"
+	| "persistCopy"
+	| "setSessionFile"
+	| "rollbackMove"
+	| "releaseRetainedEntries"
+	| "seal";
+
+/**
+ * A {@link SessionManager} without its {@link SessionWrite} members. It is a type of the same object, not a copy:
+ * code that holds it reads the session and appends to it, and cannot move the leaf, change the file, release the
+ * transcript or end the writes. A clone made through it is a view too.
+ */
+export type SessionJournalView = Omit<SessionManager, SessionWrite | "cloneCurrentSession"> & {
+	cloneCurrentSession(options?: { persist?: boolean }): SessionJournalView;
+};
 
 /**
  * If the current session was created by `/move` and contains no real

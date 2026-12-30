@@ -10,7 +10,7 @@ import { declaredTools } from "../utils/tool-declarations";
 import { type AppendOnlySystemPrompt, systemPromptDigest } from "./append-only-system-prompt";
 import { ADDITIONAL_TOOLS_MESSAGE_TYPE, type AdditionalToolsDetails, type CustomMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { promptCacheModelKey } from "./settings-stream-fn";
 
 const PREFIX_RECORD_TYPE = "openai-responses-prefix";
@@ -54,7 +54,7 @@ export class AppendOnlyResponses {
 	#records = new Map<string, number>();
 
 	constructor(
-		private readonly session: SessionManager,
+		private readonly session: SessionJournalView,
 		private readonly prompt: AppendOnlySystemPrompt,
 		private readonly normalize: (model: Model, tools: AgentTool[]) => Tool[],
 	) {}

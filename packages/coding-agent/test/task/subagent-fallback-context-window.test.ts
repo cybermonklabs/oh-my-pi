@@ -12,6 +12,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
@@ -49,14 +50,19 @@ describe("subagent context window after a model swap", () => {
 		const snapshots: AgentProgress[] = [];
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
 			let activeModel = primary;
-			const recovery = new TurnRecovery({
-				model: () => activeModel,
-				thinkingLevel: () => undefined,
-				sessionManager: { getSessionId: () => "context-window-swap" },
-				settings: Settings.isolated({}),
-				modelRegistry: {},
-				configWarnings: [],
-			} as unknown as TurnRecoveryHost);
+			const journal = { getSessionId: () => "context-window-swap" } as unknown as SessionManager;
+			const recovery = new TurnRecovery(
+				{
+					model: () => activeModel,
+					thinkingLevel: () => undefined,
+					sessionManager: journal,
+					settings: Settings.isolated({}),
+					modelRegistry: {},
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost,
+				{},
+				journal,
+			);
 			const listeners: Array<(event: { type: string; [key: string]: unknown }) => void> = [];
 			const session = {
 				...createSessionDefaults(),

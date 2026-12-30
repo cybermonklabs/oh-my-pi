@@ -27,7 +27,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveResumableSession, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { transcriptByteChunks } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	type SessionStorage,
@@ -859,7 +859,7 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 		await session.waitForIdle();
 	}
 
-	function latestCompaction(manager: SessionManager): CompactionEntry | undefined {
+	function latestCompaction(manager: SessionJournalView): CompactionEntry | undefined {
 		return manager.getBranch().findLast((entry): entry is CompactionEntry => entry.type === "compaction");
 	}
 
@@ -926,7 +926,7 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 	it(
 		'appends entry_patch records instead of rewriting for a recovered retry, a compaction stamp and shake("elide")',
 		async () => {
-			const patchRecords = (manager: SessionManager) =>
+			const patchRecords = (manager: SessionJournalView) =>
 				manager
 					.getEntries()
 					.filter(entry => entry.type === "custom" && entry.customType === ENTRY_PATCH_CUSTOM_TYPE).length;

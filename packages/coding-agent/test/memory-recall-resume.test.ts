@@ -24,7 +24,7 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -107,7 +107,7 @@ function newSession(dir: TempDir): SessionManager {
 
 /** Persists a turn as the session does: the user message, the delivered note if any, then the reply. */
 async function writeTranscript(
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	notice?: MemoryPromptPreparation["notice"],
 ): Promise<string> {
 	sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
@@ -142,7 +142,7 @@ async function writeTranscript(
 	return sessionFile;
 }
 
-function recallEntryCount(sessionManager: SessionManager): number {
+function recallEntryCount(sessionManager: SessionJournalView): number {
 	return sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "memory_recall")
 		.length;
 }
@@ -150,12 +150,13 @@ function recallEntryCount(sessionManager: SessionManager): number {
 /** A transcript whose first turn recalled `memory`, with its store and session file. */
 async function recalledTranscript(memory: string) {
 	const dir = tempDir();
-	const live = startProcess(dir, newSession(dir));
+	const sessionManager = newSession(dir);
+	const live = startProcess(dir, sessionManager);
 	const id = live.rememberScoped(memory);
 	const { block } = await firstTurn(live);
 	expect(block).toContain(clipRecallContent(memory).content);
 	const sessionFile = await writeTranscript(live.session.sessionManager);
-	return { dir, live, id, block, sessionFile };
+	return { dir, live, id, block, sessionFile, sessionManager };
 }
 
 describe("Mnemopi recall across a resume", () => {
@@ -423,11 +424,10 @@ describe("Mnemopi recall across a resume", () => {
 	});
 
 	it("recalls afresh for a branch that edits the first prompt", async () => {
-		const { dir, live, id } = await recalledTranscript("The deploy host is alpha-7.");
+		const { dir, live, id, sessionManager } = await recalledTranscript("The deploy host is alpha-7.");
 		expect(live.editScopedMemory("forget", id).status).toBe("deleted");
 		live.rememberScoped("The deploy host moved to beta-9.");
 
-		const sessionManager = live.session.sessionManager;
 		const firstPrompt = sessionManager.getEntries().find(entry => entry.type === "message");
 		if (!firstPrompt?.parentId) throw new Error("first prompt has no parent");
 		sessionManager.createBranchedSession(firstPrompt.parentId);

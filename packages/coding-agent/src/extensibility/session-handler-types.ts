@@ -4,12 +4,12 @@
  * handlers into their command contexts; this is the single source of truth.
  */
 import type { LostBashResult } from "../session/bash-runner";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 
 /** Handler for `ctx.newSession()` — creates (and optionally seeds) a session. */
 export type NewSessionHandler = (options?: {
 	parentSession?: string;
-	setup?: (sessionManager: SessionManager) => Promise<void>;
+	setup?: (sessionManager: SessionJournalView) => Promise<void>;
 }) => Promise<{ cancelled: boolean }>;
 
 /** Handler for `ctx.branch()` — branches from a transcript entry. */

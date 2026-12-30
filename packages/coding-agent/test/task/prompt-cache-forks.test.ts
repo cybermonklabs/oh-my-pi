@@ -15,7 +15,7 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TerminalLaunchRequest } from "@oh-my-pi/pi-coding-agent/subprocess/terminal-launch";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -131,7 +131,7 @@ async function fixture() {
 	};
 }
 
-async function persistedHeader(manager: SessionManager): Promise<SessionHeader> {
+async function persistedHeader(manager: SessionJournalView): Promise<SessionHeader> {
 	await manager.ensureOnDisk();
 	await manager.flush();
 	const file = manager.getSessionFile();

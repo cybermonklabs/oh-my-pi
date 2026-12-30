@@ -4,10 +4,14 @@ import { formatBytes, logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils"
 import type { AsyncJob } from "../async";
 import {
 	agentStaleNote,
-	cancelAgentRegistration,
+	callerConversation,
+	cancelSelectedAgent,
+	describeHiddenResult,
 	executeCancel,
+	NO_TARGET,
 	runningAgentsOutsideJobs,
 	runningTaskProgressSuffix,
+	selectKill,
 	settledJobIds,
 	snapshotJobs,
 } from "../async/job-control";
@@ -115,7 +119,11 @@ function textResource(
  */
 function streamsResource(url: InternalUrl, session: ToolSession, id: string, stream?: number): InternalResource {
 	const job = ownerJobs(session).find(item => item.id === id);
-	if (!job) throw new Error(`Background job not found: ${id}`);
+	// A registration a committed `/new` or switch retired is the conversation it left: the bytes its pipes still hold
+	// while it unwinds are that conversation's, never shown to the one that replaced it.
+	if (!job || session.asyncJobManager?.isRegistrationRetired(job.registration)) {
+		throw new Error(`Background job not found: ${id}`);
+	}
 	const streams = job.process?.streams;
 	if (!streams) throw new Error(`proc://${id} has no pipe streams: only bash jobs record them.`);
 	if (stream === undefined) {
@@ -225,12 +233,26 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			);
 		}
 		if (job) {
-			const snapshot = snapshotJobs(session, [job])[0];
+			// An inspect, not a delivery: the caller's conversation sees the settled result and its delivery stays as
+			// it was. Another conversation of the caller's name, or one that moved its leaf back past the turn that
+			// asked, sees the status and where the full result stays readable, never the result.
+			const inspection =
+				job.status === "running"
+					? undefined
+					: session.asyncJobManager?.inspectResult(
+							{ id: job.id, registration: job.registration },
+							callerConversation(session),
+						);
+			const payload = inspection?.visible ? inspection.payload : undefined;
+			const snapshot = snapshotJobs(session, [job], payload ? new Map([[job.id, payload]]) : undefined)[0];
 			const lines = [
 				`${job.id} [${job.type}] — ${job.status} — ${job.intent ? `${job.intent} — ` : ""}${job.label}${runningTaskProgressSuffix(snapshot, { duration: true })}`,
 			];
-			if (job.resultText) lines.push(job.resultText);
-			if (job.errorText) lines.push(`Error: ${job.errorText}`);
+			if (payload?.text) lines.push(payload.text);
+			if (payload?.error) lines.push(`Error: ${payload.error}`);
+			if (inspection?.visible === false && (inspection.reason === "moved" || inspection.reason === "left")) {
+				lines.push(describeHiddenResult(job, inspection.reason));
+			}
 			if (job.status === "running") {
 				const details = job.latestDetails;
 				if (typeof details?.output === "string") lines.push(details.output);
@@ -280,6 +302,11 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		const jobs = ownerJobs(session);
 		const exactJob = jobs.find(item => item.id === id);
 		const agentJob = exactJob ? undefined : runningJobOfAgent(jobs, id);
+		// What a kill acts on is selected now, before the broker lookup below awaits: the caller's conversation, the
+		// job under the id and the agent record under it. A `/new` meanwhile, or a job or agent that takes the id, is not
+		// what this kill named.
+		const killSelection =
+			action === "kill" ? selectKill(session, manager, [(exactJob ?? agentJob)?.id ?? id]) : undefined;
 		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
 		let service: DaemonSnapshot | undefined;
 		if (cfgLaunchEnabled.get(session.settings)) {
@@ -333,11 +360,13 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const result = await executeCancel(session, session.asyncJobManager, ownerId, [job?.id ?? id], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				...(killSelection ? { selection: killSelection } : {}),
 			});
 			return { content: result.content, details: { proc: result.details } };
 		}
 		if (agent) {
-			const outcome = await cancelAgentRegistration(session, ownerId, id);
+			// Only the agent record this kill selected as it started, never one that took the id during the broker lookup.
+			const outcome = await cancelSelectedAgent(session, ownerId, id, killSelection?.targets.get(id) ?? NO_TARGET);
 			return {
 				content: [{ type: "text", text: outcome.message }],
 				details: { proc: { op: "cancel", jobs: [], cancelled: [{ id, status: outcome.status }] } },

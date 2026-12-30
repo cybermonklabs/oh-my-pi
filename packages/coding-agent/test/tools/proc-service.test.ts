@@ -206,6 +206,46 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
+	it.each([
+		["another conversation of the owner's name", "moved to another conversation under your name"],
+		["the asking conversation after a leaf move past the asking turn", "moved its leaf back past"],
+	] as const)(
+		"shows %s a settled result's status, not the result, and leaves its delivery",
+		async (_viewer, where) => {
+			const marker = "BOUND-RESULT-5521";
+			const manager = new AsyncJobManager({});
+			const id = manager.register("bash", "bound command", async () => marker, {
+				id: "bound-job",
+				ownerId: "Main",
+				ownerInstanceId: "asking-instance",
+				ownerConversation: { instanceId: "asking-instance", entryId: "asking-entry" },
+			});
+			await manager.getJob(id)?.promise;
+			const session = toolSession(process.cwd(), manager, { launch: false });
+			const viewer =
+				where === "moved its leaf back past"
+					? { instanceId: "asking-instance", holdsEntry: (entryId: string) => entryId !== "asking-entry" }
+					: { instanceId: "replacement-instance", holdsEntry: () => true };
+			const protocol = new ProcProtocolHandler();
+			try {
+				session.getAgentSession = () => viewer as never;
+				const other = await protocol.resolve(parseInternalUrl(`proc://${id}`), { session });
+				expect(other.content).toContain("bound-job [bash] — completed — bound command");
+				expect(other.content).toContain(where);
+				expect(other.content).not.toContain(marker);
+				expect(JSON.stringify(other.details)).not.toContain(marker);
+				expect(manager.resultClaimHolder(id)).toBeUndefined();
+				// Control: the conversation the result is for, with its asking turn on the branch, sees it, unclaimed.
+				session.getAgentSession = () => ({ instanceId: "asking-instance", holdsEntry: () => true }) as never;
+				const own = await protocol.resolve(parseInternalUrl(`proc://${id}`), { session });
+				expect(own.content).toContain(marker);
+				expect(manager.resultClaimHolder(id)).toBeUndefined();
+			} finally {
+				await manager.dispose();
+			}
+		},
+	);
+
 	it.each([false, true])(
 		"rejects service-only controls for known jobs without claiming they are missing (launch: %s)",
 		async launch => {
