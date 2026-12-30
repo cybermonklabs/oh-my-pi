@@ -87,6 +87,17 @@ export function ioRefusal(path: string, error: unknown): NsRefusal {
 	return { kind: "io", path, code, message };
 }
 
+/**
+ * A refusal as one diagnostic line: its kind, its path, its reason, and an I/O error's code and message. A refusal
+ * another one wraps keeps its errno this way, not only its kind.
+ */
+export function describeRefusal(refusal: NsRefusal | Unknown): string {
+	const reason = "reason" in refusal ? `: ${refusal.reason}` : "";
+	const at = "path" in refusal ? ` at ${refusal.path}` : "";
+	const io = refusal.kind === "io" ? `: ${refusal.code} ${refusal.message}` : "";
+	return `${refusal.kind}${at}${reason}${io}`;
+}
+
 /** The errno-style `code` of a thrown error, if it has one. */
 export function errorCode(error: unknown): string | undefined {
 	if (typeof error !== "object" || error === null || !("code" in error)) return undefined;

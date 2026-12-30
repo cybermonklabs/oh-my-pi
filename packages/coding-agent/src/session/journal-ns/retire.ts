@@ -20,7 +20,7 @@ import {
 	writeDecision,
 } from "./decision-record";
 import { fsyncDirectory, sameIdentity } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import {
 	domainUnderGate,
 	type FamilyRef,
@@ -381,11 +381,13 @@ function retireState(
 				{ ...bodyOf(pending), disposition: retiredFrom(pending), retired: undefined },
 				operationId,
 			);
-			return refuse(
-				isRefusal(cancelled)
-					? needsRecovery(family.path, `the failed retirement was not cancelled (${cancelled.kind})`, evidence)
-					: ioRefusal(family.path, error),
-			);
+			const failed = ioRefusal(family.path, error);
+			if (!isRefusal(cancelled)) return refuse(failed);
+			// Both errors, with their codes: the unlink that failed and the cancellation that failed after it.
+			const why =
+				`the failed retirement was not cancelled (${describeRefusal(cancelled)}) ` +
+				`after its unlink failed (${describeRefusal(failed)})`;
+			return refuse(needsRecovery(family.path, why, evidence));
 		}
 	}
 	journalNsHooks().afterRetireUnlink?.(family.path);
@@ -400,7 +402,7 @@ function retireState(
 	if (isRefusal(settled)) {
 		return {
 			unlinked: true,
-			result: needsRecovery(family.path, `the retirement is not settled (${settled.kind})`, evidence),
+			result: needsRecovery(family.path, `the retirement is not settled (${describeRefusal(settled)})`, evidence),
 		};
 	}
 	return { unlinked: true, result: retired };

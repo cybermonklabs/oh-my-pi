@@ -119,6 +119,33 @@ export function renameOverSealed(from: string, to: string, platform: NodeJS.Plat
 }
 
 /**
+ * Remove `file`, which a publication left sealed. A POSIX host removes a read-only file because the directory's own
+ * rights govern the unlink; Windows refuses one whose read-only attribute is set (`EPERM`), so there the attribute is
+ * cleared first, and put back when the unlink does not happen.
+ */
+export function unlinkSealed(file: string, platform: NodeJS.Platform = process.platform): void {
+	if (platform !== "win32") {
+		fs.unlinkSync(file);
+		return;
+	}
+	const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+	const unseal = stat?.isFile() === true && sealedMode(Number(stat.mode & 0o777n), platform);
+	if (unseal) fs.chmodSync(file, 0o600);
+	try {
+		fs.unlinkSync(file);
+	} catch (error) {
+		if (unseal) {
+			try {
+				fs.chmodSync(file, 0o400);
+			} catch {
+				// The file is gone or unreadable: the unlink's own error is what the caller answers.
+			}
+		}
+		throw error;
+	}
+}
+
+/**
  * Whether the host refuses a rename onto a name a process still holds open. Windows keeps a name claimed by every
  * open descriptor, so a replacement closes its own descriptors on the destination first; a POSIX host replaces the
  * name and leaves each open descriptor on the file it was opened at.

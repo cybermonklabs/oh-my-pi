@@ -38,7 +38,7 @@ import {
 	unknownAsRecovery,
 } from "./decision";
 import { fsyncDirectory, type GatedDomain, identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import {
 	domainUnderGate,
 	type FamilyRef,
@@ -709,8 +709,10 @@ function publishSlot(
 		);
 	}
 	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
-	if (isRefusal(settled))
-		return fail(needsRecovery(target.path, `the publication is not settled (${settled.kind})`, [target.path]));
+	if (isRefusal(settled)) {
+		const why = `the publication is not settled (${describeRefusal(settled)})`;
+		return fail(needsRecovery(target.path, why, [target.path]));
+	}
 	if (!lease) return receiptOf(target, settled);
 	// The journal is settled: a bind failure keeps the name and reports it, never removes it.
 	const writer = bindPublished(gates, target, lease, settled);
@@ -822,7 +824,9 @@ export interface MovePublication {
  * the destination: the slot must hold this move's `prepared` reservation, be vacant or retired, and the name and its
  * alternate must be absent. The copy settles read-only (a sealed snapshot) and keeps the reservation; only the move's
  * `destination-active` commit makes it writable. A link publication whose private stage name cannot be removed leaves
- * the snapshot multiply linked (`singleLink: false`), never a writable journal.
+ * the snapshot multiply linked (`singleLink: false`), never a writable journal. A refused settle write keeps the name
+ * with its pending intent, as every publication here does; the move that called it then withdraws that copy when it
+ * cancels (move.ts, `withdrawUnsettledCopy`), since the source stays the writable journal.
  */
 export function publishMoveStage(
 	gates: GateToken,
@@ -911,7 +915,7 @@ export function publishMoveStage(
 	if (singleLink && !verifyPublished(target.path, sealed)) singleLink = false;
 	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
 	if (isRefusal(settled)) {
-		return needsRecovery(target.path, `the publication is not settled (${settled.kind})`, [target.path]);
+		return needsRecovery(target.path, `the publication is not settled (${describeRefusal(settled)})`, [target.path]);
 	}
 	return { receipt: receiptOf(target, settled), record: settled, singleLink };
 }
@@ -1036,7 +1040,9 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
 	}
 	if (expect.move !== undefined) {
 		const move = record.move;
-		if (move?.operationId !== expect.move) {
+		// A later move from this slot replaces its single move record, and a cancelled one removes it.
+		if (move === undefined) return changed(target.path, "the slot holds no move record");
+		if (move.operationId !== expect.move) {
 			return changed(target.path, "another operation's move record owns this slot");
 		}
 		if (move.role !== "destination")
@@ -1052,6 +1058,17 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
 				move.source.path,
 			]);
 		}
+	}
+	// The receipt is of the installed bytes: a journal written since then (its confirmed version is no longer the
+	// installation's proof) refuses by that reason, before its file is pinned at the installation's length.
+	const version = record.version;
+	if (version !== undefined && !sameProof(version, installed.proof)) {
+		return changed(
+			target.path,
+			version.length > installed.proof.length
+				? `the journal grew after its installation (from ${installed.proof.length} to ${version.length} bytes)`
+				: "the journal was rewritten after its installation",
+		);
 	}
 	const pinned = pinCandidate(target.path, installed.identity, installed.proof.length, record);
 	return isRefusal(pinned) ? pinned : { kind: "verify", pinned };

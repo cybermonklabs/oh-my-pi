@@ -4,11 +4,13 @@
  * destination record its reservation), lets the owner drain at the source, copies the exact source version into an
  * independent sealed stage outside the gates, publishes that stage no-replace under both gates as a read-only snapshot,
  * verifies a single-link regular destination and its held lease, commits `destination-active`, retires the source
- * through W2 (`move-cleanup`) and binds the destination. It never links or renames the writable source.
+ * through W2 (`move-cleanup`) and binds the destination. It never links or renames the writable source. A cancelled
+ * attempt withdraws a destination copy whose publication never settled, so the name is free for a retry; a settled
+ * snapshot stays read-only. Every refusal names each write that failed with its I/O code and what the write left.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type BindingReceipt, bindingReceiptOf, decisionUnderGate, nameState } from "./decision";
+import { type BindingReceipt, bindingReceiptOf, cancelledBody, decisionUnderGate, nameState } from "./decision";
 import {
 	bodyOf,
 	type DecisionBody,
@@ -18,8 +20,15 @@ import {
 	readDecision,
 	writeDecision,
 } from "./decision-record";
-import { identityOfStat, sameIdentity } from "./domain";
-import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
+import { fsyncDirectory, identityOfStat, type SlotRecord, sameIdentity, unlinkSealed } from "./domain";
+import {
+	describeRefusal as describe,
+	ioRefusal,
+	isRefusal,
+	JournalNsUsageError,
+	type NsRefusal,
+	type Unknown,
+} from "./errors";
 import { domainUnderGate, type FamilyRef, type GateToken, resolveFamily, withGatesRetrying } from "./gates";
 import { PROOF_BLOCK_BYTES, readAt, sameProof } from "./proof";
 import { type PublishReceipt, publishMoveStage } from "./publish";
@@ -84,19 +93,18 @@ function changed(file: string, reason: string): NsRefusal {
 	return { kind: "changed", path: file, reason };
 }
 
-/** A refusal as a diagnostic line: its kind, its path, its reason, and an I/O error's code and message. */
-function describe(refusal: NsRefusal | Unknown): string {
-	const reason = "reason" in refusal ? `: ${refusal.reason}` : "";
-	const at = "path" in refusal ? ` at ${refusal.path}` : "";
-	const io = refusal.kind === "io" ? `: ${refusal.code} ${refusal.message}` : "";
-	return `${refusal.kind}${at}${reason}${io}`;
-}
-
 /** The writer's receipt follows a record the move rewrote (same incarnation, a later revision). */
 function refreshReceipt(state: WriterState, record: DecisionRecord): void {
 	if (record.disposition === "active" && record.incarnation === state.receipt.incarnation) {
 		state.receipt = bindingReceiptOf(state.route.family, record);
 	}
+}
+
+/** A refusal after which the move cancelled, with what the cancellation left (`cancelUnderGate`). */
+interface CancelledRefusal {
+	readonly kind: "refused";
+	readonly refusal: NsRefusal;
+	readonly notes: readonly string[];
 }
 
 /**
@@ -110,7 +118,7 @@ function prepareUnderGate(
 	destination: FamilyRef,
 	moveId: string,
 	admission: { readonly producerId?: string; readonly rebind: boolean },
-): { readonly lease: SlotLease } | NsRefusal {
+): { readonly lease: SlotLease } | NsRefusal | CancelledRefusal {
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return checked;
 	for (const file of [destination.path, `${destination.path}.gz`]) {
@@ -122,11 +130,16 @@ function prepareUnderGate(
 	if (isRefusal(lease)) return lease;
 	// A refusal once the source's prepared record may be installed cancels, as the drain refusal path does: each record
 	// is read back and loses this move where it carries it, since an intent no operation will finish leaves the source
-	// directory reading busy to every later operation. A record that cannot be read or rewritten keeps the intent.
-	const refuse = (refusal: NsRefusal, prepared = false): NsRefusal => {
-		if (prepared) cancelUnderGate(gates, state, destination, moveId);
+	// directory reading busy to every later operation. A record that cannot be read or rewritten keeps the intent, and
+	// the refusal says so.
+	const refuse = (refusal: NsRefusal): NsRefusal => {
 		lease.release();
 		return refusal;
+	};
+	const cancelled = (refusal: NsRefusal): CancelledRefusal => {
+		const notes = cancelUnderGate(gates, state, destination, moveId);
+		lease.release();
+		return { kind: "refused", refusal, notes };
 	};
 	const found = decisionUnderGate(gates, destination);
 	if (found === undefined) return refuse(changed(destination.path, "the destination slot was not allocated"));
@@ -161,7 +174,7 @@ function prepareUnderGate(
 	);
 	// The write renames and then flushes, so a refusal can come after the prepared record is installed: the clearing
 	// reads the source record back and removes this move from it only when it carries this move.
-	if (isRefusal(recorded)) return refuse(recorded, true);
+	if (isRefusal(recorded)) return cancelled(recorded);
 	refreshReceipt(state, recorded);
 	const reserved = writeDecision(
 		domainUnderGate(gates, destination),
@@ -170,7 +183,7 @@ function prepareUnderGate(
 		{ ...bodyOf(target), move: { ...record, role: "destination" } },
 		moveId,
 	);
-	if (isRefusal(reserved)) return refuse(reserved, true);
+	if (isRefusal(reserved)) return cancelled(reserved);
 	return { lease };
 }
 
@@ -210,29 +223,140 @@ async function stageCopy(state: WriterState, destination: FamilyRef): Promise<Se
 	return sealed;
 }
 
+/** A slot and its decision record, read under the gate (`decisionUnderGate`). */
+interface FoundRecord {
+	readonly slot: SlotRecord;
+	readonly record: DecisionRecord;
+}
+
+/**
+ * Write `body` over a record that carries this move, and say what a refused write left (design M.3). The write
+ * renames and then flushes, so the record is read back: a write that renamed before its flush failed is installed
+ * with its durability not confirmed, one that did not take effect leaves the move's intent, and one whose record
+ * cannot be read back leaves it unknown. Each note names the refusal with its error. Returns the record on disk when
+ * this write is installed.
+ */
+function rewriteForMove(
+	gates: GateToken,
+	family: FamilyRef,
+	found: FoundRecord,
+	body: DecisionBody,
+	moveId: string,
+	step: string,
+	notes: string[],
+): DecisionRecord | undefined {
+	const domain = domainUnderGate(gates, family);
+	const written = writeDecision(domain, found.slot, found.record, body, moveId);
+	if (!isRefusal(written)) return written;
+	const installed = readDecision(domain, found.slot);
+	if (isRefusal(installed)) {
+		notes.push(
+			`the move's intent may stay on ${family.path}: its ${step} failed (${describe(written)}) ` +
+				`and its record could not be read back (${describe(installed)})`,
+		);
+		return undefined;
+	}
+	const own =
+		installed.decisionId === found.record.decisionId &&
+		installed.revision === found.record.revision + 1 &&
+		installed.operationId === moveId;
+	if (own) {
+		notes.push(
+			`the move's ${step} is installed on ${family.path}, but its durability is not confirmed ` +
+				`(${describe(written)}): flush ${domain.dir} again`,
+		);
+		return installed;
+	}
+	notes.push(`the move's intent stays on ${family.path}: its ${step} did not take effect (${describe(written)})`);
+	return undefined;
+}
+
+/**
+ * The cancellation of a destination publication that never settled: a refused settle write left the record
+ * `create-pending`, carrying this move, with the move's copy at the name. The copy is this move's own and was never
+ * adopted, and the source stays the writable journal, so the copy is removed and the create intent is cancelled to
+ * the slot's previous disposition without the move, as W1 cancels an intent whose name is absent: the name is free
+ * for a retry. Another file at the name, or a name that cannot be read or removed, keeps the intent, and the note
+ * says why. Returns the body that cancels the intent.
+ */
+function withdrawUnsettledCopy(family: FamilyRef, record: DecisionRecord, notes: string[]): DecisionBody | undefined {
+	const intent = record.intent;
+	if (intent?.installation.reason !== "move") {
+		notes.push(`the move's intent stays on ${family.path}: its pending create is not this move's publication`);
+		return undefined;
+	}
+	const name = nameState(family.path);
+	if (isRefusal(name)) {
+		notes.push(`the move's intent stays on ${family.path}: its unsettled copy could not be read (${describe(name)})`);
+		return undefined;
+	}
+	if (name.present) {
+		if (!name.regular || !sameIdentity(name.identity, intent.installation.identity)) {
+			notes.push(`the move's intent stays on ${family.path}: another file holds the name of its unsettled copy`);
+			return undefined;
+		}
+		try {
+			unlinkSealed(family.path);
+		} catch (error) {
+			const after = nameState(family.path);
+			if (isRefusal(after) || after.present) {
+				const failed = describe(ioRefusal(family.path, error));
+				notes.push(`the move's intent stays on ${family.path}: its unsettled copy was not removed (${failed})`);
+				return undefined;
+			}
+		}
+		try {
+			fsyncDirectory(family.dir);
+		} catch (error) {
+			notes.push(
+				`the move's unsettled copy at ${family.path} is removed, but the removal's durability is not confirmed ` +
+					`(${describe(ioRefusal(family.dir, error))}): flush ${family.dir} again`,
+			);
+		}
+	}
+	const { move: _move, ...rest } = cancelledBody(record, intent);
+	return rest;
+}
+
 /**
  * Under both gates: end the attempt with the source authoritative. A reservation whose move never published is
- * cleared; a published snapshot keeps the record at `source-active` (it is never adopted); the source record loses it.
+ * cleared; a publication that never settled is withdrawn (`withdrawUnsettledCopy`); a published snapshot keeps the
+ * record at `source-active` (it is never adopted); the source record loses the move. Returns what the cancellation
+ * left that the move's refusal must say, each with its error: an intent that stays, a write whose durability is not
+ * confirmed, a withdrawn copy.
  */
-function cancelUnderGate(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): void {
+function cancelUnderGate(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): string[] {
+	const notes: string[] = [];
 	for (const family of [destination, state.route.family]) {
 		const found = decisionUnderGate(gates, family);
-		if (found === undefined || isRefusal(found)) continue;
+		if (found === undefined) continue;
+		if (isRefusal(found)) {
+			notes.push(
+				`any intent of this move stays on ${family.path}: its cancellation could not read the record (${describe(found)})`,
+			);
+			continue;
+		}
 		const { move, ...rest } = bodyOf(found.record);
 		if (move?.operationId !== moveId) continue;
 		const { disposition } = found.record;
-		let body: DecisionBody;
+		let body: DecisionBody | undefined;
 		if (family !== destination || disposition === "vacant" || disposition === "retired") body = rest;
 		else if (disposition === "read-only") body = { ...rest, move: { ...move, phase: "source-active" } };
-		else continue;
-		const written = writeDecision(domainUnderGate(gates, family), found.slot, found.record, body, moveId);
-		if (!isRefusal(written) && family !== destination) refreshReceipt(state, written);
+		else if (disposition === "create-pending") body = withdrawUnsettledCopy(family, found.record, notes);
+		else notes.push(`the move's intent stays on ${family.path}: its record is ${disposition}`);
+		if (!body) continue;
+		const written = rewriteForMove(gates, family, found, body, moveId, "cancellation", notes);
+		if (written && disposition === "create-pending") {
+			notes.push(`the move's unsettled copy at ${family.path} is withdrawn: the name is free`);
+		}
+		if (written && family !== destination) refreshReceipt(state, written);
 	}
+	return notes;
 }
 
 /** The commit's outcome (kinds distinct from every `NsRefusal` kind). */
 type Committed =
-	| { readonly kind: "refused"; readonly refusal: NsRefusal }
+	| CancelledRefusal
 	| {
 			readonly kind: "published-read-only";
 			readonly receipt: PublishReceipt;
@@ -250,17 +374,28 @@ type Committed =
 	  }
 	| { readonly kind: "unresolved"; readonly refusal: NsRefusal; readonly receipt: PublishReceipt };
 
-/** Mark both records `source-active`: the published snapshot stays read-only and the source stays writable. */
-function finishSourceActive(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): void {
+/**
+ * Mark both records `source-active`: the published snapshot stays read-only and the source stays writable. Returns a
+ * note, with its error, for each record whose mark was refused (`rewriteForMove`).
+ */
+function finishSourceActive(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): string[] {
+	const notes: string[] = [];
 	for (const family of [destination, state.route.family]) {
 		const found = decisionUnderGate(gates, family);
-		if (found === undefined || isRefusal(found)) continue;
+		if (found === undefined) continue;
+		if (isRefusal(found)) {
+			notes.push(
+				`any intent of this move stays on ${family.path}: its source-active mark could not read the record (${describe(found)})`,
+			);
+			continue;
+		}
 		const move = found.record.move;
 		if (move?.operationId !== moveId) continue;
 		const body = { ...bodyOf(found.record), move: { ...move, phase: "source-active" as const } };
-		const written = writeDecision(domainUnderGate(gates, family), found.slot, found.record, body, moveId);
-		if (!isRefusal(written) && family !== destination) refreshReceipt(state, written);
+		const written = rewriteForMove(gates, family, found, body, moveId, "source-active mark", notes);
+		if (written && family !== destination) refreshReceipt(state, written);
 	}
+	return notes;
 }
 
 /** The final commit under both gates (design M.2-3). */
@@ -275,10 +410,11 @@ function commitUnderGate(
 	hooks: MoveHooks,
 	admission: { readonly capability?: ProducerCapability; readonly rebindOperationId?: string },
 ): Committed {
-	const cancel = (refusal: NsRefusal): Committed => {
-		cancelUnderGate(gates, state, destination, moveId);
-		return { kind: "refused", refusal };
-	};
+	const cancel = (refusal: NsRefusal): Committed => ({
+		kind: "refused",
+		refusal,
+		notes: cancelUnderGate(gates, state, destination, moveId),
+	});
 	const source = state.route.family;
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return cancel(checked);
@@ -308,7 +444,7 @@ function commitUnderGate(
 		found.nlink === 1n &&
 		sameIdentity(identityOfStat(found), sealed.identity);
 	if (!published.singleLink || !regular || !lease.held) {
-		finishSourceActive(gates, state, destination, moveId);
+		const notes = finishSourceActive(gates, state, destination, moveId);
 		const why = published.singleLink
 			? "the destination is not a single-link regular file with its lease held"
 			: "the stage's private link could not be removed: the destination is a sealed snapshot";
@@ -316,7 +452,7 @@ function commitUnderGate(
 			kind: "published-read-only",
 			receipt: published.receipt,
 			privateLinkKept: !published.singleLink,
-			diagnostics: [why],
+			diagnostics: [why, ...notes],
 		};
 	}
 	hooks.beforeActivate?.();
@@ -356,12 +492,12 @@ function commitUnderGate(
 			};
 		}
 		if (installed.move?.operationId !== moveId || installed.move.phase !== "destination-active") {
-			finishSourceActive(gates, state, destination, moveId);
+			const notes = finishSourceActive(gates, state, destination, moveId);
 			return {
 				kind: "published-read-only",
 				receipt: published.receipt,
 				privateLinkKept: false,
-				diagnostics: [`destination-active was not committed (${describe(committed)})`],
+				diagnostics: [`destination-active was not committed (${describe(committed)})`, ...notes],
 			};
 		}
 		durability.push(
@@ -395,13 +531,17 @@ function commitUnderGate(
 		sourceRetained = true;
 		diagnostics.push(`the source was not retired (${describe(retired)})`);
 		const kept = decisionUnderGate(gates, source);
-		if (kept !== undefined && !isRefusal(kept) && kept.record.move?.operationId === moveId) {
+		if (isRefusal(kept)) {
+			diagnostics.push(
+				`the move's intent stays on ${source.path}: its retained mark could not read the record (${describe(kept)})`,
+			);
+		} else if (kept !== undefined && kept.record.move?.operationId === moveId) {
 			const body = {
 				...bodyOf(kept.record),
 				disposition: kept.record.disposition === "active" ? ("read-only" as const) : kept.record.disposition,
 				move: { ...kept.record.move, retained: true },
 			};
-			writeDecision(domainUnderGate(gates, source), kept.slot, kept.record, body, moveId);
+			rewriteForMove(gates, source, kept, body, moveId, "retained mark", diagnostics);
 		}
 	}
 	revokeMovedWriter(writer);
@@ -450,8 +590,9 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	if (writer.mode !== "owner") throw new JournalNsUsageError("a move takes the owner's binding");
 	const source = state.route.family;
 	const sourceReceipt = state.receipt;
-	const refused = (refusal: NsRefusal | Unknown): MoveSettlement =>
-		settle("refused", writer, { sourceReceipt: state.receipt, diagnostics: [describe(refusal)] });
+	// A refusal after the move cancelled carries what the cancellation left (`cancelUnderGate`), after the refusal.
+	const refused = (refusal: NsRefusal | Unknown, notes: readonly string[] = []): MoveSettlement =>
+		settle("refused", writer, { sourceReceipt: state.receipt, diagnostics: [describe(refusal), ...notes] });
 	if (!holdsReservation(request.reservation, state.sessionId)) {
 		return refused(changed(source.path, `the reservation for ${state.sessionId} is not held`));
 	}
@@ -483,16 +624,24 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	const prepared = await withGatesRetrying(targets, gates =>
 		prepareUnderGate(gates, state, destination, moveId, { producerId, rebind: rebindAtCommit !== undefined }),
 	);
-	if (isRefusal(prepared) || "kind" in prepared) return refused(prepared);
+	if ("kind" in prepared) {
+		return prepared.kind === "refused" ? refused(prepared.refusal, prepared.notes) : refused(prepared);
+	}
 	const { lease } = prepared;
 	let rebinding: ProducerCapability | undefined;
 	const abandon = async (refusal: NsRefusal | Unknown, stage?: SealedStage): Promise<MoveSettlement> => {
-		await withGatesRetrying(targets, gates => cancelUnderGate(gates, state, destination, moveId));
+		const cancelled = await withGatesRetrying(targets, gates => cancelUnderGate(gates, state, destination, moveId));
+		const notes = Array.isArray(cancelled)
+			? cancelled
+			: [
+					`any intent of this move stays on ${source.path} and ${destination.path}: ` +
+						`its cancellation could not take their gates (${describe(cancelled)})`,
+				];
 		// A refusal before destination-active cancels the prepared rebind: the source capability stays admitted.
 		if (rebinding) await abandonProducerRebind(rebinding, moveId);
 		if (stage) releaseStage(stage);
 		lease.release();
-		return refused(refusal);
+		return refused(refusal, notes);
 	};
 	if (rebindAtCommit && scope.kind === "managed-child") {
 		const preparation = await prepareProducerRebind(rebindAtCommit, scope, moveId);
@@ -531,7 +680,7 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 		case "refused":
 			releaseStage(sealed);
 			lease.release();
-			return refused(committed.refusal);
+			return refused(committed.refusal, committed.notes);
 		case "published-read-only":
 			// A refused private-link cleanup keeps the stage's reservation, so stage GC never reclaims that link.
 			if (!committed.privateLinkKept) releaseStage(sealed);
