@@ -25,6 +25,7 @@ import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-se
 import { mapWithConcurrencyLimit } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import { resolveSeanceSource } from "@oh-my-pi/pi-coding-agent/task/seance";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { heldClientError } from "../helpers/driver-text";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, rejection } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
@@ -623,7 +624,14 @@ describe("keyed reads of the session listings", () => {
 				expect(heads.has(absent)).toBe(false);
 				expect(heads.get(root)).toContain(rootId);
 
-				await expect(reader.readTextHeads([continuing, unreadable], 64)).rejects.toThrow("unreadable candidate");
+				// The batched read fails with the client's error held: its message is the codes alone (this one has
+				// none), and the client's own words are kept as the held error's `driverError`.
+				const failed = await rejection(reader.readTextHeads([continuing, unreadable], 64));
+				const driver = heldClientError(failed);
+				expect({
+					message: failed instanceof Error ? failed.message : String(failed),
+					words: driver instanceof Error ? driver.message : String(driver),
+				}).toEqual({ message: "SQL client error with no code", words: "unreadable candidate" });
 				const continuation = await findSessionContinuation(root, reader);
 				expect(continuation?.session.path).toBe(continuing);
 				expect(failedReads.batch).toBeGreaterThan(0);

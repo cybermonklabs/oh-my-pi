@@ -49,7 +49,7 @@ function makeFetchMock(): typeof fetch {
 
 beforeEach(async () => {
 	originalExitCode = process.exitCode;
-	process.exitCode = undefined;
+	process.exitCode = 0;
 	resetSettingsForTest();
 	tempAgentDir = TempDir.createSync("@omp-search-cli-");
 	setAgentDir(tempAgentDir.path());
@@ -61,7 +61,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	resetSettingsForTest();
-	process.exitCode = originalExitCode;
+	process.exitCode = originalExitCode ?? 0;
 	restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
 	restoreEnv("OMP_PROFILE", originalOmpProfile);
 	restoreEnv("PI_PROFILE", originalPiProfile);

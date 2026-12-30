@@ -3842,8 +3842,11 @@ export class SessionManager {
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
 	 * refused write-path claim), or `superseded` when another open or switch
-	 * replaced the session while the storage answered. It moves nothing. A
-	 * storage without `acquireSessionClaim` answers `held`.
+	 * replaced the session while the storage answered. A claim the database
+	 * could not take rejects with `SessionClaimRefusedError` once its tries
+	 * are spent (see `SessionAcquireOptions.waitMs`), the claim left unset.
+	 * It moves nothing. A storage without `acquireSessionClaim` answers
+	 * `held`.
 	 */
 	async #holdClaim(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
@@ -3876,7 +3879,10 @@ export class SessionManager {
 	 * storage): a resume of a session another live process holds then moves
 	 * to a sibling with a new id (or, under `OMP_SESSION_EXCLUSIVE=1`, stops)
 	 * before any hook sees the held id. With `waitMs` it first waits that long
-	 * for the holder's lease to go or expire, `onWait` hearing the holder. Once
+	 * for the holder's lease to go or expire, `onWait` hearing the holder; a
+	 * claim that meets an outage is tried again within the same wait (without
+	 * one, once more a second later), and one the database could not take
+	 * rejects with `SessionClaimRefusedError`, nothing written. Once
 	 * it holds the claim it reads the session again when the stored size is
 	 * not what it loaded, since another holder may have written until it let
 	 * go. Other storages claim at the first write, as before, except a
@@ -9597,8 +9603,9 @@ export class SessionManager {
 	 * that confirms claims (`acquireSessionClaim`, SQL storage) the claim is
 	 * taken before anything is deleted and held until the delete has run, so
 	 * the delete meets the write fence like any other write; a claim this
-	 * process holds already is shared. Other storages delete as before. ENOENT
-	 * propagates.
+	 * process holds already is shared; a claim the database could not take
+	 * rejects with `SessionClaimRefusedError`, nothing deleted. Other storages
+	 * delete as before. ENOENT propagates.
 	 */
 	static async deleteSessionFile(
 		sessionPath: string,
@@ -12581,7 +12588,9 @@ export class SessionManager {
 	/**
 	 * Rename a session file that is not loaded in this process, e.g. from the
 	 * resume picker. Returns the title as stored (the session canonicalizes
-	 * it), or null when the rename did not happen.
+	 * it), or null when the rename did not happen; rejects with
+	 * `SessionClaimRefusedError`, nothing written, when the database could not
+	 * take the claim.
 	 *
 	 * The cross-process ownership lease is claimed before the transcript is
 	 * loaded and held until the write is done. Claiming first is what makes

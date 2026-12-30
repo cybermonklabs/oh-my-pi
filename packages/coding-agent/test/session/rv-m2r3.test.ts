@@ -622,7 +622,11 @@ it.skipIf(!PG)(
 		// pg_stat counters land with a delay.
 		await Bun.sleep(700);
 		const hot1 = await hot();
-		const ownCounts = st.t.sent.filter(q => q.trimEnd().endsWith("AS newlines")).length;
+		// The store's own reads of the bytes before an append (its header rule's prefix read), which it runs only when
+		// the append statement could not count their newlines itself.
+		const ownCounts = st.t.sent.filter(
+			q => q.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE WHEN") && q.includes("AS head_want"),
+		).length;
 		const { query, values } = captured;
 		const content = (await db.row(P))?.content ?? "";
 		const count = content.split("\n").length - 1;
