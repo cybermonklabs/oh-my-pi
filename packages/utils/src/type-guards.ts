@@ -20,15 +20,18 @@ export function errorMessage(value: unknown): string {
 	return value instanceof Error ? value.message : String(value);
 }
 
+/** The `Error` and `String` built-ins as this module loaded them, so a thrown value that replaces a global cannot break the conversion. */
+const NativeError = Error;
+const nativeString = String;
+
 /**
  * A thrown value as an `Error`. Never throws itself: a value `String()` rejects (a null-prototype object,
  * a throwing `toString`) becomes a generic error, so a catch block converting it cannot mask the original.
  */
 export function toError(value: unknown): Error {
-	if (value instanceof Error) return value;
 	try {
-		return new Error(String(value));
+		return value instanceof NativeError ? value : new NativeError(nativeString(value));
 	} catch {
-		return new Error("Non-error value thrown");
+		return new NativeError("Non-error value thrown");
 	}
 }

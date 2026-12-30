@@ -30,7 +30,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { Laps, logger, prompt } from "@oh-my-pi/pi-utils";
+import { Laps, logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import {
 	AgentLoopError,
 	abortReasonText,
@@ -2615,27 +2615,34 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
-			const rawErrorMessage = stoppedForAbort
-				? abortReasonText(loopSignal)
-				: err instanceof Error
-					? err.message
-					: String(err);
+			const failure = stoppedForAbort ? undefined : toError(err);
+			const rawErrorMessage = failure ? failure.message : abortReasonText(loopSignal);
 			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
-			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
-			const errorId = stoppedForAbort
-				? rawErrorMessage === "Request was aborted"
-					? AIError.create(AIError.Flag.Abort)
-					: AIError.classify(loopSignal.reason) || undefined
-				: AIError.classify(err, errorModel.api) || undefined;
-			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
+			let errorStatus: number | undefined;
+			let errorId: number | undefined;
+			if (failure) {
+				try {
+					// Provider metadata can be on a plain object, whose properties may throw when inspected.
+					errorStatus = AIError.status(err);
+					errorId = AIError.classify(err, errorModel.api) || undefined;
+				} catch {
+					// An unreadable value still needs a terminal error message.
+				}
+			} else {
+				errorId =
+					rawErrorMessage === "Request was aborted"
+						? AIError.create(AIError.Flag.Abort)
+						: AIError.classify(loopSignal.reason) || undefined;
+			}
+			const errorFromAgentLoop = failure instanceof AgentLoopError || undefined;
 			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
 			// and its message alone does not locate it: the log keeps the stack.
 			const errorInternal =
 				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
 				undefined;
 			if (errorInternal) {
-				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: failure });
 			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;

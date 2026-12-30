@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentMessage, AgentState, StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import { ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core/types";
 import {
 	type AssistantMessage,
 	type Context,
@@ -734,6 +735,33 @@ describe("Agent", () => {
 		if (final.errorId === TRANSIENT) {
 			expect(AIError.retriable(AIError.classifyMessage({ ...final }))).toBe(true);
 		}
+	});
+
+	it("publishes the terminal agent error when an aside thunk throws a revoked proxy", async () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const discarded: string[] = [];
+		const receipted = (text: string) =>
+			Object.defineProperty(createUserMessage(text), ASIDE_MESSAGE_DISCARD, {
+				value: () => discarded.push(text),
+			});
+		const batch = [
+			receipted("before"),
+			() => {
+				throw proxy;
+			},
+			receipted("after"),
+		];
+		const { agent } = mockAgent([{ content: ["done"] }]);
+		const events = record(agent);
+		agent.setAsideMessageProvider(boundary => (boundary === "stop" ? batch : []));
+
+		await expect(agent.prompt("hi")).resolves.toBeUndefined();
+
+		expect(discarded).toEqual(["before", "after"]);
+		const final = lastAssistant(agent);
+		expect(final).toMatchObject({ stopReason: "error", errorInternal: true });
+		expect(events.at(-1)).toMatchObject({ type: "agent_end", messages: [final] });
 	});
 
 	it("uses the model selected for the failed request after a mid-run switch to Codex", async () => {
