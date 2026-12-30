@@ -444,6 +444,7 @@ export class SecretObfuscator {
 	/** Outbound obfuscation switch (`secrets.enabled`); tool substitution stays active either way. */
 	#obfuscating = true;
 	#forcingOutputRedaction = false;
+	#redactionLosses = 0;
 	#projectionRevision = -1;
 	#projectionKey: object | undefined;
 	#forcedProjectionKey: object | undefined;
@@ -655,6 +656,7 @@ export class SecretObfuscator {
 	removeNamedSecret(id: string): boolean {
 		const entry = this.#namedSecrets.get(id);
 		if (entry === undefined) return false;
+		this.#redactionLosses++;
 		this.#namedSecrets.delete(id);
 
 		const remaining = this.findNamedSecretIdByValue(entry.value);
@@ -821,8 +823,18 @@ export class SecretObfuscator {
 	 */
 	setObfuscating(enabled: boolean): void {
 		if (this.#obfuscating === enabled) return;
+		if (!enabled) this.#redactionLosses++;
 		this.#obfuscating = enabled;
 		this.#revision.bump();
+	}
+
+	/**
+	 * How often {@link obfuscate} came to redact less than before: a named secret was removed, or obfuscation switched
+	 * off. Whoever redacts one document over several turns of the event loop compares it, so that no part goes out
+	 * under a weaker registry than the parts before it.
+	 */
+	get redactionLosses(): number {
+		return this.#redactionLosses;
 	}
 
 	/** Finish redacting already-dispatched output even if the outbound setting changed. Synchronous only. */
