@@ -791,7 +791,7 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		set_busy(false);
 		let Some(forwarded) = forwarded else {
 			// Stopped in a forward: the batch in hand is dropped.
-			return PumpEnd::Dropped;
+			return PumpEnd::Delivered;
 		};
 		if !matches!(forwarded, Ok(true)) {
 			// A forward that stalled past its bound, or a consumer that is gone:
