@@ -796,7 +796,7 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		if !matches!(forwarded, Ok(true)) {
 			// A forward that stalled past its bound, or a consumer that is gone:
 			// the batch, and all output after it, is dropped.
-			return PumpEnd::Dropped;
+			return PumpEnd::Delivered;
 		}
 		if ended {
 			return PumpEnd::Delivered;
