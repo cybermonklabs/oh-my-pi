@@ -1295,6 +1295,8 @@ type ScheduledAgentContinueRequest = {
 
 type AgentContinueOutcome =
 	| { status: "completed" }
+	/** A queued-only start found no queued input left and started no run. */
+	| { status: "no-queued-input" }
 	| { status: "skipped"; reason: AgentContinueSkipReason }
 	| { status: "failed"; error: unknown };
 
@@ -1403,7 +1405,8 @@ type ActiveAgentContinue = {
 	schedulerToken: number;
 	turnEnded: boolean;
 	source: string;
-	coalescedSources: Set<string>;
+	/** Each source that shares this start, and whether its request runs only for queued input. */
+	coalescedSources: Map<string, boolean>;
 	promise: Promise<AgentContinueOutcome>;
 };
 
@@ -8138,6 +8141,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#handleAgentContinueOutcome(outcome: AgentContinueOutcome, request: ScheduledAgentContinueRequest): void {
 		if (outcome.status === "skipped") {
 			this.#skipAgentContinue(outcome.reason, request);
+		} else if (outcome.status === "no-queued-input") {
+			this.#skipAgentContinue("should-continue-false", request);
 		} else if (outcome.status === "failed") {
 			request.options.onError?.(outcome.error);
 		} else {
@@ -8148,9 +8153,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runAgentContinue(
 		signal: AbortSignal,
 		request: ScheduledAgentContinueRequest,
-		coalescedSources: Set<string>,
+		coalescedSources: ActiveAgentContinue["coalescedSources"],
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
+		// A request with work of its own that shares this start keeps its run when the queued input is taken back.
+		const hasIndependentWork = () => [...coalescedSources.values()].some(queuedOnly => !queuedOnly);
+		const hasContinueInput = () => hasIndependentWork() || this.agent.hasQueuedMessages();
 		try {
 			// A run that left its route has recorded its turn's input, and its successor's hook runs the usage check on the
 			// route it takes: a refusal here, of the route left, would drop the turn without a word.
@@ -8170,9 +8178,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A queued drain's check ends with its only input once the host takes that input back.
 				const preflight = await this.#runQueuedUsageAwarePreflight(
 					signal,
-					queuedOnly ? () => this.agent.hasQueuedMessages() : undefined,
+					queuedOnly ? hasContinueInput : undefined,
 				);
-				if (preflight === "no-queued-input") return { status: "skipped", reason: "should-continue-false" };
+				if (preflight === "no-queued-input") return { status: preflight };
 				if (!preflight) return { status: "skipped", reason: "session-unavailable" };
 			}
 			const { moved } = await prepared(this.#serveRequestedModel(signal), { moved: false, canServe: true });
@@ -8208,24 +8216,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
+					if (queuedOnly && !hasContinueInput()) return { status: "no-queued-input" };
+					const independent = hasIndependentWork();
 					// While a user interrupt suppresses auto-resume, only a queued steer or a tagged follow-up
 					// authorizes this drain, and it must still be there when the drain claims the agent: a
 					// withdrawal can remove it in between.
 					const suppressedDrain =
-						request.options.source === "queued-message-drain" && this.#advisors.autoResumeSuppressed;
+						request.options.source === "queued-message-drain" &&
+						!independent &&
+						this.#advisors.autoResumeSuppressed;
 					if (!suppressedDrain && !this.agent.state.isStreaming) onStart?.();
 					// The turn's observer is an outside callback and can end the session.
 					if (this.#isDisposed) return { status: "skipped", reason: "session-unavailable" };
+					// Work of its own that shares the start runs from the context when no queued input is left.
+					const options = queuedOnly && independent ? { ...request.options, queuedOnly: false } : request.options;
 					await this.agent.continue(
 						signal,
 						suppressedDrain
 							? {
-									...request.options,
+									...options,
 									accept: batch =>
 										this.#canWakeForTaggedFollowUp([...batch, ...this.agent.peekFollowUpQueue()]),
 									onClaimed: onStart,
 								}
-							: request.options,
+							: options,
 					);
 					return { status: "completed" };
 				} catch (error) {
@@ -8255,7 +8269,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("agent.continue failed after scheduling", {
 				source: request.options.source,
 				schedulerToken: request.schedulerToken,
-				coalescedSources: [...coalescedSources].filter(source => source !== request.options.source),
+				coalescedSources: [...coalescedSources.keys()].filter(source => source !== request.options.source),
 				error: error instanceof Error ? error.message : String(error),
 				stack: error instanceof Error ? error.stack : undefined,
 			});
@@ -8299,7 +8313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const active = this.#activeAgentContinue;
 						if (!active) break;
 						if (!active.turnEnded) {
-							active.coalescedSources.add(options.source);
+							active.coalescedSources.set(options.source, options.queuedOnly === true);
 							logger.debug("agent.continue coalesced after scheduling", {
 								source: options.source,
 								schedulerToken: request.schedulerToken,
@@ -8307,13 +8321,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								activeSchedulerToken: active.schedulerToken,
 							});
 							releasePending(false);
-							this.#handleAgentContinueOutcome(await active.promise, request);
-							return;
+							const outcome = await active.promise;
+							if (options.queuedOnly || outcome.status !== "no-queued-input") {
+								this.#handleAgentContinueOutcome(outcome, request);
+								return;
+							}
+							// Work of its own joined a start that found no queued input left: start it separately.
+						} else {
+							// A request made by the active turn's agent_end is its next step,
+							// not a duplicate of that turn. Wait until it settles before starting.
+							await active.promise;
 						}
-
-						// A request made by the active turn's agent_end is its next step,
-						// not a duplicate of that turn. Wait until it settles before starting.
-						await active.promise;
 						if (signal.aborted || this.#isDisposed || this.isCompacting) {
 							this.#skipAgentContinue("session-unavailable", request);
 							return;
@@ -8334,7 +8352,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					const inFlightEpoch = this.#beginInFlight();
 					releasePending(false);
-					const coalescedSources = new Set([options.source]);
+					const coalescedSources = new Map([[options.source, options.queuedOnly === true]]);
 					let observation: TurnObservation | undefined;
 					const onStart = this.#ircWakeTurnObserver
 						? () => {
