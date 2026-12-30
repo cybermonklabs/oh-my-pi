@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
@@ -56,7 +57,10 @@ describe("AgentSession before_agent_start system prompt override", () => {
 	 */
 	function createSession(
 		responses: MockResponseSource,
-		options: { rebuildInWindow?: boolean } = {},
+		options: {
+			rebuildInWindow?: boolean;
+			beforeAgentStart?: () => Promise<{ systemPrompt: string[] } | undefined>;
+		} = {},
 	): { session: AgentSession; systemPrompts: string[][] } {
 		const mock = createMockModel({ responses });
 		const systemPrompts: string[][] = [];
@@ -82,7 +86,7 @@ describe("AgentSession before_agent_start system prompt override", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
 			modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
 			extensionRunner: {
-				emitBeforeAgentStart: async () => ({ systemPrompt: [OVERRIDE] }),
+				emitBeforeAgentStart: options.beforeAgentStart ?? (async () => ({ systemPrompt: [OVERRIDE] })),
 				emit: async () => undefined,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: [REBUILT_BASE] }),
@@ -111,6 +115,75 @@ describe("AgentSession before_agent_start system prompt override", () => {
 		// override must still reach the provider instead of the rebuilt base.
 		expect(systemPrompts).toHaveLength(1);
 		expect(systemPrompts[0]).toEqual([OVERRIDE]);
+	});
+
+	it("keeps the override of a run that starts while a withdrawn message's preparation ends", async () => {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hooks = 0;
+		const { session, systemPrompts } = createSession([{ content: ["Done"] }], {
+			beforeAgentStart: async () => {
+				if (++hooks > 1) return { systemPrompt: [OVERRIDE] };
+				preparing.resolve();
+				await release.promise;
+				return undefined;
+			},
+		});
+		const sent = session.sendCustomMessage(
+			{ customType: "relayed-user", content: "withdrawn", display: true, attribution: "user", tag: "bridge-msg-1" },
+			{ triggerTurn: true },
+		);
+		await preparing.promise;
+		expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+		await session.abort();
+		// Runs right before the loop re-reads `state.systemPrompt` for the next prompt's request.
+		session.agent.addBeforeModelCallHook(async () => {
+			release.resolve();
+			await sent;
+			await session.refreshBaseSystemPrompt();
+		});
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+		expect(await sent).toBe(false);
+		expect(systemPrompts).toEqual([[OVERRIDE]]);
+	});
+
+	it("keeps a run's override when a card is withdrawn while the card's own turn is prepared", async () => {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hooks = 0;
+		const { session, systemPrompts } = createSession([{ content: ["Done"] }], {
+			beforeAgentStart: async () => {
+				if (++hooks > 1) {
+					preparing.resolve();
+					await release.promise;
+				}
+				return { systemPrompt: [OVERRIDE] };
+			},
+		});
+		// Runs right before the loop re-reads `state.systemPrompt` for the running prompt's request.
+		session.agent.addBeforeModelCallHook(async () => {
+			await session.sendCustomMessage(
+				{
+					customType: "relayed-user",
+					content: "withdrawn",
+					display: true,
+					attribution: "user",
+					tag: "bridge-msg-1",
+				},
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			await preparing.promise;
+			expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+			release.resolve();
+			await setImmediate();
+			await session.refreshBaseSystemPrompt();
+		});
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([[OVERRIDE]]);
 	});
 
 	it("falls back to the rebuilt base once the turn ends", async () => {

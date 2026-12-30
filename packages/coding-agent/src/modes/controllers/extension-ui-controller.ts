@@ -29,6 +29,7 @@ import type {
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
+import { sendSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
@@ -1771,8 +1772,9 @@ export class ExtensionUiController {
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
 		const normalized = normalizeCustomMessagePayload(message);
-		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
-		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options));
+		const sends = this.ctx.session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		const task = sendSessionMessage(this.ctx.session, sends, normalized, options);
 		task
 			.then(() => {
 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends

@@ -11182,6 +11182,7 @@ export class SessionManager {
 			message.details,
 			message.attribution,
 			message.timestamp,
+			message.tag,
 		);
 	}
 
