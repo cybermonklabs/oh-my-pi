@@ -23,6 +23,9 @@ const session = {
 	],
 	leafId: null,
 	skipped: undefined,
+	written: new Date(0),
+	nothing: { toJSON: () => undefined },
+	list: [{ toJSON: () => undefined }, new Date(1)],
 	subSessions: { "A/B": { entries: [{ id: "x", text: "𝄞".repeat(5) }], parent: "A" } },
 };
 
