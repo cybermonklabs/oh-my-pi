@@ -1829,7 +1829,8 @@ function usage(): string {
 		"longer contains a matching released copy. A release missing from the file comes back, except",
 		"one behind its archive footer, which stays collapsed. A changelog whose snapshot at a tag is",
 		"not UTF-8 text is named, with the tag, on an UNKNOWN line, and never rewritten. After",
-		"committing a recovery, run --pin to mark it.",
+		"committing a recovery, run --pin to mark it. While a changelog is UNKNOWN, recover it by hand",
+		"first: after --pin, --recover reads no tag that does not contain the pinned commit.",
 		"",
 		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
 		"",
@@ -1930,11 +1931,24 @@ async function main(): Promise<void> {
 			);
 		}
 		printSummary(result, cliOptions.mode, cliOptions.mode === "check" && differOnDisk.length === 0);
-		if (cliOptions.recover && cliOptions.mode === "write" && result.changedFiles.length > 0) {
-			console.log(
-				`\nAuthoritative rewrite written. Commit the changelog changes, then run ` +
-					`'bun scripts/fix-changelogs.ts --pin' to move the '${CHANGELOG_BASELINE_NAME}' baseline ref.`,
-			);
+		if (cliOptions.recover && cliOptions.mode === "write") {
+			const unreadCount = result.unreadChangelogs.length;
+			if (unreadCount > 0) {
+				// --pin now would bound every later --recover to the tags that contain HEAD, so the
+				// older tags of an UNKNOWN changelog would never be read again.
+				console.log(
+					`\nDo not run --pin yet: ${unreadCount} changelog(s) are UNKNOWN (named above), so --recover ` +
+						`did not rewrite them. --pin moves the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD, and ` +
+						"--recover then reads only the tags that contain it, so their older tags would not be read " +
+						"again. Recover them by hand, commit the changelog changes, then run " +
+						"'bun scripts/fix-changelogs.ts --pin'.",
+				);
+			} else if (result.changedFiles.length > 0) {
+				console.log(
+					`\nAuthoritative rewrite written. Commit the changelog changes, then run ` +
+						`'bun scripts/fix-changelogs.ts --pin' to move the '${CHANGELOG_BASELINE_NAME}' baseline ref.`,
+				);
+			}
 		}
 		if (cliOptions.mode === "check" && result.changedFiles.length > 0) process.exit(1);
 		// A changelog whose late notes were not read is never a clean end, in any mode.

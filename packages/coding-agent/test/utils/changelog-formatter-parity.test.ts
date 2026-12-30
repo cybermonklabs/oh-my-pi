@@ -19,7 +19,8 @@
  * also when its copy at the baseline, or at a tag `--recover` reads, is not UTF-8 text.
  * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
  * a lone CR is a line break, as LF is, write mode keeps a changelog's CRLF line breaks, and the
- * size ceiling is that of the file as written.
+ * size ceiling is that of the file as written. A `--recover` that leaves a changelog UNKNOWN does
+ * not advise `--pin`, which would keep a later `--recover` from reading that changelog's older tags.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -1525,6 +1526,43 @@ describe("a changelog whose history is not UTF-8 text is UNKNOWN, and stays as i
 					expect(result.unreadChangelogs.map(({ path }) => path)).toEqual([changelogPath]);
 					expect(result.changedFiles).toEqual([]);
 					expect(written).toBe(current);
+				}
+			});
+		}, 60_000);
+
+		test(`--recover advises --pin only when it read every changelog: ${name}`, async () => {
+			// coding-agent's snapshot at the tag holds the marker; tui's changelog lost the release the
+			// tag holds, so --recover rewrites tui in each case.
+			const tuiPath = "packages/tui/CHANGELOG.md";
+			const header = "# Changelog\n\n## [Unreleased]\n\n## [1.4.0] - 2026-01-01\n\n### Fixed\n\n";
+			const tagged = bytesWith(`${header}- Historical marker `, marker, ".\n");
+			const current = `${header}- Current release marker.\n`;
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				const tuiFile = path.join(repoRoot, tuiPath);
+				await Bun.write(tuiFile, `${header}- Shipped tui note.\n`);
+				await git("add", "-A");
+				await git("commit", "--amend", "--no-edit");
+				await git("tag", "-f", "v1.5.0");
+				await Bun.write(file, current);
+				await Bun.write(tuiFile, "# Changelog\n\n## [Unreleased]\n");
+				await git("commit", "-am", "coding-agent's current release; tui lost its release");
+
+				const recovered = await runFormatter(repoRoot, ["--recover"]);
+
+				// The instrument: --recover rewrote tui.
+				expect(await Bun.file(tuiFile).text()).toContain("- Shipped tui note.");
+				if (refusal === undefined) {
+					expect(recovered.exitCode).toBe(0);
+					expect(recovered.stdout).toContain("Authoritative rewrite written.");
+					expect(recovered.stdout).not.toContain("Do not run --pin");
+				} else {
+					expect(recovered.exitCode).toBe(2);
+					expect(recovered.stdout).toContain(
+						`UNKNOWN: ${changelogPath}: late notes not read: its text at v1.5.0 `,
+					);
+					expect(recovered.stdout).toContain("Do not run --pin yet: 1 changelog(s) are UNKNOWN (named above)");
+					expect(recovered.stdout).not.toContain("Authoritative rewrite written.");
+					expect(await Bun.file(file).text()).toBe(current);
 				}
 			});
 		}, 60_000);
