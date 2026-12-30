@@ -287,6 +287,9 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 	/** The warning an answered retry's end gives when its read for the failed turn (`error`) fails with `detail`. */
 	const unfound = (detail: string, error: string, outcome: string) =>
 		`The retry ended, but the session could not find its failed turns in its saved conversation (${detail}). So it did not save that the failed turn (${error}) was ${outcome}. A reloaded session does not show that outcome.`;
+	// The end leaves its kept turn to the next mark, and says so.
+	const nextMark = (error: string) =>
+		` It tries again at its next mark to save that the answer continued from the failed turn (${error}).`;
 
 	it("saves the answered retry's outcome, keeps the partial reply live and after a reload, warns of nothing (control)", async () => {
 		const run = await answeredRun("none");
@@ -313,13 +316,14 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 			expect(run.prompt).toBe("settled");
 			expect(run.idle).toBe("settled");
 			expect(run.ends).toEqual([true]);
-			// What was lost: no outcome on the failed partial reply, so the rebuilt context drops what the live one keeps.
-			expect(run.failed).toEqual([expect.objectContaining({ outcome: "none", continued: false })]);
+			// What was lost: the outcome on the failed partial reply. The run's end marks it `continued`, so the rebuilt
+			// context keeps what the live one keeps.
+			expect(run.failed).toEqual([expect.objectContaining({ outcome: "none", continued: true })]);
 			expect(run.live).toContain(PARTIAL);
-			expect(run.rebuilt).not.toContain(PARTIAL);
+			expect(run.rebuilt).toEqual(run.live);
 			const error = run.failed[0]?.error ?? "no failed turn";
 			expect(error).toContain("rate_limit_error");
-			expect(run.retryNotices).toEqual([unfound(detail, error, "recovered and continued from")]);
+			expect(run.retryNotices).toEqual([unfound(detail, error, "recovered") + nextMark(error)]);
 			// The user was told: the answer's handling goes on, and its usage report runs once per reply.
 			expect(run.publication).toBe("resolved");
 			expect([...run.observed].sort()).toEqual([...run.replies].sort());
@@ -351,7 +355,9 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		expect(run.rebuilt).not.toContain(PARTIAL);
 		const error = run.failed[0]?.error ?? "no failed turn";
 		expect(run.retryNotices).toEqual([
-			`The retry ended, but the session could not read the end of its saved conversation, or find its failed turns there (${RECORD_CHANGED}). So it did not save that the failed turn (${error}) was recovered and continued from. A reloaded session does not show that outcome.`,
+			`The retry ended, but the session could not read the end of its saved conversation, or find its failed turns there (${RECORD_CHANGED}). So it did not save that the failed turn (${error}) was recovered. A reloaded session does not show that outcome.${nextMark(error)}`,
+			// The run's end cannot mark it either: it names the turn.
+			`The run ended, but the session could not save that the answer continued from the failed turn (${error}) (${RECORD_CHANGED}). It tries again at its next mark, so a session reloaded before then does not show it.`,
 		]);
 		expect(run.publication).toBe("resolved");
 		expect([...run.observed].sort()).toEqual([...run.replies].sort());
