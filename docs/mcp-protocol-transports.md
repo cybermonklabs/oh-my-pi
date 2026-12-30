@@ -39,9 +39,11 @@ Declared in `src/mcp/host/contract.ts`; the host strips `omp/*` `_meta` keys bef
 | `omp/restart` | session → host | stop the upstream now and clear its crash history |
 | `omp/roots` | session → host | the session's roots, for a handshake-era server's `roots/list` |
 
+A session uses the daemon's host only when the daemon advertises the `mcp` module version (`MCP_MODULE_VERSION`, now 6) the session was built with; any other version, older or newer, means the in-process host. Version 6 hosts never follow a redirect of a `tools/call` and report `requestSent`, so a session never uses an older host that could send a call again after it ran.
+
 ### Errors
 
-A server's JSON-RPC error passes through both hops with its code, message and data. Failures of the upstream itself (spawn failure, exit, HTTP status, timeout) are sent as JSON-RPC error `1001` whose `data` is an `MCPTransportError` field for field (`transport`, `stage`, `failure`, `retryable`, `code`, `data`, `traceId`, and the exit code and stderr tail when a process died); the link rebuilds the same error object. Tool diagnostics and retry classification therefore work as they did when transports lived in the session.
+A server's JSON-RPC error passes through both hops with its code, message and data. Failures of the upstream itself (spawn failure, exit, HTTP status, timeout) are sent as JSON-RPC error `1001` whose `data` is an `MCPTransportError` field for field (`transport`, `stage`, `failure`, `retryable`, `requestSent`, `code`, `data`, `traceId`, and the exit code and stderr tail when a process died); the link rebuilds the same error object. A server error that failed the upstream's start, such as a refused `initialize`, travels in that envelope too, as `rpc` with `requestSent: false`, because the request never reached the server. Tool diagnostics and retry classification therefore work as they did when transports lived in the session.
 
 ### Deadlines, progress, abort
 
@@ -103,11 +105,11 @@ Modern mode:
 
 Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id.
 
-Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
+Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers and the link retargets to that identity; a request other than a tool call is retried once, and a tool call fails with an unknown outcome. A `tools/call` POST never follows a redirect: the redirect fails the call, which may have run where it was sent. A successful request that followed a same-origin redirect moves later requests to its target; an `initialize` redirected to another origin is refused. Every failure carries `requestSent`, false only when the request provably never left: not connected, an upstream the host could not start, or a connection that could not be opened (`ECONNREFUSED`, `ENOTFOUND` and the like) before a `tools/call` was written.
 
 ### Legacy HTTP+SSE (`host/sse-upstream.ts`)
 
-Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Stream loss fails accepted requests as non-retryable.
+Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Stream loss fails accepted requests as non-retryable. POSTs follow the redirect, endpoint and `requestSent` rules of Streamable HTTP above.
 
 ## Legacy adapter
 
@@ -128,7 +130,7 @@ Server requests are answered in the adapter: `ping` with `{}`, `roots/list` with
 
 ## Who retries what
 
-- **Upstream transports**: nothing.
-- **Host unit**: starts a stopped or crashed server on the next request, subject to the crash guard.
-- **Link**: one retry after a credential refresh on `401`/`403`.
-- **Tool bridge**: one reconnect and retry for failures marked retryable; never for a request that may have reached the server.
+- **Upstream transports**: nothing, except that a modern HTTP peer sends a `tools/call` refused with `HeaderMismatch` (`-32020`) once more after it fetches the tool list again. The protocol defines that refusal as coming before the tool runs.
+- **Host unit**: starts a stopped or crashed server on the next request, subject to the crash guard. A request that fails before it reaches the upstream (a start that failed, a wait for the tool's schema) is reported with `requestSent: false`.
+- **Link**: after a credential refresh on `401`/`403`, retries a request other than `tools/call` once; a refused `tools/call` fails and the refreshed credentials serve the next call. A request that fails before it is written to the tunnel is reported with `requestSent: false`.
+- **Tool bridge**: one reconnect and retry only for a failure with `requestSent: false`; any other failure of a sent call reports an unknown outcome (`mcpOutcome: "unknown"`).

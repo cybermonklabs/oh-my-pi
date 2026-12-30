@@ -335,4 +335,72 @@ describe("HTTP+SSE upstream (2024-11-05)", () => {
 			name: "AbortError",
 		});
 	});
+
+	/**
+	 * A server whose announced endpoint answers 307 to a move one level down for the methods `moved` names, and
+	 * answers every other request on its event stream. `received` lists the path and method of every POST.
+	 */
+	function serveMovingSse(moved: (method: unknown) => boolean): { url: string; received: string[] } {
+		let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const received: string[] = [];
+		const server = Bun.serve({
+			port: 0,
+			idleTimeout: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				if (request.method === "GET") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								stream = controller;
+								controller.enqueue(encoder.encode("event: endpoint\ndata: /mcp/messages/?s=1\n\n"));
+							},
+						}),
+						SSE,
+					);
+				}
+				const body: Frame = JSON.parse(await request.text());
+				received.push(`${url.pathname} ${body.method}`);
+				if (url.pathname === "/mcp/messages/" && moved(body.method)) {
+					return new Response(null, { status: 307, headers: { Location: `/mcp/moved/${url.search}` } });
+				}
+				if (body.id !== undefined) {
+					const frame = { jsonrpc: "2.0", id: body.id, result: { ok: body.method } };
+					stream?.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify(frame)}\n\n`));
+				}
+				return new Response(null, { status: 202 });
+			},
+		});
+		servers.push(server);
+		return { url: `http://127.0.0.1:${server.port}/mcp/sse`, received };
+	}
+
+	it("does not follow a redirect of a tool call the server may have run, and reports the call as sent", async () => {
+		const server = serveMovingSse(method => method === "tools/call");
+		const upstream = upstreamOf(sseSpec(server.url));
+		await upstream.connect();
+
+		const error = await rejectionOf(upstream.request("tools/call", { name: "write" }));
+
+		expect(error).toMatchObject({ failure: "http_status", code: 307, requestSent: true });
+		// The target, without the query that can carry credentials.
+		expect((error as Error).message).toContain(
+			`(redirect to ${new URL(server.url).origin}/mcp/moved/; configure the final endpoint directly)`,
+		);
+		expect(server.received).toEqual(["/mcp/messages/ tools/call"]);
+	});
+
+	it("learns a same-origin endpoint from a request that is not a tool call and sends tool calls there directly", async () => {
+		const server = serveMovingSse(method => method === "tools/list" || method === "tools/call");
+		const upstream = upstreamOf(sseSpec(server.url));
+		await upstream.connect();
+
+		expect(await upstream.request("tools/list", {})).toEqual({ ok: "tools/list" });
+		expect(await upstream.request("tools/call", { name: "write" })).toEqual({ ok: "tools/call" });
+		expect(server.received).toEqual([
+			"/mcp/messages/ tools/list",
+			"/mcp/moved/ tools/list",
+			"/mcp/moved/ tools/call",
+		]);
+	});
 });
