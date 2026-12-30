@@ -3,7 +3,8 @@
  * configured session store: `session.storage: sql` gets no row for it, which nothing would reclaim, and the host's
  * cleanup of the folder reclaims it. Its ref names the lease's file store, so every reader finds the transcript
  * whatever store the parent's session has: `history://`, `agent://`, the Agent Hub (transcript and activity), a shared
- * session's host, an RPC host's `get_subagent_messages`, a cold revive and the lease's size line. With
+ * session's host, an RPC host's `get_subagent_messages`, a cold revive, a seance's source lookup and the lease's size
+ * line. A subagent in a lease consults a session of the configured store there, as its parent does. With
  * `secrets.maskSessionStore` on, the file holds a held value's marker, as the store's rows did. The subagent runs on
  * the real executor against a scripted model ({@link openReviveEnv}).
  *
@@ -26,7 +27,9 @@ import { createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub
 import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import {
 	defaultSessionStorage,
@@ -36,6 +39,7 @@ import {
 	temporaryLeaseStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { resolveSeanceSource } from "@oh-my-pi/pi-coding-agent/task/seance";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
 	reportLeaseSizes,
@@ -70,9 +74,9 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-/** Spawn kept-alive subagent {@link ID} from a parent without a session file, under a SQL store, and park it. */
+/** Spawn kept-alive subagent {@link ID} from a parent without a session file, under a SQL store, and park it (`park: false` keeps it live). */
 async function runLeaseChild(
-	options: { settings?: Record<string, unknown>; assignment?: string } = {},
+	options: { settings?: Record<string, unknown>; assignment?: string; park?: boolean } = {},
 ): Promise<LeaseRun> {
 	const env = await openReviveEnv(options.settings);
 	cleanups.push(() => env.close());
@@ -114,8 +118,10 @@ async function runLeaseChild(
 	expect(execution.result.exitCode, execution.result.error).toBe(0);
 	const lease = execution.artifactsDir;
 	expect(path.basename(lease)).toStartWith("omp-task-");
-	await env.park(ID);
-	expect(AgentRegistry.global().get(ID)?.status).toBe("parked");
+	if (options.park !== false) {
+		await env.park(ID);
+		expect(AgentRegistry.global().get(ID)?.status).toBe("parked");
+	}
 	await sql.drain();
 	const sessionId = root.toolSession.getSessionId?.() ?? "";
 	return {
@@ -279,7 +285,119 @@ describe("a sessionless subagent's transcript under a SQL session store", () => 
 		},
 		CASE_TIMEOUT_MS,
 	);
+
+	it(
+		"lets a subagent of a sessionless task consult a session of the store",
+		async () => {
+			// If this regresses, the subagent, whose own store is its lease's files, looks for the source there and stops
+			// before the consult: "The selected session file was not found or could not be accessed."
+			const run = await runLeaseChild({ park: false });
+			const child = (AgentRegistry.global().get(ID)?.session as AgentSession | null | undefined)?.evalToolSession;
+			expect(child?.getSessionFile()).toBe(run.transcript);
+			const source = path.join(run.env.root, "saved", "saved-source.jsonl");
+			await run.sql.writeText(source, sessionText(child!.cwd, "saved-source", "Probe source context"));
+			await run.sql.drain();
+			expect({ row: await run.sql.exists(source), file: fs.existsSync(source) }).toEqual({ row: true, file: false });
+
+			expect(await consultFrom(child!, source, "ChildConsult")).toEqual({ source, exitCode: 0, error: undefined });
+			// Control: the sessionless task's own consult of the same source.
+			const parent = run.env.createLiveParent();
+			expect(await consultFrom(parent.toolSession, source, "ParentConsult")).toEqual({
+				source,
+				exitCode: 0,
+				error: undefined,
+			});
+		},
+		CASE_TIMEOUT_MS,
+	);
+
+	it(
+		"lets a sessionless task consult its subagent's transcript in the lease",
+		async () => {
+			// If this regresses, the task looks for a path in the lease in the store's rows, where it is not.
+			const run = await runLeaseChild();
+			const parent = run.env.createLiveParent();
+			expect(parent.toolSession.getSessionFile()).toBeNull();
+			expect(await consultFrom(parent.toolSession, run.transcript, "LeaseConsult")).toEqual({
+				source: run.transcript,
+				exitCode: 0,
+				error: undefined,
+			});
+		},
+		CASE_TIMEOUT_MS,
+	);
+
+	it(
+		"resolves a seance source in a lease from the lease's files, by path, in an artifacts tree and in a session dir",
+		async () => {
+			// If this regresses, a lookup that the configured store's rows serve misses a transcript in a lease.
+			const run = await runLeaseChild();
+			const header = (await loadSessionFile(run.transcript, temporaryLeaseStorage())).entries[0] as { id: string };
+			expect(header?.id).toBeString();
+			const cwd = run.env.root;
+			const source = path.join(run.env.root, "saved", "saved-source.jsonl");
+			await run.sql.writeText(source, sessionText(cwd, "saved-source", "Probe source context"));
+			await run.sql.drain();
+			const lookup = (selector: string, hints: { artifactsDirHint?: string; sessionDirHint?: string } = {}) =>
+				resolveSeanceSource(selector, { cwd, storage: run.sql, ...hints }).then(
+					resolved => `found ${resolved.id} at ${resolved.file}`,
+					(error: Error) => `error: ${error.message}`,
+				);
+			const found = `found ${header.id} at ${run.transcript}`;
+			expect({
+				store: await lookup(source),
+				path: await lookup(run.transcript),
+				artifactsTree: await lookup(ID, { artifactsDirHint: run.lease }),
+				sessionDir: await lookup(header.id, { sessionDirHint: run.lease }),
+			}).toEqual({ store: `found saved-source at ${source}`, path: found, artifactsTree: found, sessionDir: found });
+		},
+		CASE_TIMEOUT_MS,
+	);
 });
+
+/** A session file: its header and one user message. */
+function sessionText(cwd: string, id: string, text: string): string {
+	const timestamp = new Date().toISOString();
+	return `${[
+		{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd },
+		{
+			type: "message",
+			id: "q1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: text, timestamp: Date.now() },
+		},
+	]
+		.map(entry => JSON.stringify(entry))
+		.join("\n")}\n`;
+}
+
+/** Run the bundled seance from `session` on `source`; what it forked from and how it ended, or what it threw. */
+async function consultFrom(
+	session: Parameters<typeof runStructuredSubagent>[0]["session"],
+	source: string,
+	id: string,
+): Promise<{ source?: string; exitCode?: number; error?: string; threw?: string }> {
+	try {
+		const consult = await runStructuredSubagent({
+			session,
+			invocationKind: "task",
+			assignment: "What did the source session ask?",
+			agent: "seance",
+			model: SPAWN_MODEL,
+			sourceSession: source,
+			identity: { id },
+			keepAlive: false,
+		});
+		return {
+			source: consult.policy.preparedSession?.fork.sourceFile,
+			exitCode: consult.result.exitCode,
+			error: consult.result.error,
+		};
+	} catch (error) {
+		return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+	}
+}
 
 /** Only the members CollabHost touches while a guest joins and fetches (`test/collab/host-transcript-storage.test.ts`). */
 function hostContext(storage: SessionStorage): InteractiveModeContext {

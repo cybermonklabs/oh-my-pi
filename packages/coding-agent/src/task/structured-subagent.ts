@@ -34,7 +34,13 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { type SessionStorage, sessionTreeStorage, temporaryLeaseStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	isInTemporaryLease,
+	type SessionStorage,
+	sessionTreeStorage,
+	temporaryLeaseStorage,
+} from "../session/session-storage";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
@@ -565,10 +571,15 @@ export async function resolveEffectiveSubagentPolicy(
 	if (agentName === SEANCE_AGENT_NAME && !isBundledSeance(agent)) assertPlanControlsAllowed(request, planMode);
 	let preparedSeance: { modelPatterns: string[]; session: PreparedSeanceSession } | undefined;
 	if (isBundledSeance(agent)) {
+		const callerFile = request.session.getSessionFile();
+		// A caller in a temporary lease has the lease's file store as its tree store, but a session it consults is
+		// where its root finds one: in the configured store, or, for a path in a lease, in the lease's file store.
+		const sourceStorage =
+			callerFile && isInTemporaryLease(callerFile) ? defaultSessionStorage() : sessionTreeStorage(request.session);
 		try {
 			preparedSeance = await prepareSeance({
 				session: request.session,
-				storage: sessionTreeStorage(request.session),
+				storage: sourceStorage,
 				invocationKind: request.invocationKind,
 				agent,
 				sourceSession: request.sourceSession,
