@@ -2585,7 +2585,6 @@ def previous_report(out_dir, api=gh_api):
     return done()
 
 
-
 # The rows whose failures the summary compares with a run of the merge base with the E9 composition
 # (base_report): a test row, whose failures are test names. A findings row (checkts) names no test,
 # so nothing of it is compared.
@@ -7921,7 +7920,10 @@ def selftest_body(d):
           {"a body that returns": (0, 0), "a body that fails": (0, 0), "a body that raises": (0, 0)})
     # SIGTERM (a cancelled CI job, `timeout`) and SIGHUP end a run through the same removal: a child
     # running selftest_in_temp, sent each signal in the middle of its body, leaves nothing in a
-    # TMPDIR of its own and exits 128 + the signal.
+    # TMPDIR of its own and exits 128 + the signal. The body sleeps in short steps: Python runs a
+    # handler at its next check between bytecodes, so a signal that lands after the last check
+    # before one long sleep waits for that whole sleep (6 of 40 children waited out 60 s so, under
+    # load); a loop checks again every step.
     import signal
     killed = {}
     child_code = ("import importlib.util, sys, time\n"
@@ -7931,7 +7933,8 @@ def selftest_body(d):
                   "def body(w):\n"
                   "    open(w + '/fixture', 'w').write('x')\n"
                   "    print('ready', flush=True)\n"
-                  "    time.sleep(120)\n"
+                  "    while True:\n"
+                  "        time.sleep(0.1)\n"
                   "sc.selftest_in_temp(body)\n")
     for sig in (signal.SIGTERM, signal.SIGHUP):
         private = tempfile.mkdtemp(prefix="selftest-signal-", dir=d)
