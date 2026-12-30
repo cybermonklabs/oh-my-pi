@@ -108,6 +108,7 @@ import {
 	operatorTitleText,
 } from "./messages";
 import {
+	calculateFullJitterRetryDelayMs,
 	calculateRetryBackoffDelayMs,
 	findRetryFallbackCandidates,
 	formatRetryFallbackBaseSelector,
@@ -179,6 +180,10 @@ const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
+/** Retry attempts a statusless wire failure keeps on the same model before the fallback chain is consulted. */
+const CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS = 2;
+/** Marker a provider's formatted failure event leaves on the persisted message, e.g. `(code=model_error)`. */
+const PROVIDER_FAILURE_EVENT_CODE_RE = /\(code=[^)]+\)/;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
@@ -195,11 +200,6 @@ const HTTP2_STREAM_RESET_ERROR_RE =
 // eligible for preserved-turn continuation on resolved tool turns.
 const PREMATURE_STREAM_CLOSE_ERROR_RE =
 	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded)/i;
-// A gateway's in-band error frame standing in for a cut upstream stream
-// (`code=upstream_stream_truncated`, as Codex and Anthropic diagnostics render
-// it): the transport, not the model, ended the turn.
-const GATEWAY_STREAM_TRUNCATION_ERROR_RE = /\bcode=upstream_stream_truncated\b/;
-
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
  * plus Node/Bun `AbortError`s (`"The operation was aborted"`) surfaced by
@@ -2793,35 +2793,46 @@ export class TurnRecovery {
 		);
 	}
 	/**
-	 * First-attempt mid-stream transport drop with streamed progress: the socket
-	 * died, or a gateway reported the upstream stream truncated, after the model
-	 * had already emitted reasoning or tool calls, so the failure says nothing
-	 * about model health — retry the same model once before consulting the
-	 * fallback chain. A drop with no streamed content keeps the immediate
-	 * fallback (a different route may genuinely help), as do later attempts.
-	 * Never applies once the retry budget is spent (e.g. `retry.maxRetries: 0`):
-	 * there is no same-model retry left, so the fallback-chain consult is the
-	 * only recovery. Mirrors the stall handler's socket check, extended to turns
-	 * with tool calls.
+	 * Whether the fallback chain waits for another try on the same model: the wire died
+	 * ({@link AIError.Flag.Connection}) on a request that no layer below turn recovery has repeated. Nothing the
+	 * model produced caused it, and another model reads the whole context again without a prompt cache.
+	 *
+	 * Two signs show that no lower layer repeated it. Either the model had begun to stream, which is where every
+	 * lower retry ends. Or the text is one that no provider loop repeats, such as `premature close` or an in-band
+	 * `TransferEncodingError`. A failure such a loop does repeat has spent the loop's whole budget by now, and a hold
+	 * would spend it again.
+	 *
+	 * Held for the first {@link CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS} attempts, so the model is asked three times in
+	 * all. Each waits a random part of its backoff window: a gateway that restarts cuts every session at once, and
+	 * they must not come back at once.
+	 *
+	 * Not held: a capacity limit, which the same request meets again; a refusal and an account-policy denial, which
+	 * repeat; and a timeout, where each try costs a whole first-event window. With the budget spent
+	 * (`retry.maxRetries: 0`) the chain is the only recovery.
 	 */
-	#isFirstAttemptMidStreamTransportDrop(
-		message: AssistantMessage,
-		id: number,
-		retryBudgetExhausted: boolean,
-	): boolean {
-		if (this.#retryAttempt !== 1 || retryBudgetExhausted) return false;
+	#holdsChainForConnectionRetry(message: AssistantMessage, id: number, retryBudgetExhausted: boolean): boolean {
+		if (retryBudgetExhausted || this.#retryAttempt > CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS) return false;
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
-		const errorMessage = message.errorMessage ?? "";
-		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
-			return false;
+		if (AIError.is(id, AIError.Flag.Timeout)) return false;
+		if (AIError.is(id, AIError.Flag.AccountPolicy) || this.isClassifierRefusal(message)) return false;
+		if (!AIError.is(id, AIError.Flag.Connection)) return false;
+		if (
+			message.content.some(
+				block =>
+					(block.type === "thinking" && block.thinking.trim().length > 0) ||
+					block.type === "redactedThinking" ||
+					block.type === "toolCall" ||
+					(block.type === "text" && block.text.trim().length > 0),
+			)
+		) {
+			return true;
 		}
-		return message.content.some(
-			block =>
-				(block.type === "thinking" && block.thinking.trim().length > 0) ||
-				block.type === "toolCall" ||
-				(block.type === "text" && block.text.trim().length > 0),
-		);
+		// Nothing streamed, so the text decides. A `(code=…)` marker comes from a provider that repeats by its
+		// event's code (`openai-codex-responses`), whatever the prose around it says.
+		if (PROVIDER_FAILURE_EVENT_CODE_RE.test(message.errorMessage ?? "")) return false;
+		// Every loop that reads the text gates on `isProviderRetryableError`: what it rejects was sent only once.
+		return !AIError.isProviderRetryableError(new Error(message.errorMessage ?? ""));
 	}
 
 	/** Checks whether a provider error represents a classifier refusal. */
@@ -3921,9 +3932,13 @@ export class TurnRecovery {
 					})
 				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		// Spread held wire retries across the whole backoff window.
+		const connectionHold = this.#holdsChainForConnectionRetry(message, id, retryBudgetExhausted);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
-			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+			: connectionHold
+				? calculateFullJitterRetryDelayMs(retrySettings.baseDelayMs, this.#retryAttempt)
+				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		// Transient rate/concurrency caps stay on the same credential, but must
 		// honor their reason-specific windows. The default exponential base
 		// (≈500ms, capped at 8s) otherwise re-hits the cap and burns the retry
@@ -4334,7 +4349,7 @@ export class TurnRecovery {
 					!sameModelSteerReplay &&
 					(!waitForSiblingCredential || billingCap) &&
 					!refusalWalkRepeats &&
-					!this.#isFirstAttemptMidStreamTransportDrop(message, id, retryBudgetExhausted)) ||
+					!connectionHold) ||
 					options?.fireworksFastFallback === true);
 			if (walks) {
 				if (longUsageLimitFallback) {

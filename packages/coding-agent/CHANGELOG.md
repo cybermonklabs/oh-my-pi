@@ -199,6 +199,7 @@
 - `/context` shows a restored failed reply with its own time and origin.
 - A prompt no longer hangs when the cost cap or the run's deadline stops omp right after a rule interrupted the reply.
 - `retry.usageAwareFallback` checks the model a `before_agent_start` handler switched to instead of the one before it, for prompts and for custom messages that start a turn. A prompt the check refuses no longer loses the context queued for it.
+- When the connection breaks while a model answers, omp asks the same model up to two more times before it goes to a fallback model, which would read the whole conversation again. The waits are random, so sessions that a restarted gateway cut together do not come back together.
 - A prompt no longer hangs when the cost cap stops an automatic retry before its request, or `--max-time` passes while omp waits to retry. The retry ends as failed, with the provider's error.
 - A `discard` rule interrupt also removes the reply when omp prunes an outdated tool result at the same moment, and omp goes on with the rule's reminder.
 
