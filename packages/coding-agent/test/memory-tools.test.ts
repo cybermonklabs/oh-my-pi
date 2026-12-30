@@ -989,10 +989,10 @@ describe("Mnemopi backend lifecycle", () => {
 			const retain = banks.find(memory => memory !== shared)!;
 			expect(banks).toHaveLength(2);
 			expect(banks).toContain(shared);
-			// A lock wait holds the store worker for up to its connection's busy timeout, so that
-			// timeout is the bound: read it from each bank's worker connection when final retention
-			// starts, and again as each flush starts. Timing dispose instead would also time CPU work
-			// that a loaded runner stretches past any fixed limit.
+			// A lock wait holds the store worker, and the connection's busy timeout bounds how long
+			// SQLite's busy handler sleeps on each lock attempt. Read that timeout from each bank's
+			// worker connection when final retention starts, and again as each flush starts. Timing
+			// dispose instead would also time CPU work that a loaded runner stretches past any fixed limit.
 			const busyTimeoutMs = new Map<string, number>();
 			const sample = async (memory: MnemopiBank, point: string): Promise<void> => {
 				busyTimeoutMs.set(
@@ -1047,8 +1047,9 @@ describe("Mnemopi backend lifecycle", () => {
 
 			await state.dispose({ timeoutMs: BUDGET_MS });
 			registeredMnemopiState = undefined;
-			// A budget expiry detaches consolidate (#3641), and the banks close once it settles.
-			// Hold the lock until then, so the shared write meets it on every runner.
+			// A budget expiry detaches consolidate (#3641), and dispose attempts the closes once it
+			// settles. Hold the lock until both close attempts settle, so the shared write meets it on
+			// every runner.
 			await Promise.all(closed);
 
 			expect(sharedFlushSpy).toHaveBeenCalledTimes(1);

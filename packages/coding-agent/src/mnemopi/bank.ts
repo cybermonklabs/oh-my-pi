@@ -229,12 +229,12 @@ export class MnemopiBank {
 		return this.#run(bank => bank.retentionCursorRows(sessionId));
 	}
 
-	/** Caps how long the bank's connection waits on another writer's lock. */
+	/** Sets the SQLite busy timeout on the bank's connection, in milliseconds. */
 	setBusyTimeout(timeoutMs: number): Promise<void> {
 		return this.#run(bank => bank.setBusyTimeout(timeoutMs));
 	}
 
-	/** How long the bank's connection waits on another writer's lock, in milliseconds. */
+	/** The busy timeout set on the bank's connection, in milliseconds, as `PRAGMA busy_timeout` reports it. */
 	busyTimeout(): Promise<number> {
 		return this.#run(bank => bank.busyTimeout());
 	}
