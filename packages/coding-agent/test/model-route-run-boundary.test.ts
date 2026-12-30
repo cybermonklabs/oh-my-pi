@@ -1043,6 +1043,67 @@ describe("the record of cooling models", () => {
 		},
 	);
 
+	describe.each(["the session that failed", "a second session"])("without another model, %s", asker => {
+		/** The next prompt after SONNET failed with `failure`; `untilMs` is the end of its cooldown. */
+		async function askAgain(failure: string) {
+			const first = h.fallback({ settings: NO_RETRY, respond: { [SONNET]: [{ throw: failure }] } });
+			await turn(first.session);
+			const { untilMs } = h.registry.selectorSuppression(SONNET)!;
+			const run = asker === "a second session" ? h.fallback() : first;
+			run.requested.length = 0;
+			mockSchedulerWaitWithClock();
+			const askedAt = Date.now();
+			await turn(run.session, "Next");
+			return { requested: run.requested, stop: run.events("agent_end").at(-1)?.stop, untilMs, askedAt };
+		}
+
+		it.each(["429 Too Many Requests", "503 Service overloaded"])(
+			"waits for an end the provider stated, then sends: %s",
+			async failure => {
+				const { requested, stop, untilMs } = await askAgain(`${failure} retry-after-ms=60000`);
+				expect(requested).toEqual([SONNET]);
+				expect(stop).toBeUndefined();
+				expect(Date.now()).toBeGreaterThanOrEqual(untilMs);
+			},
+		);
+
+		it.each(["429 Too Many Requests", "503 Service overloaded"])(
+			"sends nothing before a stated end past retry.maxDelayMs, and names it: %s",
+			async failure => {
+				const { requested, stop, untilMs } = await askAgain(`${failure} retry-after-ms=${10 * 60_000}`);
+				expect(requested).toEqual([]);
+				expect(stop).toMatchObject({
+					code: "model_cooldown",
+					retryable: true,
+					route: SONNET,
+					retryAtMs: untilMs,
+				});
+			},
+		);
+
+		it("sends at once after a usage limit, whose account can be free sooner", async () => {
+			const { requested, askedAt } = await askAgain(`${SPENT} retry-after-ms=${10 * 60_000}`);
+			expect(requested).toEqual([SONNET]);
+			expect(Date.now() - askedAt).toBeLessThan(1000);
+		});
+	});
+
+	it.each(["429 Too Many Requests", SPENT])(
+		"an end the provider stated holds the session that failed when no model of its chain can serve: %s",
+		async failure => {
+			const { session, requested, events } = h.fallback({
+				chains: [MINI],
+				settings: NO_RETRY,
+				respond: { [SONNET]: [{ throw: `${failure} retry-after-ms=${10 * 60_000}` }] },
+			});
+			loseKey(MINI);
+			await turn(session);
+			await turn(session, "Next");
+			expect(requested).toEqual([SONNET]);
+			expect(events("agent_end").at(-1)?.stop).toMatchObject({ code: "model_cooldown", route: SONNET });
+		},
+	);
+
 	/** The ends of the cooldowns a session wrote to its transcript. */
 	const recordedEnds = (sessionManager: SessionManager) =>
 		sessionManager

@@ -4280,8 +4280,8 @@ export class TurnRecovery {
 	 *   (`sameModelRetry`) or when no other route can serve at all (`retriesFailedRoute`): nothing is recorded,
 	 *   since the hook would pass the cooling route over;
 	 * - `end`: no other route can serve and none is cooling, and no same-model retry follows: the cooldown is
-	 *   recorded as walk-only (`RouteFailure.walkOnly`), so the session's next prompt goes to its model, and the
-	 *   policy ends the turn;
+	 *   recorded, and the policy ends the turn. With no other candidate at all, a usage limit is recorded as walk-only
+	 *   (`RouteFailure.walkOnly`), so the session's next prompt goes to its model;
 	 * - `cancelled`: an abort stopped the key reads.
 	 *
 	 * The route the walk leaves, the requested model included, is held back for the rest of the saga (`#heldRoutes`),
@@ -4312,7 +4312,10 @@ export class TurnRecovery {
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
-			if (!contentRefused) router.recordFailure(serving, { ...options.failure, walkOnly: true });
+			const { failure } = options;
+			if (!contentRefused) {
+				router.recordFailure(serving, failure.cause === "usage" ? { ...failure, walkOnly: true } : failure);
+			}
 			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn
@@ -4400,11 +4403,8 @@ export class TurnRecovery {
 							? "same"
 							: "end";
 		if (outcome === "same") return outcome;
-		if (outcome === "end") {
-			if (!contentRefused) router.recordFailure(serving, { ...options.failure, walkOnly: true });
-			return outcome;
-		}
 		if (!contentRefused) router.recordFailure(serving, options.failure);
+		if (outcome === "end") return outcome;
 		this.#lastFailureCause = failedTurnFallbackCause(failed);
 		this.#heldRoutes.add(failedRoute);
 		for (const candidate of candidates) {

@@ -22,13 +22,15 @@
  * longer hint set. A cooldown ends at its deadline and only then: no prompt, message,
  * daemon prompt, compaction, person's choice or other input ends one.
  *
- * A failure for which its session finds no other model holds that session never: its next prompt, and its resume,
- * go to the model. Where the provider stated the end, the record is walk-only (`RouteFailure.walkOnly`): a session
- * that asks for the model and serves on it passes over the record, and every other choice reads it as a cooldown
- * ({@link ModelRouter.cooldownOf}): a walk passes the model over as a fallback of another model, and a session that
- * serves on a fallback of it does not go back to it before the record ends. A cooldown that holds every request
- * stands over a walk-only one of the same route. Where no provider stated the end, it is a guess
- * (`RouteFailure`, `estimated`) that holds no session without another model, whichever session failed.
+ * An end the provider stated holds every session that has no other model, the one that failed included: its next
+ * prompt waits for that end or ends with the stop. One record with such an end is walk-only
+ * (`RouteFailure.walkOnly`): a usage limit of a model that has no other candidate. The account is the credential
+ * store's to hold until its reset, a saved reset or a top-up, so a session that asks for the model and serves on it
+ * passes over the record, and every other choice reads it as a cooldown ({@link ModelRouter.cooldownOf}): a walk
+ * passes the model over as a fallback of another model, and a session that serves on a fallback of it does not go
+ * back to it before the record ends. A cooldown that holds every request stands over a walk-only one of the same
+ * route. Where no provider stated the end, it is a guess (`RouteFailure`, `estimated`) that holds no session without
+ * another model, whichever session failed.
  *
  * What it answers. {@link ModelRouter.choose} takes the candidates in their order (the requested
  * model, then its chain) and answers the first that a host's test does not pass over (`excludes`),
