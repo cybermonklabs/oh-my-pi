@@ -638,28 +638,37 @@ const STRIP_SCHEMA_VALUE_KEYS = [
 const STRIP_SCHEMA_MAP_KEYS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"] as const;
 
 /**
- * Recursively strip human-readable `description` annotations from a JSON Schema,
- * descending only through schema-valued keywords so a property literally named
- * `"description"` inside a `properties`/`$defs` map keeps its schema (only its own
- * annotation is dropped), and data-bearing keywords (`default`/`const`/`examples`)
- * are never traversed. Mutates `node` in place — callers pass a clone.
+ * Recursively strip the `keyword` annotation (`description`, or the `pattern` assertion) from a JSON Schema,
+ * descending only through schema-valued keywords so a property literally named `"description"` or `"pattern"`
+ * inside a `properties`/`$defs` map keeps its schema (only its own keyword is dropped), and data-bearing keywords
+ * (`default`/`const`/`examples`) are never traversed. Mutates `node` in place — callers pass a clone.
  */
-function stripSchemaDescriptionsInPlace(node: unknown): void {
+function stripSchemaKeywordInPlace(node: unknown, keyword: "description" | "pattern"): void {
 	if (Array.isArray(node)) {
-		for (const child of node) stripSchemaDescriptionsInPlace(child);
+		for (const child of node) stripSchemaKeywordInPlace(child, keyword);
 		return;
 	}
 	if (!isRecord(node)) return;
-	delete node.description;
+	delete node[keyword];
 	for (const key of STRIP_SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(node, key)) stripSchemaDescriptionsInPlace(node[key]);
+		if (Object.hasOwn(node, key)) stripSchemaKeywordInPlace(node[key], keyword);
 	}
 	for (const mapKey of STRIP_SCHEMA_MAP_KEYS) {
 		const map = node[mapKey];
 		if (isRecord(map)) {
-			for (const key in map) stripSchemaDescriptionsInPlace(map[key]);
+			for (const key in map) stripSchemaKeywordInPlace(map[key], keyword);
 		}
 	}
+}
+
+/**
+ * A deep clone of `schema` without its `pattern` assertions. A host that checks only the request's
+ * top-level tools passes an `additional_tools` item on unchecked, so such items carry no pattern.
+ */
+export function stripSchemaPatterns(schema: Record<string, unknown>): Record<string, unknown> {
+	const clone = structuredClone(schema);
+	stripSchemaKeywordInPlace(clone, "pattern");
+	return clone;
 }
 
 /**
@@ -671,7 +680,7 @@ function stripSchemaDescriptionsInPlace(node: unknown): void {
 export function stripSchemaDescriptions(schema: Record<string, unknown>): Record<string, unknown> {
 	return stamp(schema, kStrippedSchema, source => {
 		const clone = structuredClone(source);
-		stripSchemaDescriptionsInPlace(clone);
+		stripSchemaKeywordInPlace(clone, "description");
 		return clone;
 	});
 }

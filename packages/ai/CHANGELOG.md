@@ -13,6 +13,8 @@
 ### Fixed
 
 - A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
+- A model that reads its Responses input append-only (`isAppendOnlyModel`) sends an added tool as an `additional_tools` item on any host, not only at the catalog endpoint, and that item declares its tools without `strict` and without schema `pattern`s.
+- A Responses request replays only the tool records of its own provider and model. A session that went to another model and came back no longer has its declared tools rewritten from the other model's record.
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.

@@ -108,6 +108,7 @@ import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthro
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	type CursorExecResolvedCarrier,
@@ -2222,6 +2223,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#inheritedProviderPromptCacheKey: string | undefined;
 	/** Forced head-fold events so far (see {@link SessionToolsHost.forcedSeq}). */
 	#forcedHeadSeq = 0;
+	/**
+	 * The forced-event sequence of this transcript's latest compaction: an append-only model's head folded
+	 * before it may fold again, and no other event folds one (see {@link #headFoldAllowed}).
+	 */
+	#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
 	#unpersistedHead: HeadFold | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
@@ -4390,10 +4396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			memoryBackendSession: () => this,
 			forcedSeq: () => this.#forcedHeadSeq,
-			headFoldAllowed: (modelKey, foldedAtSeq) =>
-				foldedAtSeq < this.#forcedHeadSeq ||
-				this.#promptCachePersistentFor(modelKey) ||
-				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
+			headFoldAllowed: (modelKey, foldedAtSeq) => this.#headFoldAllowed(modelKey, foldedAtSeq),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
@@ -4873,7 +4876,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebaseAfterCompaction: () => {
 				this.#stats.rebaseAfterCompaction();
 				this.#persistedMessageKeys.releaseKeys();
-				// The history the head's cache covered is gone: fold held drift into the head now.
+				// The history the head's cache covered is gone: fold held drift into the head now. The fold's
+				// own forced event is the compaction that lets an append-only model's head fold.
+				this.#compactionHeadSeq = this.#forcedHeadSeq + 1;
 				this.forceHeadFold().catch(error => {
 					logger.warn("Head fold after compaction failed", { error: String(error) });
 				});
@@ -9578,6 +9583,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
+		// A compaction of the transcript left behind folds nothing in this one.
+		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
 		this.#tools.reconcileHead().catch(error => {
 			logger.warn("Head reconcile after a transcript change failed", { error: String(error) });
@@ -9592,9 +9599,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const memo = this.#persistedHeadMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
 		let head: PersistedHead | undefined;
+		// An append-only model keeps its head until a compaction; one from before the latest compaction is not kept.
+		const appendOnly = isAppendOnlyModel(model);
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
-			if (entry.type === "reset_boundary") break;
+			if (entry.type === "reset_boundary" || (appendOnly && entry.type === "compaction")) break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
@@ -9630,6 +9639,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#moveModelPrefix(provider: string, modelId: string): void {
 		const key = cacheModelKey(provider, modelId);
 		this.#modelPrefixEpochs.set(key, (this.#modelPrefixEpochs.get(key) ?? 0) + 1);
+	}
+
+	/**
+	 * Whether a held change may fold into `modelKey`'s head, folded at forced-event sequence `foldedAtSeq`. A
+	 * model that reads its input append-only ({@link isAppendOnlyModel}) keeps its sent head until a compaction:
+	 * no cold cache, forced event, restart or new version folds it. Any other model folds after a forced event,
+	 * on a persistent cache, or once its cache is cold and no request is writing it.
+	 */
+	#headFoldAllowed(modelKey: string, foldedAtSeq: number): boolean {
+		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		if (isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) {
+			return foldedAtSeq < this.#compactionHeadSeq;
+		}
+		return (
+			foldedAtSeq < this.#forcedHeadSeq ||
+			this.#promptCachePersistentFor(modelKey) ||
+			(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey))
+		);
 	}
 
 	/**
