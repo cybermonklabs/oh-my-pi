@@ -1257,7 +1257,10 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists.
+          # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists;
+          # sc.py loads known_unchecked.py and nextest_outcomes.py from it by path; and its
+          # known-unchecked.txt is the list the summary reads, since the known-failure list it is given
+          # is this tree's (a list of another tree is read from beside that tree's known-failure list).
           sparse-checkout: |
             .github/sami-checks
             .github/sami

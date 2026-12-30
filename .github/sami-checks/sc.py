@@ -20,7 +20,9 @@
                                            the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read;
-                                           KNOWN_UNCHECKED is the known-unchecked list (default: .github/sami/known-unchecked.txt)
+                                           KNOWN_UNCHECKED is the known-unchecked list (default: the .github/sami/known-unchecked.txt
+                                           of the tree whose .github/sami-checks holds KNOWN, else the one beside sc.py); the
+                                           summary says which list it read, and stops when KNOWN's tree has no list
   sc.py unreadable-pass SUMMARY VERDICT WHY   a passing summary's report that could not be written (WHY): the verdict
                                            file and SUMMARY read UNKNOWN, and the new exit line on stdout
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
@@ -94,9 +96,11 @@ the known-unchecked list (.github/sami/known-unchecked.txt, read through .github
 known_unchecked.py, as pc.py reads it) alone answers for it: listed for its row, user and unit, it
 reads KNOWN with the list's reason; not listed, its unit reads UNKNOWN, which fails the gate; a
 pass as the other user covers no UNCHECKED test. A listed test that passed is reported as stale,
-and a list that cannot be read stops the summary, naming it. One attempt that genuinely failed
-makes the test a failure: that attempt is the only evidence there is, and a marker on a later
-payload line names nothing.
+and a list that cannot be read stops the summary, naming it. The summary reads the list of the
+tree that holds the known-failure list it is given (the tested tree's, when that list is the
+tested tree's), never the list beside sc.py in its place, and says which list it read on every
+run. One attempt that genuinely failed makes the test a failure: that attempt is the only
+evidence there is, and a marker on a later payload line names nothing.
 A test that started and never ended is named. A failure with a `flaky: ` entry reads KNOWN
 only when the test passed in a retry of its whole unit in the same job (the unit's command again,
 at most twice; on the platform rows, nextest's own retry of the test's own process).
@@ -2083,6 +2087,55 @@ def read_known_unchecked(path=None):
         sys.exit(f"::error::{e}")
 
 
+def summary_known_unchecked(known_path=None, known_unchecked_path=None):
+    """(the known-unchecked list the summary reads, the words that say which list or lists it read),
+    which the summary prints on every run (summary.md and stderr). The list the caller names
+    (KNOWN_UNCHECKED); else the list of the tree that holds the known-failure list KNOWN, when KNOWN
+    is that tree's .github/sami-checks/ file: its .github/sami/known-unchecked.txt; else the list
+    beside this sc.py (KNOWN_UNCHECKED). A summary run from another tree's sc.py (sami-checks.yml's
+    tool checkout) so reads the tested tree's list, as it reads that tree's known failures, and
+    never its own tree's list in its place. A tree that holds KNOWN but no list stops the summary,
+    naming both: which UNCHECKED tests that tree lists cannot be told."""
+    def shown(p):
+        rel = os.path.relpath(p)
+        return os.path.abspath(p) if rel.startswith("..") else rel
+
+    def entries(n):
+        return f"{n} entr{'y' if n == 1 else 'ies'}"
+
+    tool = KNOWN_UNCHECKED
+    if known_unchecked_path is not None:
+        ku = read_known_unchecked(known_unchecked_path)
+        return ku, f"`{shown(known_unchecked_path)}` ({entries(len(ku))}), the list the caller named"
+    tree_list = None
+    if known_path is not None:
+        here = os.path.dirname(os.path.abspath(known_path))
+        if os.path.basename(here) == "sami-checks" and os.path.basename(os.path.dirname(here)) == ".github":
+            tree_list = os.path.join(os.path.dirname(here), "sami", "known-unchecked.txt")
+    if tree_list is None or os.path.realpath(tree_list) == os.path.realpath(tool):
+        ku = read_known_unchecked(tool)
+        whose = ("in the tree that also holds the known-failure list" if tree_list is not None else
+                 "since no known-failure list was named" if known_path is None else
+                 f"since the known-failure list `{shown(known_path)}` is in no tree's .github/sami-checks")
+        return ku, f"`{shown(tool)}` ({entries(len(ku))}), the list beside this sc.py, {whose}"
+    if not os.path.lexists(tree_list):
+        sys.exit(f"::error::the known-failure list {shown(known_path)} is in a tree with no .github/sami/known-unchecked.txt "
+                 f"({shown(tree_list)} is not there), so which UNCHECKED tests that tree lists cannot be told; the list "
+                 f"beside this sc.py ({shown(tool)}) is another tree's and is not read in its place")
+    ku = read_known_unchecked(tree_list)
+    try:
+        own = KU.read(tool, ANY_UNIT_ROWS)
+    except KU.Unreadable as e:
+        other = f"the list beside this sc.py could not be read ({e}) and is not used"
+    else:
+        only_own, only_tree = set(own.items()) - set(ku.items()), set(ku.items()) - set(own.items())
+        other = (f"the list beside this sc.py, `{shown(tool)}`, has the same entries" if not only_own and not only_tree else
+                 f"the list beside this sc.py, `{shown(tool)}`, differs ({entries(len(only_own))} only there, "
+                 f"{entries(len(only_tree))} only here) and is not used")
+    return ku, (f"`{shown(tree_list)}` ({entries(len(ku))}), the list of the tree that holds the known-failure list "
+                f"`{shown(known_path)}`; {other}")
+
+
 def rust_literals(text):
     """The string literals of Rust source (plain, byte and raw), comments and chars left out:
     [(offset, text)]."""
@@ -2863,16 +2916,20 @@ def summary_rows():
     return rows
 
 
-def cmd_summary(results_dir, build_dir, known_path=None, known_unchecked_path=None):
+def cmd_summary(results_dir, build_dir, known_path=None, known_unchecked_path=None, say_list=False):
     # A known-failure list the caller names and that is not there is a list the summary could not
     # read: without it every known failure would read NEW, and no stale entry could be listed.
     if known_path is not None and not os.path.isfile(known_path):
         sys.exit(f"::error::the known-failure list {known_path} is not a file, so no failure could be read as known")
     known = read_known(known_path)
     skips = read_known_skips(known_path)
-    # The known-unchecked list (KNOWN_UNCHECKED unless the caller names another), which alone answers
-    # for a test that is UNCHECKED: one it cannot read stops the summary here, naming it.
-    known_unchecked = read_known_unchecked(known_unchecked_path)
+    # The known-unchecked list (KNOWN_UNCHECKED, else the list of KNOWN's tree, else the one beside
+    # this sc.py: summary_known_unchecked), which alone answers for a test that is UNCHECKED: one it
+    # cannot read stops the summary here, naming it. Which list it read is said on every run: in
+    # summary.md, and, for `sc.py summary` (summary_main: say_list), on stderr now, before any stop.
+    known_unchecked, ku_read = summary_known_unchecked(known_path, known_unchecked_path)
+    if say_list:
+        print(f"sami-checks summary: the known-unchecked list read: {ku_read}", file=sys.stderr)
 
     def unread_reading(r, row, f):
         """The reading of failure f of result r when an attempt of its test carried a shape no row of
@@ -3293,6 +3350,7 @@ def cmd_summary(results_dir, build_dir, known_path=None, known_unchecked_path=No
                           f"**THE FIRST-SEEN CONTROL FAILED**: the plant `{needle}` does not read first seen at this cut in "
                           + (", ".join(f"`{u}`" for u in unseen) or "any unit: its row has none") + "."), ""]
     top[:0] = seen_top
+    top += [f"**Known-unchecked list read**: {ku_read}.", ""]
     lines.append("")
     # A known entry whose test passed, or that its unit no longer has, is listed for removal, and the
     # summary fails until it is removed: the list only shrinks. An entry whose unit did not report is
@@ -3527,7 +3585,7 @@ def summary_main(args):
     cannot read, a result that does not parse, a fault of its own) judged no row: it says so on
     stderr and exits 2, so that 1 always means a fault it found."""
     try:
-        return cmd_summary(*args)
+        return cmd_summary(*args, say_list=True)
     except SystemExit as e:
         if isinstance(e.code, str):
             print(e.code, file=sys.stderr)
@@ -5558,6 +5616,106 @@ def selftest():
     check("  an entry for the other user does not name it", (rc, f"| {ws_title} | **UNKNOWN** |" in out), (2, True))
     rc, out = summary(ku=ku("set-runner\trunner\tpi-shell\tw::u\tanother row's reason\n"))
     check("  nor does an entry for another row", (rc, f"| {ws_title} | **UNKNOWN** |" in out), (2, True))
+    # Which list the summary reads (summary_known_unchecked), said on every run. With 3 arguments it
+    # reads the list of the tree that holds KNOWN, never the list beside sc.py in its place:
+    # sami-checks.yml runs the summary from its tool checkout, and a caller that reads the tested
+    # tree's known failures must get that tree's list too. A tree that holds KNOWN and no list stops
+    # the summary, naming the list. Run as `sc.py summary` from a tool tree of its own, whose sc.py
+    # is this file.
+    ku_trees = os.path.join(d, "ku-trees")
+    tool_github = os.path.join(ku_trees, "tool", ".github")
+    for sub in ("sami-checks", "sami"):
+        shutil.copytree(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), sub),
+                        os.path.join(tool_github, sub))
+    shutil.copy(os.path.abspath(__file__), os.path.join(tool_github, "sami-checks", "sc.py"))
+    tool_known = os.path.join(tool_github, "sami-checks", "known-failures.txt")
+    open(tool_known, "w").write("# none\n")
+    tool_ku = os.path.join(tool_github, "sami", "known-unchecked.txt")
+    tested_known = os.path.join(ku_trees, "tested", ".github", "sami-checks", "known-failures.txt")
+    tested_ku = os.path.join(ku_trees, "tested", ".github", "sami", "known-unchecked.txt")
+    for p in (tested_known, tested_ku):
+        os.makedirs(os.path.dirname(p))
+    open(tested_known, "w").write("# none\n")
+    tool_reason = "workspace\trunner\t*\tw::u\tthe tool tree's reason\n"
+    tested_reason = "workspace\trunner\t*\tw::u\tthe tested tree's reason\n"
+
+    def tool_summary(tool_text, tested_text, *known):
+        """(exit, stdout, stderr) of `sc.py summary RESULTS BUILD KNOWN...` run from the tool tree, its
+        list TOOL_TEXT and the tested tree's TESTED_TEXT (None: no list); KNOWN the tested tree's."""
+        open(tool_ku, "w").write(tool_text)
+        if tested_text is None:
+            if os.path.lexists(tested_ku):
+                os.remove(tested_ku)
+        else:
+            open(tested_ku, "w").write(tested_text)
+        env = dict(os.environ, SC_RUST_TESTS="rust_test=success rust_test_macos=success")
+        env.pop("SC_VERDICT", None)
+        p = subprocess.run([sys.executable, "-I", os.path.join(tool_github, "sami-checks", "sc.py"), "summary", res, build,
+                            *(known if known != (None,) else ())], capture_output=True, text=True, env=env)
+        return p.returncode, p.stdout, p.stderr
+
+    said_read = "**Known-unchecked list read**: `"
+    rc, out, err = tool_summary(tool_reason, "# none\n", tested_known)
+    check("summary, 3 arguments: the tested tree's list without the entry the tool tree's has reads UNKNOWN, exit 2",
+          (rc, f"| {ws_title} | **UNKNOWN** |" in out, "UNCHECKED `w::u`: **not on the known-unchecked list**" in out),
+          (2, True, True))
+    check("  and says it read the tested tree's list, and that the tool tree's differs and is not used",
+          (said_read in out, "tested/.github/sami/known-unchecked.txt` (0 entries), the list of the tree that holds the "
+           "known-failure list" in out,
+           "tool/.github/sami/known-unchecked.txt`, differs (1 entry only there, 0 entries only here) and is not used" in out,
+           "sami-checks summary: the known-unchecked list read: `" in err), (True, True, True, True))
+    rc, out, err = tool_summary("# none\n", tested_reason, tested_known)
+    check("summary, 3 arguments: the tested tree's entry, which the tool tree's list lacks, reads KNOWN with its reason",
+          (rc, f"| {ws_title} | **KNOWN** |" in out, "UNCHECKED `w::u`: KNOWN (the tested tree's reason)" in out), (0, True, True))
+    rc, out, err = tool_summary(tool_reason, None, tested_known)
+    check("summary, 3 arguments: a tested tree with no list stops the summary, naming the list, exit 2",
+          (rc, "tested/.github/sami/known-unchecked.txt is not there" in err, "judged no row" in err, "**KNOWN**" in out),
+          (2, True, True, False))
+    rc, out, err = tool_summary(tool_reason, tool_reason, tested_known)
+    check("  the control: the tested tree's list with the same entries reads KNOWN, exit 0",
+          (rc, f"| {ws_title} | **KNOWN** |" in out, "UNCHECKED `w::u`: KNOWN (the tool tree's reason)" in out), (0, True, True))
+    rc, out, err = tool_summary(tool_reason, "# none\n", tool_known)
+    check("  the control: KNOWN of the tool tree reads the tool tree's list, exit 0",
+          (rc, f"| {ws_title} | **KNOWN** |" in out), (0, True))
+    check("  and the words of each: the same entries, and the list beside sc.py in the tree of KNOWN",
+          ("tool/.github/sami/known-unchecked.txt` (1 entry), the list beside this sc.py, in the tree that also holds the "
+           "known-failure list" in out,
+           "has the same entries" in tool_summary(tool_reason, tool_reason, tested_known)[1]), (True, True))
+    rc, out, err = tool_summary(tool_reason, "# none\n", None)
+    check("summary, 2 arguments: the list beside sc.py, said so",
+          (rc, "tool/.github/sami/known-unchecked.txt` (1 entry), the list beside this sc.py, since no known-failure list "
+           "was named" in out), (0, True))
+    rc, out = summary(ku=listed_ws)
+    check("summary, 4 arguments: says it read the list the caller named",
+          f"{said_read}{os.path.relpath(listed_ws) if not os.path.relpath(listed_ws).startswith('..') else listed_ws}` "
+          "(1 entry), the list the caller named." in out, True)
+    # sc.py loads known_unchecked.py and nextest_outcomes.py from the .github/sami beside it, and the
+    # summary reads the list there when KNOWN is the tool tree's: each job of sami-checks.yml (and of
+    # the gVisor workflow it calls) that runs a file of the tool checkout's .github/sami-checks checks
+    # out .github/sami with it. A tool checkout of .github/sami-checks alone stops sc.py at its import.
+    def tool_jobs_without_sami(workflows):
+        """[(workflow, job)] of each job that runs tool/.github/sami-checks/ with no tool/.github/sami."""
+        missing = []
+        for name, wf in workflows.items():
+            for job_name, job in (wf.get("jobs") or {}).items():
+                steps = job.get("steps") or []
+                if not any("tool/.github/sami-checks/" in (s.get("run") or "") for s in steps):
+                    continue
+                tool = [(s.get("with") or {}) for s in steps if (s.get("with") or {}).get("path") == "tool"]
+                if not tool or any(".github/sami" not in str(w.get("sparse-checkout", ".github/sami")).split() for w in tool):
+                    missing.append((name, job_name))
+        return missing
+
+    tool_workflows = {os.path.basename(p): json.loads(subprocess.run(["yq", "-o=json", ".", p], capture_output=True,
+                                                                     text=True, check=True).stdout)
+                      for p in (WORKFLOW, os.path.join(os.path.dirname(WORKFLOW), "sami-checks-gvisor.yml"))}
+    check("workflow: each job that runs the tool checkout's .github/sami-checks checks out its .github/sami",
+          (tool_jobs_without_sami(tool_workflows), "summary" in tool_workflows["sami-checks.yml"]["jobs"]), ([], True))
+    for s in tool_workflows["sami-checks.yml"]["jobs"]["summary"]["steps"]:
+        if (s.get("with") or {}).get("path") == "tool":
+            s["with"]["sparse-checkout"] = ".github/sami-checks"
+    check("  the control: a summary job whose tool checkout is .github/sami-checks alone is named",
+          tool_jobs_without_sami(tool_workflows), [("sami-checks.yml", "summary")])
     open(known_file, "w").write("workspace\trunner\t*\tw::f\tthe host's own failure\n")
     ws_unit("FAIL", ["w::f"])
     rc, out = summary()
