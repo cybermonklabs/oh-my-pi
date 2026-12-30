@@ -80,7 +80,7 @@
 		"build:wasm": "bun --cwd=packages/natives run build:wasm",
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",
-		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
+		"test:tern": "OMP_REQUIRE_TERN=1 bun --no-env-file scripts/bun-test.ts packages/coding-agent/test/tern-interactions.test.ts",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs check:defaults",
 		"check:defaults": "bun --cwd=packages/coding-agent run check:defaults",
