@@ -14,8 +14,10 @@ import {
 	resolveSpeculationMethod,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -255,6 +257,110 @@ describe("async speculative compaction", () => {
 
 	afterAll(() => {
 		authStorage.close();
+	});
+
+	it("projects the compacted context of a session holding an entry with the projection's id", async () => {
+		using dir = TempDir.createSync("@omp-projection-review-");
+		const file = dir.join("case.jsonl");
+		const now = Date.now();
+		const timestamp = new Date(now).toISOString();
+		const collision = "leaf:compaction-tokens-projection";
+		const previous = sessionManager;
+		await Bun.write(
+			file,
+			[
+				{ ...sessionManager.getHeader(), id: crypto.randomUUID(), cwd: dir.path() },
+				{ type: "message", id: "root", parentId: null, timestamp, message: userMessage("first ".repeat(8000)) },
+				{
+					type: "compaction",
+					id: collision,
+					parentId: "root",
+					timestamp,
+					summary: "old summary",
+					firstKeptEntryId: "",
+					tokensBefore: 20_000,
+				},
+				{
+					type: "message",
+					id: "middle",
+					parentId: collision,
+					timestamp,
+					message: assistantMessage("answer ".repeat(8000), model),
+				},
+				{ type: "message", id: "next", parentId: "middle", timestamp, message: userMessage("next ".repeat(8000)) },
+				{
+					type: "message",
+					id: "leaf",
+					parentId: "next",
+					timestamp,
+					message: assistantMessage("final answer", model),
+				},
+			]
+				.map(record => JSON.stringify(record))
+				.join("\n") + "\n",
+		);
+		sessionManager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(sessionManager.getBranch().map(entry => entry.id)).toEqual([
+				"root",
+				collision,
+				"middle",
+				"next",
+				"leaf",
+			]);
+			maintenance = createMaintenance();
+			const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "review summary",
+				firstKeptEntryId: "next",
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+			await maintenance.compact();
+			expect(summarize).toHaveBeenCalledTimes(1);
+			const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("No compaction committed");
+			expect(entry.firstKeptEntryId).toBe("next");
+			const actual = agent.tokenizer.countMessages(convertToLlm(agent.state.messages), {
+				excludeEncryptedReasoning: true,
+			});
+			expect(entry.tokensAfter).toBe(actual);
+		} finally {
+			await sessionManager.close();
+			sessionManager = previous;
+		}
+	});
+
+	it("projects only the summary when the pending compaction's parent is an empty id", async () => {
+		const prefix = sessionManager.getBranch();
+		const kept = prefix.findLast(entry => entry.type === "message" && entry.message.role === "user");
+		if (!kept) throw new Error("Expected a kept user message");
+		const previousLeaf = sessionManager.getLeafId();
+		sessionManager.ingestReplicatedEntry({
+			type: "thinking_level_change",
+			id: "",
+			parentId: previousLeaf,
+			timestamp: new Date(1).toISOString(),
+			thinkingLevel: "off",
+		});
+		expect(sessionManager.getBranch().map(entry => entry.id)).toEqual([...prefix.map(entry => entry.id), ""]);
+		const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "review summary",
+			firstKeptEntryId: kept.id,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		await maintenance.compact();
+		expect(summarize).toHaveBeenCalledTimes(1);
+		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
+		if (entry?.type !== "compaction") throw new Error("No compaction committed");
+		// The walk from the compaction stops at its empty parent id: the compacted context is the summary alone.
+		expect(entry.parentId).toBe("");
+		const walkedTokens = agent.tokenizer.countMessages(convertToLlm(buildSessionContext([entry]).messages), {
+			excludeEncryptedReasoning: true,
+		});
+		expect(entry.tokensAfter).toBe(walkedTokens);
 	});
 
 	it("reminds only near threshold once per experimental window, including the first and reset windows", async () => {

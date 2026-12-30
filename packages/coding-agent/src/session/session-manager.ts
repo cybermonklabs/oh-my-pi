@@ -684,6 +684,9 @@ export function conversationTip(
 	return branchTip && branchTip === entries.findLast(movesConversation) ? branchTip : undefined;
 }
 
+// A batch can relink entries shared by more than one index.
+let entryLinkEpoch = 0;
+
 /**
  * Maintains the derived views over a session's entry list: id lookup, the
  * parent→children adjacency, the resolved label map, the active leaf, and the
@@ -709,6 +712,7 @@ export class SessionEntryIndex {
 		| {
 				leaf: string | null | undefined;
 				generation: number;
+				linkEpoch: number;
 				branch: SessionEntry[];
 				model?: { revision: number; scanned: number; projected?: SessionEntry[] };
 		  }
@@ -752,21 +756,22 @@ export class SessionEntryIndex {
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
-		this.#entriesById.set(entry.id, entry);
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
-		this.#leaf = nextLeaf;
-		this.#generation++;
 		const cache = this.#branchCache;
-		if (
+		const extendsBranch =
 			isNew &&
 			nextLeaf === entry.id &&
 			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
+			cache.generation === this.#generation &&
 			cache.leaf === previousLeaf &&
+			!!entry.parentId &&
 			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
+			this.#branchLinksHold(cache);
+		this.#entriesById.set(entry.id, entry);
+		this.#leaf = nextLeaf;
+		this.#generation++;
+		if (extendsBranch) {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
@@ -990,10 +995,26 @@ export class SessionEntryIndex {
 	/** The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. */
 	branchView(): readonly SessionEntry[] {
 		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
+		if (cache !== undefined && cache.generation === this.#generation && this.#branchLinksHold(cache)) {
+			return cache.branch;
+		}
 		const branch = this.#walk(this.#leaf);
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
+		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, linkEpoch: entryLinkEpoch, branch };
 		return branch;
+	}
+
+	#branchLinksHold(cache: { linkEpoch: number; branch: readonly SessionEntry[] }): boolean {
+		if (cache.linkEpoch === entryLinkEpoch) return true;
+		const branch = cache.branch;
+		for (let index = branch.length - 1; index > 0; index--) {
+			const parentId = branch[index]!.parentId;
+			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
+		}
+		const parentId = branch[0]?.parentId;
+		// The walk stops at a missing parent or a cycle, but must follow a newly reachable parent.
+		if (parentId && this.#entriesById.has(parentId) && !branch.some(entry => entry.id === parentId)) return false;
+		cache.linkEpoch = entryLinkEpoch;
+		return true;
 	}
 
 	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
@@ -2915,6 +2936,7 @@ export class SessionManager {
 			return id;
 		};
 		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
+		entryLinkEpoch++;
 		for (const entry of retained) {
 			entry.parentId = retainedAncestor(entry.parentId);
 			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
@@ -5313,7 +5335,9 @@ export class SessionManager {
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildBranchContext(options?.transcript ? this.getBranchView() : this.getModelBranchView(), {
+		// A frame resolver can append to the live branch while context is being built.
+		const branch = options?.transcript ? this.getBranch() : this.getModelBranch();
+		return buildBranchContext(branch, {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 			diagnosticTranscript:
