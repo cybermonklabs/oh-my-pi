@@ -432,6 +432,8 @@ export class ResponsesWebSocketConnection {
 		signal?: AbortSignal,
 		observer?: (event: RawSseEvent) => void,
 		onOwned?: () => void,
+		/** Called once the request's frames went to the socket. */
+		onSent?: () => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		if (!this.isOpen())
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable");
@@ -470,6 +472,7 @@ export class ResponsesWebSocketConnection {
 					: undefined;
 				this.sendControl(exchange.send);
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
+				onSent?.();
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();

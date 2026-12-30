@@ -2202,6 +2202,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#abortInProgress = false;
 	/** The agent run {@link abort} last stopped, as `agent.waitForIdle()` names it; a later run is another promise. */
 	#stoppedRun: Promise<void> | undefined;
+	/** {@link abort} calls that have not yet aborted the agent: a run that streams meanwhile is one they stop. */
+	#abortsStopping = 0;
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
@@ -4206,7 +4208,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
-			activeRunStopped: () => this.agent.state.isStreaming && this.#stoppedRun === this.agent.waitForIdle(),
+			activeRunStopped: () =>
+				this.agent.state.isStreaming && (this.#abortsStopping > 0 || this.#stoppedRun === this.agent.waitForIdle()),
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),
 			promptGeneration: () => this.#promptGeneration,
@@ -16864,9 +16867,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preserveCompaction?: boolean;
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
-		// First, before anything below fires a listener (a queue change, a signal) that may start a compaction,
-		// which must see this run stopped.
-		if (this.agent.state.isStreaming) this.#stoppedRun = this.agent.waitForIdle();
+		// Nothing awaits from here to the agent's abort below, so every run that streams meanwhile is one this abort
+		// stops, also one that a listener it fires (a queue change, a signal) starts or swaps in. A compaction that such
+		// a listener starts must see that run stopped.
+		this.#abortsStopping++;
+		let stopping = true;
+		const stopped = (): void => {
+			if (!stopping) return;
+			stopping = false;
+			this.#abortsStopping--;
+		};
 		const userInterrupt = isInterruptReason(options?.reason);
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
@@ -16885,7 +16895,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// true })), and on a user interrupt advisor concerns, out of the steer/follow-up queues
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
 		// them. They are recorded in the transcript once the agent settles (below).
-		const strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
+		let strandedMessages: AgentMessage[];
+		try {
+			strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
+		} catch (error) {
+			stopped();
+			throw error;
+		}
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
@@ -16923,9 +16939,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.abortEval();
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
-			// Again: a listener above may have started the run that this stops.
-			if (this.agent.state.isStreaming) this.#stoppedRun = this.agent.waitForIdle();
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
+			// The run that the agent's abort hit, also one that a listener of it swapped in; a run started after it is
+			// not aborting.
+			if (this.agent.isAborting) this.#stoppedRun = this.agent.waitForIdle();
+			stopped();
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
@@ -16983,6 +17001,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else this.#recordWithoutTurn([message]);
 			}
 		} finally {
+			stopped();
 			this.#abortInProgress = false;
 			// Sending the queue is a deliberate resume, like a typed prompt. Lifted only now so
 			// advice and completions arriving during the unwind still count as after a stop; with
@@ -19712,6 +19731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
+		const previousInputUnsent = this.#inputUnsent;
 		const previousModel = this.model;
 		const previousThinkingLevel = this.thinkingLevel;
 		const previousAutoThinking = this.isAutoThinking;
@@ -19763,6 +19783,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#usagePreflightReadyModel = undefined;
+		// Input that no request carried belongs to the transcript left behind; the abort above recorded it there.
+		this.#inputUnsent = false;
 
 		let cwdChangeTarget: string | undefined;
 		let previousSessionClaim: SessionClaimHandle | undefined;
@@ -20136,6 +20158,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = previousQueuedMessageDrainBlocked;
 			this.#usagePreflightReadyForNextModelCall = previousUsagePreflightReadyForNextModelCall;
 			this.#usagePreflightReadyModel = previousUsagePreflightReadyModel;
+			this.#inputUnsent = previousInputUnsent;
 			this.#inheritedProviderPromptCacheKey = previousInheritedProviderPromptCacheKey;
 			// The tracker and the live key move together: restoring only the tracker left the
 			// target's adopted key on the outgoing session, where no later clear matched it.

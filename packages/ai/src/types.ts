@@ -941,9 +941,9 @@ export interface StreamOptions {
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
 	/**
-	 * Called as a request attempt goes to the transport: after `onPayload`, and after a connection handshake the
-	 * provider awaits itself. Only a request to a model for which `reportsSend` is true calls it; for any other model,
-	 * the return of `onPayload` is that moment.
+	 * Called as a request attempt goes to the transport: after `onPayload`, after a connection handshake the provider
+	 * awaits itself, and over a WebSocket once the request's frame went to the socket. Only a request to a model for
+	 * which `reportsSend` is true calls it; for any other model, the return of `onPayload` is that moment.
 	 */
 	onSend?: (model?: Model<Api>) => void;
 	/**

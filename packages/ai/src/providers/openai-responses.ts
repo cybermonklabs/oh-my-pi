@@ -1069,8 +1069,8 @@ const streamOpenAIResponsesOnce = (
 							onChainResult: accepted => lease.recordChainResult(accepted),
 							onSend: input => {
 								sentInput = input;
-								options?.onSend?.(model);
 							},
+							onSent: () => options?.onSend?.(model),
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);

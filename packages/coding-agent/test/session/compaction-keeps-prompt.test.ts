@@ -6,6 +6,8 @@
  */
 import * as fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type as schemaType } from "@oh-my-pi/omptype";
+import type { ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -1001,6 +1003,156 @@ describe("input that a cut turn leaves to the model", () => {
 			await Promise.all([stopping, running, capture]);
 			expect(await compacting).toBe(compact ? ENDS.fails : undefined);
 			await session.waitForIdle();
+			expect(rig.requests).toEqual([]);
+		},
+	);
+
+	it.each([false, true])(
+		"is not sent when a listener of an explicit abort starts a run and compacts before the abort stops it (compacts: %p)",
+		async compact => {
+			await using rig = await Rig.open("fails", { hindsight: true });
+			const { session } = rig;
+			const installed = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			let running: Promise<void> | undefined;
+			let compacting: Promise<string> | undefined;
+			let streaming = false;
+			vi.spyOn(hindsightBackend, "beforeAgentStartPrompt").mockImplementation(async (_session, prompt, signal) => {
+				if (prompt !== "SETUP") return undefined;
+				// The abort fires the prompt setup's signal before it stops the agent's run.
+				signal?.addEventListener(
+					"abort",
+					() => {
+						running = session.agent.prompt("SECOND");
+						streaming = session.agent.state.isStreaming;
+						if (compact)
+							compacting = session.compact().then(
+								() => "done",
+								(error: unknown) => String(error),
+							);
+						released.resolve();
+					},
+					{ once: true },
+				);
+				installed.resolve();
+				await released.promise;
+				return undefined;
+			});
+			const prompting = session.prompt("SETUP");
+			await installed.promise;
+			expect(session.agent.state.isStreaming).toBe(false);
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await Promise.all([prompting, running]);
+			expect(streaming).toBe(true);
+			// The abort cancels the compaction that its listener started.
+			expect(await compacting).toBe(compact ? USER_INTERRUPT_LABEL : undefined);
+			await session.waitForIdle();
+			// Hindsight's own calls go out too: only a model request that carries the stopped prompt counts.
+			expect(rig.requests.filter(body => body.includes('"model":') && count(body, "SECOND") > 0)).toEqual([]);
+		},
+	);
+
+	it.each([false, true])(
+		"is not sent when a running tool's detach listener swaps in the run that an explicit abort stops (compacts: %p)",
+		async compact => {
+			await using rig = await Rig.open("fails");
+			const { session } = rig;
+			const { agent } = session;
+			const entered = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			let replacement: Promise<void> | undefined;
+			agent.setTools([
+				{
+					name: "detach_probe",
+					label: "Detach probe",
+					description: "Holds the tool open until the abort's detach signal fires.",
+					parameters: schemaType({}),
+					intent: "omit",
+					async execute(_toolCallId, _params, _signal, _update, context) {
+						const detachSignal = (context as { toolCall?: ToolCallContext } | undefined)?.toolCall?.detachSignal;
+						// The agent's abort fires the detach signal before it stops the run; this swaps in another run.
+						detachSignal?.addEventListener(
+							"abort",
+							() => {
+								agent.abort(USER_INTERRUPT_LABEL);
+								agent.reset();
+								replacement = agent.prompt("SECOND");
+								released.resolve();
+							},
+							{ once: true },
+						);
+						entered.resolve();
+						await released.promise;
+						return { content: [{ type: "text", text: "detached" }], details: {} };
+					},
+				},
+			]);
+			const { streamFn } = agent;
+			agent.streamFn = () => {
+				agent.streamFn = streamFn;
+				const stream = new AssistantMessageEventStream();
+				const message = {
+					...createAssistantMessage(""),
+					provider: MODEL.provider,
+					api: MODEL.api,
+					model: MODEL.id,
+					content: [{ type: "toolCall" as const, id: "call_probe", name: "detach_probe", arguments: {} }],
+					stopReason: "toolUse" as const,
+				};
+				stream.push({ type: "done", reason: "toolUse", message });
+				return stream;
+			};
+			const starting = agent.prompt("FIRST");
+			await entered.promise;
+			const stopping = session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: true });
+			expect(replacement).toBeDefined();
+			expect(agent.isAborting).toBe(true);
+			const compacting = compact
+				? session.compact().then(
+						() => "done",
+						(error: Error) => error.name,
+					)
+				: undefined;
+			await Promise.all([starting, replacement, stopping]);
+			expect(await compacting).toBe(compact ? ENDS.fails : undefined);
+			await session.waitForIdle();
+			expect(rig.requests).toEqual([]);
+		},
+	);
+
+	it.each([false, true])(
+		"leaves no input owed to the session a switch opens (a switch cuts a prompt: %p)",
+		async cut => {
+			await using rig = await Rig.open("fails");
+			const { session, manager } = rig;
+			const toolCall = { type: "toolCall" as const, id: "call_target", name: "read", arguments: { path: "probe" } };
+			manager.appendMessage({
+				...createAssistantMessage(""),
+				api: MODEL.api,
+				provider: MODEL.provider,
+				model: MODEL.id,
+				content: [toolCall],
+				stopReason: "toolUse",
+			});
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				content: [{ type: "text", text: "TARGET_TOOL_RESULT" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const target = manager.getSessionFile();
+			if (!target) throw new Error("the session has no file");
+			const switching = () => session.switchSession(target, { onCwdChange: async () => true });
+			await session.newSession();
+			if (cut) await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), { by: switching });
+			else await switching();
+			expect(manager.getSessionFile()).toBe(target);
+			expect(rig.requests).toEqual([]);
+			// The input the switch cut stays in the session it left; a run here that sent nothing new is not resumed.
+			const { compaction } = await rig.interrupt("its credential is awaited", () => session.agent.continue());
+			expect(compaction).toBe(ENDS.fails);
 			expect(rig.requests).toEqual([]);
 		},
 	);

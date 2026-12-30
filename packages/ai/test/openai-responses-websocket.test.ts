@@ -12,6 +12,7 @@ import type {
 	SimpleStreamOptions,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
+import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	endpoint as createEndpoint,
@@ -795,6 +796,42 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(heard).toEqual(["payload", "payload", "send"]);
 		expect(f.counts()).toEqual({ ws: 1, upgrades: 3, http: 1 });
 	});
+
+	it.each([false, true])(
+		"reports a send only once the frame goes out, after a request-debug write it awaits (cut there: %p)",
+		async cut => {
+			const f = endpoint();
+			const writing = Promise.withResolvers<void>();
+			const written = Promise.withResolvers<void>();
+			const enabled = spyOn(requestDebug, "isRequestDebugEnabled").mockReturnValue(true);
+			const debug = spyOn(requestDebug, "createRequestDebugSession").mockImplementation(async () => {
+				writing.resolve();
+				await written.promise;
+				return {
+					id: 0,
+					requestPath: "",
+					responsePath: "",
+					openResponseLog: async () => ({ write: () => {}, close: async () => {} }),
+					wrapResponse: async response => response,
+				};
+			});
+			try {
+				let sends = 0;
+				const controller = new AbortController();
+				const running = f.run({ signal: controller.signal, onSend: () => void sends++ });
+				await writing.promise;
+				expect({ sends, ...f.counts() }).toEqual({ sends: 0, ws: 0, upgrades: 1, http: 0 });
+				if (cut) controller.abort();
+				written.resolve();
+				expect((await running).stopReason).toBe(cut ? "aborted" : "stop");
+				expect({ sends, ...f.counts() }).toEqual({ sends: cut ? 0 : 1, ws: cut ? 0 : 1, upgrades: 1, http: 0 });
+			} finally {
+				written.resolve();
+				debug.mockRestore();
+				enabled.mockRestore();
+			}
+		},
+	);
 
 	it("does not turn pre-exchange queue overflow into session-wide SSE downgrade", async () => {
 		const f = endpoint();
