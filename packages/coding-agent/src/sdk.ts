@@ -243,7 +243,7 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./registry/agent-registry";
-import { setProcessExitTeardown, setSessionClose } from "./registry/session-close";
+import { closeSession, setProcessExitTeardown, setSessionClose } from "./registry/session-close";
 import {
 	deobfuscateToolArguments,
 	type NamedSecretEntry,
@@ -7993,7 +7993,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		try {
 			await lspSession.dispose();
 			if (hasSession) {
-				await session.dispose();
+				// A failed start ends the session, not the process.
+				await closeSession(session);
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();

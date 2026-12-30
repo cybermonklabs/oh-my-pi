@@ -119,7 +119,7 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
-import { closeSession } from "./registry/session-close";
+import { closeSession, runProcessExitTeardown } from "./registry/session-close";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
@@ -297,6 +297,19 @@ async function writeRpcModelRestoreNotice(message: string): Promise<void> {
 	// The startup error ends the process either way; delivery failure only loses the frame.
 	process.stdout.write(`${JSON.stringify(frame)}\n`, () => resolve());
 	await promise;
+}
+
+/**
+ * A launch whose startup session failed ends the process. A start that fails once its session is built closes that
+ * session (`closeSession`), which leaves the process-wide state up: run the process exit's teardown before the error
+ * ends the launch.
+ */
+async function tearDownAfterFailedLaunch(): Promise<void> {
+	try {
+		await runProcessExitTeardown();
+	} catch (error) {
+		logger.warn("Failed to tear down process state after a failed launch", { error: String(error) });
+	}
 }
 
 /** Print a non-fatal startup warning to stderr, for launches (and `omp render-system`) without a UI to show it in. */
@@ -2724,6 +2737,7 @@ export async function runRootCommand(
 				if (isRpcMode(mode) && error instanceof SessionModelRestoreError) {
 					await writeRpcModelRestoreNotice(error.message);
 				}
+				await tearDownAfterFailedLaunch();
 				throw error;
 			}
 			await sessionManager.close();
@@ -2735,7 +2749,12 @@ export async function runRootCommand(
 			hydrateLaunchModelCaches = modelRegistry.createStartupModelCacheHydrator();
 			sessionOptions = await buildStartupSessionOptions(undefined);
 			sessionOptions.deadline = startupDeadline;
-			createdSession = await createStartupSession();
+			try {
+				createdSession = await createStartupSession();
+			} catch (retryError) {
+				await tearDownAfterFailedLaunch();
+				throw retryError;
+			}
 			notifs.push({
 				kind: "warn",
 				message: `Auto resume skipped: ${sanitizeDisplayWarnings([error.message])[0]}. Started a new session without the saved history.`,

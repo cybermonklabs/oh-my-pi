@@ -1170,13 +1170,12 @@ export class AcpAgent implements Agent {
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	/**
-	 * Closes of this connection's sessions still running, and `session/new`/load/fork calls of its factory (which
-	 * closes a session that fails its checks). A close leaves the process-wide state up once it settles, so the
-	 * connection's teardown waits for them before it runs the process exit's ({@link runProcessExitTeardown}).
+	 * Closes of this connection's sessions still running, and its `session/new`/load/fork opens until their session is
+	 * published or ended (a factory call closes a session that fails its checks). A close leaves the process-wide state
+	 * up once it settles, so the connection's teardown waits for them before it runs the process exit's
+	 * ({@link runProcessExitTeardown}); an open it waits for ends its session as the exit ({@link #registerPreparedSession}).
 	 */
 	readonly #closesInFlight = new Set<Promise<unknown>>();
-	/** The connection's factory, held in {@link #closesInFlight}: a call closes the session it made when it fails. */
-	readonly #openSession: CreateAcpSession = (cwd, options) => this.#trackClose(this.#createSession(cwd, options));
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	/**
@@ -2362,19 +2361,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#openSession(path.resolve(cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
-				agentTurns: this.#agentTurns,
-			}),
-		);
-		try {
-			await session.sessionManager.ensureOnDisk();
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#openManagedSession(cwd, mcpServers, session => session.sessionManager.ensureOnDisk());
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -2429,13 +2416,7 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#openSession(path.resolve(params.cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
-				agentTurns: this.#agentTurns,
-			}),
-		);
-		try {
+		return await this.#openManagedSession(params.cwd, params.mcpServers ?? [], async session => {
 			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
@@ -2445,11 +2426,7 @@ export class AcpAgent implements Agent {
 				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
 			await this.#leaveJournaledPlanMode(session);
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		});
 	}
 
 	async #openStoredSession(
@@ -2458,23 +2435,48 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#openSession(path.resolve(cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
-				agentTurns: this.#agentTurns,
-			}),
+		return await this.#openManagedSession(
+			cwd,
+			mcpServers,
+			async session => {
+				const success = await session.switchSession(sessionPath, { keepCwd: true });
+				if (!success) {
+					throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
+				}
+				await this.#leaveJournaledPlanMode(session);
+			},
+			protocolSessionId,
 		);
-		try {
-			const success = await session.switchSession(sessionPath, { keepCwd: true });
-			if (!success) {
-				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
-			}
-			await this.#leaveJournaledPlanMode(session);
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+	}
+
+	/**
+	 * Opens a session with the connection's factory, readies it with `prepare`, and publishes its record. The whole
+	 * open is held in {@link #closesInFlight}: a teardown that begins meanwhile waits for it, and the session then ends
+	 * as the exit instead of being published.
+	 */
+	#openManagedSession(
+		cwd: string,
+		mcpServers: McpServer[],
+		prepare: (session: AgentSession) => Promise<unknown>,
+		protocolSessionId?: string,
+	): Promise<ManagedSessionRecord> {
+		return this.#trackClose(
+			(async () => {
+				const { session, setToolUIContext } = normalizeCreatedAcpSession(
+					await this.#createSession(path.resolve(cwd), {
+						interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+						agentTurns: this.#agentTurns,
+					}),
+				);
+				try {
+					await prepare(session);
+				} catch (error) {
+					await this.#disposeStandaloneSession(session);
+					throw error;
+				}
+				return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+			})(),
+		);
 	}
 
 	/** Holds `work` in {@link #closesInFlight} until it settles. */
@@ -2544,6 +2546,9 @@ export class AcpAgent implements Agent {
 			};
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
+			// A teardown that began meanwhile took its sessions without this one and waits for this open: the session
+			// ends below, as the exit (#endSession), and is never published.
+			if (this.#disposePromise) throw new Error("The ACP connection closed while the session was opening");
 			this.#sessions.set(record.protocolSessionId, record);
 			return record;
 		} catch (error) {
