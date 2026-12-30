@@ -21140,4 +21140,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	omitsDemotedReasoning(model: Model): boolean {
 		return this.#recovery.omitsDemotedReasoning(model);
 	}
+
+	/** Whether a rate limit on `model` has another route now (see {@link TurnRecovery.hasRateLimitFallback}). */
+	hasRateLimitFallback(model: Model, signal?: AbortSignal): Promise<boolean> {
+		return this.#recovery.hasRateLimitFallback(model, signal);
+	}
 }
