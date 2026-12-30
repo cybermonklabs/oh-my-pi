@@ -1312,6 +1312,14 @@ type AgentContinueOutcome =
 	| { status: "skipped"; reason: AgentContinueSkipReason }
 	| { status: "failed"; error: unknown };
 
+/** A reload under way, from its start to its end. */
+interface ReloadUnderWay {
+	/** The generation of the session it reloads. */
+	readonly from: number;
+	/** The IRC records it took out of the queues, which it puts back if the session goes on. */
+	readonly irc: IrcPendingSnapshot;
+}
+
 interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly tag: string;
 	readonly queue: WithdrawnQueuedInput["queue"];
@@ -2013,6 +2021,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#drainedAsideRun?: DrainedAsideRun;
 	/** Asides a session switch would restore on rollback. */
 	readonly #ircRollbackSnapshots = new Set<IrcPendingSnapshot>();
+	/** Reloads under way ({@link #reloadUnderWayFrom}, {@link #handHeldToReload}). */
+	readonly #reloadsUnderWay = new Set<ReloadUnderWay>();
 	/** Queued extension/agent messages that an editor-restoring interrupt withdrew
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
@@ -2977,6 +2987,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			change.resolve();
 		};
 		return { settle, [Symbol.dispose]: settle };
+	}
+
+	/** Track a reload of the session of generation `from` until it ends. */
+	#beginReload(from: number, irc: IrcPendingSnapshot): Disposable & ReloadUnderWay {
+		const reload = {
+			from,
+			irc,
+			[Symbol.dispose]: (): void => {
+				this.#reloadsUnderWay.delete(reload);
+			},
+		};
+		this.#reloadsUnderWay.add(reload);
+		return reload;
+	}
+
+	/** A reload under way that started in the session of generation `from`: one that a hook of that reload started. */
+	#reloadUnderWayFrom(from: number): ReloadUnderWay | undefined {
+		for (const reload of this.#reloadsUnderWay) if (reload.from === from) return reload;
+		return undefined;
 	}
 
 	/** Wake a turn for incoming IRC — idle delivery and stranded-aside resume both route here. The
@@ -10191,6 +10220,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			next = this.#reloadedGenerations.get(now);
 		}
 		return now;
+	}
+
+	/**
+	 * A reload that a hook of this reload started, and that is still under way, carries this reload's session on. The
+	 * session of `takenFrom` (its generation before this reload) goes on in `opened`, the generation that reload
+	 * reloads, which its commit or its rollback carries on. The IRC records this reload took go ahead of those in that
+	 * reload's own snapshot, which it puts back either way.
+	 */
+	#handHeldToReload(nested: ReloadUnderWay, takenFrom: number, opened: number, irc: IrcPendingSnapshot): void {
+		this.#reloadedGenerations.set(takenFrom, opened);
+		nested.irc.interrupts = [...irc.interrupts, ...nested.irc.interrupts];
+		nested.irc.asides = [...irc.asides, ...nested.irc.asides];
+		nested.irc.deferredWakes = [...irc.deferredWakes, ...nested.irc.deferredWakes];
+		nested.irc.idleWakes = [...irc.idleWakes, ...nested.irc.idleWakes];
 	}
 
 	/** Appends the records the window held, those of another session excepted, and lets later ones through. */
@@ -21971,6 +22014,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionGeneration = this.#sessionGeneration;
 		const openedGeneration = ++this.#sessionGenerationSequence;
 		this.#sessionGeneration = openedGeneration;
+		// A reload that a hook below starts and does not wait for can carry this one's session on.
+		using reload = switchingToDifferentSession
+			? undefined
+			: this.#beginReload(previousSessionGeneration, previousIrcPending);
 		// Before the switch's hooks run, so input they send belongs to the session it opens. A rolled-back switch
 		// keeps the advance: input held across the attempt rejects.
 		this.#sessionActivation++;
@@ -22298,12 +22345,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
-			if (!switchingToDifferentSession && this.#generationNow(openedGeneration) === this.#sessionGeneration) {
+			const sameSession =
+				!switchingToDifferentSession && this.#generationNow(openedGeneration) === this.#sessionGeneration;
+			// A reload that a hook started and did not wait for can still be under way from the session this one opened.
+			// It started from the generation this session goes on in: a reload that already committed carried it there.
+			const carriedBy =
+				reload && !sameSession ? this.#reloadUnderWayFrom(this.#generationNow(openedGeneration)) : undefined;
+			if (sameSession) {
 				// The same session goes on, and with it whatever still waits for a turn in it.
 				this.#irc.restorePending(previousIrcPending);
 				reloaded = true;
 				this.#reloadedGenerations.set(previousSessionGeneration, openedGeneration);
+			} else if (carriedBy) {
+				reloaded = true;
+				this.#handHeldToReload(carriedBy, previousSessionGeneration, openedGeneration, previousIrcPending);
 			} else this.#settleDiscardedIrcRecords(previousIrcPending);
+			// This reload has committed: a reload that ends later must not hand it records it would never put back.
+			reload?.[Symbol.dispose]();
 			generationChange.settle();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
