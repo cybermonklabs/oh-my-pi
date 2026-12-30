@@ -53,7 +53,9 @@ lint() { # <crate> <log>: prints "<exit> <seconds>"
 for c in "${crates[@]}"; do
 	read -r "rc[$c]" "secs[$c]" < <(lint "$c" "$res/logs/clippy-$c.log")
 	echo "CLIPPY $c exit=${rc[$c]} ${secs[$c]}s; compiler messages: $(grep -c '"reason":"compiler-message"' "$res/logs/clippy-$c.log")"
-	if [ "${dir[$c]}" != - ]; then python3 "$tool/sc.py" clippy-baseline "$res/logs/clippy-$c.log" "$c" "${dir[$c]}" "$SC/metadata.json" >> "$res/clippy-findings.txt"; fi
+	# The tested commit's clippy-baseline.txt: a crate that was not linted whole gives its lines
+	# from it. A read that fails leaves no finding of this crate, so the step stops here.
+	if [ "${dir[$c]}" != - ]; then python3 "$tool/sc.py" clippy-baseline "$res/logs/clippy-$c.log" "$c" "${dir[$c]}" "$SC/metadata.json" >> "$res/clippy-findings.txt" || { echo "::error title=clippy::sc.py clippy-baseline could not read the tested commit's clippy baseline (above), so $c has no findings line"; exit 1; }; fi
 done
 
 name=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import sc; print(sc.CLIPPY_CONTROL)' "$tool")
@@ -64,8 +66,11 @@ echo "PLANTED $(git diff --stat | tail -n 1)"
 for c in "${crates[@]}"; do
 	read -r crc csecs < <(lint "$c" "$res/logs/clippy-$c.control.log")
 	echo "CONTROL $c exit=$crc ${csecs}s; lines naming the plant: $(grep -cF "BTreeMap as $name" "$res/logs/clippy-$c.control.log")"
+	# A verdict the reader could not reach (a baseline that is missing or reached through a link)
+	# leaves no result for the crate, and the row would read UNKNOWN with nothing named: stop here.
 	python3 "$tool/sc.py" clippy "$res/logs/clippy-$c.log" "${rc[$c]}" "${secs[$c]}" "$c" "${dir[$c]}" \
-		"$res/logs/clippy-$c.control.log" "${lib[$c]}" "$SC/metadata.json" > "$res/clippy-$c.json"
+		"$res/logs/clippy-$c.control.log" "${lib[$c]}" "$SC/metadata.json" > "$res/clippy-$c.json" ||
+		{ echo "::error title=clippy::sc.py clippy could not judge $c against the tested commit's clippy baseline (above), so the crate has no result"; exit 1; }
 	python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("UNIT", r["unit"], r["status"], r["failed"], "findings", r["note"])' "$res/clippy-$c.json"
 done
 df -h "$CARGO_TARGET_DIR" | tail -n 1

@@ -15,6 +15,9 @@ set -uo pipefail
 row=$1 unit=$2 who=$3 filter=$4 part=${5:-}
 folded=${SC_FOLDED:-}
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
+# known-failures.txt is the tested commit's (the tree's), the list the summary reads: a `flaky: `
+# entry of that commit retries its unit here, and an entry only the dispatch branch has does not.
+known=$SC_TREE/.github/sami-checks/known-failures.txt
 mkdir -p "$SC/res/logs"
 if [ -n "$folded" ] && [ -n "$part" ]; then
 	echo "::error::nextest.sh: SC_FOLDED with a partition is not supported"
@@ -50,24 +53,54 @@ fi
 # PI_VFS_TEST_KERNEL: the kernel the tests run on, as set.sh names it, and for the same reason (a
 # GitHub-hosted ubuntu VM runs this script in no container); pi-vfs's FIFO read-open tests read it.
 pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its exit code
-	sudo rm -f "${junits[@]}"
+	# Only this attempt's own report is the unit's evidence: the reports at the producer's paths and the
+	# copy an earlier attempt left at the copy's path are removed before this one runs, and each must then
+	# be absent. One still there (a removal that did not take) would be read as this attempt's, whatever
+	# its time, so nextest does not run, the log names the path, and the attempt reads UNKNOWN (`nothing`,
+	# sc.py ran-nothing). Without this, a retry that wrote no report (nextest exit 94 or 4) was read from
+	# the report left at its path. A pass that ran no test (exit 94 or 4) sets `nothing` to its exit.
+	local p rc j
+	sudo rm -f "${junits[@]}" "$3"
+	for p in "${junits[@]}" "$3"; do
+		if sudo test -e "$p" || sudo test -L "$p"; then
+			echo "::error::nextest.sh: $p is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $p" >> "$4"
+			nothing=${nothing:-not-cleared}
+			return 1
+		fi
+	done
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$4"
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
 		PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux CARGO_TERM_COLOR=never \
 		"$nx" nextest run "${args[@]}" -E "$2" >> "$4" 2>&1 < /dev/null
-	local rc=$? j
+	rc=$?
+	case $rc in
+	94 | 4) nothing=${nothing:-$rc} ;;
+	esac
 	for j in "${junits[@]}"; do
-		if sudo test -f "$j"; then
-			sudo cat "$j" > "$3"
-			break
-		fi
+		sudo test -f "$j" || continue
+		# shellcheck disable=SC2024 # the copy is the runner's own file; only the read needs root
+		sudo cat "$j" > "$3"
+		break
 	done
 	return "$rc"
 }
 unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED; returns its exit
 	local out=$1 lg=$2 rc rc1 rc2 c
+	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
 	if [ -z "$folded" ]; then
 		pass "$tmp" "$filter" "$out" "$lg"
 		return
+	fi
+	# The two passes' merged report is the attempt's report too: it is removed, and must then be absent,
+	# before either pass runs (pass()'s rule). One still there would be read as this attempt's.
+	sudo rm -f "$out"
+	if sudo test -e "$out" || sudo test -L "$out"; then
+		echo "::error::nextest.sh: $out is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+		echo "sami-checks: not cleared: $out" >> "$lg"
+		nothing=not-cleared
+		return 1
 	fi
 	pass "$tmp" "($filter) - ($folded)" "${out%.xml}.pass1.xml" "$lg"
 	rc1=$?
@@ -93,14 +126,21 @@ unit "$SC/res/logs/$safe.junit.xml" "$log"
 rc=$?
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$SC/res/logs/$safe.junit.xml" "$rc" "$secs" "$row" "$unit" "$who" > "$SC/res/$safe.json"
+# A run that ran no test in a pass (exit 94 or 4), or did not run (a report path not cleared): the unit
+# reads UNKNOWN, lends no pass, and no reader reads its report.
+python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" 0 "${nothing:-$rc}" "$log" "$SC/res/logs/$safe.junit.xml" > /dev/null
 # When a test that known-failures.txt names `flaky: ` fails, the whole unit runs again (the same
 # filter, partition, passes, threads and user), at most twice, while such a test has not passed;
 # the summary reads its failure KNOWN only when it passed in such a retry.
-mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$tool/known-failures.txt")
+flaky_read=$(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $unit to retry is not known"; exit 1; }
+mapfile -t flaky < <(printf '%s' "$flaky_read")
 for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
+	# A retry that ran no test in a pass, or did not run: the unit reads UNKNOWN, and its report is not read.
+	python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" "$try" "${nothing:-$rrc}" "$SC/res/logs/$safe.retry$try.log" "$rj" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
