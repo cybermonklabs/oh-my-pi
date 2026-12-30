@@ -7551,6 +7551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = event.message as AssistantMessage;
 			if (this.#planInternalAbortPending) {
 				message.errorMessage = SILENT_ABORT_MARKER;
+				delete message.errorDisplayMessage;
 				message.errorId = AIError.create(AIError.Flag.SilentAbort);
 				this.#planInternalAbortPending = false;
 			} else if (this.#pendingAbortErrorId) {
