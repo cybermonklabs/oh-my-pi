@@ -315,7 +315,7 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
         return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
     rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "UNCHECKED": 0, "MISSING": 0}
             for key in runnable}
-    no_report, extra = [], set()
+    no_report, extra = [], {}
     for i in range(1, repeat + 1):
         got = reports.get(i)
         if got is None:
@@ -324,7 +324,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
                 rows[key]["MISSING"] += 1
             continue
         ran = {k: v for k, v in got.items() if v != "SKIPPED"}
-        extra |= set(ran) - runnable
+        for key in set(ran) - runnable:
+            extra.setdefault(key, set()).add(ran[key])
         for key in runnable:
             status = ran.get(key)
             rows[key]["MISSING" if status is None else status] += 1
@@ -353,18 +354,23 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
     tail = f"run={len(runnable)} ignored={n_ign}"
     done = repeat - len(no_report)
     cut = f"cut short by the leg's deadline after {done} of {repeat} repeats; the repeat it stopped is not counted"
+    # Each test the reports hold that the list did not select is named with what the reports read of
+    # it, on the line that says the leg failed too: a failure the leg counted must not hide a test
+    # it did not count (sc.py platform_results reads such a test from the leg itself).
+    unselected = ", ".join(f"{b} {n} ({'/'.join(sorted(s))})" for (b, n), s in sorted(extra.items()))
+    also = f" (and the reports hold {len(extra)} tests the list did not select: {unselected})" if extra else ""
     # A failure in a finished repeat stands even when the leg was cut short.
     if counts["TIMEOUT"]:
-        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}" + (f" ({cut})" if cut_short else "") + also, tests
     if counts["FAIL"]:
-        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}" + (f" ({cut})" if cut_short else "") + also, tests
     if cut_short:
         return f"UNKNOWN ({cut}) {tail}", tests
     if no_report:
         shown = ",".join(map(str, no_report[:10])) + ("..." if len(no_report) > 10 else "")
         return f"UNKNOWN (no JUnit report for repeat {shown}) {tail}", tests
     if extra:
-        return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select) {tail}", tests
+        return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select: {unselected}) {tail}", tests
     if counts["UNKNOWN"]:
         return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
     if counts["UNCHECKED"]:
@@ -1117,6 +1123,20 @@ def classifier_selftest():
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
         rows.append(("a test the list did not select in the report", "UNKNOWN (the reports hold 1 tests",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "c::z", "pass")]), 1)))
+        # A test the list did not select is named, with what the reports read of it, on the line that
+        # says the leg failed too: the failure the leg counted must not hide it. Red before: the line
+        # named the counted failure alone. The control: the same failure with no such test names none.
+        line, _ = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail"), ("pi-shell", "c::z", "fail")]), 1)
+        rows.append(("a failure beside a test the list did not select names that test", "named",
+                     ("named" if line == "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (and the reports hold 1 tests the list "
+                      "did not select: pi-shell c::z (FAIL))" else f"not named: {line}", None)))
+        line, _ = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 1)
+        rows.append(("  the control: the failure alone names no such test", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     (line if "did not select" not in line else f"named: {line}", None)))
+        line, _ = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "timeout"), ("pi-shell", "c::z", "pass")]), 1)
+        rows.append(("a time-out beside a test the list did not select names that test", "named",
+                     ("named" if line == "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=0 (and the reports hold 1 "
+                      "tests the list did not select: pi-shell c::z (PASS))" else f"not named: {line}", None)))
         rows.append(("ignored tests outside the filter in the report are not counted", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "z::ign", "skip")]), 1)))
         rows.append(("no test list (no archive, the leg did not run)", "UNKNOWN (no test list",

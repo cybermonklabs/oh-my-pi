@@ -153,9 +153,14 @@
 # row unless another of its units failed (a fault outranks a unit that could not be read). So is a
 # unit holding a test with a result whose shape no row of .github/sami/nextest_outcomes.py names,
 # every such test named, unless a failure of that unit can be read: that failure outranks them, and
-# the unit fails when a failure of it reads NEW (else it reads UNKNOWN, never KNOWN). A row
+# the unit fails when a failure of it reads NEW (else it reads UNKNOWN, never KNOWN). A test a
+# platform leg's JUnit report holds and the platform report's test list does not is named as well,
+# and no known failure beside it makes its unit KNOWN: one that did not pass is a failure of its
+# own (NEW unless a known-failure entry names it), UNKNOWN whatever an entry says when it has such a
+# shape, and one that passed reads UNKNOWN. A row
 # the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
-# ran passed, 1 when it found a fault (a row failed, a known-failure entry is listed for removal,
+# ran passed, 1 when it found a fault (a row failed, a known-failure entry is listed for removal:
+# only when its own test was read and passed, or is gone from its unit,
 # or the run is planted: a planted run always fails), and 2 when a row is UNKNOWN and it found no
 # fault, or when the summary stopped before its verdict: 2 says the run could not look, and is
 # never the code of a fault. The summary job fails on 1 and on 2 alike, so the run is red unless
@@ -178,7 +183,8 @@
 # reading of a failure is NEW, KNOWN or UNKNOWN, as the summary's detail line reads it: KNOWN when
 # the known-failure list answers for it; UNKNOWN when an attempt of its test has a shape no row of
 # .github/sami/nextest_outcomes.py names and a known-failure entry names the test (a retry could
-# have made it KNOWN), or the platform report's test list and its leg disagree on the test; else
+# have made it KNOWN), or the platform report's test list and its leg disagree on the test (a pass
+# the leg reads otherwise, or a test of such a shape the list does not hold); else
 # NEW, the shape named when there is one. A unit entry's reading is null. A unit with failures and no
 # result there is one entry, and a Rust row, compared by its verdict, another. When the previous
 # report cannot be read, `first_seen` is the string UNKNOWN, never an empty list, and
