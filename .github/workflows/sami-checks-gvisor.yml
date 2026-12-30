@@ -73,9 +73,8 @@ env:
   SC_TEST_PATH: /opt/sc-ref/bin:/usr/local/bin:/usr/bin:/bin
   SC_BIN_BOUND: "1800"
   SC_GV_SET_SHARDS: ${{ inputs.set_shards }}
-  # omp-builtins' check_folded_sources tests, which run their host half where names fold (as in
-  # sami-checks.yml's omp-builtins job).
-  SC_FOLDED: 'test(/::a_source_whose_name_folds_to_the_backup_is_not_/)'
+  # No SC_FOLDED: no test of this tree needs a directory where names fold (as in sami-checks.yml's
+  # omp-builtins job), and a pass whose filterset matches no test fails with nextest's exit 4.
 
 jobs:
   gvisor:

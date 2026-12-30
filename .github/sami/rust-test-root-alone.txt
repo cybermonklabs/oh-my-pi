@@ -6,4 +6,3 @@
 # <name>`, after the other root runs. It fails unless each runs there, and
 # when one prints `UNKNOWN:` there.
 # One per line: <bazel test target> <libtest test name>  <what it needs root for>.
-//crates/iso:iso_test cow::tests::a_clone_refused_for_a_device_leaves_nothing  mknod of a character device (CAP_MKNOD) as the clone's source

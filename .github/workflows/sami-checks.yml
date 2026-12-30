@@ -176,8 +176,9 @@
 # same threads and user (set.sh, nextest.sh, ts.sh), and reads KNOWN only when it passed in such a
 # retry; a nextest JUnit case that failed and then passed on nextest's own retry is flaky, not a
 # pass. A `skips: ` entry names a self-skip by row, user, test and the start of its skip line, and
-# that self-skip reads KNOWN. omp-builtins' check_folded_sources tests run in a directory where names
-# fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets the per-test timeout
+# that self-skip reads KNOWN. A test that needs a directory where names fold runs in a second pass
+# there (host.sh: ext4 casefold; nextest.sh SC_FOLDED); no test of this tree does, so no job sets
+# SC_FOLDED. Each `bun test` gets the per-test timeout
 # the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's OMP_TEST_TIMEOUT), not
 # bun's 5 s. The browser tests run against the Chrome for Testing build the tree's puppeteer-core
 # pins (bun.sh chrome), not the runner's google-chrome. Skip prints: the skip-forms job fails on a print of the
@@ -706,10 +707,9 @@ jobs:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Host
         run: bash tool/.github/sami-checks/host.sh "$SC/tools/sc-tools.tgz"
+      # No test of this tree needs a directory where names fold, so nextest.sh runs one pass (no
+      # SC_FOLDED): a second pass whose filterset matches no test fails with nextest's exit 4.
       - name: Tests
-        env:
-          # check_folded_sources' tests run their host half where names fold (host.sh's /mnt/sc-fold).
-          SC_FOLDED: 'test(/::a_source_whose_name_folds_to_the_backup_is_not_/)'
         run: bash tool/.github/sami-checks/nextest.sh builtins omp-builtins "${{ matrix.who }}" 'package(omp-builtins)'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}

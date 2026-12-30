@@ -2,8 +2,8 @@
 # A test job's host: the reference tools (tools.sh's tarball) unpacked at /, the locales and the
 # terminfo entry the tests read, fs.protected_* as a hardened host sets them, a temporary
 # directory per user on a loop-mounted XFS with reflinks (omp-iso and omp-vcs clone with FICLONE),
-# a directory per user where names fold, on a loop-mounted ext4 with casefold (omp-builtins'
-# check_folded_sources tests run their host half there: nextest.sh SC_FOLDED), and the
+# a directory per user where names fold, on a loop-mounted ext4 with casefold (the second pass of
+# nextest.sh SC_FOLDED runs there; no job of this tree sets SC_FOLDED), and the
 # sticky-directory FIFO the FIFO tests open as the runner's user (PI_TEST_STICKY_FIFO:
 # mode 0666, uid 65534, in a 1777 directory of root's, as sami-rust-test.yml's rust_test sets it up).
 # Then the reference environment's checks (the gate kit's refenv.sh check): a host that misses a

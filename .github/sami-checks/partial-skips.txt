@@ -8,4 +8,3 @@
 # reads an absence line.
 # One per line, tab-separated: <test as the summary names it> <format literal as in the source, each
 # {...} any text> <witness, a regex over the test's output, ^ and $ at each line> <reason>.
-omp-iso::cow::tests::a_destination_with_other_links_is_cloned_into	{case}: skipped, this filesystem does not clone	^the temporary directory: FICLONE says yes$	the /dev/shm (tmpfs) rows can never clone; the planted rows run in the temp dir on hosts whose temp dir clones

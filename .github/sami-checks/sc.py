@@ -643,9 +643,12 @@ def literal_pattern(lit):
         re.escape(p[0]) if p in ("{{", "}}") else ".*" if p.startswith("{") else re.escape(p) for p in parts))
 
 
-def read_partial_skips(path=PARTIAL_SKIPS):
-    """partial-skips.txt: [test, format literal, witness regex, reason] per entry. An entry that holds
-    ABSENT_MARK is refused: only an `absent: ` entry of known-failures.txt reads an absence."""
+def read_partial_skips(path=None):
+    """partial-skips.txt (PATH, or PARTIAL_SKIPS as it is when called): [test, format literal, witness
+    regex, reason] per entry. An entry that holds ABSENT_MARK is refused: only an `absent: ` entry of
+    known-failures.txt reads an absence."""
+    if path is None:
+        path = PARTIAL_SKIPS
     out = []
     if path and os.path.exists(path):
         for line in open(path, encoding="utf-8"):
@@ -659,7 +662,7 @@ def read_partial_skips(path=PARTIAL_SKIPS):
     return out
 
 
-def partial_rules(path=PARTIAL_SKIPS):
+def partial_rules(path=None):
     """test -> [(the literal's line pattern, the witness, the reason)]."""
     rules = {}
     for test, lit, witness, reason in read_partial_skips(path):
@@ -785,7 +788,7 @@ def libtest_gap(suite_start, suite_end, passed, failed, ignored, unfinished, unm
     return "", False
 
 
-def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS, absent_dir=None):
+def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None, absent_dir=None):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
     `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later.
@@ -1058,7 +1061,7 @@ def junit_merge(out, paths):
     return sum(1 for _ in merged.iter("testcase"))
 
 
-def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS, absent_dir=None):
+def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=None, absent_dir=None):
     try:
         code = int(exit_code)
     except ValueError:
@@ -2058,7 +2061,7 @@ def read_tsv(path):
     return [dict(zip(rows[0], r)) for r in rows[1:]] if rows else None
 
 
-def platform_results(pc_dir, commit, partial_path=PARTIAL_SKIPS, not_markers_path=SKIP_FORMS_NOT_MARKERS):
+def platform_results(pc_dir, commit, partial_path=None, not_markers_path=SKIP_FORMS_NOT_MARKERS):
     """One result per platform in PLATFORMS from the platform checks' own report (pc-report:
     summary.md, verdicts.tsv, tests.tsv, passes.json) and each leg's meta.env and JUnit report, all
     found under pc_dir. The verdict is the report's own, for the head tree and the runner's user: PASS
@@ -2569,7 +2572,7 @@ def read_not_markers(path):
     return out
 
 
-def skip_forms(tree, exceptions_path, partial_path=PARTIAL_SKIPS):
+def skip_forms(tree, exceptions_path, partial_path=None):
     """Every literal under <tree>/crates that says skip, not run, gave up or checked nothing must be
     read by SKIP_MARKER, with its arguments as each of ARG_SAMPLES, or be named in the exceptions file
     (`<path>\\t<start of the literal, arguments as x>\\t<reason>`) as not a skip marker. A literal of
@@ -7277,15 +7280,28 @@ def selftest_in(d):
                                            unsaid is not None and unsaid in out, rc), (True, True, False, rc_want))
     # A sibling that passed in a retry with only skip lines the partial-skip list lets it print, and the entry's witness,
     # passes there as in the first attempt: no self-skip of the unit (the 960 real units read as their own retries caught
-    # this: a first draft of this reader read the six workspace units with omp-iso's partial pass UNKNOWN).
+    # this: a first draft of this reader read the six workspace units with omp-iso's partial pass UNKNOWN). The entry is
+    # in a partial-skip list of the selftest's own, whatever the tree's list holds; with an empty list the sibling's
+    # skip line is a self-skip (the control).
     cow_t = "omp-iso::cow::tests::a_destination_with_other_links_is_cloned_into"
     cow_out = "the temporary directory: FICLONE says yes\n/dev/shm: skipped, this filesystem does not clone\n"
-    open(known_file, "w").write(entries(fk))
-    first_cow = first_attempt(["k"])
-    first_cow["tests"].append([cow_t, 1.0])
-    retried_unit(first_cow, [(evs().replace(foot(4, 0), "") + ev(cow_t, "ok", cow_out) + foot(5, 0), 0, ["k"])])
-    rc, out = summary()
-    check("a retried unit: a sibling's partial pass in the retry", ("| omp-shell set (runner) | **KNOWN** |" in out, rc), (True, 0))
+    cow_partial = os.path.join(d, "partial-cow.txt")
+    kept_partial = PARTIAL_SKIPS
+    for label, partial_, want in (("a sibling's partial pass in the retry", f"{cow_t}\t{{case}}: skipped, this filesystem "
+                                   "does not clone\t^the temporary directory: FICLONE says yes$\ttmpfs rows\n", "**KNOWN**"),
+                                  ("a sibling's skip line no partial-skip entry lets it print (the control)", "", "**UNKNOWN**")):
+        open(cow_partial, "w").write(partial_)
+        globals()["PARTIAL_SKIPS"] = cow_partial
+        try:
+            open(known_file, "w").write(entries(fk))
+            first_cow = first_attempt(["k"])
+            first_cow["tests"].append([cow_t, 1.0])
+            retried_unit(first_cow, [(evs().replace(foot(4, 0), "") + ev(cow_t, "ok", cow_out) + foot(5, 0), 0, ["k"])])
+            rc, out = summary()
+        finally:
+            globals()["PARTIAL_SKIPS"] = kept_partial
+        check(f"a retried unit: {label}", (f"| omp-shell set (runner) | {want} |" in out, rc if want == "**KNOWN**" else 0),
+              (True, 0))
     # A retry tells each test by its own cases: a test.each name whose one case passed and whose other case was skipped
     # did not pass, and a count alone is never a pass (de020ab5 read `q`, failed in retry 1 and skipped again in retry 2,
     # as "passed on retry 2 of 2", exit 0: GPT's round-3 P1). Both cases passing reads KNOWN (the control).

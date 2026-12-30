@@ -29,8 +29,8 @@ echo "HOST $(sysctl vm.max_map_count)"
 
 # A directory per user where names fold, as host.sh makes one for the host rows: an ext4 with
 # casefold, `chattr +F` on each directory, bind-mounted into the containers at /scratch/fold
-# (gvisor.sh). omp-builtins' check_folded_sources tests run their host half there (gvisor-run.sh
-# probes, as the test's user, whether names fold inside the sandbox).
+# (gvisor.sh). The tests SC_FOLDED names run their second pass there (gvisor-run.sh probes, as the
+# test's user, whether names fold inside the sandbox); no job of this tree sets SC_FOLDED.
 truncate -s 256M "$RUNNER_TEMP/sc-gvfold.img"
 mkfs.ext4 -F -q -O casefold -E encoding=utf8 "$RUNNER_TEMP/sc-gvfold.img"
 sudo mkdir -p /mnt/sc-gvfold
