@@ -2422,7 +2422,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#handMessageJob(job, fallback);
 			// A promise of this result is out, addressed to the owner that had the row: the owner that has it now
 			// is told the same thing, so whoever lists the job holds a notice for it ({@link #holdLostResult}).
-			if (this.#heldLostResults.has(job)) this.#tellNewOwnerOfHeldResult(job);
+			if (this.#heldLostResults.has(job)) {
+				const unsent = [...(this.#lostNoticeSends.get(job) ?? [])];
+				this.#tellNewOwnerOfHeldResult(job);
+				// One notice per owner: a notice of the loss not sent yet reads the owner the row has as it goes, so
+				// it would reach this owner as a second copy of the same promise, in a mailbox slot an unread
+				// message may need. It is taken back once this owner's own notice is out; a cancel ends it unread,
+				// which releases only its own hold ({@link #releaseLostResult}).
+				if ((this.#lostNoticeSends.get(job)?.size ?? 0) > unsent.length) {
+					for (const send of unsent) send.cancel();
+				}
+			}
 			const route = remaining.slice(remaining.indexOf(fallback));
 			this.#messageOwners.set(job, route);
 			if (job.registration !== undefined) handed.add(job.registration);

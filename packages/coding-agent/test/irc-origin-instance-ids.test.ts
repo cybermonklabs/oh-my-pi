@@ -4771,4 +4771,111 @@ describe("a lost report's notice goes to the owner of the result it promises", (
 			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
 		}, 15_000);
 	}
+	// If this regresses, a retirement that hands the row on right after the loss, before the loss's notice goes to
+	// the bus, sends the next owner two notices of one result: the loss's notice reads the next owner as it goes,
+	// and the hand-off tells that owner too. With the owner's mailbox one short of full, the second copy takes the
+	// last slot, and the bus drops the oldest unread message (its sender hears `false`) before the owner reads
+	// anything. Before the loss (the control), the hand-off finds no promise out, and the loss's notice is the one.
+	for (const transfer of ["before the loss", "after the loss"] as const) {
+		it(`sends the owner one notice for a row handed on ${transfer}, one slot short of a full mailbox`, async () => {
+			const sender = realSession("Sender", "sender");
+			const root = realSession("Root", "root");
+			register("Sender", sender);
+			register("Root", root);
+			for (const recipient of [sender, root]) {
+				vi.spyOn(recipient, "deliverIrcMessage").mockRejectedValue(new Error("the mailbox keeps this message"));
+			}
+			const manager = new AsyncJobManager({ retentionMs: 60_000 });
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async () => {
+						entered.resolve();
+						await release.promise;
+					},
+					{ instanceId: () => "sender" },
+				),
+			);
+			cleanups.push(manager.registerDeliverySink("Root", () => undefined, { instanceId: () => "root" }));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					agentId: "Child",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const registration = manager.getJob(id)?.registration;
+			if (registration === undefined) throw new Error("the message left no row");
+			const ref = { id, registration };
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(claim.won).toBe(true);
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			// `MAILBOX_CAP` in `src/irc/bus.ts`: one unread message the owner has not read yet, then the mailbox fills
+			// to one short of the cap.
+			const mailboxCap = 100;
+			const bus = IrcBus.global();
+			const earlier = "earlier unread result";
+			const fate: boolean[] = [];
+			const first = await bus.send({ from: "Earlier", to: "Root", body: earlier }, undefined, read => {
+				fate.push(read);
+			});
+			expect(first.kept).toBe(true);
+			for (let i = 0; i < mailboxCap - 2; i++) {
+				expect((await bus.send({ from: "Background", to: "Root", body: `older mail ${i}` })).kept).toBe(true);
+			}
+			expect(bus.unreadCount("Root")).toBe(mailboxCap - 1);
+			const send = bus.send.bind(bus);
+			const promised: Promise<IrcDeliveryReceipt>[] = [];
+			vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+				const receipt = send(message, signal, onKept);
+				if (message.body.includes(`Job ${id} keeps its result`)) promised.push(receipt);
+				return receipt;
+			});
+			if (transfer === "before the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			// The report is lost: its sender gives it up.
+			manager.settleResultClaim(ref, false);
+			if (transfer === "after the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			// Neither the loss's notice nor a hand-off's has gone to the bus yet; the row is the next owner's.
+			expect({ sends: promised.length, owner: manager.getJob(id)?.ownerId }).toEqual({ sends: 0, owner: "Root" });
+			await Promise.resolve();
+			const receipts = await Promise.all(promised);
+			const droppedBeforeReading = [...fate];
+			const read: string[] = [];
+			const takeOne = () => bus.take("Root", undefined, "root");
+			for (let message = takeOne(); message; message = takeOne()) read.push(message.body);
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			expect({
+				sends: promised.length,
+				kept: receipts.map(receipt => receipt.kept === true),
+				first: read[0],
+				notices: read.filter(body => body.includes(`Job ${id} keeps its result`)).length,
+				droppedBeforeReading,
+				fate,
+			}).toEqual({
+				sends: 1,
+				kept: [true],
+				first: earlier,
+				notices: 1,
+				droppedBeforeReading: [],
+				fate: [true],
+			});
+		}, 20_000);
+	}
 });
