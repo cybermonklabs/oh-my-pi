@@ -13,8 +13,10 @@
  * The gate (`--check`) reads its late notes against refs/clog only when HEAD's history holds it,
  * else against the newest v* tag merged into HEAD, and reads UNKNOWN naming each changelog it could
  * not read that way, never clean. It reads the changelogs as committed, or where a file on disk
- * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; and
- * no GIT_* variable but those that locate the repository reaches its git calls.
+ * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; no
+ * GIT_* variable but those that locate the repository reaches its git calls, and git reads no
+ * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten.
+ * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -1141,6 +1143,123 @@ describe("the gate's late-note baseline and what it reads", () => {
 			expect(checked.stdout).not.toContain("already clean");
 		} finally {
 			await fs.rm(unborn, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("no replacement object (git replace) changes what --check reads: the tag's commit, or HEAD's blob", async () => {
+		// A local replacement for the tag's commit, whose tree holds the late note, so git sees no change
+		// since the tag: the note committed, or only on disk. Or for HEAD's blob of the changelog, the
+		// shipped text. Each also with the caller's GIT_NO_REPLACE_OBJECTS, which the formatter drops.
+		for (const replaced of [
+			"the tag's commit, a committed note",
+			"the tag's commit, a note on disk",
+			"HEAD's blob",
+		]) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				await Bun.write(file, withLateNote);
+				let lateTree: string;
+				if (replaced === "the tag's commit, a note on disk") {
+					await git("add", changelogPath);
+					lateTree = (await git("write-tree")).text().trim();
+					await git("reset", "--quiet");
+				} else {
+					await git("commit", "-am", "a late note");
+					lateTree = (await git("rev-parse", "HEAD^{tree}")).text().trim();
+				}
+				if (replaced === "HEAD's blob") {
+					const lateBlob = (await git("rev-parse", `HEAD:${changelogPath}`)).text().trim();
+					await git("replace", lateBlob, (await git("rev-parse", `v1.5.0:${changelogPath}`)).text().trim());
+					// The instrument: git reads the shipped text as HEAD's.
+					expect((await git("cat-file", "blob", `HEAD:${changelogPath}`)).text()).not.toContain(lateNote);
+				} else {
+					const alternate = (await git("commit-tree", lateTree, "-m", "an alternate release")).text().trim();
+					await git("replace", (await git("rev-parse", "v1.5.0")).text().trim(), alternate);
+					// The instrument: git reads the late note as the tag's.
+					expect((await git("show", `v1.5.0:${changelogPath}`)).text()).toContain(lateNote);
+				}
+				expect((await git("--no-replace-objects", "show", `v1.5.0:${changelogPath}`)).text()).not.toContain(
+					lateNote,
+				);
+
+				for (const extra of [{}, { GIT_NO_REPLACE_OBJECTS: "1" }]) {
+					const checked = await runFormatter(repoRoot, ["--check"], extra);
+
+					expect(checked.exitCode).toBe(1);
+					expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+				}
+			});
+		}
+	}, 60_000);
+
+	test("a changelog whose bytes are not UTF-8 text is UNKNOWN and never rewritten: a working-tree-encoding of UTF-16LE or ISO-8859-1", async () => {
+		// UTF-16LE writes this ASCII text with a NUL in every other byte, which is valid UTF-8;
+		// ISO-8859-1 writes the é of this note as one byte, which is not.
+		const accented = withLateNote.replace(lateNote, "- A note added after the release went out, for the café.");
+		for (const [encoding, committedText] of [
+			["UTF-16LE", withLateNote],
+			["ISO-8859-1", accented],
+		] as const) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				await Bun.write(file, committedText);
+				await git("commit", "-am", "a late note");
+				await Bun.write(
+					path.join(repoRoot, ".git", "info", "attributes"),
+					`${changelogPath} working-tree-encoding=${encoding}\n`,
+				);
+				await fs.rm(file);
+				await git("checkout", "HEAD", "--", changelogPath);
+				const before = await Bun.file(file).bytes();
+				// The instrument: the file on disk is the committed text in that encoding, and git sees it as HEAD's.
+				expect(new TextDecoder(encoding, { fatal: true }).decode(before)).toBe(committedText);
+				expect(before).not.toEqual(new TextEncoder().encode(committedText));
+				expect((await git("hash-object", `--path=${changelogPath}`, changelogPath)).text().trim()).toBe(
+					(await git("rev-parse", `HEAD:${changelogPath}`)).text().trim(),
+				);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+				const written = await runFormatter(repoRoot, []);
+
+				for (const run of [checked, written]) {
+					expect(run.exitCode).toBe(2);
+					expect(run.stdout).toMatch(
+						new RegExp(`^UNKNOWN: ${changelogPath}: late notes not read: its text could not be read: `, "m"),
+					);
+					expect(run.stdout).not.toContain("already clean");
+				}
+				expect(await Bun.file(file).bytes()).toEqual(before);
+			});
+		}
+	}, 60_000);
+
+	test("--recover bounds its tags by refs/clog only when HEAD's history holds it: one off it hides no release", async () => {
+		// The release 1.4.0 the tag holds is gone from the changelog committed since.
+		const lost = "# Changelog\n\n## [Unreleased]\n";
+		for (const pin of ["no refs/clog", "a refs/clog in HEAD's history", "a refs/clog off HEAD's history"]) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				if (pin === "a refs/clog in HEAD's history") await git("update-ref", "refs/clog", "v1.5.0");
+				if (pin === "a refs/clog off HEAD's history") await pinOffHistory(file, git, withSideRelease);
+				await Bun.write(file, lost);
+				await git("commit", "-am", "release 1.4.0 lost");
+				// The instrument: a refs/clog off HEAD's history is in no tag HEAD holds.
+				const contains = pin === "no refs/clog" ? [] : ["--contains=refs/clog"];
+				const bounded = await git(
+					"for-each-ref",
+					"--merged=HEAD",
+					...contains,
+					"--format=%(refname)",
+					"refs/tags/",
+				);
+				expect(bounded.text().trim()).toBe(pin === "a refs/clog off HEAD's history" ? "" : "refs/tags/v1.5.0");
+
+				const checked = await runFormatter(repoRoot, ["--recover", "--check"]);
+				const result = await runChangelogFixer({ repoRoot, recover: true });
+
+				expect(checked.exitCode).toBe(1);
+				expect(checked.stdout).toContain(`  ${changelogPath}: `);
+				expect(checked.stdout).not.toContain("already clean");
+				expect(result.changedFiles.map(changed => changed.path)).toEqual([changelogPath]);
+				expect(await Bun.file(file).text()).toContain("## [1.4.0] - 2026-01-01");
+			});
 		}
 	}, 60_000);
 

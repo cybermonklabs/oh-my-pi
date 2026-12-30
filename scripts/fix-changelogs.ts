@@ -978,7 +978,18 @@ function gitEnvironment(extra: Readonly<Record<string, string>> = {}): Record<st
 	return { ...environment, ...extra };
 }
 
+/**
+ * The options of every git call. Git reads each object as stored, never a replacement from
+ * `refs/replace/` (`git replace`): a local replacement for the baseline tag's commit whose tree
+ * holds a late note would make git see no change since the tag, whatever the caller's
+ * `GIT_NO_REPLACE_OBJECTS` (dropped by {@link gitEnvironment}). The `core.useReplaceRefs=false`
+ * beside `--no-replace-objects` is for a git older than 2.43, whose repository config could set
+ * replacements back on. Also no fsmonitor, untracked cache or tag pruning.
+ */
 const GIT_GLOBAL_OPTIONS = [
+	"--no-replace-objects",
+	"-c",
+	"core.useReplaceRefs=false",
 	"-c",
 	"core.fsmonitor=false",
 	"-c",
@@ -994,6 +1005,29 @@ async function git(
 ): Promise<string> {
 	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args}`.cwd(cwd).env(gitEnvironment(extraEnvironment)).quiet();
 	return result.text();
+}
+
+/** {@link git}'s standard output as bytes, not decoded. */
+async function gitBytes(args: readonly string[], cwd: string): Promise<Uint8Array> {
+	return (await $`git ${GIT_GLOBAL_OPTIONS} ${args}`.cwd(cwd).env(gitEnvironment()).quiet()).stdout;
+}
+
+/** Strict UTF-8 that keeps a byte-order mark, so the text encodes back to the same bytes. */
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * A changelog's text from its bytes, only when they are UTF-8 text, which encodes back to the same
+ * bytes; otherwise it throws, and the changelog is unread (UNKNOWN): never read, or rewritten, in
+ * another encoding. A NUL byte is no text: a `working-tree-encoding` of UTF-16LE writes ASCII text
+ * with a NUL in every other byte, which is valid UTF-8 but not the changelog's lines.
+ */
+function changelogText(bytes: Uint8Array): string {
+	if (bytes.includes(0)) throw new Error("it holds a NUL byte, so it is not UTF-8 text");
+	try {
+		return UTF8.decode(bytes);
+	} catch {
+		throw new Error("it is not valid UTF-8");
+	}
 }
 
 /** {@link git} with `input` on its standard input. */
@@ -1124,13 +1158,17 @@ function compareTagNames(left: string, right: string): number {
  * Tags whose released bullets `--recover` treats as authoritative, oldest version first
  * ({@link compareTagNames}): only tags in HEAD's history (`--merged=HEAD`), so a release from
  * another line of history (another branch's tag, an `evidence/*` tag) never enters these
- * changelogs. Bounded to the commits at or after the `clog` baseline so a recovery never
- * resurrects a bullet that was intentionally dropped before the last authoritative rewrite; without
- * a baseline it reads every tag HEAD holds. Listed by `for-each-ref` with a fixed format, which no
- * git config changes (`column.ui` can put `git tag`'s list in columns).
+ * changelogs. Bounded to the commits at or after the `clog` baseline when HEAD's history holds it,
+ * as {@link resolveSince} takes it, so a recovery never resurrects a bullet that was intentionally
+ * dropped before the last authoritative rewrite. A `clog` ref off HEAD's history bounds nothing:
+ * no tag HEAD holds contains it, so it would leave no tag to read and every changelog would read
+ * clean. Without a baseline in HEAD's history it reads every tag HEAD holds. Listed by
+ * `for-each-ref` with a fixed format, which no git config changes (`column.ui` can put `git tag`'s
+ * list in columns).
  */
 async function recoveryTags(repoRoot: string): Promise<string[]> {
-	const baseline = await changelogBaselineCommit(repoRoot);
+	const pin = await changelogBaselineCommit(repoRoot);
+	const baseline = pin && (await isAncestor(repoRoot, pin, "HEAD")) ? pin : undefined;
 	const listArgs = [
 		"for-each-ref",
 		"--merged=HEAD",
@@ -1345,6 +1383,7 @@ interface ChangelogSource {
 	paths: string[];
 	/** Of {@link paths}, each read from HEAD's blob because it is missing on disk. */
 	readFromHead: string[];
+	/** The changelog's text ({@link changelogText}); throws when its bytes cannot be read as that. */
 	read(changelogPath: string): Promise<string>;
 	tree(): Promise<string>;
 }
@@ -1369,7 +1408,8 @@ async function committedChangelogs(repoRoot: string): Promise<ChangelogSource> {
 	return {
 		paths: [...(await committedChangelogModes(repoRoot, "HEAD")).keys()].sort(),
 		readFromHead: [],
-		read: changelogPath => git(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot),
+		read: async changelogPath =>
+			changelogText(await gitBytes(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot)),
 		tree: async () => "HEAD",
 	};
 }
@@ -1389,10 +1429,12 @@ async function changelogsOnDisk(repoRoot: string, missingFromHead = false): Prom
 	return {
 		paths: [...onDisk, ...missing].sort(),
 		readFromHead: missing,
-		read: changelogPath =>
-			missing.includes(changelogPath)
-				? git(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot)
-				: Bun.file(path.join(repoRoot, changelogPath)).text(),
+		read: async changelogPath =>
+			changelogText(
+				missing.includes(changelogPath)
+					? await gitBytes(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot)
+					: await Bun.file(path.join(repoRoot, changelogPath)).bytes(),
+			),
 		tree: () => treeOfChangelogsOnDisk(repoRoot, onDisk, missing),
 	};
 }
@@ -1484,13 +1526,17 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		try {
 			rawContent = await source.read(changelogPath);
 		} catch (error) {
-			// Text that cannot be read (HEAD's blob absent from the object store) is no clean text.
+			// Text that cannot be read (HEAD's blob absent from the object store, bytes that are not
+			// UTF-8 text) is no clean text, and a changelog not read is never rewritten.
 			unread.set(changelogPath, `its text could not be read: ${gitErrorLine(error)}`);
 			continue;
 		}
 		if (options.committed) {
 			const onDisk = Bun.file(absolutePath);
-			if (!(await onDisk.exists()) || (await onDisk.text()) !== rawContent) differOnDisk.push(changelogPath);
+			// Byte for byte: the text read encodes back to HEAD's bytes (changelogText).
+			if (!(await onDisk.exists()) || !Buffer.from(rawContent, "utf8").equals(await onDisk.bytes())) {
+				differOnDisk.push(changelogPath);
+			}
 		}
 		const { body: currentContent, archiveLink: existingArchiveLink } = splitArchiveFooter(rawContent);
 		const historicalRecovery = historicalRecoveryByPath.get(changelogPath);
@@ -1663,6 +1709,8 @@ function usage(): string {
 		"",
 		"Every diff is between two trees, never against the working tree, so no clean or smudge",
 		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
+		"Git reads no replacement object (git replace). A changelog whose bytes are not UTF-8 text (a",
+		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten.",
 		"",
 		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
 		"baseline forward and treats every historically released bullet as authoritative, so stale",
