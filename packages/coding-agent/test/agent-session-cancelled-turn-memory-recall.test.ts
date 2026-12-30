@@ -9,6 +9,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	answer,
@@ -180,6 +181,27 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 						{ triggerTurn: true },
 					)
 					.catch(() => {});
+			},
+			"third",
+		]);
+		const [first, third] = requests;
+		if (!first || !third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
+
+		expect(copiesIn(third.messages, NOTICE)).toBe(1);
+		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	it("gives the recall back when moving to the usage fallback throws after the commit", async () => {
+		const { requests, log } = await run(1, [
+			"first",
+			async session => {
+				// The prompt reads the fallback once, as it moves to it after its preparation's commit.
+				const fallback = vi.spyOn(TurnRecovery.prototype, "usageFallback", "get").mockImplementationOnce(() => {
+					throw new Error("usage fallback failed");
+				});
+				await session.prompt("second").catch(() => {});
+				expect(fallback).toHaveBeenCalledTimes(1);
+				fallback.mockRestore();
 			},
 			"third",
 		]);
