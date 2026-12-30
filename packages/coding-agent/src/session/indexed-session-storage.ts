@@ -21,7 +21,7 @@ import {
 	type SessionStoreWaitsSaid,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
-import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
+import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import type { SessionSpend } from "./session-spend";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
@@ -416,6 +416,13 @@ interface EnqueueOptions {
 	 * an operation no caller takes stays for the drains (see {@link IndexedSessionStorage.confirmWrites}).
 	 */
 	refusalOwned?: true;
+	/**
+	 * The keys of the entries the operation writes ({@link entryKeys}), read only when the operation fails or when
+	 * it lands on a path whose earlier write was refused: the entries a refused write carried are what a later write
+	 * must land again before the refusal is made good ({@link IndexedSessionStorage.refusalLanded}). An operation
+	 * without it (a truncate) writes no entry a refusal can be matched against.
+	 */
+	entries?: () => ReadonlySet<string>;
 }
 
 /** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
@@ -582,7 +589,7 @@ function spelledDirPrefix(dir: string): string | undefined {
  * file of the session's tree however it is spelled. A file named otherwise than by a session id (`current.jsonl`,
  * say) has no lease of its own, so its tree is found by its key prefix alone.
  */
-function keysOfSessions(files: readonly string[]): (key: string) => boolean {
+export function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 	const own = new Set(files);
 	const leases = new Set<string>();
 	const prefixes: string[] = [];
@@ -597,6 +604,56 @@ function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 		if (own.has(key) || prefixes.some(prefix => key.startsWith(prefix))) return true;
 		const lease = sessionLeaseId(key);
 		return lease !== undefined && leases.has(lease);
+	};
+}
+
+/** The JSON object `line` holds, else `undefined`. */
+function jsonRecord(line: string): object | undefined {
+	if (!line.startsWith("{")) return undefined;
+	try {
+		const record: unknown = JSON.parse(line);
+		return record !== null && typeof record === "object" ? record : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Add to `keys` the keys of the entries `text` carries, one per non-empty line: an entry's `id` when the line is a
+ * JSON object that has one, so the same entry written again matches however it was serialized, else the line itself.
+ * The title slot is no entry: it is made again at every title change, so a body sent whole once more need not
+ * carry the one a refused write had.
+ */
+function addEntryKeys(keys: Set<string>, text: string): void {
+	for (const line of text.split("\n")) {
+		if (line.trim() === "") continue;
+		const record = jsonRecord(line);
+		if (record && "id" in record && typeof record.id === "string") keys.add(`id:${record.id}`);
+		else if (!(record && "type" in record && record.type === SESSION_TITLE_SLOT_ENTRY_TYPE)) keys.add(`line:${line}`);
+	}
+}
+
+/** The keys of the entries `texts` carry ({@link addEntryKeys}). */
+function entryKeys(texts: Iterable<string>): Set<string> {
+	const keys = new Set<string>();
+	for (const text of texts) addEntryKeys(keys, text);
+	return keys;
+}
+
+/**
+ * `lines` as they are read, each read adding the keys of its entries to `keys` ({@link addEntryKeys}): a streamed
+ * body reads its lines once, into its spool, so they are keyed as they pass. An array is copied first, as a body
+ * that reads it later reads it as it was handed over.
+ */
+function keyedLines(lines: Iterable<string>, keys: Set<string>): Iterable<string> {
+	const handed = Array.isArray(lines) ? lines.slice() : lines;
+	return {
+		*[Symbol.iterator]() {
+			for (const line of handed) {
+				addEntryKeys(keys, line);
+				yield line;
+			}
+		},
 	};
 }
 
@@ -974,13 +1031,16 @@ function refreshingChunkReads(
 
 /**
  * A rejection of {@link IndexedSessionStorage.drainSessions} that carries a write failure the scan collected
- * AFTER every path it covered went quiet: the scan did its work, and a caller needs no wider drain to be sure
- * the writes settled. A rejection without this mark says only that the scan stopped.
+ * once every path it covered went quiet: the scan did its work, and a caller needs no wider drain to be sure the
+ * writes it waited for settled. A rejection without this mark says only that the scan stopped. `stillQueued`
+ * names the keys a write queued AFTER that look still held when the scan's bound (or its caller's `giveUp`)
+ * ended it: the failure stays the scan's report, and those keys are the scan's answer it would have returned.
  */
 export class SessionScanReportedError extends Error {
 	constructor(
 		/** The write failure the scan collected; also this error's `cause`. */
 		readonly failure: unknown,
+		readonly stillQueued: readonly string[] = [],
 	) {
 		super(failure instanceof Error ? failure.message : String(failure), { cause: failure });
 		this.name = "SessionScanReportedError";
@@ -988,16 +1048,21 @@ export class SessionScanReportedError extends Error {
 }
 
 /**
- * `failure` as a rejection that says the scan finished. A wrapper, never a mark written onto `failure` itself: a
- * frozen error throws a TypeError in place of the failure when written to, an error raised on another path and
- * rethrown here would carry the mark away with it, and an error object a store reuses would make every later
- * close read a stopped scan as a finished one.
+ * `failure` as a rejection that says the scan did its work, with the keys still queued when it ended
+ * (`stillQueued`). A wrapper, never a mark written onto `failure` itself: a frozen error throws a TypeError in
+ * place of the failure when written to, an error raised on another path and rethrown here would carry the mark
+ * away with it, and an error object a store reuses would make every later close read a stopped scan as a
+ * finished one.
  */
-export function markSessionScanReported(failure: unknown): SessionScanReportedError {
-	return failure instanceof SessionScanReportedError ? failure : new SessionScanReportedError(failure);
+export function markSessionScanReported(
+	failure: unknown,
+	stillQueued: readonly string[] = [],
+): SessionScanReportedError {
+	if (failure instanceof SessionScanReportedError && stillQueued.length === 0) return failure;
+	return new SessionScanReportedError(sessionScanFailure(failure), stillQueued);
 }
 
-/** Whether `error` came from a session scan that finished ({@link markSessionScanReported}). */
+/** Whether `error` came from a session scan that did its work ({@link markSessionScanReported}). */
 export function sessionScanReported(error: unknown): boolean {
 	return error instanceof SessionScanReportedError;
 }
@@ -1005,6 +1070,11 @@ export function sessionScanReported(error: unknown): boolean {
 /** The write failure a finished scan's rejection carries, or `error` itself when it carries none. */
 export function sessionScanFailure(error: unknown): unknown {
 	return error instanceof SessionScanReportedError ? error.failure : error;
+}
+
+/** The keys a reported scan's rejection says were still queued when the scan ended, else none. */
+export function sessionScanStillQueued(error: unknown): readonly string[] {
+	return error instanceof SessionScanReportedError ? error.stillQueued : [];
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -1093,6 +1163,20 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the whole store, reports it.
 	 */
 	readonly #drainErrors = new Map<string, Error>();
+	/**
+	 * Every later failure of a drain-tracked op on a path that already holds one in {@link #drainErrors}, in order.
+	 * A drain of the path that reports the first moves the next one up, and a drain of the whole store reports
+	 * them all: kept only as the store-wide hint, a second refusal on one path was lost once any write landed.
+	 */
+	readonly #laterDrainErrors = new Map<string, Error[]>();
+	/**
+	 * Each drain-tracked write the backend refused, by its path, with the keys of the entries it carried that no
+	 * later write on that path has landed since ({@link entryKeys}). Removed, and its failure put in
+	 * {@link #refusalsMadeGood}, once a later write on the path landed every one of them.
+	 */
+	readonly #refusedEntries = new Map<string, Map<Error, Set<string>>>();
+	/** The refused writes whose every entry a later write on the same path landed ({@link refusalLanded}). */
+	readonly #refusalsMadeGood = new WeakSet<Error>();
 	/**
 	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
 	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
@@ -1602,19 +1686,21 @@ export class IndexedSessionStorage implements SessionStorage {
 				}
 				// EVERY failure, not the first: the record is cleared here, so one thrown and the rest dropped left
 				// refusals that no later drain could report and no caller could name. One failure throws as itself,
-				// so a caller reading its type (a lease loss, a conflict) still sees it.
-				const failures: SessionWriteRefusal[] = Array.from(this.#drainErrors, ([key, error]) => ({
-					path: key,
-					error,
-				}));
-				// The hint too, while no drain has handed its failure to anyone: a second failure on a path that
-				// already held one is kept nowhere else, and the record is cleared here.
+				// so a caller reading its type (a lease loss, a conflict) still sees it. A path's later failures are
+				// each reported with it ({@link #laterDrainErrors}).
+				const failures: SessionWriteRefusal[] = [];
+				for (const [key, error] of this.#drainErrors) {
+					failures.push({ path: key, error });
+					for (const later of this.#laterDrainErrors.get(key) ?? []) failures.push({ path: key, error: later });
+				}
+				// The hint too, while no drain has handed its failure to anyone.
 				const hint = this.#unconfirmedFailure?.error;
 				const hintPath = hint && this.#refusalPaths.get(hint);
 				if (hint && hintPath !== undefined && !this.#failuresHandedOut.has(hint)) {
 					if (!failures.some(({ error }) => error === hint)) failures.push({ path: hintPath, error: hint });
 				}
 				this.#drainErrors.clear();
+				this.#laterDrainErrors.clear();
 				this.#unconfirmedFailure = undefined;
 				if (failures.length === 1) throw failures[0].error;
 				if (failures.length > 1) throw new SessionWriteRefusalsError(failures);
@@ -1625,8 +1711,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
 			// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
 			await this._settlePath(path);
-			const own = this.#drainErrors.get(path);
-			this.#drainErrors.delete(path);
+			const own = this.#takeOwnFailure(path);
 			const unconfirmed = this.#unconfirmedFailure;
 			if (own) {
 				unconfirmed?.reportedTo.add(path);
@@ -1646,12 +1731,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * The first failure recorded on `path`, taken: the next of its later ones ({@link #laterDrainErrors}) takes its
+	 * place, for the path's next drain to report.
+	 */
+	#takeOwnFailure(path: string): Error | undefined {
+		const own = this.#drainErrors.get(path);
+		const later = this.#laterDrainErrors.get(path);
+		const next = later?.shift();
+		if (later?.length === 0) this.#laterDrainErrors.delete(path);
+		if (next) this.#drainErrors.set(path, next);
+		else this.#drainErrors.delete(path);
+		return own;
+	}
+
+	/**
 	 * The failure the store kept for `path`, taken without waiting: {@link drain}'s report for a path already
 	 * quiet, with no await in it, so nothing can be queued between the look that found the path quiet and this.
 	 */
 	#takeFailure(path: string): unknown {
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
+		const own = this.#takeOwnFailure(path);
 		const unconfirmed = this.#unconfirmedFailure;
 		if (own) {
 			unconfirmed?.reportedTo.add(path);
@@ -1675,8 +1773,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * drain reports it again; a failure recorded before the scan began stays for its own path's {@link drain}.
 	 * `boundMs` ends the wait, and so does `giveUp` once the caller's claim is gone; the result
 	 * then names the keys still queued (empty when a look found none): the caller closes a session, after which
-	 * the process may exit, so it may not wait without end for a write the store never settles. A wait that lasts
-	 * says so ({@link _sayWhileWaiting}).
+	 * the process may exit, so it may not wait without end for a write the store never settles. A failure taken
+	 * before the wait ended that way is still thrown, with those keys as its `stillQueued`: it was taken out of the
+	 * store's record, so a scan that returned the keys alone left it reported to nobody. A wait that lasts says so
+	 * ({@link _sayWhileWaiting}).
 	 */
 	async drainSessions(
 		files: () => readonly string[],
@@ -1691,6 +1791,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		// from, since a backend overrides it to add its own (the SQL store waits there for a left claim's release).
 		const covered = new Set<string>();
 		let failure: unknown;
+		// How the scan ends before a look found its paths quiet: with the keys still queued, or with the failure it
+		// took at an earlier quiet look, which carries them. That failure is out of the store's record, and nothing
+		// drains these paths after a close, so dropping it here dropped it for good.
+		const ended = (stillQueued: readonly string[]): readonly string[] => {
+			if (failure !== undefined) throw markSessionScanReported(failure, stillQueued);
+			return stillQueued;
+		};
 		try {
 			for (;;) {
 				const raw = keysOfSessions(files());
@@ -1724,16 +1831,16 @@ export class IndexedSessionStorage implements SessionStorage {
 							.map(work => work.path),
 					),
 				];
-				if (giveUp?.()) return stillOpen();
+				if (giveUp?.()) return ended(stillOpen());
 				const left = deadline === undefined ? undefined : deadline - Date.now();
-				if (left !== undefined && left <= 0) return [...new Set(open.map(work => work.path))];
+				if (left !== undefined && left <= 0) return ended([...new Set(open.map(work => work.path))]);
 				// With a `giveUp` to read, the wait runs in slices, so the claim is looked at while a write waits.
 				const slice = giveUp ? Math.min(left ?? DRAIN_GIVE_UP_POLL_MS, DRAIN_GIVE_UP_POLL_MS) : left;
 				const settled = Promise.allSettled(open.map(work => work.work)).then(() => "done" as const);
 				if ((await (slice === undefined ? settled : withinLeft(settled, slice))) === "timeout") {
 					// A slice that ran out looks again; only the bound itself ends the wait.
 					if (giveUp && (left === undefined || left > DRAIN_GIVE_UP_POLL_MS)) continue;
-					return stillOpen();
+					return ended(stillOpen());
 				}
 			}
 		} finally {
@@ -1759,6 +1866,36 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	refusedWritePaths(): readonly string[] {
 		return [...this.#drainErrors.keys()];
+	}
+
+	/**
+	 * {@link SessionStorage.refusalLanded}: whether every entry of the write that `failure` refused has landed since,
+	 * in a later write on the same path through this store (a transcript sent whole once more, or its own lines
+	 * appended again). A later write that does not carry them, an append of other lines above all, makes nothing
+	 * good. `undefined` for a failure this store has no record of the entries of.
+	 */
+	refusalLanded(failure: unknown): boolean | undefined {
+		if (!(failure instanceof Error)) return undefined;
+		if (this.#refusalsMadeGood.has(failure)) return true;
+		for (const owed of this.#refusedEntries.values()) if (owed.has(failure)) return false;
+		return undefined;
+	}
+
+	/** A write on `paths` landed: the refused writes' entries it carries are owed no longer. */
+	#landEntries(paths: readonly string[], entries: (() => ReadonlySet<string>) | undefined): void {
+		if (!paths.some(path => this.#refusedEntries.has(path))) return;
+		const keys = entries?.() ?? new Set<string>();
+		for (const path of paths) {
+			const owed = this.#refusedEntries.get(path);
+			if (!owed) continue;
+			for (const [error, kept] of owed) {
+				for (const key of keys) kept.delete(key);
+				if (kept.size > 0) continue;
+				owed.delete(error);
+				this.#refusalsMadeGood.add(error);
+			}
+			if (owed.size === 0) this.#refusedEntries.delete(path);
+		}
 	}
 
 	ensureDirSync(_dir: string): void {
@@ -1874,7 +2011,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.spendCost);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.spendCost, () =>
+			entryKeys([content]),
+		);
 	}
 
 	/**
@@ -1883,20 +2022,28 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * account ids, into compressed blocks in memory, and publishes the body
 	 * from there, so it is never one string; when the spool cannot be used it
 	 * streams the lines to the backend instead. For one without, publishes the
-	 * joined lines (see {@link FullBodies.linesSync}).
+	 * joined lines (see {@link FullBodies.linesSync}). The keys of the entries
+	 * the lines carry are taken as they are read ({@link keyedLines}): the
+	 * write's refusal is known by them ({@link refusalLanded}).
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize, options?.spendCost);
+		const keys = new Set<string>();
+		const body = this.#bodies.linesSync(path, keyedLines(lines, keys));
+		this.#queueFullWrite(path, body, options?.expectedSize, options?.spendCost, () => keys);
 	}
 
-	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
+	/**
+	 * Install `body` in the index and queue its publish, tracked by {@link drain}, with the keys of the entries it
+	 * writes ({@link EnqueueOptions.entries}).
+	 */
 	#queueFullWrite(
 		path: string,
 		body: FullBody,
 		expectedSize: number | null | undefined,
 		spendCost: number | undefined,
+		entries?: () => ReadonlySet<string>,
 	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
@@ -1904,6 +2051,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(path, { mtimeMs, previous });
 		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize, undefined, spendCost), {
 			trackDrain: true,
+			entries,
 		});
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
@@ -2529,6 +2677,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pushFrame(path, { mtimeMs, previous });
 			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
 				trackDrain: false,
+				entries: () => entryKeys([content]),
 			});
 			this.#trackFrame(path, mtimeMs, pending);
 			await pending;
@@ -2536,7 +2685,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		await this.#publishAtomic(path, options, () => this.#bodies.text(path, content));
+		await this.#publishAtomic(
+			path,
+			options,
+			() => this.#bodies.text(path, content),
+			() => entryKeys([content]),
+		);
 	}
 
 	/**
@@ -2545,10 +2699,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * publishes it from there, and after a failed publish compares the stored
 	 * bytes with the spool by size and SHA-256; when the spool cannot be used
 	 * it streams the lines to the backend instead. For one without, publishes
-	 * the joined lines (see {@link FullBodies.lines}).
+	 * the joined lines (see {@link FullBodies.lines}). While a write on `path`
+	 * is queued or was refused, the keys of the entries the lines carry are
+	 * taken as they are read ({@link keyedLines}): landing, it makes good a
+	 * refused write whose entries it carries ({@link refusalLanded}).
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
-		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
+		if (!this.#refusedEntries.has(path) && !this.#pathPending.has(path)) {
+			await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
+			return;
+		}
+		const keys = new Set<string>();
+		const keyed = keyedLines(lines, keys);
+		await this.#publishAtomic(
+			path,
+			options,
+			() => this.#bodies.lines(path, keyed),
+			() => keys,
+		);
 	}
 
 	/**
@@ -2568,6 +2736,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		path: string,
 		options: WriteTextAtomicOptions | undefined,
 		prepare: () => FullBody | Promise<FullBody>,
+		entries?: () => ReadonlySet<string>,
 	): Promise<void> {
 		// The place in the path's write order is taken before anything this write awaits, the store's deferred
 		// open among it: a write still inside that open has queued nothing, so a scan of the queued writes
@@ -2616,7 +2785,7 @@ export class IndexedSessionStorage implements SessionStorage {
 						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.spendCost);
 						if (refused) return false;
 					},
-					{ trackDrain: false },
+					{ trackDrain: false, entries },
 				);
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
@@ -2624,6 +2793,8 @@ export class IndexedSessionStorage implements SessionStorage {
 				try {
 					if (await ready.isStored()) {
 						this.#dropFrame(path, mtimeMs);
+						// The backend holds the body after all: its entries landed.
+						this.#landEntries([path], entries);
 						return;
 					}
 				} catch {
@@ -2893,7 +3064,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				}
 			},
 			// The writer that queued the lines takes a fence refusal: it keeps the error and raises it again.
-			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail, refusalOwned: true },
+			{
+				trackDrain: true,
+				abortOnPredecessorFailure: true,
+				onAbort: fail,
+				refusalOwned: true,
+				entries: () => entryKeys(lines.map(queued => queued.line)),
+			},
 		);
 		this.#gathering.set(path, lines);
 	}
@@ -3088,7 +3265,9 @@ export class IndexedSessionStorage implements SessionStorage {
 			.then(wrote => {
 				// A write landed: the store accepts writes, so an earlier failure
 				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
+				if (wrote === false) return;
+				this.#unconfirmedFailure = undefined;
+				this.#landEntries(unique, options.entries);
 			});
 		const tracked: Promise<void> = operation.catch(err => {
 			const error = toError(err);
@@ -3100,11 +3279,27 @@ export class IndexedSessionStorage implements SessionStorage {
 				const fenced = error instanceof SessionLeaseLostError;
 				if (!fenced || !(options.refusalOwned || this.#refusalsTaken.has(tracked))) {
 					for (const path of unique) {
-						if (this.#drainErrors.has(path)) continue;
-						this.#drainErrors.set(path, error);
+						const first = this.#drainErrors.get(path);
+						if (first === undefined) this.#drainErrors.set(path, error);
+						else if (first !== error) {
+							const later = this.#laterDrainErrors.get(path) ?? [];
+							if (!later.includes(error)) later.push(error);
+							this.#laterDrainErrors.set(path, later);
+						}
 						// Whoever reports this failure, from whichever drain, can name the path it belongs to.
 						if (!this.#refusalPaths.has(error)) this.#refusalPaths.set(error, path);
 					}
+				}
+				// What the refused write carried, which a later write must land before the refusal is made good. An
+				// operation skipped behind a refused one rejects with that one's error, and its entries are owed with it.
+				// One that carried no entry (a truncate) is made good by the next write that lands on its path.
+				const keys = options.entries?.() ?? new Set<string>();
+				for (const path of unique) {
+					const owed = this.#refusedEntries.get(path) ?? new Map<Error, Set<string>>();
+					const kept = owed.get(error) ?? new Set<string>();
+					for (const key of keys) kept.add(key);
+					owed.set(error, kept);
+					this.#refusedEntries.set(path, owed);
 				}
 				if (!fenced) {
 					this.#unconfirmedFailure ??= { error, reportedTo: new Set() };

@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { until } from "../helpers/refusing-session-stores";
 import { HeldBackend } from "./held-session-backend";
 
 const HELD = "a write that is never let go";
@@ -457,4 +458,71 @@ describe("the bound a close and a flush wait under, and what they say", () => {
 			errors.mockRestore();
 		}
 	}, 30_000);
+
+	// The exclusive stop's last waits (its last drain, its appends' confirmations, its stop line) run under the
+	// flush's bound too. If this regresses, a store that never settles the stop's last drain holds a flush after the
+	// stop for ever, while the process waits to exit. The control lets that drain settle: the flush then ends.
+	for (const held of [true, false]) {
+		it(`a flush after an exclusive stop ${held ? "ends at its bound when the stop's last drain never settles" : "ends when the stop's last drain settles (control)"}`, async () => {
+			const backend = new HeldBackend(() => false);
+			const { storage, manager } = await openManager(backend);
+			manager.appendMessage(createAssistantMessage("a line saved before the stop"));
+			await manager.flush();
+			const before = process.env.OMP_SESSION_EXCLUSIVE;
+			process.env.OMP_SESSION_EXCLUSIVE = "1";
+			const exits: unknown[] = [];
+			const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				exits.push(code);
+			}) as typeof process.exit);
+			const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
+			const gate = Promise.withResolvers<void>();
+			// The stop's last drain is the one `#rejectIfStopLeftEntriesUnsaved` calls: read from the call's own stack,
+			// so the flush's own drain before it is let through and the row holds the wait it is about.
+			const drain = storage.drain.bind(storage);
+			let heldDrains = 0;
+			storage.drain = async (target?: string) => {
+				if (held && new Error("drain caller").stack?.includes("rejectIfStopLeftEntriesUnsaved")) {
+					heldDrains++;
+					await gate.promise;
+				}
+				return await drain(target);
+			};
+			// Another process holds the session: the claim the open takes is refused, and the session stops.
+			Object.assign(storage, { acquireSessionClaim: async (): Promise<(() => void) | null> => null });
+			try {
+				await manager.claimOpenedSession();
+				await until(() => exits.length > 0, "the exclusive stop ended the process");
+				const flushing = manager.flush();
+				const outcome = await within(flushing, WINDOW_MS);
+				// A flush that ended has settled: its rejection is read at once. A hung one has none to read.
+				const refusal = outcome === "hung" ? undefined : await flushing.catch((error: unknown) => error);
+				const stopTail = Object.entries(SESSION_WAIT).find(([name]) => name === "stopTail")?.[1] ?? "(no stopTail)";
+				console.log(JSON.stringify({ held, outcome, heldDrains, exits, wait: String(refusal) }));
+				expect({
+					exits,
+					heldDrains: heldDrains > 0,
+					outcome,
+					wait: refusal instanceof SessionFlushNotDrainedError ? (refusal.wait ?? "") : "",
+				}).toEqual(
+					held
+						? {
+								exits: [1],
+								heldDrains: true,
+								outcome: "failed: SessionFlushNotDrainedError",
+								wait: expect.stringContaining(stopTail) as unknown as string,
+							}
+						: { exits: [1], heldDrains: false, outcome: "ended", wait: "" },
+				);
+			} finally {
+				gate.resolve();
+				exit.mockRestore();
+				stderr.mockRestore();
+				errors.mockRestore();
+				if (before === undefined) delete process.env.OMP_SESSION_EXCLUSIVE;
+				else process.env.OMP_SESSION_EXCLUSIVE = before;
+				await manager.close().catch(() => undefined);
+			}
+		}, 30_000);
+	}
 });

@@ -13,7 +13,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IndexedSessionStorage, sessionScanReported } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager, setSessionWaitSaysAfterMs } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	setSessionCloseDrainBoundMs,
+	setSessionWaitSaysAfterMs,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 import { endsMeanwhile, HeldBackend } from "./held-session-backend";
@@ -562,3 +566,212 @@ test("a refusal an earlier close phase took out of the store is still named by t
 		errors.mockRestore();
 	}
 }, 30_000);
+
+// The scan takes a covered path's failure at the look that found it quiet. A write queued right after that look keeps
+// the scan going until its bound, and a scan that then returned the still-queued keys alone had taken the failure
+// out of the store's record and reported it to nobody. It throws the failure with those keys instead. The control
+// is the same scan with nothing queued after the quiet look: it throws the failure with no keys.
+for (const writeAfterQuiet of [false, true]) {
+	test(`a scan that ends at its bound still throws the failure it took at the quiet look (${writeAfterQuiet ? "a write follows that look" : "control: nothing follows"})`, async () => {
+		const refusedLine = "a worker line the store refuses";
+		const heldLine = "a later worker line the store holds";
+		const failure = new Error("the store refused the covered worker line");
+		const backend = new HeldBackend(() => false);
+		const issued = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		const write = backend.writeFull.bind(backend);
+		backend.writeFull = async (file, content) => {
+			if (content.includes(refusedLine)) {
+				issued.resolve();
+				await gate.promise;
+				throw failure;
+			}
+			if (content.includes(heldLine)) await hold.promise;
+			await write(file, content);
+		};
+		const storage = new WatchedStorage(backend);
+		await storage.initialize();
+		const session = "/scan-bound/current.jsonl";
+		const refused = "/scan-bound/current/First.jsonl";
+		const later = "/scan-bound/current/Second.jsonl";
+		storage.writeTextSync(refused, `${refusedLine}\n`);
+		await issued.promise;
+		let scheduled = false;
+		storage.onLook = open => {
+			if (!writeAfterQuiet || scheduled || open.length > 0 || !storage.refusedWritePaths().includes(refused)) return;
+			scheduled = true;
+			queueMicrotask(() => storage.writeTextSync(later, `${heldLine}\n`));
+		};
+		try {
+			const scanning = storage
+				.drainSessions(() => [session], { boundMs: 300 })
+				.then(
+					paths => ({ ended: "resolved", reported: false, cause: "", stillQueued: [...paths] }),
+					(error: unknown) => ({
+						ended: "rejected",
+						reported: sessionScanReported(error),
+						cause: error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error),
+						stillQueued:
+							error instanceof Error && "stillQueued" in error && Array.isArray(error.stillQueued)
+								? error.stillQueued.map(String)
+								: [],
+					}),
+				);
+			gate.resolve();
+			const scanned = await scanning;
+			console.log(JSON.stringify({ writeAfterQuiet, scheduled, scanned }));
+			// The instrument ran exactly when asked.
+			expect(scheduled).toBe(writeAfterQuiet);
+			expect(backend.files.has(refused)).toBe(false);
+			expect(scanned).toEqual({
+				ended: "rejected",
+				reported: true,
+				cause: failure.message,
+				stillQueued: writeAfterQuiet ? [later] : [],
+			});
+		} finally {
+			hold.resolve();
+		}
+	}, 30_000);
+}
+
+// The same at a close: its scan takes a subagent's refusal at the quiet look and then runs to its bound. The close
+// names the refusal in its own report, read the moment it returns (a line said after that reaches nobody who acted
+// on the close), carries it as its cause, and a second close does not answer success on it. The control has nothing
+// queued after that look: the scan ends at once with the refusal. The third case is a store that stops at its bound
+// and answers one round trip later, as a SQL store answers once its query returns: given the close's own deadline,
+// that answer came after the close had returned, and the refusal was told to nobody who acted on the close.
+for (const { writeAfterQuiet, roundTrip } of [
+	{ writeAfterQuiet: false, roundTrip: false },
+	{ writeAfterQuiet: true, roundTrip: false },
+	{ writeAfterQuiet: true, roundTrip: true },
+]) {
+	test(`a close whose scan took a subagent's refusal names it ${writeAfterQuiet ? `although the scan then ran to its bound${roundTrip ? " and answered a round trip after it" : ""}` : "when the scan ends at once (control)"}, and a second close refuses too`, async () => {
+		const refusedLine = "a worker line the store refuses at the close";
+		const heldLine = "a later worker line the store holds at the close";
+		const failure = new Error("the store refused the worker line the close covered");
+		const backend = new HeldBackend(() => false);
+		const issued = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		const write = backend.writeFull.bind(backend);
+		backend.writeFull = async (file, content) => {
+			if (content.includes(refusedLine)) {
+				issued.resolve();
+				await gate.promise;
+				throw failure;
+			}
+			if (content.includes(heldLine)) await hold.promise;
+			await write(file, content);
+		};
+		const storage = new WatchedStorage(backend);
+		await storage.initialize();
+		const session = "/scan-bound-close/current.jsonl";
+		const refused = "/scan-bound-close/current/X.jsonl";
+		const later = "/scan-bound-close/current/Y.jsonl";
+		await storage.writeText(session, transcript(OWNER_ID, "the owner"));
+		const owner = await SessionManager.open(session, undefined, storage, {
+			initialCwd: "/project",
+			suppressBreadcrumb: true,
+		});
+		storage.writeTextSync(refused, `${refusedLine}\n`);
+		await issued.promise;
+		let scheduled = false;
+		storage.onLook = open => {
+			if (!writeAfterQuiet || scheduled || open.length > 0 || !storage.refusedWritePaths().includes(refused)) return;
+			scheduled = true;
+			queueMicrotask(() => storage.writeTextSync(later, `${heldLine}\n`));
+		};
+		const scan = storage.drainSessions.bind(storage);
+		const entered = Promise.withResolvers<void>();
+		storage.drainSessions = (files, options) => {
+			entered.resolve();
+			const scanned = scan(files, options);
+			// The round trip is a real 1 ms timer on purpose: it puts the scan's answer after its own deadline, as
+			// the store's would be, so the close must have given its scan a deadline before its own.
+			return roundTrip ? scanned.finally(() => Bun.sleep(1)) : scanned;
+		};
+		setSessionCloseDrainBoundMs(400);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const closing = owner.close().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await entered.promise;
+			gate.resolve();
+			const first = await closing;
+			const named = [...warn.mock.calls, ...errors.mock.calls].some(call =>
+				JSON.stringify(call).includes(failure.message),
+			);
+			const cause = first instanceof Error && first.cause instanceof Error ? first.cause.message : undefined;
+			hold.resolve();
+			await until(() => !storage.pendingWritePaths().includes(later), "the later write landed");
+			const second = await owner.close().then(
+				() => "ended",
+				(error: unknown) => (error instanceof Error ? error.constructor.name : String(error)),
+			);
+			console.log(
+				JSON.stringify({ writeAfterQuiet, roundTrip, scheduled, first: String(first), named, cause, second }),
+			);
+			expect(scheduled).toBe(writeAfterQuiet);
+			expect(backend.files.has(refused)).toBe(false);
+			expect({
+				first: first instanceof Error ? first.constructor.name : String(first),
+				named,
+				cause,
+				second,
+			}).toEqual({
+				first: "SessionCloseNotDrainedError",
+				named: true,
+				cause: failure.message,
+				second: "SessionCloseNotDrainedError",
+			});
+		} finally {
+			hold.resolve();
+			warn.mockRestore();
+			errors.mockRestore();
+			setSessionCloseDrainBoundMs(undefined);
+		}
+	}, 30_000);
+}
+
+// A second failure on a path that already holds one is the store's only record of that write, as the first is of
+// its own. The whole-store drain reports both, also after a write lands elsewhere, which ends the store-wide hint
+// that once was the second failure's only record. The control has nothing landing after the second failure.
+for (const landsAfter of [false, true]) {
+	test(`the whole-store drain reports both failures on one path (${landsAfter ? "a write lands after the second" : "control: nothing lands after"})`, async () => {
+		const backend = new HeldBackend(() => false);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const held = "/two-refusals/held/child.jsonl";
+		const firstRefusal = "the first refusal on the held path";
+		const secondRefusal = "the second refusal on the held path";
+		const write = backend.writeFull.bind(backend);
+		backend.writeFull = async (file, body) => {
+			if (file === held && body.includes("first")) throw new Error(firstRefusal);
+			if (file === held && body.includes("second")) throw new Error(secondRefusal);
+			await write(file, body);
+		};
+		storage.writeTextSync(held, "first\n");
+		await until(() => storage.refusedWritePaths().includes(held), "the first write was refused");
+		storage.writeTextSync("/two-refusals/landing-1.jsonl", "lands\n");
+		await storage.confirmWrites("/two-refusals/landing-1.jsonl");
+		storage.writeTextSync(held, "second\n");
+		await until(() => !storage.pendingWritePaths().includes(held), "the second write settled");
+		if (landsAfter) {
+			storage.writeTextSync("/two-refusals/landing-2.jsonl", "lands too\n");
+			await storage.confirmWrites("/two-refusals/landing-2.jsonl");
+		}
+		const outcome = await storage.drain().then(
+			() => "clean",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		console.log(JSON.stringify({ landsAfter, outcome, after: storage.refusedWritePaths() }));
+		expect(outcome).toContain(firstRefusal);
+		expect(outcome).toContain(secondRefusal);
+		expect(storage.refusedWritePaths()).toEqual([]);
+	}, 30_000);
+}
