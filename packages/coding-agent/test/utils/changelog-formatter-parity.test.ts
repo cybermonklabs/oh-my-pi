@@ -16,7 +16,8 @@
  * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; no
  * GIT_* variable but those that locate the repository reaches its git calls, and git reads no
  * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten.
- * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it.
+ * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
+ * a lone CR is a line break, as LF is, and write mode keeps a changelog's CRLF line breaks.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -1263,6 +1264,96 @@ describe("the gate's late-note baseline and what it reads", () => {
 			});
 		}
 	}, 60_000);
+
+	test("a CRLF or a lone CR is a line break, as LF is: only the late note moves, and write mode keeps CRLF", async () => {
+		const crlf = (text: string) => text.replaceAll("\n", "\r\n");
+		const lf = (text: string) => text.replace(/\r\n?/g, "\n");
+		// A late note below a typo fix: two hunks, with LF line breaks.
+		const lateAndTypo = (text: string) =>
+			text
+				.replace(/(- Already-shipped note 25 [^\n]*\n)/, `$1${lateNote}\n`)
+				.replace("note 6 with", "note 6, typo fixed, with");
+		const loneCr = shipped.replace("note 2 with", "note 2\rwith");
+		const commit = async (file: string, git: Git, text: string) => {
+			await Bun.write(file, text);
+			await git("add", "-A");
+			await git("commit", "-m", "a late note and a typo fix");
+		};
+		const cases: [string, string, (repoRoot: string, file: string, git: Git) => Promise<void>, boolean][] = [
+			["LF (the control)", shipped, (_root, file, git) => commit(file, git, lateAndTypo(shipped)), false],
+			[
+				"CRLF written by an editor, with the repository's `* text=auto eol=lf`",
+				shipped,
+				async (repoRoot, file, git) => {
+					await Bun.write(path.join(repoRoot, ".gitattributes"), "* text=auto eol=lf\n");
+					await commit(file, git, lateAndTypo(shipped));
+					await Bun.write(file, crlf(lateAndTypo(shipped)));
+				},
+				true,
+			],
+			[
+				"CRLF written by git's checkout, with core.autocrlf=true",
+				shipped,
+				async (_root, file, git) => {
+					await commit(file, git, lateAndTypo(shipped));
+					await git("config", "core.autocrlf", "true");
+					await fs.rm(file);
+					await git("checkout", "HEAD", "--", changelogPath);
+				},
+				true,
+			],
+			[
+				"a lone CR in a shipped note, at the tag and now",
+				loneCr,
+				(_root, file, git) => commit(file, git, lateAndTypo(loneCr)),
+				false,
+			],
+			[
+				"CRLF at the tag, LF now",
+				crlf(shipped),
+				(_root, file, git) => commit(file, git, lateAndTypo(shipped)),
+				false,
+			],
+		];
+		for (const [, tagged, prepare, keepsCrlf] of cases) {
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				await prepare(repoRoot, file, git);
+				// The instrument: the line breaks on disk and at the tag are the case's.
+				expect((await Bun.file(file).text()).includes("\r\n")).toBe(keepsCrlf);
+				expect((await git("cat-file", "blob", `v1.5.0:${changelogPath}`)).text()).toBe(tagged);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(checked.exitCode).toBe(1);
+				expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+				expect(result.unreadChangelogs).toEqual([]);
+				expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([
+					[changelogPath, 1],
+				]);
+				const written = await Bun.file(file).text();
+				const [unreleased, released = ""] = lf(written).split("## [1.4.0]");
+				expect(unreleased).toContain(lateNote);
+				expect(released).not.toContain(lateNote);
+				expect(released).toContain("- Already-shipped note 6, typo fixed, with");
+				expect(released).toContain("- Already-shipped note 25 with");
+				// CRLF line breaks stay CRLF; otherwise each line break is LF (a lone CR is one).
+				expect(keepsCrlf ? /\r(?!\n)|(?<!\r)\n/.test(written) : written.includes("\r")).toBe(false);
+			});
+		}
+		// A CRLF copy of a clean changelog is no change.
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await git("config", "core.autocrlf", "true");
+			await fs.rm(file);
+			await git("checkout", "HEAD", "--", changelogPath);
+			expect((await Bun.file(file).text()).includes("\r\n")).toBe(true);
+
+			const checked = await runFormatter(repoRoot, ["--check"]);
+
+			expect(checked.exitCode).toBe(0);
+			expect(checked.stdout).toContain("Changelogs already clean since v1.5.0.");
+		});
+	}, 120_000);
 
 	test("no GIT_* variable changes which note the formatter promotes, in --check or write mode", async () => {
 		// A late note four lines above a typo fix: two hunks, and only the late note is promoted.

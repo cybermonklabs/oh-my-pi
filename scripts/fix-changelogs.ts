@@ -840,7 +840,8 @@ export function collectPromotableAddedItemLines(
 	const candidates: AddedItemCandidate[] = [];
 	const ownHeader = changelogDiffHeader(oldPath, newPath);
 	const removals: RemovedItemOccurrence[] = [];
-	const fileLines = fileText?.replace(/\r\n/g, "\n").split("\n");
+	// One splitter, the formatter's, for the file and the diff: a lone CR is a line break in both.
+	const fileLines = fileText === undefined ? undefined : splitContentLines(fileText);
 	let ownParts = 0;
 	let inOwnFile = false;
 	let newLine = 0;
@@ -851,7 +852,7 @@ export function collectPromotableAddedItemLines(
 			`Line ${newLine} of the diff of the changelog at ${newPath} reads \`${text}\`, but that line of the file reads \`${fileLines[newLine - 1] ?? "nothing (the file is shorter)"}\`, so the diff is not of the text the formatter edits.`,
 		);
 	};
-	for (const rawLine of diffText.replace(/\r\n/g, "\n").split("\n")) {
+	for (const rawLine of splitContentLines(diffText)) {
 		// A hunk line starts with its marker (`+`, `-`, ` `, `\`), so this is always a file header.
 		if (rawLine.startsWith("diff --git ")) {
 			const own = rawLine === ownHeader;
@@ -1030,14 +1031,15 @@ function changelogText(bytes: Uint8Array): string {
 	}
 }
 
-/** {@link git} with `input` on its standard input. */
+/** {@link git} with `input` (text as UTF-8, or bytes) on its standard input. */
 async function gitWithInput(
 	args: readonly string[],
 	cwd: string,
-	input: string,
+	input: string | Uint8Array,
 	extraEnvironment: Readonly<Record<string, string>> = {},
 ): Promise<string> {
-	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args} < ${Buffer.from(input, "utf8")}`
+	const bytes = typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args} < ${bytes}`
 		.cwd(cwd)
 		.env(gitEnvironment(extraEnvironment))
 		.quiet();
@@ -1403,6 +1405,52 @@ async function committedChangelogModes(repoRoot: string, rev: string): Promise<M
 	return modes;
 }
 
+/**
+ * `bytes` with each CRLF and each lone CR as LF: the line breaks {@link splitContentLines} reads.
+ * Done on bytes, not text, as CR and LF are never part of a UTF-8 sequence.
+ */
+function withLfLineBreaks(bytes: Uint8Array): Uint8Array {
+	if (!bytes.includes(0x0d)) return bytes;
+	return Buffer.from(Buffer.from(bytes).toString("latin1").replace(/\r\n?/g, "\n"), "latin1");
+}
+
+/** Writes `bytes` to the object store as a blob, through no filter, and returns its id. */
+async function blobOf(repoRoot: string, bytes: Uint8Array): Promise<string> {
+	return (await gitWithInput(["hash-object", "-w", "--no-filters", "--stdin"], repoRoot, bytes)).trim();
+}
+
+/**
+ * The tree of `base` with `entries` (`git update-index --index-info` lines; mode 0 drops a path) in
+ * place, built in a temporary index; its objects are written to the repository.
+ */
+async function treeWith(repoRoot: string, base: string, entries: readonly string[]): Promise<string> {
+	const indexDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-index-"));
+	const index = { GIT_INDEX_FILE: path.join(indexDirectory, "index") };
+	try {
+		await git(["read-tree", base], repoRoot, index);
+		await gitWithInput(["update-index", "--index-info"], repoRoot, entries.join(""), index);
+		return (await git(["write-tree"], repoRoot, index)).trim();
+	} finally {
+		await fs.rm(indexDirectory, { recursive: true, force: true });
+	}
+}
+
+/**
+ * `rev`'s tree with each changelog's line breaks as LF ({@link withLfLineBreaks}); `rev` itself when
+ * no changelog there holds a CR. Each late-note diff is between two such trees, so git splits a
+ * changelog's lines as the formatter does: a CRLF copy is no change to every line, and a lone CR
+ * moves no line number.
+ */
+async function lfTree(repoRoot: string, rev: string): Promise<string> {
+	const entries: string[] = [];
+	for (const [changelogPath, mode] of await committedChangelogModes(repoRoot, rev)) {
+		const bytes = await gitBytes(["cat-file", "blob", `${rev}:${changelogPath}`], repoRoot);
+		const lf = withLfLineBreaks(bytes);
+		if (lf !== bytes) entries.push(`${mode} ${await blobOf(repoRoot, lf)}\t${changelogPath}\n`);
+	}
+	return entries.length === 0 ? rev : treeWith(repoRoot, rev, entries);
+}
+
 /** The changelogs as committed at HEAD: what `--check`, the gate, reads first, whatever is on disk. */
 async function committedChangelogs(repoRoot: string): Promise<ChangelogSource> {
 	return {
@@ -1410,7 +1458,7 @@ async function committedChangelogs(repoRoot: string): Promise<ChangelogSource> {
 		readFromHead: [],
 		read: async changelogPath =>
 			changelogText(await gitBytes(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot)),
-		tree: async () => "HEAD",
+		tree: () => lfTree(repoRoot, "HEAD"),
 	};
 }
 
@@ -1440,10 +1488,9 @@ async function changelogsOnDisk(repoRoot: string, missingFromHead = false): Prom
 }
 
 /**
- * HEAD's tree with each changelog in `paths` as its bytes on disk, unfiltered (`hash-object
- * --no-filters`), with each changelog in `fromHead` as HEAD holds it, and without any other
- * changelog HEAD holds that is gone from disk. Built in a temporary index; its objects are written
- * to the repository.
+ * {@link lfTree} of HEAD with each changelog in `paths` as its bytes on disk, read by this process
+ * (no git filter), with LF line breaks; each changelog in `fromHead` as HEAD holds it; and without
+ * any other changelog HEAD holds that is gone from disk.
  */
 async function treeOfChangelogsOnDisk(
 	repoRoot: string,
@@ -1451,18 +1498,10 @@ async function treeOfChangelogsOnDisk(
 	fromHead: readonly string[] = [],
 ): Promise<string> {
 	const committed = await committedChangelogModes(repoRoot, "HEAD");
-	const blobs =
-		paths.length === 0
-			? []
-			: (
-					await gitWithInput(
-						["hash-object", "-w", "--no-filters", "--stdin-paths"],
-						repoRoot,
-						paths.map(changelogPath => `${changelogPath}\n`).join(""),
-					)
-				)
-					.split("\n")
-					.filter(blob => blob.length > 0);
+	const blobs: string[] = [];
+	for (const changelogPath of paths) {
+		blobs.push(await blobOf(repoRoot, withLfLineBreaks(await Bun.file(path.join(repoRoot, changelogPath)).bytes())));
+	}
 	const absent = "0".repeat((await git(["rev-parse", "HEAD"], repoRoot)).trim().length);
 	const entries = [
 		...paths.map(
@@ -1472,15 +1511,7 @@ async function treeOfChangelogsOnDisk(
 			.filter(changelogPath => !paths.includes(changelogPath) && !fromHead.includes(changelogPath))
 			.map(gone => `0 ${absent}\t${gone}\n`),
 	];
-	const indexDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-index-"));
-	const index = { GIT_INDEX_FILE: path.join(indexDirectory, "index") };
-	try {
-		await git(["read-tree", "HEAD"], repoRoot, index);
-		await gitWithInput(["update-index", "--index-info"], repoRoot, entries.join(""), index);
-		return (await git(["write-tree"], repoRoot, index)).trim();
-	} finally {
-		await fs.rm(indexDirectory, { recursive: true, force: true });
-	}
+	return treeWith(repoRoot, await lfTree(repoRoot, "HEAD"), entries);
 }
 
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
@@ -1496,15 +1527,19 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const unread = new Map<string, string>();
 	let formerPaths = new Map<string, FormerChangelog>();
 	let tree: string | undefined;
+	// The baseline as an LF tree ({@link lfTree}), the side the diffs compare `tree` with.
+	let baseTree: string | undefined;
 	if (!options.recover) {
 		if (since === undefined) {
 			for (const changelogPath of paths) unread.set(changelogPath, baseline.reason);
 		} else {
 			try {
 				tree = await source.tree();
-				formerPaths = await changedChangelogs(repoRoot, since, tree);
+				baseTree = await lfTree(repoRoot, since);
+				formerPaths = await changedChangelogs(repoRoot, baseTree, tree);
 			} catch (error) {
 				tree = undefined;
+				baseTree = undefined;
 				for (const changelogPath of paths) {
 					unread.set(changelogPath, `git could not diff the changelogs against ${since}: ${gitErrorLine(error)}`);
 				}
@@ -1551,10 +1586,16 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		const former = formerPaths.get(changelogPath);
 		let promotable = new Set<number>();
 		let baselineReleases: Set<string> | undefined;
-		if (since !== undefined && tree !== undefined && former !== undefined && !former.added) {
+		if (
+			since !== undefined &&
+			baseTree !== undefined &&
+			tree !== undefined &&
+			former !== undefined &&
+			!former.added
+		) {
 			try {
 				promotable = collectPromotableAddedItemLines(
-					await changelogOwnDiff(repoRoot, since, tree, former.path, changelogPath),
+					await changelogOwnDiff(repoRoot, baseTree, tree, former.path, changelogPath),
 					former.path,
 					changelogPath,
 					rawContent,
@@ -1599,7 +1640,11 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 		}
 
-		const finalContent = archiveLink ? appendArchiveFooter(body, archiveLink) : body;
+		// The formatter's text breaks lines with LF; the file keeps its own line break: CRLF when each
+		// of its line breaks is CRLF, else LF (a lone CR, a line break by the same rule, becomes LF).
+		const lineBreak = rawContent.includes("\r\n") && !/\r(?!\n)|(?<!\r)\n/.test(rawContent) ? "\r\n" : "\n";
+		const formatted = (archiveLink ? appendArchiveFooter(body, archiveLink) : body).replace(/\r\n?/g, "\n");
+		const finalContent = lineBreak === "\n" ? formatted : formatted.replaceAll("\n", "\r\n");
 		if (finalContent === rawContent) continue;
 
 		changedFiles.push({
@@ -1711,6 +1756,8 @@ function usage(): string {
 		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
 		"Git reads no replacement object (git replace). A changelog whose bytes are not UTF-8 text (a",
 		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten.",
+		"A CRLF or a lone CR is a line break, as LF is: each diff compares the changelogs with LF line",
+		"breaks, and a write keeps a file's CRLF line breaks when each of its line breaks is one.",
 		"",
 		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
 		"baseline forward and treats every historically released bullet as authoritative, so stale",
