@@ -1,0 +1,343 @@
+// Starts two PTY children, one after the other, while this process holds descriptors 48 and 192 open without
+// close-on-exec, under a lowered RLIMIT_NOFILE, and prints `RESULTS:{"first":..,"second":..}`: for each child,
+// which of the two it still has (`FD_RESULT:<list>`), or `SPAWN_ERROR:<message>` when the spawn fails. A warning
+// the spawns write goes to this process's stderr, after a line `SPAWN:1` or `SPAWN:2` naming the spawn about to
+// start (written with one write(2), so it is in order with the addon's own write). Linux only. The mode picks the way the child can mark its
+// inherited descriptors close-on-exec, by refusing the syscalls of the ways before it with a seccomp filter
+// this process installs after its imports (Bun reads directories while it loads modules):
+//   fast                nothing refused: close_range; limits 128/128
+//   list                close_range refused (ENOSYS): the child reads /proc/self/fd; limits 128/128
+//   count               close_range and getdents64 refused (ENOSYS): the child counts to the hard limit; 128/256
+//   lowered             as count, with limits 128/128: descriptor 192 was opened before both limits were lowered
+//   report-write-error  as lowered, and a one-byte write to a descriptor from 3 up refused (EPERM): the child's
+//                       report of the way it marked never reaches this process
+//   report-read-error   as lowered, and a one-byte read from a descriptor from 3 up refused (EPERM): this process
+//                       cannot read the report
+//   stderr-unwritable   as lowered, with descriptor 2 open read-only (EBADF) for the first spawn and restored before
+//                       the second
+//   stderr-broken-pipe  as stderr-unwritable, with descriptor 2 a pipe whose reader is closed (EPIPE)
+//   stderr-full         as lowered, with descriptor 2 a full pipe nobody reads (blocking writes) for the first spawn
+//                       and restored before the second; prints whether each call settled in time and whether
+//                       the full pipe got a warning
+//   stderr-drained      as lowered, with descriptor 2 a full pipe for both spawns, drained after the second;
+//                       prints the lines the pipe got after the drain
+//   lower-again         as count for the first spawn; then the hard limit is lowered to 128 for the second
+//   mark-error          close_range refused, and fcntl(192, F_SETFD) refused with EPERM; limits 128/128
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import { closeSync, openSync, readdirSync, readlinkSync } from "node:fs";
+import { PtySession } from "../../native/index.js";
+
+const mode = process.argv[2] ?? "";
+const limits: Record<string, [bigint, bigint]> = {
+	fast: [128n, 128n],
+	list: [128n, 128n],
+	count: [128n, 256n],
+	lowered: [128n, 128n],
+	"report-write-error": [128n, 128n],
+	"report-read-error": [128n, 128n],
+	"stderr-unwritable": [128n, 128n],
+	"stderr-broken-pipe": [128n, 128n],
+	"stderr-full": [128n, 128n],
+	"stderr-drained": [128n, 128n],
+	"lower-again": [128n, 256n],
+	"mark-error": [128n, 128n],
+};
+const limit = limits[mode];
+if (!limit) throw new Error(`unknown mode ${JSON.stringify(mode)}`);
+const syscalls = {
+	x64: { closeRange: 436, getdents64: 217, read: 0, write: 1, fcntl: 72, seccomp: 317 },
+	arm64: { closeRange: 436, getdents64: 61, read: 63, write: 64, fcntl: 25, seccomp: 277 },
+} as const;
+const numbers = syscalls[process.arch as keyof typeof syscalls];
+if (!numbers) throw new Error(`no syscall numbers for ${process.arch}`);
+const ENOSYS = 38;
+const EPERM = 1;
+const EBADF = 9;
+const EPIPE = 32;
+const F_DUPFD_CLOEXEC = 1030;
+const F_GETFD = 1;
+const F_SETFD = 2;
+const RLIMIT_NOFILE = 7;
+const INHERITED = [48, 192];
+
+const libc = dlopen("libc.so.6", {
+	dup2: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+	pipe: { args: [FFIType.ptr], returns: FFIType.i32 },
+	fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+	setrlimit: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+	prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+	syscall: { args: [FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
+	__errno_location: { args: [], returns: FFIType.ptr },
+}).symbols;
+const errno = (): number => read.i32(libc.__errno_location()!, 0);
+// Writes `text` to descriptor 2 with one write(2); the number of bytes written, or -1.
+const writeStderr = (text: string): number => {
+	const data = new TextEncoder().encode(text);
+	return Number(libc.syscall(numbers.write, 2, BigInt(ptr(data)), data.length));
+};
+
+const source = openSync("/dev/null", "r");
+for (const fd of INHERITED) {
+	if (libc.dup2(source, fd) !== fd) throw new Error(`dup2 to ${fd}: errno ${errno()}`);
+}
+closeSync(source);
+const rlimit = new BigUint64Array(limit);
+if (libc.setrlimit(RLIMIT_NOFILE, ptr(rlimit)) !== 0) throw new Error(`setrlimit: errno ${errno()}`);
+// Control: lowering the limits leaves both descriptors open, without close-on-exec.
+for (const fd of INHERITED) {
+	if (readlinkSync(`/proc/self/fd/${fd}`) !== "/dev/null" || libc.fcntl(fd, F_GETFD, 0) !== 0) {
+		throw new Error(`control: descriptor ${fd} is not open without close-on-exec after setrlimit`);
+	}
+}
+
+const errnoReturn = (code: number): number => 0x00050000 | code;
+
+// One rule: the syscall `nr`, with the low 32 bits of its first arguments equal to `args`, returns `ret`.
+type Rule = { nr: number; args?: number[]; ret: number };
+// With `oneByteIo`, also: that syscall (read or write) on a descriptor from 3 up, for one byte, returns EPERM.
+function refuse(rules: Rule[], oneByteIo?: number): void {
+	const LD_ABS = 0x20;
+	const JEQ = 0x15;
+	const RET = 0x06;
+	const ALLOW = 0x7fff0000;
+	const program: Array<[code: number, jt: number, jf: number, k: number]> = [];
+	for (const rule of rules) {
+		const args = rule.args ?? [];
+		const size = 3 + 2 * args.length;
+		program.push([LD_ABS, 0, 0, 0], [JEQ, 0, size - 2, rule.nr]);
+		args.forEach((value, index) => {
+			program.push([LD_ABS, 0, 0, 16 + 8 * index], [JEQ, 0, size - 4 - 2 * index, value]);
+		});
+		program.push([RET, 0, 0, rule.ret]);
+	}
+	if (oneByteIo !== undefined) {
+		const JGE = 0x35;
+		program.push(
+			[LD_ABS, 0, 0, 0],
+			[JEQ, 0, 5, oneByteIo],
+			[LD_ABS, 0, 0, 16],
+			[JGE, 0, 3, 3],
+			[LD_ABS, 0, 0, 32],
+			[JEQ, 0, 1, 1],
+			[RET, 0, 0, errnoReturn(EPERM)],
+		);
+	}
+	program.push([RET, 0, 0, ALLOW]);
+	const filter = new DataView(new ArrayBuffer(8 * program.length));
+	program.forEach(([code, jt, jf, k], at) => {
+		filter.setUint16(8 * at, code, true);
+		filter.setUint8(8 * at + 2, jt);
+		filter.setUint8(8 * at + 3, jf);
+		filter.setUint32(8 * at + 4, k, true);
+	});
+	const fprog = new DataView(new ArrayBuffer(16));
+	fprog.setUint16(0, program.length, true);
+	fprog.setBigUint64(8, BigInt(ptr(filter)), true);
+	// Every thread, not this one alone: the PTY child is forked on a worker thread this process already holds,
+	// and a filter from prctl(PR_SET_SECCOMP) binds the calling thread only, so that thread would keep the
+	// syscall the case refuses. seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC) binds them all.
+	if (libc.prctl(38, 1n, 0n, 0n, 0n) !== 0) throw new Error(`PR_SET_NO_NEW_PRIVS: errno ${errno()}`);
+	if (Number(libc.syscall(numbers.seccomp, 1, 1, BigInt(ptr(fprog)))) !== 0) {
+		throw new Error(`seccomp(SET_MODE_FILTER, TSYNC): errno ${errno()}`);
+	}
+}
+
+const closeRangeRefused: Rule = { nr: numbers.closeRange, ret: errnoReturn(ENOSYS) };
+const counted = mode !== "fast" && mode !== "list" && mode !== "mark-error";
+const oneByteIo =
+	mode === "report-write-error" ? numbers.write : mode === "report-read-error" ? numbers.read : undefined;
+if (mode === "list") refuse([closeRangeRefused]);
+if (counted) refuse([closeRangeRefused, { nr: numbers.getdents64, ret: errnoReturn(ENOSYS) }], oneByteIo);
+if (mode === "mark-error") {
+	refuse([closeRangeRefused, { nr: numbers.fcntl, args: [192, F_SETFD], ret: errnoReturn(EPERM) }]);
+}
+
+// Controls: each refusal holds in this process, and so in the PTY child it forks.
+const closeRange = Number(libc.syscall(numbers.closeRange, 300, 300, 4));
+if (mode === "fast" ? closeRange !== 0 : closeRange !== -1 || errno() !== ENOSYS) {
+	throw new Error(`control: close_range returned ${closeRange} (errno ${errno()}) in mode ${mode}`);
+}
+if (counted) {
+	let listed = true;
+	try {
+		readdirSync("/proc/self/fd");
+	} catch {
+		listed = false;
+	}
+	if (listed) throw new Error("control: /proc/self/fd can still be listed");
+}
+if (mode === "mark-error" && (libc.fcntl(192, F_SETFD, 0) !== -1 || errno() !== EPERM)) {
+	throw new Error("control: fcntl(192, F_SETFD) is not refused");
+}
+if (oneByteIo !== undefined) {
+	// The one-byte call is refused, a two-byte one on the same descriptor is not, and stderr stays writable.
+	const buffer = new Uint8Array([65, 66]);
+	const fd = mode === "report-write-error" ? openSync("/dev/null", "w") : openSync("/dev/zero", "r");
+	try {
+		const address = BigInt(ptr(buffer));
+		if (Number(libc.syscall(oneByteIo, fd, address, 1)) !== -1 || errno() !== EPERM) {
+			throw new Error("control: one-byte descriptor I/O was not refused");
+		}
+		if (Number(libc.syscall(oneByteIo, fd, address, 2)) !== 2) throw new Error("control: two-byte I/O was refused");
+		// A whole line, so the next line on stderr still starts at its first byte.
+		const line = "control: stderr is writable\n";
+		if (writeStderr(line) !== line.length) throw new Error("control: stderr is not writable");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+const check = 'printf FD_RESULT:; for fd in 48 192; do [ -e /proc/self/fd/$fd ] && printf "%s," $fd; done; echo';
+const startChild = async (timeoutMs = 8_000): Promise<string> => {
+	let output = "";
+	return await new PtySession()
+		.startArgv(
+			{ application: "/bin/sh", args: ["-c", check], cwd: import.meta.dir, timeoutMs, cols: 80, rows: 24 },
+			(error, chunk) => {
+				if (error) throw error;
+				output += chunk;
+			},
+		)
+		.then(
+			result => {
+				const match = /FD_RESULT:[\d,]*/.exec(output);
+				if (result.exitCode !== 0 || result.timedOut || !match) {
+					throw new Error(`control: the child reported nothing: ${JSON.stringify({ result, output })}`);
+				}
+				return match[0];
+			},
+			(error: Error) => `SPAWN_ERROR:${error.message}`,
+		);
+};
+// The descriptor 2 of the first spawn, and the errno a write to it fails with.
+const unwritableStderr = (): { fd: number; error: number } | undefined => {
+	if (mode === "stderr-unwritable") return { fd: openSync("/dev/null", "r"), error: EBADF };
+	if (mode !== "stderr-broken-pipe") return undefined;
+	const ends = new Int32Array(2);
+	if (libc.pipe(ptr(ends)) !== 0) throw new Error(`pipe: errno ${errno()}`);
+	closeSync(ends[0]);
+	return { fd: ends[1], error: EPIPE };
+};
+
+const F_GETFL = 3;
+const F_SETFL = 4;
+const F_GETPIPE_SZ = 1032;
+const O_NONBLOCK = 2048;
+const EAGAIN = 11;
+// A pipe whose blocking write end is full, as a stderr nobody reads.
+const fullPipe = (): { read: number; write: number } => {
+	const ends = new Int32Array(2);
+	if (libc.pipe(ptr(ends)) !== 0) throw new Error(`pipe: errno ${errno()}`);
+	const [readEnd, writeEnd] = [ends[0]!, ends[1]!];
+	const flags = libc.fcntl(writeEnd, F_GETFL, 0);
+	if (flags === -1 || libc.fcntl(writeEnd, F_SETFL, flags | O_NONBLOCK) === -1) {
+		throw new Error(`fcntl: errno ${errno()}`);
+	}
+	const capacity = libc.fcntl(writeEnd, F_GETPIPE_SZ, 0);
+	const fill = new Uint8Array(capacity).fill(120);
+	if (Number(libc.syscall(numbers.write, writeEnd, BigInt(ptr(fill)), capacity)) !== capacity) {
+		throw new Error(`fill: errno ${errno()}`);
+	}
+	// Control: the pipe takes no more.
+	if (Number(libc.syscall(numbers.write, writeEnd, BigInt(ptr(fill)), 1)) !== -1 || errno() !== EAGAIN) {
+		throw new Error(`control: the pipe is not full (errno ${errno()})`);
+	}
+	if (libc.fcntl(writeEnd, F_SETFL, flags) === -1) throw new Error(`fcntl: errno ${errno()}`);
+	return { read: readEnd, write: writeEnd };
+};
+// Everything `fd` holds now, read without waiting (the fill comes first: callers strip it).
+const drain = (fd: number): string => {
+	const flags = libc.fcntl(fd, F_GETFL, 0);
+	libc.fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	const buffer = new Uint8Array(65_536);
+	let text = "";
+	for (;;) {
+		const got = Number(libc.syscall(numbers.read, fd, BigInt(ptr(buffer)), buffer.length));
+		if (got <= 0) break;
+		text += new TextDecoder().decode(buffer.subarray(0, got));
+	}
+	return text;
+};
+// Whether `call` settles within `ms`; a PTY call held by a stderr write does not.
+const settlesWithin = async (call: Promise<string>, ms: number): Promise<boolean> => {
+	const late = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => late.resolve(false), ms);
+	try {
+		return await Promise.race([call.then(() => true), late.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+};
+// Put the saved descriptor back as stderr and close the copy.
+const restoreStderr = (saved: number) => {
+	if (libc.dup2(saved, 2) !== 2) throw new Error(`restore stderr: errno ${errno()}`);
+	closeSync(saved);
+};
+
+let first: string;
+let second: string;
+let extra: Record<string, unknown> = {};
+if (mode === "stderr-full" || mode === "stderr-drained") {
+	if (writeStderr("SPAWN:1\n") <= 0) throw new Error(`control: write the first marker: errno ${errno()}`);
+	const full = fullPipe();
+	const saved = libc.fcntl(2, F_DUPFD_CLOEXEC, 3);
+	if (saved < 3 || libc.dup2(full.write, 2) !== 2) throw new Error(`replace stderr: errno ${errno()}`);
+	closeSync(full.write);
+	const restore = () => restoreStderr(saved);
+	// Each call's own deadline is 1 s; a call held past 2.5 s did not meet it.
+	const firstCall = startChild(1_000);
+	const firstInTime = await settlesWithin(firstCall, 2_500);
+	if (mode === "stderr-full") {
+		restore();
+		if (writeStderr("SPAWN:2\n") <= 0) throw new Error(`control: write the second marker: errno ${errno()}`);
+	}
+	const secondCall = startChild(1_000);
+	const secondInTime = await settlesWithin(secondCall, 2_500);
+	const held = drain(full.read);
+	if (mode === "stderr-drained") {
+		// stderr is still the pipe, now empty: what it gets in the next 3 s, then the stderr is restored.
+		let after = "";
+		for (let waited = 0; waited < 3_000; waited += 100) {
+			await Bun.sleep(100);
+			after += drain(full.read);
+		}
+		restore();
+		// The thread that waits for stderr may write as soon as the first read makes room, so `held` counts too.
+		const lines = `${held}${after}`.replace(/^x+/, "").split("\n");
+		extra = { pipeLines: lines.filter(line => line.length > 0) };
+	} else {
+		extra = { fullPipeWarned: held.includes("pi-natives: warning") };
+	}
+	[first, second] = await Promise.all([firstCall, secondCall]);
+	closeSync(full.read);
+	extra = { ...extra, firstInTime, secondInTime };
+} else {
+	if (writeStderr("SPAWN:1\n") <= 0) throw new Error(`control: write the first marker: errno ${errno()}`);
+	const replacement = unwritableStderr();
+	if (replacement) {
+		const saved = libc.fcntl(2, F_DUPFD_CLOEXEC, 3);
+		if (saved < 3) throw new Error(`save stderr: errno ${errno()}`);
+		try {
+			if (libc.dup2(replacement.fd, 2) !== 2) throw new Error(`replace stderr: errno ${errno()}`);
+			// Control: a write to descriptor 2 fails (a SIGPIPE this process does not ignore ends it here).
+			if (writeStderr("AB") !== -1 || errno() !== replacement.error) {
+				throw new Error(`control: descriptor 2 is writable during the first spawn (errno ${errno()})`);
+			}
+			first = await startChild();
+		} finally {
+			restoreStderr(saved);
+			closeSync(replacement.fd);
+		}
+	} else {
+		first = await startChild();
+	}
+	if (mode === "lower-again") {
+		const lowered = new BigUint64Array([128n, 128n]);
+		if (libc.setrlimit(RLIMIT_NOFILE, ptr(lowered)) !== 0 || libc.fcntl(192, F_GETFD, 0) !== 0) {
+			throw new Error(`control: the hard limit was not lowered with descriptor 192 still open (errno ${errno()})`);
+		}
+	}
+	if (writeStderr("SPAWN:2\n") <= 0) throw new Error(`control: write the second marker: errno ${errno()}`);
+	second = await startChild();
+}
+console.log(`RESULTS:${JSON.stringify({ first, second, ...extra })}`);
