@@ -5063,9 +5063,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
-		this.#branchPromptCacheObservation();
-		this.#ensurePersistedMessageKeys();
-		journaledPromptDigests(this.sessionManager);
+		// Made here, since the first turn would otherwise wait for these walks. A read that fails is left to the call that
+		// needs its answer.
+		const readers: Array<[name: string, read: () => unknown]> = [
+			["prompt cache", () => this.#branchPromptCacheObservation()],
+			["stored messages", () => this.#ensurePersistedMessageKeys()],
+			["prompt digests", () => journaledPromptDigests(this.sessionManager)],
+		];
+		for (const [reader, read] of readers) {
+			try {
+				read();
+			} catch (error) {
+				logger.debug("Could not read the session ahead", { reader, error: toError(error).message });
+			}
+		}
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}

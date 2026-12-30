@@ -391,6 +391,8 @@ describe("AgentSession prompt-cache status", () => {
 			const refreshedAt = sentAt + REFRESH_DELAY_MS;
 			refresh(usage({ cacheRead: 50_000 }), { sentAt: refreshedAt, hit: true });
 			refresh(usage({ cacheWrite: 50_000 }));
+			// A damaged record with null for its outcome counts as one without.
+			refresh(usage({ cacheWrite: 50_000 }), null as never);
 			expectStatus(Date.now(), { state: "warm", touchedAt: refreshedAt });
 
 			// A refresh that wrote the prefix again left it cached from its send.

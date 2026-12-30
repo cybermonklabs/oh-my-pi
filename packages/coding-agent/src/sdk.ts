@@ -8106,7 +8106,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
 		}
 
-		imageDropRecord.drops();
+		try {
+			imageDropRecord.drops();
+		} catch (error) {
+			logger.debug("Could not read the session ahead", { reader: "image drops", error: String(error) });
+		}
 		startupCleanup.move();
 		return {
 			session,

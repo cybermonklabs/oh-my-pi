@@ -438,9 +438,9 @@ export interface RecordedImageDrop {
 /** Where a clamp keeps its conversations' drops beyond its process. */
 export interface ImageDropRecord {
 	/**
-	 * The read of the session's entries the record holds ({@link SessionManager.loadRevision}): it changes when the
-	 * session file is read again, and the drops read then, which another process may have added to, stand over the
-	 * ones a clamp remembers.
+	 * The manager's last whole read of its entries ({@link SessionManager.loadRevision}): it changes when the session
+	 * file is read again, and the drops read then, which another process may have added to, stand over the ones a clamp
+	 * remembers. Entries adopted from another writer leave it as it is, and a clamp keeps the drops it remembers.
 	 */
 	loadRevision(): number;
 	/**
@@ -494,23 +494,22 @@ export function recordedImageDrops(entries: readonly SessionEntry[]): Map<string
  * The {@link ImageDropRecord} of the session `sessionManager` holds: an {@link IMAGE_DROP_ENTRY_TYPE} entry, on the
  * branch current then, at each drop the clamp keeps. A process that resumes the session reads the entries of every
  * branch, as the process that wrote them remembered them on every branch: a `/tree` move to a branch that went on from
- * before a forced drop still drops that drop's images. They are read once for each session the manager holds and each
- * time it reads the session's file ({@link SessionManager.loadRevision}: a switch back to a session another process
- * continued meanwhile); the record's own writes keep them current. A copy of a branch into another file carries the
- * drops of the conversations it holds ({@link carryImageDrops}).
+ * before a forced drop still drops that drop's images. They are read once for each entry list the manager holds: it only
+ * appends to a list, and makes a new one for any other change (another session opened, its file read again, another
+ * writer's entries adopted). The record's own writes keep them current.
+ * A copy of a branch into another file carries the drops of the conversations it holds ({@link carryImageDrops}).
  */
 export function sessionImageDropRecord(
-	sessionManager: Pick<SessionManager, "getEntriesView" | "getSessionId" | "appendCustomEntry" | "loadRevision">,
+	sessionManager: Pick<SessionManager, "getEntriesView" | "appendCustomEntry" | "loadRevision">,
 ): ImageDropRecord {
-	let session: string | undefined;
-	let loadRevision: number | undefined;
+	let entries: WeakRef<readonly SessionEntry[]> | undefined;
 	let drops = new Map<string, RecordedImageDrop>();
 	const read = (): ReadonlyMap<string, RecordedImageDrop> => {
-		const id = sessionManager.getSessionId();
-		if (id === session && sessionManager.loadRevision === loadRevision) return drops;
-		session = id;
-		loadRevision = sessionManager.loadRevision;
-		drops = recordedImageDrops(sessionManager.getEntriesView());
+		const view = sessionManager.getEntriesView();
+		if (entries?.deref() !== view) {
+			drops = recordedImageDrops(view);
+			entries = new WeakRef(view);
+		}
 		return drops;
 	};
 	return {

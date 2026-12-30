@@ -61,8 +61,8 @@ function stepPromptCache(fold: PromptCacheFold, entry: SessionEntry): void {
 		fold.reported = undefined;
 		return;
 	}
-	// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
-	if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
+	// Failed, replaced and outdated refreshes carry no outcome, and a damaged one can hold null: they say nothing here.
+	if (entry.type === "model_usage" && entry.cacheRefresh) {
 		if (!observation) return;
 		const { sentAt, hit } = entry.cacheRefresh;
 		// A refresh that wrote the prefix again left it cached from its send, as a hit does.
