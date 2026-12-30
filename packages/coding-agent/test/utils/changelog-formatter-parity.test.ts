@@ -1748,7 +1748,10 @@ describe("--recover reads each tag's snapshot, or names the tag", () => {
 						.quiet()
 						.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" }));
 				} else {
-					await git("tag", tagName);
+					// A lightweight tag, made as `git tag` makes one but without its name check: a git newer
+					// than 2.47 (the CI runner's) refuses `git tag HEAD`, and a tag of that name still comes
+					// from an older git, a fetch or another tool.
+					await git("update-ref", `refs/tags/${tagName}`, "HEAD");
 				}
 				await Bun.write(file, release("current"));
 				await git("commit", "-am", "the current changelog");
