@@ -4,14 +4,22 @@
  * journal's close has failed, an error notice names every result its storage lacks and none it holds (a command that
  * answered success before learns of it only there), and the last command's caller gets the close's error. While the
  * journal lives, the live session's persistence observers hear how many results it lacks and that its close retries
- * them. A close that stores the results names none. A session disposed before the commands end has no listener left:
- * standard error and the error log name what it lost. The session, its Bash runner, the switch and the file-backed
- * journals are real; only each command's completion (a user_bash hook) and the storage's failed writes are injected.
+ * them, and the model's next request carries that as a hidden notice with the latest count. A close that stores the
+ * results names none. A session disposed before the commands end has no listener left: standard error and the error
+ * log name what it lost. The session, its Bash runner, the switch and the file-backed journals are real; only each
+ * command's completion (a user_bash hook), the storage's failed writes and the model's answer are injected.
  */
 import { expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { formatPersistenceFailure } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { LeftTranscriptWriteError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
@@ -40,6 +48,38 @@ interface SwitchOptions {
 	beforeFinishing?: (command: string) => void;
 	/** Disposes the session after the switch, before any command finishes. */
 	disposeFirst?: boolean;
+	/** After the commands end, the live session takes a turn, and its model's request is read. */
+	prompt?: boolean;
+}
+
+/**
+ * A session as {@link createTestSession} makes one, whose agent sends its requests to a stand-in model and converts
+ * its context as the product does (hidden custom messages included): a request shows what the model is told.
+ */
+async function createSessionWithAModel(sessionManager: SessionManager, extensionRunner: ExtensionRunner) {
+	const model = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["acknowledged"] }] });
+	const authStorage = await AuthStorage.create(":memory:");
+	authStorage.keys.setRuntime("openai", "test-key");
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model: model.model, systemPrompt: ["Test"], tools: [], messages: [] },
+		convertToLlm,
+		streamFn: model.stream,
+	});
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(authStorage),
+		extensionRunner,
+	});
+	// As createTestSession: a listener lets the session persist.
+	session.subscribe(() => {});
+	const cleanup = async () => {
+		await session.dispose();
+		authStorage.close();
+	};
+	return { session, calls: model.calls, cleanup };
 }
 
 /**
@@ -47,7 +87,8 @@ interface SwitchOptions {
  * that holds a command `fails` picks (each time it is tried), finishes the commands in order, and reads each caller's
  * outcome, the left journal's Bash results, the session's Bash error notices, the live journal's persistence failures
  * (raw, as the terminal, RPC and ACP format them, and the count of each "retried" one), what went to standard error,
- * and the error log.
+ * and the error log. With `prompt`, also each message of the model's request after the commands ended (as JSON), and
+ * the hidden notices of a left transcript the session's history then holds.
  */
 async function runAcrossASwitch(commands: string[], fails: (command: string) => boolean, options: SwitchOptions = {}) {
 	const dir = TempDir.createSync("@pi-bash-detached-journal-");
@@ -60,7 +101,8 @@ async function runAcrossASwitch(commands: string[], fails: (command: string) => 
 		emit: vi.fn().mockResolvedValue(undefined),
 		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 	} as unknown as ExtensionRunner;
-	const fixture = await createTestSession({ sessionManager, extensionRunner });
+	const withAModel = options.prompt ? await createSessionWithAModel(sessionManager, extensionRunner) : undefined;
+	const fixture = withAModel ?? (await createTestSession({ sessionManager, extensionRunner }));
 	const { session } = fixture;
 	const tried = new Set<string>();
 	const write = (text: string) => {
@@ -137,6 +179,16 @@ async function runAcrossASwitch(commands: string[], fails: (command: string) => 
 		expect([...tried].sort(), "UNKNOWN: the storage was not asked to write every command").toEqual(
 			[...commands].sort(),
 		);
+		let request: string[] = [];
+		if (withAModel) {
+			await session.prompt("continue after the switch");
+			request = (withAModel.calls[0]?.context.messages ?? []).map(message => JSON.stringify(message));
+		}
+		const hidden = session.agent.state.messages.flatMap(message =>
+			message.role === "custom" && message.customType === "session-left-transcript-write-error"
+				? [{ content: message.content, display: message.display }]
+				: [],
+		);
 		const journal = (await Bun.file(leftFile).text())
 			.trim()
 			.split("\n")
@@ -160,6 +212,8 @@ async function runAcrossASwitch(commands: string[], fails: (command: string) => 
 			stderr: stderr.filter(text => text.includes("The Bash result of")),
 			logged: errors.mock.calls.map(call => JSON.stringify(call)),
 			leftFile,
+			request,
+			hidden,
 		};
 	} finally {
 		vi.restoreAllMocks();
@@ -221,6 +275,20 @@ it("tells the live session's observers how many results the left journal lacks, 
 	}
 	expect(row.retriedCounts.at(-1), JSON.stringify(row.retriedCounts)).toBe(unsaved.length);
 	expect(row.shown.at(-1)).toContain(`lacks ${unsaved.length} Bash result(s)`);
+});
+
+it("tells the model in its next request, as a hidden notice, how many results the left journal lacks now and that its close retries them", async () => {
+	const row = await runAcrossASwitch([FIRST, SECOND, THIRD], command => command === SECOND, { prompt: true });
+	expect(row.saved, "UNKNOWN: the first result is not in the left journal").toEqual([FIRST]);
+	expect(row.retriedCounts.length, "UNKNOWN: the left journal's count was reported once").toBeGreaterThan(1);
+	expect(row.retriedCounts.at(-1), JSON.stringify(row.retriedCounts)).toBe(2);
+	expect(row.request.length, "UNKNOWN: the model got no request").toBeGreaterThan(0);
+	const told = row.request.filter(message => message.includes(row.leftFile));
+	expect(told, JSON.stringify(row.request)).toHaveLength(1);
+	expect(told[0]).toContain("lacks 2 of their result(s)");
+	expect(told[0]).toContain("That transcript's close retries them");
+	expect(told[0]).not.toContain("nothing retries");
+	expect(row.hidden, JSON.stringify(row.hidden)).toEqual([expect.objectContaining({ display: false })]);
 });
 
 it("names nothing, and promises no loss, when the left journal's storage recovers before its close stores both", async () => {

@@ -2,10 +2,13 @@
  * An ACP client hears what the session's journal could not store, also outside a prompt turn: a write its storage
  * failed under an aborted navigation's Bash append (the journal's persistence-failure observer, as the terminal and
  * an RPC client hear it), and a queued Bash result an explicit `session/close` could not store (the session's error
- * notice, sent before the close answers). A second `session/close` of a session whose close is still writing answers
- * only when that close has ended, as it does: a client may drop the connection on the first answer. The ACP agent, the
- * session, its Bash queue and its journal are real; only the storage's failed or held write is injected, and the
- * client is a recorder.
+ * notice, sent before the close answers). A `session/close` or `session/cancel` of a session whose close (a first
+ * `session/close`, or the ACP agent's dispose) is still writing answers only when that close has ended, as it does: a
+ * client may drop the connection on the first answer; the agent's dispose settles only after a close in flight. A
+ * close of a session the agent no longer holds is a named not-found error, not an empty answer. A notice the client
+ * can no longer get (its connection dropped, or the dispose ended while the notice waited for the bootstrap guard)
+ * goes to standard error. The ACP agent, the session, its Bash queue and its journal are real; only the storage's
+ * failed or held write is injected, and the client is a recorder.
  */
 import { expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -205,15 +208,39 @@ it("names to the ACP client, before the close answers, a queued Bash result the 
 /** Lets every queued job run and a timer turn pass: an answer that is not waiting for anything comes by then. */
 const settle = () => Bun.sleep(20);
 
+/** How {@link endWhileTheWriteIsHeld} ends the session. */
+interface HeldWriteEnding {
+	/** What starts the end: a `session/close`, or the ACP agent's dispose. */
+	first: "close" | "dispose";
+	/** What comes while the first one's write is held, if anything: the client's request, or the agent's dispose. */
+	second?: "close" | "cancel" | "dispose";
+	/** The client's connection drops while the write is held, after `second` was sent. */
+	disconnect?: boolean;
+}
+
+/** What {@link endWhileTheWriteIsHeld} read. */
+interface HeldWriteRow {
+	/** Each end's answer, in the order they were sent: `null` for none. */
+	answers: unknown[];
+	beforeTheWriteEnded: string[];
+	beforeTheNoticeWasDelivered: string[];
+	traffic: string[];
+	/** The client's notices that name the command. */
+	notices: string[];
+	/** What standard error got that names the command. */
+	stderr: string[];
+	saved: boolean;
+}
+
 /**
- * Queues a Bash result on an ACP session whose storage holds each write of it until the test lets it go, sends
- * `session/close` and, while the close's write is held, a second `session/close` of the same session. With
- * `failing`, the released write fails. The client drops its connection on the first answer it gets, and holds the
- * delivery of a notice that names the command until the test lets it go. Reads the client's traffic before the
- * write was let go and before the notice was let go, the whole traffic, the notices that name the command, both
- * answers, and whether the journal holds the result.
+ * Queues a Bash result on an ACP session whose storage holds each write of it until the test lets it go, starts the
+ * session's end with `ending.first` and, while that end's write is held, sends `ending.second`. With `failing`, the
+ * released write fails. The client drops its connection on the first close answer it gets, and holds the delivery of
+ * a notice that names the command until the test lets it go. Reads the traffic (each answer, and the notice) before
+ * the write was let go and before the notice was let go, the whole traffic, the notices that name the command, what
+ * standard error got that names it, each answer (`null` for none), and whether the journal holds the result.
  */
-async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
+async function endWhileTheWriteIsHeld(failing: boolean, ending: HeldWriteEnding): Promise<HeldWriteRow> {
 	const dir = TempDir.createSync("@pi-acp-overlapping-close-");
 	const backend = new MemoryBackend();
 	const storage = new IndexedSessionStorage(backend);
@@ -228,6 +255,7 @@ async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
 	const delivering = Promise.withResolvers<void>();
 	const traffic: string[] = [];
 	const notices: string[] = [];
+	const stderr: string[] = [];
 	const client = {
 		signal: connection.signal,
 		closed: Promise.withResolvers<void>().promise,
@@ -267,6 +295,11 @@ async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
 			await hold(text);
 			await writeFull(path, text);
 		});
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			if (String(chunk).includes(`\`${COMMAND}\``)) stderr.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		// No await between the new session and the first end: the bootstrap guard's timer has not opened delivery.
 		const { sessionId } = await acp.newSession({ cwd: dir.path(), mcpServers: [] });
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		try {
@@ -284,30 +317,38 @@ async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
 			Reflect.deleteProperty(session, "isStreaming");
 		}
 		expect(session.hasPendingBashMessages, "UNKNOWN: the Bash result was not queued").toBe(true);
-		const close = (which: "first" | "second") =>
-			acp.closeSession({ sessionId }).then(
+		const send = (which: "first" | "second", kind: "close" | "dispose" | "cancel"): Promise<unknown> => {
+			const sent: Promise<unknown> =
+				kind === "close"
+					? acp.closeSession({ sessionId })
+					: kind === "cancel"
+						? acp.cancel({ sessionId })
+						: acp.dispose();
+			return sent.then(
 				answer => {
-					traffic.push(`${which} close answered`);
-					connection.abort();
-					return answer;
+					traffic.push(`${which} ${kind} answered`);
+					if (kind === "close") connection.abort();
+					return answer ?? null;
 				},
 				(error: unknown) => {
-					traffic.push(`${which} close failed`);
-					connection.abort();
+					traffic.push(`${which} ${kind} failed`);
+					if (kind === "close") connection.abort();
 					return { error: String(error) };
 				},
 			);
-		const first = close("first");
+		};
+		const sent = [send("first", ending.first)];
 		await writing.promise;
-		const second = close("second");
+		if (ending.second) sent.push(send("second", ending.second));
+		if (ending.disconnect) connection.abort();
 		await settle();
 		const beforeTheWriteEnded = [...traffic];
 		held.resolve();
-		await Promise.race([delivering.promise, Promise.all([first, second])]);
+		await Promise.race([delivering.promise, Promise.all(sent)]);
 		await settle();
 		const beforeTheNoticeWasDelivered = [...traffic];
 		delivery.resolve();
-		const answers = await Promise.all([first, second]);
+		const answers = await Promise.all(sent);
 		expect(writes, "UNKNOWN: the storage was not asked to write the Bash result").toBeGreaterThan(0);
 		const journal = backend.sessions.get(file) ?? "";
 		expect(journal, "UNKNOWN: the journal read holds no seeded entry").toContain("seed answer");
@@ -317,6 +358,7 @@ async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
 			beforeTheNoticeWasDelivered,
 			traffic,
 			notices,
+			stderr,
 			saved: journal.includes(COMMAND),
 		};
 	} finally {
@@ -330,26 +372,118 @@ async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
 	}
 }
 
+/** The ordering a failed write must show: nothing answered before the notice that names the result was delivered. */
+function expectTheNoticeBeforeAnyAnswer(row: HeldWriteRow, answered: string[]) {
+	expect(row.saved).toBe(false);
+	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.beforeTheNoticeWasDelivered, JSON.stringify(row)).toEqual(["notice started"]);
+	expect(row.traffic.slice(0, 2), JSON.stringify(row)).toEqual(["notice started", "notice delivered"]);
+	expect(row.traffic.slice(2).sort(), JSON.stringify(row)).toEqual([...answered].sort());
+	expect(row.notices).toHaveLength(1);
+	expect(row.notices[0]).toContain(WRITE_ERROR);
+	expect(row.stderr, "the client heard the notice; standard error needs none").toEqual([]);
+}
+
 it("control: two overlapping ACP closes of a session whose storage holds the result both answer, naming no loss", async () => {
-	const row = await closeTwiceWhileTheWriteIsHeld(false);
-	expect(row).toMatchObject({ saved: true, answers: [{}, {}], notices: [] });
+	const row = await endWhileTheWriteIsHeld(false, { first: "close", second: "close" });
+	expect(row).toMatchObject({ saved: true, answers: [{}, {}], notices: [], stderr: [] });
 	expect([...row.traffic].sort()).toEqual(["first close answered", "second close answered"]);
 });
 
 it("answers a second ACP close of a healthy session only when the first close has stored the result", async () => {
-	const row = await closeTwiceWhileTheWriteIsHeld(false);
+	const row = await endWhileTheWriteIsHeld(false, { first: "close", second: "close" });
 	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
 	expect(row.saved).toBe(true);
 });
 
 it("answers no overlapping ACP close before the result the first close could not store is named", async () => {
-	const row = await closeTwiceWhileTheWriteIsHeld(true);
-	expect(row.saved).toBe(false);
-	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
-	expect(row.beforeTheNoticeWasDelivered, JSON.stringify(row)).toEqual(["notice started"]);
-	expect(row.traffic.slice(0, 2), JSON.stringify(row)).toEqual(["notice started", "notice delivered"]);
-	expect(row.traffic.slice(2).sort()).toEqual(["first close answered", "second close answered"]);
+	const row = await endWhileTheWriteIsHeld(true, { first: "close", second: "close" });
+	expectTheNoticeBeforeAnyAnswer(row, ["first close answered", "second close answered"]);
 	expect(row.answers).toEqual([{}, {}]);
-	expect(row.notices).toHaveLength(1);
-	expect(row.notices[0]).toContain(WRITE_ERROR);
+});
+
+it("settles the agent's dispose only after a session/close in flight has stored the result", async () => {
+	const row = await endWhileTheWriteIsHeld(false, { first: "close", second: "dispose" });
+	expect(row.saved, "UNKNOWN: the healthy close did not store the result").toBe(true);
+	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
+	expect(row).toMatchObject({ answers: [{}, null], notices: [], stderr: [] });
+});
+
+it("control: an ACP close during the agent's dispose of a session whose storage holds the result answers, naming no loss", async () => {
+	const row = await endWhileTheWriteIsHeld(false, { first: "dispose", second: "close" });
+	expect(row).toMatchObject({ saved: true, answers: [null, {}], notices: [], stderr: [] });
+	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
+});
+
+it("answers an ACP close that arrives during the agent's dispose only after the result the dispose could not store is named", async () => {
+	const row = await endWhileTheWriteIsHeld(true, { first: "dispose", second: "close" });
+	expectTheNoticeBeforeAnyAnswer(row, ["first dispose answered", "second close answered"]);
+	expect(row.answers).toEqual([null, {}]);
+});
+
+it("ends an ACP cancel that arrives during the agent's dispose only after the result the dispose could not store is named", async () => {
+	const row = await endWhileTheWriteIsHeld(true, { first: "dispose", second: "cancel" });
+	expectTheNoticeBeforeAnyAnswer(row, ["first dispose answered", "second cancel answered"]);
+	expect(row.answers).toEqual([null, null]);
+});
+
+it("names on standard error a result the agent's dispose could not store before delivery to the client opened", async () => {
+	const row = await endWhileTheWriteIsHeld(true, { first: "dispose" });
+	expect(row.saved).toBe(false);
+	expect(row.notices, "UNKNOWN: delivery to the client opened before the dispose").toEqual([]);
+	expect(row.stderr, JSON.stringify(row)).toHaveLength(1);
+	expect(row.stderr[0]).toContain(WRITE_ERROR);
+});
+
+it("names on standard error a result an ACP close could not store after the client's connection dropped", async () => {
+	const row = await endWhileTheWriteIsHeld(true, { first: "close", disconnect: true });
+	expect(row.saved).toBe(false);
+	expect(row.notices).toEqual([]);
+	expect(row.stderr, JSON.stringify(row)).toHaveLength(1);
+	expect(row.stderr[0]).toContain(WRITE_ERROR);
+	expect(row.traffic).toEqual(["first close answered"]);
+});
+
+it("names as not found an ACP close of a session the agent no longer holds: after its close, and after the agent's dispose", async () => {
+	const dir = TempDir.createSync("@pi-acp-gone-session-");
+	const client = {
+		signal: new AbortController().signal,
+		closed: Promise.withResolvers<void>().promise,
+		extNotification: async () => undefined,
+		sessionUpdate: async () => undefined,
+	} as unknown as AgentSideConnection;
+	const opened: { acp: AcpAgent; cleanup: () => Promise<void> }[] = [];
+	const open = async () => {
+		const storage = new IndexedSessionStorage(new MemoryBackend());
+		await storage.initialize();
+		const fixture = await createTestSession({
+			sessionManager: SessionManager.create(dir.path(), "/acp-gone-session/proj", storage),
+		});
+		const acp = new AcpAgent(client, async () => fixture.session);
+		opened.push({ acp, cleanup: fixture.cleanup });
+		const { sessionId } = await acp.newSession({ cwd: dir.path(), mcpServers: [] });
+		return { acp, sessionId };
+	};
+	const notFound = (sessionId: string) => ({ code: -32002, message: expect.stringContaining(sessionId) });
+	try {
+		const closed = await open();
+		expect(await closed.acp.closeSession({ sessionId: closed.sessionId })).toEqual({});
+		await expect(closed.acp.closeSession({ sessionId: closed.sessionId })).rejects.toMatchObject(
+			notFound(closed.sessionId),
+		);
+		await expect(closed.acp.closeSession({ sessionId: "never-opened" })).rejects.toMatchObject(
+			notFound("never-opened"),
+		);
+		const disposed = await open();
+		await disposed.acp.dispose();
+		await expect(disposed.acp.closeSession({ sessionId: disposed.sessionId })).rejects.toMatchObject(
+			notFound(disposed.sessionId),
+		);
+	} finally {
+		for (const { acp, cleanup } of opened) {
+			await acp.dispose();
+			await cleanup().catch(() => {});
+		}
+		dir.removeSync();
+	}
 });
