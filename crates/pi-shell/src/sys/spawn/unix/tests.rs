@@ -4222,6 +4222,51 @@ mod refused_calls {
 		assert_eq!(threads_named("omp-reap"), 1, "the process's reapers");
 	}
 
+	/// Failure mode: the shell runs a command whose program's start could
+	/// not give the spawning thread its mask back (the filter of
+	/// [`a_refused_return_of_the_spawning_threads_mask_fails_the_start`]),
+	/// and the command exits 0 with nothing on its standard error. The
+	/// shell reports the start's error as bash reports a program the OS
+	/// refused to run: `NAME: Operation not permitted` on the command's
+	/// standard error, status 126.
+	#[test]
+	fn a_command_whose_start_cannot_return_the_mask_fails_with_126_on_stderr() {
+		if !alone("a_command_whose_start_cannot_return_the_mask_fails_with_126_on_stderr") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let syscall = libc_syscall();
+		let ran = under(
+			false,
+			|stack| {
+				let restore =
+					[Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack), Cond::Caller(syscall)];
+				Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+			},
+			|| {
+				let shell = crate::shell::Shell::new(None);
+				let command = "/bin/true 2> true.err".to_owned();
+				let run = super::run_in(dir.path(), command);
+				super::one_thread()
+					.block_on(shell.run(run, None, crate::cancel::CancelToken::default()))
+					.map(|ran| ran.exit_code)
+					.map_err(|err| format!("{err:#}"))
+			},
+		);
+		assert_ne!(
+			ran.mask & (1 << (libc::SIGTRAP - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask"
+		);
+		let status = ran.result.expect("the run");
+		let stderr = std::fs::read_to_string(dir.path().join("true.err")).unwrap_or_default();
+		assert_eq!(
+			(status, stderr.ends_with("/bin/true: Operation not permitted\n")),
+			(Some(126), true),
+			"the command's status, and its standard error {stderr:?}"
+		);
+	}
+
 	/// Failure mode: the program starts without a limit its child could not
 	/// set, or the child sets it through musl's `setrlimit`, which answers
 	/// `prlimit64`'s `ENOSYS` with `__synccall`: the threads' lock, taken in
