@@ -74,6 +74,7 @@ function printSession(): AgentSession {
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 		},
 		modelRegistry: { getApiKey: async () => "test-key" },
 		refreshMCPTools: async () => {},
