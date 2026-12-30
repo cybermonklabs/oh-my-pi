@@ -55,15 +55,9 @@ const agent = new Agent({
 	streamFn: (m, c, o) => mock.stream(m, c, o),
 });
 const settings = Settings.isolated({ "compaction.enabled": false, "power.sleepPrevention": "idle" });
-<<<<<<< HEAD
 using tempDir = TempDir.createSync("omp-power-pause-");
-||||||| 571236a1085b
-using tempDir = TempDir.createSync("@omp-power-pause-");
-=======
-using tempDir = TempDir.createSync("@omp-power-pause-");
 const modelCacheDb = ":memory:";
 using _modelCache = retainModelCacheConnection(modelCacheDb);
->>>>>>> 899836acd5f0
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(),

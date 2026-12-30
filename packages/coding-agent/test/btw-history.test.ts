@@ -12,13 +12,9 @@ import {
 	getBtwRecordInject,
 	resolveBtwInject,
 } from "@oh-my-pi/pi-coding-agent/session/btw-history";
-<<<<<<< HEAD
-import { splitBtwInject } from "@oh-my-pi/pi-coding-agent/session/btw-inject";
-||||||| 571236a1085b
-=======
 import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
->>>>>>> 899836acd5f0
+import { splitBtwInject } from "@oh-my-pi/pi-coding-agent/session/btw-inject";
 import { acquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 
 const MAX_DATE = 8.64e15;

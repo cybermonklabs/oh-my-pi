@@ -21,13 +21,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
-=======
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
->>>>>>> 899836acd5f0
 
 // Real SDK session (goal tool registered as in production), RPC dispatch and goal
 // runtime; only the model is scripted.

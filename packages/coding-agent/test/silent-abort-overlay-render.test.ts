@@ -31,16 +31,8 @@ afterEach(() => {
 	removeSyncWithRetries(tmpDir);
 });
 
-<<<<<<< HEAD
 /** Render the hub transcript of a JSONL session holding the user turn `prompt` and `assistant`. */
-function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): string {
-||||||| 571236a1085b
-/** Render the hub transcript of a JSONL session holding a user turn and `assistant`. */
-function renderTranscript(assistant: Partial<AssistantMessage>): string {
-=======
-/** Render the hub transcript of a JSONL session holding a user turn and `assistant`. */
-async function renderTranscript(assistant: Partial<AssistantMessage>): Promise<string> {
->>>>>>> 899836acd5f0
+async function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): Promise<string> {
 	const timestamp = new Date().toISOString();
 	const sessionFile = path.join(tmpDir, "session.jsonl");
 	const entries = [
@@ -125,8 +117,8 @@ it("renders a real error with an Error: line", async () => {
 	);
 });
 
-it("draws math in a prompt stored as text, and masks a secret beside it", () => {
-	const text = stripEscapes(renderTranscript({}, "In $$2026$$ use $$BILLING_Q7KQ4M2XZ9AB$$ now"));
+it("draws math in a prompt stored as text, and masks a secret beside it", async () => {
+	const text = stripEscapes(await renderTranscript({}, "In $$2026$$ use $$BILLING_Q7KQ4M2XZ9AB$$ now"));
 	expect(text).toContain("In 2026 use 🔒 now");
 	expect(text).not.toMatch(/BILLING|Q7KQ/);
 });

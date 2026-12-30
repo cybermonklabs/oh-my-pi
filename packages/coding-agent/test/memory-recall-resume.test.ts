@@ -102,16 +102,10 @@ function startProcess(
 		emitNotice: vi.fn(),
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},
-<<<<<<< HEAD
 		proposeHeadRefresh: async () => {},
-||||||| 571236a1085b
-		refreshBaseSystemPrompt: async () => {},
-=======
-		refreshBaseSystemPrompt: async () => {},
 		// `/memory clear` rehydrates through the backend, which binds `/pause` holds to the session's disposal.
 		isDisposed: false,
 		addDisposer: () => {},
->>>>>>> 899836acd5f0
 	};
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,

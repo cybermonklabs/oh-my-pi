@@ -118,15 +118,9 @@ function makeFakeSession(deps: FakeSessionDeps) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
-<<<<<<< HEAD
 		proposeHeadRefresh: vi.fn().mockResolvedValue(undefined),
 		forceHeadFold: vi.fn().mockResolvedValue(undefined),
-||||||| 571236a1085b
-		refreshBaseSystemPrompt: vi.fn().mockResolvedValue(undefined),
-=======
-		refreshBaseSystemPrompt: vi.fn().mockResolvedValue(undefined),
 		withdrawMemoryRecall: vi.fn().mockResolvedValue(undefined),
->>>>>>> 0937feb22ad2
 		emitNotice: () => {},
 		settleMemoryBackend: async () => {},
 		getHindsightSessionState: () => hindsightState,

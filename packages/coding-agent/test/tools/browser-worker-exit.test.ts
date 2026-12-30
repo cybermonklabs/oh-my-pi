@@ -1,13 +1,5 @@
-<<<<<<< HEAD
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
-||||||| 571236a1085b
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-=======
 import { afterAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as path from "node:path";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
->>>>>>> 899836acd5f0
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";

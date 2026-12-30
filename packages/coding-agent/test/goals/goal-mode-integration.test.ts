@@ -63,17 +63,11 @@ describe("InteractiveMode goal mode integration", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-<<<<<<< HEAD
 		tempDir = TempDir.createSync("pi-goal-mode-");
-||||||| 571236a1085b
-		tempDir = TempDir.createSync("@pi-goal-mode-");
-=======
-		tempDir = TempDir.createSync("@pi-goal-mode-");
 		// The status line reads the project dir's repository: move it first, or the mode reads the checkout running the
 		// tests.
 		originalProject = getProjectDir();
 		setProjectDir(tempDir.path());
->>>>>>> 899836acd5f0
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });

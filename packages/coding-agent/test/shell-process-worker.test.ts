@@ -7,17 +7,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-<<<<<<< HEAD
 import { Process, PtySession } from "@oh-my-pi/pi-natives";
 import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { PtySession } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
-=======
-import { PtySession } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
->>>>>>> 899836acd5f0
 import { shellMounts, shellProcessCommand } from "../src/exec/shell-process";
 import type { ShellProcessSpec } from "../src/exec/shell-process-protocol";
 import type { Skill } from "../src/extensibility/skills";

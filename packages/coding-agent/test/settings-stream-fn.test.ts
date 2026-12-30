@@ -19,16 +19,10 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
-<<<<<<< HEAD
+	cfgProvidersAnthropicServerSideFallbackModels,
 	cfgProvidersKimiApiFormat,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgThinkingBudgetsLow,
-||||||| 571236a1085b
-import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
-=======
-	cfgProvidersAnthropicServerSideFallbackModels,
-	cfgProvidersMuseCodeStoreResponses,
->>>>>>> 899836acd5f0
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createSettingsAwareStreamFn,

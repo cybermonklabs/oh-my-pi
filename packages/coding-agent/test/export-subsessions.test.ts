@@ -7,13 +7,8 @@ import { $, SQL } from "bun";
 import { exportFromFile, exportSessionToHtml, type SessionData } from "../src/export/html";
 import type { SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
-<<<<<<< HEAD
-import { MemorySessionStorage } from "../src/session/session-storage";
-||||||| 571236a1085b
-=======
-import { FileSessionStorage, setDefaultSessionStorage } from "../src/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage, setDefaultSessionStorage } from "../src/session/session-storage";
 import { SqlSessionStorage } from "../src/session/sql-session-storage";
->>>>>>> 899836acd5f0
 import { collectSubSessions } from "../src/session/sub-sessions";
 
 function sessionJsonl(
