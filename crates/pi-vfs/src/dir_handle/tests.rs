@@ -792,9 +792,7 @@ mod unix {
 	fn a_run_alone_that_says_unknown_and_fails_as_libtest_fails_checked_nothing() {
 		const NAME: &str = "dir_handle::tests::unix::\
 		                    a_run_alone_that_says_unknown_and_fails_as_libtest_fails_checked_nothing";
-		if is_alone_child(NAME) {
-			panic!("UNKNOWN: said, and nothing else");
-		}
+		assert!(!is_alone_child(NAME), "UNKNOWN: said, and nothing else");
 		let (status, out, err) = crate::dir_handle::run_alone(NAME);
 		assert_eq!(status.code(), Some(101), "the run did not fail as libtest fails:\n{out}\n{err}");
 		assert_eq!(
