@@ -324,12 +324,15 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			const deadline = Date.now() + UNKNOWN_SKILL_MCP_WAIT_MS;
 			let mcpManager: MCPManagerApi | undefined;
 			try {
-				mcpManager = await withTimeout(
-					MCPManager.load(),
-					UNKNOWN_SKILL_MCP_WAIT_MS,
-					"MCP startup outlasted the unknown-skill wait",
-					context?.signal,
-				);
+				// The calling session's own manager first (see `McpProtocolHandler.resolve`).
+				mcpManager =
+					context?.session?.mcpManager ??
+					(await withTimeout(
+						MCPManager.load(),
+						UNKNOWN_SKILL_MCP_WAIT_MS,
+						"MCP startup outlasted the unknown-skill wait",
+						context?.signal,
+					));
 			} catch (loadError) {
 				if (context?.signal?.aborted) throw loadError;
 				logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
@@ -375,7 +378,13 @@ export class SkillProtocolHandler implements ProtocolHandler {
 				context?.containSkillPaths === true,
 			);
 		} catch (error) {
-			if (error instanceof UnknownSkillError && !options?.localOnly && MCPManager.available()) return null;
+			if (
+				error instanceof UnknownSkillError &&
+				!options?.localOnly &&
+				(context?.session?.mcpManager !== undefined || MCPManager.available())
+			) {
+				return null;
+			}
 			throw error;
 		}
 		return options?.create || target.stats ? target.path : null;

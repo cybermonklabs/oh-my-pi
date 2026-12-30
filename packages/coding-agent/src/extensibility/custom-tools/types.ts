@@ -28,6 +28,7 @@ import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+import type { MCPManagerApi } from "../../mcp/manager";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
@@ -79,6 +80,14 @@ export interface CustomToolAPI {
 	pi: typeof PiCodingAgent;
 	/** Push a preview action that can later be resolved with the hidden resolve tool */
 	pushPendingAction(action: CustomToolPendingAction): void;
+	/**
+	 * The loading session's `local://` mapping, when it has one. Resolve `local://` with it (`{ localProtocolOptions }`
+	 * as resolution context) rather than the process default, which can be absent or supplied by another session;
+	 * subagents and helper sessions never install it. Absent when the loader was given no session.
+	 */
+	localProtocolOptions?: LocalProtocolOptions;
+	/** The loading session's MCP manager, for the same reason; absent without MCP or without a session. */
+	mcpManager?: MCPManagerApi;
 }
 
 /**
