@@ -18,8 +18,11 @@ This file is the same text in .github/platform-checks (the platform-checks leg) 
 import hashlib
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
+import time
 
 # obash's own feature names (SUPPORTED in crates/pi-shell/src/bin/obash/main.rs). The answer must
 # hold each of these: a list of two words, one of them the marker, is no obash feature list.
@@ -33,6 +36,63 @@ def run_it(program, fd):
         return subprocess.run([program, "--supported"], capture_output=True, text=True, timeout=BOUND, pass_fds=(fd,))
     except subprocess.TimeoutExpired:
         return None
+
+
+class Answer:
+    """What run_fd gives back, shaped like subprocess.run's result."""
+
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def run_fd(fd):
+    """obash's answer to --supported, run from the descriptor itself with execveat(AT_EMPTY_PATH)
+    (os.execve of an fd): no /proc, no name, so nothing can be put in the way between the hash and
+    the run. None when it did not answer inside the bound. Raises OSError when the kernel has no
+    such call, which is the signal to try the other routes. gVisor runs it (measured on both gVisor
+    legs of run 52634280586: `execveat on a descriptor: yes`)."""
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # the child: its own exit codes say what happened, since it cannot report back
+        try:
+            os.dup2(out_w, 1)
+            os.dup2(err_w, 2)
+            for f in (out_r, out_w, err_r, err_w):
+                os.close(f)
+            os.execve(fd, ["obash", "--supported"], os.environ)
+        except OSError as e:
+            os._exit(200 + min(e.errno or 0, 50))
+        os._exit(199)
+    os.close(out_w)
+    os.close(err_w)
+    chunks = {out_r: [], err_r: []}
+    deadline = time.monotonic() + BOUND
+    open_fds = [out_r, err_r]
+    while open_fds:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        ready, _, _ = select.select(open_fds, [], [], left)
+        for f in ready:
+            block = os.read(f, 1 << 16)
+            if block:
+                chunks[f].append(block)
+            else:
+                open_fds.remove(f)
+                os.close(f)
+    for f in open_fds:
+        os.close(f)
+    if open_fds:  # it was still writing at the bound
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        return None
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    if 200 <= code <= 250:
+        raise OSError(code - 200, "the kernel refused execveat on the descriptor")
+    return Answer(code, chunks[out_r] and b"".join(chunks[out_r]).decode("utf-8", "replace") or "",
+                  chunks[err_r] and b"".join(chunks[err_r]).decode("utf-8", "replace") or "")
 
 
 def identity(st):
@@ -73,48 +133,52 @@ def reading(path, want):
         return f"the expected digest is no sha256: {want[:80]!r}"
     if got != want:
         return f"it is not the obash this job built: it holds sha256 {got}, the build wrote {want}"
-    # The program run is the descriptor that was hashed, /proc/<pid>/fd/N of this process, which
-    # needs the descriptor open past the fork (pass_fds), so no second open by name can put another
-    # file in between. gVisor refuses that path for a user mapped into the namespace (uid 1000's
-    # gVisor leg reads EACCES on /proc/<pid>/fd/N, run 52586523264), so the probe then runs the
-    # path itself and reads the descriptor again afterwards: the bytes it hashed are still the
-    # bytes of that inode, and the line says which of the two routes ran.
-    by = "descriptor"
+    # The program run is the descriptor that was hashed. execveat(AT_EMPTY_PATH) runs that
+    # descriptor with no name and no /proc at all, and gVisor runs it for a mapped user (measured
+    # on both gVisor legs of run 52634280586), so it is the route here. A kernel without it falls
+    # back to /proc/<pid>/fd/N, which gVisor refuses for a mapped user (EACCES, run 52586523264),
+    # and only then to the path itself, which is the one route where something could be put in
+    # the way; the line says which route ran.
+    by = "descriptor by execveat"
     before = os.fstat(fd)
     try:
-        r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
+        r = run_fd(fd)
     except OSError:
-        by = "name"
-        # The name route runs the absolute path of the file that was hashed, never a bare name a
-        # PATH lookup could answer with another program, and it runs it only while that path still
-        # holds the hashed file: the reader watched this route run a different inode from the one
-        # the digest came from.
-        program = os.path.abspath(path)
+        by = "descriptor by /proc"
         try:
-            at = os.stat(program, follow_symlinks=False)
-        except OSError as e:
-            os.close(fd)
-            return f"the kernel refused it: {e}"
-        if (at.st_dev, at.st_ino) != (before.st_dev, before.st_ino):
-            os.close(fd)
-            return (f"the path no longer holds the file that was hashed: {program} is "
-                    f"device {at.st_dev} inode {at.st_ino}, the hashed descriptor is "
-                    f"device {before.st_dev} inode {before.st_ino}")
-        try:
-            r = run_it(program, fd)
-        except OSError as e:
-            os.close(fd)
-            return f"the kernel refused it: {e}"
-        try:
-            after_path = os.stat(program, follow_symlinks=False)
-        except OSError as e:
-            os.close(fd)
-            return f"the path could not be read after it ran: {e}"
-        if (after_path.st_dev, after_path.st_ino) != (before.st_dev, before.st_ino):
-            os.close(fd)
-            return (f"the path changed while it ran: {program} was "
-                    f"device {before.st_dev} inode {before.st_ino}, it is now "
-                    f"device {after_path.st_dev} inode {after_path.st_ino}")
+            r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
+        except OSError:
+            by = "name"
+            # The name route runs the absolute path of the file that was hashed, never a bare name
+            # a PATH lookup could answer with another program, and it runs it only while that path
+            # still holds the hashed file: the reader watched this route run a different inode
+            # from the one the digest came from.
+            program = os.path.abspath(path)
+            try:
+                at = os.stat(program, follow_symlinks=False)
+            except OSError as e:
+                os.close(fd)
+                return f"the kernel refused it: {e}"
+            if (at.st_dev, at.st_ino) != (before.st_dev, before.st_ino):
+                os.close(fd)
+                return (f"the path no longer holds the file that was hashed: {program} is "
+                        f"device {at.st_dev} inode {at.st_ino}, the hashed descriptor is "
+                        f"device {before.st_dev} inode {before.st_ino}")
+            try:
+                r = run_it(program, fd)
+            except OSError as e:
+                os.close(fd)
+                return f"the kernel refused it: {e}"
+            try:
+                after_path = os.stat(program, follow_symlinks=False)
+            except OSError as e:
+                os.close(fd)
+                return f"the path could not be read after it ran: {e}"
+            if (after_path.st_dev, after_path.st_ino) != (before.st_dev, before.st_ino):
+                os.close(fd)
+                return (f"the path changed while it ran: {program} was "
+                        f"device {before.st_dev} inode {before.st_ino}, it is now "
+                        f"device {after_path.st_dev} inode {after_path.st_ino}")
     except subprocess.TimeoutExpired:
         os.close(fd)
         return f"it did not answer --supported within {BOUND} s"
