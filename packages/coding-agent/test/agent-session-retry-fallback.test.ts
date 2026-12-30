@@ -67,7 +67,11 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	parseModelPattern,
+	formatModelStringWithRouting,
+	resolveCliModel,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import {
 	type ServingModel,
 	validateRetryFallbackChains,
@@ -894,6 +898,50 @@ describe("AgentSession retry fallback", () => {
 			expect(dropped).toEqual(["A long typed text"]);
 			expect(requested).toEqual([]);
 			expect(session.messages).toEqual([]);
+		});
+	});
+
+	describe("the chain of a session's role", () => {
+		const KEYLESS = "xai/grok-4.7";
+		/** The models one prompt asks when the session was started on `model` as `role`, and that model fails. */
+		async function asked(role: string, roles: Record<string, string>, model = SONNET): Promise<string[]> {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(model, role);
+			const { session, requested } = h.fallback({
+				model,
+				roles,
+				chains: { review: [MINI], smol: [MINI], default: [GPT4O] },
+				session: { sessionManager },
+				respond: { [model]: { throw: OVERLOADED_503 } },
+			});
+			await turn(session, "Go on");
+			return requested;
+		}
+
+		it.each<{ spelling: string; roles: Record<string, string> }>([
+			{ spelling: "its full name", roles: { review: SONNET } },
+			{ spelling: "the alias of another role", roles: { default: SONNET, review: "@default" } },
+			{ spelling: "a bare name", roles: { review: "claude-sonnet-4-5" } },
+			{ spelling: "a list", roles: { review: `missing-provider/missing-model,${SONNET}` } },
+		])("follows a model written as $spelling", async ({ roles }) => {
+			expect(await asked("review", roles)).toEqual([SONNET, MINI]);
+		});
+
+		it("follows an alias for a model without a key", async () => {
+			expect(await asked("review", { default: KEYLESS, review: "@default" }, KEYLESS)).toEqual([MINI]);
+		});
+
+		it("follows the model an unset role stands for", async () => {
+			const settings = retrySettings({}, { default: SONNET });
+			const { model } = resolveCliModel({ cliModel: "@smol", modelRegistry: h.registry, settings });
+			expect(await asked("smol", { default: SONNET }, sel(model!))).toEqual([sel(model!), MINI]);
+		});
+
+		it("is not taken by a session of another role, nor for a model the role does not name", async () => {
+			const roles = { default: SONNET, review: "@default" };
+			expect(await asked("default", roles)).toEqual([SONNET, GPT4O]);
+			h.registry.clearSuppressedSelectors();
+			expect(await asked("review", { default: HAIKU, review: "@default" })).toEqual([SONNET, HAIKU]);
 		});
 	});
 

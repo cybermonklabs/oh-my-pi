@@ -49,8 +49,15 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { disabledProviderIds, formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
-
+import {
+	disabledProviderIds,
+	formatModelStringWithRouting,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
+	resolveModelOverride,
+} from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
+import { formatModelSelectorValue } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import type { ExtensionFormDialogResult, ExtensionUIContext } from "../extensibility/extensions";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -2869,12 +2876,53 @@ export class TurnRecovery {
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#host.settings.getModelRole(role),
+			getModelRole: role => this.#chainRoleSelector(role),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
 	#getRetryFallbackChains(): RetryFallbackChains {
 		return getRetryFallbackChains(this.#host.settings);
+	}
+
+	/** The role the session's model was last chosen as; a temporary switch is passed over. */
+	#ownRole(): string | undefined {
+		return this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+	}
+
+	/**
+	 * The model `role`'s chain starts with, as `modelRoles` has it. The session's own role can be written as an alias,
+	 * a bare name or a list, or take the value of another role: it then reads as the requested model, if it names that.
+	 */
+	#chainRoleSelector(role: string): string | undefined {
+		const { settings, modelRegistry } = this.#host;
+		const configured = settings.getModelRole(role);
+		if (role !== this.#ownRole()) return configured;
+		if (configured && !configured.includes(",") && parseRetryFallbackSelector(configured, modelRegistry)) {
+			return configured;
+		}
+		const requested = this.#host.requestedModel();
+		const named = this.#resolveRole(role);
+		if (!requested || !named.model || !routedModelsAreEqual(named.model, requested)) return configured;
+		return formatModelSelectorValue(
+			formatModelStringWithRouting(requested),
+			named.explicitThinkingLevel ? named.thinkingLevel : undefined,
+		);
+	}
+
+	/**
+	 * The model `role` names, among the models with a key, else among those of every enabled provider: a role whose
+	 * model has lost its key is still that model's role.
+	 */
+	#resolveRole(role: string) {
+		const { settings, modelRegistry } = this.#host;
+		const alias = formatModelRoleAlias(role);
+		const value = settings.getModelRole(role) ?? (resolveExplicitModelRole(alias, settings) ? alias : undefined);
+		const patterns = resolveConfiguredModelPatterns(value, settings);
+		const keyed = resolveModelOverride(patterns, modelRegistry, settings);
+		if (keyed.model || patterns.length === 0) return keyed;
+		const disabled = disabledProviderIds(settings);
+		const enabled = modelRegistry.getAll().filter(model => !disabled.has(model.provider));
+		return resolveModelOverride(patterns, { getAvailable: () => enabled }, settings);
 	}
 
 	/**
@@ -3209,12 +3257,10 @@ export class TurnRecovery {
 	 * subagent's own, possibly empty, chain) once the session is back on that role's model.
 	 */
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
-		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+		const role = this.#ownRole();
 		if (!role || !currentModel) return undefined;
-		const configured = this.#host.settings.getModelRole(role);
-		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
-		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
+		const { model } = this.#resolveRole(role);
+		return model && routedModelsAreEqual(model, currentModel) ? role : undefined;
 	}
 
 	/** Finds fallback candidates that follow the active selector. */
