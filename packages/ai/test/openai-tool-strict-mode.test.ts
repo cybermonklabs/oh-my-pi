@@ -938,15 +938,18 @@ describe("OpenAI tool strict mode", () => {
 	});
 
 	it("keeps strict tools enabled for provider-id-only Azure Responses models (#4527)", async () => {
-		// Bundled Azure entries carry `provider: "azure"` with an empty baseUrl,
-		// so URL-only strict detection MUST NOT drop `supportsStrictMode` — the
-		// provider-id branch keeps `strict: true` on the wire for those models.
+		// An Azure model whose root names no Azure host (a deployment behind the
+		// account's own gateway) carries `provider: "azure"` as its only Azure
+		// evidence, so URL-only strict detection MUST NOT drop `supportsStrictMode`:
+		// the provider-id branch keeps `strict: true` on the wire for those models.
+		// A blank root cannot stand in for one: the request setup refuses it
+		// before any payload, since a request on it would be relative.
 		const model = buildModel({
 			id: "codex-mini",
 			name: "Codex Mini via Azure",
 			api: "openai-responses",
 			provider: "azure",
-			baseUrl: "",
+			baseUrl: "https://llm-gateway.example.com/openai/v1",
 			reasoning: true,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
