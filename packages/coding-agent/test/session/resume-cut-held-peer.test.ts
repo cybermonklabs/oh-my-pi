@@ -4,16 +4,18 @@
  * entry count and the cut's parent the read of the entries before the cut checks, and the store names no revision
  * that proves them unchanged: the sibling must not join the holder's entries before the cut to this session's own
  * from it on. It starts at the cut instead, and the notice counts the entries it does not keep and names the holder
- * where the store names one. A session whose history was read before the holder wrote keeps all of it. The holder is
- * a child process (LeaseProcess), so a SQLite claim, an OS lock, can refuse the resume's. SQLite always; PostgreSQL
- * and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * where the store names one. A session whose history was read before the holder wrote keeps all of it. The same holds
+ * for an append that lands while the holder is looked up. The holder is a child process (LeaseProcess), so a SQLite
+ * claim, an OS lock, can refuse the resume's. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatPersistenceNotice } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { LEASE_BACKENDS, LeaseProcess, openLeaseDb, STILL, userTurn } from "./sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, LeaseProcess, openLeaseDb, STILL, userTurn } from "./sql-session-lease-fixture";
 
 /** Turns before the compaction: enough bytes that the open reads the session from the compaction's cut on. */
 const TURNS = 400;
@@ -29,6 +31,71 @@ afterAll(() => {
 	resetSettingsForTest();
 });
 
+/**
+ * A session of {@link TURNS} turns that `writer` wrote in `dir`, compacted twenty turns before its end, with a first
+ * turn and a last one the holder's rewrite changes at the same size: its file, id and last entry, the stored
+ * transcript `a`, the holder's rewrite `b`, and how many entries `a` holds before the compaction's kept start.
+ */
+async function seedCompacted(db: LeaseDb, writer: SqlSessionStorage, dir = "sessions") {
+	const seed = SessionManager.create(db.dir.path(), db.dir.join(dir), writer, { suppressBreadcrumb: true });
+	await seed.ensureOnDisk();
+	seed.appendMessage(userTurn("original prefix plan"));
+	const turns = Array.from({ length: TURNS }, (_, index) =>
+		seed.appendMessage(userTurn(`${index}: ${"padding ".repeat(425)}`)),
+	);
+	const firstKept = turns.at(-20)!;
+	seed.appendCompaction("original compaction summary", undefined, firstKept, 1000);
+	const tailId = seed.appendMessage(userTurn("original final turn"));
+	const file = seed.getSessionFile()!;
+	const id = seed.getSessionId();
+	await seed.close();
+	await writer.drain();
+	const a = (await db.row(file))!.content;
+	const b = a
+		.replace("original prefix plan", "external prefix plan")
+		.replace("original final turn", "external final turn");
+	// The control that the holder's rewrite keeps the size the read of the entries before the cut checks.
+	expect([b !== a, Buffer.byteLength(b)]).toEqual([true, Buffer.byteLength(a)]);
+	const ids = a
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line) as { type: string; id?: unknown })
+		.filter(record => record.type !== "session" && typeof record.id === "string")
+		.map(record => record.id as string);
+	const preCut: ReadonlySet<string> = new Set(ids.slice(0, ids.indexOf(firstKept)));
+	// The control that the cut has entries before it.
+	expect(preCut.size).toBeGreaterThan(0);
+	return { file, id, tailId, a, b, preCut, beforeCut: preCut.size };
+}
+
+/** What the session saved in `target` and its first notice say, against the journal `holderWrote` at `source`. */
+async function savedAs(
+	db: LeaseDb,
+	source: string,
+	target: string,
+	holderWrote: string,
+	notices: readonly SessionPersistenceNotice[],
+	holderPid: number,
+) {
+	const saved = (await db.row(target))?.content ?? "";
+	const notice = notices[0];
+	const message = notice ? formatPersistenceNotice(notice) : "";
+	return {
+		moved: target !== source,
+		notices: notices.map(one => one.reason),
+		keptOriginalPrefix: saved.includes("original prefix plan"),
+		holderPrefix: saved.includes("external prefix plan"),
+		keptOriginalTail: saved.includes("original final turn"),
+		holderTail: saved.includes("external final turn"),
+		continuation: saved.includes("a distinct continuation"),
+		holderJournal: (await db.row(source))?.content === holderWrote ? "untouched" : "changed",
+		notKept: notice?.notKept?.entries ?? 0,
+		namesNotKept: message.includes("entries before its newest compaction are not in"),
+		holderPid: notice?.holder?.pid,
+		namesHolder: message.includes(`pid ${holderPid}`),
+	};
+}
+
 describe("a resume from the cut beside a process that holds the session", () => {
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		// `changed`: the holder rewrote an entry before the cut and one after it, at the same size. `unchanged`: it
@@ -42,26 +109,7 @@ describe("a resume from the cut beside a process that holds the session", () => 
 					await using db = await openLeaseDb(adapter, url!);
 					const writer = await db.open({ claims: true, lease: STILL });
 					const reader = await db.open({ claims: true, lease: STILL });
-					const seed = SessionManager.create(db.dir.path(), db.dir.join("sessions"), writer, {
-						suppressBreadcrumb: true,
-					});
-					await seed.ensureOnDisk();
-					seed.appendMessage(userTurn("original prefix plan"));
-					const turns = Array.from({ length: TURNS }, (_, index) =>
-						seed.appendMessage(userTurn(`${index}: ${"padding ".repeat(425)}`)),
-					);
-					seed.appendCompaction("original compaction summary", undefined, turns.at(-20)!, 1000);
-					const tailId = seed.appendMessage(userTurn("original final turn"));
-					const source = seed.getSessionFile()!;
-					const id = seed.getSessionId();
-					await seed.close();
-					await writer.drain();
-					const a = (await db.row(source))!.content;
-					const b = a
-						.replace("original prefix plan", "external prefix plan")
-						.replace("original final turn", "external final turn");
-					// The control that the holder's rewrite keeps the size the read of the entries before the cut checks.
-					expect([b !== a, Buffer.byteLength(b)]).toEqual([true, Buffer.byteLength(a)]);
+					const { file: source, id, tailId, a, b } = await seedCompacted(db, writer);
 					const manager = await SessionManager.open(source, undefined, reader, { suppressBreadcrumb: true });
 					const notices: SessionPersistenceNotice[] = [];
 					manager.onPersistenceNotice(notice => notices.push(notice));
@@ -75,32 +123,15 @@ describe("a resume from the cut beside a process that holds the session", () => 
 						if (peerWrite === "read first") await manager.loadHistory();
 						const claimed = await holder.run({ op: "claim", sessionId: id, path: source });
 						if (!claimed.held) throw new Error("UNKNOWN: the holder did not take the session's claim");
-						await holder.run({ op: "write", path: source, content: peerWrite === "unchanged" ? a : b });
 						const holderWrote = peerWrite === "unchanged" ? a : b;
+						await holder.run({ op: "write", path: source, content: holderWrote });
 						// The control that the holder's write landed.
 						expect((await db.row(source))?.content === holderWrote).toBe(true);
 						await manager.claimOpenedSession();
 						manager.appendMessage(userTurn("a distinct continuation"));
 						await manager.flush();
-						const target = manager.getSessionFile()!;
-						const saved = (await db.row(target))?.content ?? "";
-						const notice = notices[0];
-						const message = notice ? formatPersistenceNotice(notice) : "";
 						const keepsHistory = peerWrite === "read first";
-						const seen = {
-							moved: target !== source,
-							notices: notices.map(one => one.reason),
-							keptOriginalPrefix: saved.includes("original prefix plan"),
-							holderPrefix: saved.includes("external prefix plan"),
-							keptOriginalTail: saved.includes("original final turn"),
-							holderTail: saved.includes("external final turn"),
-							continuation: saved.includes("a distinct continuation"),
-							holderJournal: (await db.row(source))?.content === holderWrote ? "untouched" : "changed",
-							notKept: notice?.notKept?.entries ?? 0,
-							namesNotKept: message.includes("entries before its newest compaction are not in"),
-							holderPid: notice?.holder?.pid,
-							namesHolder: message.includes(`pid ${holder.pid}`),
-						};
+						const seen = await savedAs(db, source, manager.getSessionFile()!, holderWrote, notices, holder.pid);
 						// SQLite's claim is an OS lock, which names no holder.
 						const named = adapter !== "sqlite" && !keepsHistory;
 						expect(seen, JSON.stringify(seen)).toEqual({
@@ -119,6 +150,105 @@ describe("a resume from the cut beside a process that holds the session", () => 
 						});
 						if (!keepsHistory) expect(seen.notKept).toBeGreaterThan(0);
 					} finally {
+						await holder.run({ op: "release", sessionId: id });
+						await manager.close().catch(() => undefined);
+					}
+				},
+				120_000,
+			);
+		}
+	}
+});
+
+describe("an append while the resume looks up the holder", () => {
+	// SQLite's claim is an OS lock, which names no holder to look up.
+	for (const { adapter, url } of LEASE_BACKENDS.filter(backend => backend.adapter !== "sqlite")) {
+		// `during the lookup`: the append lands while the one lookup of the holder is held. `after the lookup`, the
+		// control: the append lands once the claim settled.
+		for (const append of ["during the lookup", "after the lookup"] as const) {
+			// If this regresses, the move the append makes counts the entries left out before the lookup names the
+			// holder, and the notice names nobody.
+			it.skipIf(!url)(
+				`${adapter}: an append ${append}: the notice names the holder`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const writer = await db.open({ claims: true, lease: STILL });
+					const reader = await db.open({ claims: true, lease: STILL });
+					const { file: source, id, tailId, b, beforeCut } = await seedCompacted(db, writer);
+					const manager = await SessionManager.open(source, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					await using holder = await LeaseProcess.start(
+						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
+						db.dir.join("holder"),
+					);
+					const gate = Promise.withResolvers<void>();
+					let claim: Promise<void> | undefined;
+					try {
+						// The control that the open read from the cut on.
+						expect([manager.isHistoryLoaded(), manager.getLeafId()]).toEqual([false, tailId]);
+						const claimed = await holder.run({ op: "claim", sessionId: id, path: source });
+						if (!claimed.held) throw new Error("UNKNOWN: the holder did not take the session's claim");
+						await holder.run({ op: "write", path: source, content: b });
+						// The control that the store names the holder: the child process.
+						const lookUp = reader.sessionClaimHolder!.bind(reader);
+						expect((await lookUp(id))?.pid).toBe(holder.pid);
+						const entered = Promise.withResolvers<void>();
+						let lookups = 0;
+						spyOn(reader, "sessionClaimHolder").mockImplementation(async (sessionId: string) => {
+							lookups++;
+							if (append === "during the lookup" && sessionId === id) {
+								entered.resolve();
+								await gate.promise;
+							}
+							return lookUp(sessionId);
+						});
+						claim = manager.claimOpenedSession();
+						let noticedDuringLookup = false;
+						if (append === "during the lookup") {
+							const first = await Promise.race([
+								entered.promise.then(() => "lookup"),
+								claim.then(() => "claim"),
+							]);
+							// The control that the append lands while the lookup is held.
+							expect(first).toBe("lookup");
+							manager.appendMessage(userTurn("a distinct continuation"));
+							// A bounded wait for a move that must not come while the lookup is held: nothing signals a
+							// move that does not happen, and the store's writes take real time.
+							await Promise.race([manager.flush().catch(() => undefined), Bun.sleep(500)]);
+							noticedDuringLookup = notices.length > 0;
+							gate.resolve();
+							await claim;
+						} else {
+							await claim;
+							manager.appendMessage(userTurn("a distinct continuation"));
+						}
+						await manager.flush();
+						await reader.drain();
+						const seen = {
+							lookups,
+							noticedDuringLookup,
+							...(await savedAs(db, source, manager.getSessionFile()!, b, notices, holder.pid)),
+						};
+						expect(seen, JSON.stringify({ ...seen, beforeCut })).toEqual({
+							lookups: 1,
+							noticedDuringLookup: false,
+							moved: true,
+							notices: ["open-elsewhere"],
+							keptOriginalPrefix: false,
+							holderPrefix: false,
+							keptOriginalTail: true,
+							holderTail: false,
+							continuation: true,
+							holderJournal: "untouched",
+							notKept: beforeCut,
+							namesNotKept: true,
+							holderPid: holder.pid,
+							namesHolder: true,
+						});
+					} finally {
+						gate.resolve();
+						await claim?.catch(() => undefined);
 						await holder.run({ op: "release", sessionId: id });
 						await manager.close().catch(() => undefined);
 					}

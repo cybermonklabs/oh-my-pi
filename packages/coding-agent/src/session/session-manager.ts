@@ -396,6 +396,9 @@ const PARENT_MOVE_WAIT_MS = 1000;
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
+/** How long a session waits to learn who holds a session it leaves before its notice names no one. */
+const HOLDER_LOOKUP_MS = 2000;
+
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
 
@@ -9691,21 +9694,42 @@ export class SessionManager {
 		) {
 			return undefined;
 		}
-		const dropped: { file: string; sessionId: string; entries: number; holder?: SessionClaimHolder } = {
-			file: history.file,
-			sessionId: this.#sessionId,
-			entries: history.entryCount,
-		};
-		this.#droppedHistory = dropped;
-		this.#dropUnreadHistory();
-		const storage = this.#storage;
-		if (!storage.sessionClaimHolder) return Promise.resolve();
-		return storage.sessionClaimHolder(this.#leaseId()).then(
-			found => {
-				dropped.holder = found;
-			},
-			() => undefined,
-		);
+		const sessionId = this.#sessionId;
+		const drop: Promise<void> = (async () => {
+			// The holder is looked up before anything moves: a move that a write makes meanwhile waits for this drop
+			// (every loadHistory joins it, see #historyLoad), so its notice names the process the store named. A storage
+			// that names no holder drops at once.
+			const holder = this.#storage.sessionClaimHolder ? await this.#lookUpHolder() : undefined;
+			// A switch meanwhile leaves the entries to the session they belong to.
+			if (this.#history !== history) return;
+			this.#droppedHistory = {
+				file: history.file,
+				sessionId,
+				entries: history.entryCount,
+				...(holder ? { holder } : {}),
+			};
+			this.#dropUnreadHistory();
+		})().finally(() => {
+			if (this.#historyLoad === drop) this.#historyLoad = undefined;
+		});
+		this.#historyLoad = drop;
+		return drop;
+	}
+
+	/**
+	 * The process that holds this session's lease, where the storage names it, looked up for at most
+	 * {@link HOLDER_LOOKUP_MS}: a database that stopped answering must not hold a move. Never rejects.
+	 */
+	async #lookUpHolder(): Promise<SessionClaimHolder | undefined> {
+		const lookup = this.#storage.sessionClaimHolder?.(this.#leaseId());
+		if (!lookup) return undefined;
+		const late = Promise.withResolvers<undefined>();
+		const timer = setTimeout(() => late.resolve(undefined), HOLDER_LOOKUP_MS);
+		try {
+			return await Promise.race([lookup.catch(() => undefined), late.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
