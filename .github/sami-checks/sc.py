@@ -1495,12 +1495,17 @@ def platform_results(pc_dir, commit):
         # retry is a fail, or a skip where that attempt checked nothing and said so), one record
         # each, scope own-process, over every repeat of every leg: failure_reason gives a flaky
         # entry its reason only when one of them passed.
-        bad = []
+        # `named` maps each failure as it is shown to the test's own key (binary::test), the key the
+        # leg's JUnit report gives it: the verdict after a timeout's name is for display only, and
+        # every lookup of what the reader read of that test goes through the test's own key.
+        bad, named = [], {}
         for t in mine:
             v = t.get("verdict")
             if v != "PASS":
-                bad.append(f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})"))
-        times, retries, unrecorded, unnamed, unreadable = [], {}, [], [], {}
+                shown = f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})")
+                bad.append(shown)
+                named[shown] = f"{t.get('binary')}::{t.get('test')}"
+        times, retries, unrecorded, unnamed, unreadable, kinds = [], {}, [], [], {}, {}
         for _, d in legs.get(p, ()):
             try:
                 cases = list(junit_cases(os.path.join(d, "junit.xml")))
@@ -1509,6 +1514,7 @@ def platform_results(pc_dir, commit):
             times += [(c[0], c[2]) for c in cases if c[1] != "skipped"]
             of = len({c[0] for c in cases if c[1] != "skipped"})
             for c in cases:
+                kinds.setdefault(c[0], set()).add(c[1])
                 outcomes, first, elements, _, case_unnamed = c[4]
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
@@ -1534,12 +1540,31 @@ def platform_results(pc_dir, commit):
         if unnamed:
             status, note = "UNKNOWN", (f"{os.path.basename(__file__)}: a result this reader has no row for: "
                                        + "; ".join(dict.fromkeys(unnamed))[:400])
+        # Where this reader's own read of the leg contradicts the report's test list, the leg wins:
+        # a test tests.tsv counts as passed whose JUnit case this reader reads as no pass (a
+        # failure, an attempt that checked nothing, a flaky case, or a shape no row names) is not
+        # counted as passed. It is a failure of the unit that reads UNKNOWN, with that reading as
+        # its shape, so every reading published of the test is UNKNOWN. A report written by
+        # another revision of the platform checks can count such a test as passed.
+        passed_here = [f"{t.get('binary')}::{t.get('test')}" for t in mine if t.get("verdict") == "PASS"]
+        contradicted = [n for n in dict.fromkeys(passed_here)
+                        if n in unreadable or kinds.get(n, set()) & {"failed", "unchecked", "flaky"}]
+        for n in contradicted:
+            read = ", ".join(sorted(kinds.get(n, set()) - {"ok", "skipped"})) or "no pass"
+            said = f"tests.tsv reads PASS, but this reader reads its JUnit case as {read}"
+            unreadable[n] = "; ".join(dict.fromkeys(([unreadable[n]] if n in unreadable else []) + [said]))
+            bad.append(n)
+            named[n] = n
+        if contradicted:
+            told = (f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its "
+                    "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))[:400]
+            status, note = "UNKNOWN", (note + "; " + told if status == "UNKNOWN" and note else told)
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
         out.append(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
                           int(ign.group(1)) if ign else 0, bad, times, note,
-                          retries={f: retries[f] for f in bad if retries.get(f)},
-                          unreadable={f: unreadable[f] for f in bad if unreadable.get(f)}))
+                          retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
+                          unreadable={f: unreadable[named[f]] for f in bad if unreadable.get(named[f])}))
     return out
 
 
@@ -5376,6 +5401,45 @@ def selftest():
            "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out,
            "no row names a <rerunFailure> of type 'test wat'" in r.get("unreadable", {}).get(tn, "")),
           ("UNKNOWN", ["unknown"], True, True, True, True, True))
+    # A test that timed out is shown with its verdict after its name, which no entry names; that
+    # suffix is for display only. What this reader read of the test is found by the test's own key,
+    # so a timeout whose retry has a type no row names reads UNKNOWN with that shape, in the result
+    # and in the summary's detail; the same timeout with a named retry reads NEW and keeps its
+    # retry. Red before: the lookup used the shown name, found nothing, and the detail read NEW.
+    shown = f"{tn} (TIMEOUT)"
+    for type_, want in (("test wat", "UNKNOWN"), ("test failure with exit code 101", "NEW")):
+        timed = f'<failure type="test timeout" message="no end"/><rerunFailure type="{type_}" message="no end"/>'
+        r, (rc, out) = platform_run(f"pcf-timeout-{want}", "TIMEOUT (1 past the time bound: x) run=2 ignored=0",
+                                    "TIMEOUT", "0/1", [timed])
+        check(f"a platform timeout whose retry has {'a type no row names' if want == 'UNKNOWN' else 'a named type'} "
+              f"reads {want} for that test",
+              (r["failures"], "no row names a <rerunFailure> of type 'test wat'" in r.get("unreadable", {}).get(shown, ""),
+               f"FAILED `{shown}`: UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: {shown}: "
+               "nextest_outcomes.py:" in out, f"FAILED `{shown}`: **NEW**" in out, rc),
+              ([shown], want == "UNKNOWN", want == "UNKNOWN", want == "NEW", 2 if want == "UNKNOWN" else 1))
+        check("  and its retry record is found by the test's own key",
+              [x["outcome"] for x in r["retries"].get(shown, [])], ["unknown" if want == "UNKNOWN" else "fail"])
+    # Where this reader's own read of a leg contradicts the report's test list, the leg wins. A
+    # report an older platform-checks wrote counts a test whose case holds a retry element alone
+    # (no <failure> or <error>) as passed; this reader reads that case as a failure of a shape no
+    # row names. The test is not counted as passed: it is a failure of the unit, which reads
+    # UNKNOWN, with that reading as its shape, and the summary exits 2. So with a named failure the
+    # list counts as passed. Red before: 2 passed, 0 failed, nothing unreadable, and a PASS row.
+    # The control: the same list beside a leg in which the test passed reads PASS.
+    lone = '<rerunFailure type="test failure with exit code 101" message="left 1, right 2"/>'
+    for label, case, said in (("whose case holds a retry element alone", lone, "<rerunFailure> with no <failure> or <error>"),
+                              ("whose case failed", failed_twice, "reads its JUnit case as failed")):
+        r, (rc, out) = platform_run(f"pcf-listed-pass-{len(said)}", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
+                                    "PASS", "1/1", [case])
+        check(f"a test the report's list counts as passed {label} reads UNKNOWN and is not counted as passed",
+              (r["status"], r["passed"], r["failed"], r["failures"], said in r.get("unreadable", {}).get(tn, ""),
+               "tests.tsv reads PASS" in r.get("unreadable", {}).get(tn, ""), f"FAILED {t}: UNKNOWN (" in out,
+               "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc),
+              ("UNKNOWN", 1, 1, [tn], True, True, True, True, 2))
+    r, (rc, out) = platform_run("pcf-listed-pass-agreed", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0", "PASS",
+                                "1/1", [""])
+    check("  the control: the same list beside a leg in which the test passed reads PASS",
+          (r["status"], r["passed"], r["failed"], r.get("unreadable")), ("PASS", 2, 0, {}))
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")

@@ -257,9 +257,11 @@ def junit_runs(path, unnamed=None):
             alone = OUTCOMES.case_problem(types)
             problems = [p for p in dict.fromkeys(shape_problem(tag, t) for tag, t in shapes) if p] + (
                 [alone] if alone else [])
+            # One entry per test and shape: two tests of one shape are two results this reader
+            # cannot read, and each is named.
             if unnamed is not None:
                 for problem in problems:
-                    if problem not in [p for _, p in unnamed]:
+                    if (f"{binary}::{name}", problem) not in unnamed:
                         unnamed.append((f"{binary}::{name}", problem))
             said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
@@ -381,7 +383,7 @@ def brief(path):
         return
     if unnamed:
         print(f"UNKNOWN: {Path(__file__).name}: {UNNAMED_NOTE}"
-              + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
+              + "; ".join(f"{t}: {p}" for t, p in unnamed))
         return
     c = defaultdict(int)
     for statuses in runs.values():
@@ -422,9 +424,10 @@ def leg_line(line, notes):
     return line
 
 
-def leg_results(d, offset, count):
+def leg_results(d, offset, count, shapes=None):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
-    runnable is None when the leg left no usable test list."""
+    runnable is None when the leg left no usable test list. SHAPES, when given, gets each
+    (binary::test, shape) the reader could not read, as junit_runs gives them."""
     meta = read_kv(d / "meta.env")
     reports = {offset + s + 1: None for s in range(count)}
     if meta.get("list_exit") != "0" or not (d / "list.json").is_file():
@@ -446,8 +449,12 @@ def leg_results(d, offset, count):
         # earned, and the test whose shape has no row keeps the failure its element already is.
         # Dropping the repeat here would turn one unnamed type into "no JUnit report", and every
         # test of the leg, passes included, into a missing one.
+        # Every test with such a shape is named, each with its own: a reader of the line must be
+        # able to tell which failures of it are ones this reader could not read.
         note = (f"{Path(__file__).name}: {UNNAMED_NOTE}"
-                + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
+                + "; ".join(f"{t}: {p}" for t, p in unnamed))
+        if shapes is not None:
+            shapes.extend(pair for pair in unnamed if pair not in shapes)
     cut = meta.get("cancelled") == "deadline"
     if cut and runs:
         # The repeat the deadline stopped is no repeat: the tests it stopped are not failures.
@@ -474,8 +481,9 @@ def verdict(d):
 # ---------------------------------------------------------------- report
 
 
-def group_results(results_dir, platform, tree, who, members, repeat, images):
-    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs.
+def group_results(results_dir, platform, tree, who, members, repeat, images, shapes=None):
+    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs;
+    SHAPES, when given, gets each (binary::test, shape) of its legs that the reader could not read.
 
     The legs of one partition run the same tests (their lists must agree); the partitions'
     lists must not share a test, and the group's tests are their union. A repeat has a report
@@ -499,7 +507,7 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
-            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
+            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"], shapes)
             preps.update(reps)
             cut = cut or leg_cut
             if note:
@@ -596,16 +604,21 @@ def report(results_dir, builds_dir, out_dir):
     md.append("| platform | tree | user | verdict |")
     md.append("|---|---|---|---|")
     for (platform, tree, who), members in groups.items():
-        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat, images)
+        shapes = []
+        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat,
+                                                                      images, shapes)
         line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
         line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
         verdict_rows.append((platform, tree, who, line))
         md.append(f"| {platform} | {tree} | {who} | {line} |")
+        # Each test's shapes the reader could not read, in tests.tsv's last column: the leg's
+        # line names them all, and a reader of the table sees which failures they are.
         for (binary, test), t in sorted(tests.items()):
+            shape = "; ".join(p for n, p in shapes if n == f"{binary}::{test}")
             test_rows.append((platform, tree, who, binary, test, t["verdict"], f"{t['passed']}/{t['of']}",
-                              t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"]))
+                              t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"], shape))
     md.append("")
 
     # The run passes when head and base pass everywhere and, with a plant, the plant is caught
@@ -641,7 +654,7 @@ def report(results_dir, builds_dir, out_dir):
         md.append("| platform | tree | user | binary | test | verdict | passed | flaky | failed | timed out | not run |")
         md.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for r in shown[:300]:
-            md.append("| " + " | ".join(str(x) for x in r[:4]) + f" | `{r[4]}` | " + " | ".join(str(x) for x in r[5:]) + " |")
+            md.append("| " + " | ".join(str(x) for x in r[:4]) + f" | `{r[4]}` | " + " | ".join(str(x) for x in r[5:11]) + " |")
         if len(shown) > 300:
             md.append(f"\n{len(shown) - 300} more rows in tests.tsv (artifact pc-report).")
         md.append("")
@@ -676,7 +689,7 @@ def report(results_dir, builds_dir, out_dir):
         for r in verdict_rows:
             f.write("\t".join(r) + "\n")
     with open(out_dir / "tests.tsv", "w", encoding="utf-8") as f:
-        f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n")
+        f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\tshape\n")
         for r in test_rows:
             f.write("\t".join(str(x) for x in r) + "\n")
     text = "\n".join(md) + "\n"
@@ -1186,6 +1199,80 @@ def partition_selftest():
     return int(bad)
 
 
+def shapes_selftest():
+    """Several tests of one leg with shapes no row of the table names: the leg's line names every
+    test with its shape, and tests.tsv gives each test its own. Two tests of one shape are two
+    results the reader cannot read; reading them as one named only the first, and the second read
+    as a plain failure in the table. The control: two shapes, one test each."""
+    rows = []
+    env = {"PC_REPEAT": "1", "PC_BUILDS_JSON": "[]", "PC_LEGS": "1", "PC_HEAD": "0" * 40, "PC_CRATES": "pi-shell",
+           "PC_FILTER": "all()", "PC_RETRIES": "1", "PC_FLAKY_PASSES": "true", "PC_TIMEOUT_MINUTES": "3",
+           "PC_AS_ROOT": "false", "PC_LEGS_JSON": json.dumps([{"platform": "windows", "tree": "head", "who": "user",
+                                                               "leg": 1, "offset": 0, "count": 1}])}
+    for label, second in (("two tests of one shape", "test wat"), ("  the control: two shapes, one test each", "test wot")):
+        with tempfile.TemporaryDirectory() as d:
+            leg = Path(d) / "pc-results-windows-head-user-1"
+            leg.mkdir()
+            (leg / "meta.env").write_text("platform=windows\ntree=head\nwho=user\nleg=1\nlist_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ("first", "second", "clean")}}}}),
+                encoding="utf-8")
+            (leg / "junit.xml").write_text(
+                '<testsuites><testsuite name="pi-shell">'
+                '<testcase classname="pi-shell" name="first"><flakyFailure type="test wat"/></testcase>'
+                f'<testcase classname="pi-shell" name="second"><flakyFailure type="{second}"/></testcase>'
+                '<testcase classname="pi-shell" name="clean"/></testsuite></testsuites>', encoding="utf-8")
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                verdict(leg)
+            line = printed.getvalue().splitlines()[0]
+            named = [f"pi-shell::{t}: nextest_outcomes.py:{OUTCOMES.TYPES_AT}: no row names a <flakyFailure> of type {y!r}"
+                     for t, y in (("first", "test wat"), ("second", second))]
+            rows.append((f"{label}: `pc.py verdict` names each test with its shape", "named",
+                         "named" if all(n in line for n in named) else f"not named: {line}"))
+            kept = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report(d, Path(d) / "builds", Path(d) / "out")
+            finally:
+                for k, v in kept.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            lines = [l.split("\t") for l in (Path(d) / "out" / "tests.tsv").read_text(encoding="utf-8").splitlines()]
+            table = [dict(zip(lines[0], l)) for l in lines[1:]]
+            got = {r["test"]: (r["verdict"], r.get("shape", "").endswith(f"<flakyFailure> of type {y!r}; add one to TYPES") if y
+                               else r.get("shape", "")) for r in table
+                   for y in [{"first": "test wat", "second": second}.get(r["test"])]}
+            rows.append((f"{label}: tests.tsv gives each test its shape", "each",
+                         "each" if got == {"first": ("FAIL", True), "second": ("FAIL", True), "clean": ("PASS", "")}
+                         else f"not each: {got}"))
+            verdicts = (Path(d) / "out" / "verdicts.tsv").read_text(encoding="utf-8")
+            rows.append((f"{label}: the report's verdict names each test with its shape", "named",
+                         "named" if all(n in verdicts for n in named) else f"not named: {verdicts}"))
+    # No cap on the names: eight tests of one shape are eight named.
+    with tempfile.TemporaryDirectory() as d:
+        leg = Path(d) / "pc-results-windows-head-user-1"
+        leg.mkdir()
+        many = [f"t{i}" for i in range(8)]
+        (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+            t: {"ignored": False, "filter-match": {"status": "matches"}} for t in many}}}}), encoding="utf-8")
+        (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell">' + "".join(
+            f'<testcase classname="pi-shell" name="{t}"><flakyFailure type="test wat"/></testcase>' for t in many)
+            + "</testsuite></testsuites>", encoding="utf-8")
+        note = leg_results(leg, 0, 1)[4]
+        rows.append(("eight tests of one shape: the leg's note names all eight", "8 named",
+                     f"{sum(f'pi-shell::{t}: nextest_outcomes.py:' in note for t in many)} named"))
+    bad = 0
+    for name, want, got in rows:
+        print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} shapes: {name}: {got}")
+        bad |= not got.startswith(want)
+    return int(bad)
+
+
 def scope_selftest():
     """The plan's scope rows: a dispatch runs only from platform-checks; a call runs anywhere."""
     caller = "cybermonklabs/oh-my-pi/.github/workflows/sami-checks.yml"
@@ -1210,7 +1297,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
