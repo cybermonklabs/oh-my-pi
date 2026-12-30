@@ -3,7 +3,8 @@
  * `updateChangelogsForRelease`, which renames a populated `[Unreleased]` to the new version and adds
  * a new, empty `[Unreleased]` heading above it. Write mode keeps a changelog's CRLF line breaks, so
  * the step adds that heading with the file's own line break. A changelog the formatter could not
- * read (one it names UNKNOWN) the step leaves as it is, byte for byte, with a warning.
+ * read (one it names UNKNOWN), or one whose bytes are not UTF-8 text when the step reads it, the
+ * step leaves as it is, byte for byte, with a warning.
  */
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -128,6 +129,68 @@ for (const [name, marker] of [
 				expect(after.equals(before)).toBe(true);
 				expect(warned).toEqual([
 					`  WARNING: skipping ${changelogPath}: the changelog fixer could not read it (${fixed.unreadChangelogs[0]?.reason}), so the release leaves it as it is; release its [Unreleased] notes by hand`,
+				]);
+			}
+		} finally {
+			process.chdir(cwd);
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	}, 60_000);
+}
+
+for (const [name, marker] of [
+	["UTF-8 ñ (the control)", Buffer.from("ñ")],
+	["a 0xff byte (not UTF-8)", Buffer.from([0xff])],
+] as const) {
+	test(`the release step leaves a changelog whose bytes are not UTF-8 text as it is, unnamed: ${name}`, async () => {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-release-step-"));
+		const file = path.join(repoRoot, changelogPath);
+		const cwd = process.cwd();
+		const git = gitIn(repoRoot);
+		const before = Buffer.concat([
+			Buffer.from("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- New "),
+			marker,
+			Buffer.from(".\n\n## [2.0.0] - 2025-01-01\n\n### Fixed\n\n- Existing.\n"),
+		]);
+		const warned: string[] = [];
+		try {
+			await git("init", "-b", "main");
+			await Bun.write(
+				file,
+				"# Changelog\n\n## [Unreleased]\n\n## [2.0.0] - 2025-01-01\n\n### Fixed\n\n- Current.\n",
+			);
+			await git("add", "-A");
+			await git("commit", "-m", "release");
+			await git("tag", "v2.0.0");
+			await Bun.write(file, before);
+			const fixed = await runChangelogFixer({ repoRoot });
+			// The instrument: the formatter names the file UNKNOWN only when it is not UTF-8 text, and
+			// leaves it as it is.
+			expect(fixed.unreadChangelogs.length).toBe(name.includes("control") ? 0 : 1);
+			if (!name.includes("control")) expect(Buffer.from(await Bun.file(file).bytes()).equals(before)).toBe(true);
+
+			// The step without the formatter's list: what it reads now is all it has.
+			process.chdir(repoRoot);
+			const spy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+				warned.push(args.map(String).join(" "));
+			});
+			try {
+				await updateChangelogsForRelease("2.1.0");
+			} finally {
+				spy.mockRestore();
+			}
+
+			const after = Buffer.from(await Bun.file(file).bytes());
+			if (name.includes("control")) {
+				expect([after.includes("## [2.1.0] - "), after.includes("- New ñ."), warned]).toEqual([true, true, []]);
+			} else {
+				expect([
+					after.equals(before),
+					after.includes(Buffer.from([0xef, 0xbf, 0xbd])),
+					after.includes("## [2.1.0]"),
+				]).toEqual([true, false, false]);
+				expect(warned).toEqual([
+					`  WARNING: skipping ${changelogPath}: its bytes are not UTF-8 text, so the release leaves it as it is; release its [Unreleased] notes by hand`,
 				]);
 			}
 		} finally {

@@ -183,8 +183,9 @@ function removeEmptyVersionEntries(content: string): string {
  * Renames each changelog's `[Unreleased]` section to `version` when it has content, and adds an
  * empty `[Unreleased]` heading below `# Changelog`, with the line break that follows that line: the
  * formatter keeps a changelog's CRLF line breaks (scripts/fix-changelogs.ts). Each changelog in
- * `unread` (the formatter's UNKNOWN changelogs; the release passes them all) is skipped, with a
- * warning that names it and the formatter's reason: the step neither reads nor writes it.
+ * `unread` (the formatter's UNKNOWN changelogs; the release passes them all), and each whose bytes
+ * are not UTF-8 text now, is skipped, with a warning that names it and the reason: the step never
+ * writes it, so no byte it cannot read becomes U+FFFD.
  */
 async function updateChangelogsForRelease(
 	version: string,
@@ -201,7 +202,16 @@ async function updateChangelogsForRelease(
 			);
 			continue;
 		}
-		let content = await Bun.file(changelog).text();
+		const bytes = await Bun.file(changelog).bytes();
+		let content: string;
+		try {
+			content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		} catch {
+			console.warn(
+				`  WARNING: skipping ${changelog}: its bytes are not UTF-8 text, so the release leaves it as it is; release its [Unreleased] notes by hand`,
+			);
+			continue;
+		}
 
 		if (!content.includes("## [Unreleased]")) {
 			console.log(`  Skipping ${changelog}: no [Unreleased] section`);
