@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
+import type { ApiKey, AssistantMessage, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
@@ -509,6 +509,42 @@ describe("AgentSession retry recovery", () => {
 		expect(terminal.errorMessage).toBe(text);
 		expect(resolveAssistantErrorPresentation(terminal)).toEqual({ kind: "full", text, isError: true });
 		expect(sessionManager.buildSessionContext().messages.map(message => message.role)).toEqual(["user"]);
+	});
+
+	it("rewords how an exhausted failure is shown along with its text, live and on resume", async () => {
+		const shown = `${RETRIABLE_SERVER_ERROR}\nraw-http-request=/tmp/omp-dumps/rejected-request.json`;
+		const failure: MockResponse = {
+			stopReason: "error",
+			errorMessage: RETRIABLE_SERVER_ERROR,
+			errorDisplayMessage: shown,
+		};
+		const { sessionManager, mock, prompt } = start({ mock: { responses: [failure, failure] } });
+		vi.spyOn(Date, "now").mockReturnValue(1_750_000_000_000);
+		await prompt("Exhaust retry attempts");
+
+		expect(mock.calls).toHaveLength(2);
+		const reworded = "Retry budget exhausted after 1 retry: ";
+		const expectReworded = (message: AssistantMessage) => {
+			expect(message.errorMessage).toBe(`${reworded}${RETRIABLE_SERVER_ERROR}`);
+			// The first wording is never shown: the shown text is reworded in step, keeping its dump path.
+			expect(message.errorDisplayMessage).toBe(`${reworded}${shown}`);
+			expect(resolveAssistantErrorPresentation(message)).toEqual({
+				kind: "full",
+				text: `${reworded}${shown}`,
+				isError: true,
+			});
+		};
+		expectReworded(errorEntries(sessionManager).at(-1)!.message);
+
+		await sessionManager.flush();
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		expectReworded(errorEntries(reloaded).at(-1)!.message);
 	});
 
 	const sonnetToGpt = { primary: sonnet(), fallback: getBundledModel("openai", "gpt-5.5")! };

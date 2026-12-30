@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
 import { LIVE_MODEL } from "../../live/protocol";
@@ -73,6 +74,7 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 		content,
 		stopReason: "stop",
 		errorMessage: undefined,
+		errorDisplayMessage: undefined,
 		retryRecovery: undefined,
 	});
 
@@ -143,9 +145,8 @@ export function resolveAssistantErrorPresentation(
 		const outcome = model
 			? flattenLine(sanitizeText(`recovered on ${model.provider}/${model.model}`))
 			: savedNote || "retried";
-		const error = message.errorMessage
-			? replaceTabs(shortenHomeIn(sanitizeText(normalizeLineEndings(message.errorMessage)))).trim()
-			: "";
+		const shownError = errorDisplayText(message);
+		const error = shownError ? replaceTabs(shortenHomeIn(sanitizeText(normalizeLineEndings(shownError)))).trim() : "";
 		const detail = error || (model ? savedNote : "");
 		const separator = " — ";
 		const remaining = TRUNCATE_LENGTHS.CONTENT - Bun.stringWidth(outcome) - Bun.stringWidth(separator);
@@ -165,10 +166,10 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: resolveAbortLabel(message, retryAttempt), isError: true };
 	}
 	if (message.stopReason === "error") {
-		return { kind: "full", text: message.errorMessage || "Error", isError: true };
+		return { kind: "full", text: errorDisplayText(message) || "Error", isError: true };
 	}
 	if (message.errorMessage && shouldRenderAbortReason(message)) {
-		return { kind: "full", text: message.errorMessage, isError: true };
+		return { kind: "full", text: message.errorDisplayMessage ?? message.errorMessage, isError: true };
 	}
 	return { kind: "none" };
 }

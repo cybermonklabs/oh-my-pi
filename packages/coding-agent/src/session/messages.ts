@@ -119,6 +119,7 @@ export function logTurnError(msg: AssistantMessage): void {
 			provider: msg.provider,
 			model: msg.model,
 			errorMessage: msg.errorMessage,
+			errorDisplayMessage: msg.errorDisplayMessage,
 			errorStatus: msg.errorStatus,
 			errorId: msg.errorId,
 			requestId: msg.requestId,

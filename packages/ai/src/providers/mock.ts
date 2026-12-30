@@ -94,6 +94,8 @@ export interface MockResponse {
 	demotedReasoningBlocks?: number;
 	/** Error text paired with an explicit `"error"` stop reason. */
 	errorMessage?: string;
+	/** How omp shows `errorMessage`, when that differs, as a real provider's dump path or explanation sets it. */
+	errorDisplayMessage?: string;
 	/** Provider error classification (`AIError` id) paired with `errorMessage`, as a real provider attaches it. */
 	errorId?: number;
 	/** Usage stats. Missing fields default to 0; missing `cost.total` is recomputed from components. */
@@ -422,6 +424,7 @@ async function runMock(
 	partial.fallbackCreditHandle = response.fallbackCreditHandle;
 	partial.demotedReasoningBlocks = response.demotedReasoningBlocks;
 	partial.errorMessage = response.errorMessage;
+	if (response.errorDisplayMessage !== undefined) partial.errorDisplayMessage = response.errorDisplayMessage;
 	partial.errorId = response.errorId;
 	partial.usage = mergeUsage(response.usage);
 	partial.serviceTier = response.serviceTier;

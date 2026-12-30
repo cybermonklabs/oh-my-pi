@@ -409,6 +409,21 @@ function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean 
 	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
 }
 
+/**
+ * How omp shows `message`'s failure once it is reworded to `errorMessage`, or undefined when omp shows the failure's
+ * own text. A rewording quotes the failure's text ("Retry budget exhausted after 2 retries: <text>"), so the shown
+ * text quotes the shown text in its place: it keeps the request-dump path and the provider's explanation, and the
+ * first wording is not shown. A rewording that does not quote the text is shown as it is.
+ */
+function rewordedDisplayText(message: AssistantMessage, errorMessage: string): string | undefined {
+	const shown = message.errorDisplayMessage;
+	if (shown === undefined) return undefined;
+	const quoted = message.errorMessage;
+	const at = quoted ? errorMessage.indexOf(quoted) : -1;
+	if (!quoted || at < 0) return errorMessage;
+	return `${errorMessage.slice(0, at)}${shown}${errorMessage.slice(at + quoted.length)}`;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -1692,15 +1707,19 @@ export class TurnRecovery {
 
 	/**
 	 * Rewords the failure of `message`, also in its entry when the turn was stored with the provider's text: that entry
-	 * holds this same message, so without a record a resume shows the first text.
+	 * holds this same message, so without a record a resume shows the first text. A failure omp shows otherwise is
+	 * reworded in its shown text too ({@link rewordedDisplayText}), so neither the live turn nor a resume shows the
+	 * first wording.
 	 */
 	async #rewordFailure(message: AssistantMessage, errorMessage: string): Promise<void> {
 		if (message.errorMessage === errorMessage) return;
+		const errorDisplayMessage = rewordedDisplayText(message, errorMessage);
 		message.errorMessage = errorMessage;
+		if (errorDisplayMessage !== undefined) message.errorDisplayMessage = errorDisplayMessage;
 		const { sessionManager } = this.#host;
 		const entryId = this.#host.persistedAssistantEntryId(message);
 		if (entryId === undefined || !sessionManager.getEntry(entryId)) return;
-		await sessionManager.patchEntries([{ entryId, message: { errorMessage } }]);
+		await sessionManager.patchEntries([{ entryId, message: { errorMessage, errorDisplayMessage } }]);
 	}
 
 	#retryRecoveryKind(
@@ -1873,6 +1892,7 @@ export class TurnRecovery {
 					"Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames";
 			}
 			assistantMessage.errorMessage = finalError;
+			delete assistantMessage.errorDisplayMessage;
 			if (providerEmptyOutput) assistantMessage.errorId = AIError.create();
 			logger.warn(finalError, {
 				attempts,

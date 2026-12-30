@@ -25,6 +25,8 @@ export interface EntryFieldsPatch {
 export interface MessageFieldsPatch {
 	readonly retryRecovery?: object;
 	readonly errorMessage?: string;
+	/** How omp shows the reworded failure, when that differs from `errorMessage`. */
+	readonly errorDisplayMessage?: string;
 	readonly continued?: true;
 	readonly contextSnapshot?: object;
 	readonly elidedOutputTokens?: number;
@@ -115,6 +117,7 @@ function isMessageFields(value: unknown): value is MessageFieldsPatch {
 		isRecord(value) &&
 		(value.retryRecovery === undefined || isRecord(value.retryRecovery)) &&
 		(value.errorMessage === undefined || typeof value.errorMessage === "string") &&
+		(value.errorDisplayMessage === undefined || typeof value.errorDisplayMessage === "string") &&
 		(value.continued === undefined || value.continued === true) &&
 		(value.contextSnapshot === undefined || isRecord(value.contextSnapshot)) &&
 		isCount(value.elidedOutputTokens) &&
@@ -200,6 +203,7 @@ export function entryAcceptsPatch(entry: object, patch: EntryPatch): boolean {
 	const assistantFields =
 		message.retryRecovery !== undefined ||
 		message.errorMessage !== undefined ||
+		message.errorDisplayMessage !== undefined ||
 		message.continued !== undefined ||
 		message.contextSnapshot !== undefined ||
 		message.elidedOutputTokens !== undefined;
@@ -262,6 +266,10 @@ function writeFields<E extends object>(
 		}
 		if (patched.errorMessage !== undefined && take("message.errorMessage")) {
 			message.errorMessage = patched.errorMessage;
+			claimed = true;
+		}
+		if (patched.errorDisplayMessage !== undefined && take("message.errorDisplayMessage")) {
+			message.errorDisplayMessage = patched.errorDisplayMessage;
 			claimed = true;
 		}
 		if (patched.continued !== undefined && take("message.continued")) {

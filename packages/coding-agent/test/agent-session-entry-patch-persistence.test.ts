@@ -138,6 +138,12 @@ function failureTexts(messages: readonly AgentMessage[]): (string | undefined)[]
 	);
 }
 
+function shownFailureTexts(messages: readonly AgentMessage[]): (string | undefined)[] {
+	return messages.flatMap(message =>
+		message.role === "assistant" && message.stopReason === "error" ? [message.errorDisplayMessage] : [],
+	);
+}
+
 /** The display metadata of the latest compaction, as an entry or as its summary message carries it. */
 function compactionStamp(source: { entries?: readonly SessionEntry[]; messages?: readonly AgentMessage[] }): {
 	warning: string | undefined;
@@ -355,6 +361,25 @@ describe("AgentSession entry patch persistence", () => {
 				readOnly: live,
 				htmlExport: live,
 			});
+		});
+
+		it("stores how the reworded failure is shown, so no reader shows its first wording", async () => {
+			mockSchedulerWaitWithClock();
+			const shown = `${RETRIABLE_SERVER_ERROR}\nraw-http-request=/tmp/omp-dumps/rejected-request.json`;
+			const cutOff: MockResponse = {
+				content: [{ type: "thinking", thinking: "partial plan for the edit" }],
+				stopReason: "error",
+				errorMessage: RETRIABLE_SERVER_ERROR,
+				errorDisplayMessage: shown,
+			};
+			const { dir, manager, fullWrites } = await promptWithOneRetry(SHORT_HISTORY, [cutOff, cutOff]);
+
+			const live = shownFailureTexts(messagesOf(manager.getEntries()));
+			expect(live).toEqual([shown, `Retry budget exhausted after 1 retry: ${shown}`]);
+			expect(fullWrites).toBe(0);
+			expect(
+				await readWholeFile(manager, dir, entries => shownFailureTexts(messagesOf(entries)), shownFailureTexts),
+			).toEqual({ resume: live, fork: live, readOnly: live, htmlExport: live });
 		});
 
 		it("masks a secret in the reworded failure before it reaches the store", async () => {

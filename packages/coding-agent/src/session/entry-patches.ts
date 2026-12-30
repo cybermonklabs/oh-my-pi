@@ -4,7 +4,8 @@
  *
  * Some passes change an entry after its line is written: a retry saga marks
  * the attempts it recovered (`retryRecovery`) and rewords the failure that ends
- * it (`errorMessage`), compaction stamps its dead-end `warning` and corrects
+ * it (`errorMessage`, and `errorDisplayMessage` when omp shows it otherwise),
+ * compaction stamps its dead-end `warning` and corrects
  * `tokensAfter`, and snapcompact stores its archive without reasoning
  * (`preserveData`). Files of other builds also hold the failed turn a
  * continuation marked (`continued`) and the placeholders of an elide pass
@@ -115,6 +116,7 @@ function toEntryFields({ warning, tokensAfter, preserveData, content }: EntryFie
 function toMessageFields({
 	retryRecovery,
 	errorMessage,
+	errorDisplayMessage,
 	continued,
 	contextSnapshot,
 	elidedOutputTokens,
@@ -124,6 +126,7 @@ function toMessageFields({
 	const fields: Writable<MessageFieldsPatch> = {};
 	if (retryRecovery !== undefined) fields.retryRecovery = cloneJsonTree(retryRecovery);
 	if (errorMessage !== undefined) fields.errorMessage = errorMessage;
+	if (errorDisplayMessage !== undefined) fields.errorDisplayMessage = errorDisplayMessage;
 	if (continued !== undefined) fields.continued = continued;
 	if (contextSnapshot !== undefined) fields.contextSnapshot = cloneJsonTree(contextSnapshot);
 	if (elidedOutputTokens !== undefined) fields.elidedOutputTokens = elidedOutputTokens;

@@ -255,6 +255,7 @@ export class TtsrCoordinator {
 			const reason = this.#formatAbortReason(matches);
 			ctx.assistantMessage.stopReason = "aborted";
 			ctx.assistantMessage.errorMessage = reason;
+			delete ctx.assistantMessage.errorDisplayMessage;
 			return { block: true, reason };
 		}
 		return undefined;
