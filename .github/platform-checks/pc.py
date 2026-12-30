@@ -708,6 +708,21 @@ def report(results_dir, builds_dir, out_dir):
         md.extend(head_only + plant_lines)
         md.append("")
 
+    # Clippy on the macOS and Windows head trees (clippy.py), when the clippy input names crates:
+    # a platform whose result is not PASS or KNOWN fails the run. A reader that fails is named.
+    if env.get("PC_CLIPPY"):
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("pc_clippy", Path(__file__).resolve().parent / "clippy.py")
+            pc_clippy = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pc_clippy)
+            clippy_md, clippy_ok = pc_clippy.report(builds_dir, out_dir, env)
+        except Exception as e:  # noqa: BLE001 -- any failure of the reader is the run's UNKNOWN, named
+            clippy_md, clippy_ok = ["## Clippy on the macOS and Windows head trees", "",
+                                    f"UNKNOWN: the clippy reader failed: {type(e).__name__}: {e}", ""], False
+        md.extend(clippy_md)
+        ok = ok and clippy_ok
+
     md.append("Run conclusion: " + ("PASS: head" + (" and base" if env.get("PC_BASE") else "") + " passed everywhere"
                                     + (", and every plant was caught." if caught else ".")
                                     if ok else "not PASS (see the verdicts and comparisons above)."))

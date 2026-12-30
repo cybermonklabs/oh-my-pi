@@ -46,6 +46,7 @@ env:
   PC_SKIP_PATH_OPEN: ${{ github.event.inputs.skip_path_open }}
   PC_KEEP_SUCCESS_OUTPUT: ${{ github.event.inputs.keep_success_output }}
   PC_PLANT_TREE: ${{ inputs.plant_tree }}
+  PC_CLIPPY: ${{ github.event.inputs.clippy }}
 
 jobs:
   build:
@@ -97,6 +98,21 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # Clippy on this platform's code (clippy.py), on the head tree before its build: build.sh
+      # applies the plant to the same tree after the head's archive. Its own target directory, out
+      # of the cargo cache. The step fails only when the tree could not be restored after the
+      # control; anything else is the report's UNKNOWN or FAIL, read from $PC/logs/clippy.
+      - name: Clippy (the clippy input's crates, before the build)
+        if: matrix.tree == 'head' && env.PC_CLIPPY != '' && matrix.platform != 'ubuntu'
+        run: |
+          rustup component add clippy --toolchain "$RUSTUP_TOOLCHAIN" > "$PC/logs/clippy-component.log" 2>&1 ||
+            echo "::warning::rustup could not add clippy to $RUSTUP_TOOLCHAIN, so every crate's clippy result reads UNKNOWN"
+          CARGO_TARGET_DIR="$PC/out/clippy-target" $PY .github/platform-checks/clippy.py lint "$PC_PLATFORM" "$PC/tree" "$PC/logs/clippy"
+          git -C "$PC/tree" diff --quiet HEAD || {
+            git -C "$PC/tree" status --short | head -n 20
+            echo "::error::the head tree changed during clippy, so it is not built"
+            exit 1
+          }
       - name: Build and archive
         id: build
         env:
