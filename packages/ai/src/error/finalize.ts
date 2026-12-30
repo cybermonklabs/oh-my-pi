@@ -7,7 +7,7 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
+import { addFlag, classify, classifyMessage, Flag, is, isCyberPolicyRefusal, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -82,6 +82,9 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
 	}
+
+	// Recovery reads the refusal from this text alone, and a provider's own wording can leave its code out.
+	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) message = `${message} (code=cyber_policy)`;
 
 	// A captured status is transport context for the original error. Put it at
 	// the root of the classification cause chain so terminal 4xx policy governs

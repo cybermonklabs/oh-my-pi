@@ -13,6 +13,7 @@
 
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
+- A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 

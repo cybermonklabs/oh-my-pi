@@ -2471,7 +2471,7 @@ describe("AgentSession retry fallback", () => {
 			failure: {
 				stopReason: "error",
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}',
 			},
 			attempts: 1,
 		},

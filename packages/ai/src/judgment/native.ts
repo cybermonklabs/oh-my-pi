@@ -678,7 +678,8 @@ export class NativeJudge implements Judge {
 			const transient =
 				(response.status === 408 || response.status === 429 || response.status >= 500) &&
 				!isGatewayCredentialsExhausted(error);
-			if (!transient || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			// A gateway can relay a content refusal as a 5xx.
+			if (!transient || AIError.isCyberPolicyRefusal(text) || attempt + 1 >= MAX_ATTEMPTS) throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}

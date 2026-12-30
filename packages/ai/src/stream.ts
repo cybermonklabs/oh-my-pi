@@ -798,10 +798,10 @@ function isRetryableUpstreamError(
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
-	// not share it). Explicit account-scoped policy errors such as Codex
-	// `cyber_policy` are likewise rotatable. A denial of only the requested
-	// model (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404,
-	// agy `Unknown model ID`, Gemini per-user quota model refusal) is rotatable
+	// not share it). Explicit account-scoped policy errors are likewise
+	// rotatable. A denial of only the requested model (Codex ChatGPT account,
+	// Cursor plan, Anthropic model-not-found 404, agy `Unknown model ID`,
+	// Gemini per-user quota model refusal) is rotatable
 	// when its provider and requested model match.
 	// Usage-limit phrasing (Codex's
 	// "You have hit your ChatGPT usage limit", Anthropic's "usage_limit_reached",

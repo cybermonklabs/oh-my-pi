@@ -2950,6 +2950,8 @@ class CodexStreamProcessor {
 	}
 
 	async #recoverStreamError(error: unknown): Promise<boolean> {
+		// No replay, reconnect or other transport below may send refused content again.
+		if (AIError.isCyberPolicyRefusal(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&
@@ -4477,6 +4479,7 @@ async function openCodexSseEventStream(
 			maxAttempts: resolveCodexSseMaxAttempts(codexSseMaxAttempts),
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
+			shouldRetryResponse: (_response, bodyText) => !AIError.isCyberPolicyRefusal(bodyText),
 			fetch: fetchAttempt,
 			timeout: false,
 		});
