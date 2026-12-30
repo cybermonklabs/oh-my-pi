@@ -818,6 +818,16 @@ it.skipIf(!RD)(
 			for (const [name, op] of Object.entries(ops)) {
 				for (const command of commands) {
 					const prefix = `rv-m2r3-r6x:${crypto.randomUUID()}:`;
+					const user = `rv3_${crypto.randomUUID().replaceAll("-", "")}`;
+					// Disposed newest first when the case ends, each step whether or not one before it throws: the
+					// limited client, then the user, then every key under the case's prefix. The key step is
+					// registered before the seeding writes the first key, so a failed seed, user or deletion of the
+					// user cannot leave the case's keys on the shared server.
+					await using cleanup = new AsyncDisposableStack();
+					cleanup.defer(async () => {
+						const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
+						if (keys.length > 0) await admin.send("DEL", keys);
+					});
 					const seeding = await RedisSessionStorage.create({ client: admin, prefix });
 					await seeding.writeText(P0, header(A) + turn("a"));
 					await seeding.writeText(`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`, header(sid(0x5)) + turn("sub"));
@@ -825,74 +835,66 @@ it.skipIf(!RD)(
 					await seeding.writeText(P3, TITLE);
 					await seeding.drain();
 					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-					const user = `rv3_${crypto.randomUUID().replaceAll("-", "")}`;
 					const secret = crypto.randomUUID();
+					// Before SETUSER, so a user the server made before its reply failed is deleted too.
+					cleanup.defer(async () => {
+						await admin.send("ACL", ["DELUSER", user]);
+					});
 					await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
 					const url = new URL(RD as string);
 					url.username = user;
 					url.password = secret;
 					const limited = new RedisClient(url.toString());
-					try {
-						const s = await RedisSessionStorage.create({ client: limited, prefix });
-						await s.load({ paths: [P2, P3] });
-						const failed = await op(s).then(
-							() => false,
-							error => {
-								expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
-								return true;
-							},
-						);
-						await s.drain().catch(() => undefined);
-						tally.cases++;
-						if (failed) tally.refused++;
-						const look = await RedisSessionStorage.create({ client: admin, prefix });
-						const files = new Map<string, string | undefined>();
-						for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
-							files.set(
-								key.slice(`${prefix}file:`.length),
-								storage_.storedSessionId((await admin.get(key)) ?? ""),
-							);
+					cleanup.defer(() => limited.close());
+					const s = await RedisSessionStorage.create({ client: limited, prefix });
+					await s.load({ paths: [P2, P3] });
+					const failed = await op(s).then(
+						() => false,
+						error => {
+							expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
+							return true;
+						},
+					);
+					await s.drain().catch(() => undefined);
+					tally.cases++;
+					if (failed) tally.refused++;
+					const look = await RedisSessionStorage.create({ client: admin, prefix });
+					const files = new Map<string, string | undefined>();
+					for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
+						files.set(key.slice(`${prefix}file:`.length), storage_.storedSessionId((await admin.get(key)) ?? ""));
+					}
+					const hash = (await admin.hgetall(`${prefix}ids`)) as Record<string, string>;
+					const order = (await admin.send("ZRANGE", [`${prefix}id:`, "0", "-1"])) as string[];
+					for (const [path, id] of files) {
+						if (id === undefined) continue;
+						if (!((await look.findPathsById(id)) ?? []).some(e => e.path === path)) {
+							tally.missed++;
+							examples.push(`${name} -${command}: id read misses ${path.slice(-12)}`);
 						}
-						const hash = (await admin.hgetall(`${prefix}ids`)) as Record<string, string>;
-						const order = (await admin.send("ZRANGE", [`${prefix}id:`, "0", "-1"])) as string[];
-						for (const [path, id] of files) {
-							if (id === undefined) continue;
-							if (!((await look.findPathsById(id)) ?? []).some(e => e.path === path)) {
-								tally.missed++;
-								examples.push(`${name} -${command}: id read misses ${path.slice(-12)}`);
-							}
-							if (!((await look.findPathsByIdPrefix(id.slice(0, 8))) ?? []).some(e => e.path === path))
-								tally.prefixMissed++;
-						}
-						for (const id of new Set([...Object.values(hash), ...order])) {
-							for (const entry of (await look.findPathsById(id)) ?? []) {
-								if (!files.has(entry.path)) {
-									tally.goneReturned++;
-									examples.push(`${name} -${command}: id read returns gone ${entry.path.slice(-12)}`);
-								} else if (files.get(entry.path) !== id) {
-									tally.staleHints++;
-									examples.push(
-										`${name} -${command}: ${id.slice(-2)} returns ${entry.path.slice(-12)} whose header names ${String(files.get(entry.path)).slice(-2)}`,
-									);
-								}
-							}
-							const members = (
-								(await admin.send("ZRANGE", [`${prefix}id:${id}`, "0", "-1"])) as string[]
-							).sort();
-							const byHash = Object.entries(hash)
-								.filter(([, i]) => i === id)
-								.map(([p]) => p)
-								.sort();
-							if (JSON.stringify(members) !== JSON.stringify(byHash) || !order.includes(id)) {
-								tally.drift++;
-								examples.push(`${name} -${command}: hash and set of ${id.slice(-2)} differ`);
+						if (!((await look.findPathsByIdPrefix(id.slice(0, 8))) ?? []).some(e => e.path === path))
+							tally.prefixMissed++;
+					}
+					for (const id of new Set([...Object.values(hash), ...order])) {
+						for (const entry of (await look.findPathsById(id)) ?? []) {
+							if (!files.has(entry.path)) {
+								tally.goneReturned++;
+								examples.push(`${name} -${command}: id read returns gone ${entry.path.slice(-12)}`);
+							} else if (files.get(entry.path) !== id) {
+								tally.staleHints++;
+								examples.push(
+									`${name} -${command}: ${id.slice(-2)} returns ${entry.path.slice(-12)} whose header names ${String(files.get(entry.path)).slice(-2)}`,
+								);
 							}
 						}
-					} finally {
-						limited.close();
-						await admin.send("ACL", ["DELUSER", user]);
-						const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-						if (keys.length > 0) await admin.send("DEL", keys);
+						const members = ((await admin.send("ZRANGE", [`${prefix}id:${id}`, "0", "-1"])) as string[]).sort();
+						const byHash = Object.entries(hash)
+							.filter(([, i]) => i === id)
+							.map(([p]) => p)
+							.sort();
+						if (JSON.stringify(members) !== JSON.stringify(byHash) || !order.includes(id)) {
+							tally.drift++;
+							examples.push(`${name} -${command}: hash and set of ${id.slice(-2)} differ`);
+						}
 					}
 				}
 			}
