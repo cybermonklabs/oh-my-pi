@@ -1066,11 +1066,12 @@ export interface AsyncJobManagerApi {
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void;
 	/**
-	 * Bind the job registration `ref` names to another conversation of its owner: its row, and each delivery of it
-	 * (a queued retry included, also after its row was evicted). For a conversation that asked for the job's result
-	 * after the job was bound to another one, or to none, and holds the owner's name now (a wake turn's consumed
-	 * parent steer, `task/executor.ts`). An attempt already handed to a sink keeps that sink. False when no row or
-	 * delivery of that registration is left.
+	 * Bind the job registration `ref` names to another conversation of its owner: its row (also one retention
+	 * evicted while its result is held, which a lost report brings back), and each delivery of it (a queued retry
+	 * included, also after its row was evicted). For a conversation that asked for the job's result after the job was
+	 * bound to another one, or to none, and holds the owner's name now (a wake turn's consumed parent steer,
+	 * `task/executor.ts`). An attempt already handed to a sink keeps that sink. False when no row or delivery of that
+	 * registration is left.
 	 */
 	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
@@ -2657,7 +2658,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Bind the registration `ref` names to the owner conversation `binding` names: its row, and each of its
 	 * deliveries, whose own binding each attempt checks (`sinkTakesJob`), a retry after the row's eviction included.
-	 * An attempt already handed to a sink keeps that sink; a retry of it takes the new binding. See
+	 * An attempt already handed to a sink keeps that sink; a retry of it takes the new binding. A row retention
+	 * evicted while its result is still held is bound too: a lost report brings it back ({@link
+	 * #restoreLostReportRow}), bound where its deliveries are, and its notice names that conversation. See
 	 * {@link AsyncJobManagerApi.rebindOwnerConversation}.
 	 */
 	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean {
@@ -2670,6 +2673,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const job = this.#jobs.get(ref.id);
 		if (job && job.registration === ref.registration) {
 			bind(job);
+			bound = true;
+		}
+		const kept = this.#evictedResult(ref.registration)?.row;
+		if (kept && kept !== job && kept.id === ref.id) {
+			bind(kept);
 			bound = true;
 		}
 		for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {

@@ -4878,4 +4878,110 @@ describe("a lost report's notice goes to the owner of the result it promises", (
 			});
 		}, 20_000);
 	}
+	// If this regresses, the notice reads its addressee as the report is lost, not as it is sent: a rebind of the
+	// row to the conversation that holds the owner's name now (a wake turn's consumed parent steer,
+	// `task/executor.ts`) right after the loss leaves the notice naming the conversation the row was bound to before.
+	// The owner is the same; the conversation the notice names is not. A hand-off, the one way the owner itself
+	// changes in that window, cancels the loss's notice (above). A rebind while retention has the row evicted, before
+	// the loss brings it back, binds the row the loss brings back too: the row comes back bound where its
+	// deliveries are, and the notice names that conversation.
+	for (const rebind of ["none", "before the loss", "after the loss"] as const) {
+		it(`names the conversation the row is bound to as the notice is built (rebind ${rebind})`, async () => {
+			const sender = realSession("Sender", "sender");
+			const root = realSession("Root", "root");
+			register("Sender", sender);
+			register("Root", root);
+			for (const recipient of [sender, root]) {
+				vi.spyOn(recipient, "deliverIrcMessage").mockRejectedValue(new Error("the mailbox keeps the notice"));
+			}
+			const manager = new AsyncJobManager({ retentionMs: 60_000 });
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			let senderInstance = "sender";
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async () => {
+						entered.resolve();
+						await release.promise;
+					},
+					{ instanceId: () => senderInstance },
+				),
+			);
+			cleanups.push(manager.registerDeliverySink("Root", () => undefined, { instanceId: () => "root" }));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					ownerConversation: { instanceId: "sender" },
+					agentId: "Child",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const registration = manager.getJob(id)?.registration;
+			if (registration === undefined) throw new Error("the message left no row");
+			const ref = { id, registration };
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(claim.won).toBe(true);
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			const bus = IrcBus.global();
+			const send = bus.send.bind(bus);
+			const notice = Promise.withResolvers<{ to: string; conversation: string | undefined; kept: boolean }>();
+			let sends = 0;
+			vi.spyOn(bus, "send").mockImplementation(async (message, signal, onKept) => {
+				if (!message.body.includes(`Job ${id} keeps its result`)) return await send(message, signal, onKept);
+				sends++;
+				const receipt = await send(message, signal, onKept);
+				notice.resolve({
+					to: message.to,
+					conversation: /for your conversation instance (\S+) was lost/.exec(message.body)?.[1],
+					kept: receipt.kept === true,
+				});
+				return receipt;
+			});
+			// Another conversation of the owner's name holds it now, and takes the job.
+			const rebound: boolean[] = [];
+			const rebindNow = (): void => {
+				senderInstance = "sender-2";
+				rebound.push(
+					manager.rebindOwnerConversation(ref, {
+						ownerInstanceId: "sender-2",
+						ownerConversation: { instanceId: "sender-2" },
+					}),
+				);
+			};
+			if (rebind === "before the loss") rebindNow();
+			// The report is lost: its sender gives it up.
+			manager.settleResultClaim(ref, false);
+			if (rebind === "after the loss") rebindNow();
+			const bound = rebind === "none" ? "sender" : "sender-2";
+			const row = manager.getJob(id);
+			expect({
+				sends,
+				rebound,
+				owner: row?.ownerId,
+				instance: row?.ownerInstanceId,
+				conversation: row?.ownerConversation?.instanceId,
+			}).toEqual({
+				sends: 0,
+				rebound: rebind === "none" ? [] : [true],
+				owner: "Sender",
+				instance: bound,
+				conversation: bound,
+			});
+			const told = await Promise.race([notice.promise, Bun.sleep(3_000).then(() => undefined)]);
+			expect(told).toEqual({ to: "Sender", conversation: bound, kept: true });
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+		}, 15_000);
+	}
 });
