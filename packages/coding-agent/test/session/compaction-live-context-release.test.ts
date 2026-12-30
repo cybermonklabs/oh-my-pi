@@ -33,13 +33,15 @@
  * made for the one request. They are read apart from the holders above, by identity, because a holder that
  * keeps one after its request may discard the body first, leaving the message itself as all there is to see.
  * A body copied out of its string, as bytes or as pieces, is held in no message either. Each body carries its
- * mark every 512 characters, and each reading reads every string and every byte store of the heap for those
- * marks, however it was made and whatever view wrote it: a piece of a body of 523 characters or more holds a
- * whole mark. The probe holds a string and a buffer of its own with part of the first prompt in each, which
- * every reading must name, and a reading that could not read a string or a store says so: either is no
- * release. Each form a program can hold the first prompt in is planted in a probe run of its own, and its
- * readings must name the first prompt; the forms the readings cannot see (a `Blob`'s bytes, and a piece too
- * short to hold a whole mark) have a run each that shows they are not seen.
+ * mark every 512 characters, and each reading reads every string (across each join of a rope), every property
+ * name an object's shape or property table keeps and every byte store of the heap for those marks, however it
+ * was made and whatever view wrote it: a piece of a body of 523 characters or more holds a whole mark. The probe
+ * holds a string and a buffer of its own with part of the first prompt in each, which every reading must name,
+ * and a reading that could not read a cell says so: either is no release. Each form a program can hold the
+ * first prompt in is planted in a probe run of its own, and its readings must name the first prompt; the forms
+ * the readings cannot see (a `Blob`'s bytes, a piece too short to hold a whole mark, and a function's source
+ * text) have a run each that shows they are not seen. A reading in this process, with the JIT on, shows that
+ * cells that die while it reads are not reported unread.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
@@ -47,6 +49,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { layout, readHeapBytes } from "../helpers/heap-bytes";
 
 const probePath = path.join(import.meta.dir, "../fixtures/compaction-live-context-release-probe.ts");
 
@@ -307,8 +310,9 @@ type PlantForm = "store" | "string" | "limit";
 /**
  * Each form a program can hold the first prompt in, planted in a probe run of its own
  * (compaction-live-context-release-plants.ts), and the reading that must see it: the stores' for bytes, the
- * strings' for characters. A limit is a form no reading sees, which the probe names: a `Blob`'s bytes, held
- * by no string or store cell, and a copy of part of a body too short to hold a whole mark. A plant is checked
+ * strings' for characters (a rope's joins and property names among them). A limit is a form no reading sees,
+ * which the probe names: a `Blob`'s bytes, held by no string or store cell, a copy of part of a body too short
+ * to hold a whole mark, and a function's source text, which the heap snapshot does not show. A plant is checked
  * by the reading of its own form, so a plant that kept the prompt's string by mistake does not pass as one
  * that holds its bytes.
  */
@@ -326,13 +330,19 @@ const PLANTS: Array<{ plant: string; form: PlantForm }> = [
 		"split",
 		"native",
 		"utf16",
+		"utf16be",
 		"grown",
 		"tracking",
 		"window",
+		"u8prop",
 	].map(plant => ({ plant, form: "store" as const })),
-	...["ctl-strwhole", "strchunk", "shared", "piece"].map(plant => ({ plant, form: "string" as const })),
+	...["ctl-strwhole", "strchunk", "shared", "piece", "rope", "atomkey", "dictkey"].map(plant => ({
+		plant,
+		form: "string" as const,
+	})),
 	{ plant: "blob", form: "limit" },
 	{ plant: "sub-floor", form: "limit" },
+	{ plant: "fnsrc", form: "limit" },
 ];
 /** Probe runs with a plant at once: each holds a session and reads its whole heap. */
 const PLANT_RUNS_AT_ONCE = 2;
@@ -399,11 +409,13 @@ function namingFirstPrompt(json: Record<string, unknown>, lists: readonly string
 }
 
 // If this regresses, a release reading reads as clean while a finished turn's prompt is still held, in a form
-// it cannot see: a view of another kind, a buffer made natively or during a module load or resized, pieces
-// shorter than a size it reads, a substring that keeps the whole prompt alive. Each plant holds the first
+// it cannot see: a view of another kind or with a named property, a buffer made natively or during a module
+// load or resized, pieces shorter than a size it reads, a substring that keeps the whole prompt alive, a mark
+// across a rope's join, UTF-16 with its high byte first, an object's property key. Each plant holds the first
 // prompt from the moment it is made to the end of the run, and the probe checks after its last reading that
-// it still did: both readings of the plant's form must name it. A limit is a form the probe names as one it
-// cannot see: its run shows no reading sees it, while the plant held the prompt to the end.
+// it still did: both readings of the plant's form must name it, and both must have read every cell. A limit is a
+// form the probe names as one it cannot see: its run shows no reading sees it, while the plant held the prompt
+// to the end.
 it.each(PLANTS)(
 	"names the first prompt at both readings while a plant holds it, or names the plant a limit (plant: $plant)",
 	async ({ plant, form }) => {
@@ -414,6 +426,72 @@ it.each(PLANTS)(
 			if (form === "limit") expect(namingFirstPrompt(json, [...lists.store, ...lists.string]), output).toEqual([]);
 			else expect(namingFirstPrompt(json, lists[form]), output).not.toEqual([]);
 		}
+		// A reading that could not read a cell, or the reader's own rope, shape name or property table key, read
+		// nothing there as released.
+		expect([json.unreadAtCompaction, json.unreadAfterNextRequest], output).toEqual([[], []]);
 	},
 	600_000,
 );
+
+/** Strings each round of the reading below makes, each with a mark of its own kind. */
+const DYING_STRINGS = 20_000;
+/** Rounds of each arm of the reading below. */
+const DYING_ROUNDS = 5;
+const DYING_MARK = Buffer.from(["[", "[", "DYING", "]", "]"].join(""), "latin1");
+
+/**
+ * One reading of the heap, in this process (the JIT on), over {@link DYING_STRINGS} strings made just before
+ * it: held to its end, or let go at the first string's characters it reads, with the collector run and as many
+ * strings again made then, which take the cells the collector freed.
+ */
+function dyingReading(arm: "held" | "dying"): { unread: string[]; marked: number; died: number } {
+	const holder: { strings?: string[] } = {};
+	const make = (): void => {
+		const strings: string[] = [];
+		for (let index = 0; index < DYING_STRINGS; index++) {
+			strings.push(
+				Buffer.from(`${DYING_MARK} ${index} ${"z".repeat(40 + (index % 50))}`, "latin1").toString("latin1"),
+			);
+		}
+		holder.strings = strings;
+	};
+	make();
+	const made: string[] = [];
+	const reading = readHeapBytes((bytes, length, encoding) => {
+		if (arm === "dying" && holder.strings) {
+			holder.strings = undefined;
+			Bun.gc(true);
+			Bun.gc(true);
+			for (let index = 0; index < 2 * DYING_STRINGS; index++) {
+				made.push(Buffer.from(`made ${index}`, "latin1").toString("latin1"));
+			}
+		}
+		return encoding === "latin1" && bytes.subarray(0, length).includes(DYING_MARK) ? ["DYING"] : [];
+	});
+	return {
+		unread: reading.unread,
+		marked: reading.strings.filter(hit => hit.found.includes("DYING")).length,
+		died: reading.died,
+	};
+}
+
+// If this regresses, a reading with the JIT on reports cells it could not read (a false red) when cells the
+// snapshot listed die before the reading reaches them: the reading allocates, the collector runs and frees
+// them, and a freed cell's fields hold what the collector wrote there. In the held arm the reading names every
+// string it made, the same cells the dying arm lets die; in the dying arm cells die while it reads, and none
+// may be reported unread.
+it("reads the heap while cells the snapshot listed die, and reports none of them unread", () => {
+	expect(layout).not.toBeTypeOf("string");
+	const rounds: Array<{ round: number; arm: string; unread: string[]; marked?: boolean; died?: boolean }> = [];
+	for (let round = 0; round < DYING_ROUNDS; round++) {
+		const held = dyingReading("held");
+		rounds.push({ round, arm: "held", unread: held.unread, marked: held.marked >= DYING_STRINGS });
+		const dying = dyingReading("dying");
+		rounds.push({ round, arm: "dying", unread: dying.unread, died: dying.died > 0 });
+	}
+	expect(rounds).toEqual(
+		rounds.map(({ round, arm }) =>
+			arm === "held" ? { round, arm, unread: [], marked: true } : { round, arm, unread: [], died: true },
+		),
+	);
+}, 600_000);

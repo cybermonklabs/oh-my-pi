@@ -1051,6 +1051,63 @@ describe("cold entry store", () => {
 		}
 	});
 
+	// If this regresses, a warning's sink that appends to a store while that store's write fails (a sink that
+	// keeps the warnings as session entries) gets its record indexed over the failed batch: the later cold entry
+	// reads as the earlier one, with no error; or the sink's record stays as bytes past the pass that made it.
+	// The control is the same sink appending to another store.
+	for (const target of ["same", "other"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`keeps a record a warning's sink appends during a failed write out of the failed batch, and writes it when its pass ends (sink appends to the ${target} store)`,
+			async () => {
+				using tmp = TempDir.createSync("@omp-cold-reenter-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const blobs = new BlobStore(tmp.join("blobs"));
+				const failing = ColdEntryStore.open(blobs);
+				const other = ColdEntryStore.open(blobs);
+				const appendTo = target === "same" ? failing : other;
+				const one = Buffer.from(JSON.stringify({ type: "custom", id: "one" }));
+				const two = Buffer.from(JSON.stringify({ type: "custom", id: "two" }));
+				const realWrite = fs.writeSync;
+				let refused = 0;
+				vi.spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof fs.writeSync>) => {
+					if (Buffer.isBuffer(args[1]) && args[1].equals(one)) {
+						refused++;
+						throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					}
+					return Reflect.apply(realWrite, fs, args);
+				}) as typeof fs.writeSync);
+				const compress = vi.spyOn(Bun, "zstdCompressSync");
+				let appended: ColdRecord | undefined;
+				const dropSink = logger.registerLogSink(event => {
+					if (event.message.includes("writing their store failed")) appended = appendTo.append(two);
+				});
+				try {
+					const first = failing.append(one);
+					await Bun.sleep(0);
+					if (!appended) throw new Error("The warning's sink appended no record");
+					expect({
+						refused,
+						inMemory: [failing.inMemory, other.inMemory],
+						offsets: [first.offset, appended.offset],
+						// The later record first: a lost earlier record cannot hide a wrong later one.
+						read: [appendTo.parse(appended, false).id, failing.parse(first, false).id],
+						blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+					}).toEqual({
+						refused: 1,
+						inMemory: [true, false],
+						offsets: [0, target === "same" ? one.length : 0],
+						read: ["two", "one"],
+						blocks: target === "same" ? [one.length, two.length] : [one.length],
+					});
+				} finally {
+					dropSink();
+					failing.close();
+					other.close();
+				}
+			},
+		);
+	}
+
 	describe("full rewrites of entries with images", () => {
 		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 		let agentDir: TempDir;

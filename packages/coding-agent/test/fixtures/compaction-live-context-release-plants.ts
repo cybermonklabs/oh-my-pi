@@ -3,9 +3,9 @@
  * program can hold, from the moment that prompt is made to the end of the run, so a release reading of a run
  * with a plant must name the first prompt, or name the form as one it cannot see. The probe takes a plant's
  * name as its second argument and calls {@link preparePlant} before its first turn, {@link plant} as it makes
- * the first prompt and {@link verifyPlant} after its last reading, which throws unless the plant still held
- * that prompt then. A plant holds nothing else of the prompt: the release test runs each in a probe of its
- * own, so no form stands in for another.
+ * the first prompt, {@link beforePlantReading} just before each reading and {@link verifyPlant} after its last
+ * reading, which throws unless the plant still held that prompt then. A plant holds nothing else of the
+ * prompt: the release test runs each in a probe of its own, so no form stands in for another.
  */
 
 /** Made as this module loads: a buffer a program makes before anything it imports could watch it. */
@@ -15,6 +15,8 @@ const moduleLoadSlot = new DataView(new ArrayBuffer(60_048));
 interface Held {
 	/** The first characters of what the plant holds, read back from the form it holds them in. */
 	readBack(): Promise<string>;
+	/** Makes the form anew just before a reading, for a form that reading something can change. */
+	beforeReading?(): void;
 }
 
 type Prepared = (text: string) => Held;
@@ -161,8 +163,59 @@ const PLANTS: Record<string, () => Prepared | Promise<Prepared>> = {
 		const copy = flatCopy(text, 1_000, 1_600);
 		return { readBack: async () => copy.slice(24, 36) };
 	},
+	// The prompt's mark across the join of two strings, neither of which holds a whole mark: a rope, joined just
+	// before each reading, as anything that reads a rope's characters makes it one flat string.
+	rope: () => text => {
+		const left = flatCopy(text, 192, 518);
+		const right = flatCopy(text, 518, 832);
+		let joined = "";
+		return {
+			beforeReading: () => {
+				joined = left + right;
+			},
+			readBack: async () => joined,
+		};
+	},
+	// 523 characters of the prompt from its second as UTF-16 code units, the high byte first: its only whole
+	// mark ends at the store's last byte.
+	utf16be: () => text => {
+		const view = new DataView(new ArrayBuffer(2 * 523));
+		for (let at = 0; at < 523; at++) view.setUint16(at * 2, text.charCodeAt(at + 1), false);
+		return {
+			readBack: async () => {
+				let read = "";
+				for (let at = 0; at < 523; at++) read += String.fromCharCode(view.getUint16(at * 2, false));
+				return read;
+			},
+		};
+	},
+	// A typed array given a named property, which gives it storage for properties and no buffer object: it
+	// holds its elements itself.
+	u8prop: () => text => {
+		const bytes = Object.assign(new Uint8Array(60_176), { tag: { kept: true } });
+		for (let at = 0; at < bytes.length && at < text.length; at++) bytes[at] = text.charCodeAt(at);
+		return { readBack: async () => String.fromCharCode(...bytes.slice(0, 32)) };
+	},
+	// The prompt as an object's property key: its shape names the key, and no string cell need hold it once the
+	// string the key was made from is gone.
+	atomkey: () => text => {
+		const holder: Record<string, number> = {};
+		holder[flatCopy(text)] = 1;
+		return { readBack: async () => Object.keys(holder)[0]!.slice(0, 32) };
+	},
+	// The prompt as a key of a dictionary, an object many keys were deleted from: its property table holds the
+	// key.
+	dictkey: () => text => {
+		const holder: Record<string, number> = {};
+		holder[flatCopy(text)] = 1;
+		const others = Array.from({ length: 70 }, (_, index) => `other ${index}`);
+		for (const key of others) holder[key] = 1;
+		for (const key of others) delete holder[key];
+		return { readBack: async () => Object.keys(holder)[0]!.slice(0, 32) };
+	},
 	// Limits, which a reading is expected not to see: a `Blob`'s bytes, which no string or store cell
-	// holds, and a copy of 400 characters that holds no whole mark.
+	// holds, a copy of 400 characters that holds no whole mark, and a function's source text, which the
+	// engine's source provider keeps and the heap snapshot does not show.
 	blob: () => text => {
 		const blob = new Blob([text]);
 		return { readBack: async () => (await blob.text()).slice(0, 32) };
@@ -171,6 +224,16 @@ const PLANTS: Record<string, () => Prepared | Promise<Prepared>> = {
 		const copy = flatCopy(text, 1_037, 1_437);
 		return { readBack: async () => copy };
 	},
+	fnsrc: () => text => {
+		const made = new Function(`/*${flatCopy(text)}*/ return 1;`);
+		return {
+			readBack: async () => {
+				const source = made.toString();
+				const at = source.indexOf("/*") + 2;
+				return source.slice(at, at + 32);
+			},
+		};
+	},
 };
 
 /** What each plant reads back once its readings are over: the first prompt's mark, else the bytes it holds. */
@@ -178,6 +241,8 @@ const READ_BACK: Record<string, (held: string) => boolean> = {
 	piece: held => held === promptMark(),
 	shared: held => held.length === 200 && !held.includes("[") && /^[0-9a-f]+$/.test(held),
 	"sub-floor": held => held.length === 400 && !held.includes("[") && /^[0-9a-f]+$/.test(held),
+	rope: held => held.length === 640 && held.indexOf(promptMark()) === 320,
+	utf16be: held => held.length === 523 && held.indexOf(promptMark()) === 511 && held.endsWith(promptMark()),
 };
 
 let prepared: Prepared | undefined;
@@ -199,6 +264,11 @@ export async function preparePlant(name: string | undefined): Promise<void> {
 /** Has the plant hold the first prompt, `text`. */
 export function plant(text: string): void {
 	if (prepared) held = prepared(text);
+}
+
+/** Has the plant make its form anew, just before a reading. */
+export function beforePlantReading(): void {
+	held?.beforeReading?.();
 }
 
 /** `name` verified after the readings, or `undefined` without a plant; throws if the plant lost the prompt. */

@@ -369,10 +369,14 @@ export class ColdEntryStore {
 	/**
 	 * Write the records each store gathered in the pass that just ended, so their bytes, which hold the entries
 	 * as they were, do not stay in memory until a later pass fills the batch. One callback for every store, and
-	 * no store in it: a store nothing else refers to stays collectable, and its file closes with it.
+	 * no store in it: a store nothing else refers to stays collectable, and its file closes with it. The set is
+	 * emptied before any store is written: a record appended while this runs (by a sink of the warnings below)
+	 * is gathered in a pass of its own, and the callback that pass queues writes it when it ends.
 	 */
 	static readonly #flushPass = (): void => {
-		for (const store of ColdEntryStore.#gatheredInPass) {
+		const stores = [...ColdEntryStore.#gatheredInPass];
+		ColdEntryStore.#gatheredInPass.clear();
+		for (const store of stores) {
 			if (store.#closed) continue;
 			try {
 				store.#flush();
@@ -383,7 +387,6 @@ export class ColdEntryStore {
 				});
 			}
 		}
-		ColdEntryStore.#gatheredInPass.clear();
 	};
 
 	/** Whether `record` of this store holds exactly `data`, so an entry that goes cold unchanged can take it back. */
@@ -398,37 +401,54 @@ export class ColdEntryStore {
 	 * no write again, so a full disk costs one attempt; the file keeps serving
 	 * the records it holds. The records leave the gathered ones only once they
 	 * are written or compressed, so a compression that throws loses none.
+	 *
+	 * The batch is the records gathered when this starts, fixed then by count,
+	 * bytes and first offset, and only those leave the gathered ones: a record
+	 * appended while this runs follows the batch. The failed write's warning,
+	 * whose sinks run synchronously and may append to this store, is logged
+	 * only once the batch is in its block, or still gathered when the
+	 * compression threw.
 	 */
 	#flush(): void {
 		if (this.#pendingBytes === 0) return;
-		const data = this.#pending.length === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, this.#pendingBytes);
+		const count = this.#pending.length;
+		const bytes = this.#pendingBytes;
+		const start = this.#bytes - bytes;
+		const data = count === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, bytes);
+		let failedWrite: { error: unknown } | undefined;
 		if (this.#file && !this.#inMemory) {
 			const fd = this.#file.fd;
 			try {
 				let done = 0;
-				while (done < data.length) {
-					done += fs.writeSync(fd, data, done, data.length - done, this.#written + done);
+				while (done < bytes) {
+					done += fs.writeSync(fd, data, done, bytes - done, this.#written + done);
 				}
-				this.#written += data.length;
-				this.#pending = [];
-				this.#pendingBytes = 0;
+				this.#written += bytes;
+				this.#pending.splice(0, count);
+				this.#pendingBytes -= bytes;
 				return;
 			} catch (error) {
 				this.#inMemory = true;
+				failedWrite = { error };
+			}
+		}
+		try {
+			const block: CompressedBlock = {
+				start,
+				end: start + bytes,
+				data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
+			};
+			this.#pending.splice(0, count);
+			this.#pendingBytes -= bytes;
+			this.#blocks.push(block);
+		} finally {
+			if (failedWrite) {
+				const { error } = failedWrite;
 				logger.warn("Older session entries are kept compressed in memory: writing their store failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
 		}
-		const start = this.#bytes - data.length;
-		const block: CompressedBlock = {
-			start,
-			end: this.#bytes,
-			data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
-		};
-		this.#pending = [];
-		this.#pendingBytes = 0;
-		this.#blocks.push(block);
 	}
 
 	#read(record: ColdRecord): Buffer {

@@ -21,7 +21,8 @@
  * tokenizer still had an estimate for them.
  *
  * Each body carries its mark at the start of every {@link MARK_INTERVAL} characters, and each reading reads
- * the characters of every string and the bytes of every byte store in the heap for those marks
+ * the characters of every string (across each join of a rope), every property name an object's shape or
+ * property table keeps and the bytes of every byte store in the heap for those marks
  * (test/helpers/heap-bytes.ts): a piece of a body as long as an interval and a mark holds a whole mark
  * wherever it was cut, whatever form a program holds it in and whatever made or wrote that form. A reading
  * names each string or store that holds a mark of a message before the cut, and what it could not read; the
@@ -30,9 +31,10 @@
  * identity of that copy, as a holder of one may discard the body and keep the message.
  *
  * With a plant's name as its second argument (compaction-live-context-release-plants.ts), the probe has the
- * plant hold the first prompt in one form from the moment that prompt is made, and checks after the last
- * reading that the plant still held it: a reading that names no form of it read that form as released. The
- * parent runs this with the JIT off and HOME and PI_CODING_AGENT_DIR under a temp dir.
+ * plant hold the first prompt in one form from the moment that prompt is made (making it anew just before
+ * each reading, for a form something else could change), and checks after the last reading that the plant
+ * still held it: a reading that names no form of it read that form as released. The parent runs this with
+ * the JIT off and HOME and PI_CODING_AGENT_DIR under a temp dir.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -60,7 +62,7 @@ import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type Encoding, type HeapHit, layout, readHeapBytes } from "../helpers/heap-bytes";
-import { plant, preparePlant, verifyPlant } from "./compaction-live-context-release-plants";
+import { beforePlantReading, plant, preparePlant, verifyPlant } from "./compaction-live-context-release-plants";
 
 const [root, plantName] = process.argv.slice(2);
 if (!root) throw new Error("usage: compaction-live-context-release-probe.ts <root> [plant]");
@@ -119,6 +121,7 @@ function body(kind: string, turn: number): string {
 
 const OPEN = Buffer.from("[[", "latin1");
 const OPEN_WIDE = Buffer.from("[\0[\0", "latin1");
+const OPEN_BIG_ENDIAN = Buffer.from("\0[\0[", "latin1");
 
 /** Whether `code` is a character of a mark's name: a capital, a digit or `-`. */
 function isNameCode(code: number): boolean {
@@ -127,27 +130,34 @@ function isNameCode(code: number): boolean {
 
 /**
  * The name of each mark in the first `length` bytes of `bytes`, written one byte a character or two (UTF-16),
- * as `encoding` says: a store of bytes is read both ways.
+ * as `encoding` says: a store of bytes is read one byte a character and as UTF-16 in either byte order. A
+ * mark written any other way (compressed, base64, UTF-32) is not found.
  */
 function* marksIn(bytes: Buffer, length: number, encoding: Encoding): Iterable<string> {
 	const run = bytes.subarray(0, length);
-	const widths = encoding === "latin1" ? [1] : encoding === "utf16" ? [2] : [1, 2];
-	for (const width of widths) {
-		const open = width === 1 ? OPEN : OPEN_WIDE;
+	// Each form: how a mark opens, the bytes of a character, and which of them holds its code.
+	const forms: Array<[open: Buffer, width: number, lead: number]> =
+		encoding === "latin1"
+			? [[OPEN, 1, 0]]
+			: encoding === "utf16"
+				? [[OPEN_WIDE, 2, 0]]
+				: [
+						[OPEN, 1, 0],
+						[OPEN_WIDE, 2, 0],
+						[OPEN_BIG_ENDIAN, 2, 1],
+					];
+	for (const [open, width, lead] of forms) {
+		const code = (at: number): number => (at + width <= length ? run[at + lead]! : -1);
+		const narrow = (at: number): boolean => width === 1 || run[at + 1 - lead] === 0;
 		for (let at = run.indexOf(open); at >= 0; at = run.indexOf(open, at + 1)) {
 			let name = "";
 			let end = at + open.length;
-			while (
-				end + width <= length &&
-				name.length < 24 &&
-				isNameCode(run[end]!) &&
-				(width === 1 || run[end + 1] === 0)
-			) {
-				name += String.fromCharCode(run[end]!);
+			while (name.length < 24 && isNameCode(code(end)) && narrow(end)) {
+				name += String.fromCharCode(code(end));
 				end += width;
 			}
-			const closes = run[end] === 0x5d && run[end + width] === 0x5d;
-			if (name && closes && (width === 1 || (run[end + 1] === 0 && run[end + 3] === 0))) yield name;
+			const closes = code(end) === 0x5d && narrow(end) && code(end + width) === 0x5d && narrow(end + width);
+			if (name && closes) yield name;
 		}
 	}
 }
@@ -540,6 +550,7 @@ interface ByteReading {
 }
 
 function readBytes(markers: ReadonlySet<string>): ByteReading {
+	beforePlantReading();
 	const reading = readHeapBytes(marksIn);
 	const named = (hits: readonly HeapHit[], witness: boolean): string[] =>
 		hits
