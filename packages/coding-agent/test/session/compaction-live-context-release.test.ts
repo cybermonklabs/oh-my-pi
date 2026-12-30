@@ -34,7 +34,19 @@
  * apart from the holders above, by identity, because a holder that keeps one after its request may discard the
  * body first, leaving the message itself as all there is to see. So each is followed whether or not it carries
  * a body's marker, and judged by the turn it belongs to: the warm-up turn and its answer carry none. Both copies
- * are followed: the one `stream` hands the provider route, and the one the mock projects from it and reads.
+ * are followed: the one `stream` hands the provider route, and the one the mock projects from it and reads. They
+ * are followed for every request before the compaction, from the warm-up's on, not only for the last: a holder may
+ * keep a copy of an earlier request.
+ *
+ * The mock provider keeps nothing between requests, so the probe does not cover what a real provider keeps.
+ * Some keep the wire form of the last request, for the next request on that session to extend or diff
+ * against: the Anthropic message-thread anchor (with message threads on), openai-codex `lastRequest`, the
+ * openai-responses chain's `lastParams`, the Responses session transport's `#lastRequest`, and a paused GitLab
+ * Duo workflow's `startPayload`. Each keeps that request's text until the next request on that session
+ * replaces or clears it, or the session closes. A request with per-call context messages goes without a
+ * thread, so the Anthropic anchor stays until the next request that has one. Cursor keeps a conversation's
+ * serialized turns in a blob store that no request prunes, a compaction included, until the conversation
+ * leaves its cache of 128 conversations or its id is rotated.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.

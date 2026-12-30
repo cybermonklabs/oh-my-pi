@@ -255,16 +255,17 @@ interface Observed {
 
 const observed: Observed[] = [];
 /**
- * The objects of the last request no holder of the session keeps: each message built new from its role's
- * provider fields that every message reaches an api as (`toProviderContext`), its content array and its blocks,
- * and the fragments a turn with a tool call reaches it as (`convertToLlm`). The route gets one such copy
- * (`sent`, from `stream` or `streamSimple`) and the mock reads a second it projects from that one; both are
- * followed. Each is made for the one request, so none is held when the request is over and none is a value the
- * precondition reads; a holder that keeps one past the cut keeps that message itself, with or without the body
- * it was sent with, which the readings of {@link copiesHeld} find by identity. Each is followed whether or not it
- * carries a marker: a message with no body (the warm-up turn and its answer) and one whose body a holder removed
- * are still that turn's, so each copy is named by its marker when it has one and by its provider turn
- * otherwise, and a reading judges it by its turn.
+ * The objects of each request before the compaction, from the warm-up's on, that no holder of the session keeps:
+ * each message built new from its role's provider fields that every message reaches an api as
+ * (`toProviderContext`), its content array and its blocks, and the fragments a turn with a tool call reaches it as
+ * (`convertToLlm`). The route gets one such copy (`sent`, from `stream` or `streamSimple`) and the mock reads a
+ * second it projects from that one; both are followed, for every request and not only the last, as a holder may
+ * keep an earlier request's copy. Each is made for the one request, so none is held when the request is over and
+ * none is a value the precondition reads; a holder that keeps one past the cut keeps that message itself, with or
+ * without the body it was sent with, which the readings of {@link copiesHeld} find by identity. Each is followed
+ * whether or not it carries a marker: a message with no body (the warm-up turn and its answer) and one whose body
+ * a holder removed are still that turn's, so each copy is named by its marker when it has one and by its provider
+ * turn otherwise, and a reading judges it by its turn.
  */
 const requestCopies: RequestCopy[] = [];
 
@@ -474,9 +475,7 @@ function observeLiveContext(): void {
 	}
 	const lastCall = mock.calls.at(-1);
 	const lastRequest = lastCall?.context.messages ?? [];
-	const lastRequestOfTurns = providerTurnsOf(lastRequest);
-	lastRequestTurns = lastRequestOfTurns.map(({ turn }) => turn);
-	const turnOf = new Map<object, ProviderTurn>(lastRequestOfTurns.map(({ message, turn }) => [message, turn]));
+	lastRequestTurns = providerTurnsOf(lastRequest).map(({ turn }) => turn);
 	// Once its request is done, only the injector keeps this copy: the request had a copy of it of its own.
 	const injected = injectorFirstTurn?.deref();
 	if (injected && !entryMessages.has(injected)) {
@@ -489,18 +488,29 @@ function observeLiveContext(): void {
 	// its own (`convertToLlm`); both are made for the one request and kept by nothing once it is over. What such a
 	// copy keeps alive while it lives is the body it shares, which the `body` holder observes; the copy itself is
 	// observed apart, with or without a marker, as a holder of it past the cut keeps that message whether or not it
-	// still has the body.
-	for (const fragment of lastRequest) {
-		if (entryMessages.has(fragment)) continue;
-		if (sessionHeld.has(fragment)) observe("last request message", fragment);
-		else observeRequestCopy(requestCopies, fragment, turnOf.get(fragment), false);
-	}
-	// The copies the route got for the same request (`sent`), followed as it was made, are read as the mock's are.
-	for (const copy of (lastCall && sentCopiesOf.get(lastCall.context)) ?? []) {
-		const message = copy.message ? copy.ref.deref() : undefined;
-		if (message && entryMessages.has(message)) continue;
-		if (message && sessionHeld.has(message)) observe("last request message", message, copy.marker);
-		else requestCopies.push(copy);
+	// still has the body. Every request the mock recorded before the compaction is read, the warm-up's first: each
+	// built copies of its own, and a holder may keep one of an earlier request as well as one of the last. A value
+	// the session keeps is observed once, as the last request has it.
+	for (const call of mock.calls) {
+		const last = call === lastCall;
+		const request = call.context.messages;
+		const turnOf = new Map<object, ProviderTurn>(
+			providerTurnsOf(request).map(({ message, turn }) => [message, turn]),
+		);
+		for (const fragment of request) {
+			if (entryMessages.has(fragment)) continue;
+			if (sessionHeld.has(fragment)) {
+				if (last) observe("last request message", fragment);
+			} else observeRequestCopy(requestCopies, fragment, turnOf.get(fragment), false);
+		}
+		// The copies the route got for the same request (`sent`), followed as it was made, are read as the mock's are.
+		for (const copy of sentCopiesOf.get(call.context) ?? []) {
+			const message = copy.message ? copy.ref.deref() : undefined;
+			if (message && entryMessages.has(message)) continue;
+			if (message && sessionHeld.has(message)) {
+				if (last) observe("last request message", message, copy.marker);
+			} else requestCopies.push(copy);
+		}
 	}
 	// The mock's own record of the requests is the probe's, not the session's.
 	mock.reset();
@@ -512,9 +522,9 @@ function isCutCopy(copy: RequestCopy, markers: ReadonlySet<string>, turns: Reado
 }
 
 /**
- * The label of each object of the last request, built for it alone, of a message before the cut that something
- * still keeps: by its identity, so a holder that keeps the message and discards its body is one of these and holds
- * no body, and a message that never carried a marker is read as one that did.
+ * The label of each object of a request before the compaction, built for it alone, of a message before the cut
+ * that something still keeps: by its identity, so a holder that keeps the message and discards its body is one of
+ * these and holds no body, and a message that never carried a marker is read as one that did.
  */
 function copiesHeld(markers: ReadonlySet<string>, turns: ReadonlySet<string>): string[] {
 	const held = requestCopies.filter(copy => isCutCopy(copy, markers, turns) && copy.ref.deref() !== undefined);
