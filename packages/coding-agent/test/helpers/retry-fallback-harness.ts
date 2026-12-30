@@ -294,13 +294,14 @@ export function lastAssistant(session: AgentSession): AssistantMessage {
 	return last;
 }
 
-/** One pooled account entry of a usage-health report. */
+/** One pooled account entry of a usage-health report; a depleted one has spent its usage unless `extra` says what else holds it. */
 export function account(
 	credentialId: number,
 	state: ModelUsageHealth["state"],
-	extra: { remainingFraction?: number; selected?: true; resetsAt?: number } = {},
+	extra: Partial<Omit<ModelUsageHealth["accounts"][number], "credentialId" | "credentialType" | "state">> = {},
 ): ModelUsageHealth["accounts"][number] {
-	return { credentialId, credentialType: "oauth", state, ...extra };
+	const depletion = state === "depleted" ? { depletedBy: "usage" as const } : {};
+	return { credentialId, credentialType: "oauth", state, ...depletion, ...extra };
 }
 
 export type SessionOptions = Omit<AgentSessionConfig, "sessionManager" | "modelRegistry"> &

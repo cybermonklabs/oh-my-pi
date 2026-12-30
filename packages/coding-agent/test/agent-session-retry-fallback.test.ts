@@ -67,7 +67,11 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	parseModelPattern,
+	formatModelStringWithRouting,
+	resolveCliModel,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import {
 	type ServingModel,
 	validateRetryFallbackChains,
@@ -860,6 +864,95 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Work after the primary logs back in");
 		expect(requested).toEqual([GPT4O, SONNET]);
 		expect(session.model?.provider).toBe("anthropic");
+	});
+
+	describe.each([
+		{
+			refusal: "an account pool none of whose accounts can serve",
+			message: "is restricted to its OAuth account pool",
+			refuse: (session: AgentSession) => {
+				h.authStorage.sessions.restrict("anthropic", session.sessionId, ["email:spent@example.test|org:spent"]);
+			},
+		},
+		{
+			refusal: "a login whose refresh fails",
+			message: "OAuth token refresh failed for provider anthropic: ETIMEDOUT",
+			refuse: () => {
+				const getApiKey = h.registry.getApiKey.bind(h.registry);
+				vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+					model.provider === "anthropic"
+						? Promise.reject(new AIError.OAuthRefreshUnavailableError("anthropic", new Error("ETIMEDOUT")))
+						: getApiKey(model, ...rest),
+				);
+			},
+		},
+	])("a prompt whose key check meets $refusal", ({ message, refuse }) => {
+		function refused(setup: FallbackSetup) {
+			const run = h.fallback(setup);
+			refuse(run.session);
+			const dropped: string[] = [];
+			run.session.setPromptDropped(prompt => dropped.push(prompt.text));
+			return { ...run, dropped };
+		}
+
+		it("is served by the fallback chain", async () => {
+			const { session, requested, dropped } = refused({ chains: [MINI] });
+			await turn(session, "Go on without that login");
+			expect(requested).toEqual([MINI]);
+			expect(dropped).toEqual([]);
+		});
+
+		it("comes back to the person with the reason when no other model can serve", async () => {
+			const { session, requested, dropped } = refused({});
+			await expect(session.prompt("A long typed text")).rejects.toThrow(message);
+			expect(dropped).toEqual(["A long typed text"]);
+			expect(requested).toEqual([]);
+			expect(session.messages).toEqual([]);
+		});
+	});
+
+	describe("the chain of a session's role", () => {
+		const KEYLESS = "xai/grok-4.7";
+		/** The models one prompt asks when the session was started on `model` as `role`, and that model fails. */
+		async function asked(role: string, roles: Record<string, string>, model = SONNET): Promise<string[]> {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(model, role);
+			const { session, requested } = h.fallback({
+				model,
+				roles,
+				chains: { review: [MINI], smol: [MINI], default: [GPT4O] },
+				session: { sessionManager },
+				respond: { [model]: { throw: OVERLOADED_503 } },
+			});
+			await turn(session, "Go on");
+			return requested;
+		}
+
+		it.each<{ spelling: string; roles: Record<string, string> }>([
+			{ spelling: "its full name", roles: { review: SONNET } },
+			{ spelling: "the alias of another role", roles: { default: SONNET, review: "@default" } },
+			{ spelling: "a bare name", roles: { review: "claude-sonnet-4-5" } },
+			{ spelling: "a list", roles: { review: `missing-provider/missing-model,${SONNET}` } },
+		])("follows a model written as $spelling", async ({ roles }) => {
+			expect(await asked("review", roles)).toEqual([SONNET, MINI]);
+		});
+
+		it("follows an alias for a model without a key", async () => {
+			expect(await asked("review", { default: KEYLESS, review: "@default" }, KEYLESS)).toEqual([MINI]);
+		});
+
+		it("follows the model an unset role stands for", async () => {
+			const settings = retrySettings({}, { default: SONNET });
+			const { model } = resolveCliModel({ cliModel: "@smol", modelRegistry: h.registry, settings });
+			expect(await asked("smol", { default: SONNET }, sel(model!))).toEqual([sel(model!), MINI]);
+		});
+
+		it("is not taken by a session of another role, nor for a model the role does not name", async () => {
+			const roles = { default: SONNET, review: "@default" };
+			expect(await asked("default", roles)).toEqual([SONNET, GPT4O]);
+			h.registry.clearSuppressedSelectors();
+			expect(await asked("review", { default: HAIKU, review: "@default" })).toEqual([SONNET, HAIKU]);
+		});
 	});
 
 	describe("retry.fallbackNotice", () => {
@@ -2993,6 +3086,49 @@ describe("AgentSession retry fallback", () => {
 			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
 		},
 	);
+
+	describe("a refusal with fallback credit", () => {
+		const FABLE = "anthropic/claude-fable-5";
+		const TARGET = "anthropic/claude-opus-4-8";
+		/** A Claude model the credit cannot be redeemed on. */
+		const OTHER = "anthropic/claude-opus-5-5";
+
+		it.each([
+			{ target: "can serve", chain: [OTHER, TARGET], server: TARGET },
+			{ target: "cools", chain: [TARGET, OTHER], server: OTHER },
+			{ target: "is not in the chain", chain: [OTHER], server: OTHER },
+		])("moves to $server when its target $target", async ({ target, chain, server }) => {
+			const mock = createMockModel({ provider: "anthropic", id: bundled(FABLE).id });
+			const script: MockResponse[] = [
+				{ content: [{ type: "thinking", thinking: "Signed.", thinkingSignature: "signature" }, "Seeded turn"] },
+				cyberRefusal("Declined.", {
+					fallbackCreditHandle: {
+						token: "fct_test",
+						prefillClaim: true,
+						params: { model: bundled(FABLE).id, messages: [], max_tokens: 1024, stream: true },
+						betas: [],
+						expiresAt: Date.now() + 60_000,
+					},
+				}),
+				{ content: ["Recovered"] },
+			];
+			const { session, agent, requested } = h.fallback({
+				model: FABLE,
+				chains: chain,
+				settings: { "retry.maxRetries": 1 },
+				respond: (model, { context }) => {
+					mock.push(script[requested.length - 1]!);
+					return mock.stream(model, context);
+				},
+			});
+			await turn(session, "Seed signed thinking");
+			restampLastAssistant(agent, bundled(FABLE));
+			if (target === "cools") h.registry.suppressSelector(TARGET, Date.now() + 3_600_000, { cause: "overloaded" });
+			await turn(session, "Recover from the refusal");
+			expect(requested).toEqual([FABLE, FABLE, server]);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+	});
 
 	it("prunes a classifier refusal from later prompts while reporting it as the settled outcome until the next run", async () => {
 		const declined = "Classifier declined this turn.";

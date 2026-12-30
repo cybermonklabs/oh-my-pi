@@ -670,6 +670,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.configWarnings.filter(warning => warning.includes("discovered-only-model"))).toEqual([]);
 	});
 
+	describe("a model the named provider lacks and only a provider without credentials lists", () => {
+		const COPY = "openai/gpt-4o-audio-preview";
+		const missing = (selector: string) =>
+			`${selector.slice(0, 6)} does not list "${selector}", and kilo's copy has no credentials`;
+		const chain = ["openai/gpt-4o-mini"];
+
+		test.each([COPY, `${COPY}:high`, COPY.replace("openai", "OpenAI")])(
+			"is reported as not found, and no fallback answers for %s",
+			async modelPattern => {
+				const { session, modelFallbackMessage } = await start({
+					...authed(["openai"]),
+					settings: Settings.isolated({ "retry.fallbackChains": { default: chain } }),
+					modelPattern,
+				});
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain(`Model "${modelPattern}" not found: ${missing(modelPattern)}`);
+			},
+		);
+
+		test("is named when the chain of its role starts the session", async () => {
+			const { session, modelFallbackMessage } = await start({
+				...authed(["openai"]),
+				settings: Settings.isolated({
+					modelRoles: { review: COPY },
+					"retry.fallbackChains": { review: chain },
+				}),
+				modelPattern: "@review",
+			});
+			expect(modelKey(session.model)).toBe(chain[0]);
+			expect(modelFallbackMessage).toBe(`Fallback: ${COPY} -> ${chain[0]}\n${missing(COPY)}`);
+		});
+	});
+
 	test("rehydrates credential-scoped caches after credentials change", async () => {
 		const provider = "opencode-go";
 		const { authStorage, modelRegistry } = authed();

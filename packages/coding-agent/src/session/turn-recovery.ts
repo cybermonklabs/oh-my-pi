@@ -45,8 +45,15 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { disabledProviderIds, formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
-
+import {
+	disabledProviderIds,
+	formatModelStringWithRouting,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
+	resolveModelOverride,
+} from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
+import { formatModelSelectorValue } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import type { ExtensionFormDialogResult, ExtensionUIContext } from "../extensibility/extensions";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -129,6 +136,7 @@ import {
 	describeUsageFallback,
 	earliestUsageReset,
 	failedTurnFallbackCause,
+	isUsageSpent,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
@@ -2964,12 +2972,53 @@ export class TurnRecovery {
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#host.settings.getModelRole(role),
+			getModelRole: role => this.#chainRoleSelector(role),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
 	#getRetryFallbackChains(): RetryFallbackChains {
 		return getRetryFallbackChains(this.#host.settings);
+	}
+
+	/** The role the session's model was last chosen as; a temporary switch is passed over. */
+	#ownRole(): string | undefined {
+		return this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+	}
+
+	/**
+	 * The model `role`'s chain starts with, as `modelRoles` has it. The session's own role can be written as an alias,
+	 * a bare name or a list, or take the value of another role: it then reads as the requested model, if it names that.
+	 */
+	#chainRoleSelector(role: string): string | undefined {
+		const { settings, modelRegistry } = this.#host;
+		const configured = settings.getModelRole(role);
+		if (role !== this.#ownRole()) return configured;
+		if (configured && !configured.includes(",") && parseRetryFallbackSelector(configured, modelRegistry)) {
+			return configured;
+		}
+		const requested = this.#host.requestedModel();
+		const named = this.#resolveRole(role);
+		if (!requested || !named.model || !routedModelsAreEqual(named.model, requested)) return configured;
+		return formatModelSelectorValue(
+			formatModelStringWithRouting(requested),
+			named.explicitThinkingLevel ? named.thinkingLevel : undefined,
+		);
+	}
+
+	/**
+	 * The model `role` names, among the models with a key, else among those of every enabled provider: a role whose
+	 * model has lost its key is still that model's role.
+	 */
+	#resolveRole(role: string) {
+		const { settings, modelRegistry } = this.#host;
+		const alias = formatModelRoleAlias(role);
+		const value = settings.getModelRole(role) ?? (resolveExplicitModelRole(alias, settings) ? alias : undefined);
+		const patterns = resolveConfiguredModelPatterns(value, settings);
+		const keyed = resolveModelOverride(patterns, modelRegistry, settings);
+		if (keyed.model || patterns.length === 0) return keyed;
+		const disabled = disabledProviderIds(settings);
+		const enabled = modelRegistry.getAll().filter(model => !disabled.has(model.provider));
+		return resolveModelOverride(patterns, { getAvailable: () => enabled }, settings);
 	}
 
 	/**
@@ -3217,27 +3266,26 @@ export class TurnRecovery {
 
 	/**
 	 * The usage test of a route choice. The check before a model call judges the requested model
-	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here: it serves again once no
-	 * reading shows its usage spent or at the reserve, and after a move for its usage only on a healthy reading.
-	 * A fallback at its reserve or spent serves only when no candidate after it can.
+	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here as well, and after a move for
+	 * its usage it is back as before only on a healthy reading. A model whose accounts have all spent their usage gets
+	 * no request. One at its reserve, or held by a block that is no usage limit, serves when no candidate after it can.
 	 */
 	async #admitsUsage(
 		candidate: RouteCandidate,
 		signal: AbortSignal | undefined,
 	): Promise<boolean | "reserve" | "spent"> {
 		const route = formatModelStringWithRouting(candidate.model);
-		if (candidate.requested) {
-			const left = this.#usageLeft?.route === route ? this.#usageLeft : undefined;
-			if (!left && !candidate.returning) return true;
-			const health = await this.#readCandidateUsage(candidate.model, signal);
-			if (!left) return health?.state === "depleted" || health?.state === "reserve" ? "spent" : true;
+		const left = candidate.requested && this.#usageLeft?.route === route ? this.#usageLeft : undefined;
+		if (candidate.requested && !left && !candidate.returning) return true;
+		const health = await this.#readCandidateUsage(candidate.model, signal);
+		if (left) {
 			if (health) left.resetsAt = earliestUsageReset(health, Date.now());
 			left.recovered = health?.state === "healthy";
-			return left.recovered || "spent";
 		}
-		const health = await this.#readCandidateUsage(candidate.model, signal);
-		if (health?.state !== "depleted" && health?.state !== "reserve") return true;
-		if (this.#usageReserveApproval?.model === route) return true;
+		if (health?.state !== "depleted" && health?.state !== "reserve") return !left || left.recovered || "spent";
+		if (isUsageSpent(health)) return "spent";
+		if (!candidate.requested && this.#usageReserveApproval?.model === route) return true;
+		if (health.state === "depleted") return "reserve";
 		return cfgRetryUsageReservePolicy.get(this.#host.settings) === "fail-closed" ? false : "reserve";
 	}
 
@@ -3304,12 +3352,10 @@ export class TurnRecovery {
 	 * subagent's own, possibly empty, chain) once the session is back on that role's model.
 	 */
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
-		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+		const role = this.#ownRole();
 		if (!role || !currentModel) return undefined;
-		const configured = this.#host.settings.getModelRole(role);
-		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
-		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
+		const { model } = this.#resolveRole(role);
+		return model && routedModelsAreEqual(model, currentModel) ? role : undefined;
 	}
 
 	/** Finds fallback candidates that follow the active selector. */
@@ -3786,7 +3832,11 @@ export class TurnRecovery {
 			latestAssistant !== undefined &&
 			serving.provider === latestAssistant.provider &&
 			serving.id === latestAssistant.model;
-		const refusalKeepsCredit = (): boolean => options.refusalWalk && creditTargets.length > 0 && creditLive();
+		// The credit holds the other Claude models back only while one of its targets can serve now.
+		let creditTargetServes = false;
+		const refusalKeepsCredit = (): boolean => creditTargetServes && creditLive();
+		const excluded = (candidate: RouteCandidate): boolean =>
+			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
 		// Anthropic signatures and redacted blocks are model-bound, while the latest
 		// assistant response must remain byte-identical: a same-provider model switch
 		// satisfies neither constraint, and a cross-provider candidate's message
@@ -3814,14 +3864,20 @@ export class TurnRecovery {
 		const controller = this.#armRetryWait();
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
+			if (options.refusalWalk && creditLive()) {
+				const redeemer = await router.choose({
+					...request,
+					candidates,
+					excludes: candidate => !canRedeem(candidate.model) || excluded(candidate),
+					signal: controller.signal,
+				});
+				creditTargetServes = redeemer.kind === "model";
+			}
 			answer = await router.choose({
 				...request,
 				candidates,
 				throwOnKeyError: true,
-				excludes: candidate =>
-					formatModelStringWithRouting(candidate.model) === failedRoute ||
-					request.excludes?.(candidate) === true ||
-					held(candidate.model),
+				excludes: candidate => excluded(candidate) || held(candidate.model),
 				signal: controller.signal,
 			});
 		} finally {

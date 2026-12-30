@@ -14908,9 +14908,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Validate API key; without one, the run starts on the first route of the retry fallback chain that has one.
-			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			let apiKey: string | undefined;
+			let keyRefusal: Error | undefined;
+			try {
+				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			} catch (error) {
+				// The session is restricted to accounts that cannot serve, or its login cannot be refreshed now.
+				if (
+					!(error instanceof AIError.MissingApiKeyError || error instanceof AIError.OAuthRefreshUnavailableError)
+				) {
+					throw error;
+				}
+				keyRefusal = error;
+			}
 			if (!apiKey && !(await this.#serveRequestedModel(setupAbort.signal, { withoutKey: model })).canServe) {
 				if (setupAbort.signal.aborted) return false;
+				if (keyRefusal) throw new PromptPreflightError(keyRefusal.message, { cause: keyRefusal });
 				throw new PromptPreflightError(
 					this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
 						? new AIError.SealedCredentialError(model.provider).message

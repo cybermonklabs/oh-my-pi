@@ -657,7 +657,7 @@ export interface ModelMatchPreferences {
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
-	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
+	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels" | "hasConfiguredAuth">>;
 
 /** `provider/id` → last position in the snapshot, used only to break a preference tie. */
 function getModelOrderIndex(availableModels: readonly Model<Api>[]): Map<string, number> {
@@ -852,6 +852,27 @@ function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): 
 	// not evaporate on either variance (catalog provider keys are lowercase;
 	// model ids may not be).
 	return getBundledModelSlice(provider).some(m => revisionSpellingKey(m.id) === modelId);
+}
+
+/**
+ * Why `model` cannot stand for `selector`, or undefined when it can. An aggregator lists `openai/<id>` as its own
+ * flat id, so an id that a provider with credentials lacks would start on a copy no credential reaches, and the
+ * session's fallback would answer for a model that never ran. A copy of a provider with credentials is a match, and
+ * so is the id of a provider without a bundled catalog, which the user declared.
+ */
+export function describeUnusableForeignCopy(
+	selector: string,
+	model: Model<Api>,
+	registry: Partial<Pick<ModelRegistry, "hasConfiguredAuth">>,
+): string | undefined {
+	const slashIdx = selector.indexOf("/");
+	if (slashIdx <= 0) return undefined;
+	const named = selector.slice(0, slashIdx).trim();
+	if (model.provider.toLowerCase() === named.toLowerCase()) return undefined;
+	if (!getBundledModelSlice(model.provider.toLowerCase()).length) return undefined;
+	const hasAuth = (provider: string) => registry.hasConfiguredAuth?.({ ...model, provider });
+	if (hasAuth(model.provider) !== false || !(hasAuth(named) || hasAuth(named.toLowerCase()))) return undefined;
+	return `${named} does not list "${selector}", and ${model.provider}'s copy has no credentials`;
 }
 
 /**
@@ -2860,7 +2881,12 @@ function resolveCliModelInScope(
 						settings,
 						matchPreferences: preferences,
 					});
-			if (resolved.model) {
+			const matchedPattern = configuredPatterns[resolved.matchedPatternIndex ?? 0];
+			const refusal =
+				resolved.model && matchedPattern
+					? describeUnusableForeignCopy(matchedPattern, resolved.model, modelRegistry)
+					: undefined;
+			if (resolved.model && !refusal) {
 				return {
 					model: resolved.model,
 					selector: formatModelStringWithRouting(resolved.model),
@@ -2880,7 +2906,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found${refusal ? `: ${refusal}` : ""}. Run "omp models" to see available models.`,
 				};
 			}
 		}

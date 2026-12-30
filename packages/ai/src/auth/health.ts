@@ -13,7 +13,7 @@ import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
-import type { CredentialBlocks } from "./blocks";
+import type { CredentialBlockDeadlines, CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
@@ -24,6 +24,7 @@ import type {
 	CompletionProbeCredential,
 	CredentialHealthResult,
 	HealthApi,
+	ModelUsageDepletionCause,
 	ModelUsageAccountHealth,
 	ModelUsageHealth,
 	ModelUsageHealthOptions,
@@ -34,6 +35,26 @@ import { REMOTE_REFRESH_SENTINEL } from "./types";
 import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
 import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
+
+/** Deadline and cause of the blocks that hold one account `depleted`. */
+interface BlockDepletion {
+	resetsAt: number;
+	depletedBy: ModelUsageDepletionCause;
+}
+
+/**
+ * The latest deadline across every cause, which is what
+ * {@link CredentialBlocks.blockedUntil} reads, named by the highest-priority
+ * cause present: usage, then account-policy, then auth.
+ */
+function blockDepletion({ usage, accountPolicy, auth }: CredentialBlockDeadlines): BlockDepletion | undefined {
+	let depletedBy: ModelUsageDepletionCause;
+	if (usage !== undefined) depletedBy = "usage";
+	else if (accountPolicy !== undefined) depletedBy = "account-policy";
+	else if (auth !== undefined) depletedBy = "auth";
+	else return undefined;
+	return { resetsAt: Math.max(usage ?? -Infinity, accountPolicy ?? -Infinity, auth ?? -Infinity), depletedBy };
+}
 
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
@@ -145,18 +166,15 @@ export class CredentialHealth implements HealthApi {
 			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
 				const credentialType = entry.credential.type;
 				const providerKey = providerTypeKey(provider, credentialType);
-				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+				let block = blockDepletion(
+					this.#deps.blocks.blockedUntilByCause(provider, providerKey, index, blockScopes),
+				);
 				// A block under a scope the strategy can vouch for must still read
 				// its report: the refresh that read starts reconciles the block, or
 				// the credential idles until the clock runs out even after quota
 				// is restored.
-				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
-					return {
-						credentialId: entry.id,
-						credentialType,
-						state: "depleted",
-						resetsAt: blockedUntil,
-					};
+				if (block !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
+					return { credentialId: entry.id, credentialType, state: "depleted", ...block };
 				}
 
 				let report: UsageReport | null;
@@ -175,15 +193,10 @@ export class CredentialHealth implements HealthApi {
 				}
 
 				if (this.#deps.blocks.supportsHealing(provider)) {
-					blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+					block = blockDepletion(this.#deps.blocks.blockedUntilByCause(provider, providerKey, index, blockScopes));
 				}
-				if (blockedUntil !== undefined) {
-					return {
-						credentialId: entry.id,
-						credentialType,
-						state: "depleted",
-						resetsAt: blockedUntil,
-					};
+				if (block !== undefined) {
+					return { credentialId: entry.id, credentialType, state: "depleted", ...block };
 				}
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
 
@@ -200,6 +213,7 @@ export class CredentialHealth implements HealthApi {
 						credentialType,
 						state: "depleted",
 						resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
+						depletedBy: "usage",
 					};
 				}
 
