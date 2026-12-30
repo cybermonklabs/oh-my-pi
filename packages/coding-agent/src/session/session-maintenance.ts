@@ -635,6 +635,8 @@ export interface SessionMaintenanceHost {
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
+	/** The agent streams a run that `abort()` already stopped: it ends for good. */
+	activeRunStopped(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
 	promptGeneration(): number;
@@ -1847,7 +1849,8 @@ export class SessionMaintenance {
 			// A resume still withheld from an earlier pass belongs to this pass now:
 			// the earlier pass's abort already bumped the generation it captured, so
 			// re-decide with this pass's generation instead of stranding the turn.
-			inheritedResume = this.#deferredResumeGeneration !== undefined;
+			// A later move (an explicit abort, a session change) cancelled it for good.
+			inheritedResume = this.#deferredResumeGeneration === this.#host.promptGeneration();
 			this.#deferredResumeGeneration = undefined;
 		}
 		// A manual pass supersedes any background speculation; running both would
@@ -1863,7 +1866,10 @@ export class SessionMaintenance {
 				// is also true while a prompt is still in async setup (before its message
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
-				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
+				// A run that `abort()` already stopped ends for good: an explicit stop wins over this pass. The session
+				// records which run it stopped. Its abort flag can stay up or drop for another run, and the agent also
+				// aborts a run's signal to cancel a queued delivery whose turn goes on.
+				const interruptedActiveTurn = this.#host.agent.state.isStreaming && !this.#host.activeRunStopped();
 				// The abort below moves the generation by one. Another move while it waits (an explicit abort, a
 				// session change) ends the turn for good, so the resume keeps the generation this abort made.
 				const generationBeforeAbort = this.#host.promptGeneration();

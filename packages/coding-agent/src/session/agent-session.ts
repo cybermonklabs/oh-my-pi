@@ -2200,6 +2200,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#userWaitEndedTurn = false;
 	#inFlightEpoch = 0;
 	#abortInProgress = false;
+	/** The agent run {@link abort} last stopped, as `agent.waitForIdle()` names it; a later run is another promise. */
+	#stoppedRun: Promise<void> | undefined;
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
@@ -4204,6 +4206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
+			activeRunStopped: () => this.agent.state.isStreaming && this.#stoppedRun === this.agent.waitForIdle(),
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),
 			promptGeneration: () => this.#promptGeneration,
@@ -16917,6 +16920,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.abortEval();
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
+			if (this.agent.state.isStreaming) this.#stoppedRun = this.agent.waitForIdle();
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();

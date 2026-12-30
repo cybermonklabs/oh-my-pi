@@ -12,8 +12,10 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -86,6 +88,8 @@ class Rig {
 		settings: {
 			autoContinue?: boolean;
 			extension?: ExtensionFactory;
+			/** Recall from Hindsight memory before each turn. */
+			hindsight?: boolean;
 			model?: Model;
 			opening?: boolean;
 			responsesWebsockets?: boolean;
@@ -106,6 +110,7 @@ class Rig {
 				"compaction.methodOrder": ["soft"],
 				"compaction.autoContinue": settings.autoContinue ?? true,
 				"providers.openaiResponsesWebsockets": settings.responsesWebsockets ?? false,
+				...(settings.hindsight ? { "memory.backend": "hindsight" as const } : {}),
 			}),
 			model: settings.model ?? MODEL,
 			disableExtensionDiscovery: true,
@@ -829,6 +834,206 @@ describe("input that a cut turn leaves to the model", () => {
 		await rig.session.waitForIdle();
 		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "THIRD")])).toEqual([[1, 1]]);
 	});
+
+	it.each(["fails", "succeeds"] as const)(
+		"is not sent when an explicit abort starts before a compaction that %s stops its turn",
+		async outcome => {
+			await using rig = await Rig.open(outcome);
+			let stopping: Promise<void> | undefined;
+			const { compaction } = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				// The terminal and RPC stop; the compaction starts while it still unwinds the turn.
+				before: async () => {
+					stopping = rig.session.abort({ reason: USER_INTERRUPT_LABEL });
+				},
+			});
+			await stopping;
+			await rig.session.waitForIdle();
+			expect(compaction).toBe(ENDS[outcome]);
+			expect(rig.requests).toEqual([]);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			await rig.session.prompt("THIRD");
+			await rig.session.waitForIdle();
+			expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "THIRD")])).toEqual([[1, 1]]);
+		},
+	);
+
+	it.each([false, true])(
+		"is answered when a compaction cuts its turn after an earlier abort (that abort still unwinds: %p)",
+		async earlierAbortUnwinds => {
+			await using rig = await Rig.open("succeeds");
+			// A capture still running holds the earlier abort in its cleanup, after it stopped what it stops.
+			const captureStarted = Promise.withResolvers<void>();
+			const captureReleased = Promise.withResolvers<void>();
+			const capture = rig.session.runAutolearnCapture(async () => {
+				captureStarted.resolve();
+				await captureReleased.promise;
+			});
+			await captureStarted.promise;
+			const earlierAbort = rig.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await nextTurn();
+			if (!earlierAbortUnwinds) {
+				captureReleased.resolve();
+				await earlierAbort;
+			}
+			try {
+				const result = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+					before: async () => {
+						expect(rig.session.agent.isAborting).toBe(false);
+					},
+					during: async () => captureReleased.resolve(),
+				});
+				await earlierAbort;
+				expect(result).toEqual({ prompted: true, compaction: "done" });
+				expect(rig.entriesWith("SECOND")).toHaveLength(1);
+				expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+			} finally {
+				captureReleased.resolve();
+				await capture;
+			}
+		},
+	);
+
+	it("is not sent when an explicit abort stops its turn and an earlier abort ends before the compaction", async () => {
+		await using rig = await Rig.open("succeeds");
+		const captureStarted = Promise.withResolvers<void>();
+		const captureReleased = Promise.withResolvers<void>();
+		const capture = rig.session.runAutolearnCapture(async () => {
+			captureStarted.resolve();
+			await captureReleased.promise;
+		});
+		await captureStarted.promise;
+		const earlierAbort = rig.session.abort({ reason: USER_INTERRUPT_LABEL });
+		await nextTurn();
+		let stopping: Promise<void> | undefined;
+		try {
+			const result = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				// The earlier abort ends, and lowers the session's abort flag, while this stop still unwinds the turn.
+				before: async () => {
+					stopping = rig.session.abort({ reason: USER_INTERRUPT_LABEL });
+					captureReleased.resolve();
+					await earlierAbort;
+					expect(rig.session.agent.isAborting).toBe(true);
+				},
+			});
+			await stopping;
+			expect(result).toEqual({ prompted: true, compaction: "done" });
+			expect(rig.requests).toEqual([]);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			await rig.session.prompt("THIRD");
+			await rig.session.waitForIdle();
+			expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "THIRD")])).toEqual([[1, 1]]);
+		} finally {
+			captureReleased.resolve();
+			await capture;
+		}
+	});
+
+	it.each(["the queue goes on", "the steer is withdrawn", "the client starts every turn"] as const)(
+		"is answered when a compaction starts as the agent cancels a queued delivery (%s)",
+		async mode => {
+			await using rig = await Rig.open("succeeds", { hindsight: true });
+			const { session } = rig;
+			const { agent } = session;
+			if (mode === "the client starts every turn") {
+				session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+			}
+			// Memory refuses the steer's first delivery: the agent aborts its run's signal to put the steer back, and
+			// the turn goes on. No `abort()` stopped it.
+			let attempts = 0;
+			vi.spyOn(hindsightBackend, "beforeAgentStartPrompt").mockImplementation(async (_session, prompt) => {
+				if (prompt !== "STEERED") return undefined;
+				const valid = ++attempts > 1;
+				return { commit: () => valid };
+			});
+			let compacting: Promise<unknown> | undefined;
+			let withdrawn = false;
+			let abortingAtCompaction = false;
+			let requestsAtCompaction = -1;
+			const unsubscribe = agent.onQueueChange(() => {
+				if (!agent.isAborting) return;
+				unsubscribe();
+				abortingAtCompaction = agent.state.isStreaming;
+				requestsAtCompaction = rig.requests.length;
+				if (mode === "the steer is withdrawn") withdrawn = session.removeQueuedMessage("STEERED", "steering");
+				compacting = session.compact();
+			});
+			try {
+				const prompted = await session.prompt("SECOND", {
+					onPromptAdmitted: () => {
+						agent.steer({ role: "user", content: [{ type: "text", text: "STEERED" }], timestamp: Date.now() });
+					},
+				});
+				expect(prompted).toBe(true);
+				expect([abortingAtCompaction, requestsAtCompaction]).toEqual([true, 0]);
+				await compacting;
+				await session.waitForIdle();
+			} finally {
+				unsubscribe();
+			}
+			expect(rig.manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+			expect(withdrawn).toBe(mode === "the steer is withdrawn");
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			expect(
+				rig.requests
+					.map(body => [count(body, "SECOND"), count(body, "STEERED")])
+					.filter(([prompt, steer]) => prompt > 0 || steer > 0),
+			).toEqual([[1, withdrawn ? 0 : 1]]);
+		},
+	);
+
+	it.each([false, true])(
+		"is not sent when an explicit abort cancels the compaction's resume (a second compaction: %p)",
+		async secondCompaction => {
+			const hookEntered = Promise.withResolvers<void>();
+			const hookReleased = Promise.withResolvers<void>();
+			const commandParked = Promise.withResolvers<void>();
+			const commandReleased = Promise.withResolvers<void>();
+			let first = true;
+			let firstSignal: AbortSignal | undefined;
+			const extension: ExtensionFactory = api => {
+				api.on("session_before_compact", async event => {
+					if (!first) return;
+					first = false;
+					firstSignal = event.signal;
+					hookEntered.resolve();
+					await hookReleased.promise;
+				});
+				api.registerCommand("park", {
+					handler: async () => {
+						commandParked.resolve();
+						await commandReleased.promise;
+					},
+				});
+			};
+			await using rig = await Rig.open("succeeds", { extension });
+			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				during: async () => {
+					await hookEntered.promise;
+					// A local command waits for the compaction, so the compaction leaves its resume to it.
+					const parking = rig.session.prompt("/park");
+					await nextTurn();
+					const stopping = rig.session.abort({ reason: USER_INTERRUPT_LABEL });
+					hookReleased.resolve();
+					await stopping;
+					await commandParked.promise;
+					expect(firstSignal?.aborted).toBe(true);
+					expect(rig.manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+					if (secondCompaction) {
+						await rig.session.compact();
+						expect(rig.manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+					}
+					expect(rig.requests).toEqual([]);
+					commandReleased.resolve();
+					expect(await parking).toBe(false);
+				},
+			});
+			expect(rig.requests).toEqual([]);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			await rig.session.prompt("THIRD");
+			await rig.session.waitForIdle();
+			expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "THIRD")])).toEqual([[1, 1]]);
+		},
+	);
 
 	it("stays verbatim through a compaction when larger input follows it", async () => {
 		await using rig = await Rig.open("succeeds");
