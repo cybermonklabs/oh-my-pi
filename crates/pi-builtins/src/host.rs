@@ -2817,18 +2817,22 @@ pub unsafe fn prefer_oom_kill() {
 }
 
 /// The nice value of tool processes on Linux: 19, the kernel's lowest
-/// priority. Where a tool's threads and the host's want the same CPU, the
-/// host's run first; the tool still gets every CPU the host leaves. Like
-/// the OOM adjustment, a constant.
+/// priority.
+///
+/// Where a tool's threads and the host's want the same CPU, the host's run
+/// first; the tool still gets every CPU the host leaves. Like the OOM
+/// adjustment, a constant.
 #[cfg(target_os = "linux")]
 pub const TOOL_NICE: libc::c_int = 19;
 
 /// Set the nice value of the calling thread to [`TOOL_NICE`]; what it
-/// starts, and the program it execs, inherit it. Best effort: a refused
-/// call (a syscall filter, a security module; a rise needs no privilege)
-/// leaves the value as it was. One raw system call: no allocation, no
-/// lock, no cancellation point, so a vfork child sharing the host's memory
-/// may call it too; and it leaves `errno` as it was (`keeping_errno`).
+/// starts, and the program it execs, inherit it.
+///
+/// Best effort: a refused call (a syscall filter, a security module; a rise
+/// needs no privilege) leaves the value as it was. One raw system call: no
+/// allocation, no lock, no cancellation point, so a vfork child sharing the
+/// host's memory may call it too; and it leaves `errno` as it was
+/// (`keeping_errno`).
 ///
 /// # Safety
 ///
@@ -3507,7 +3511,11 @@ impl Invocation {
 			too_long_to_caller,
 		} = self;
 		Opened {
-			name: if name.is_empty() { default_name.to_string() } else { name },
+			name: if name.is_empty() {
+				default_name.to_string()
+			} else {
+				name
+			},
 			argv,
 			env,
 			cwd,
@@ -4499,21 +4507,25 @@ mod testing {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn child_env_sets_nice_without_changing_the_host() {
-		let Some(before) = super::below_tool_nice("child_env_sets_nice_without_changing_the_host") else {
+		let Some(before) = super::below_tool_nice("child_env_sets_nice_without_changing_the_host")
+		else {
 			return;
 		};
 		let (host, _) = Host::for_test("nice", "", "/");
 		let mut command = host.child_env().command("/bin/sh").unwrap();
 		command.args([
 			"-c",
-			"read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"${19}\"; \
-			 /usr/bin/cut -d' ' -f19 /proc/self/stat; :",
+			"read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"${19}\"; /usr/bin/cut \
+			 -d' ' -f19 /proc/self/stat; :",
 		]);
 		let output = tool_output(&mut command).unwrap();
 		assert!(output.status.success(), "{output:?}");
 		assert_eq!(String::from_utf8_lossy(&output.stdout), "19\n19\n");
 		let nices = super::thread_nices();
-		assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+		assert!(
+			nices.iter().all(|&nice| nice == before),
+			"host threads' nice {nices:?}, was {before}"
+		);
 	}
 
 	/// Puts a seccomp filter on the calling thread, and on it alone (and on
@@ -4521,20 +4533,27 @@ mod testing {
 	/// its errno and lets every other call through.
 	#[cfg(target_os = "linux")]
 	fn refuse_on_this_thread(refusals: &[(libc::c_long, libc::c_int)]) {
-		let statement =
-			|code: u32, k: u32| libc::sock_filter { code: u16::try_from(code).unwrap(), jt: 0, jf: 0, k };
+		let statement = |code: u32, k: u32| libc::sock_filter {
+			code: u16::try_from(code).unwrap(),
+			jt: 0,
+			jf: 0,
+			k,
+		};
 		let number = u32::try_from(std::mem::offset_of!(libc::seccomp_data, nr)).unwrap();
 		let mut program = vec![statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, number)];
 		for &(call, errno) in refusals {
 			// Equal: on to the answer; anything else: over it.
-			let equal = statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, u32::try_from(call).unwrap());
+			let equal =
+				statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, u32::try_from(call).unwrap());
 			program.push(libc::sock_filter { jf: 1, ..equal });
 			let answer = libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap();
 			program.push(statement(libc::BPF_RET | libc::BPF_K, answer));
 		}
 		program.push(statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW));
-		let filter =
-			libc::sock_fprog { len: u16::try_from(program.len()).unwrap(), filter: program.as_mut_ptr() };
+		let filter = libc::sock_fprog {
+			len:    u16::try_from(program.len()).unwrap(),
+			filter: program.as_mut_ptr(),
+		};
 		let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
 		let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
 		// SAFETY: `prctl` reads these as `unsigned long`, and the kernel copies
@@ -4571,10 +4590,14 @@ mod testing {
 		// The filter is the new thread's alone: the rest of the test binary
 		// keeps its calls.
 		std::thread::spawn(|| {
-			refuse_on_this_thread(&[(libc::SYS_openat, libc::EACCES), (libc::SYS_setpriority, libc::EPERM)]);
+			refuse_on_this_thread(&[
+				(libc::SYS_openat, libc::EACCES),
+				(libc::SYS_setpriority, libc::EPERM),
+			]);
 			// SAFETY: integer arguments; the filter refuses the call.
-			let refused =
-				unsafe { libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, super::TOOL_NICE) };
+			let refused = unsafe {
+				libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, super::TOOL_NICE)
+			};
 			let filtered = (refused, io::Error::last_os_error().raw_os_error());
 			assert_eq!(filtered, (-1, Some(libc::EPERM)), "the filter refuses setpriority");
 			let mut stack = vec![0u128; 4096];
