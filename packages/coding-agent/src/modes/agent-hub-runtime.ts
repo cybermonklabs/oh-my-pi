@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { applyEntryPatches, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { isReplayedRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import {
@@ -8,7 +8,11 @@ import {
 	hubFallbackStatsSession,
 	readLiveSessionCost,
 } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import type { AgentTranscriptEntry, AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
+import {
+	type AgentTranscriptEntry,
+	type AgentTranscriptSource,
+	AgentTranscriptWindow,
+} from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
@@ -23,24 +27,70 @@ import {
 	sessionFileBelongsToRoot,
 } from "../registry/agent-registry";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
-import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
-import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import { invalidSummaryIds } from "../session/compaction-provenance";
+import { normalizeAssistantUsage, parseSessionEntries, readSessionReaderProjection } from "../session/session-loader";
+import {
+	applyRecordsForReader,
+	readerJournalLineage,
+	readerProjectionRevision,
+	type SessionReaderProjection,
+	transcriptMessageForReader,
+	withheldState,
+} from "../session/withheld";
 import {
 	defaultSessionStorage,
 	journalIdentity,
 	readSessionLinesFrom,
+	retryRacedRead,
 	type SessionStorage,
 } from "../session/session-storage";
+
+function parseTranscriptEntries(text: string, projection?: SessionReaderProjection): AgentTranscriptEntry[] {
+	const entries: AgentTranscriptEntry[] = [];
+	for (const entry of applyRecordsForReader(parseSessionEntries(text), { ...projection, window: true })) {
+		const message = transcriptMessageForReader(entry);
+		if (message) {
+			if (message.message.role === "assistant") normalizeAssistantUsage(message.message);
+			entries.push(message);
+		} else if (entry.type === "model_change" || isReplayedRecord(entry)) {
+			entries.push(entry);
+		}
+	}
+	return entries;
+}
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
  * Reads go through `storage()`, the session storage holding the transcripts:
  * under `session.storage: sql` a transcript is a row with no file behind it.
  * Each read is a window of at most 8 MiB, which the viewer reads on from. The
- * parser applies a window's `entry_patch` records to its entries and returns
- * the records too, for the viewer to apply to entries of earlier windows.
+ * parser applies a window's `entry_patch` and `tool_result_prune` records to
+ * its entries in journal order and returns the records too, for the viewer to
+ * replay, in the same order, over entries of earlier windows.
  */
-function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
+function transcriptSource(
+	storage: () => SessionStorage,
+): AgentTranscriptSource & Required<Pick<AgentTranscriptSource, "readProjectedFrom">> {
+	async function readWindow(file: string, offset: number) {
+		return retryRacedRead(async () => {
+			const current = storage();
+			const { text, size } = await readSessionLinesFrom(current, file, offset);
+			const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+			const publicText = text.endsWith("\ufffd") ? complete : text;
+			const parsed = parseSessionEntries(complete);
+			const lineage = readerJournalLineage(parsed.find(entry => entry.type === "session"));
+			const projection =
+				offset === 0 && Buffer.byteLength(complete, "utf8") >= size
+					? {
+							state: withheldState(parsed),
+							invalid: invalidSummaryIds(parsed, { journalLineage: lineage }),
+							decisions: parsed,
+						}
+					: await readSessionReaderProjection(file, current, parsed, { fromByte: offset, text: publicText });
+			const projectionRevision = readerProjectionRevision(projection.decisions, projection.invalid);
+			return { text, publicText, parsed, projection, projectionRevision };
+		});
+	}
 	return {
 		stat: file => {
 			const current = storage();
@@ -49,26 +99,24 @@ function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource 
 			if (current.isLoaded?.(file) === false) void current.load?.({ paths: [file] }).catch(() => undefined);
 			return current.statSync(file);
 		},
-		readFrom: async (file, offset) => (await readSessionLinesFrom(storage(), file, offset)).text,
-		parseEntries: text => {
-			const parsed = parseSessionEntries(text);
-			applyEntryPatches(parsed, WINDOW_ENTRY_PATCH_HOOKS);
-			const entries: AgentTranscriptEntry[] = [];
-			for (const entry of parsed) {
-				if (entry.type === "message") {
-					if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
-					entries.push(entry);
-				} else if (entry.type === "model_change" || isEntryPatchRecord(entry)) {
-					entries.push(entry);
-				}
-			}
-			return entries;
+		readFrom: async (file, offset) => {
+			const { publicText, parsed, projection, projectionRevision } = await readWindow(file, offset);
+			return projectionRevision
+				? applyRecordsForReader(parsed, { ...projection, window: true })
+						.map(entry => `${JSON.stringify(entry)}\n`)
+						.join("")
+				: publicText;
 		},
+		readProjectedFrom: async (file, offset): Promise<AgentTranscriptWindow> => {
+			const { text, projection, projectionRevision } = await readWindow(file, offset);
+			return new AgentTranscriptWindow(text, projectionRevision, slice => parseTranscriptEntries(slice, projection));
+		},
+		parseEntries: parseTranscriptEntries,
 	};
 }
 
 /** {@link transcriptSource} over the default session storage, for viewers without a session at hand. */
-export const agentTranscriptSource: AgentTranscriptSource = transcriptSource(defaultSessionStorage);
+export const agentTranscriptSource = transcriptSource(defaultSessionStorage);
 
 /**
  * Journals proven to be the source of a fork copy into a root, by root: the scan compares the source

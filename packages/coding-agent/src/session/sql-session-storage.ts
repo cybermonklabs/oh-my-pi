@@ -98,7 +98,13 @@ export interface SqlSessionStorageTransaction {
  * On MySQL the store runs on it a chunked read's snapshot transaction, which
  * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
  * `START TRANSACTION`, the statements that read the title and the bytes, then
- * `COMMIT`; the check at the read's end runs after that, on the client.
+ * `COMMIT`; the check at the read's end runs after that, on the client. On
+ * another it runs, at start-up, the optional kept table's open (see
+ * `#openKeptTable`): it reads the connection's `innodb_lock_wait_timeout` and
+ * `lock_wait_timeout`, sets both to 2 s, sends the open's statements outside
+ * any transaction, and sets the two back before `release()`; it calls
+ * `close()` instead where they cannot be set back, or where a statement does
+ * not answer within the open's bound.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
  * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
@@ -120,7 +126,8 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
  * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
- * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
+ * for a chunked read's snapshot and for the kept table's open at start-up
+ * (see `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
@@ -131,7 +138,8 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * read from inside the title slot runs its snapshot transaction on one, at
 	 * REPEATABLE READ whatever the server's default level is; without
 	 * `reserve()` that transaction runs in `transaction()`, at the server's
-	 * default level. SQLite never calls it.
+	 * default level. The kept table's open at start-up runs on one too, and
+	 * without `reserve()` on the client. SQLite never calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -667,17 +675,18 @@ interface DialectQueries {
 	 * places a dialect can carry one.
 	 * - `inTransaction`: `SET LOCAL`s a probe's own transaction runs first
 	 *   (PostgreSQL), which end with it and reach no other caller.
-	 * - `onOwn`: session `SET`s for the connection a MySQL open reserves for
-	 *   itself and closes afterwards. There the kept table's statements take a
-	 *   METADATA lock, whose wait is `lock_wait_timeout` (a day on MariaDB and
-	 *   a year on MySQL by default, whatever a deployment configures) and not
-	 *   `innodb_lock_wait_timeout`, so both are set; on a pooled
-	 *   connection these would reach the next caller, which is why that open
-	 *   reserves one. See {@link SqlSessionStorageBackend.#openKeptTable}.
+	 * - `onOwn`: session variables, and the whole seconds they are set to, on
+	 *   the connection a MySQL open reserves for itself. There the kept table's
+	 *   statements take a METADATA lock, whose wait is `lock_wait_timeout` (a
+	 *   day on MariaDB and a year on MySQL by default, whatever a deployment
+	 *   configures) and not `innodb_lock_wait_timeout`, so both are set; on a
+	 *   pooled connection these would reach the next caller, which is why that
+	 *   open reserves one, reads them first, and sets them back before it gives
+	 *   the connection back. See {@link SqlSessionStorageBackend.#openKeptTable}.
 	 *
 	 * SQLite has neither.
 	 */
-	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly string[] };
+	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly SessionWait[] };
 	/**
 	 * PostgreSQL and MySQL: lock exclusive, in path order, the session rows of
 	 * `count` paths, with `under` every row under `@dir` too, by the
@@ -1774,6 +1783,49 @@ const KEPT_PAUSE_DELETES = 64;
  */
 const KEPT_OPEN_BOUND_MS = 10_000;
 
+/** A session variable a statement's wait is bounded by, and the whole seconds a start-up sets it to. */
+interface SessionWait {
+	variable: string;
+	seconds: number;
+}
+
+/**
+ * The `SET`s that put `connection`'s own `waits` back as they are now (see
+ * `#openKeptTable`); undefined when the read fails or a value is not whole
+ * seconds, so the caller closes the connection rather than give it back with
+ * a wait it changed.
+ */
+async function sessionWaitsNow(
+	connection: SqlSessionStorageTransaction,
+	waits: readonly SessionWait[],
+): Promise<string[] | undefined> {
+	if (waits.length === 0) return [];
+	const read = `SELECT ${waits.map(({ variable }) => `@@SESSION.${variable} AS ${variable}`).join(", ")}`;
+	try {
+		const [row] = (await connection.unsafe(read)) as Array<Record<string, unknown> | undefined>;
+		const sets: string[] = [];
+		for (const { variable } of waits) {
+			// A number, or a bigint or a string of digits, as the driver reads an integer; anything else fails the test.
+			const seconds = String(row?.[variable] ?? "");
+			if (!/^\d+$/.test(seconds)) return undefined;
+			sets.push(`SET SESSION ${variable} = ${seconds}`);
+		}
+		return sets;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Send `statements` on `connection` in order: true when every one answered, false at the first that failed. */
+async function runEach(connection: SqlSessionStorageTransaction, statements: readonly string[]): Promise<boolean> {
+	try {
+		for (const statement of statements) await connection.unsafe(statement);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Key of the PostgreSQL advisory lock every start-up statement takes (see
  * `#setup`): the ASCII bytes of "omp_sess" read as one big-endian 64-bit
@@ -2610,7 +2662,8 @@ const PG_TABLE_COLUMNS = statement(
  * alone) is refused too, so the check fails closed. And a foreign key of
  * another table that references it: the store's updates and deletes fire that
  * key's referential action on the other table, and so the other table's
- * triggers.
+ * triggers. Beside those, an index entry in a collation the store does not
+ * support: neither PostgreSQL's own nor an ICU one.
  */
 const PG_TABLE_OBJECTS = statement(
 	"postgres",
@@ -2630,19 +2683,27 @@ const PG_TABLE_OBJECTS = statement(
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) " +
 		// An ordinary btree index whose operator class is the planter's runs that class's functions on every row
 		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
-		// or a collation in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
+		// in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
 		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
-		// installed there) run PostgreSQL's code and stay accepted, as its own collations do.
+		// installed there) run PostgreSQL's code and stay accepted.
 		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
-		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (" +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND " +
 		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
 		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
 		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
 		"WHERE n.nspname <> 'pg_catalog') " +
-		"OR EXISTS (SELECT FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
+		// The one list of the collations an index entry may have, those docs/session.md says the store supports:
+		// PostgreSQL's own, every collation in `pg_catalog` (the database default, `C`, `POSIX`, the libc locales
+		// and the ICU collations initdb made), and any ICU collation, deterministic or not, wherever
+		// `CREATE COLLATION` made it (a case-insensitive `path` column: its directory reads compare in
+		// `COLLATE "C"`, `startsWith` and `underDirectory`). Every other collation, a libc or builtin one made
+		// outside `pg_catalog`, is refused.
+		"UNION ALL SELECT DISTINCT 'index collation', " +
+		"i.indexrelid::pg_catalog.regclass::text || ' in collation ' || l.oid::pg_catalog.regcollation::text " +
+		"FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
 		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
 		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
-		"WHERE m.nspname <> 'pg_catalog')) " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND m.nspname <> 'pg_catalog' AND l.collprovider <> 'i' " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -3381,11 +3442,11 @@ function buildQueries(
 					],
 		// How the kept table's own statements bound a lock they meet. PostgreSQL's go inside the probe's own
 		// transaction as `SET LOCAL`, which ends with it and touches no other caller. MySQL's and MariaDB's are the
-		// connection's, so they go on the connection the kept open reserves for itself and closes afterwards (see
-		// #openKeptTable): there the kept table's statements take a METADATA lock, bounded by `lock_wait_timeout`
-		// (a day on MariaDB and a year on MySQL by default), not by `innodb_lock_wait_timeout`, so both are set.
-		// Measured with the table locked: the probe shows as `Waiting for table metadata lock` and this 2 s ends
-		// it. SQLite has no such knob.
+		// connection's, so they go on the connection the kept open reserves for itself, which sets them back before
+		// it gives the connection back (see #openKeptTable): there the kept table's statements take a METADATA
+		// lock, bounded by `lock_wait_timeout` (a day on MariaDB and a year on MySQL by default), not by
+		// `innodb_lock_wait_timeout`, so both are set. Measured with the table locked: the probe shows as `Waiting
+		// for table metadata lock` and this 2 s ends it. SQLite has no such knob.
 		keptProbeWaits: {
 			postgres: {
 				inTransaction: ["SET LOCAL lock_timeout = '2s'", "SET LOCAL statement_timeout = '5s'"],
@@ -3393,7 +3454,10 @@ function buildQueries(
 			},
 			mysql: {
 				inTransaction: [],
-				onOwn: ["SET SESSION innodb_lock_wait_timeout = 2", "SET SESSION lock_wait_timeout = 2"],
+				onOwn: [
+					{ variable: "innodb_lock_wait_timeout", seconds: 2 },
+					{ variable: "lock_wait_timeout", seconds: 2 },
+				],
 			},
 			sqlite: { inTransaction: [], onOwn: [] },
 		}[adapter],
@@ -6419,11 +6483,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// and 86,400 s on MariaDB (a day), and a deployment may configure anything. On a pooled connection a
 		// blocked statement of this optional step held the pool for that whole wait, and every required check
 		// queued behind it, so at a one-connection pool a start-up took the configured wait where the step's own
-		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: the store closes that
-		// connection, which ends the statement on the server and frees the slot, and the settings go with it
-		// rather than onto the next caller. Measured at a one-connection pool with the table locked: a signed
-		// start-up takes 2.013 s on MySQL 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s
-		// for the pooled shape under a 15 s configured wait.
+		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: a step that does not
+		// answer within it closes that connection, which ends the statement on the server and frees the slot, and
+		// the tightened settings go with it. A step that answers gives the connection back with both settings as
+		// they were before this open set them, so the pool's next caller gets it as the client left it, its
+		// isolation level and every other session setting with it: closed there too, a client's one connection
+		// came back new, at the server's defaults. One whose settings cannot be read, or set back within the
+		// bound, is closed.
+		// Measured at a one-connection pool with the table locked: a signed start-up takes 2.013 s on MySQL
+		// 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s for the pooled shape under a 15 s
+		// configured wait.
 		//
 		// PostgreSQL does not reserve: its statements go through the store's own read and transaction helpers, so
 		// each keeps the `pg_catalog` search_path lock every statement of this store runs under, and its bounds
@@ -6433,19 +6502,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#adapter === "mysql"
 				? await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined)
 				: undefined;
+		const waits = this.#q.keptProbeWaits.onOwn;
+		// The `SET`s that put the reserved connection's waits back, read before this open changes them; undefined
+		// leaves the connection to be closed.
+		let restore: string[] | undefined;
+		let answered = false;
 		let dropped = false;
+		const bound = Promise.withResolvers<"unanswered">();
+		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
 		const drop = async (): Promise<void> => {
 			if (!reserved || dropped) return;
 			dropped = true;
-			// Closed, never released: its wait settings are tightened, and the next caller of a pooled connection
-			// must not inherit them.
+			// Set back within the same bound as the step, so a reply that never comes closes the connection too.
+			const setBack = answered && restore ? runEach(reserved, restore) : Promise.resolve(false);
+			if ((await Promise.race([setBack, bound.promise])) === true) {
+				await Promise.resolve()
+					.then(() => reserved.release())
+					.catch(() => undefined);
+				return;
+			}
+			// Closed otherwise: the next caller of a pooled connection must not inherit the tightened waits, and a
+			// statement still waiting there ends with it.
 			await Promise.resolve(reserved.close()).catch(() => undefined);
 		};
-		const bound = Promise.withResolvers<"unanswered">();
-		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
+		// The read of the waits and their `SET`s run within the bound too. A `SET` that fails records nothing, as a
+		// failure of the step does, rather than refusing the start-up. Waits that cannot be read change nothing
+		// else: the step runs as before, and the connection is closed at the end instead of given back.
+		const open = async (): Promise<boolean> => {
+			if (reserved) {
+				restore = await sessionWaitsNow(reserved, waits);
+				for (const { variable, seconds } of waits) {
+					await reserved.unsafe(`SET SESSION ${variable} = ${seconds}`);
+				}
+			}
+			return this.#keptTableUsable(name, reserved, without);
+		};
 		try {
-			if (reserved) for (const set of this.#q.keptProbeWaits.onOwn) await reserved.unsafe(set);
-			const opening = this.#keptTableUsable(name, reserved, without).catch(err => {
+			const opening = open().catch(err => {
 				without(toError(err).message);
 				return false;
 			});
@@ -6458,10 +6551,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				without(`it did not answer within ${KEPT_OPEN_BOUND_MS} ms`);
 				return;
 			}
+			answered = true;
 			this.#kept = answer;
 		} finally {
-			clearTimeout(timer);
 			await drop();
+			clearTimeout(timer);
 		}
 	}
 
@@ -7307,7 +7401,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					"relation kind": `relation kind ${object.name}, not an ordinary table`,
 					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
 					index: `index ${object.name} on an expression or with a predicate`,
-					"index class": `index ${object.name} on an operator class or collation the store does not declare`,
+					"index class": `index ${object.name} on an operator class outside pg_catalog`,
+					"index collation": `index ${object.name}, which the store does not support (it takes PostgreSQL's own collations and ICU ones)`,
 					inheritance: `table ${object.name} inheriting from it`,
 					"referenced by": `a foreign key of table ${object.name} referencing it`,
 				}[object.kind] ?? `${object.kind} ${object.name}`,

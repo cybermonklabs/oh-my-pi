@@ -14,6 +14,8 @@ import * as path from "node:path";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { getSessionsDir, isEnoent, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { observeSessionRead } from "@oh-my-pi/pi-utils/session-reader-census";
+import { WITHHELD_ENTRY_CUSTOM_TYPE, withheldPlaceholderText } from "@oh-my-pi/pi-utils/session-reader-projection";
 import { initDb, isScheduledCatalogModel } from "./db";
 import { extractFolderFromPath, parseAllSessionEntries, resolveUsageTotal } from "./parser";
 import { getSessionRollups } from "./rollup";
@@ -35,7 +37,7 @@ export class TracePathError extends Error {}
  * span assembly changes so browsers don't revalidate stale cached bodies
  * against an unchanged transcript mtime.
  */
-export const TRACE_ETAG_VERSION = 6;
+export const TRACE_ETAG_VERSION = 7;
 
 const MAX_TRACK_DEPTH = 6;
 const LABEL_MAX = 80;
@@ -170,6 +172,8 @@ function resolveSessionPath(fileParam: string): string {
 
 /** Read a transcript, transparently gunzipping gc-compressed sessions. */
 async function readTranscript(resolved: string): Promise<Uint8Array> {
+	observeSessionRead("readRawFile", resolved);
+	if (resolved.endsWith(".gz")) observeSessionRead("inflateArchivedBytes", resolved);
 	const bytes = await Bun.file(resolved).bytes();
 	return resolved.endsWith(".gz") ? Bun.gunzipSync(bytes) : bytes;
 }
@@ -373,6 +377,15 @@ function scanTranscript(
 		}
 		if (entry.type === "reset_boundary" && envelopeTs !== undefined) {
 			markers.push({ time: envelopeTs, kind: "reset", label: "reset" });
+			continue;
+		}
+		if (
+			entry.type === "custom_message" &&
+			entry.customType === WITHHELD_ENTRY_CUSTOM_TYPE &&
+			typeof entry.id === "string" &&
+			envelopeTs !== undefined
+		) {
+			markers.push({ time: envelopeTs, kind: "withheld", label: withheldPlaceholderText(entry.id) });
 			continue;
 		}
 
@@ -1112,6 +1125,8 @@ const metadataCache = new Map<string, SessionMetadata & { mtimeMs: number }>();
 
 /** Read enough decompressed transcript bytes to cover the title slot and session header. */
 async function readSessionMetadataHead(file: string): Promise<string> {
+	observeSessionRead("readRawFile", file);
+	if (file.endsWith(".gz")) observeSessionRead("inflateArchivedBytes", file);
 	if (!file.endsWith(".gz")) return Bun.file(file).slice(0, TITLE_SCAN_BYTES).text();
 
 	const reader = Bun.file(file).stream().pipeThrough(new DecompressionStream("gzip")).getReader();

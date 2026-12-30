@@ -52,6 +52,15 @@ func recordEntry(id, parent, patches string) string {
 	return fmt.Sprintf(`{"type":"custom","customType":"entry_patch","id":%q,"parentId":%s,"timestamp":"t","data":{"patches":%s}}`, id, parentJSON(parent), patches)
 }
 
+const (
+	patchedContent = `[{"type":"text","text":"patched output"}]`
+	pruneNotice    = "prune notice"
+)
+
+func pruneEntry(id, parent, entryID string) string {
+	return fmt.Sprintf(`{"type":"custom","customType":"tool_result_prune","id":%q,"parentId":%s,"timestamp":"t","data":{"results":[{"entryId":%q,"notice":%q,"prunedAt":10}]}}`, id, parentJSON(parent), entryID, pruneNotice)
+}
+
 func entries(t *testing.T, texts ...string) []map[string]json.RawMessage {
 	t.Helper()
 	out := make([]map[string]json.RawMessage, 0, len(texts))
@@ -527,6 +536,169 @@ func TestGetSubagentMessagesAppliesARecordWithinItsReply(t *testing.T) {
 	}
 	assertSameJSON(t, result.Content, json.RawMessage(elidedContent))
 	assertSameJSON(t, read.EntryPatches, []any{map[string]any{"entryId": "a0", "message": map[string]any{"elidedOutputTokens": 9}}})
+}
+
+// The server applies a window's patch and prune records in journal order; the
+// client applies them again within the reply. If it applied the patch records
+// alone, a patch the prune came after would bring the pruned output back (a
+// later prune must leave the prune notice).
+func TestGetSubagentMessagesKeepsJournalOrderWithinAReply(t *testing.T) {
+	notice := fmt.Sprintf(`[{"type":"text","text":%q}]`, pruneNotice)
+	patch := recordEntry("p1", "t1", `[{"entryId":"t1","message":{"content":`+patchedContent+`}}]`)
+	prune := pruneEntry("x1", "t1", "t1")
+	for _, order := range []struct {
+		name     string
+		records  []string
+		expected string
+	}{
+		{"prune only", []string{prune}, notice},
+		{"patch then prune", []string{patch, prune}, notice},
+		{"prune then patch", []string{prune, patch}, patchedContent},
+		{"patch only", []string{patch}, patchedContent},
+	} {
+		// As the server sends it (records applied) and as an older one did (not applied).
+		for _, served := range []string{order.expected, heavyContent} {
+			t.Run(fmt.Sprintf("%s, served effective %t", order.name, served == order.expected), func(t *testing.T) {
+				c, s := startFake(t, readyV1, nil)
+				texts := append([]string{userEntry("u1", "", "go"), toolResultEntry("t1", "u1", served)}, order.records...)
+				read := answered(t, s, subagentReply(t, "/s.jsonl", 0, 100, texts...), func() (SubagentTranscriptRead, error) {
+					return c.GetSubagentMessages(context.Background(), GetSubagentMessagesCommand{SessionFile: Ptr("/s.jsonl")})
+				})
+				var entry map[string]json.RawMessage
+				for _, held := range read.Entries {
+					if id, _ := rawString(held["id"]); id == "t1" {
+						entry = held
+					}
+				}
+				if entry == nil {
+					t.Fatalf("no t1 entry: %+v", read.Entries)
+				}
+				assertSameJSON(t, object(t, string(entry["message"]))["content"], json.RawMessage(order.expected))
+				if len(read.Messages) != 2 {
+					t.Fatalf("messages: %+v", read.Messages)
+				}
+				result, ok := read.Messages[1].Value.(ToolResultMessage)
+				if !ok {
+					t.Fatalf("message %T", read.Messages[1].Value)
+				}
+				assertSameJSON(t, result.Content, json.RawMessage(order.expected))
+				if len(read.EntryPatches) != 0 {
+					t.Fatalf("entry patches %+v", read.EntryPatches)
+				}
+			})
+		}
+	}
+}
+
+// A prune can land in a later window than the result it blanks, and a patch
+// can follow that prune in a window after it. The client lists each as a
+// patch in file order, so a caller that holds the result shows the notice
+// after the prune and the patch after the later patch.
+func TestGetSubagentMessagesReturnsThePruneOfAnEarlierReply(t *testing.T) {
+	c, s := startFake(t, readyV1, nil)
+	notice := fmt.Sprintf(`[{"type":"text","text":%q}]`, pruneNotice)
+	later := `[{"type":"text","text":"later patch"}]`
+	read := func(fromByte *int64, data string) SubagentTranscriptRead {
+		return answered(t, s, data, func() (SubagentTranscriptRead, error) {
+			return c.GetSubagentMessages(context.Background(), GetSubagentMessagesCommand{SessionFile: Ptr("/s.jsonl"), FromByte: fromByte})
+		})
+	}
+	first := read(nil, subagentReply(t, "/s.jsonl", 0, 100,
+		userEntry("u1", "", "go"), toolResultEntry("t1", "u1", patchedContent),
+		recordEntry("p1", "t1", `[{"entryId":"t1","message":{"content":`+patchedContent+`}}]`)))
+	held := map[string]map[string]json.RawMessage{}
+	for _, entry := range first.Entries {
+		id, _ := rawString(entry["id"])
+		held[id] = entry
+	}
+	var shown []any
+	var result ToolResultMessage
+	for _, page := range []struct {
+		fromByte int64
+		data     string
+	}{
+		{100, subagentReply(t, "/s.jsonl", 100, 200, pruneEntry("x1", "p1", "t1"))},
+		{200, subagentReply(t, "/s.jsonl", 200, 300,
+			recordEntry("p2", "x1", `[{"entryId":"t1","message":{"content":`+later+`}}]`))},
+	} {
+		got := read(Ptr(page.fromByte), page.data)
+		// What a caller that holds the earlier entries does with the patches.
+		for _, patch := range got.EntryPatches {
+			if target, ok := held[patch.EntryID]; ok && EntryAcceptsPatch(target, patch) {
+				SetPatchedFields(target, patch)
+			}
+		}
+		var message AgentMessage
+		if err := message.UnmarshalJSON(held["t1"]["message"]); err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		if result, ok = message.Value.(ToolResultMessage); !ok {
+			t.Fatalf("message %T", message.Value)
+		}
+		shown = append(shown, normalized(t, result.Content))
+	}
+	if want := []any{normalized(t, json.RawMessage(notice)), normalized(t, json.RawMessage(later))}; !reflect.DeepEqual(shown, want) {
+		t.Fatalf("shown %v\nwant  %v", shown, want)
+	}
+	if result.PrunedAt == nil || *result.PrunedAt != 10 {
+		t.Fatalf("prunedAt %v", result.PrunedAt)
+	}
+}
+
+// A record can lie before the result it names, and a window read can end
+// between them. The client holds the record and sets its fields when the
+// result arrives, so the result reads as a read of the whole transcript gives
+// it. If the client only listed the record, the caller, which holds no entry
+// with that id yet, would have nothing to apply it to and the prune would be
+// lost.
+func TestGetSubagentMessagesHoldsARecordReadBeforeItsTarget(t *testing.T) {
+	c, s := startFake(t, readyV1, nil)
+	notice := fmt.Sprintf(`[{"type":"text","text":%q}]`, pruneNotice)
+	read := func(file string, fromByte *int64, data string) SubagentTranscriptRead {
+		return answered(t, s, data, func() (SubagentTranscriptRead, error) {
+			return c.GetSubagentMessages(context.Background(), GetSubagentMessagesCommand{SessionFile: &file, FromByte: fromByte})
+		})
+	}
+	contents := func(got SubagentTranscriptRead) map[string]any {
+		out := map[string]any{}
+		for _, entry := range got.Entries {
+			if kind, _ := rawString(entry["type"]); kind != "message" {
+				continue
+			}
+			id, _ := rawString(entry["id"])
+			var message AgentMessage
+			if err := message.UnmarshalJSON(entry["message"]); err != nil {
+				t.Fatal(err)
+			}
+			if result, ok := message.Value.(ToolResultMessage); ok {
+				out[id] = normalized(t, result.Content)
+			}
+		}
+		return out
+	}
+	first := read("/s.jsonl", nil, subagentReply(t, "/s.jsonl", 0, 100,
+		userEntry("u1", "", "go"), pruneEntry("x1", "u1", "t1")))
+	// The first reply lists the record whose target it has not read.
+	if len(first.EntryPatches) != 1 || first.EntryPatches[0].EntryID != "t1" {
+		t.Fatalf("first reply patches %+v", first.EntryPatches)
+	}
+	second := read("/s.jsonl", Ptr[int64](100), subagentReply(t, "/s.jsonl", 100, 200,
+		toolResultEntry("t1", "x1", heavyContent), toolResultEntry("t2", "t1", heavyContent)))
+	// Control: the same transcript in one reply.
+	whole := read("/whole.jsonl", nil, subagentReply(t, "/whole.jsonl", 0, 200,
+		userEntry("u1", "", "go"), pruneEntry("x1", "u1", "t1"),
+		toolResultEntry("t1", "x1", heavyContent), toolResultEntry("t2", "t1", heavyContent)))
+	want := map[string]any{"t1": normalized(t, json.RawMessage(notice)), "t2": normalized(t, json.RawMessage(heavyContent))}
+	if got := contents(whole); !reflect.DeepEqual(got, want) {
+		t.Fatalf("whole %v\nwant  %v", got, want)
+	}
+	if got := contents(second); !reflect.DeepEqual(got, want) {
+		t.Fatalf("second reply %v\nwant         %v", got, want)
+	}
+	if len(second.EntryPatches) != 0 {
+		t.Fatalf("second reply patches %+v", second.EntryPatches)
+	}
 }
 
 // A poll ends where the file ends, so a record an elide pass appends last ends

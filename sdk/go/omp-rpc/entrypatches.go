@@ -234,6 +234,73 @@ func EntryPatchesOf(record map[string]json.RawMessage) (patches []EntryPatch, ok
 	return patches, true
 }
 
+// ToolResultPruneCustomType is the `customType` of a `tool_result_prune`
+// record: the tool results a prune pass blanked in place.
+const ToolResultPruneCustomType = "tool_result_prune"
+
+// toolResultPrunePatchesOf returns the patches of data, the `data` of a
+// `tool_result_prune` record: one per result, setting the result's `content`
+// to a text block of its notice and its `prunedAt`. ok is false unless each
+// result has a string `entryId`, a string `notice` and a numeric `prunedAt`.
+func toolResultPrunePatchesOf(data json.RawMessage) (patches []EntryPatch, ok bool) {
+	members, ok := rawObject(data)
+	if !ok || jsonKind(members["results"]) != '[' {
+		return nil, false
+	}
+	items, err := splitArray(members["results"])
+	if err != nil {
+		return nil, false
+	}
+	patches = make([]EntryPatch, 0, len(items))
+	for _, item := range items {
+		result, ok := rawObject(item)
+		if !ok {
+			return nil, false
+		}
+		entryID, isID := rawString(result["entryId"])
+		_, isNotice := rawString(result["notice"])
+		if !isID || !isNotice || jsonKind(result["prunedAt"]) != '0' {
+			return nil, false
+		}
+		content := []byte(`[{"type":"text","text":`)
+		content = append(content, bytes.TrimSpace(result["notice"])...)
+		content = append(content, "}]"...)
+		patches = append(patches, EntryPatch{
+			EntryID: entryID,
+			Message: map[string]json.RawMessage{
+				"content":  content,
+				"prunedAt": bytes.Clone(bytes.TrimSpace(result["prunedAt"])),
+			},
+		})
+	}
+	return patches, true
+}
+
+// IsReplayedRecord reports whether entry is a record a reader replays over
+// the entries it holds: an `entry_patch` or a `tool_result_prune` record.
+func IsReplayedRecord(entry map[string]json.RawMessage) bool {
+	kind, _ := rawString(entry["type"])
+	customType, _ := rawString(entry["customType"])
+	return kind == "custom" && (customType == EntryPatchCustomType || customType == ToolResultPruneCustomType)
+}
+
+// ReplayedPatchesOf returns the patches record sets, in its order; ok is
+// false when its `data` is malformed or record is not a replayed record.
+// For a `tool_result_prune` record: one patch per result it blanks, setting
+// the result's `content` to its notice and its `prunedAt`, as a load's prune
+// does. A reader that applies these in file order keeps journal order
+// between the two kinds: a prune after a patch blanks the patched result,
+// and a patch after a prune sets its fields over the blank.
+func ReplayedPatchesOf(record map[string]json.RawMessage) (patches []EntryPatch, ok bool) {
+	switch customType, _ := rawString(record["customType"]); customType {
+	case EntryPatchCustomType:
+		return EntryPatchesOf(record)
+	case ToolResultPruneCustomType:
+		return toolResultPrunePatchesOf(record["data"])
+	}
+	return nil, false
+}
+
 func hasAny(fields map[string]json.RawMessage, keys []string) bool {
 	for _, key := range keys {
 		if _, present := fields[key]; present {
@@ -342,6 +409,27 @@ func targetIDOf(entry map[string]json.RawMessage) (string, bool) {
 // of another shape, is skipped and reported to onSkip (which may be nil).
 // It reports whether any field was set.
 func ApplyEntryPatches(entries []map[string]json.RawMessage, onSkip func(EntryPatchSkip)) bool {
+	return applyRecords(entries, IsEntryPatchRecord, EntryPatchesOf, onSkip)
+}
+
+// ApplySessionRecords is ApplyEntryPatches over the `entry_patch` and the
+// `tool_result_prune` records of entries, in journal order, as
+// ReplayedPatchesOf reads them: a prune after a patch blanks the patched
+// result, and a patch after a prune sets its fields over the blank, as a load
+// of the transcript does. Applying them again over entries they already made
+// effective changes nothing.
+func ApplySessionRecords(entries []map[string]json.RawMessage, onSkip func(EntryPatchSkip)) bool {
+	return applyRecords(entries, IsReplayedRecord, ReplayedPatchesOf, onSkip)
+}
+
+// applyRecords sets, in place, the patches patchesOf reads from each entry
+// isRecord holds, in file order, as ApplyEntryPatches describes.
+func applyRecords(
+	entries []map[string]json.RawMessage,
+	isRecord func(map[string]json.RawMessage) bool,
+	patchesOf func(map[string]json.RawMessage) ([]EntryPatch, bool),
+	onSkip func(EntryPatchSkip),
+) bool {
 	skip := func(s EntryPatchSkip) {
 		if onSkip != nil {
 			onSkip(s)
@@ -350,11 +438,11 @@ func ApplyEntryPatches(entries []map[string]json.RawMessage, onSkip func(EntryPa
 	var byID map[string]map[string]json.RawMessage
 	changed := false
 	for _, entry := range entries {
-		if !IsEntryPatchRecord(entry) {
+		if !isRecord(entry) {
 			continue
 		}
 		recordID, _ := rawString(entry["id"])
-		patches, ok := EntryPatchesOf(entry)
+		patches, ok := patchesOf(entry)
 		if !ok {
 			skip(EntryPatchSkip{Reason: EntryPatchMalformed, RecordID: recordID})
 			continue

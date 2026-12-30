@@ -794,10 +794,11 @@ describe("AgentSession per-turn prune persistence", () => {
 				}, 45_000);
 			}
 
-			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` (DISPOSE_TIMEOUT_MS, 20 s), then collection
-			// (COLLECT_DEADLINE_MS, 15 s): 45 s covers them.
+			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` (DISPOSE_TIMEOUT_MS, 20 s), the dispose
+			// (DISPOSE_TIMEOUT_MS, 20 s), then collection (COLLECT_DEADLINE_MS, 15 s): 65 s covers them.
 			it("releases the summarized-away call the stale pass looked up when /new fails to save its new journal", async () => {
 				const call = await lookUpSummarizedAwayCall();
+				const branch = sessionManager.getBranch().map(entry => entry.id);
 				const failure = new Error("injected journal write failure");
 				const ensureOnDisk = vi.spyOn(sessionManager, "ensureOnDisk").mockRejectedValue(failure);
 				let outcome: unknown;
@@ -814,11 +815,14 @@ describe("AgentSession per-turn prune persistence", () => {
 					ensureOnDisk.mockRestore();
 				}
 
-				// The manager dropped the old conversation, then failed to write the new journal.
+				// The new journal failed to write before `/new` committed, so the session rolled back to the
+				// conversation it had: the manager holds the old branch again, the summarized-away call with it.
 				expect(outcome).toBe(failure);
-				expect(sessionManager.getBranch()).toEqual([]);
+				expect(sessionManager.getBranch().map(entry => entry.id)).toEqual(branch);
+				// Nothing the failed `/new` or the stale pass kept holds the call once that conversation ends.
+				await withTimeout(session.dispose(), DISPOSE_TIMEOUT_MS, "Timed out disposing the session");
 				expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
-			}, 45_000);
+			}, 65_000);
 
 			// Two turns and `/clear` between them, each within SETTLE_TIMEOUT_MS (5 s): 20 s covers them.
 			it("leaves the history before /clear out of the passes after it", async () => {

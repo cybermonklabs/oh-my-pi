@@ -172,14 +172,33 @@ apply them (`ApplyEntryPatches`, `EntryPatchesOf`, `EntryAcceptsPatch`, `SetPatc
   already carry each record's fields, since the server serves its live entries, and the client
   never applies a record again: a record the server holds can keep a value a later rewrite-only
   pass replaced.
-- `Client.GetSubagentMessages` applies each reply's records to its entries, lists no record, and
-  returns the patches of records whose target the reply lacks (an entry an earlier reply
+- `Client.GetSubagentMessages` applies each reply's `entry_patch` and `tool_result_prune` records to its entries in journal order, lists no `entry_patch` record (a `tool_result_prune` record stays among the entries), and returns the patches of those records, a prune as the patch that sets the result's `content` to its notice and its `prunedAt`, whose target the reply lacks (an entry an earlier reply
   returned) in `SubagentTranscriptRead.EntryPatches`, in file order. An entry whose parent is a
   record takes the record's parent, also for a record an earlier reply of the same session file
   returned since its last read from the start (`FromByte` 0, or `Reset`): for that the client
   keeps the id and parent of each record it hid, per session file, and no entry. Apply each patch
-  to the entry you hold with that `EntryID`, when `EntryAcceptsPatch` holds, with
-  `SetPatchedFields`, and decode its `message` again.
+  to the last entry you hold with that `EntryID`, when `EntryAcceptsPatch` holds, with
+  `SetPatchedFields`, and decode its `message` again. `Messages` follow the reply's entries as
+  the client returns them, with the server's withheld placeholders in their places. A record can
+  lie before the entry it names (a `tool_result_prune` written before the result it blanks was
+  read back), and a reply can end between them. The client lists the patches of such a record as
+  well, and keeps the patches of every record it reads, per session file and entry id, until a
+  read from the start: when an entry with that id arrives in a later reply, it sets their fields
+  on it before the records of its own reply. So you apply a patch only to an entry an earlier
+  reply gave you, and never keep one for an entry you have not read. A patch whose target never
+  arrives stays listed and is never dropped.
+- Of the entries that share an id, a record names the last in the file. When an entry arrives
+  with the id of an entry an earlier reply returned and records name it, the earlier entry must
+  hold its own values again. If the client set the records' fields on it itself, it sets its
+  values back on that map and lists it in `SubagentTranscriptRead.RestoredEntries`: put each in
+  place of the last entry you hold with its id, and decode its `message` again, before you apply
+  `EntryPatches`. Otherwise (the server applied a record in the earlier entry's reply, or you
+  applied a listed patch to it), the client reads the transcript again from byte 0 and returns
+  that reply, with `Reset` set. If that read would come back to the same reply (a transcript
+  longer than one reply), it returns the reply instead and lists the ids of those earlier entries
+  in `UnrestoredEntryIDs`: they still hold the records' fields. It keeps the `NextByte` of the
+  reply that last made it read again, per session file, and does not read again for a reply that
+  starts before it until the server reports `Reset`.
 - `Commands.GetEntries`, `Commands.GetTree` and `Commands.GetSubagentMessages` return the answer
   as the server sent it, records included.
 

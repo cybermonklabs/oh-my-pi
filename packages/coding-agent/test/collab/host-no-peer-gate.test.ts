@@ -29,16 +29,22 @@ function makeFixture(): Fixture {
 		emit: () => {},
 		append: () => {},
 	} as unknown as Fixture;
+	// The entries appended so far: a session manager holds an entry before it reports it appended.
+	const entries = new Map<string, SessionEntry>();
 	const sessionManager: { onEntryAppended?: (entry: SessionEntry) => void; [key: string]: unknown } = {
 		getSessionId: () => sessionId,
 		getCwd: () => "/tmp/collab-no-peer-test",
+		getEntry: (id: string) => entries.get(id),
 		snapshotForReplication: () => ({
 			header: { type: "session", id: sessionId, timestamp: "2026-07-20T00:00:00Z", cwd: "/tmp/collab-no-peer-test" },
 			entries: [],
 		}),
 		onEntryAppended: undefined,
 	};
-	fixture.append = entry => sessionManager.onEntryAppended?.(entry);
+	fixture.append = entry => {
+		entries.set(entry.id, entry);
+		sessionManager.onEntryAppended?.(entry);
+	};
 	fixture.ctx = {
 		settings: Settings.isolated(),
 		sessionManager,

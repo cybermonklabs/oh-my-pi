@@ -2009,10 +2009,10 @@ describe("a turn appended after another writer's entries", () => {
 		expect(await manager.takeInForeignWrites()).toBe(false);
 		manager.appendMessage(userTurn("after the contested rewrite"));
 		await manager.flush();
-		expect(userTurnsOf((await reopen(sibling, manager.getSessionDir())).getBranch())).toEqual([
-			"locally edited",
-			"after the contested rewrite",
-		]);
+		const reopened = await reopen(sibling, manager.getSessionDir());
+		expect(fs.readFileSync(sibling, "utf8")).toContain("locally edited");
+		expect(reopened.isEntryWithheld(id)).toBe(true);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["after the contested rewrite"]);
 		expect(persistenceErrors).toEqual([]);
 	});
 

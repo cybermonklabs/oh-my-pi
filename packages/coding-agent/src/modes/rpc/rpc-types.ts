@@ -23,6 +23,7 @@ import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { ResolveWithheldChoice, WithheldEntryInfo } from "../../session/session-manager";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
@@ -82,7 +83,14 @@ export type RpcCommand =
 	| { id?: string; type: "set_subagent_subscription"; level: RpcSubagentSubscriptionLevel }
 	| { id?: string; type: "set_event_filter"; events: string[] | null; messageUpdates?: RpcMessageUpdates }
 	| { id?: string; type: "get_subagents" }
-	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
+	| {
+			id?: string;
+			type: "get_subagent_messages";
+			subagentId?: string;
+			sessionFile?: string;
+			fromByte?: number;
+			projectionRevision?: string;
+	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
 	// Live voice (GPT live bound to this session)
@@ -128,6 +136,9 @@ export type RpcCommand =
 	// Session
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
+	| { id?: string; type: "list_withheld_entries" }
+	| { id?: string; type: "preview_withheld_left"; conflictId: string }
+	| { id?: string; type: "resolve_withheld_entry"; conflictId: string; choice: RpcResolveWithheldChoice }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
 	| { id?: string; type: "branch"; entryId: string }
@@ -165,6 +176,24 @@ export type RpcCommand =
 	| { id?: string; type: "btw"; question: string; recordId?: string }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "get_btw_history" };
+
+export type RpcResolveWithheldChoice =
+	| Exclude<ResolveWithheldChoice, { kind: "take-left" }>
+	| { kind: "take-left"; previewToken: string };
+
+export interface RpcWithheldLeftPreview {
+	fields: Record<string, unknown>;
+	previewToken: string;
+}
+
+type RpcWithheldFailure = { ok: false; reason: "stale-conflict" | "source-unavailable" };
+
+export type RpcPreviewWithheldOutcome = { ok: true; preview: RpcWithheldLeftPreview } | RpcWithheldFailure;
+
+export type RpcResolveWithheldOutcome =
+	| { ok: true }
+	| RpcWithheldFailure
+	| { ok: false; reason: "preview-changed"; preview: RpcWithheldLeftPreview };
 
 // ============================================================================
 // RPC State
@@ -441,6 +470,8 @@ export interface RpcSubagentMessagesResult {
 	reset: boolean;
 	entries: FileEntry[];
 	messages: AgentMessage[];
+	/** Changes when already delivered entries need to be read again through a new projection. */
+	projectionRevision?: string;
 }
 
 // ============================================================================
@@ -618,6 +649,27 @@ export type RpcResponse =
 	// Session
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
+	| {
+			id?: string;
+			type: "response";
+			command: "list_withheld_entries";
+			success: true;
+			data: { entries: WithheldEntryInfo[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "preview_withheld_left";
+			success: true;
+			data: RpcPreviewWithheldOutcome;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "resolve_withheld_entry";
+			success: true;
+			data: RpcResolveWithheldOutcome;
+	  }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "branch"; success: true; data: { text: string; cancelled: boolean } }

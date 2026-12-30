@@ -381,6 +381,8 @@ describe("a fresh spawn's open", () => {
 			ends.unshift(() => ours.close());
 			const notices: string[] = [];
 			ours.onPersistenceNotice(notice => notices.push(notice.reason));
+			const failures: string[] = [];
+			ours.onPersistenceError(error => failures.push(error.message));
 			ours.appendMessage(assistant("our answer"));
 			await movedOff(ours, childFile);
 			await ours.flush();
@@ -393,6 +395,8 @@ describe("a fresh spawn's open", () => {
 			// The path is another live session's (its claim), or holds its stored transcript: either way this
 			// session goes on beside it and writes nothing there.
 			expect(notices.some(reason => reason === "replaced" || reason === "open-elsewhere")).toBe(true);
+			// Nothing of this session was lost, so nothing reports a failure, the first write begun at the path included.
+			expect(failures).toEqual([]);
 		});
 	}
 

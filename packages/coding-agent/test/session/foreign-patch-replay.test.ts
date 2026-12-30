@@ -378,18 +378,29 @@ describe("a patch another writer made to what decides this session's replay", ()
 	});
 
 	it.each([
-		{ read: "read whole", partly: false },
-		{ read: "read from its newest compaction on", partly: true },
+		{ read: "read whole", partly: false, closeCreator: false, olderSummary: true },
+		// The second manager's first write moves off the file its creator still holds: that leave opens a debt, both
+		// summaries cross it and are invalid, so the request sends the turns they cover and neither summary.
+		{ read: "read from its newest compaction on", partly: true, closeCreator: false, olderSummary: false },
+		{
+			read: "read from its newest compaction on after its creator closed",
+			partly: true,
+			closeCreator: true,
+			olderSummary: true,
+		},
 	])(
 		"reads the history behind a compaction another writer gave OpenAI-native history, on a session $read",
-		async ({ partly }) => {
-			const creator = createManager(partly ? "openai-native-partly" : "openai-native");
+		async ({ partly, closeCreator, olderSummary }) => {
+			const creator = createManager(
+				partly ? `openai-native-partly${closeCreator ? "-closed" : ""}` : "openai-native",
+			);
 			if (partly) appendOlderTurns(creator);
 			const { compactionId } = seed(creator, { probe: "before" }, { older: true });
 			let sessionManager = creator;
 			if (partly) {
 				await creator.flush();
 				const file = creator.getSessionFile()!;
+				if (closeCreator) await creator.close();
 				sessionManager = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
 					suppressBreadcrumb: true,
 				});
@@ -404,8 +415,10 @@ describe("a patch another writer made to what decides this session's replay", ()
 				after: sent.includes("MARK_MID_PROMPT"),
 				olderSummary: sent.includes("MARK_OLDER_SUMMARY"),
 				historyLoaded: sessionManager.isHistoryLoaded(),
-			}).toEqual({ before: false, after: true, olderSummary: true, historyLoaded: true });
-			if (partly) await sessionManager.close();
+			}).toEqual({ before: false, after: true, olderSummary, historyLoaded: true });
+			// The session's dispose closes its manager last: an older entry cannot be read once the manager closed, and
+			// the exit record's read can need one.
+			if (partly) await Promise.all(sessions.splice(0).map(session => session.dispose()));
 		},
 		120_000,
 	);
@@ -544,6 +557,48 @@ describe("a patch another writer made to what decides this session's replay", ()
 		const sent = JSON.stringify(mock.calls[0]?.context.messages);
 		expect(sent).toContain("FROZEN NOTE AFTER PATCH");
 		expect(sent).not.toContain("FROZEN NOTE BEFORE PATCH");
+	});
+
+	it("sends the turns a summary stood for once a write of the request's preparation takes in its invalidation", async () => {
+		const manager = createManager("invalidated-in-preparation");
+		const { compactionId } = seed(manager, {});
+		const { session, mock } = startSession(manager);
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let invalidated = false;
+		await manager.flush();
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			await render.apply(this, args);
+			if (invalidated || !args[0]) return;
+			invalidated = true;
+			// Another writer's record that the compaction's inputs changed, taken in after the request's take-in by a
+			// write of its preparation: no patch names an entry.
+			await recordElsewhere(manager, "compaction_invalidated", { compactionIds: [compactionId] }, false);
+			manager.appendCustomEntry("probe", {});
+			await manager.flush();
+		});
+
+		await session.prompt("Continue after the invalidation.");
+
+		const reloaded = await reloadedContext(manager);
+		const sent = JSON.stringify(mock.calls[0]?.context.messages ?? []);
+		expect({
+			invalidated,
+			invalid: manager.getInvalidCompactionIds().has(compactionId),
+			summary: sent.includes("MARK_SUMMARY"),
+			covered: sent.includes("MARK_OLD_PROMPT"),
+			request: sent,
+			live: shapeOf(session.messages),
+		}).toEqual({
+			invalidated: true,
+			invalid: true,
+			summary: false,
+			covered: true,
+			request: JSON.stringify(convertToLlm(reloaded.slice(0, -1))),
+			live: shapeOf(reloaded),
+		});
 	});
 
 	it.each([

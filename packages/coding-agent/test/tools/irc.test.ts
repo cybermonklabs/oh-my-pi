@@ -82,17 +82,24 @@ function createRealSession(overrides: Record<string, unknown> = {}): {
 	sessionManager: SessionManager;
 } {
 	const sessionManager = SessionManager.inMemory("/tmp");
+	const agent = new Agent({
+		initialState: {
+			systemPrompt: ["system prompt"],
+			messages: [],
+			tools: [],
+		},
+	});
+	// The session reads its starting model's catalog row when it is built (`AgentSession.#setRequestedModel`): this
+	// catalog lists the Agent's default model and nothing else.
+	const model = agent.state.model;
 	const session = new AgentSession({
-		agent: new Agent({
-			initialState: {
-				systemPrompt: ["system prompt"],
-				messages: [],
-				tools: [],
-			},
-		}),
+		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, ...overrides }),
-		modelRegistry: {} as never,
+		modelRegistry: {
+			find: (provider: string, id: string) =>
+				model && provider === model.provider && id === model.id ? model : undefined,
+		} as never,
 	});
 	return { session, sessionManager };
 }

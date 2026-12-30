@@ -1,13 +1,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput } from "../session/messages";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type FileEntry,
+	PREWALK_MODEL_CHANGE_ROLE,
+	type SessionInitEntry,
+} from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
@@ -25,6 +30,12 @@ import {
 	type TranscriptDirectorySnapshot,
 	transcriptStorageKey,
 } from "../session/session-storage";
+import {
+	applyRecordsForReader,
+	isWithheldDecision,
+	WITHHELD_ENTRY_CUSTOM_TYPE,
+	withheldPlaceholderText,
+} from "../session/withheld";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { isVibeChildIdForm, persistedVibeChildIds } from "../vibe/lifecycle";
@@ -207,6 +218,7 @@ interface PersistedAgentMetadata {
 	activity?: string;
 	createdAt?: number;
 	lastActivity?: number;
+	stamp?: string;
 	history?: AgentHistorySummary;
 	/** True when the file is only a SessionManager header (no session_init, no messages). */
 	incomplete?: boolean;
@@ -222,8 +234,10 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
-	const stat = transcriptStat(sessionFile, storage);
+/** The transcript version used to load a parked ref's public preview. */
+const parkedMetadataStamps = new WeakMap<AgentRef, { sessionFile: string; storageKey: object; stamp: string }>();
+
+function transcriptStamp(stat: SessionStorageStat | undefined): string | undefined {
 	return stat && `${stat.size}:${stat.mtimeMs}`;
 }
 
@@ -709,6 +723,38 @@ export function persistedJournalAliasMatcher(
 }
 
 /**
+ * Confirm the selected init in the same stream as its decisions. A rewrite can
+ * fold a resolution into the body and drop the old conflict records between
+ * the bounded metadata read and this scan.
+ */
+async function projectPersistedInit(
+	sessionFile: string,
+	storage: SessionStorage,
+	init: SessionInitEntry,
+): Promise<FileEntry | undefined> {
+	const decisions: FileEntry[] = [];
+	let confirmed = false;
+	const visit = (entry: FileEntry) => {
+		if (!confirmed && entry?.type === "session_init" && Bun.deepEquals(entry, init)) confirmed = true;
+		if (isWithheldDecision(entry) && recordOf(entry.data)?.entryId === init.id) decisions.push(entry);
+	};
+	if (storage.scanLines) {
+		await storage.scanLines(sessionFile, line => {
+			// Ordinary conversation lines need no parsing during the decisions scan.
+			if (line.includes("fork_conflict") || (!confirmed && line.includes("session_init")) || line.includes("\\u")) {
+				const entry = tryParseJson<FileEntry>(line);
+				if (entry) visit(entry);
+			}
+			return false;
+		});
+	} else {
+		await visitEntriesFromFileStream(sessionFile, visit, { storage, throwIfMissing: true });
+	}
+	if (!confirmed) throw new SessionReadConflictError(sessionFile);
+	return applyRecordsForReader([init], { window: true, decisions })[0];
+}
+
+/**
  * The few records a roster row needs: a subagent's first `session_init`,
  * which normally precedes its conversation, or an advisor's header (its
  * recorder writes no `session_init`). A key-indexed store has no stream to
@@ -734,99 +780,102 @@ async function readPersistedAgentMetadata(
 	let createdAt: number | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
-	let hasSessionInit = false;
+	let init: SessionInitEntry | undefined;
 	let hasConversation = false;
 	let records = 0;
 	// The advisor recorder writes a header and messages, never a `session_init`
 	// or a `model_change`, so an advisor row takes only the header's timestamp.
 	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
-	// A full rewrite between two chunks fails the read: read it again from its start.
-	const scan = (chunks?: () => AsyncIterable<Uint8Array>) =>
-		retryRacedRead(() => {
-			createdAt = undefined;
-			activity = undefined;
-			history = {};
-			hasSessionInit = false;
-			hasConversation = false;
-			records = 0;
-			return visitEntriesFromFileStream(
-				sessionFile,
-				entry => {
-					records++;
-					const record = recordOf(entry);
-					if (!record) return;
-					if (record.type === "session") {
-						createdAt ??= timestampOf(record.timestamp);
-						if (advisor) return false;
-						return;
-					}
-					if (record.type === "model_change") {
-						if (typeof record.model === "string") history.resolvedModel = record.model;
-						if (
-							typeof record.role === "string" &&
-							record.role !== EPHEMERAL_MODEL_CHANGE_ROLE &&
-							record.role !== PREWALK_MODEL_CHANGE_ROLE
-						) {
-							history.modelRole = record.role;
-						}
-						if (typeof record.resolvedModelIsFallback === "boolean") {
-							history.resolvedModelIsFallback = record.resolvedModelIsFallback;
-						}
-						return;
-					}
-					if (record.type === "message" || record.type === "custom_message") {
-						hasConversation = true;
-						return;
-					}
-					if (record.type !== "session_init") return;
-					hasSessionInit = true;
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) => {
+		createdAt = undefined;
+		history = {};
+		init = undefined;
+		hasConversation = false;
+		records = 0;
+		return visitEntriesFromFileStream(
+			sessionFile,
+			entry => {
+				records++;
+				const record = recordOf(entry);
+				if (!record) return;
+				if (record.type === "session") {
 					createdAt ??= timestampOf(record.timestamp);
-					if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
-					const systemPrompt = Array.isArray(record.systemPrompt)
-						? record.systemPrompt.join("\n\n")
-						: record.systemPrompt;
-					const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
-					history = {
-						...history,
-						...inferred,
-						agent: typeof record.agent === "string" ? record.agent : inferred.agent,
-						modelRole:
-							typeof record.modelRole === "string"
-								? record.modelRole
-								: (history.modelRole ?? inferred.modelRole),
-						resolvedModel:
-							typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
-						readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
-					};
-					return false;
-				},
-				{
-					maxRecords: MAX_METADATA_LINES,
-					storage,
-					chunks: chunks?.(),
-				},
-			);
-		});
+					if (advisor) return false;
+					return;
+				}
+				if (record.type === "model_change") {
+					if (typeof record.model === "string") history.resolvedModel = record.model;
+					if (
+						typeof record.role === "string" &&
+						record.role !== EPHEMERAL_MODEL_CHANGE_ROLE &&
+						record.role !== PREWALK_MODEL_CHANGE_ROLE
+					) {
+						history.modelRole = record.role;
+					}
+					if (typeof record.resolvedModelIsFallback === "boolean") {
+						history.resolvedModelIsFallback = record.resolvedModelIsFallback;
+					}
+					return;
+				}
+				if (record.type === "message" || record.type === "custom_message") {
+					hasConversation = true;
+					return;
+				}
+				if (entry.type !== "session_init") return;
+				init = entry;
+				createdAt ??= timestampOf(entry.timestamp);
+				return false;
+			},
+			{
+				maxRecords: MAX_METADATA_LINES,
+				storage,
+				chunks: chunks?.(),
+			},
+		);
+	};
 	try {
-		if (storage instanceof FileSessionStorage) {
-			await scan();
-		} else {
-			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
-			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
-				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+		await retryRacedRead(async () => {
+			if (storage instanceof FileSessionStorage) {
+				await scan();
+			} else {
+				await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
+				if (!advisor && !init && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+					await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+				}
+				// A record of more than a MiB can come before the init (a large tool
+				// output, a seance fork's copied conversation). Read on a window at a
+				// time: `readText` would hold the whole transcript. A scan that already
+				// visited the record cap would only end where it did.
+				if (!advisor && !init && records < MAX_METADATA_LINES) {
+					const windows = storage.readTextFrom
+						? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+						: undefined;
+					await scan(windows);
+				}
 			}
-			// A record of more than a MiB can come before the init (a large tool
-			// output, a seance fork's copied conversation). Read on a window at a
-			// time: `readText` would hold the whole transcript. A scan that already
-			// visited the record cap would only end where it did.
-			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
-				const windows = storage.readTextFrom
-					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
-					: undefined;
-				// A transcript rewritten between two windows is read again from its start.
-				await scan(windows);
+			if (!init) return;
+			const effective = await projectPersistedInit(sessionFile, storage, init);
+			if (effective?.type === "custom_message" && effective.customType === WITHHELD_ENTRY_CUSTOM_TYPE) {
+				activity = withheldPlaceholderText(effective.id);
 			}
-		}
+			if (effective?.type !== "session_init") return;
+			if (typeof effective.task === "string") activity = summarizePersistedTask(effective.task);
+			const systemPrompt = Array.isArray(effective.systemPrompt)
+				? effective.systemPrompt.join("\n\n")
+				: effective.systemPrompt;
+			const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
+			history = {
+				...history,
+				agent: typeof effective.agent === "string" ? effective.agent : inferred.agent,
+				modelRole:
+					typeof effective.modelRole === "string"
+						? effective.modelRole
+						: (history.modelRole ?? inferred.modelRole),
+				resolvedModel:
+					typeof effective.resolvedModel === "string" ? effective.resolvedModel : history.resolvedModel,
+				readOnly: typeof effective.readOnly === "boolean" ? effective.readOnly : inferred.readOnly,
+			};
+		});
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are storage faults
@@ -836,6 +885,8 @@ async function readPersistedAgentMetadata(
 		// A readable transcript with a malformed metadata prefix still yields
 		// what it can.
 		if (isReadFailure(error)) throw error;
+		init = undefined;
+		hasConversation = false;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
@@ -844,7 +895,8 @@ async function readPersistedAgentMetadata(
 		// dates itself by its own header timestamp.
 		createdAt: createdAt ?? stat?.birthtimeMs,
 		lastActivity: stat?.mtimeMs,
-		incomplete: !hasSessionInit && !hasConversation,
+		stamp: transcriptStamp(stat),
+		incomplete: !init && !hasConversation,
 		history: {
 			...history,
 			...(hasOutput ? { outputPath } : {}),
@@ -2060,7 +2112,7 @@ export async function registerPersistedSubagents(
 			if (!transcript) return;
 			const ref = registry.get(transcript.id);
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
-			const stamp = transcriptStamp(transcript.sessionFile, storage);
+			const stamp = transcriptStamp(transcriptStat(transcript.sessionFile, storage));
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
 			let history: AgentHistorySummary;
 			try {
@@ -2128,6 +2180,7 @@ async function registerPersistedSubagentsFromDir(
 	// directory it loaded: one the launch's directory load did not cover (a
 	// session of another project's directory) is loaded here, once.
 	await storage.load?.({ dirs: [dir] });
+	const storageKey = transcriptStorageKey(storage);
 	directorySnapshot?.observe(dir);
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
@@ -2405,14 +2458,57 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
+				let ref = existing;
+				if (ref.kind === "sub" && ref.status === "parked" && ref.session === null) {
+					const previous = parkedMetadataStamps.get(ref);
+					const stamp = transcriptStamp(transcriptStat(sessionFile, storage));
+					if (
+						stamp !== undefined &&
+						(!previous ||
+							previous.stamp !== stamp ||
+							previous.sessionFile !== sessionFile ||
+							previous.storageKey !== storageKey)
+					) {
+						const { generation, instanceId, lastActivity } = ref;
+						const expected = { id, generation, sessionFile, instanceId, lastActivity };
+						const metadata = await retryRacedRead(async () => {
+							await storage.refresh?.({ paths: [sessionFile] });
+							const read = await readPersistedAgentMetadata(sessionFile, [], storage);
+							await storage.refresh?.({ paths: [sessionFile] });
+							if (read.stamp !== transcriptStamp(transcriptStat(sessionFile, storage))) {
+								throw new SessionReadConflictError(sessionFile);
+							}
+							return read;
+						});
+						clock.lastYield = performance.now();
+						if (!shouldContinue()) return;
+						if (metadata.stamp === undefined) continue;
+						const holder = sessionJournalLiveness(sessionFile);
+						if (holder !== "free") {
+							await takeLiveJournal(name, sessionFile, holder);
+							continue;
+						}
+						const { agent, modelRole, readOnly } = metadata.history ?? {};
+						const updated = registry.setParkedRosterMetadata(expected, {
+							activity: metadata.activity,
+							lastActivity: metadata.lastActivity,
+							agent,
+							modelRole,
+							readOnly,
+						});
+						if (!updated) continue;
+						ref = updated;
+						parkedMetadataStamps.set(ref, { sessionFile, storageKey, stamp: metadata.stamp });
+					}
+				}
 				owned?.set(id, sessionFile);
 				// Confirmed as this root's own transcript: the scan's result for the name, as a registration is.
-				onRestored?.(id, existing);
+				onRestored?.(id, ref);
 				transcripts.push({
 					id,
 					sessionFile,
-					createdAt: existing.createdAt,
-					lastActivity: existing.lastActivity,
+					createdAt: ref.createdAt,
+					lastActivity: ref.lastActivity,
 				});
 			}
 		} else {
@@ -2490,6 +2586,9 @@ async function registerPersistedSubagentsFromDir(
 				};
 				const ref = registerPersistedGeneration(registry, input, expected);
 				if (ref) {
+					if (!tombstoned && metadata.stamp !== undefined) {
+						parkedMetadataStamps.set(ref, { sessionFile, storageKey, stamp: metadata.stamp });
+					}
 					owned?.set(id, sessionFile);
 					// The record this scan put under the name, as registered: not whatever holds the name later.
 					onRestored?.(id, ref);

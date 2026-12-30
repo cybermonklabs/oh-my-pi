@@ -3301,6 +3301,8 @@ type SubagentMessages struct {
 	Reset    bool                         `json:"reset"`
 	Entries  []map[string]json.RawMessage `json:"entries"`
 	Messages []AgentMessage               `json:"messages"`
+	// Changes when entries from an earlier page need to be read again.
+	ProjectionRevision *string `json:"projectionRevision,omitempty"`
 }
 
 func (v *SubagentMessages) UnmarshalJSON(data []byte) error {
@@ -3316,11 +3318,167 @@ func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("reset", &out.Reset)
 	d.required("entries", &out.Entries)
 	d.required("messages", &out.Messages)
+	d.optional("projectionRevision", &out.ProjectionRevision)
 	if d.err != nil {
 		return d.err
 	}
 	*v = out
 	return nil
+}
+
+type WithheldJournalReference struct {
+	Path      string `json:"path"`
+	SessionID string `json:"sessionId"`
+}
+
+func (v *WithheldJournalReference) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "WithheldJournalReference", v.decodeFrom)
+}
+
+func (v *WithheldJournalReference) decodeFrom(raw map[string]json.RawMessage) error {
+	var out WithheldJournalReference
+	d := fieldDecoder{raw: raw, owner: "WithheldJournalReference"}
+	d.required("path", &out.Path)
+	d.required("sessionId", &out.SessionID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type WithheldEntryInfo struct {
+	ConflictID        string                   `json:"conflictId"`
+	EntryID           string                   `json:"entryId"`
+	Journal           WithheldJournalReference `json:"journal"`
+	TakeLeftAvailable bool                     `json:"takeLeftAvailable"`
+}
+
+func (v *WithheldEntryInfo) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "WithheldEntryInfo", v.decodeFrom)
+}
+
+func (v *WithheldEntryInfo) decodeFrom(raw map[string]json.RawMessage) error {
+	var out WithheldEntryInfo
+	d := fieldDecoder{raw: raw, owner: "WithheldEntryInfo"}
+	d.required("conflictId", &out.ConflictID)
+	d.required("entryId", &out.EntryID)
+	d.required("journal", &out.Journal)
+	d.required("takeLeftAvailable", &out.TakeLeftAvailable)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type WithheldLeftPreview struct {
+	Fields       map[string]json.RawMessage `json:"fields"`
+	PreviewToken string                     `json:"previewToken"`
+}
+
+func (v *WithheldLeftPreview) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "WithheldLeftPreview", v.decodeFrom)
+}
+
+func (v *WithheldLeftPreview) decodeFrom(raw map[string]json.RawMessage) error {
+	var out WithheldLeftPreview
+	d := fieldDecoder{raw: raw, owner: "WithheldLeftPreview"}
+	d.required("fields", &out.Fields)
+	d.required("previewToken", &out.PreviewToken)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type PreviewWithheldOutcome struct {
+	Ok      bool                          `json:"ok"`
+	Reason  *PreviewWithheldOutcomeReason `json:"reason,omitempty"`
+	Preview *WithheldLeftPreview          `json:"preview,omitempty"`
+}
+
+func (v *PreviewWithheldOutcome) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PreviewWithheldOutcome", v.decodeFrom)
+}
+
+func (v *PreviewWithheldOutcome) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PreviewWithheldOutcome
+	d := fieldDecoder{raw: raw, owner: "PreviewWithheldOutcome"}
+	d.required("ok", &out.Ok)
+	d.optional("reason", &out.Reason)
+	d.optional("preview", &out.Preview)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type PreviewWithheldOutcomeReason string
+
+const (
+	PreviewWithheldOutcomeReasonStaleConflict     PreviewWithheldOutcomeReason = "stale-conflict"
+	PreviewWithheldOutcomeReasonSourceUnavailable PreviewWithheldOutcomeReason = "source-unavailable"
+)
+
+func (v *PreviewWithheldOutcomeReason) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "PreviewWithheldOutcomeReason")
+	if err != nil {
+		return err
+	}
+	switch value := PreviewWithheldOutcomeReason(s); value {
+	case PreviewWithheldOutcomeReasonStaleConflict, PreviewWithheldOutcomeReasonSourceUnavailable:
+		*v = value
+		return nil
+	}
+	return unknownValue("PreviewWithheldOutcomeReason", s)
+}
+
+type ResolveWithheldOutcome struct {
+	Ok     bool                          `json:"ok"`
+	Reason *ResolveWithheldOutcomeReason `json:"reason,omitempty"`
+	// The new current version when the preview changed.
+	Preview *WithheldLeftPreview `json:"preview,omitempty"`
+}
+
+func (v *ResolveWithheldOutcome) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ResolveWithheldOutcome", v.decodeFrom)
+}
+
+func (v *ResolveWithheldOutcome) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ResolveWithheldOutcome
+	d := fieldDecoder{raw: raw, owner: "ResolveWithheldOutcome"}
+	d.required("ok", &out.Ok)
+	d.optional("reason", &out.Reason)
+	d.optional("preview", &out.Preview)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ResolveWithheldOutcomeReason string
+
+const (
+	ResolveWithheldOutcomeReasonStaleConflict     ResolveWithheldOutcomeReason = "stale-conflict"
+	ResolveWithheldOutcomeReasonSourceUnavailable ResolveWithheldOutcomeReason = "source-unavailable"
+	ResolveWithheldOutcomeReasonPreviewChanged    ResolveWithheldOutcomeReason = "preview-changed"
+)
+
+func (v *ResolveWithheldOutcomeReason) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ResolveWithheldOutcomeReason")
+	if err != nil {
+		return err
+	}
+	switch value := ResolveWithheldOutcomeReason(s); value {
+	case ResolveWithheldOutcomeReasonStaleConflict, ResolveWithheldOutcomeReasonSourceUnavailable, ResolveWithheldOutcomeReasonPreviewChanged:
+		*v = value
+		return nil
+	}
+	return unknownValue("ResolveWithheldOutcomeReason", s)
 }
 
 // Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.
@@ -7643,6 +7801,25 @@ func (v *GetSessionLeaseResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type ListWithheldEntriesResult struct {
+	Entries []WithheldEntryInfo `json:"entries"`
+}
+
+func (v *ListWithheldEntriesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ListWithheldEntriesResult", v.decodeFrom)
+}
+
+func (v *ListWithheldEntriesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ListWithheldEntriesResult
+	d := fieldDecoder{raw: raw, owner: "ListWithheldEntriesResult"}
+	d.required("entries", &out.Entries)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ExportHtmlResult struct {
 	Path string `json:"path"`
 }
@@ -8154,6 +8331,8 @@ type GetSubagentMessagesCommand struct {
 	SubagentID  *string `json:"subagentId,omitempty"`
 	SessionFile *string `json:"sessionFile,omitempty"`
 	FromByte    *int64  `json:"fromByte,omitempty"`
+	// Pass the last reply's projection revision to reset if an older entry changed.
+	ProjectionRevision *string `json:"projectionRevision,omitempty"`
 }
 
 // GetSubagentMessages sends "get_subagent_messages": Read a subagent transcript by id or registered session file (`subagentId` wins).
@@ -8411,6 +8590,39 @@ type GetSessionLeaseCommand struct {
 func (c Commands) GetSessionLease(ctx context.Context, p GetSessionLeaseCommand) (GetSessionLeaseResult, error) {
 	var out GetSessionLeaseResult
 	err := c.call(ctx, "get_session_lease", p, 0, &out)
+	return out, err
+}
+
+// ListWithheldEntries sends "list_withheld_entries": List session entries withheld after conflicting journal edits.
+func (c Commands) ListWithheldEntries(ctx context.Context) ([]WithheldEntryInfo, error) {
+	var out ListWithheldEntriesResult
+	err := c.call(ctx, "list_withheld_entries", nil, 0, &out)
+	return out.Entries, err
+}
+
+// PreviewWithheldLeftCommand holds the parameters of "preview_withheld_left".
+type PreviewWithheldLeftCommand struct {
+	ConflictID string `json:"conflictId"`
+}
+
+// PreviewWithheldLeft sends "preview_withheld_left": Read the current left journal's entry for confirmation before choosing take-left.
+func (c Commands) PreviewWithheldLeft(ctx context.Context, p PreviewWithheldLeftCommand) (PreviewWithheldOutcome, error) {
+	var out PreviewWithheldOutcome
+	err := c.call(ctx, "preview_withheld_left", p, 0, &out)
+	return out, err
+}
+
+// ResolveWithheldEntryCommand holds the parameters of "resolve_withheld_entry".
+type ResolveWithheldEntryCommand struct {
+	ConflictID string `json:"conflictId"`
+	// Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`.
+	Choice map[string]json.RawMessage `json:"choice"`
+}
+
+// ResolveWithheldEntry sends "resolve_withheld_entry": Resolve a still-open conflict, using the preview token when choosing take-left.
+func (c Commands) ResolveWithheldEntry(ctx context.Context, p ResolveWithheldEntryCommand) (ResolveWithheldOutcome, error) {
+	var out ResolveWithheldOutcome
+	err := c.call(ctx, "resolve_withheld_entry", p, 0, &out)
 	return out, err
 }
 

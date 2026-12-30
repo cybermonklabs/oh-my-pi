@@ -258,10 +258,7 @@ describe("createSessionManager — missing session (#2084)", () => {
 						title: "live parent",
 						created: new Date(0),
 						modified: new Date(0),
-						messageCount: 1,
 						size: 0,
-						firstMessage: "",
-						allMessagesText: "",
 					},
 					scope: "local",
 				});

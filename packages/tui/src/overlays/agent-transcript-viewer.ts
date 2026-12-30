@@ -13,8 +13,13 @@
  * truncation, or rotation falls back to a full rebuild so changed historical
  * entries cannot leave stale components behind. Collab guests use the same
  * append path over the host's byte-capped transcript reads. The `entry_patch`
- * records of every window read apply to the entries of every window read
- * before it, and an entry a later window patches is shown again.
+ * and `tool_result_prune` records of every window read apply, in journal
+ * order, to the entries of every window read before it, and an entry a later
+ * window changes is shown again. The parse applies a window's own records to
+ * its entries first, so an entry that a record of its own window named reaches
+ * the replay with that record's fields; when a later window brings an entry
+ * with its id, the record names the later entry, and the viewer reads the
+ * transcript again from its start to show the earlier one as written.
  */
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -23,7 +28,14 @@ import { Editor } from "../components/editor";
 import { matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
-import { EntryPatchReplay, type EntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import {
+	type EntryPatchRecord,
+	EntryPatchReplay,
+	entryPatchTargetId,
+	isReplayedRecord,
+	replayedPatchesOf,
+	type ToolResultPruneEntry,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import { formatKeyHint, formatKeyHints, type KeyId } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import type { MessageRenderer } from "../chat/extension-types";
@@ -49,14 +61,41 @@ import { actionHint, escCloseButton, hintsRow, overlayCard } from "../native/ove
 
 /**
  * Parsed message and model metadata relevant to a transcript viewer, and the
- * `entry_patch` records that set fields on messages read before them.
+ * `entry_patch` and `tool_result_prune` records that change messages read
+ * before them.
  */
-export type AgentTranscriptEntry = SessionMessageEntryLike | { type: "model_change"; model: string } | EntryPatchRecord;
+export type AgentTranscriptEntry =
+	| SessionMessageEntryLike
+	| { type: "model_change"; model: string }
+	| EntryPatchRecord
+	| ToolResultPruneEntry;
 
 /** Size and modification time of a stored transcript. */
 export interface AgentTranscriptStat {
 	size: number;
 	mtimeMs: number;
+}
+
+const transcriptWindowContents = new WeakMap<
+	AgentTranscriptWindow,
+	{ text: string; parseEntries: AgentTranscriptSource["parseEntries"] }
+>();
+
+/** The viewer uses the original bytes for its cursor and rewrite check. Callers receive only projected entries. */
+export class AgentTranscriptWindow {
+	constructor(
+		text: string,
+		readonly projectionRevision: string,
+		parseEntries: AgentTranscriptSource["parseEntries"],
+	) {
+		transcriptWindowContents.set(this, { text, parseEntries });
+	}
+
+	entriesFrom(skipBytes = 0): AgentTranscriptEntry[] {
+		const { text, parseEntries } = transcriptWindowContents.get(this)!;
+		const tail = skipBytes === 0 ? text : Buffer.from(text, "utf8").subarray(skipBytes).toString("utf8");
+		return parseEntries(tail.slice(0, tail.lastIndexOf("\n") + 1));
+	}
 }
 
 /** Transcript reads and session parsing supplied by the host. */
@@ -76,10 +115,12 @@ export interface AgentTranscriptSource {
 	 * brings it a line it has not rendered.
 	 */
 	readFrom(path: string, offset: number): Promise<string>;
+	readProjectedFrom?(path: string, offset: number): Promise<AgentTranscriptWindow>;
 	/**
 	 * The entries of `text`, complete lines of a transcript: its messages and
-	 * model changes, each carrying the `entry_patch` records of `text`, and
-	 * those records, which the viewer applies to messages of earlier windows.
+	 * model changes, each carrying the `entry_patch` and `tool_result_prune`
+	 * records of `text` in journal order, and those records, which the viewer
+	 * replays in the same order over messages of earlier windows.
 	 */
 	parseEntries(text: string): AgentTranscriptEntry[];
 }
@@ -131,6 +172,7 @@ interface LocalTranscriptState {
 	/** The rendered text that ends at {@link offset}, starting at byte {@link anchorOffset}. */
 	anchor: string;
 	anchorOffset: number;
+	projectionRevision?: string;
 }
 
 /** The last {@link ANCHOR_CHARS} of `text`, rendered text that ends at byte `offset`, and the byte it starts at. */
@@ -169,17 +211,32 @@ function statusBadge(status: AgentStatus): string {
 	}
 }
 
+/**
+ * The notice naming rendered entries that keep the fields of records naming a later entry with their id: reading the
+ * transcript again from its start would come back to the same window, so they cannot get their own fields back.
+ */
+function unrestoredNotice(ids: readonly string[]): string {
+	return `Entries ${ids.join(", ")} show changes made to a later entry with the same id: the transcript is too long to read again.`;
+}
+
 export class AgentTranscriptViewer implements Component {
 	#builder: ChatTranscriptBuilder;
 	#browser: TranscriptBrowser;
 	#editor: Editor | undefined;
 	#notice: string | undefined;
+	/**
+	 * Ids of rendered entries that keep the fields of records naming a later entry with their id, because reading
+	 * again from the start would come back to the same window ({@link #renderWindow}); shown under the transcript
+	 * until everything read is forgotten.
+	 */
+	#unrestored: readonly string[] = [];
 	#expanded = false;
 
 	#localState: LocalTranscriptState | undefined;
 	#localUnavailable = "";
 	// Remote transcript state (incremental; the host caps each read).
 	#remoteBytes = 0;
+	#remoteProjectionRevision: string | undefined;
 	#remoteFetchInFlight = false;
 	#remoteToken = 0;
 	#remoteUnavailable = false;
@@ -200,6 +257,18 @@ export class AgentTranscriptViewer implements Component {
 	#messages: SessionMessageEntryLike[] = [];
 	/** Every entry read since the transcript was last read from its start, for the records of later windows. */
 	readonly #patches = new EntryPatchReplay<AgentTranscriptEntry>();
+	/**
+	 * Ids of entries that a window held together with a record naming them. The parse applied that record before
+	 * {@link #patches} took the entry, so the replay holds the record's fields as the entry's own values and cannot
+	 * give them back when a later entry with the id takes the record.
+	 */
+	readonly #patchedInWindow = new Set<string>();
+	/**
+	 * The transcript (file, or agent id for a host's) and the end of the window that last made the viewer read it
+	 * again from its start. A window that starts before that end comes back to the same windows (a transcript longer
+	 * than one read), so it does not read again.
+	 */
+	#readAgainThrough: { transcript: string; end: number } | undefined;
 
 	readonly #deps: AgentTranscriptViewerDeps;
 
@@ -282,6 +351,7 @@ export class AgentTranscriptViewer implements Component {
 		const state = this.#localState;
 		if (!state || state.path !== sessionFile || stat.size < state.offset) {
 			// A new transcript, or one cut below what is rendered: rebuild.
+			if (state && stat.size < state.offset) this.#readAgainThrough = undefined;
 			this.#readLocal(sessionFile, stat, undefined);
 			return;
 		}
@@ -303,7 +373,7 @@ export class AgentTranscriptViewer implements Component {
 		this.#localState = undefined;
 		this.#localUnavailable = reason;
 		this.#model = undefined;
-		this.#patches.clear();
+		this.#forgetEntries();
 		this.#rebuild([]);
 	}
 
@@ -315,21 +385,33 @@ export class AgentTranscriptViewer implements Component {
 	#readLocal(sessionFile: string, stat: AgentTranscriptStat, state: LocalTranscriptState | undefined): void {
 		this.#localReadInFlight = true;
 		const from = state?.anchorOffset ?? 0;
-		void this.#deps.transcript
-			.readFrom(sessionFile, from)
-			.then(text => {
+		const source = this.#deps.transcript;
+		const read = source.readProjectedFrom?.(sessionFile, from) ?? source.readFrom(sessionFile, from);
+		void read
+			.then(read => {
 				this.#localReadInFlight = false;
 				if (this.#disposed) return;
+				const { text, parseEntries } =
+					typeof read === "string"
+						? { text: read, parseEntries: source.parseEntries }
+						: transcriptWindowContents.get(read)!;
+				const revision = typeof read === "string" ? undefined : read.projectionRevision;
 				// A window that stops short of the size the stat saw answers only for
 				// the bytes it read, so the next poll reads on instead of idling.
 				const answered = {
 					size: Math.min(stat.size, from + Buffer.byteLength(text, "utf-8")),
 					mtimeMs: stat.mtimeMs,
 				};
-				if (state && text.startsWith(state.anchor))
-					this.#appendLocal(state, answered, text.slice(state.anchor.length));
-				else if (from > 0) this.#readLocal(sessionFile, stat, undefined);
-				else this.#applyLocalFull(sessionFile, answered, text);
+				if (state && state.projectionRevision === revision && text.startsWith(state.anchor)) {
+					this.#appendLocal(state, answered, text.slice(state.anchor.length), parseEntries);
+				} else if (from > 0) {
+					// A rewrite: offsets of the earlier reads no longer apply.
+					this.#readAgainThrough = undefined;
+					if (state?.projectionRevision !== revision) this.#clearLocal("");
+					this.#readLocal(sessionFile, stat, undefined);
+				} else {
+					this.#applyLocalFull(sessionFile, answered, text, parseEntries, revision);
+				}
 			})
 			.catch((err: unknown) => {
 				// Leave #localState unchanged so a transient read error retries next poll.
@@ -338,7 +420,13 @@ export class AgentTranscriptViewer implements Component {
 			});
 	}
 
-	#applyLocalFull(sessionFile: string, stat: AgentTranscriptStat, text: string): void {
+	#applyLocalFull(
+		sessionFile: string,
+		stat: AgentTranscriptStat,
+		text: string,
+		parse: AgentTranscriptSource["parseEntries"],
+		projectionRevision: string | undefined,
+	): void {
 		// A read that lands mid-append ends in a partial line (no terminating
 		// newline). It stays unrendered past the offset; the next read starts
 		// before the offset and takes it whole once its newline arrives. The
@@ -351,29 +439,35 @@ export class AgentTranscriptViewer implements Component {
 			path: sessionFile,
 			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
 			offset,
+			projectionRevision,
 			...anchorAt(complete, offset),
 		};
 		this.#model = undefined;
-		this.#patches.clear();
-		const entries = this.#deps.transcript.parseEntries(complete);
-		this.#patches.add(entries, 0);
+		this.#forgetEntries();
+		const entries = parse(complete);
+		this.#hold(entries, 0);
 		this.#rebuild(this.#extractMessages(entries));
 	}
 
 	/** Render the complete lines of `rest`, the text that follows the rendered end of `state`. */
-	#appendLocal(state: LocalTranscriptState, stat: AgentTranscriptStat, rest: string): void {
+	#appendLocal(
+		state: LocalTranscriptState,
+		stat: AgentTranscriptStat,
+		rest: string,
+		parse: AgentTranscriptSource["parseEntries"],
+	): void {
 		const complete = rest.slice(0, rest.lastIndexOf("\n") + 1);
 		const offset = state.offset + Buffer.byteLength(complete, "utf-8");
 		const previousModel = this.#model;
-		const entries = complete ? this.#deps.transcript.parseEntries(complete) : [];
+		const entries = complete ? parse(complete) : [];
 		this.#localState = {
-			path: state.path,
+			...state,
 			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
 			offset,
 			// A long append holds the whole anchor; a short one extends the previous one.
 			...anchorAt(complete.length >= ANCHOR_CHARS ? complete : state.anchor + complete, offset),
 		};
-		if (!this.#renderWindow(entries, state.offset) && this.#model !== previousModel) {
+		if (!this.#renderWindow(entries, state.offset, offset) && this.#model !== previousModel) {
 			this.#deps.requestRender();
 		}
 	}
@@ -405,29 +499,36 @@ export class AgentTranscriptViewer implements Component {
 					this.#deps.requestRender();
 					return;
 				}
-				if (result.newSize < fromByte) {
+				if (
+					result.newSize < fromByte ||
+					(fromByte > 0 && result.projectionRevision !== this.#remoteProjectionRevision)
+				) {
 					// Host transcript rotated/truncated — drop the stale rendered rows
 					// before restarting; otherwise the post-rotation fetch would stack
 					// new content under the pre-rotation history.
 					this.#remoteBytes = 0;
+					this.#remoteProjectionRevision = undefined;
 					this.#remoteError = "";
 					this.#hasRemoteData = false;
+					this.#readAgainThrough = undefined;
 					this.#model = undefined;
-					this.#patches.clear();
+					this.#forgetEntries();
 					this.#rebuild([]);
 					this.#fetchRemote();
 					return;
 				}
 				this.#remoteUnavailable = false;
+				this.#remoteProjectionRevision = result.projectionRevision;
 				this.#remoteError = "";
 				const firstData = !this.#hasRemoteData;
 				this.#hasRemoteData = true;
 				const lastNewline = result.text.lastIndexOf("\n");
 				if (lastNewline >= 0) {
 					const completeChunk = result.text.slice(0, lastNewline + 1);
-					this.#remoteBytes = fromByte + Buffer.byteLength(completeChunk, "utf-8");
+					this.#remoteBytes = result.nextByte ?? fromByte + Buffer.byteLength(completeChunk, "utf-8");
 					const previousModel = this.#model;
-					if (this.#renderWindow(this.#deps.transcript.parseEntries(completeChunk), fromByte)) return;
+					const entries = this.#deps.transcript.parseEntries(completeChunk);
+					if (this.#renderWindow(entries, fromByte, this.#remoteBytes)) return;
 					if (this.#model !== previousModel) {
 						this.#deps.requestRender();
 						return;
@@ -443,13 +544,37 @@ export class AgentTranscriptViewer implements Component {
 	}
 
 	/**
-	 * Render the entries of the window that starts at byte `start` of the
+	 * Render the entries of the window from byte `start` to byte `end` of the
 	 * transcript: append its messages, or, when one of its records changed a
-	 * message rendered from an earlier window, render every message again.
-	 * Returns whether it rendered anything.
+	 * message rendered from an earlier window, render every message again. When
+	 * one of its entries has the id of an earlier entry that a record of that
+	 * earlier entry's own window named, read the transcript again from its start
+	 * instead, unless that would come back to this window: then show under the
+	 * transcript (and log) the ids whose earlier entries keep the records'
+	 * fields. Returns whether it rendered anything or read again.
 	 */
-	#renderWindow(entries: AgentTranscriptEntry[], start: number): boolean {
-		const patchedEarlier = this.#patches.add(entries, start).length > 0;
+	#renderWindow(entries: AgentTranscriptEntry[], start: number, end: number): boolean {
+		const repeated: string[] = [];
+		for (const entry of entries) {
+			const id = entryPatchTargetId(entry);
+			if (id !== undefined && this.#patchedInWindow.has(id)) repeated.push(id);
+		}
+		if (repeated.length > 0) {
+			const transcript = this.#deps.remote ? this.#deps.agentId : this.#localState?.path;
+			const last = this.#readAgainThrough;
+			if (transcript !== undefined && (last?.transcript !== transcript || start >= last.end)) {
+				this.#readAgainThrough = { transcript, end };
+				this.#readAgain();
+				return true;
+			}
+			logger.warn("transcript viewer: earlier entries keep the fields of records that name a later entry", {
+				agentId: this.#deps.agentId,
+				ids: repeated,
+			});
+			this.#unrestored = [...new Set([...this.#unrestored, ...repeated])];
+			this.#deps.requestRender();
+		}
+		const patchedEarlier = this.#hold(entries, start).length > 0;
 		const messages = this.#extractMessages(entries);
 		if (patchedEarlier) {
 			this.#rebuild([...this.#messages, ...messages]);
@@ -458,6 +583,52 @@ export class AgentTranscriptViewer implements Component {
 		if (messages.length === 0) return false;
 		this.#append(messages);
 		return true;
+	}
+
+	/** Give `entries`, the window from byte `start`, to the replay; returns the entries of earlier windows it changed. */
+	#hold(entries: AgentTranscriptEntry[], start: number): AgentTranscriptEntry[] {
+		const changed = this.#patches.add(entries, start);
+		const ids = new Set<string>();
+		for (const entry of entries) {
+			const id = entryPatchTargetId(entry);
+			if (id !== undefined) ids.add(id);
+		}
+		for (const entry of entries) {
+			if (!isReplayedRecord(entry)) continue;
+			for (const patch of replayedPatchesOf(entry) ?? []) {
+				if (ids.has(patch.entryId)) this.#patchedInWindow.add(patch.entryId);
+			}
+		}
+		return changed;
+	}
+
+	/** Forget every entry and record read, as before the transcript's first window. */
+	#forgetEntries(): void {
+		this.#patches.clear();
+		this.#patchedInWindow.clear();
+		this.#unrestored = [];
+	}
+
+	/**
+	 * Read the transcript again from its start. A local read replaces what is shown when it lands; a host's replies
+	 * append to what is shown, so a host-backed viewer shows nothing until the first of them lands.
+	 */
+	#readAgain(): void {
+		this.#forgetEntries();
+		this.#model = undefined;
+		if (this.#deps.remote) {
+			this.#remoteBytes = 0;
+			this.#remoteProjectionRevision = undefined;
+			this.#hasRemoteData = false;
+			// The next reply appends to what is shown, so nothing earlier may stay.
+			this.#rebuild([]);
+			this.#fetchRemote();
+			return;
+		}
+		const state = this.#localState;
+		if (!state) return;
+		this.#localState = undefined;
+		this.#readLocal(state.path, state.seen, undefined);
 	}
 
 	/** Filter to message entries, tracking the model from the first assistant / a model_change. */
@@ -618,6 +789,7 @@ export class AgentTranscriptViewer implements Component {
 	describe(_cx: DescribeContext): NativeNode {
 		const ref = this.#deps.registry.get(this.#deps.agentId);
 		const notice = this.#notice ?? (this.#remoteError && !this.#builder.isEmpty ? this.#remoteError : undefined);
+		const unrestored = this.#unrestored.length > 0 ? unrestoredNotice(this.#unrestored) : undefined;
 		const placeholder = this.#builder.isEmpty ? this.#placeholder(NATIVE_LINE_WIDTH) : undefined;
 		const progress = this.#deps.observers?.getSession(this.#deps.agentId)?.progress;
 		const stats = progress
@@ -629,6 +801,7 @@ export class AgentTranscriptViewer implements Component {
 			ref?.parentId,
 			this.#model,
 			notice,
+			unrestored,
 			placeholder,
 			stats,
 			this.#deps.expandKeys[0],
@@ -666,6 +839,16 @@ export class AgentTranscriptViewer implements Component {
 					{ text: sanitizeErrorLine(notice, NATIVE_LINE_WIDTH), tone: "error", truncate: "end" },
 					undefined,
 					"notice",
+				),
+			);
+		}
+		if (unrestored) {
+			children.push(
+				node(
+					"text",
+					{ text: sanitizeErrorLine(unrestored, NATIVE_LINE_WIDTH), tone: "warning", wrap: "word" },
+					undefined,
+					"unrestored",
 				),
 			);
 		}
@@ -739,6 +922,10 @@ export class AgentTranscriptViewer implements Component {
 			: this.#remoteError && !this.#builder.isEmpty
 				? theme.fg("error", sanitizeErrorLine(this.#remoteError, chromeWidth))
 				: undefined;
+		const unrestoredLine =
+			this.#unrestored.length > 0
+				? theme.fg("warning", sanitizeErrorLine(unrestoredNotice(this.#unrestored), chromeWidth))
+				: undefined;
 		// The editor carries no outer gutter; it renders at chrome width and the
 		// browser insets each row.
 		const editorLines = this.#editor ? this.#editor.render(chromeWidth) : [];
@@ -762,7 +949,12 @@ export class AgentTranscriptViewer implements Component {
 		return {
 			header: headerLines,
 			body: { lines: contentLines, anchor },
-			footer: [...(noticeLine ? [noticeLine] : []), ...editorLines, ...footerLines],
+			footer: [
+				...(unrestoredLine ? [unrestoredLine] : []),
+				...(noticeLine ? [noticeLine] : []),
+				...editorLines,
+				...footerLines,
+			],
 		};
 	}
 

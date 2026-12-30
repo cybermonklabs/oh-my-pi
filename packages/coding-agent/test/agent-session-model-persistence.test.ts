@@ -773,6 +773,8 @@ describe("AgentSession model persistence", () => {
 			await target.flush();
 			const targetFile = target.getSessionFile();
 			if (!targetFile) throw new Error("Expected target session file");
+			// The switch writes the target itself: a writer that still held it would leave the switch a sibling.
+			await target.close();
 			session = new AgentSession({
 				agent: new Agent({
 					initialState: {
@@ -794,6 +796,34 @@ describe("AgentSession model persistence", () => {
 			expect(archiveImages(session.messages)).toBe(frames);
 		},
 	);
+
+	// A switch into a session another writer holds goes on in a sibling with a debt to that journal, and a summary that
+	// crosses a debt is invalid until a compaction regenerates it: the switch restores the turns it covered instead.
+	it("switching into a session another writer holds restores the turns behind its archive, not the archive", async () => {
+		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const target = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "target"));
+		try {
+			target.appendModelChange(modelValue(model));
+			const firstKeptEntryId = target.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+			target.appendMessage(createAssistantMessage("done"));
+			appendFrameArchive(target, firstKeptEntryId);
+			await target.flush();
+			const targetFile = target.getSessionFile();
+			if (!targetFile) throw new Error("Expected target session file");
+			const created = await createSession({ initialModel: model, persist: true });
+
+			await expect(created.session.switchSession(targetFile)).resolves.toBe(true);
+
+			// Preconditions: the session went on in a sibling of the held journal, where the archive crossed the debt.
+			const manager = created.session.sessionManager;
+			expect(manager.getSessionFile()).not.toBe(targetFile);
+			expect(manager.getHeader()?.parentSession).toBe(target.getSessionId());
+			expect(manager.getInvalidCompactionIds().size).toBe(1);
+			expect(created.session.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		} finally {
+			await target.close();
+		}
+	});
 
 	it("marks an interrupted first turn aborted when switching sessions", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");

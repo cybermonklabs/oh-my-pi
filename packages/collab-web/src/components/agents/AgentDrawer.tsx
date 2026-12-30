@@ -13,6 +13,29 @@ const POLL_MS = 1200;
 /** Consecutive unchanged polls of a non-running agent before the loop stops. */
 const IDLE_POLLS_BEFORE_STOP = 4;
 
+/**
+ * What the drawer shows under the transcript: a terminal read error, and the ids of rows that keep the fields of
+ * records naming a later entry with their id (the transcript is longer than one read, so reading it again would come
+ * back to the same window; see `startTranscriptPolling`).
+ */
+export function TranscriptNotices(props: { fetchError: string | null; unrestored: readonly string[] }): ReactNode {
+	const { fetchError, unrestored } = props;
+	return (
+		<>
+			{unrestored.length > 0 ? (
+				<div className="ag-fetch-notice" role="status">
+					{`entries ${unrestored.join(", ")} show changes made to a later entry with the same id: the transcript is too long to read again`}
+				</div>
+			) : null}
+			{fetchError !== null ? (
+				<div className="ag-fetch-error" role="alert">
+					transcript unavailable: {fetchError}
+				</div>
+			) : null}
+		</>
+	);
+}
+
 export function AgentDrawer(props: {
 	agent: AgentSnapshot;
 	progress?: SubagentProgressPayload;
@@ -27,6 +50,7 @@ export function AgentDrawer(props: {
 	const { agent, progress, lifecycle, client, readOnly, host, onClose } = props;
 	const [entries, setEntries] = useState<readonly SessionEntry[]>([]);
 	const [fetchError, setFetchError] = useState<string | null>(null);
+	const [unrestored, setUnrestored] = useState<readonly string[]>([]);
 	const [draft, setDraft] = useState("");
 	/** Resumes a stopped poll loop; null while no loop is mounted. */
 	const resumePollingRef = useRef<(() => void) | null>(null);
@@ -54,11 +78,13 @@ export function AgentDrawer(props: {
 	useEffect(() => {
 		setEntries([]);
 		setFetchError(null);
+		setUnrestored([]);
 		if (!agent.hasSessionFile) return;
 		const poller = startTranscriptPolling({
 			fetch: cursor => client.fetchTranscript(agent.id, cursor),
 			onRows: setEntries,
 			onError: setFetchError,
+			onUnrestored: setUnrestored,
 			quiescent: () => quiescentRef.current,
 			intervalMs: POLL_MS,
 			idlePollsBeforeStop: IDLE_POLLS_BEFORE_STOP,
@@ -162,11 +188,7 @@ export function AgentDrawer(props: {
 							working={agent.status === "running" && fetchError === null}
 							host={host}
 						/>
-						{fetchError !== null ? (
-							<div className="ag-fetch-error" role="alert">
-								transcript unavailable: {fetchError}
-							</div>
-						) : null}
+						<TranscriptNotices fetchError={fetchError} unrestored={unrestored} />
 					</>
 				) : (
 					<div className="ag-empty">no transcript available</div>

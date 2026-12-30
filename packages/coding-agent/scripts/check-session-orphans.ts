@@ -20,12 +20,11 @@
  * session a live agent is writing.
  */
 import { isSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { applyEntryPatches } from "../src/session/entry-patches";
 import { buildSessionContext } from "../src/session/session-context";
 import { loadEntriesFromFile } from "../src/session/session-loader";
 import { migrateToCurrentVersion } from "../src/session/session-migrations";
 import type { SessionEntry } from "../src/session/session-entries";
-import { applyToolResultPrunes } from "../src/session/tool-result-prunes";
+import { applySessionRecords } from "../src/session/tool-result-prunes";
 
 interface Report {
 	file: string;
@@ -62,9 +61,8 @@ function countOrphans(messages: AgentMessage[]): { synthetic: number; orphans: n
 async function inspect(file: string): Promise<Report> {
 	const entries = await loadEntriesFromFile(file, undefined, { throwIfMissing: true });
 	migrateToCurrentVersion(entries);
-	// The records a resume applies, in its order: blanked results, then patched fields (`continued` among them).
-	applyToolResultPrunes(entries);
-	applyEntryPatches(entries);
+	// The records a resume applies, in its order: the journal's (`continued` among the patched fields).
+	applySessionRecords(entries);
 	const sessionEntries = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
 
 	// Stored: every persisted message, with the records applied, and no pairing repair of any kind.

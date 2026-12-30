@@ -460,6 +460,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		// fallible setup and then fails it — the exact window a steer can arrive in
 		// (#promptInFlightCount > 0 with no agent loop owning it yet).
 		const modelRegistry = {
+			find: () => undefined,
 			getApiKey: async () => {
 				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();
@@ -519,6 +520,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		const apiKeyGate = Promise.withResolvers<void>();
 		const secondKeyRequested = Promise.withResolvers<void>();
 		const modelRegistry = {
+			find: () => undefined,
 			getApiKey: async () => {
 				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();

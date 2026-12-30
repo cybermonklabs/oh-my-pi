@@ -10,10 +10,12 @@ import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { isRecord, ptree, readJsonl, toError } from "@oh-my-pi/pi-utils";
 import {
-	applyEntryPatches,
 	type EntryPatch,
-	entryPatchesOf,
+	entryAcceptsPatch,
 	isEntryPatchRecord,
+	isReplayedRecord,
+	replayedPatchesOf,
+	setPatchedFields,
 } from "@oh-my-pi/pi-utils/entry-patches";
 import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -21,8 +23,10 @@ import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { FileEntry, SessionEntry, SessionMessageEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { WithheldEntryInfo } from "../../session/session-manager";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import { applyRecordsForReader, transcriptMessageForReader } from "../../session/withheld";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import {
@@ -51,8 +55,11 @@ import type {
 	RpcLiveFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
+	RpcPreviewWithheldOutcome,
 	RpcPromptResultFrame,
 	RpcRemoveQueuedMessageResult,
+	RpcResolveWithheldChoice,
+	RpcResolveWithheldOutcome,
 	RpcResponse,
 	RpcSessionSettledFrame,
 	RpcSessionState,
@@ -347,15 +354,79 @@ function isPageFallbackError(error: unknown): boolean {
 
 /**
  * A `get_subagent_messages` reply as {@link RpcClient.getSubagentMessages}
- * returns it: `entry_patch` records applied within the reply and not listed.
+ * returns it: `entry_patch` and `tool_result_prune` records applied within the
+ * reply in journal order, and the `entry_patch` records not listed.
  */
 export interface RpcSubagentMessagesRead extends RpcSubagentMessagesResult {
 	/**
-	 * The patches of this reply's records that name an entry not in this reply
-	 * (one an earlier call returned), in file order, as `entryPatchesOf` gives
-	 * them.
+	 * The patches of this reply's `entry_patch` and `tool_result_prune` records
+	 * that name an entry not in this reply (one an earlier call returned, or
+	 * one no reply returned yet), in file order, as `replayedPatchesOf` gives
+	 * them. A caller applies each to the last entry it holds with its `entryId`.
 	 */
 	entryPatches: EntryPatch[];
+	/**
+	 * Entries an earlier call returned that hold their values from before the
+	 * records again, because an entry of this reply has their id and takes
+	 * those records: of the entries that share an id, the records name the
+	 * last in the file. Each is the object the earlier call returned, set back
+	 * in place (its `message` too); a caller that keeps copies puts each in
+	 * place of the last entry it holds with its id, before it adds this
+	 * reply's entries.
+	 */
+	restoredEntries: FileEntry[];
+	/**
+	 * Ids of entries an earlier call returned that still hold fields of
+	 * records an entry of this reply with their id now takes, because the
+	 * client could not set them back (it does not hold their values from
+	 * before the records) and reading again from byte 0 would come back to
+	 * this reply. Empty unless such an entry exists.
+	 */
+	unrestoredEntryIds: string[];
+}
+
+/** The last entry with one id that `getSubagentMessages` returned, when it can set that entry back. */
+interface ReturnedEntry {
+	/** The entry returned, which took the fields of records an earlier reply held for it. */
+	readonly entry: FileEntry;
+	/**
+	 * A copy of `entry` as the server sent it, before the client set those
+	 * fields: no record of its own reply named it, so the server set none.
+	 * It is the entry as a read of the whole transcript gives it once a later
+	 * entry with its id takes the records.
+	 */
+	readonly sent: FileEntry;
+}
+
+/** What `getSubagentMessages` read of one subagent transcript since its last read from the start. */
+interface SubagentReadState {
+	/** Each `entry_patch` record it hid, with its parent past records. */
+	readonly recordParents: Map<string, string | null>;
+	/** The patches of every `entry_patch` and `tool_result_prune` record it read, by the id they name, in file order. */
+	readonly records: Map<string, EntryPatch[]>;
+	/**
+	 * The id of each entry a reply returned. For the last entry with the id, the value says how to set it back
+	 * when a later entry with its id takes its records: `undefined` when the client cannot (the server set the
+	 * fields of a record on it, or no record named it before it arrived, so a later record reached it through the
+	 * caller).
+	 */
+	readonly returned: Map<string, ReturnedEntry | undefined>;
+}
+
+/** Make `entry` hold `sent`'s fields again, in place, keeping its `message` object. */
+function setBack(entry: FileEntry, sent: FileEntry): void {
+	const target = entry as unknown as Record<string, unknown>;
+	const value = sent as unknown as Record<string, unknown>;
+	for (const key of Object.keys(target)) if (!Object.hasOwn(value, key)) delete target[key];
+	for (const [key, field] of Object.entries(value)) {
+		const own = target[key];
+		if (key === "message" && isRecord(own) && isRecord(field)) {
+			for (const inner of Object.keys(own)) if (!Object.hasOwn(field, inner)) delete own[inner];
+			Object.assign(own, field);
+		} else {
+			target[key] = field;
+		}
+	}
 }
 
 /**
@@ -473,12 +544,15 @@ export class RpcClient {
 	#abortController = new AbortController();
 	/** Each `entry_patch` record `getEntries` read since its last read of the whole history, with its parent past records. */
 	readonly #entryRecordParents = new Map<string, string | null>();
+	/** For each subagent transcript `getSubagentMessages` read, by session file: what it read since its last read from the start. */
+	readonly #subagentReads = new Map<string, SubagentReadState>();
+	readonly #subagentProjectionRevisions = new Map<string, string>();
 	/**
-	 * For each subagent transcript `getSubagentMessages` read, by session file:
-	 * each `entry_patch` record it hid since its last read from the start, with
-	 * its parent past records.
+	 * Per session file, the `nextByte` of the reply that made `getSubagentMessages` read the transcript again from
+	 * byte 0 because it could not set back an earlier entry (see {@link SubagentReadState.returned}). A reply that
+	 * starts before it lies in bytes that read covered: reading again would come back to the same reply.
 	 */
-	readonly #subagentRecordParents = new Map<string, Map<string, string | null>>();
+	readonly #subagentRereadThrough = new Map<string, number>();
 
 	constructor(private options: RpcClientOptions = {}) {
 		this.#customTools = [...(options.customTools ?? [])];
@@ -1087,48 +1161,160 @@ export class RpcClient {
 	 * parent, also for a record an earlier call returned from the same session
 	 * file since its last read from the start (`fromByte` 0, or `reset`). For
 	 * that the client keeps the id and parent of each record it hid, per
-	 * session file, and no entry. `messages` are the `message` objects of
-	 * `entries`. A patch that names an entry not in this reply, one an earlier
-	 * call returned, is listed in `entryPatches`, in file order: a caller that
-	 * holds the entries of earlier calls applies each patch, in order, to the
-	 * entry with its `entryId` when `entryAcceptsPatch(entry, patch)` holds,
-	 * with `setPatchedFields(entry, patch)`, both from
+	 * session file. `messages` are the `message` objects of `entries`. A patch
+	 * or prune that names an entry not in this reply is listed in
+	 * `entryPatches`, in file order, a prune as the patch that blanks the
+	 * result (`replayedPatchesOf`): a caller that holds the entries of earlier
+	 * calls applies each patch, in order, to the last entry it holds with its
+	 * `entryId` when `entryAcceptsPatch(entry, patch)` holds, with
+	 * `setPatchedFields(entry, patch)`, both from
 	 * `@oh-my-pi/pi-utils/entry-patches`. That changes the entry in place, and
 	 * its `message`, the object earlier calls returned in `messages`, with it.
+	 *
+	 * The client keeps, per session file, the patches of every record it read
+	 * since its last read from the start, by the id they name, so the entries
+	 * come out as a read of the transcript up to `nextByte` gives them: of the
+	 * entries that share an id, the records name the last in the file. A
+	 * record can lie before the entry it names, and a window read can end
+	 * between them: its patches are listed too, and set on that entry, before
+	 * the records of the entry's own reply, when a reply returns it. When a
+	 * reply returns an entry with the id of an entry an earlier call returned
+	 * and records named that id before, the client sets those records' fields
+	 * on the new entry, and sets the earlier entry back to its values from
+	 * before the records, in place, listing it in `restoredEntries`. It can do
+	 * that only for an earlier entry whose records it set itself, records
+	 * read in an earlier reply than the entry. Otherwise (the server set them,
+	 * or the caller did from `entryPatches`) it reads the transcript again
+	 * from byte 0 and returns that read with `reset`, so the caller drops what
+	 * it read before; a server window holds every entry and record it read
+	 * with their effects. When the read again would come back to this reply
+	 * (the earlier entry and a record lie in one server window and the later
+	 * entry in a later one, in a transcript longer than one window), it does
+	 * not read again and lists the earlier entry's id in `unrestoredEntryIds`.
+	 * A patch whose target never arrives stays listed. A read from the start
+	 * (`fromByte` 0, or `reset`) drops what the client kept for the file.
 	 */
 	async getSubagentMessages(selector: {
 		subagentId?: string;
 		sessionFile?: string;
 		fromByte?: number;
+		projectionRevision?: string;
 	}): Promise<RpcSubagentMessagesRead> {
+		const priorProjection =
+			selector.projectionRevision ??
+			(selector.sessionFile === undefined ? undefined : this.#subagentProjectionRevisions.get(selector.sessionFile));
 		const response = await this.#send({
 			type: "get_subagent_messages",
 			subagentId: selector.subagentId,
 			sessionFile: selector.sessionFile,
 			fromByte: selector.fromByte,
+			projectionRevision: selector.fromByte ? priorProjection : undefined,
 		});
-		const read = this.#getData<RpcSubagentMessagesResult>(response);
-		const ids = new Set<string>();
-		for (const entry of read.entries) if (entry.type !== "session") ids.add(entry.id);
+		let read = this.#getData<RpcSubagentMessagesResult>(response);
+		// The server read the transcript again from its start: offsets of earlier reads no longer apply.
+		if (read.reset) this.#subagentRereadThrough.delete(read.sessionFile);
+		if (read.projectionRevision !== undefined) {
+			const prior = this.#subagentProjectionRevisions.get(read.sessionFile);
+			if (!read.reset && read.fromByte > 0 && prior !== undefined && prior !== read.projectionRevision) {
+				read = await this.#readSubagentTranscriptAgain(read.sessionFile);
+			}
+			if (read.projectionRevision !== undefined) {
+				this.#subagentProjectionRevisions.set(read.sessionFile, read.projectionRevision);
+			}
+		}
+		const taken = this.#takeSubagentWindow(read);
+		if (taken.unrestoredEntryIds.length === 0) return taken;
+		if (read.fromByte < (this.#subagentRereadThrough.get(read.sessionFile) ?? 0)) return taken;
+		this.#subagentRereadThrough.set(read.sessionFile, read.nextByte);
+		const again = await this.#readSubagentTranscriptAgain(read.sessionFile);
+		if (again.projectionRevision !== undefined) {
+			this.#subagentProjectionRevisions.set(again.sessionFile, again.projectionRevision);
+		}
+		return this.#takeSubagentWindow(again);
+	}
+
+	/** Read `sessionFile` from byte 0 again, for a caller that drops what it read before: the reply carries `reset`. */
+	async #readSubagentTranscriptAgain(sessionFile: string): Promise<RpcSubagentMessagesResult> {
+		const response = await this.#send({ type: "get_subagent_messages", sessionFile, fromByte: 0 });
+		return { ...this.#getData<RpcSubagentMessagesResult>(response), reset: true };
+	}
+
+	/**
+	 * Apply to `read`'s entries the records earlier replies of its session file read that name them, set back the
+	 * earlier entries those records leave, and keep this reply's records and entries for the replies after it.
+	 */
+	#takeSubagentWindow(read: RpcSubagentMessagesResult): RpcSubagentMessagesRead {
+		let state = this.#subagentReads.get(read.sessionFile);
+		if (state === undefined || read.fromByte === 0 || read.reset) {
+			state = { recordParents: new Map(), records: new Map(), returned: new Map() };
+			this.#subagentReads.set(read.sessionFile, state);
+		}
+		// A current server projected the complete journal before it selected this window.
+		const projected =
+			read.projectionRevision === undefined ? applyRecordsForReader(read.entries, { window: true }) : read.entries;
+		const targets = new Map<string, SessionEntry>();
+		for (const entry of projected) {
+			if (entry.type === "session") continue;
+			// Of two entries of this reply with one id, the later is the one a record names.
+			targets.set(entry.id, entry);
+		}
+		// This reply's records, which the server applied to the entries of this reply they name.
+		const own: EntryPatch[] = [];
+		for (const entry of projected) {
+			if (!isReplayedRecord(entry)) continue;
+			for (const patch of replayedPatchesOf(entry) ?? []) {
+				if (patch.entry !== undefined || patch.message !== undefined) own.push(patch);
+			}
+		}
+		const named = new Set(own.map(patch => patch.entryId));
+		const restoredEntries: FileEntry[] = [];
+		const unrestoredEntryIds: string[] = [];
+		const sent = new Map<string, SessionEntry>();
+		for (const [id, target] of targets) {
+			const earlier = state.records.get(id);
+			if (earlier === undefined) continue;
+			if (state.returned.has(id)) {
+				// The records of earlier replies name this entry now, not the one an earlier call returned.
+				const returned = state.returned.get(id);
+				if (returned === undefined) {
+					unrestoredEntryIds.push(id);
+				} else {
+					setBack(returned.entry, returned.sent);
+					restoredEntries.push(returned.entry);
+				}
+			}
+			if (!named.has(id)) sent.set(id, structuredClone(target));
+			for (const patch of earlier) if (entryAcceptsPatch(target, patch)) setPatchedFields(target, patch);
+		}
+		// This reply's own records lie after those: they set their fields again over them.
+		for (const patch of own) {
+			if (!state.records.has(patch.entryId)) continue;
+			const target = targets.get(patch.entryId);
+			if (target !== undefined && entryAcceptsPatch(target, patch)) setPatchedFields(target, patch);
+		}
 		const entryPatches: EntryPatch[] = [];
-		for (const entry of read.entries) {
-			if (!isEntryPatchRecord(entry)) continue;
-			for (const patch of entryPatchesOf(entry) ?? []) if (!ids.has(patch.entryId)) entryPatches.push(patch);
+		for (const patch of own) {
+			if (!targets.has(patch.entryId)) entryPatches.push(patch);
+			const kept = state.records.get(patch.entryId);
+			if (kept) kept.push(patch);
+			else state.records.set(patch.entryId, [patch]);
 		}
-		applyEntryPatches(read.entries);
-		let recordParents = this.#subagentRecordParents.get(read.sessionFile);
-		if (recordParents === undefined || read.fromByte === 0 || read.reset) {
-			recordParents = new Map();
-			this.#subagentRecordParents.set(read.sessionFile, recordParents);
+		const entries = entriesPastRecords(projected, state.recordParents);
+		for (const [id, target] of targets) {
+			const copy = sent.get(id);
+			if (copy) copy.parentId = target.parentId;
+			state.returned.set(id, copy ? { entry: target, sent: copy } : undefined);
 		}
-		const entries = entriesPastRecords(read.entries, recordParents);
 		return {
 			...read,
 			entries,
-			messages: entries
-				.filter((entry): entry is SessionMessageEntry => entry.type === "message")
-				.map(entry => entry.message),
+			messages: entries.flatMap(entry => {
+				const message = transcriptMessageForReader(entry);
+				return message ? [message.message] : [];
+			}),
 			entryPatches,
+			restoredEntries,
+			unrestoredEntryIds,
 		};
 	}
 
@@ -1238,6 +1424,24 @@ export class RpcClient {
 		const response = await this.#send({ type: "get_tree" });
 		const read = this.#getData<{ tree: SessionTreeNode[]; leafId: string | null }>(response);
 		return treePastRecords(read.tree, read.leafId);
+	}
+
+	async listWithheldEntries(): Promise<WithheldEntryInfo[]> {
+		const response = await this.#send({ type: "list_withheld_entries" });
+		return this.#getData<{ entries: WithheldEntryInfo[] }>(response).entries;
+	}
+
+	async previewWithheldLeft(conflictId: string): Promise<RpcPreviewWithheldOutcome> {
+		const response = await this.#send({ type: "preview_withheld_left", conflictId });
+		return this.#getData(response);
+	}
+
+	async resolveWithheldEntry(
+		conflictId: string,
+		choice: RpcResolveWithheldChoice,
+	): Promise<RpcResolveWithheldOutcome> {
+		const response = await this.#send({ type: "resolve_withheld_entry", conflictId, choice });
+		return this.#getData(response);
 	}
 
 	/**

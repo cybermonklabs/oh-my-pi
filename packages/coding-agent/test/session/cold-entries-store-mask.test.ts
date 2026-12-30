@@ -7,7 +7,9 @@
  * persisted copy and a fork of a cold session keep both its masking binding and its cold store,
  * which serves their cold entries once the source is closed. An appended `entry_patch` record
  * stores each patch masked as a full write stores the entry it patches: a signed block whose text
- * masking changed loses its signature, and a field the entry keeps stays as written.
+ * masking changed loses its signature, and a field the entry keeps stays as written. The write that
+ * appends it also appends the `compaction_invalidated` record that names each compaction over the
+ * patched entry, as one more line.
  * The model reads the real values: masking applies to what is stored, never to what a cold entry
  * reads back. Each case runs against file storage and SQLite SQL storage.
  */
@@ -18,6 +20,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { COMPACTION_INVALIDATED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/compaction-provenance";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -294,16 +297,22 @@ interface Seeded {
 }
 
 /**
- * The record a write appended to `seeded` as written, or `undefined` unless the store holds
- * `seeded` unchanged followed by exactly one more line.
+ * The records a write appended to `seeded`, as written and in file order, or `undefined` unless the
+ * store holds `seeded` unchanged followed by one or more whole lines.
  */
-function appendedRecord(seeded: Seeded, stored: string): StoredRecord | undefined {
+function appendedRecords(seeded: Seeded, stored: string): StoredRecord[] | undefined {
 	if (!stored.startsWith(seeded.text)) return undefined;
 	const added = stored.slice(seeded.text.length);
-	if (added.indexOf("\n") !== added.length - 1) return undefined;
-	const record: unknown = JSON.parse(added);
-	return isRecord(record) ? record : undefined;
+	if (added.length === 0 || !added.endsWith("\n")) return undefined;
+	const records: unknown[] = added
+		.slice(0, -1)
+		.split("\n")
+		.map(line => JSON.parse(line));
+	return records.every(isRecord) ? records : undefined;
 }
+
+/** The compactions of {@link sessionText} over `a1`: each summarizes the entries before the one it keeps from. */
+const COMPACTIONS_OVER_A1 = ["c1", "c2", "c3"];
 
 /** The stored line of entry `id` in a session body. */
 function lineOf(stored: string, id: string): string {
@@ -545,9 +554,16 @@ for (const backend of backends) {
 				await appended.close();
 				await store.storage.drain();
 
+				// The write appends the patch record after the record that invalidates each compaction over `a1`.
+				const added = appendedRecords(seeded, await store.read(seeded.file));
+				expect(added?.map(record => record.customType)).toEqual([
+					COMPACTION_INVALIDATED_CUSTOM_TYPE,
+					"entry_patch",
+				]);
+				expect(added?.[0]?.data).toEqual({ compactionIds: COMPACTIONS_OVER_A1 });
 				// The record in the shape an older binary reads: the block's text masked, and the signature
 				// that text no longer matches left out; the unchanged block keeps its own.
-				expect(appendedRecord(seeded, await store.read(seeded.file))?.data).toEqual({
+				expect(added?.[1]?.data).toEqual({
 					patches: [
 						{
 							entryId: "a1",
@@ -586,9 +602,13 @@ for (const backend of backends) {
 				]);
 				await store.storage.drain();
 
-				expect(appendedRecord(seeded, await store.read(seeded.file))).toEqual(
-					wire(manager.getEntries().at(-1)) as StoredRecord,
-				);
+				const added = appendedRecords(seeded, await store.read(seeded.file));
+				expect(added?.map(record => record.customType)).toEqual([
+					COMPACTION_INVALIDATED_CUSTOM_TYPE,
+					"entry_patch",
+				]);
+				expect(added?.[0]?.data).toEqual({ compactionIds: COMPACTIONS_OVER_A1 });
+				expect(added?.[1]).toEqual(wire(manager.getEntries().at(-1)) as StoredRecord);
 			},
 			CASE_TIMEOUT_MS,
 		);

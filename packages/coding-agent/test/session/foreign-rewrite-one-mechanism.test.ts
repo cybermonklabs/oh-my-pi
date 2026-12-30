@@ -186,9 +186,9 @@ for (const { adapter, url } of [
 					siblingKeepsEdit: sibling.includes(LOCAL_EDIT),
 					siblingHasRewrite: sibling.includes(OTHER_REWRITE),
 					held: userContent(),
-					// The read budget: the recovery's first read finds the refusal and moves off on it. Retrying the
-					// refused rewrite reads the journal again on each pass, and moving off as a race owes it one more read
-					// from the sibling, though nothing of it may be taken.
+					withheld: manager.isEntryWithheld(turn),
+					// The first read refuses to replace the uncommitted edit. The sibling then reads the journal it
+					// left once to decide whether both replacements can be merged.
 					journalReads: reads.length <= 2 ? "at most two" : reads,
 					readsFromSibling: reads.filter(read => read.at === "sibling").length,
 					heldAtEachRead: reads.every(read => read.held === LOCAL_EDIT),
@@ -200,9 +200,10 @@ for (const { adapter, url } of [
 					leftHasEdit: false,
 					siblingKeepsEdit: true,
 					siblingHasRewrite: false,
-					held: LOCAL_EDIT,
+					held: undefined,
+					withheld: true,
 					journalReads: "at most two",
-					readsFromSibling: 0,
+					readsFromSibling: 1,
 					heldAtEachRead: true,
 				});
 			} finally {

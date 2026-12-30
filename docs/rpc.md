@@ -1148,25 +1148,77 @@ message entries. Only complete newline-terminated records are consumed; reuse
 If `fromByte` exceeds the current file size, or no record ends right before it
 (the transcript was rewritten since the last read), reading restarts at byte
 zero and reports `reset: true`; drop what the earlier reads returned.
-The server applies the `entry_patch` records among the entries it read to
-those entries (see [session format](./session.md)), and lists the records in
-`entries` as written; a record that names an entry before `fromByte` changes
-nothing in this response. The clients (`RpcClient.getSubagentMessages` in
-TypeScript, `get_subagent_messages`/`GetSubagentMessages` in the SDKs) apply
-the response's records to its entries and list no record, and return each
-patch whose target the response lacks, in file order, as `entryPatches`
-(`entry_patches` in Python and Rust, `EntryPatches` in Go). An entry whose
+The server applies the `entry_patch` and `tool_result_prune` records among the
+entries it read to those entries (see [session format](./session.md)), and
+lists the records in `entries` as written; a record that names an entry before
+`fromByte` changes nothing in this response. Of the entries that share an id, a
+record names the last in the file.
+The clients (`RpcClient.getSubagentMessages` in TypeScript,
+`get_subagent_messages`/`GetSubagentMessages` in the SDKs) apply the response's
+`entry_patch` and `tool_result_prune` records to its entries in journal order
+and list no `entry_patch` record (a `tool_result_prune` record stays among the
+entries), and return each patch whose target the response lacks, a prune as the
+patch that sets the result's `content` to its notice and its `prunedAt`, in file
+order, as `entryPatches` (`entry_patches` in Python and Rust, `EntryPatches` in
+Go). The response's `messages` follow its entries as the client returns them,
+with the server's withheld placeholders in their places. An entry whose
 parent is a record takes the record's parent (none for a record line with no
 `parentId`), also for a record an earlier response of the same session file
 returned since the last response from byte zero or with `reset: true`: for
 that a client keeps the id and parent of each record it hid, per session file,
 and no entry. A caller that holds the entries of earlier responses applies
-each patch, in order, to the entry with its `entryId` when `entryAcceptsPatch`
-holds, with `setPatchedFields` (from `@oh-my-pi/pi-utils/entry-patches`, or
-the SDK's port of them).
+each patch, in order, to the last entry it holds with its `entryId` when
+`entryAcceptsPatch` holds, with `setPatchedFields` (from
+`@oh-my-pi/pi-utils/entry-patches`, or the SDK's port of them).
+A record can lie before the entry it names (a `tool_result_prune` written
+before the result it blanks was read back), and a response can end between
+them. The clients list the patches of such a record as well, and keep the
+patches of every record they read, per session file and entry id, until a
+response from byte zero or with `reset: true`: when an entry with that id
+arrives in a later response, they set the patches' fields on it before that
+response's own records. A patch whose target never arrives stays listed and is
+never dropped.
+When that entry shares its id with an entry an earlier response returned, the
+records name the later entry, and the earlier one must hold its own values
+again:
+- If the client set the records' fields on the earlier entry itself (the
+  records came in a response before it), it keeps that entry's values as the
+  server sent them, sets them back, and lists the entry in `restoredEntries`
+  (`restored_entries` in Python and Rust, `RestoredEntries` in Go). TypeScript,
+  Python and Go set them back on the object the earlier call returned; Rust
+  returns a copy. A caller puts each restored entry in place of the last entry
+  it holds with its id, before it applies `entryPatches` and adds `entries`.
+- Otherwise (the server applied a record in the earlier entry's own response,
+  or the caller applied a listed patch to it), the client reads the transcript
+  again from byte zero and returns that response, with `reset: true`.
+- If that read from byte zero would come back to the same response (a
+  transcript longer than one response, see below, whose second response holds
+  the later entry), the client does not read again: it returns the response
+  and lists the ids of those earlier entries in `unrestoredEntryIds`
+  (`unrestored_entry_ids` in Python and Rust, `UnrestoredEntryIDs` in Go).
+  Those earlier entries still hold the records' fields. To find that case, a
+  client keeps, per session file, the `nextByte` of the response that last made
+  it read again, and does not read again for a response that starts before it,
+  until the server reports `reset: true` for the session file.
+
+So a caller that drops what it holds on `reset`, puts `restoredEntries` in
+place, applies `entryPatches`, and adds `entries` holds the entries a read of
+the whole transcript gives, except the entries listed in `unrestoredEntryIds`.
 One response returns at most 8 MiB of the transcript (more only when a single
 record is longer than 4 MiB), so a client reading a long transcript repeats
 the request from `nextByte` until `nextByte` stops advancing.
+
+The Agent Hub's transcript viewer and the collab web drawer read a transcript
+the same way and have the same limit. The viewer reads a session file in
+windows of about 8 MiB; a collab host replies to the viewer and to the drawer
+with at most 4 MiB at a time. When an entry shares its id with an earlier entry
+whose fields a record of the earlier entry's own read set, each reads the
+transcript again from byte zero, once. When that read would come back to the
+same window, they keep the earlier entries as they are and show a warning under
+the transcript that names their ids: those entries show the changes the records
+made to the later entry. The warning stays until the next read from byte zero.
+The viewer also writes the ids to its log, and the drawer to the browser
+console.
 
 ### Cancelling subagents
 

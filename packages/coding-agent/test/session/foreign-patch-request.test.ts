@@ -971,7 +971,21 @@ for (const backend of backends) {
 				creator.appendMessage({ role: "user", content: `${turn}: ${older}`, timestamp: Date.now() });
 			}
 			const keptId = creator.appendMessage({ role: "user", content: "seed kept prompt", timestamp: Date.now() });
-			const slot = { probe: "archive" };
+			// A text-only archive, and a no-reasoning variant of it whose rendered part shows the summary it was built from.
+			const archiveText = "¶ai: SEED ARCHIVE";
+			const slot = { frames: [], totalChars: archiveText.length, truncatedChars: 0, text: archiveText };
+			const variantText = snapcompact.archiveTextWithoutThinking(slot);
+			const variant = {
+				renderedSummary: "VARIANT",
+				summary: snapcompact.viewSummary("SEED SUMMARY", "VARIANT", true),
+				archive: {
+					frames: [],
+					totalChars: variantText.length,
+					truncatedChars: 0,
+					text: variantText,
+					textHead: variantText,
+				},
+			};
 			const compactionId = creator.appendCompaction("SEED SUMMARY", "Earlier work.", keptId, 100, {
 				preserveData: { [snapcompact.PRESERVE_KEY]: slot },
 			});
@@ -1004,7 +1018,7 @@ for (const backend of backends) {
 					{
 						entryId: compactionId,
 						entry: {
-							preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, withoutThinking: { summary: "VARIANT" } } },
+							preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, withoutThinking: variant } },
 						},
 					},
 				],
@@ -1400,7 +1414,7 @@ for (const backend of backends) {
 				}
 				await manager.flush();
 				expect(payloads).toHaveLength(2);
-				expect(payloads.every(payload => payload.includes(localReply))).toBe(true);
+				expect(payloads.every(payload => payload.includes(foreignReply))).toBe(true);
 				const original = await storage.readText(file);
 				expect(original).toContain(foreignReply);
 				expect(original).toContain(thinking);
@@ -1494,11 +1508,11 @@ for (const backend of backends) {
 			});
 		}, 60_000);
 
-		it("applies the other writer's prune before its patch of one tool result, as a load does", async () => {
+		it("applies the other writer's patch and its later prune of one tool result in journal order, as a load does", async () => {
 			const { file, manager, result } = await seedAndResume();
 			const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
 			const agentSession = session(manager, fetchProbe);
-			// In the file the patch comes first, then the prune.
+			// In the file the patch comes first, then the prune: the later prune wins (design 2, journal order).
 			await commitElsewhere(file, {
 				patches: [{ entryId: result, message: { content: [{ type: "text", text: "PATCHED_RESULT" }] } }],
 				prune: { results: [{ entryId: result, notice: "PRUNE_NOTICE", prunedAt: Date.now() }] },
@@ -1512,7 +1526,7 @@ for (const backend of backends) {
 				patched: first.includes("PATCHED_RESULT"),
 				notice: first.includes("PRUNE_NOTICE"),
 				original: first.includes(RESULT),
-			}).toEqual({ patched: true, notice: false, original: false });
+			}).toEqual({ patched: false, notice: true, original: false });
 		}, 60_000);
 
 		it("takes in a label another writer rewrote in place", async () => {

@@ -12,11 +12,12 @@ lines stay, so a reader that shows or derives anything from those fields
 applies the records first:
 
 - over the entries of a whole transcript, or of one window of it,
-  `apply_entry_patches`;
+  `apply_entry_patches`, or `apply_session_records` for a reader that also
+  shows tool results a `tool_result_prune` record blanked;
 - over entries a reader read and kept earlier (an earlier window of a
-  transcript, rows it stored), `entry_patches_of` on each later record, then
-  `entry_accepts_patch` and `set_patched_fields` on the kept entry the patch
-  names, in file order.
+  transcript, rows it stored), `entry_patches_of` (or `replayed_patches_of`)
+  on each later record, then `entry_accepts_patch` and `set_patched_fields` on
+  the kept entry the patch names, in file order.
 
 Records apply in file order, so the newest value of a field wins, and applying
 them again changes nothing. Entries are parsed JSON objects, changed in place.
@@ -33,6 +34,9 @@ from ._wire_runtime import JsonObject, JsonValue, decode_json
 
 ENTRY_PATCH_CUSTOM_TYPE = "entry_patch"
 """`customType` of an `entry_patch` record."""
+
+TOOL_RESULT_PRUNE_CUSTOM_TYPE = "tool_result_prune"
+"""`customType` of a `tool_result_prune` record: the tool results a prune pass blanked in place."""
 
 EntryPatchSkipReason = Literal["malformed", "missing-target", "misfit"]
 """Why a reader left a record, or one patch of it, unapplied: its `data` is not
@@ -176,6 +180,61 @@ def entry_patches_of(record: JsonObject) -> list[JsonObject] | None:
     return [patch for patch in patches if isinstance(patch, dict)]
 
 
+def _is_tool_result_prune_data(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    results = value.get("results")
+    return isinstance(results, list) and all(
+        isinstance(result, dict)
+        and isinstance(result.get("entryId"), str)
+        and isinstance(result.get("notice"), str)
+        and isinstance(result.get("prunedAt"), (int, float))
+        and not isinstance(result.get("prunedAt"), bool)
+        for result in results
+    )
+
+
+def is_replayed_record(entry: object) -> bool:
+    """Whether `entry` is a record a reader replays over the entries it holds:
+    an `entry_patch` or a `tool_result_prune` record."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("type") == "custom"
+        and entry.get("customType")
+        in (ENTRY_PATCH_CUSTOM_TYPE, TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+    )
+
+
+def replayed_patches_of(record: JsonObject) -> list[JsonObject] | None:
+    """The patches `record` sets, in its order, or `None` when its `data` is malformed.
+
+    For a `tool_result_prune` record: one patch per result it blanks, setting
+    the result's `content` to its notice and its `prunedAt`, as a load's prune
+    does. A reader that applies these in file order keeps journal order
+    between the two kinds: a prune after a patch blanks the patched result,
+    and a patch after a prune sets its fields over the blank.
+    """
+    if record.get("customType") == ENTRY_PATCH_CUSTOM_TYPE:
+        return entry_patches_of(record)
+    data = record.get("data")
+    if not _is_tool_result_prune_data(data):
+        return None
+    assert isinstance(data, dict)
+    results = data["results"]
+    assert isinstance(results, list)
+    return [
+        {
+            "entryId": result["entryId"],
+            "message": {
+                "content": [{"type": "text", "text": result["notice"]}],
+                "prunedAt": result["prunedAt"],
+            },
+        }
+        for result in results
+        if isinstance(result, dict)
+    ]
+
+
 def _record_id_of(record: JsonObject) -> str | None:
     record_id = record.get("id")
     return record_id if isinstance(record_id, str) else None
@@ -298,13 +357,34 @@ def apply_entry_patches(
     another shape, is skipped and reported to `on_skip`. Returns whether any
     field was set.
     """
+    return _apply_records(entries, is_entry_patch_record, entry_patches_of, on_skip)
+
+
+def apply_session_records(
+    entries: Sequence[JsonObject], *, on_skip: SkipHook | None = None
+) -> bool:
+    """`apply_entry_patches` over the `entry_patch` and the `tool_result_prune`
+    records of `entries`, in journal order, as `replayed_patches_of` reads them:
+    a prune after a patch blanks the patched result, and a patch after a prune
+    sets its fields over the blank, as a load of the transcript does. Applying
+    them again over entries they already made effective changes nothing.
+    """
+    return _apply_records(entries, is_replayed_record, replayed_patches_of, on_skip)
+
+
+def _apply_records(
+    entries: Sequence[JsonObject],
+    is_record: Callable[[object], bool],
+    patches_of: Callable[[JsonObject], list[JsonObject] | None],
+    on_skip: SkipHook | None,
+) -> bool:
     by_id: dict[str, JsonObject] | None = None
     changed = False
     for entry in entries:
-        if not is_entry_patch_record(entry):
+        if not is_record(entry):
             continue
         record_id = _record_id_of(entry)
-        patches = entry_patches_of(entry)
+        patches = patches_of(entry)
         if patches is None:
             if on_skip is not None:
                 on_skip(EntryPatchSkip("malformed", record_id))

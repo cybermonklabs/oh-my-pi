@@ -45,7 +45,8 @@
  *   reference there where the live entry holds the data a load resolved, so the store gets the
  *   same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a reference, any
  *   other blob reference in free content, and image data that is no blob reference, are masked.
- * - KR15: a compaction's resume record: its session id, carry-rules digest, store-mask rule identity, cut entry's id, id set's bits and
+ * - KR15: a compaction's resume record: its session id, carry-rules digest, store-mask rule identity, cut entry's id,
+ *   the ids of the invalid summaries it names, id set's bits and
  *   reducer states whole (each state is folded from the entries as their stored lines hold them, so already masked,
  *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored alike.
  */
@@ -165,6 +166,10 @@ interface Position {
 	readonly reasoning?: true;
 	/** Read on a variant: when masking changes it, it and each sibling with the same `type` are dropped from the stored copy (KR10). */
 	readonly pair?: true;
+	/** A replay value that fork reconciliation must always take whole. */
+	readonly mergeLiteral?: true;
+	/** Content slots that can carry non-string literals or data the store mask keeps for replay. */
+	readonly mergeContent?: readonly string[];
 }
 
 /** The fields of a position that list names. */
@@ -194,13 +199,18 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				compaction: {
 					strings: ["firstKeptEntryId", "method", "providerReplayThroughEntryId"],
 					objects: { preserveData: "preserveData", resume: "resumeRecord" },
+					mergeContent: ["details"],
 				},
 				/** KR3. `summary` and `details` are masked. */
-				branch_summary: { strings: ["fromId"] },
+				branch_summary: { strings: ["fromId"], mergeContent: ["details"] },
 				/** KR3. `data` is masked. */
-				custom: { strings: ["customType"] },
+				custom: { strings: ["customType"], mergeContent: ["data"] },
 				/** KR3, KR5: its `content` blocks. `details` is masked. */
-				custom_message: { strings: ["customType", "attribution", "tag"], elements: { content: "block" } },
+				custom_message: {
+					strings: ["customType", "attribution", "tag"],
+					elements: { content: "block" },
+					mergeContent: ["details"],
+				},
 				/** KR3. `label` is masked. */
 				label: { strings: ["targetId"] },
 				/** KR3. `title`, `previousTitle` and `trigger` are masked. */
@@ -258,6 +268,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR15: `compaction.resume`. Its copies are masked as the entries they copy are; its reducer states are kept whole. */
 	resumeRecord: {
 		strings: ["sessionId", "rules", "cutEntryId", "storeMaskRules"],
+		stringArrays: ["invalidSummaries"],
 		wholeObjects: ["reducers"],
 		objects: { ids: "resumeIds" },
 		elements: { carried: "resumeCarried" },
@@ -313,11 +324,12 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				toolResult: {
 					strings: ["toolCallId", "toolName", "attribution"],
 					objects: { providerMetadata: "toolResultMetadata" },
+					mergeContent: ["details"],
 				},
 				/** KR4. `details` is masked. */
-				custom: { strings: ["customType", "attribution", "tag"] },
+				custom: { strings: ["customType", "attribution", "tag"], mergeContent: ["details"] },
 				/** KR4. `details` is masked. */
-				hookMessage: { strings: ["customType", "attribution", "tag"] },
+				hookMessage: { strings: ["customType", "attribution", "tag"], mergeContent: ["details"] },
 				/** KR4. `summary` is masked. */
 				branchSummary: { strings: ["fromId"] },
 				/** KR4, KR5: its `blocks`; KR7: its `images`. `summary`, `shortSummary` and `warning` are masked. */
@@ -356,7 +368,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		elements: { acknowledgedSafetyChecks: "safetyCheck" },
 	},
 	/** KR4; KR7: its `image_url`. */
-	screenshot: { strings: ["type", "file_id", "image_url"] },
+	screenshot: {
+		strings: ["type", "file_id", "image_url"],
+		mergeLiteral: true,
+		mergeContent: ["file_id", "image_url"],
+	},
 	/** KR4, KR5, KR8: an element of a computer-use safety check list. `message` is masked. */
 	safetyCheck: { strings: ["id", "code"] },
 	/** KR4: a `bashExecution` or `pythonExecution` message's `meta`. `diagnostics` is masked. */
@@ -397,7 +413,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 					signature: "thoughtSignature",
 				},
 				/** KR5. */
-				redactedThinking: { strings: ["data"] },
+				redactedThinking: { strings: ["data"], mergeLiteral: true, mergeContent: ["data"] },
 				/** KR5. */
 				fallback: { objects: { from: "fallbackModel", to: "fallbackModel" } },
 				/** KR5. */
@@ -418,14 +434,17 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	fallbackModel: { strings: ["model"] },
 	/** KR5: an `image` block; KR7: an image outside a content array. */
 	image: {
+		mergeLiteral: true,
+		mergeContent: ["data", "url", "providerFile"],
 		strings: ["type", "data", "mimeType", "detail", "url"],
 		objects: { providerFile: "providerFile" },
 	},
 	/** KR5, KR7. */
-	providerFile: { strings: ["provider", "id", "uri"] },
+	providerFile: { strings: ["provider", "id", "uri"], mergeContent: ["id", "uri"] },
 	/** KR8: a message's or `compactionSummary`'s `providerPayload`, by `type`. */
 	providerPayload: {
 		carrier: true,
+		mergeLiteral: true,
 		strings: ["type"],
 		variants: {
 			key: "type",
@@ -450,6 +469,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	 */
 	responsesItem: {
 		strings: ["type", "id", "call_id", "status", "role", "phase", "name", "namespace", "encrypted_content"],
+		mergeContent: ["encrypted_content"],
 		objects: { action: "responsesTyped", output: "responsesTyped", operation: "responsesTyped" },
 		elements: {
 			content: "responsesPart",
@@ -501,6 +521,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	 */
 	anthropicCompaction: {
 		carrier: true,
+		mergeLiteral: true,
+		mergeContent: ["encryptedContent"],
 		strings: ["type", "provider", "model", "signature", "encryptedContent"],
 		elements: { toolChanges: "compactionToolChange" },
 	},
@@ -508,7 +530,12 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	 * KR8: an element of an `anthropicCompaction`'s `toolChanges[]`, the API's raw `tool_changes`,
 	 * which its signature covers: `opaque` is kept whole, unscanned. Its own `name` is masked.
 	 */
-	compactionToolChange: { strings: ["type"], objects: { tool: "compactionTool" }, wholeObjects: ["opaque"] },
+	compactionToolChange: {
+		strings: ["type"],
+		objects: { tool: "compactionTool" },
+		wholeObjects: ["opaque"],
+		mergeContent: ["opaque"],
+	},
 	/** KR8: an `anthropicCompaction` tool change's `tool`. */
 	compactionTool: { strings: ["type", "name"] },
 	/** KR8: a `geminiNativeContent` payload's `content`. */
@@ -538,6 +565,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR8: `compaction.preserveData.openaiRemoteCompaction`, classic or `version: "v2"`. */
 	openaiRemoteCompaction: {
 		carrier: true,
+		mergeLiteral: true,
 		strings: ["type", "provider", "version"],
 		objects: { compactionItem: "responsesItem" },
 		elements: { replacementHistory: "responsesItem" },
@@ -545,6 +573,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR8: an `anthropicServerTool` block's `block`, by its `type` for its `content`. `input` is masked. */
 	serverToolBlock: {
 		carrier: true,
+		mergeLiteral: true,
 		strings: ["type", "id", "name", "tool_use_id"],
 		objects: { cache_control: "cacheControl" },
 		variants: {
@@ -594,7 +623,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		elements: { frames: "snapcompactFrame" },
 	},
 	/** KR9: an element of a snapcompact archive's `frames[]`. */
-	snapcompactFrame: { strings: ["data", "mimeType", "detail", "font", "variant"] },
+	snapcompactFrame: {
+		strings: ["data", "mimeType", "detail", "font", "variant"],
+		mergeLiteral: true,
+		mergeContent: ["data"],
+	},
 	/** KR9: `forEntry`, the id of the compaction entry a stored no-reasoning variant was made for, is kept. */
 	snapcompactView: { strings: ["forEntry"], objects: { archive: "snapcompact" } },
 	/** KR11: a `/btw` record. `question`, `answer` and `error` are masked. */
@@ -996,6 +1029,84 @@ function variantOf(tag: unknown, variants: NonNullable<Position["variants"]>): P
 
 function ownValue<V>(record: Readonly<Record<string, V>> | undefined, key: string): V | undefined {
 	return record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+interface EntryContentPosition<T> {
+	readonly content: boolean;
+	readonly literal?: boolean;
+	readonly contentKeys?: boolean;
+	readonly fields?: ReadonlyMap<string, T>;
+	readonly items?: readonly T[];
+}
+
+type EntryContentVisitor<T> = (value: unknown, position: EntryContentPosition<T>) => T;
+
+/** Visit the normalized JSON of an entry, classifying content by the store mask's positions. */
+export function walkSessionEntryContent<T>(entry: unknown, visit: EntryContentVisitor<T>): T {
+	return runNested(walkContent(entry, visit, new ContainerPath(), POSITIONS.entry));
+}
+
+function* walkContent<T>(
+	value: unknown,
+	visit: EntryContentVisitor<T>,
+	path: ContainerPath,
+	at: Position | undefined,
+): NestedWalk<T> {
+	if (isPlainObject(value)) {
+		path.enter(value);
+		const variant = at?.variants && variantOf(value[at.variants.key], at.variants);
+		const reasoningSignature = variant?.reasoning === true ? signatureKeyOf(value, variant) : undefined;
+		const literal = at?.mergeLiteral === true || variant?.mergeLiteral === true || reasoningSignature !== undefined;
+		const fields = new Map<string, T>();
+		for (const [key, field] of Object.entries(value)) {
+			if (field === undefined) continue;
+			const contentField =
+				key === reasoningSignature ||
+				at?.mergeContent?.includes(key) === true ||
+				variant?.mergeContent?.includes(key) === true;
+			if (!at || contentField) {
+				const child = at && placed(at, variant, "objects", key);
+				fields.set(key, (yield walkContent(field, visit, path, child)) as T);
+			} else if (Array.isArray(field)) {
+				const items = (yield walkContentArray(
+					field,
+					visit,
+					path,
+					placed(at, variant, "elements", key),
+					listed(at, variant, "stringArrays", key),
+				)) as T;
+				fields.set(key, items);
+			} else if (isPlainObject(field) && !listed(at, variant, "wholeObjects", key)) {
+				fields.set(key, (yield walkContent(field, visit, path, placed(at, variant, "objects", key))) as T);
+			} else {
+				fields.set(
+					key,
+					visit(field, { content: typeof field === "string" && !listed(at, variant, "strings", key) }),
+				);
+			}
+		}
+		path.leave(value);
+		return visit(value, { fields, content: at === undefined || literal, contentKeys: at === undefined, literal });
+	}
+	if (Array.isArray(value)) return (yield walkContentArray(value, visit, path, undefined, false)) as T;
+	return visit(value, { content: true });
+}
+
+function* walkContentArray<T>(
+	value: readonly unknown[],
+	visit: EntryContentVisitor<T>,
+	path: ContainerPath,
+	at: Position | undefined,
+	keepStrings: boolean,
+): NestedWalk<T> {
+	path.enter(value);
+	const items: T[] = [];
+	for (const item of value) {
+		if (keepStrings && typeof item === "string") items.push(visit(item, { content: false }));
+		else items.push((yield walkContent(item, visit, path, at)) as T);
+	}
+	path.leave(value);
+	return visit(value, { items, content: !keepStrings });
 }
 
 /** The signature key of a signed `thinking`/`text`/`toolCall` block, or `undefined` when it is unsigned. */

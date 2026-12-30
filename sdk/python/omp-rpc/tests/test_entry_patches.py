@@ -14,6 +14,7 @@ from omp_rpc import RpcClient, RpcError
 from omp_rpc._wire_runtime import JsonObject, JsonValue
 from omp_rpc.entry_patches import (
     ENTRY_PATCH_CUSTOM_TYPE,
+    TOOL_RESULT_PRUNE_CUSTOM_TYPE,
     EntryPatchSkip,
     RecordParents,
     apply_entry_patches,
@@ -125,6 +126,21 @@ def _record(record_id: str, parent: str | None, patches: list[JsonValue]) -> Jso
         "parentId": parent,
         "timestamp": _TIMESTAMP,
         "data": {"patches": patches},
+    }
+
+
+_PATCHED: list[JsonValue] = [{"type": "text", "text": "patched output"}]
+_NOTICE = "prune notice"
+
+
+def _prune(record_id: str, parent: str | None, entry_id: str) -> JsonObject:
+    return {
+        "type": "custom",
+        "customType": TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+        "id": record_id,
+        "parentId": parent,
+        "timestamp": _TIMESTAMP,
+        "data": {"results": [{"entryId": entry_id, "notice": _NOTICE, "prunedAt": 10}]},
     }
 
 
@@ -524,6 +540,52 @@ def _result_content(messages: tuple[Any, ...]) -> object:
 
 
 class ClientReadTests(unittest.TestCase):
+    def test_get_subagent_messages_preserves_projected_reset(self) -> None:
+        visible = _user("visible", "held", "visible neighbor")
+        first = _subagent_reply("/s.jsonl", 0, 100, [_user("held"), visible])
+        first["projectionRevision"] = ""
+        placeholder: JsonObject = {
+            "role": "custom",
+            "customType": "withheld_entry",
+            "content": "held is withheld",
+            "display": True,
+            "timestamp": 1,
+        }
+        held: JsonObject = {
+            "type": "custom_message",
+            "customType": "withheld_entry",
+            "id": "held",
+            "parentId": None,
+            "timestamp": _TIMESTAMP,
+            "content": "held is withheld",
+            "display": True,
+        }
+        reset = _subagent_reply("/s.jsonl", 0, 175, [held, visible], reset=True)
+        reset["projectionRevision"] = "conflict"
+        reset["messages"] = [placeholder, visible["message"]]
+        client = _ScriptedClient({"get_subagent_messages": [first, reset]})
+
+        page = client.get_subagent_messages(session_file="/s.jsonl")
+        self.assertEqual(page.projection_revision, "")
+        page = client.get_subagent_messages(
+            session_file="/s.jsonl",
+            from_byte=page.next_byte,
+            projection_revision=page.projection_revision,
+        )
+
+        self.assertEqual(
+            client.sent[1],
+            (
+                "get_subagent_messages",
+                {"sessionFile": "/s.jsonl", "fromByte": 100, "projectionRevision": ""},
+            ),
+        )
+        self.assertTrue(page.reset)
+        self.assertEqual(page.projection_revision, "conflict")
+        self.assertEqual(page.entries, (held, visible))
+        self.assertEqual(page.messages, (placeholder, visible["message"]))
+        self.assertIs(page.messages[1], page.entries[1]["message"])
+
     # A subagent transcript is read in windows: a record that an elide pass
     # appends lands in a later window than the tool result it shortens. If this
     # regresses, a host polling the transcript keeps the heavy result, and
@@ -629,6 +691,291 @@ class ClientReadTests(unittest.TestCase):
             read.entry_patches,
             ({"entryId": "a0", "message": {"elidedOutputTokens": 9}},),
         )
+
+    # The server applies a window's patch and prune records in journal order;
+    # the client applies them again within the reply. If it applied the patch
+    # records alone, a patch the prune came after would bring the pruned output
+    # back (a later prune must leave the prune notice).
+    def test_get_subagent_messages_keeps_journal_order_within_a_reply(self) -> None:
+        notice: list[JsonValue] = [{"type": "text", "text": _NOTICE}]
+        patch = _record("p1", "t1", [{"entryId": "t1", "message": {"content": _PATCHED}}])
+        prune = _prune("x1", "t1", "t1")
+        for order, records, expected in [
+            ("prune only", [prune], notice),
+            ("patch then prune", [patch, prune], notice),
+            ("prune then patch", [prune, patch], _PATCHED),
+            ("patch only", [patch], _PATCHED),
+        ]:
+            # As the server sends it (records applied) and as an older one did (not applied).
+            for effective in (expected, _HEAVY):
+                with self.subTest(order=order, served=effective is expected):
+                    reply = _subagent_reply(
+                        "/s.jsonl",
+                        0,
+                        100,
+                        [_user("u1"), _tool_result("t1", "u1", effective), *records],
+                    )
+                    client = _ScriptedClient({"get_subagent_messages": [reply]})
+                    read = client.get_subagent_messages(session_file="/s.jsonl")
+                    result = next(entry for entry in read.entries if entry["id"] == "t1")
+                    self.assertEqual(result["message"]["content"], expected)  # type: ignore[index]
+                    self.assertEqual(_result_content(read.messages), expected)
+                    self.assertEqual(read.entry_patches, ())
+
+    # A prune can land in a later window than the result it blanks, and a patch
+    # can follow that prune in a window after it. The client lists each as a
+    # patch in file order, so a caller that holds the result shows the notice
+    # after the prune and the patch after the later patch.
+    def test_get_subagent_messages_returns_the_prune_of_an_earlier_reply(self) -> None:
+        notice: list[JsonValue] = [{"type": "text", "text": _NOTICE}]
+        later: list[JsonValue] = [{"type": "text", "text": "later patch"}]
+        client = _ScriptedClient(
+            {
+                "get_subagent_messages": [
+                    _subagent_reply(
+                        "/s.jsonl",
+                        0,
+                        100,
+                        [
+                            _user("u1"),
+                            _tool_result("t1", "u1", _PATCHED),
+                            _record("p1", "t1", [{"entryId": "t1", "message": {"content": _PATCHED}}]),
+                        ],
+                    ),
+                    _subagent_reply("/s.jsonl", 100, 200, [_prune("x1", "p1", "t1")]),
+                    _subagent_reply(
+                        "/s.jsonl",
+                        200,
+                        300,
+                        [_record("p2", "x1", [{"entryId": "t1", "message": {"content": later}}])],
+                    ),
+                ]
+            }
+        )
+        first = client.get_subagent_messages(session_file="/s.jsonl")
+        held = {entry["id"]: entry for entry in first.entries}
+        shown: list[object] = []
+        for from_byte in (100, 200):
+            read = client.get_subagent_messages(session_file="/s.jsonl", from_byte=from_byte)
+            for patch in read.entry_patches:
+                target = held.get(patch["entryId"])
+                if target is not None and entry_accepts_patch(target, patch):
+                    set_patched_fields(target, patch)
+            shown.append(_result_content(first.messages))
+        self.assertEqual(shown, [notice, later])
+        self.assertEqual(held["t1"]["message"]["prunedAt"], 10)  # type: ignore[index]
+
+    # A record can lie before the result it names, and a window read can end
+    # between them. The client holds the record and sets its fields when the
+    # result arrives, so the result reads as a read of the whole transcript
+    # gives it. If the client only listed the record, the caller, who holds no
+    # entry with that id yet, would have nothing to apply it to and the prune
+    # would be lost.
+    def test_get_subagent_messages_holds_a_record_read_before_its_target(self) -> None:
+        notice: list[JsonValue] = [{"type": "text", "text": _NOTICE}]
+        rows = [
+            _user("u1"),
+            _prune("x1", "u1", "t1"),
+            _tool_result("t1", "x1", _HEAVY),
+            _tool_result("t2", "t1", _HEAVY),
+        ]
+        client = _ScriptedClient(
+            {
+                "get_subagent_messages": [
+                    _subagent_reply(
+                        "/s.jsonl", 0, 100, [dict(row) for row in rows[:2]]
+                    ),
+                    _subagent_reply(
+                        "/s.jsonl", 100, 200, [dict(row) for row in rows[2:]]
+                    ),
+                    # Control: the same transcript in one reply.
+                    _subagent_reply(
+                        "/whole.jsonl", 0, 200, [dict(row) for row in rows]
+                    ),
+                ]
+            }
+        )
+        first = client.get_subagent_messages(session_file="/s.jsonl")
+        second = client.get_subagent_messages(
+            session_file="/s.jsonl", from_byte=first.next_byte
+        )
+        whole = client.get_subagent_messages(session_file="/whole.jsonl")
+
+        def contents(read: Any) -> dict[str, object]:
+            return {
+                entry["id"]: entry["message"]["content"]
+                for entry in read.entries
+                if entry["type"] == "message"
+                and entry["message"]["role"] == "toolResult"
+            }
+
+        # The first reply lists the record whose target it has not read.
+        self.assertEqual([patch["entryId"] for patch in first.entry_patches], ["t1"])
+        self.assertEqual(contents(whole), {"t1": notice, "t2": _HEAVY})
+        self.assertEqual(contents(second), contents(whole))
+        self.assertEqual(_result_content(second.messages), notice)
+        self.assertEqual(second.entry_patches, ())
+
+    # Two entries of a transcript can share an id. Of the entries that share an
+    # id, a record names the last in the file, so a read of the whole
+    # transcript sets the record's fields on the later entry and leaves the
+    # earlier one as written. Each row reads in replies as a caller following
+    # `get_subagent_messages`'s contract and compares with one reply of the
+    # whole transcript. If the client kept a record on the first entry with its
+    # id, the earlier entry would show the record and the later one would not.
+    def _paged(
+        self, client: _ScriptedClient, file: str, count: int
+    ) -> tuple[list[JsonObject], list[Any]]:
+        held: list[JsonObject] = []
+        replies: list[Any] = []
+        next_byte = 0
+        for _ in range(count):
+            read = client.get_subagent_messages(session_file=file, from_byte=next_byte)
+            replies.append(read)
+            if read.reset:
+                held.clear()
+            # `getattr`: the rows also run against a client from before
+            # `restored_entries`, to show what it missed.
+            for restored in getattr(read, "restored_entries", ()):
+                at = max(
+                    (i for i, entry in enumerate(held) if entry["id"] == restored["id"]),
+                    default=None,
+                )
+                if at is not None:
+                    held[at] = restored
+            for patch in read.entry_patches:
+                target = next(
+                    (e for e in reversed(held) if e.get("id") == patch["entryId"]), None
+                )
+                if target is not None and entry_accepts_patch(target, patch):
+                    set_patched_fields(target, patch)
+            held.extend(read.entries)
+            next_byte = read.next_byte
+        return held, replies
+
+    @staticmethod
+    def _texts(entries: Any) -> list[object]:
+        return [
+            entry["message"]["content"][0]["text"]
+            for entry in entries
+            if entry["type"] == "message" and entry["message"]["role"] == "toolResult"
+        ]
+
+    def test_get_subagent_messages_moves_a_held_record_to_a_later_entry_with_its_id(
+        self,
+    ) -> None:
+        first = _tool_result("t1", "u1", [{"type": "text", "text": "first output"}])
+        second = _tool_result("t1", "u1", [{"type": "text", "text": "second output"}])
+        rows = [_user("u1"), _prune("x1", "u1", "t1"), first, second]
+        client = _ScriptedClient(
+            {
+                "get_subagent_messages": [
+                    _subagent_reply("/s.jsonl", 0, 100, [dict(row) for row in rows[:2]]),
+                    _subagent_reply("/s.jsonl", 100, 200, [dict(rows[2])]),
+                    _subagent_reply("/s.jsonl", 200, 300, [dict(rows[3])]),
+                    # Control: the same transcript in one reply.
+                    _subagent_reply("/whole.jsonl", 0, 300, [dict(row) for row in rows]),
+                ]
+            }
+        )
+        held, replies = self._paged(client, "/s.jsonl", 3)
+        whole = client.get_subagent_messages(session_file="/whole.jsonl")
+        self.assertEqual(self._texts(whole.entries), ["first output", _NOTICE])
+        self.assertEqual(self._texts(held), self._texts(whole.entries))
+        self.assertEqual([read.reset for read in replies], [False, False, False])
+        # Set back in place: the dict the second reply returned, and its message.
+        self.assertEqual(self._texts(replies[1].entries), ["first output"])
+        self.assertEqual(
+            _result_content(replies[1].messages), [{"type": "text", "text": "first output"}]
+        )
+        self.assertEqual(len(replies[2].restored_entries), 1)
+        self.assertIs(replies[2].restored_entries[0], replies[1].entries[0])
+        self.assertEqual(replies[2].unrestored_entry_ids, ())
+
+    def test_get_subagent_messages_reads_again_when_it_cannot_set_an_entry_back(
+        self,
+    ) -> None:
+        first = _tool_result("t1", "u1", [{"type": "text", "text": "first output"}])
+        second = _tool_result("t1", "u1", [{"type": "text", "text": "second output"}])
+        prune = _prune("x1", "u1", "t1")
+        rows = [_user("u1"), first, prune, second]
+        for name, windows in (
+            ("record in the earlier entry's reply", [rows[:3], rows[3:]]),
+            ("record in a reply between them", [rows[:2], rows[2:3], rows[3:]]),
+        ):
+            with self.subTest(name):
+                served = [
+                    _subagent_reply(
+                        "/s.jsonl",
+                        100 * index,
+                        100 * (index + 1),
+                        [dict(row) for row in window],
+                    )
+                    for index, window in enumerate(windows)
+                ]
+                again = _subagent_reply(
+                    "/s.jsonl", 0, 100 * len(windows), [dict(row) for row in rows]
+                )
+                whole = _subagent_reply(
+                    "/whole.jsonl", 0, 100 * len(windows), [dict(row) for row in rows]
+                )
+                client = _ScriptedClient(
+                    {"get_subagent_messages": [*served, again, whole]}
+                )
+                held, replies = self._paged(client, "/s.jsonl", len(windows))
+                read = client.get_subagent_messages(session_file="/whole.jsonl")
+                self.assertEqual(self._texts(read.entries), ["first output", _NOTICE])
+                self.assertEqual(self._texts(held), self._texts(read.entries))
+                self.assertTrue(replies[-1].reset)
+                self.assertEqual(replies[-1].from_byte, 0)
+                self.assertEqual(
+                    [params.get("fromByte") for _, params in client.sent[-3:-1]],
+                    [100 * (len(windows) - 1), 0],
+                )
+
+    def test_get_subagent_messages_lists_an_entry_reading_again_cannot_set_back(
+        self,
+    ) -> None:
+        # A transcript longer than one server window: from byte 0 the window
+        # ends after the prune, so a read again reaches the same two replies.
+        first = _tool_result("t1", "u1", [{"type": "text", "text": "first output"}])
+        second = _tool_result("t1", "u1", [{"type": "text", "text": "second output"}])
+        head = [_user("u1"), first, _prune("x1", "u1", "t1")]
+        client = _ScriptedClient(
+            {
+                "get_subagent_messages": [
+                    _subagent_reply("/s.jsonl", 0, 100, [dict(row) for row in head]),
+                    _subagent_reply("/s.jsonl", 100, 200, [dict(second)]),
+                    _subagent_reply("/s.jsonl", 0, 100, [dict(row) for row in head]),
+                    _subagent_reply("/s.jsonl", 100, 200, [dict(second)]),
+                ]
+            }
+        )
+        _, replies = self._paged(client, "/s.jsonl", 3)
+        self.assertEqual([read.reset for read in replies], [False, True, False])
+        self.assertEqual(
+            [params.get("fromByte") for _, params in client.sent], [0, 100, 0, 100]
+        )
+        self.assertEqual(replies[2].unrestored_entry_ids, ("t1",))
+        self.assertEqual(self._texts(replies[2].entries), [_NOTICE])
+
+    def test_get_subagent_messages_distinct_ids_take_no_restore(self) -> None:
+        one = _tool_result("t1", "u1", [{"type": "text", "text": "first output"}])
+        two = _tool_result("t2", "u1", [{"type": "text", "text": "second output"}])
+        client = _ScriptedClient(
+            {
+                "get_subagent_messages": [
+                    _subagent_reply(
+                        "/s.jsonl", 0, 100, [_user("u1"), one, _prune("x1", "u1", "t1")]
+                    ),
+                    _subagent_reply("/s.jsonl", 100, 200, [two]),
+                ]
+            }
+        )
+        held, replies = self._paged(client, "/s.jsonl", 2)
+        self.assertEqual(self._texts(held), [_NOTICE, "second output"])
+        self.assertEqual([read.reset for read in replies], [False, False])
+        self.assertEqual(len(client.sent), 2)
 
     # A poll ends where the file ends, so a record an elide pass appends last
     # ends a reply, and the next entry, whose parent is that record, comes in

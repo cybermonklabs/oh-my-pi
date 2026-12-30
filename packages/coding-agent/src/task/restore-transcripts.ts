@@ -1,6 +1,4 @@
-import { applyEntryPatches as applyWindowEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { isEnoent, isRecord, logger, tryParseJson } from "@oh-my-pi/pi-utils";
-import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
 import {
 	hasRestorableTurn,
 	isInterruptedToolResult,
@@ -12,11 +10,16 @@ import {
 	branchPath,
 	type FileEntry,
 	type SessionEntry,
+	type SessionHeader,
 	resolveSessionLeafId,
 	sessionEntryLeafId,
 } from "../session/session-entries";
-import { parseSessionContent, visitSessionFile } from "../session/session-loader";
-import { applyToolResultPrunes } from "../session/tool-result-prunes";
+import {
+	parseSessionContent,
+	readSessionReaderProjection,
+	readWithheldDecisions,
+	visitSessionFile,
+} from "../session/session-loader";
 import {
 	readStoredSlices,
 	retryRacedRead,
@@ -24,6 +27,12 @@ import {
 	type SessionStorage,
 } from "../session/session-storage";
 import { listSubSessionFiles, loadSubSession, type SubSession, type SubSessionFile } from "../session/sub-sessions";
+import {
+	applyRecordsForReader,
+	isForkConflictResolvedData,
+	type SessionReaderProjection,
+	withheldState,
+} from "../session/withheld";
 
 /** Share the first 4 KiB of I/O between header validation and the transcript tail. */
 const HEADER_BYTES = 1024;
@@ -109,13 +118,17 @@ async function finishedTail(
 	// What this read learns about the header. Nothing claims a header it did not read, and nothing calls a
 	// transcript unreadable on a window that simply could not show it one.
 	let header: "valid" | undefined;
+	let journalHeader: SessionHeader | undefined;
 	if (whole) {
 		const loaded = parseSessionContent(tail);
 		if (loaded.invalidHeader) return { header: "invalid" };
 		// A file of no records has nothing a header could be invalid in, so the loader calls none invalid: that
 		// is no header read, it is a file with none, which a worker whose session wrote nothing yet also has.
 		// Only a header record that is really there is known good.
-		if (!loaded.entries.some(entry => isRecord(entry) && entry.type === "session")) return {};
+		journalHeader = loaded.entries.find(entry => isRecord(entry) && entry.type === "session") as
+			| SessionHeader
+			| undefined;
+		if (!journalHeader) return {};
 		header = "valid";
 		if (loaded.malformedRecords !== 0) return { header };
 		for (const entry of loaded.entries) {
@@ -151,17 +164,37 @@ async function finishedTail(
 			return { header };
 		}
 	}
-	// The window's records as the full load would hold them: a prune or a patch of a record in the window was
-	// written after it, so it is in the window too. A patch of a record BEFORE the window has no target here and
-	// is no fault of the transcript, so this applies them under the hooks for a window, not for a whole file.
-	applyToolResultPrunes(records);
-	applyWindowEntryPatches(records, WINDOW_ENTRY_PATCH_HOOKS);
-	const init = records.findLast(entry => entry.type === "session_init");
+	// A conflict or its resolution can be before the window. Ordinary patches in
+	// this window still act on its entries, including after a released body was
+	// replaced. Read the ordered effects when a resolution can replace a body.
+	let outside: Partial<SessionReaderProjection> | undefined;
+	if (!whole) {
+		try {
+			const decisions = await readWithheldDecisions(file.file, storage);
+			const hasReplacement = decisions.some(
+				({ data }) =>
+					isForkConflictResolvedData(data) &&
+					data.fields !== undefined &&
+					records.some(entry => entry.id === data.entryId),
+			);
+			outside = hasReplacement
+				? await readSessionReaderProjection(file.file, storage, records)
+				: { decisions, state: withheldState(decisions) };
+		} catch (error) {
+			if (isEnoent(error)) return {};
+			throw error;
+		}
+	}
+	const window = journalHeader ? [journalHeader, ...records] : records;
+	const effective = applyRecordsForReader(window, { ...outside, window: !whole }).filter(
+		(entry): entry is SessionEntry => entry.type !== "session",
+	);
+	const init = effective.findLast(entry => entry.type === "session_init");
 	const spawnCall = init || whole ? { spawnCallId: init?.spawnCallId } : {};
-	const entries = new Map(records.map(entry => [entry.id, entry]));
-	const last = records.at(-1);
+	const entries = new Map(effective.map(entry => [entry.id, entry]));
+	const last = effective.at(-1);
 	if (!last) return { header };
-	const leafId = whole ? resolveSessionLeafId(records) : sessionEntryLeafId(last);
+	const leafId = whole ? resolveSessionLeafId(effective) : sessionEntryLeafId(last);
 	if (leafId === null) return { spawnCall, header };
 	const leaf = entries.get(leafId);
 	if (!leaf) return { header };
@@ -257,7 +290,7 @@ export async function readRestoreTranscripts<T extends object>(
 			else await load(file, false);
 			continue;
 		}
-		const tail = await finishedTail(file, storage);
+		const tail = await retryRacedRead(() => finishedTail(file, storage));
 		if (tail.spawnCall) {
 			spawnCalls.set(file.key, tail.spawnCall);
 			continue;

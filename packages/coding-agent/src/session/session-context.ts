@@ -44,6 +44,7 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
+import { INVALIDATED_COMPACTION_CUSTOM_TYPE, invalidSummaryIds } from "./compaction-provenance";
 import { compactionArchiveKey, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
@@ -347,6 +348,10 @@ export interface BuildSessionContextOptions {
 	 * linked to none.
 	 */
 	journal?: Journal;
+	/** Journal-wide invalidation, including records outside this branch and changes awaiting a write. */
+	invalidCompactionIds?: ReadonlySet<string>;
+	/** Accepted journal ids when the caller has the complete journal and no precomputed invalidation. */
+	journalLineage?: readonly string[];
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -490,10 +495,13 @@ export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 	allowOpenAiNativeCompactionReplay = true,
+	invalidIds?: ReadonlySet<string>,
 ): CompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
+		if (entry.type === "custom" && entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE) return null;
 		if (entry.type !== "compaction") continue;
+		if (invalidIds?.has(entry.id)) return null;
 		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
 			continue;
 		}
@@ -572,6 +580,8 @@ export function buildSessionContext(
 	}
 
 	const path = branchPath(leaf, byId, options?.fence);
+	const invalidIds =
+		options?.invalidCompactionIds ?? invalidSummaryIds(entries, { journalLineage: options?.journalLineage ?? [] });
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -617,7 +627,9 @@ export function buildSessionContext(
 				models.default = `${entry.message.provider}/${entry.message.model}`;
 			}
 		} else if (entry.type === "compaction") {
-			compaction = entry;
+			compaction = invalidIds.has(entry.id) ? null : entry;
+		} else if (entry.type === "custom" && entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE) {
+			compaction = null;
 		} else if (entry.type === "ttsr_injection") {
 			// Collect injected TTSR rule names
 			for (const ruleName of entry.injectedRules) {
@@ -631,7 +643,12 @@ export function buildSessionContext(
 	const modeData = lastModeChange?.data;
 
 	if (!options?.transcript && (options?.model || options?.allowOpenAiNativeCompactionReplay === false)) {
-		compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
+		compaction = getReadableCompactionEntry(
+			path,
+			options?.model,
+			options?.allowOpenAiNativeCompactionReplay,
+			invalidIds,
+		);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
 
@@ -801,7 +818,12 @@ export function buildSessionContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message, entry.id);
-		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
+		} else if (
+			entry.type === "branch_summary" &&
+			!invalidIds.has(entry.id) &&
+			entry.summary &&
+			!rewindSummaryIds.has(entry.id)
+		) {
 			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
 		}
@@ -811,7 +833,7 @@ export function buildSessionContext(
 	// replacement is the same compaction point and supersedes its source entry.
 	const pushCompactionDivider = (index: number): void => {
 		const entry = path[index];
-		if (entry?.type !== "compaction") return;
+		if (entry?.type !== "compaction" || invalidIds.has(entry.id)) return;
 		const replacement = path[index + 1];
 		if (
 			replacement?.type === "compaction" &&
@@ -1250,7 +1272,9 @@ function isContextEntry(entry: SessionEntry): boolean {
 		entry.type === "ttsr_injection" ||
 		entry.type === "mode_change" ||
 		(entry.type === "custom" &&
-			(entry.customType === CONTEXT_NOTES_ENTRY_TYPE || entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE))
+			(entry.customType === CONTEXT_NOTES_ENTRY_TYPE ||
+				entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE ||
+				entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE))
 	);
 }
 
@@ -1344,7 +1368,12 @@ function checkModelContextBound(
 	options: BuildSessionContextOptions | undefined,
 ): void {
 	if (options?.transcript) throw pastReducerBound(modelContextReducer, "a transcript reads every entry");
-	const compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
+	const compaction = getReadableCompactionEntry(
+		path,
+		options?.model,
+		options?.allowOpenAiNativeCompactionReplay,
+		options?.invalidCompactionIds,
+	);
 	const compactionIndex = compaction ? path.indexOf(compaction) : -1;
 	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
 	if (reset >= 0 && reset > compactionIndex) {

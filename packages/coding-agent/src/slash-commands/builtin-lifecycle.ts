@@ -3,7 +3,8 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
-import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
+import { logger, sanitizeText, setProjectDir, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
 import { reset as resetCapabilities } from "../capability";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -16,6 +17,7 @@ import { handoffCancellation } from "../session/session-handoff";
 import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
+import type { ResolveWithheldChoice } from "../session/session-manager";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	cleanSourceCheckoutIfConfigured,
@@ -27,7 +29,7 @@ import {
 import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { resolveToCwd } from "../tools/path-utils";
-import { commandConsumed, errorMessage, usage } from "./helpers/parse";
+import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { handleSshAcp } from "./helpers/ssh";
 import type {
 	ParsedSlashCommand,
@@ -40,6 +42,79 @@ import type {
 function formatFreshSessionResult(result: FreshSessionResult): string {
 	const stateLabel = result.closedProviderSessions === 1 ? "provider state" : "provider states";
 	return `Fresh provider session started (${result.closedProviderSessions} ${stateLabel} pruned).`;
+}
+
+async function handleWithheldEntries(
+	command: ParsedSlashCommand,
+	runtime: Pick<SlashCommandRuntime, "sessionManager" | "output" | "signal">,
+	confirm?: (title: string, text: string) => Promise<boolean>,
+): Promise<SlashCommandResult> {
+	const manager = runtime.sessionManager;
+	await manager.takeInForeignWrites();
+	const withheld = manager.listWithheldEntries();
+	if (!command.args) {
+		const lines: string[] = [];
+		for (const { entryId, takeLeftAvailable } of withheld) {
+			lines.push(
+				`${sanitizeText(entryId)} — keep, retire, replace <text>${confirm && takeLeftAvailable ? ", take-left" : ""}`,
+			);
+		}
+		await runtime.output(lines.length > 0 ? `Withheld entries\n${lines.join("\n")}` : "No withheld entries.");
+		return commandConsumed();
+	}
+
+	const [, id, args = ""] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(command.args) ?? [];
+	const { verb, rest } = parseSubcommand(args);
+	if (
+		!id ||
+		(verb !== "keep" && verb !== "retire" && verb !== "replace" && verb !== "take-left") ||
+		(verb === "replace" ? !rest : Boolean(rest))
+	) {
+		return usage("Usage: /withheld <entry id> keep|retire|replace <text>|take-left", runtime);
+	}
+	const conflict = withheld.find(entry => entry.entryId === id);
+	if (!conflict) return usage(`Entry ${sanitizeText(id)} is no longer withheld.`, runtime);
+
+	let choice: ResolveWithheldChoice;
+	if (verb === "take-left") {
+		if (!confirm)
+			return usage("Use an interactive /withheld command or the RPC preview to confirm take-left.", runtime);
+		const result = await manager.previewWithheldLeft(conflict.conflictId);
+		if (!result.ok) {
+			return usage(
+				result.reason === "stale-conflict"
+					? `Entry ${sanitizeText(id)} has a different conflict or is no longer withheld.`
+					: "The version in the journal this session left is no longer available.",
+				runtime,
+			);
+		}
+		choice = { kind: verb, preview: result.preview };
+	} else {
+		choice = verb === "replace" ? { kind: verb, text: rest } : { kind: verb };
+	}
+
+	for (;;) {
+		runtime.signal?.throwIfAborted();
+		if (choice.kind === "take-left") {
+			const contents = stringifyDeepJson(choice.preview.fields, { space: 2, deep: true }) ?? "";
+			const accepted = await confirm?.("L's current version", replaceTabs(sanitizeText(contents)));
+			if (!accepted) return commandConsumed();
+			runtime.signal?.throwIfAborted();
+		}
+		const outcome = await manager.resolveWithheldEntry(conflict.conflictId, choice);
+		if (outcome.ok) {
+			await runtime.output(`Resolved withheld entry ${sanitizeText(id)}.`);
+			return commandConsumed();
+		}
+		switch (outcome.reason) {
+			case "stale-conflict":
+				return usage(`Entry ${sanitizeText(id)} has a different conflict or is no longer withheld.`, runtime);
+			case "source-unavailable":
+				return usage("The version in the journal this session left is no longer available.", runtime);
+			case "preview-changed":
+				choice = { kind: "take-left", preview: outcome.preview };
+		}
+	}
 }
 
 export const shutdownHandlerTui = (
@@ -587,6 +662,23 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			await runtime.notifySessionPinChanged?.(sessionId, false);
 			await runtime.output(wasPinned ? "Session unpinned." : "Session is not pinned.");
 			return commandConsumed();
+		},
+	},
+	{
+		name: "withheld",
+		icon: "rule",
+		description: "List or resolve entries withheld after conflicting session edits",
+		inlineHint: "[entry id] [keep|retire|replace|take-left]",
+		allowArgs: true,
+		handle: handleWithheldEntries,
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			const { ctx } = runtime;
+			return handleWithheldEntries(
+				command,
+				{ sessionManager: ctx.sessionManager, output: text => ctx.showStatus(text) },
+				(title, text) => ctx.showHookConfirm(title, text),
+			);
 		},
 	},
 	{

@@ -23,6 +23,7 @@ import {
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
+import { observeSessionRead } from "./session-reader-census";
 import type { SessionSpend } from "./session-spend";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
 import {
@@ -849,6 +850,7 @@ function chunkReads(
 		maxBytes?: number,
 	): AsyncIterable<SessionStorageChunk>;
 	function reads(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		observeSessionRead("readChunks", path);
 		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte);
 	}
 	return reads;
@@ -870,6 +872,7 @@ function refreshingTextReads(
 	function reads(path: string): Promise<string>;
 	function reads(path: string, view: "stored"): Promise<SessionStorageFullRead>;
 	async function reads(path: string, view?: "stored"): Promise<string | SessionStorageFullRead> {
+		observeSessionRead("readTextRefreshing", path);
 		const read = await stored(path);
 		if (view === "stored") return read;
 		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
@@ -888,6 +891,7 @@ function refreshingCappedTextReads(
 		maxBytes: number,
 		view?: "stored",
 	): Promise<string | SessionStorageFullRead | undefined> {
+		observeSessionRead("readTextRefreshingCapped", path);
 		const read = await stored(path, maxBytes);
 		if (view === "stored" || read === undefined) return read;
 		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
@@ -905,6 +909,7 @@ function refreshingChunkReads(
 	function reads(path: string): AsyncIterable<Uint8Array>;
 	function reads(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	function reads(path: string, view?: "stored"): AsyncIterable<SessionStorageChunk> {
+		observeSessionRead("readChunksRefreshing", path);
 		return view === "stored" ? stored(path) : titledChunks(stored(path), 0);
 	}
 	return reads;
@@ -1052,6 +1057,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		if (backend.readRange) {
 			this.readBytesRange = async (path, start, bytes) => {
+				observeSessionRead("readBytesRange", path);
 				assertStoredSessionRange(start, bytes);
 				await this.#prepareChunkRead(path);
 				const read = await backend.readRange!(path, start, bytes);
@@ -2274,7 +2280,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Publish the body `prepare` makes once the guards pass, then settle the
 	 * optimistic index frame: a failed publish whose body the backend holds
-	 * anyway counts as landed. The write takes its place among the path's
+	 * anyway counts as landed, unless the store refused it as a conflict, it
+	 * must find the path empty (an exclusive create), or it checks a body or
+	 * ancestors (a carry's fenced publish). The write takes
+	 * its place among the path's
 	 * asynchronous writes when it is called ({@link #reserveAsyncWrite}) and
 	 * prepares its body at once, while the writes called before it settle; a
 	 * write called after it waits until it has settled (its publish and any
@@ -2346,12 +2355,21 @@ export class IndexedSessionStorage implements SessionStorage {
 				const error = toError(err);
 				try {
 					// A write that landed and lost only its acknowledgement is not a failure: the stored text is
-					// this body. But a publish that stated a condition (`expectedSize`, `null` for "must hold
-					// nothing") asked whether *this* write is the one that stored it, and another client whose body
-					// happens to match is not that: the condition was not met, and the caller is told so. A carry
-					// rests its ownership of a destination on this answer (`placeCarriedTranscript`).
+					// this body, so a publish whose failure leaves its outcome unknown reads the body back. A
+					// session's full rewrite, checked against a size (`expectedSize`), is one. Three kinds of publish
+					// do not read back. One the store refused (`SessionWriteConflictError`: its condition, a size or
+					// `null` for "must hold nothing", was not met) stored nothing, so a matching body there is
+					// another writer's, and the caller is told so. An exclusive create (`expectedSize: null`) asks
+					// whether *this* launch made the path, and a refusal whose answer was lost reaches here as a
+					// transport error while another launch's identical header sits there: `createWithSessionId`
+					// and `createUncopiedMark` rest their ownership on this answer. And a fenced publish that checks
+					// a body or ancestors (`expectedBody`, `expectedAncestors`) asks whether *this* write is the one
+					// that stored it, which a matching body cannot answer, since another writer of the same journal
+					// may have stored it: a carry rests its ownership of a destination on this answer
+					// (`placeCarriedTranscript`).
 					if (
-						options?.expectedSize === undefined &&
+						!(error instanceof SessionWriteConflictError) &&
+						options?.expectedSize !== null &&
 						options?.expectedBody === undefined &&
 						!options?.expectedAncestors?.length &&
 						(await ready.isStored())

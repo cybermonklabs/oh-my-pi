@@ -584,6 +584,39 @@
 				"clientOmit": []
 			},
 			{
+				"name": "list_withheld_entries",
+				"doc": "List session entries withheld after conflicting journal edits.",
+				"params": null,
+				"result": "ListWithheldEntriesResult",
+				"nullable": false,
+				"unwrap": "entries",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "preview_withheld_left",
+				"doc": "Read the current left journal's entry for confirmation before choosing take-left.",
+				"params": "PreviewWithheldLeftParams",
+				"result": "PreviewWithheldOutcome",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "resolve_withheld_entry",
+				"doc": "Resolve a still-open conflict, using the preview token when choosing take-left.",
+				"params": "ResolveWithheldEntryParams",
+				"result": "ResolveWithheldOutcome",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "export_html",
 				"doc": "Export the session as HTML; returns the written path.",
 				"params": "ExportHtmlParams",
@@ -3471,6 +3504,10 @@
 					"items": {
 						"$ref": "#/$defs/AgentMessage"
 					}
+				},
+				"projectionRevision": {
+					"type": "string",
+					"description": "Changes when entries from an earlier page need to be read again."
 				}
 			},
 			"required": [
@@ -3482,6 +3519,105 @@
 				"messages"
 			],
 			"description": "Incremental subagent transcript read."
+		},
+		"WithheldJournalReference": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"path",
+				"sessionId"
+			]
+		},
+		"WithheldEntryInfo": {
+			"type": "object",
+			"properties": {
+				"conflictId": {
+					"type": "string"
+				},
+				"entryId": {
+					"type": "string"
+				},
+				"journal": {
+					"$ref": "#/$defs/WithheldJournalReference"
+				},
+				"takeLeftAvailable": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"conflictId",
+				"entryId",
+				"journal",
+				"takeLeftAvailable"
+			]
+		},
+		"WithheldLeftPreview": {
+			"type": "object",
+			"properties": {
+				"fields": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
+				"previewToken": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"fields",
+				"previewToken"
+			]
+		},
+		"PreviewWithheldOutcome": {
+			"type": "object",
+			"properties": {
+				"ok": {
+					"type": "boolean"
+				},
+				"reason": {
+					"enum": [
+						"stale-conflict",
+						"source-unavailable"
+					],
+					"type": "string"
+				},
+				"preview": {
+					"$ref": "#/$defs/WithheldLeftPreview"
+				}
+			},
+			"required": [
+				"ok"
+			]
+		},
+		"ResolveWithheldOutcome": {
+			"type": "object",
+			"properties": {
+				"ok": {
+					"type": "boolean"
+				},
+				"reason": {
+					"enum": [
+						"stale-conflict",
+						"source-unavailable",
+						"preview-changed"
+					],
+					"type": "string"
+				},
+				"preview": {
+					"$ref": "#/$defs/WithheldLeftPreview",
+					"description": "The new current version when the preview changed."
+				}
+			},
+			"required": [
+				"ok"
+			]
 		},
 		"BtwStatus": {
 			"enum": [
@@ -6628,6 +6764,10 @@
 				},
 				"fromByte": {
 					"type": "integer"
+				},
+				"projectionRevision": {
+					"type": "string",
+					"description": "Pass the last reply's projection revision to reset if an older entry changed."
 				}
 			}
 		},
@@ -6945,6 +7085,49 @@
 			"required": [
 				"held",
 				"unknown"
+			]
+		},
+		"ListWithheldEntriesResult": {
+			"type": "object",
+			"properties": {
+				"entries": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/WithheldEntryInfo"
+					}
+				}
+			},
+			"required": [
+				"entries"
+			]
+		},
+		"PreviewWithheldLeftParams": {
+			"type": "object",
+			"properties": {
+				"conflictId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"conflictId"
+			]
+		},
+		"ResolveWithheldEntryParams": {
+			"type": "object",
+			"properties": {
+				"conflictId": {
+					"type": "string"
+				},
+				"choice": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {},
+					"description": "Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`."
+				}
+			},
+			"required": [
+				"conflictId",
+				"choice"
 			]
 		},
 		"ExportHtmlParams": {

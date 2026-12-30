@@ -142,7 +142,14 @@ async function createHarness(
 			messages: [],
 		},
 		convertToLlm,
-		streamFn: mock.stream,
+		// A provider's transport tells the loop each request it sends (`DispatchHold.onDispatch`, transport-fetch.ts):
+		// that is the run's evidence, and a run with evidence carries the open retry attempt (retry-ownership.ts,
+		// `run-sent`), also when an empty stop's continuation runs it. The mock provider has no transport, so its
+		// stream function reports the send itself, as each request goes out.
+		streamFn: (requestModel, context, streamOptions) => {
+			streamOptions?.beforeDispatch?.onDispatch?.();
+			return mock.stream(requestModel, context, streamOptions);
+		},
 	});
 
 	const session = new AgentSession({

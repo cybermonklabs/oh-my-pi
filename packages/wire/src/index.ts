@@ -419,8 +419,21 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
-	/** Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base. */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
+	/**
+	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
+	 * A host that projects the window (withheld entries, invalid summaries) sends its entries with their records
+	 * applied, `projectionRevision` (not empty), and `nextByte`, the next offset base, which is then `newSize`'s
+	 * place; a reader whose earlier windows came with another revision reads again from byte 0.
+	 */
+	| {
+			t: "transcript";
+			reqId: number;
+			text: string;
+			newSize: number;
+			error?: string;
+			nextByte?: number;
+			projectionRevision?: string;
+	  }
 	| { t: "bye"; reason: string }
 	| { t: "error"; message: string };
 
