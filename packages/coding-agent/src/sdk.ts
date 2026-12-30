@@ -279,6 +279,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { restoreLeftOutTurns } from "./session/left-out-turns";
 import {
 	capArchiveFrameBytes,
 	countImageBlocks,
@@ -5520,7 +5521,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal, extensions =>
+			const withContext = await extensionRunner.emitContext(restoreLeftOutTurns(current), signal, extensions =>
 				session?.noteExtensionPrefixRewrite("context", extensions),
 			);
 			return wrapSteeringForModel(withContext);

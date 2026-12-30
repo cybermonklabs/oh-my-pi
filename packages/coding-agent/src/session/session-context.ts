@@ -9,6 +9,15 @@ import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
+	getLeftOutTurns,
+	type LeftOutTurn,
+	messageAfterLeftOutTurns,
+	retryReplacedTurn,
+	turnsHeldBefore,
+	withLeftOutTurns,
+	withTurnsLeftOutAfter,
+} from "./left-out-turns";
+import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
@@ -16,6 +25,7 @@ import {
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
 	coerceServiceTierByFamily,
+	type AssistantMessage,
 	type Model,
 	type TextContent,
 	type OpenAIResponsesHistoryPayload,
@@ -29,9 +39,11 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
 	isEmptyErrorTurn,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
+	type PersistedAssistantMessage,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
@@ -498,6 +510,46 @@ export function buildSessionContext(
 	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
 }
 
+/**
+ * Custom message type of the hidden reminder that continues a failed turn (a cut stream after visible text, a malformed
+ * call). The live context keeps the turn, so a rebuilt one does too, unless a compaction cut the turn off: then the
+ * reminder goes, since it would ask the model to pick up from nothing.
+ */
+export const CONTINUE_REMINDER_MESSAGE_TYPE = "continue-reminder";
+
+function isContinueReminder(message: AgentMessage | undefined): boolean {
+	return message?.role === "custom" && message.customType === CONTINUE_REMINDER_MESSAGE_TYPE;
+}
+
+/**
+ * The index of the first message from `from` on, in direction `step`, past the ones that may sit between a kept turn
+ * and its reminder: the turn's tool results, and the notes a native Anthropic summary pushes past the turn it folds.
+ */
+function pastTurnResults(messages: readonly AgentMessage[], from: number, step: 1 | -1): number {
+	let index = from;
+	let message = messages[index];
+	while (
+		message?.role === "toolResult" ||
+		(message?.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE)
+	) {
+		index += step;
+		message = messages[index];
+	}
+	return index;
+}
+
+/**
+ * A stored reply as model context gets it. One that failed, was stopped or was cut off goes out as a copy that knows
+ * its entry, so Retry, a bare resume and a drop find the entry by id even where the context holds other text than the
+ * session file (unmasked secrets).
+ */
+function rebuiltReply(message: AssistantMessage, entryId: string): PersistedAssistantMessage {
+	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
+		return message;
+	}
+	return { ...message, [kPersistedSessionEntryId]: entryId };
+}
+
 /** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
 export function buildBranchContext(
 	path: readonly SessionEntry[],
@@ -662,20 +714,51 @@ export function buildBranchContext(
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
 
+	const replacedEntryIds = new Set<string>();
+	const replacedToolCallIds = new Set<string>();
+	// Hook context right after the results of a dropped turn left the live context with them.
+	let afterReplacedResult = false;
+	if (!options?.transcript) {
+		for (const entry of path) {
+			const replaced = retryReplacedTurn(entry);
+			if (replaced) replacedEntryIds.add(replaced.entryId);
+		}
+	}
+	const leaveOutAfter = (index: number, turns: readonly LeftOutTurn[]) => {
+		const message = messages[index];
+		if (message) messages[index] = withLeftOutTurns(message, [...(getLeftOutTurns(message) ?? []), ...turns]);
+	};
+
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
+		const followsReplacedResult = afterReplacedResult;
+		if (entry.type === "message" || entry.type === "custom_message") afterReplacedResult = false;
 		if (entry.type === "message") {
-			if (
-				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(entry.message.retryRecovery ||
-					isEmptyErrorTurn(entry.message) ||
-					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
+			if (options?.transcript) {
+				pushMessage(entry.message);
+			} else if (entry.message.role === "assistant") {
+				const { retryRecovery, continued, stopReason, errorRequiresCompaction } = entry.message;
+				if (
+					(retryRecovery && continued !== true) ||
+					replacedEntryIds.has(entry.id) ||
+					(stopReason === "error" && errorRequiresCompaction === true)
+				) {
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") replacedToolCallIds.add(block.id);
+					}
+					return;
+				}
+				const reply = rebuiltReply(entry.message, entry.id);
+				if (isEmptyErrorTurn(reply)) leaveOutAfter(messages.length - 1, [reply]);
+				else pushMessage(reply);
+			} else if (entry.message.role === "toolResult" && replacedToolCallIds.has(entry.message.toolCallId)) {
+				afterReplacedResult = true;
+			} else if (
+				!(followsReplacedResult && entry.message.role === "developer" && entry.message.attribution === "agent")
 			) {
-				return;
+				pushMessage(entry.message);
 			}
-			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
 			if (
 				!options?.transcript &&
@@ -1068,16 +1151,34 @@ export function buildBranchContext(
 	// later user message follows through non-context entries (`session_exit`,
 	// labels, etc.); otherwise a resumed session replays a dead partial turn
 	// and can spend minutes reprocessing old context before the new prompt.
+	// The live context held such a turn until something dropped it, though, so
+	// the turn and its paired results ride on the message before them
+	// (`left-out-turns.ts`).
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
-	// continuity note instead.
+	// continuity note instead. Keep a failed turn the live context kept to
+	// continue from: one marked so, or one its reminder follows.
 	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
-			if (message?.role !== "assistant") continue;
-			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
+			if (isContinueReminder(message) && messages[pastTurnResults(messages, i - 1, -1)]?.role !== "assistant") {
+				messages.splice(i, 1);
+				continue;
+			}
 			const next = messages[i + 1];
-			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+			if (
+				message.role !== "assistant" ||
+				(message.stopReason !== "aborted" && message.stopReason !== "error") ||
+				message.continued === true ||
+				isContinueReminder(messages[pastTurnResults(messages, i + 1, 1)]) ||
+				(next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE)
+			) {
+				const turns = getLeftOutTurns(message);
+				if (turns) {
+					messages[i] = withLeftOutTurns(message, turnsHeldBefore(turns, messageAfterLeftOutTurns(messages, i)));
+				}
+				continue;
+			}
 			// A failed turn that emitted tool calls persists paired synthetic
 			// tool_result placeholders after it. Dropping only the assistant would
 			// strand those results with no preceding tool_use — a shape providers
@@ -1087,14 +1188,17 @@ export function buildBranchContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
+			const removed: LeftOutTurn[] = [message];
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
 					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);
+						removed.splice(1, 0, candidate);
 					}
 				}
 			}
+			leaveOutAfter(i - 1, removed.flatMap(withTurnsLeftOutAfter));
 		}
 	}
 

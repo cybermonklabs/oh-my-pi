@@ -589,6 +589,11 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
+	/**
+	 * A run took this message as its input. Absent on a message recorded without a turn, and on every entry written
+	 * before the field existed.
+	 */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */

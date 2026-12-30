@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

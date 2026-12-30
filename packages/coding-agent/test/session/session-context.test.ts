@@ -2,15 +2,20 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
 import {
 	type CompactionSummaryMessage,
+	convertToLlm,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "../../src/session/messages";
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
+	CONTINUE_REMINDER_MESSAGE_TYPE,
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
@@ -363,5 +368,165 @@ describe("buildSessionContext failed replay tails", () => {
 
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
+	});
+
+	// The screen finds a reply's block by the stored message object.
+	it("hands out each stored message itself in transcript mode", () => {
+		const entries = chain(
+			user("go"),
+			assistant("error", text("rejected")),
+			user("again"),
+			assistant("aborted", text("partial")),
+			user("more"),
+			assistant("length", text("cut off")),
+		);
+		const { messages } = buildSessionContext(entries, undefined, undefined, transcript);
+		expect(messages).toHaveLength(entries.length);
+		for (const [i, entry] of entries.entries()) {
+			expect(messages[i]).toBe((entry as Extract<SessionEntry, { type: "message" }>).message);
+		}
+	});
+
+	it("hands out a failed, stopped or cut-off reply as a copy that knows its entry in model context", () => {
+		const entries = chain(
+			user("go"),
+			assistant("aborted", text("partial")),
+			continuity,
+			user("again"),
+			{ ...(assistant("error", text("rejected")) as AssistantMessage), continued: true },
+			user("more"),
+			assistant("length", text("cut off")),
+			user("next"),
+			assistant("stop", text("done")),
+		);
+		const stored = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+		);
+
+		const replies = buildSessionContext(entries).messages.filter(
+			(message): message is PersistedAssistantMessage => message.role === "assistant",
+		);
+
+		expect(replies.map(reply => reply[kPersistedSessionEntryId])).toEqual(["e1", "e4", "e6", undefined]);
+		expect(replies.map((reply, i) => reply === stored[i])).toEqual([false, false, false, true]);
+		expect(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
+		for (const message of stored) expect(kPersistedSessionEntryId in message).toBe(false);
+	});
+});
+
+describe("failed turns a session stored without a mark", () => {
+	const text = (t: string) => [{ type: "text" as const, text: t }];
+	const note = {
+		entry: { type: "custom_message", customType: "note", content: "a note", display: false, attribution: "agent" },
+	};
+	const first = assistant("error", text("first partial"));
+	const second = assistant("error", text("second partial"));
+	const compactionKeeping = (firstKeptEntryId: string) => ({
+		entry: { type: "compaction", summary: "what came before", firstKeptEntryId, tokensBefore: 100 },
+	});
+	const sent = (...items: Parameters<typeof chain>) =>
+		convertToLlm(buildSessionContext(chain(...items)).messages).map(message =>
+			typeof message.content === "string"
+				? message.content
+				: message.content.map(block => (block.type === "text" ? block.text : block.type)).join(),
+		);
+
+	it.each<[string, Parameters<typeof chain>, string[]]>([
+		["go back before the next prompt", [user("go"), first, user("next")], ["go", "first partial", "next"]],
+		["stay out at the end", [user("go"), first], ["go"]],
+		[
+			"go back after the summary of a compaction that kept them first",
+			[user("go"), first, compactionKeeping("e1"), user("next")],
+			[expect.stringContaining("what came before"), "first partial", "next"],
+		],
+		["go back before a note that follows them", [user("go"), first, note], ["go", "first partial", "a note"]],
+		[
+			"stay out when a retry answered past a note",
+			[user("go"), first, note, assistant("stop", text("done")), user("next")],
+			["go", "a note", "done", "next"],
+		],
+		[
+			"stay out when a retry failed again past a note, which keeps only the second",
+			[user("go"), first, note, second, user("next")],
+			["go", "a note", "second partial", "next"],
+		],
+	])("%s", (_label, items, expected) => {
+		expect(sent(...items)).toEqual(expected);
+	});
+});
+
+describe("buildSessionContext continue reminders", () => {
+	const text = (t: string) => [{ type: "text" as const, text: t }];
+	const kept = assistant("error", text("Here is the first part"));
+	const reminder = {
+		entry: {
+			type: "custom_message",
+			customType: CONTINUE_REMINDER_MESSAGE_TYPE,
+			content: "Continue exactly where it stopped.",
+			display: false,
+			attribution: "agent",
+		},
+	};
+	const notes = {
+		entry: { type: "custom", customType: CONTEXT_NOTES_ENTRY_TYPE, data: { version: 1, text: "Keep the plan." } },
+	};
+	const nativeCompaction = (firstKeptEntryId: string) => ({
+		entry: {
+			type: "compaction",
+			summary: "Native summary",
+			firstKeptEntryId,
+			tokensBefore: 100,
+			preserveData: {
+				anthropicCompaction: { provider: "anthropic", content: "Native summary", signature: "sig" },
+			},
+		},
+	});
+	const kinds = (entries: SessionEntry[]) =>
+		buildSessionContext(entries).messages.map(message =>
+			message.role === "custom" ? message.customType : message.role,
+		);
+
+	it("keep the failed turn before them", () => {
+		const rest = assistant("stop", text(", and here is the rest."));
+		expect(kinds(chain(user("answer in two parts"), kept, reminder, rest, user("and then?")))).toEqual([
+			"user",
+			"assistant",
+			CONTINUE_REMINDER_MESSAGE_TYPE,
+			"assistant",
+			"user",
+		]);
+	});
+
+	// A native Anthropic compaction whose kept region starts at the turn puts the context notes right after it.
+	it("keep the failed turn when the context notes sit between them", () => {
+		const entries = chain(
+			user("answer in two parts"),
+			notes,
+			kept,
+			reminder,
+			assistant("stop", text(", and here is the rest.")),
+			nativeCompaction("e2"),
+			user("and then?"),
+		);
+		expect(kinds(entries)).toEqual([
+			"compactionSummary",
+			"assistant",
+			CONTEXT_NOTES_ENTRY_TYPE,
+			CONTINUE_REMINDER_MESSAGE_TYPE,
+			"assistant",
+			"user",
+		]);
+	});
+
+	it("go when a compaction cut their turn off", () => {
+		const entries = chain(
+			user("answer in two parts"),
+			kept,
+			reminder,
+			assistant("stop", text(", and here is the rest.")),
+			nativeCompaction("e2"),
+			user("and then?"),
+		);
+		expect(kinds(entries)).not.toContain(CONTINUE_REMINDER_MESSAGE_TYPE);
 	});
 });

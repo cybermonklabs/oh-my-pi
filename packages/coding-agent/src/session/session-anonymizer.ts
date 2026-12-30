@@ -104,6 +104,8 @@ const FIELD_RULES: Record<string, Rule> = {
 		"cancelled",
 		"truncated",
 		"excludeFromContext",
+		"startedTurn",
+		"continued",
 		"tokensBefore",
 		"tokensAfter",
 		"fromExtension",

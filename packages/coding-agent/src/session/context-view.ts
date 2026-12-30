@@ -272,10 +272,9 @@ function appendAssistantMessageEntries(
 	session: AgentSession,
 	state: SnapshotBuildState,
 	message: AssistantMessage,
-	{ sourceIndex, convertedIndex }: ContextViewMessage,
+	{ sourceIndex, sourceMessage, convertedIndex }: ContextViewMessage,
 	isLatestSurviving: boolean,
 ): void {
-	const sourceMessage = session.agent.state.messages[sourceIndex]!;
 	const entryIdPrefix = `${sourceIndex}/${convertedIndex}`;
 	const info = messageOriginInfo(sourceMessage, message.role);
 	const { blockTokenEstimates, thinkingBlockCount, reasoningReplayTokens, isInterruptedThinkingPlaceholder } =
@@ -366,13 +365,12 @@ function appendAssistantMessageEntries(
 
 function appendMessageEntries(session: AgentSession, state: SnapshotBuildState): void {
 	const tokenizer = session.agent.tokenizer;
-	const sourceMessages = session.agent.state.messages;
-	const convertedMessages = convertMessagesForContextView(sourceMessages, session.model);
+	const convertedMessages = convertMessagesForContextView(session.agent.state.messages, session.model);
 	const latestSurvivingAssistantIndex = convertedMessages.findLastIndex(
 		({ message }) => message.role === "assistant" && isSurvivingAssistant(message, session.model ?? undefined),
 	);
 	for (const convertedMessage of convertedMessages) {
-		const { message, sourceIndex, convertedIndex } = convertedMessage;
+		const { message, sourceIndex, sourceMessage, convertedIndex } = convertedMessage;
 		if (message.role === "assistant") {
 			appendAssistantMessageEntries(
 				session,
@@ -383,7 +381,6 @@ function appendMessageEntries(session: AgentSession, state: SnapshotBuildState):
 			);
 			continue;
 		}
-		const sourceMessage = sourceMessages[sourceIndex]!;
 		const executionToolName =
 			sourceMessage.role === "bashExecution"
 				? "bash"

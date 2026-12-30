@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
