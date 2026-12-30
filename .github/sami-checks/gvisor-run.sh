@@ -47,7 +47,8 @@ mkdir -p "$home" "$tmp"
 # could not search /home/runner, and its exec of a test binary failed with "Permission denied"
 # (run 52430404607). The REACH line names each directory above obash, its mode and its owner, and
 # whether WHO, as root of a user namespace of its own, runs obash there. The probe runs obash
-# from the descriptor it hashed (below) under a bound of its own (SIGKILL at 20 s), and reads
+# from the bytes it hashed (below) under a bound of its own (20 s, held until the child is
+# reaped: one that stays alive is killed at the bound), and reads
 # "reaches" only when it exits 0 and prints the feature list obash answers `--supported` with
 # (its own flag, which no other shell has; a JSON array holding "job-control"). A version line
 # proved too little: a GNU bash placed at this path answers `--version` with one, so the reading
@@ -63,9 +64,10 @@ done
 bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
 while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 # The probe (reach-probe.py beside this script, the same text as the platform-checks leg's) opens
-# the binary once without following a link, hashes that one descriptor and runs that descriptor
-# (execveat, else /proc/<pid>/fd/N, never the path), so the digest it reports is the digest of
-# what ran; the file must hash the same after the run. It reads "reaches" only when the file's
+# the binary once without following a link, copies it into a sealed memfd and runs that copy
+# (execveat, else /proc/<pid>/fd/N, never the path), so the digest it reports, taken from the
+# sealed bytes, is the digest of what ran; where the kernel refuses that, it runs the file's own
+# descriptor between two fstat samples and two hashes, and the line says so. It reads "reaches" only when the file's
 # sha256 is the one the build job recorded (build.env, below) and its answer to obash's own
 # --supported flag decodes whole, as JSON, into a list of feature names holding job-control.
 # Weaker readings each let something else through: a version line is printed by any bash, and a
@@ -113,9 +115,9 @@ c = os.stat(p)
 print(f"a write moves ctime: {b.st_ctime_ns != a.st_ctime_ns}; the revert moves it again: "
       f"{c.st_ctime_ns != b.st_ctime_ns}; same size either way: {a.st_size == c.st_size}; "
       f"{a.st_ctime_ns} {b.st_ctime_ns} {c.st_ctime_ns}")
-# Does this kernel run a descriptor with execveat(AT_EMPTY_PATH) (os.execve of an fd)? If it
-# does, the probe can drop the by-name route here. /bin/true answers for the kernel, not for
-# obash, and the child says so by its exit alone.
+# Does this kernel run a descriptor with execveat(AT_EMPTY_PATH) (os.execve of an fd)? The probe
+# has no by-name route; it runs its sealed copy this way, and its REACH line names the route it
+# took. /bin/true answers for the kernel, not for obash, and the child says so by its exit alone.
 e = os.open("/bin/true", os.O_RDONLY)
 pid = os.fork()
 if pid == 0:
