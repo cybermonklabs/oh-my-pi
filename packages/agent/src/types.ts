@@ -405,6 +405,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
 	/**
+	 * Called synchronously when the loop commits `messages` to the event stream: right before the
+	 * model request that carries them goes out, or as the run ends without that request.
+	 */
+	onInputMessagesEmitted?: (messages: readonly AgentMessage[]) => void;
+
+	/**
 	 * Peeks whether steering messages are queued, without consuming them.
 	 *
 	 * Polled while a tool batch runs (in "wait" mode, only when the batch holds an
@@ -450,6 +456,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** Called synchronously once the provider's socket has sent the live frame that carries `messages`. */
+	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.

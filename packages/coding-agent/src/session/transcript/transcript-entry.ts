@@ -34,6 +34,7 @@ export interface CustomMessageEntryLike extends Pick<Message, "shakeRewriteAt"> 
 	display: boolean;
 	attribution?: MessageAttribution;
 	excludeFromContext?: boolean;
+	tag?: string;
 }
 
 /** Entries that replay as visible or hidden transcript messages. */
@@ -56,6 +57,7 @@ export function customMessageEntryMessage(
 		normalized.excludeFromContext,
 	);
 	if (entry.shakeRewriteAt !== undefined) message.shakeRewriteAt = entry.shakeRewriteAt;
+	if (entry.tag !== undefined) message.tag = entry.tag;
 	return message;
 }
 

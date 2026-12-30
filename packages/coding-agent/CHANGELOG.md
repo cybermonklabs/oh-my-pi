@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can run text as if the user typed it with `pi.sendUserInput(text, { deliverAs?, tag?, origin? })`: `/skill:<name>`, headless built-in slash commands, extension and custom commands, file slash commands and prompt templates run as they do in RPC mode, and the call reports how the text was handled ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- A `tag` given to `pi.sendUserInput` stays on the message the input submits, through the queue, an interrupt and a saved session, so a bridge can match it on `message_start`. Tagged input is never handed back as editor text: Esc records it in the transcript, and Alt+Up and RPC `remove_queued_message` step over it ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- Extensions can take tagged input back while it waits with `ctx.withdrawQueued(tags, { forInterrupt? })`, which also reports the tags a run had already taken ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- Custom messages and custom transcript entries keep the caller's optional `tag` when a session is reopened ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

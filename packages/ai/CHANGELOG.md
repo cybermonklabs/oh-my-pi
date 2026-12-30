@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `UserMessage` has an optional `tag`, a caller's correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- `LiveSteerClaim` has an optional `markSent()`, called once live steering was sent to the provider ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
