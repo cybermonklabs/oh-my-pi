@@ -160,6 +160,7 @@ import {
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 } from "./openai-shared";
+import { withOpenAIVendorBaseUrl } from "./openai-vendor-model";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
@@ -3405,6 +3406,9 @@ export async function prewarmOpenAICodexResponses(
 		| "serviceTier"
 	>,
 ): Promise<void> {
+	// Open the socket where this model's turns go: `stream` and `streamSimple`
+	// move an `openai` model at OpenAI's own address to `OPENAI_BASE_URL` first.
+	model = withOpenAIVendorBaseUrl(model);
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);
