@@ -2863,6 +2863,25 @@ describe("AgentSession retry fallback", () => {
 			});
 		});
 
+		it("walks the chain on an account-policy denial that also carries refusal metadata", async () => {
+			vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				respond: {
+					[SONNET]: {
+						...reasoningRefusal(0),
+						errorMessage: "OAuth authentication is currently not allowed for this organization.",
+					},
+					[MINI]: { content: ["GPT answer"] },
+				},
+			});
+
+			await turn(session, "Prompt");
+
+			expect(requested).toEqual([SONNET, MINI]);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "GPT answer" }]);
+		});
+
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
 			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
 			const gatewayClaude = buildModel({

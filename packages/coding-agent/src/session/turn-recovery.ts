@@ -4510,6 +4510,7 @@ export class TurnRecovery {
 		const refusalRetries = refusalWalkKey === undefined ? 0 : (this.#refusalRetries.get(refusalWalkKey) ?? 0);
 		const sameModelRefusalRetry =
 			classifierRefusal &&
+			!accountPolicyDenial &&
 			!stripDemotedReasoning &&
 			!retryBudgetExhausted &&
 			refusalWalkKey !== undefined &&
