@@ -5963,11 +5963,11 @@
 		}
 	],
 	[
-		"packages/coding-agent/src/thread/subagent-worker.ts :: SubagentWorker.#die :: this.#services",
+		"packages/coding-agent/src/thread/subagent-worker.ts :: SubagentWorker.#finishExit :: this.#services",
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/subagent-worker.ts",
-			"line": 325,
+			"line": 356,
 			"fingerprint": "23d4401e2446cff7e5f1b0fb3a2619df21b662f515c29cfd1dbced49e9120c56",
 			"row": 117,
 			"shape": "delegated",

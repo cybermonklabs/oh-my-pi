@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentProgress, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import type { EvalToolDescriptor } from "../../src/eval/types";
@@ -18,7 +18,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { importExtensionModule } from "../../src/extensibility/extensions/loader";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
-import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { AgentLifecycleManager, WorkerRetirementPendingError } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
@@ -28,7 +28,7 @@ import { CostGate } from "../../src/session/cost-gate";
 import { hasRestorableTurn, INTERRUPTED_TURN_ERROR } from "../../src/session/exit-diagnostics";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
-import { MemorySessionStorage } from "../../src/session/session-storage";
+import { MemorySessionStorage, sessionJournalLiveness } from "../../src/session/session-storage";
 import { createEvalCustomTools } from "../../src/task/eval-tools";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
@@ -39,6 +39,7 @@ import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thr
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { holdStallableWorker } from "./worker-test-helpers";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -306,29 +307,11 @@ function workerPool(entry?: URL): SubagentWorkerPool {
 	});
 }
 
-/** Named in `test/fixtures/subagent-stall-hook.ts`, which listens on it in each worker. */
-const STALL_CHANNEL = "omp-test-subagent-stall";
-
-/** Replace the test's pool, before it spawned a worker, with one whose workers {@link stallWorkers} can stall. */
+/** Replace the empty test pool with workers the stall fixture can hold. */
 function useStallableWorkers(): void {
 	pool.dispose();
 	pool = workerPool(new URL("../fixtures/subagent-stall-worker.ts", import.meta.url));
 	setSubagentWorkerPoolForTests(pool);
-}
-
-/** Block the one live worker's thread for `ms` (see the stall hook); resolves once it is blocked. */
-async function stallWorkers(ms: number): Promise<void> {
-	const channel = new BroadcastChannel(STALL_CHANNEL);
-	try {
-		const stalled = Promise.withResolvers<void>();
-		channel.onmessage = event => {
-			if (event.data === "stalled") stalled.resolve();
-		};
-		channel.postMessage(ms);
-		await stalled.promise;
-	} finally {
-		channel.close();
-	}
 }
 
 beforeEach(async () => {
@@ -384,7 +367,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	await AgentLifecycleManager.global().dispose();
 	setSubagentWorkerPoolForTests(undefined);
-	pool.dispose();
+	await pool.dispose();
 	server.stop();
 	await jobs.dispose({ timeoutMs: 1_000 });
 	AgentLifecycleManager.resetGlobalForTests();
@@ -793,6 +776,7 @@ describe("subagent runs routed into pooled workers", () => {
 			const ref = AgentRegistry.global().get("Crash");
 			expect(ref?.status).toBe("parked");
 			expect(ref?.session).toBeNull();
+			await withTimeout(worker.ended, 5_000, `Worker ${home} did not exit before cold revival`);
 
 			// The warm reviver died with its worker; the persisted factory revives into the pool.
 			const lifecycle = AgentLifecycleManager.global();
@@ -865,7 +849,7 @@ describe("subagent runs routed into pooled workers", () => {
 			const worker = pool.forThread(home);
 			if (!worker) throw new Error("home worker missing");
 			worker.terminate("worker exited after the park");
-			await waitFor(() => pool.forThread(home)?.alive !== true);
+			await worker.ended;
 			// Between the park and the revive the role moves, and the root's LSP policy is on.
 			settings.setModelRole("task", "fake/fake-model-2");
 			lifecycle.setPersistedSubagentReviverFactory(
@@ -1096,13 +1080,29 @@ describe("subagent runs routed into pooled workers", () => {
 				() => 0,
 			);
 
-			// The worker's thread holds the transcript's ownership lease until it has stopped, after
-			// `terminate` returns: here a second later, as a thread busy in a native call stops. Its
-			// death parks the agent at once; a revive asked for then must wait for the thread, neither
-			// refusing the transcript as another process's live session nor moving it to another file.
-			await stallWorkers(1_000);
-			worker.terminate("worker crashed: boom");
-			expect(AgentRegistry.global().get("Dying")?.status).toBe("parked");
+			const release = await holdStallableWorker();
+			try {
+				const terminate = vi.spyOn(Worker.prototype, "terminate").mockImplementation(() => {});
+				let duringRetirement: Promise<unknown>;
+				vi.useFakeTimers();
+				try {
+					worker.terminate("worker crashed: boom");
+					duringRetirement = lifecycle.ensureLive("Dying").catch((error: unknown) => error);
+					vi.advanceTimersByTime(1_000);
+				} finally {
+					vi.useRealTimers();
+					terminate.mockRestore();
+				}
+				expect(await duringRetirement).toBeInstanceOf(WorkerRetirementPendingError);
+				expect(AgentRegistry.global().get("Dying")?.status).toBe("parked");
+				expect(sessionJournalLiveness(sessionFile)).toBe("elsewhere");
+				await expect(lifecycle.ensureLive("Dying")).rejects.toBeInstanceOf(WorkerRetirementPendingError);
+				expect(AgentRegistry.global().get("Dying")?.status).toBe("parked");
+			} finally {
+				release();
+			}
+			await worker.ended;
+			expect(sessionJournalLiveness(sessionFile)).toBe("free");
 			const revived = mirrorOf(await lifecycle.ensureLive("Dying"));
 			expect(revived.home).not.toBe(home);
 			expect(AgentRegistry.global().get("Dying")?.sessionFile).toBe(sessionFile);

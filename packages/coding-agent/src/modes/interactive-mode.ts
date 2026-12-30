@@ -189,6 +189,7 @@ import type { SpaceHoldHandler } from "@oh-my-pi/pi-tui/space-hold";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { labelEchoesHandle } from "../task/label";
+import { existingSubagentWorkerPool } from "../thread/subagent-worker";
 import { agentTypeBadge, formatTaskId } from "@oh-my-pi/pi-tui/tools/task";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import {
@@ -8618,6 +8619,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		];
 		if (activeProfile) cmd.push("--profile", activeProfile);
 		await postmortem.cleanup();
+		// Keep-alive cleanup skips exit-only hooks, and exec never runs them.
+		await existingSubagentWorkerPool()?.dispose();
 		await postmortem.drainStdout();
 		if (process.platform !== "win32") {
 			try {

@@ -847,6 +847,86 @@ describe("AgentLifecycleManager", () => {
 		expect(stub.disposeCalls()).toBe(1);
 	});
 
+	it("ensureLive waiting on a detached park also waits for a retirement fence that replaces it", async () => {
+		const gate = deferred();
+		const stub = makeSessionStub(() => gate.promise);
+		const revived = makeSessionStub();
+		const ended = deferred();
+		const deadline = new AbortController();
+		let workerEnded = false;
+		const reviveCalls: boolean[] = [];
+		const ref = registerIdleSub("Retire-Replace", stub.session, "/tmp/Retire-Replace.jsonl");
+		lifecycle.adopt("Retire-Replace", {
+			idleTtlMs: 0,
+			revive: async () => {
+				reviveCalls.push(workerEnded);
+				return revived.session;
+			},
+		});
+		const parking = lifecycle.park("Retire-Replace");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(registry.get("Retire-Replace")?.session).toBeNull();
+		// This revive waits on the ordinary park; worker retirement then replaces that park.
+		const queued = lifecycle.ensureLive("Retire-Replace");
+		(lifecycle as AgentLifecycleManager).parkUntil("Retire-Replace", ref, ended.promise, deadline.signal);
+		gate.resolve();
+		await parking;
+		await flushAsync();
+		expect(reviveCalls).toEqual([]);
+		workerEnded = true;
+		ended.resolve();
+		expect(await queued).toBe(revived.session);
+		expect(reviveCalls).toEqual([true]);
+	});
+
+	it("a revive waiting on a detached park still rejects at once when a kill starts before a replacement fence ends", async () => {
+		using dir = TempDir.createSync("omp-fence-kill-");
+		const id = "Fence-Kill";
+		const file = dir.join("child.jsonl");
+		await Bun.write(file, "");
+		const disposing = deferred();
+		const disposed = deferred();
+		const stub = makeSessionStub(async () => {
+			disposing.resolve();
+			await disposed.promise;
+		});
+		const ref = registerIdleSub(id, stub.session, file);
+		lifecycle.adopt(id, { idleTtlMs: 0 });
+		const manager = lifecycle as AgentLifecycleManager;
+		const ended = deferred();
+		const deadline = new AbortController();
+		const originalPark = lifecycle.park(id);
+		await disposing.promise;
+		const calls: string[] = [];
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => {
+				calls.push("opened");
+				return async () => makeSessionStub().session;
+			},
+			() => 0,
+		);
+		const queued = manager.ensureLiveTarget(id).catch((error: unknown) => error);
+		manager.parkUntil(id, ref, ended.promise, deadline.signal);
+		const killing = lifecycle.release(id, ref, { tombstone: true });
+		try {
+			disposed.resolve();
+			await originalPark;
+			await flushAsync();
+			// The kill is still running and the replacement fence still holds: the revive must not wait for it.
+			const beforeFenceEnds = await Promise.race([queued, Promise.resolve("pending")]);
+			expect(beforeFenceEnds).toEqual(
+				expect.objectContaining({ message: expect.stringContaining("is being released") }),
+			);
+			expect(calls).toEqual([]);
+		} finally {
+			disposed.resolve();
+			ended.resolve();
+			await queued;
+			await killing;
+		}
+	});
+
 	it("concurrent park calls coalesce into one dispose", async () => {
 		const stub = makeSessionStub();
 		registerIdleSub("Race-ParkOnce", stub.session);
