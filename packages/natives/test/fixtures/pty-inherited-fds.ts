@@ -17,14 +17,24 @@
 //                       the second
 //   stderr-broken-pipe  as stderr-unwritable, with descriptor 2 a pipe whose reader is closed (EPIPE)
 //   stderr-full         as lowered, with descriptor 2 a full pipe nobody reads (blocking writes) for the first spawn
-//                       and restored before the second; prints whether each call settled in time and whether
-//                       the full pipe got a warning
+//                       and restored before the second, which runs while the warning waits for that pipe; prints
+//                       whether each call settled in time and the lines the pipe got once drained
 //   stderr-drained      as lowered, with descriptor 2 a full pipe for both spawns, drained after the second;
 //                       prints the lines the pipe got after the drain
+//   closed-reader       as lowered, with descriptor 2 a full pipe for the only spawn, whose reader is then closed
+//                       (EPIPE) and stderr restored with no later spawn; prints each call's `descriptorWarning` and
+//                       the warnings in the omp log file under $HOME
+//   closed-reader-recovered  as closed-reader, then a second spawn on the restored stderr
+//   competing-writer    as lowered, with descriptor 2 an empty pipe and the shim $PTY_STDERR_SHIM (LD_PRELOAD)
+//                       armed: pwritev2 on descriptor 2 fails with EOPNOTSUPP, and the first write(2) to it is
+//                       preceded by a write that fills the pipe, as another writer could after poll found room; two
+//                       calls run while that write waits, then the pipe is drained
+//   competing-writer-control  as competing-writer, with nothing filling the pipe
 //   lower-again         as count for the first spawn; then the hard limit is lowered to 128 for the second
 //   mark-error          close_range refused, and fcntl(192, F_SETFD) refused with EPERM; limits 128/128
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
-import { closeSync, openSync, readdirSync, readlinkSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import * as path from "node:path";
 import { PtySession } from "../../native/index.js";
 
 const mode = process.argv[2] ?? "";
@@ -39,6 +49,10 @@ const limits: Record<string, [bigint, bigint]> = {
 	"stderr-broken-pipe": [128n, 128n],
 	"stderr-full": [128n, 128n],
 	"stderr-drained": [128n, 128n],
+	"closed-reader": [128n, 128n],
+	"closed-reader-recovered": [128n, 128n],
+	"competing-writer": [128n, 128n],
+	"competing-writer-control": [128n, 128n],
 	"lower-again": [128n, 256n],
 	"mark-error": [128n, 128n],
 };
@@ -188,6 +202,8 @@ if (oneByteIo !== undefined) {
 }
 
 const check = 'printf FD_RESULT:; for fd in 48 192; do [ -e /proc/self/fd/$fd ] && printf "%s," $fd; done; echo';
+// Each call's `descriptorWarning` (null when it has none), in order.
+const resultWarnings: (string | null)[] = [];
 const startChild = async (timeoutMs = 8_000): Promise<string> => {
 	let output = "";
 	return await new PtySession()
@@ -201,6 +217,7 @@ const startChild = async (timeoutMs = 8_000): Promise<string> => {
 		.then(
 			result => {
 				const match = /FD_RESULT:[\d,]*/.exec(output);
+				resultWarnings.push(result.descriptorWarning ?? null);
 				if (result.exitCode !== 0 || result.timedOut || !match) {
 					throw new Error(`control: the child reported nothing: ${JSON.stringify({ result, output })}`);
 				}
@@ -268,6 +285,22 @@ const settlesWithin = async (call: Promise<string>, ms: number): Promise<boolean
 		clearTimeout(timer);
 	}
 };
+// The `pi-natives: warning` messages of the warn records in this process's omp log files under $HOME.
+const loggedWarnings = (): string[] => {
+	const dir = path.join(process.env.HOME ?? "", ".omp", "logs");
+	const day = (date: Date) =>
+		`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+	const now = new Date();
+	// getdents64 may be refused here, so the files are named, not listed: today's, and yesterday's after midnight.
+	return [new Date(now.getTime() - 86_400_000), now]
+		.map(date => path.join(dir, `omp.${day(date)}.${process.pid}.log`))
+		.filter(file => existsSync(file))
+		.flatMap(file => readFileSync(file, "utf8").split("\n"))
+		.filter(line => line.length > 0)
+		.map(line => JSON.parse(line) as { level: string; message: string })
+		.filter(record => record.level === "warn" && record.message.startsWith("pi-natives: warning:"))
+		.map(record => record.message);
+};
 // Put the saved descriptor back as stderr and close the copy.
 const restoreStderr = (saved: number) => {
 	if (libc.dup2(saved, 2) !== 2) throw new Error(`restore stderr: errno ${errno()}`);
@@ -294,23 +327,76 @@ if (mode === "stderr-full" || mode === "stderr-drained") {
 	const secondCall = startChild(1_000);
 	const secondInTime = await settlesWithin(secondCall, 2_500);
 	const held = drain(full.read);
-	if (mode === "stderr-drained") {
-		// stderr is still the pipe, now empty: what it gets in the next 3 s, then the stderr is restored.
-		let after = "";
-		for (let waited = 0; waited < 3_000; waited += 100) {
-			await Bun.sleep(100);
-			after += drain(full.read);
-		}
-		restore();
-		// The thread that waits for stderr may write as soon as the first read makes room, so `held` counts too.
-		const lines = `${held}${after}`.replace(/^x+/, "").split("\n");
-		extra = { pipeLines: lines.filter(line => line.length > 0) };
-	} else {
-		extra = { fullPipeWarned: held.includes("pi-natives: warning") };
+	// The pipe is empty now: what it gets in the next 3 s. The warning's writer may write as soon as the first
+	// read makes room, so `held` counts too.
+	let after = "";
+	for (let waited = 0; waited < 3_000; waited += 100) {
+		await Bun.sleep(100);
+		after += drain(full.read);
 	}
+	if (mode === "stderr-drained") restore();
 	[first, second] = await Promise.all([firstCall, secondCall]);
 	closeSync(full.read);
-	extra = { ...extra, firstInTime, secondInTime };
+	const lines = `${held}${after}`.replace(/^x+/, "").split("\n");
+	extra = { pipeLines: lines.filter(line => line.length > 0), firstInTime, secondInTime };
+} else if (mode === "closed-reader" || mode === "closed-reader-recovered") {
+	if (writeStderr("SPAWN:1\n") <= 0) throw new Error(`control: write the first marker: errno ${errno()}`);
+	const full = fullPipe();
+	const saved = libc.fcntl(2, F_DUPFD_CLOEXEC, 3);
+	if (saved < 3 || libc.dup2(full.write, 2) !== 2) throw new Error(`replace stderr: errno ${errno()}`);
+	closeSync(full.write);
+	const firstCall = startChild(5_000);
+	const firstInTime = await settlesWithin(firstCall, 1_300);
+	// The pipe's only reader goes: the warning can never reach this stderr.
+	closeSync(full.read);
+	const broken = writeStderr("proof") === -1 && errno() === EPIPE;
+	if (!broken) throw new Error(`control: the closed pipe did not give EPIPE (errno ${errno()})`);
+	first = await firstCall;
+	await Bun.sleep(350);
+	restoreStderr(saved);
+	if (mode === "closed-reader-recovered") {
+		if (writeStderr("SPAWN:2\n") <= 0) throw new Error(`control: write the second marker: errno ${errno()}`);
+		second = await startChild();
+	} else {
+		second = "no second spawn";
+		await Bun.sleep(850);
+	}
+	extra = { firstInTime, broken, resultWarnings, logged: loggedWarnings() };
+} else if (mode === "competing-writer" || mode === "competing-writer-control") {
+	const shim = dlopen(process.env.PTY_STDERR_SHIM ?? "", {
+		stderr_shim_arm: { args: [FFIType.i32], returns: FFIType.void },
+		stderr_shim_hits: { args: [], returns: FFIType.i32 },
+	}).symbols;
+	const ends = new Int32Array(2);
+	if (libc.pipe(ptr(ends)) !== 0) throw new Error(`pipe: errno ${errno()}`);
+	const [readEnd, writeEnd] = [ends[0]!, ends[1]!];
+	const capacity = libc.fcntl(writeEnd, F_GETPIPE_SZ, 0);
+	const saved = libc.fcntl(2, F_DUPFD_CLOEXEC, 3);
+	if (capacity <= 0 || saved < 3 || libc.dup2(writeEnd, 2) !== 2) throw new Error(`replace stderr: errno ${errno()}`);
+	closeSync(writeEnd);
+	shim.stderr_shim_arm(mode === "competing-writer" ? 1 : 0);
+	// Each call's own deadline is 5 s; a call held past 1.3 s waited for the pipe.
+	const firstCall = startChild(5_000);
+	const firstInTime = await settlesWithin(firstCall, 1_300);
+	const secondCall = startChild(5_000);
+	const secondInTime = await settlesWithin(secondCall, 1_300);
+	let text = drain(readEnd);
+	[first, second] = await Promise.all([firstCall, secondCall]);
+	for (let waited = 0; waited < 1_000; waited += 100) {
+		await Bun.sleep(100);
+		text += drain(readEnd);
+	}
+	restoreStderr(saved);
+	closeSync(readEnd);
+	const filler = /^x*/.exec(text)?.[0].length ?? 0;
+	const lines = text.slice(filler).split("\n");
+	extra = {
+		firstInTime,
+		secondInTime,
+		hits: shim.stderr_shim_hits(),
+		filled: filler === capacity,
+		pipeLines: lines.filter(line => line.length > 0),
+	};
 } else {
 	if (writeStderr("SPAWN:1\n") <= 0) throw new Error(`control: write the first marker: errno ${errno()}`);
 	const replacement = unwritableStderr();
@@ -340,4 +426,6 @@ if (mode === "stderr-full" || mode === "stderr-drained") {
 	if (writeStderr("SPAWN:2\n") <= 0) throw new Error(`control: write the second marker: errno ${errno()}`);
 	second = await startChild();
 }
+// One thread writes the stderr warning after the spawn that queued it: give it time before exiting.
+await Bun.sleep(300);
 console.log(`RESULTS:${JSON.stringify({ first, second, ...extra })}`);
