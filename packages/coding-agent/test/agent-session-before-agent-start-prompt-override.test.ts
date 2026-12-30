@@ -10,6 +10,7 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { withTimeout } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const OVERRIDE = "OVERRIDE-SYSTEM-PROMPT-LIFEOS_ROUTE";
@@ -17,13 +18,16 @@ const REBUILT_BASE = "REBUILT-BASE-WITH-TOOL-CATALOG";
 const h = useSessionHarness({ openai: "test-key" });
 
 function createSession(
-	rebuiltBase = "base",
-	beforeAgentStart: () => Promise<{ systemPrompt?: string[] } | undefined> = async () => ({
+	rebuiltBase: string | (() => string) = "base",
+	beforeAgentStart: (reason: string | undefined) => Promise<{ systemPrompt?: string[] } | undefined> = async () => ({
 		systemPrompt: [OVERRIDE],
 	}),
 	messages: AgentMessage[] = [],
+	settings: Record<string, unknown> = {},
 ) {
 	const systemPrompts: string[][] = [];
+	/** Each provider request's messages, serialized. */
+	const requests: string[] = [];
 	const starts: Array<{ reason: string | undefined; prompt: string }> = [];
 	let requested = Promise.withResolvers<void>();
 	const created = h.create({
@@ -43,29 +47,52 @@ function createSession(
 		systemPrompt: ["base"],
 		streamFn: (model, context, options) => {
 			systemPrompts.push([...(context.systemPrompt ?? [])]);
+			requests.push(JSON.stringify(context.messages));
 			requested.resolve();
 			return created.mock.stream(model, context, options);
 		},
-		settings: { "compaction.enabled": false, "todo.enabled": false },
+		settings: { "compaction.enabled": false, "todo.enabled": false, ...settings },
 		extensionRunner: {
 			emitBeforeAgentStart: async (prompt: string, _images: unknown, _systemPrompt: string[], reason?: string) => {
 				starts.push({ reason, prompt });
-				return beforeAgentStart();
+				return beforeAgentStart(reason);
 			},
 			emit: async () => undefined,
 			hasHandlers: () => false,
 		} as unknown as ExtensionRunner,
-		rebuildSystemPrompt: async () => ({ systemPrompt: [rebuiltBase] }),
+		rebuildSystemPrompt: async () => ({
+			systemPrompt: [typeof rebuiltBase === "function" ? rebuiltBase() : rebuiltBase],
+		}),
 	});
 	/** Resolves at the next provider request: a turn a delivery wakes starts once the delivery window closes. */
 	const nextRequest = (): Promise<void> => {
 		requested = Promise.withResolvers<void>();
 		return withTimeout(requested.promise, 8_000, "No turn started");
 	};
-	return { ...created, systemPrompts, starts, hookCalls: () => starts.length, nextRequest };
+	return { ...created, systemPrompts, requests, starts, hookCalls: () => starts.length, nextRequest };
 }
 
 const WAKE = { reason: "wake", prompt: "" };
+const PROMPT_OVERRIDE = "PROMPT-OVERRIDE";
+const RETRY = { "retry.baseDelayMs": 5, "retry.maxRetries": 1, "retry.modelFallback": false };
+const CONNECT_ERROR = "Unable to connect. Is the computer able to access the url?";
+
+function registerTestResult(session: AgentSession): void {
+	session.yieldQueue.register<string>("test-result", {
+		build: results => ({
+			role: "custom",
+			customType: "test-result",
+			content: results.join("\n"),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		}),
+	});
+}
+
+function testResults(session: AgentSession): AgentMessage[] {
+	return session.messages.filter(m => m.role === "custom" && m.customType === "test-result");
+}
 
 it("forces a head fold only when the turn's override differs from the previous turn's", async () => {
 	// Per-turn overrides, in order; `undefined` is a turn the hook leaves the prompt alone.
@@ -154,6 +181,24 @@ it("prepares the turn an IRC wake starts", async () => {
 	expect(systemPrompts).toEqual([[OVERRIDE]]);
 });
 
+it("asks no hook for an IRC wake that the client defers to its next turn", async () => {
+	const { session, systemPrompts, starts } = createSession();
+	session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+	await session.deliverIrcMessage({
+		id: "wake-deferred",
+		from: "Peer",
+		to: MAIN_AGENT_ID,
+		body: "Check the run.",
+		ts: Date.now(),
+	});
+	// The wake settles in a few tasks; a hook it asked would have been asked by now.
+	await Bun.sleep(100);
+	await session.waitForIdle();
+
+	expect(starts).toEqual([]);
+	expect(systemPrompts).toEqual([]);
+});
+
 it("prepares the turn a background result starts", async () => {
 	const { session, systemPrompts, starts, nextRequest } = createSession();
 	session.yieldQueue.register<string>("test-result", {
@@ -210,4 +255,211 @@ it("keeps a triggered message without a turn when abort cancels its preparation"
 	expect(session.messages.filter(m => m.role === "custom" && m.customType === "relayed-user")).toEqual([
 		expect.objectContaining({ content: "kept" }),
 	]);
+});
+
+it("holds a prompt submitted while a background result prepares its turn until that turn ends", async () => {
+	const wakeEntered = Promise.withResolvers<void>();
+	const wakeGate = Promise.withResolvers<void>();
+	const promptGate = Promise.withResolvers<void>();
+	const { session, agent, systemPrompts, starts } = createSession(REBUILT_BASE, async reason => {
+		if (reason === "wake") {
+			wakeEntered.resolve();
+			await wakeGate.promise;
+			return { systemPrompt: [OVERRIDE] };
+		}
+		await promptGate.promise;
+		return { systemPrompt: [PROMPT_OVERRIDE] };
+	});
+	// The prompt's preparation, if it is under way, ends in the wake turn's request window: after the wake committed.
+	let firstCall = true;
+	agent.addBeforeModelCallHook(async () => {
+		if (!firstCall) return;
+		firstCall = false;
+		promptGate.resolve();
+		await Bun.sleep(50);
+	});
+	registerTestResult(session);
+	const delivered = session.yieldQueue.enqueueWithReceipt("test-result", "build passed");
+	await withTimeout(wakeEntered.promise, 8_000, "No wake preparation");
+	const prompted = session.prompt("hello");
+	await Bun.sleep(20);
+	wakeGate.resolve();
+	await delivered;
+	await prompted;
+	await session.waitForIdle();
+
+	// The wake turn keeps its own override, and the prompt's turn keeps the prompt's: the wake turn's end does not clear it.
+	expect(systemPrompts).toEqual([[OVERRIDE], [PROMPT_OVERRIDE]]);
+	expect(starts.map(start => start.reason ?? "prompt")).toEqual(["wake", "prompt"]);
+});
+
+it("prepares a continuation's first request when a queued agent message waits behind it", async () => {
+	const unanswered: AgentMessage = { role: "user", content: "Finish the report.", timestamp: Date.now() };
+	const { session, agent, systemPrompts, starts, nextRequest } = createSession("base", undefined, [unanswered]);
+	agent.followUp({
+		role: "custom",
+		customType: "note",
+		content: "A note for later.",
+		display: false,
+		attribution: "agent",
+		timestamp: Date.now(),
+	});
+	const requested = nextRequest();
+	await session.resume();
+	await requested;
+	await session.waitForIdle();
+
+	expect(systemPrompts[0]).toEqual([OVERRIDE]);
+	expect(starts).toEqual([WAKE]);
+	expect(systemPrompts.every(prompt => prompt.length === 1 && prompt[0] === OVERRIDE)).toBe(true);
+});
+
+it("asks the hook once, for the steer, when a continuation runs a resumed tail's tool calls before it", async () => {
+	const toolTail = createAssistantMessage("");
+	toolTail.content = [{ type: "toolCall", id: "unfinished", name: "missing_tool", arguments: {} }];
+	toolTail.stopReason = "toolUse";
+	const started: AgentMessage = { role: "user", content: "Start the task.", timestamp: 1 };
+	const { session, systemPrompts, starts, nextRequest } = createSession("base", undefined, [started, toolTail]);
+	const requested = nextRequest();
+	await session.steer("Use the new plan.");
+	await requested;
+	await session.waitForIdle();
+
+	// The loop polls the steer before its first model call, so the steer's preparation governs the run.
+	expect(starts.map(start => start.reason ?? "prompt")).toEqual(["prompt"]);
+	expect(systemPrompts[0]).toEqual([OVERRIDE]);
+});
+
+it("asks the hook once for a background result's turn that a provider retry repeats", async () => {
+	const { session, mock, systemPrompts, starts, nextRequest } = createSession("base", undefined, [], RETRY);
+	registerTestResult(session);
+	mock.push({ throw: CONNECT_ERROR });
+	const requested = nextRequest();
+	const delivered = session.yieldQueue.enqueueWithReceipt("test-result", "build passed");
+	await requested;
+	await delivered;
+	await session.waitForIdle();
+
+	expect(systemPrompts).toEqual([[OVERRIDE], [OVERRIDE]]);
+	expect(starts).toEqual([WAKE]);
+});
+
+it("asks the hook once for a continuation's run that a provider retry repeats", async () => {
+	const unanswered: AgentMessage = { role: "user", content: "Finish the report.", timestamp: Date.now() };
+	const { session, mock, systemPrompts, starts, nextRequest } = createSession("base", undefined, [unanswered], RETRY);
+	mock.push({ throw: CONNECT_ERROR });
+	const requested = nextRequest();
+	await session.resume();
+	await requested;
+	await session.waitForIdle();
+
+	expect(systemPrompts).toEqual([[OVERRIDE], [OVERRIDE]]);
+	expect(starts).toEqual([WAKE]);
+});
+
+it("keeps a background result once, without a turn, when its preparation throws", async () => {
+	const { session, systemPrompts } = createSession("base", async reason => {
+		if (reason === "wake") throw new Error("hook failed");
+		return { systemPrompt: [OVERRIDE] };
+	});
+	registerTestResult(session);
+	const delivered = session.yieldQueue.enqueueWithReceipt("test-result", "build passed");
+	// The receipt settles: the delivery is in the transcript, so it is not delivered again.
+	await withTimeout(delivered, 8_000, "No receipt");
+	await session.waitForIdle();
+
+	expect(systemPrompts).toEqual([]);
+	expect(testResults(session)).toHaveLength(1);
+});
+
+it.each([
+	{
+		label: "its hook throws",
+		fail: async (_session: AgentSession) => {
+			throw new Error("hook failed");
+		},
+	},
+	{
+		label: "the base prompt changes at every attempt",
+		fail: async (session: AgentSession) => {
+			await session.proposeHeadRefresh();
+		},
+	},
+])(
+	"delivers a queued batch of agent messages unprepared, and drains the next one, when its preparation fails as $label",
+	async ({ fail }) => {
+		let rebuilds = 0;
+		let failing = false;
+		const { session, agent, systemPrompts, nextRequest } = createSession(
+			() => `base-${rebuilds++}`,
+			async reason => {
+				if (reason === "wake" && failing) await fail(session);
+				return { systemPrompt: [OVERRIDE] };
+			},
+		);
+		await session.prompt("Start.");
+		await session.waitForIdle();
+		failing = true;
+		for (const content of ["first note", "second note"]) {
+			agent.followUp({
+				role: "custom",
+				customType: "note",
+				content,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			const requested = nextRequest();
+			// The pause's end drains the queue, as a mode exit does.
+			await session.withQueueDrainPaused(async () => {});
+			await requested;
+			await session.waitForIdle();
+		}
+
+		// Each batch starts a turn of its own, as an unprepared batch did before wakes were prepared.
+		expect(systemPrompts).toHaveLength(3);
+		expect(
+			session.messages.flatMap(m => (m.role === "custom" && m.customType === "note" ? [m.content] : [])),
+		).toEqual(["first note", "second note"]);
+	},
+);
+
+it("settles a background result's receipt when its own turn takes it, after a run that started during the preparation", async () => {
+	const wakeEntered = Promise.withResolvers<void>();
+	const wakeGate = Promise.withResolvers<void>();
+	const streamGate = Promise.withResolvers<void>();
+	let wakes = 0;
+	const { session, agent, systemPrompts, requests, starts } = createSession("base", async reason => {
+		if (reason === "wake" && wakes++ === 0) {
+			wakeEntered.resolve();
+			await wakeGate.promise;
+		}
+		return { systemPrompt: [OVERRIDE] };
+	});
+	registerTestResult(session);
+	const carries = (request: string): boolean => request.includes("build passed");
+	let carriedAtReceipt: boolean[] | undefined;
+	const delivered = session.yieldQueue.enqueueWithReceipt("test-result", "build passed").then(() => {
+		carriedAtReceipt = requests.map(carries);
+	});
+	await withTimeout(wakeEntered.promise, 8_000, "No wake preparation");
+	agent.addBeforeModelCallHook(async () => {
+		await streamGate.promise;
+	});
+	// A run that claims the agent past the delivery's bracket, as a scheduled continuation does.
+	const direct = agent.prompt({ role: "user", content: "direct", timestamp: Date.now() });
+	wakeGate.resolve();
+	await Bun.sleep(20);
+	streamGate.resolve();
+	await direct;
+	await delivered;
+	await session.waitForIdle();
+
+	// The receipt settles as the deliveries' own turn takes them (the agent loop commits them before its request):
+	// after the other run's request, which does not carry them.
+	expect(carriedAtReceipt).toEqual([false]);
+	expect(requests.map(carries)).toEqual([false, true]);
+	expect(testResults(session)).toHaveLength(1);
+	expect(starts).toEqual([WAKE, WAKE]);
+	expect(systemPrompts.at(-1)).toEqual([OVERRIDE]);
 });

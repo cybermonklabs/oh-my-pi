@@ -4873,6 +4873,45 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	it.each([
+		{
+			label: "a prompt",
+			start: (session: AgentSession) => session.prompt("Work on the fallback"),
+			order: ["retry_fallback_applied", "agent_start"],
+		},
+		{
+			label: "an agent-attributed triggered message",
+			start: (session: AgentSession) =>
+				session.sendCustomMessage(
+					{ customType: "job-done", content: "The job finished.", display: true, attribution: "agent" },
+					{ triggerTurn: true },
+				),
+			order: ["agent_start", "retry_fallback_applied"],
+		},
+	])(
+		"serves the usage fallback of the run $label starts where it did before every run start was prepared",
+		async ({ start, order }) => {
+			vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+				provider === "anthropic"
+					? { state: "depleted", accounts: [account(1, "depleted")] }
+					: { state: "healthy", accounts: [] },
+			);
+			const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+			const seen: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "agent_start" || event.type === "retry_fallback_applied") seen.push(event.type);
+			});
+
+			await start(session);
+			await session.waitForIdle();
+
+			// A prompt's setup serves it, so the rest of the setup runs for the fallback. A run a message starts leaves it to
+			// the run's route choice: nothing awaits between the commit of its preparation and its dispatch.
+			expect(seen).toEqual([...order]);
+			expect(requested).toEqual([MINI]);
+		},
+	);
+
 	it("returns to the model a usage fallback left once its usage reads healthy, even before its reported reset", async () => {
 		const advance = frozenClock();
 		const hour = 60 * 60_000;
