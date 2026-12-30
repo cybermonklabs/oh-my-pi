@@ -9,12 +9,14 @@
  * untouched, as before the change that added `SessionJournalReplacedError`.
  *
  * The same holds for the check a resume's explicit claim (claimOpenedSession) runs: a close waits for it, and a claim
- * that lands after a close began goes at once.
+ * that lands after a close began goes at once. And a session whose earlier turn the store refused for an outage, and
+ * so waits in the store's queue, holds nothing for a later send once its close found the journal replaced: the send
+ * another session's landed write starts leaves the peer's journal as the peer wrote it.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type { SqlSessionStorage, SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, LeaseProcess, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 
@@ -84,6 +86,31 @@ async function canClaim(other: LeaseProcess, sessionId: string, file: string): P
 	if (error || held === undefined) throw new Error(`UNKNOWN: the other process's claim did not answer: ${error}`);
 	if (held) await other.run({ op: "release", sessionId });
 	return held;
+}
+
+/** A client whose every statement, transaction and reserve fails as an unreachable server while `refuse.on`. */
+function refusing(refuse: { on: boolean; refused: number }) {
+	return (client: SqlSessionStorageClient): SqlSessionStorageClient =>
+		new Proxy(client, {
+			get(target, prop) {
+				const value = Reflect.get(target, prop, target) as unknown;
+				if ((prop === "unsafe" || prop === "transaction" || prop === "reserve") && typeof value === "function") {
+					return (...args: unknown[]) => {
+						if (refuse.on) {
+							refuse.refused++;
+							return Promise.reject(
+								Object.assign(new Error("Failed to connect"), {
+									name: "PostgresError",
+									code: "ERR_POSTGRES_CONNECTION_REFUSED",
+								}),
+							);
+						}
+						return (value as (...rest: unknown[]) => unknown).apply(target, args);
+					};
+				}
+				return typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value;
+			},
+		});
 }
 
 describe("a seal during a write's claim check writes nothing to a replaced journal", () => {
@@ -329,6 +356,132 @@ describe("a close during a resume's explicit claim waits for the claim's check",
 					}
 				},
 				90_000,
+			);
+		}
+	}
+});
+
+describe("a session the store refused holds nothing for a later send once its close found the journal replaced", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		// `B of A's size`: a claiming peer replaced the journal with B, of A's size, after the store refused A's first
+		// turn for an outage; the seal lands while the next turn's claim check reads. `B of another size`: the same,
+		// B of another size. `nothing put`, the control: every turn of A's reaches the journal, by the close or by the
+		// send another session's landed write starts.
+		for (const put of ["B of A's size", "B of another size", "nothing put"] as const) {
+			// If this regresses, the close holds A's transcript for a later send, and that send publishes it over B.
+			it.skipIf(!url)(
+				`${adapter}: ${put}: a refused turn, a sealed close, then another session's write`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const file = db.dir.join("sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+					const old = await db.open({ claims: false });
+					const peer = await db.open({ claims: true, lease: STILL });
+					const refuse = { on: false, refused: 0 };
+					const reader = await db.open({ claims: true, lease: STILL, wrap: refusing(refuse) });
+					const a = transcript(ID, "answer seen by A", db.dir.path());
+					const sameSize = transcript(ID, "replacement by B", db.dir.path()).replace('"id":"m1"', '"id":"m2"');
+					const otherSize = transcript(ID, "a longer replacement written by the peer B", db.dir.path()).replace(
+						'"id":"m1"',
+						'"id":"m2"',
+					);
+					// The controls that B has A's size and the longer B does not.
+					expect([Buffer.byteLength(sameSize), Buffer.byteLength(otherSize) === Buffer.byteLength(a)]).toEqual([
+						Buffer.byteLength(a),
+						false,
+					]);
+					const b = put === "B of another size" ? otherSize : sameSize;
+					await old.writeText(file, a);
+					await old.drain();
+					const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					const replaced = put !== "nothing put";
+					let letGone = false;
+					let scan: ReturnType<typeof holdFirstWholeRead> | undefined;
+					try {
+						// The store is down: the first turn's write is refused for an outage.
+						refuse.on = true;
+						const t0 = manager.appendMessage(userTurn("a turn the store refused"));
+						const firstFlush = await settled(manager.flush());
+						const refusedAtFirst = refuse.refused;
+						refuse.on = false;
+						// The control that the outage refused the turn.
+						if (refusedAtFirst === 0 || firstFlush === "resolved")
+							throw new Error("UNKNOWN: the outage refused nothing");
+						if (replaced) {
+							const release = await peer.acquireSessionClaim!(ID, file);
+							if (!release) throw new Error("UNKNOWN: the peer did not acquire the claim");
+							await peer.writeText(file, b);
+							await peer.drain();
+							release();
+							await peer.drain();
+						}
+						const published = replaced ? b : a;
+						// The next turn's claim check reads the journal; the seal lands while it reads.
+						scan = holdFirstWholeRead(reader, file);
+						const t1 = manager.appendMessage(userTurn("the last turn before exit"));
+						if (replaced) await scan.inScan;
+						manager.seal({ keepEntries: true });
+						scan.letGo();
+						letGone = true;
+						const close = await settled(manager.close());
+						const holdsAfterClose = manager.holdsTranscript();
+						const label = (text: string): string[] =>
+							entries(text, "").map(id => (id === t0 ? "t0" : id === t1 ? "t1" : id));
+						const journalAfterClose = label((await db.row(file))?.content ?? "");
+						// Another session's write lands on the same store and it closes: a held transcript is sent now.
+						const other = SessionManager.create(db.dir.path(), db.dir.join("sessions"), reader, {
+							suppressBreadcrumb: true,
+						});
+						await other.ensureOnDisk();
+						other.appendMessage(userTurn("another session's turn"));
+						await other.flush();
+						await other.close();
+						await settled(reader.drain());
+						const journal = (await db.row(file))?.content ?? "";
+						const seen = {
+							scanned: scan.held(),
+							close,
+							holdsAfterClose,
+							journalAfterClose,
+							untouched: journal === published,
+							hasT0: label(journal).includes("t0"),
+							hasT1: label(journal).includes("t1"),
+						};
+						if (!replaced) {
+							expect({ hasT0: seen.hasT0, hasT1: seen.hasT1 }, JSON.stringify(seen)).toEqual({
+								hasT0: true,
+								hasT1: true,
+							});
+							return;
+						}
+						// B of A's size is the case the close names; for B of another size the close must not resolve.
+						const sameSizeRow = put === "B of A's size";
+						expect(
+							{
+								scanned: seen.scanned,
+								close: sameSizeRow ? seen.close : seen.close !== "resolved",
+								holdsAfterClose: sameSizeRow ? seen.holdsAfterClose : false,
+								journalAfterClose: seen.journalAfterClose,
+								untouched: seen.untouched,
+							},
+							JSON.stringify(seen),
+						).toEqual({
+							scanned: true,
+							close: sameSizeRow
+								? expect.objectContaining({ name: "SessionJournalReplacedError", sessionFile: file })
+								: true,
+							holdsAfterClose: false,
+							journalAfterClose: ["m2"],
+							untouched: true,
+						});
+					} finally {
+						refuse.on = false;
+						if (scan && !letGone) scan.letGo();
+						await settled(manager.close());
+					}
+				},
+				150_000,
 			);
 		}
 	}
