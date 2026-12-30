@@ -266,9 +266,9 @@ const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
  * OpenAI's refusal of content it flags for cybersecurity risk, as text carries it: the `cyber_policy` code in a code
  * position (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or a sentence OpenAI's message carries when a
  * body or event arrives without that code. The bare word anywhere else (a provider name, a model id, a guard's
- * reason) is no refusal.
+ * reason) is no refusal, and only the exact code counts: `cyber_policy-v2` or `cyber_policy.v2` is an unknown code.
  */
-const CYBER_POLICY_CODE_IN_TEXT = /\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b/i;
+const CYBER_POLICY_CODE_IN_TEXT = /\bcode\b["']?\s*[:=]\s*["']?cyber_policy(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}_])/iu;
 /**
  * Whether a text names the `cyber_policy` refusal code in a code position (`code=cyber_policy`,
  * `"code": "cyber_policy"`). An explicit refusal code is the refusal wherever it stands, so the body reader and
@@ -321,7 +321,15 @@ export function retryableServerErrorCode(error: unknown): string | undefined {
  * exact code counts: `server_error-v2` or `server_error.v2` is an unknown code, which hides no refusal.
  */
 const RETRYABLE_SERVER_CODE_IN_TEXT =
-	/\bcode\s*[:=]\s*(?:model_error|server_error|internal_error|unsupported_native_inflight_message)(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}_])/iu;
+	/\bcode\s*[:=]\s*(model_error|server_error|internal_error|unsupported_native_inflight_message)(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}_])/iu;
+
+/**
+ * The retryable server-error code a text names in a code position of its own words (`code=server_error`), as the
+ * text spells it: a code only quoted (`"code=server_error"`) and an unknown code (`server_error-v2`) are none.
+ */
+export function retryableServerCodeInText(text: string): string | undefined {
+	return RETRYABLE_SERVER_CODE_IN_TEXT.exec(withoutQuotedSpans(text))?.[1];
+}
 
 /** Whether a character is part of a word, for the quotation rules below. */
 const WORD_CHARACTER = /[\p{L}\p{N}]/u;

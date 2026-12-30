@@ -1,5 +1,10 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { isCyberPolicyRefusal, namesCyberPolicyCodeInText, namesRetryableServerError } from "./flags";
+import {
+	isCyberPolicyRefusal,
+	namesCyberPolicyCodeInText,
+	namesRetryableServerError,
+	retryableServerCodeInText,
+} from "./flags";
 
 /** A provider HTTP error message whose whole body is one JSON object. */
 export interface HttpErrorBody {
@@ -75,24 +80,44 @@ const MAX_BODY_DEPTH = 32;
 const NESTED_ERROR_KEYS = ["error", "detail", "upstream"] as const;
 
 /**
- * The keys whose string values say what failed, at any depth: the reader reads the refusal in words only there
- * (and in a relayed body that is no JSON, {@link relayedRaw}), since any other string may echo content the
- * request sent.
+ * The keys under which a failed body repeats content instead of saying what failed: a Responses frame's partial
+ * `output` (its text, its tool calls' `arguments`), a Chat Completions chunk's `choices` and `delta`, and a
+ * gateway's copy of the request (`request`, `input`, `messages`, `prompt`, `instructions`, `tools`). That content
+ * is what a model wrote or a user sent, which may quote a refusal code or its words, so the reader reads neither
+ * there.
  */
-const MESSAGE_KEYS: Record<string, true> = { message: true, error: true, detail: true, errors: true };
+const CONTENT_KEYS: Record<string, true> = {
+	output: true,
+	arguments: true,
+	choices: true,
+	delta: true,
+	request: true,
+	input: true,
+	messages: true,
+	prompt: true,
+	instructions: true,
+	tools: true,
+};
 
-/** What an OpenRouter envelope relays in `metadata.raw`, as {@link relayedRaw} reads it. */
+/** How many times the reader decodes a relayed JSON string that holds JSON again (a doubly encoded body). */
+const MAX_RELAY_DECODES = 4;
+
+/** What an OpenRouter envelope relays in `metadata.raw` as JSON, as {@link relayedRaw} reads it. */
 interface RelayedRaw {
-	/** The provider's body, when the text is JSON: an object or an array. */
+	/** The provider's body: an object or an array. */
 	body?: object;
-	/** The provider's own text, when the text is no JSON container: it is read as a message. */
+	/** The provider's text, when the JSON is a string: read decoded, as any other string of the body. */
 	text?: string;
+	/** The JSON string still held JSON after {@link MAX_RELAY_DECODES} decodings, so it was not read to its end. */
+	unread?: true;
 }
 
 /**
- * What an OpenRouter envelope relays as text in `metadata.raw`: the provider's body when the text is JSON, an
- * object or an array alike, else the provider's own words, read as a message. A `raw` that is already an object
- * is walked as any other value of the body.
+ * What an OpenRouter envelope relays as JSON text in `metadata.raw`: the provider's body, an object or an array
+ * alike, or the decoded text of a JSON string (`code\u003dcyber_policy` reads `code=cyber_policy`). A JSON string
+ * that is itself JSON (a doubly encoded body) is decoded again, up to {@link MAX_RELAY_DECODES} times. A `raw` that
+ * is no JSON is read as any other string of the body, and one that is already an object is walked as any other
+ * value.
  */
 function relayedRaw(error: Record<string, unknown>): RelayedRaw | undefined {
 	const raw = isRecord(error.metadata) ? error.metadata.raw : undefined;
@@ -101,16 +126,46 @@ function relayedRaw(error: Record<string, unknown>): RelayedRaw | undefined {
 	try {
 		parsed = JSON.parse(raw);
 	} catch {
-		// A relayed body that is no JSON is what the provider said, as a top-level body that is no JSON is.
-		return { text: raw };
+		return undefined;
 	}
-	if (typeof parsed === "string") return { text: parsed };
+	for (let decodes = 1; typeof parsed === "string"; decodes++) {
+		let inner: unknown;
+		try {
+			inner = JSON.parse(parsed);
+		} catch {
+			return { text: parsed };
+		}
+		if (inner === null || (typeof inner !== "object" && typeof inner !== "string")) return { text: parsed };
+		if (decodes >= MAX_RELAY_DECODES) return { unread: true };
+		parsed = inner;
+	}
 	return parsed !== null && typeof parsed === "object" ? { body: parsed } : undefined;
 }
 
-/** Whether a body or a Responses event reports that the reply completed. */
+/**
+ * Whether a body or a Responses event reports that the reply completed. The root `status` decides when the body
+ * has one; a Responses event, which has none, reports completion by its `response.status`. An `error` or
+ * `response.failed` event fails whatever its `response` says, since that may be a snapshot taken before the
+ * failure.
+ */
 function reportsCompletion(parsed: Record<string, unknown>): boolean {
-	return parsed.status === "completed" || (isRecord(parsed.response) && parsed.response.status === "completed");
+	if (parsed.type === "error" || parsed.type === "response.failed") return false;
+	if (parsed.status !== undefined) return parsed.status === "completed";
+	return isRecord(parsed.response) && parsed.response.status === "completed";
+}
+
+/** Whether an error position holds an error: a `null`, a `false`, a `0` or an empty string there says none. */
+function holdsError(value: unknown): boolean {
+	return typeof value === "string" ? value.trim() !== "" : Boolean(value);
+}
+
+/**
+ * The failures a reply that reports completion still lists in its envelope: its `errors`, and a Responses
+ * event's `response.errors`. Its content (the output, its items, the metadata) is never among them.
+ */
+function completionFailures(root: Record<string, unknown>): unknown[] {
+	const response = isRecord(root.response) ? root.response : undefined;
+	return [root.errors, response?.errors].filter(value => value !== undefined);
 }
 
 /**
@@ -170,9 +225,11 @@ interface BodyFacts {
 	codeInText: boolean;
 	/** The first retryable server-error code a `code` field names, on any object. */
 	serverCode: string | undefined;
+	/** The first retryable server-error code a string names in a code position of its own words. */
+	serverCodeInText: string | undefined;
 	/**
-	 * What the body says: every string under a `message`, `error`, `detail` or `errors` key, at any depth, and the
-	 * text of each relayed body that is no JSON.
+	 * What the body says: every string of it, whatever its key, at any depth, and each relayed JSON string, but the
+	 * content it repeats ({@link CONTENT_KEYS}).
 	 */
 	messages: string[];
 	/** Whether the body nests deeper than {@link MAX_BODY_DEPTH}, so part of it was not read. */
@@ -182,17 +239,18 @@ interface BodyFacts {
 /**
  * The body walked once to {@link MAX_BODY_DEPTH}: the root, every value of every object whatever its key
  * (`errors`, an `error` array, `innererror`, a root `upstream`), every element of every array, and each provider
- * body an OpenRouter envelope relays in `metadata.raw`, a JSON array as well as an object. It reads a refusal or
- * server-error code in the `code` and `type` fields of every object, the refusal code in a code position of every
- * string (`code=cyber_policy`), and keeps as messages, for the words, the strings under the message keys
- * ({@link MESSAGE_KEYS}) and the text of a relayed body that is no JSON. A walk the bound stops is reported
- * unread, never as read in full.
+ * body an OpenRouter envelope relays in `metadata.raw`, a JSON array, an object or a string. Content the body only
+ * repeats ({@link CONTENT_KEYS}: a partial output, a request's copy) is not walked. It reads a refusal or
+ * server-error code in the `code` and `type` fields of every object, a refusal or server-error code in a code
+ * position of every string (`code=cyber_policy`, `code=server_error`), and keeps every string as a message, for
+ * the words. A walk the bound stops is reported unread, never as read in full.
  */
 function bodyFacts(root: unknown): BodyFacts {
 	const facts: BodyFacts = {
 		refusalCode: undefined,
 		codeInText: false,
 		serverCode: undefined,
+		serverCodeInText: undefined,
 		messages: [],
 		unread: false,
 	};
@@ -204,9 +262,11 @@ function bodyFacts(root: unknown): BodyFacts {
 		const value = queue[index];
 		const key = keys[index];
 		if (typeof value === "string") {
-			// The refusal code in a code position is the provider naming it, under whatever key it stands.
+			// Every string is what the provider said, under whatever key it stands: a code in a code position names
+			// that code, and the words are read by the shared classifier.
 			if (!facts.codeInText && namesCyberPolicyCodeInText(value)) facts.codeInText = true;
-			if (key !== undefined && Object.hasOwn(MESSAGE_KEYS, key)) facts.messages.push(value);
+			facts.serverCodeInText ??= retryableServerCodeInText(value);
+			facts.messages.push(value);
 			continue;
 		}
 		if (value === null || typeof value !== "object" || seen.has(value)) continue;
@@ -217,7 +277,7 @@ function bodyFacts(root: unknown): BodyFacts {
 		seen.add(value);
 		const children: [string | undefined, unknown][] = Array.isArray(value)
 			? value.map((item): [string | undefined, unknown] => [key, item])
-			: Object.entries(value);
+			: Object.entries(value).filter(([childKey]) => !Object.hasOwn(CONTENT_KEYS, childKey));
 		if (isRecord(value)) {
 			facts.refusalCode ??= refusalCodeOf(value);
 			const code = usableCode(value.code);
@@ -226,7 +286,8 @@ function bodyFacts(root: unknown): BodyFacts {
 			}
 			const relayed = relayedRaw(value);
 			if (relayed?.body !== undefined) children.push([undefined, relayed.body]);
-			if (relayed?.text !== undefined) facts.messages.push(relayed.text);
+			if (relayed?.text !== undefined) children.push([undefined, relayed.text]);
+			if (relayed?.unread) facts.unread = true;
 		}
 		for (const [childKey, child] of children) {
 			queue.push(child);
@@ -258,26 +319,30 @@ function readBody(body: unknown): BodyReading | undefined {
 	const root: Record<string, unknown> = isRecord(parsed) ? parsed : {};
 	const errors = bodyErrors(root);
 	// A bare `error` string names no code, so an error object beside it is the error the body reports.
-	const error = errors.find(isRecord) ?? errors.find(candidate => candidate != null);
-	// A reply that reports completion and carries no error is no failure: the codes and words of its own content
-	// (a search result's metadata, an MCP call item's error) describe that content, not the reply.
-	if (reportsCompletion(root) && error == null) return { failure: undefined, unread: false };
-	const facts = bodyFacts(parsed);
+	const error = errors.find(isRecord) ?? errors.find(holdsError);
+	// A reply that reports completion and carries no error is no failure by its own content: the codes and words
+	// of a search result's metadata or an MCP call item describe that content, not the reply. Only the failures
+	// its envelope still lists are read.
+	const completed = reportsCompletion(root) && error === undefined;
+	const facts = bodyFacts(completed ? completionFailures(root) : parsed);
 	// 1. A refusal code anywhere: a `code` or `type` field on any object, or the code in any string's text.
 	const refusalCode = facts.refusalCode ?? (facts.codeInText ? "cyber_policy" : undefined);
 	// 2. A retryable server-error code anywhere, the provider's verdict on the failure: a wrapper's own code
-	// (`upstream_error`, a gateway's status) beside it is no verdict and leaves it standing.
-	const serverCode = facts.serverCode;
+	// (`upstream_error`, a gateway's status) beside it is no verdict and leaves it standing. A `code` field's code
+	// is reported before one a string names.
+	const serverCode = facts.serverCode ?? facts.serverCodeInText;
 	// 3. The words, where neither names the failure.
 	const refused =
 		refusalCode !== undefined ||
 		(serverCode === undefined && facts.messages.some(message => isCyberPolicyRefusal(message)));
 	// The code the body reports where no verdict stands: the first an error names, wrappers first, else the root's.
-	const namedCode =
+	// A completion names none: its content's codes describe that content.
+	const firstCode =
 		errors.map(candidate => (isRecord(candidate) ? usableCode(candidate.code) : undefined)).find(Boolean) ??
 		usableCode(root.code);
+	const namedCode = completed ? undefined : firstCode;
 	const code = refused ? (refusalCode ?? "cyber_policy") : (serverCode ?? namedCode);
-	const failed = root.status === "failed" || (error !== undefined && error !== null);
+	const failed = root.status === "failed" || error !== undefined;
 	// A refusal code in the part read decides; past the depth bound anything else is unknown.
 	const unread = facts.unread && refusalCode === undefined;
 	if (!failed && !code) return { failure: undefined, unread };
@@ -293,20 +358,23 @@ function readBody(body: unknown): BodyReading | undefined {
  * classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. A code the body names is handed
  * on as the body spells it, so every reader compares it as the shared classifier does, without case.
  *
- * A reply that reports completion (`status: "completed"`, or a Responses event's `response.status`) and carries
- * no error is no failure, whatever codes or words its own content holds. Otherwise one order decides, over the
- * whole body ({@link bodyFacts}): every object and array at any depth, whatever its key, and each body relayed in
- * `metadata.raw`:
+ * A reply that reports completion (its root `status: "completed"`, or a Responses event's `response.status` where
+ * the root has no `status`, in a frame that is no `error` or `response.failed` event) and carries no error (a
+ * `null`, `false`, `0` or empty `error` is none) is no failure by its own content, whatever codes or words that
+ * content holds: only the failures its envelope lists in `errors` are read. Otherwise one order decides, over the
+ * whole body ({@link bodyFacts}): every object, array and string at any depth, whatever its key, but the content
+ * the body only repeats ({@link CONTENT_KEYS}), and each body relayed in `metadata.raw`:
  *
  * 1. a refusal code anywhere is the refusal: a `code` or `type` field (`CYBER_POLICY` is that refusal), or the
- *    code in a code position of any string (`code=cyber_policy`). The provider named it;
+ *    exact code in a code position of any string (`code=cyber_policy`, not `cyber_policy-v2`). The provider
+ *    named it;
  * 2. otherwise a retryable server-error code anywhere ({@link namesRetryableServerError}) is that server error,
- *    whatever a diagnostic says, and whatever other code a wrapper puts beside it;
- * 3. otherwise the words decide: a message (a string under a `message`, `error`, `detail` or `errors` key, a
- *    bare `error` string included, or a relayed body that is no JSON) that says the refusal in its own words is
- *    the refusal. A gateway's HTTP status in `code` (a string or a number), `bad_request`, `upstream_error` and
- *    an unknown code hide nothing. The shared classifier decides what a message says: a phrase a longer
- *    diagnostic only quotes reports another failure about the refusal, not the refusal itself.
+ *    in a `code` field or in a code position of any string's own words (`code=server_error`), whatever a
+ *    diagnostic says, and whatever other code a wrapper puts beside it;
+ * 3. otherwise the words decide: any string that says the refusal in its own words is the refusal. A gateway's
+ *    HTTP status in `code` (a string or a number), `bad_request`, `upstream_error` and an unknown code hide
+ *    nothing. The shared classifier decides what a string says: a phrase a longer diagnostic only quotes reports
+ *    another failure about the refusal, not the refusal itself.
  *
  * Where none of these names the failure, the code is the first an error names ({@link bodyErrors}), wrappers
  * first, else the root's. An error's `type` is no machine code, so a `type` that is not the refusal leaves the

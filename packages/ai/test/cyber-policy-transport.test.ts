@@ -853,6 +853,87 @@ describe("the wire and a refusal anywhere in the body", () => {
 			{ error: { code: "upstream_error", message: "Upstream failed.", reason: "Upstream timed out." } },
 			3,
 		],
+		[
+			"a completion whose errors list names the refusal",
+			{ status: "completed", error: null, errors: [[{ code: "cyber_policy" }]] },
+			1,
+		],
+		["a relayed JSON string with an escaped equals sign", relayed(String.raw`"code\u003dcyber_policy"`), 1],
+		[
+			"a server error whose diagnostic names cyber_policy-v2",
+			{ error: { code: "server_error", message: "x (code=cyber_policy-v2)" } },
+			3,
+		],
+		[
+			"the refusal's words beside a diagnostic that names a server error",
+			{ error: { message: SENTENCE }, diagnostics: [{ message: "Temporary failure (code=server_error)." }] },
+			3,
+		],
+		[
+			"the refusal's words beside a diagnostic that only quotes a server error (control)",
+			{ error: { message: SENTENCE }, diagnostics: [{ message: 'Saw "code=server_error" earlier.' }] },
+			1,
+		],
+		["a capitalised Message that says the refusal", { Message: SENTENCE }, 1],
+		[
+			"a reason that says the refusal",
+			{ error: { code: "upstream_error", message: "Upstream failed.", reason: SENTENCE } },
+			1,
+		],
+		["a capitalised Message with no refusal (control)", { Message: "Upstream timed out." }, 3],
+		[
+			"a server error beside a copy of the request that names the refusal code",
+			{
+				error: { code: "server_error", message: "Upstream unavailable." },
+				request: { input: "Explain code=cyber_policy" },
+			},
+			3,
+		],
+		[
+			"a gateway code beside a copy of the request that says the refusal",
+			{
+				error: { code: "upstream_error", message: "Upstream failed." },
+				messages: [{ role: "user", content: SENTENCE }],
+			},
+			3,
+		],
+		[
+			"a refusal code beside a copy of the request (control)",
+			{ error: { code: "cyber_policy", message: "Request rejected." }, request: { input: "Explain the code" } },
+			1,
+		],
+		[
+			"a server error beside a completions chunk that names the refusal code",
+			{
+				choices: [{ index: 0, delta: { content: "if (code=cyber_policy) {" } }],
+				error: { code: "server_error", message: "Upstream error." },
+			},
+			3,
+		],
+		[
+			"a failed reply whose partial tool call's arguments name the refusal code",
+			{
+				status: "failed",
+				error: { code: "server_error", message: "Upstream error." },
+				output: [{ type: "function_call", name: "edit", call_id: "call_1", arguments: '{"code":"cyber_policy"}' }],
+			},
+			3,
+		],
+		[
+			"a failed root with a refusal code beside a completed response snapshot",
+			{ status: "failed", code: "cyber_policy", response: { status: "completed" } },
+			1,
+		],
+		[
+			"a refusal relayed as JSON encoded twice",
+			relayed(JSON.stringify(JSON.stringify({ error: { code: "cyber_policy", message: "Request rejected." } }))),
+			1,
+		],
+		[
+			"a server error relayed as JSON encoded twice (control)",
+			relayed(JSON.stringify(JSON.stringify({ error: { code: "server_error", message: "x" } }))),
+			3,
+		],
 	])("sends a 500 that carries %s %i time(s)", async (_label, body, expected) => {
 		expect(await sends(body)).toBe(expected);
 	});

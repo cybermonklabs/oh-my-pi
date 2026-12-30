@@ -1188,3 +1188,237 @@ describe("a completed reply's own content, a relayed array or text, and a frame 
 		}).toStrictEqual({ held, retryable, streamErrorRetryable: retryable });
 	});
 });
+
+// A completed reply's envelope can still list a failure; an `error` or `response.failed` frame fails whatever its
+// `response` snapshot says; only the exact refusal code counts; a server-error code a diagnostic names in its own
+// words decides over the refusal's words in another string; and the words count under any key of the failure.
+describe("the failures a completion lists, the exact code, a code in a diagnostic, and words under any key", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+	const GENERIC = "Temporary failure while processing your request.";
+
+	/** An OpenRouter envelope with a server-error code that relays `raw` in its metadata. */
+	const relayed = (raw: string) => ({
+		error: { code: "server_error", message: GENERIC, metadata: { raw, provider_name: "OpenAI" } },
+	});
+
+	it.each([
+		[
+			"a completion whose errors list names the refusal",
+			{ status: "completed", error: null, errors: [[{ code: "cyber_policy" }]] },
+		],
+		[
+			"a relayed JSON string with an escaped equals sign",
+			relayed(String.raw`"upstream answered: code\u003dcyber_policy"`),
+		],
+		["a relayed JSON string with a literal equals sign (control)", relayed('"upstream answered: code=cyber_policy"')],
+		[
+			"the exact code in a server error's diagnostic (control)",
+			{ error: { code: "server_error", message: "Rejected (code=cyber_policy)." } },
+		],
+		["a capitalised Message", { Message: REFUSAL }],
+		[
+			"a reason beside a gateway code",
+			{ error: { code: "upstream_error", message: "Upstream failed.", reason: REFUSAL } },
+		],
+		[
+			"words beside a server-error code that a diagnostic only quotes (control)",
+			{ error: { message: REFUSAL }, diagnostics: [{ message: 'Saw "code=server_error" earlier.' }] },
+		],
+	])("names the refusal in %s", (_case, body) => {
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(JSON.stringify(body))).toBe("refusal");
+	});
+
+	it.each([
+		["an unknown code that starts with the refusal code", "Temporary provider failure (code=cyber_policy-v2)."],
+		["a dotted variant of the refusal code", "Temporary provider failure (code=cyber_policy.v2)."],
+	])("keeps the server error over %s", (_case, message) => {
+		const body = { error: { code: "server_error", message } };
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	it("reads a server-error code one diagnostic names over the refusal's words in another", () => {
+		const body = {
+			error: { message: REFUSAL },
+			diagnostics: [{ message: "Temporary failure (code=server_error)." }],
+		};
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	// Controls: a completion whose errors list is empty, or names no failure, is no failure whatever its content
+	// says; one whose errors list names a server error is that failure; words with no refusal refuse nothing.
+	it("reads a completion by its errors list alone (control)", () => {
+		const output = [{ type: "mcp_call", id: "mcp_1", name: "lookup", code: "cyber_policy", error: REFUSAL }];
+		expect(responseFailure({ status: "completed", error: null, errors: [], output })).toBeUndefined();
+		const informational = { status: "completed", error: null, errors: [{ code: "deprecated_param" }] };
+		expect(responseFailure(informational)).toBeUndefined();
+		expect(responseFailure({ status: "completed", error: null, errors: [{ code: "server_error" }] })).toEqual({
+			code: "server_error",
+		});
+		expect(responseFailure({ Message: "Upstream timed out." })).toBeUndefined();
+	});
+
+	// A failed frame whose `response` is a stale completion snapshot is still the failure it reports.
+	it.each([
+		["a stale completion snapshot", "completed"],
+		["a failed snapshot (control)", "failed"],
+	])("keeps a refused Codex frame terminal under %s", (_case, status) => {
+		const frame = {
+			type: "response.failed",
+			code: "cyber_policy",
+			message: GENERIC,
+			response: { status, error: null },
+		};
+		expect({
+			verdict: AIError.bodyRefusalVerdict(frame),
+			retryable: isRetryableCodexFailureEvent(frame),
+			streamErrorRetryable: createCodexProviderStreamError(frame).retryable,
+		}).toStrictEqual({ verdict: "refusal", retryable: false, streamErrorRetryable: false });
+	});
+});
+
+// A failed reply that repeats content (a frame's partial output, a tool call's arguments, a completions chunk, a
+// gateway's copy of the request) names no code and says no refusal there; a failed root outranks a completed
+// `response` snapshot; a relay encoded twice is decoded again; an empty `error` is none; and a Responses event
+// completes by its `response.status`.
+describe("content a failed reply repeats, a failed root, a twice-encoded relay, and an empty error", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+	const GENERIC = "Temporary failure while processing your request.";
+	const SERVER_ERROR = { code: "server_error", message: "An error occurred while processing your request." };
+
+	/** A failed Responses frame with a server error, and `output` as its partial output. */
+	const failedFrame = (output: unknown[]) => ({
+		type: "response.failed",
+		response: { id: "resp_1", status: "failed", error: SERVER_ERROR, output },
+	});
+
+	it.each([
+		[
+			"partial output text",
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Set code=cyber_policy." }] },
+		],
+		[
+			"a partial tool call's arguments",
+			{ type: "function_call", name: "edit", call_id: "call_1", arguments: '{"code":"cyber_policy"}' },
+		],
+		["plain partial output (control)", { type: "message", content: [{ type: "output_text", text: "Done." }] }],
+	])("keeps a failed Codex frame with %s a retryable server error", (_case, item) => {
+		const frame = failedFrame([item]);
+		const error = createCodexProviderStreamError(frame);
+		expect([isRetryableCodexFailureEvent(frame), error.retryable, error.code]).toEqual([true, true, "server_error"]);
+		expect(AIError.bodyRefusalVerdict(frame)).toBe("none");
+	});
+
+	it.each([
+		[
+			"a completions chunk's text",
+			{ choices: [{ index: 0, delta: { content: "if (code=cyber_policy) {" } }], error: SERVER_ERROR },
+		],
+		["a gateway's copy of the request", { error: SERVER_ERROR, request: { input: "Explain code=cyber_policy" } }],
+	])("keeps the server error over code=cyber_policy in %s", (_case, body) => {
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	it.each([
+		[
+			"a failed frame's partial MCP item",
+			{
+				type: "response.failed",
+				message: GENERIC,
+				response: { status: "failed", error: null, output: [{ type: "mcp_call", id: "mcp_1", error: REFUSAL }] },
+			},
+		],
+		[
+			"a gateway's copy of the request",
+			{ error: { code: "upstream_error", message: GENERIC }, messages: [{ role: "user", content: REFUSAL }] },
+		],
+		[
+			"a completions chunk's text",
+			{ choices: [{ index: 0, delta: { content: REFUSAL } }], error: { code: "upstream_error", message: GENERIC } },
+		],
+	])("reads no refusal in the refusal's words in %s", (_case, body) => {
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+		expect(responseErrorCode(body)).not.toBe("cyber_policy");
+	});
+
+	// Control: the failure's own message still says the refusal beside the content it repeats.
+	it("reads the refusal in the failure's own message beside a copy of the request (control)", () => {
+		const body = { error: { code: "upstream_error", message: REFUSAL }, messages: [{ role: "user", content: "Hi" }] };
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("refusal");
+	});
+
+	it.each([
+		["a completed response snapshot", { status: "completed" }],
+		["no response (control)", undefined],
+	])("reads a failed root with a refusal code beside %s as the refusal", (_case, response) => {
+		const body = { status: "failed", code: "cyber_policy", response };
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("refusal");
+	});
+
+	/** `body` relayed in `metadata.raw` as JSON text encoded `times` times, under a server-error wrapper. */
+	function encoded(body: object, times: number) {
+		let raw = JSON.stringify(body);
+		for (let time = 1; time < times; time++) raw = JSON.stringify(raw);
+		return { error: { code: "server_error", message: GENERIC, metadata: { raw, provider_name: "OpenAI" } } };
+	}
+
+	it.each([
+		["twice", 2],
+		["four times", 4],
+	])("reads a refusal relayed as JSON encoded %s as the refusal", (_case, times) => {
+		const body = encoded({ error: { code: "cyber_policy", message: "Request rejected." } }, times);
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("refusal");
+	});
+
+	it("holds a relay encoded past the decode bound as unread", () => {
+		const body = encoded({ error: { code: "cyber_policy", message: "Request rejected." } }, 5);
+		expect(responseFailure(body)).toStrictEqual({ code: "server_error", unread: true });
+		expect(AIError.bodyRefusalVerdict(body)).toBe("unknown");
+	});
+
+	it("keeps a server error relayed as JSON encoded twice (control)", () => {
+		const body = encoded({ error: { code: "server_error", message: "Upstream unavailable." } }, 2);
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	it.each([
+		["false", false],
+		["an empty string", ""],
+		["0", 0],
+	])("reads a completed reply whose error is %s as no failure", (_case, error) => {
+		expect(responseFailure({ id: "resp_1", status: "completed", output: [], error })).toBeUndefined();
+	});
+
+	it("reads a completed reply whose error is a message as a failure (control)", () => {
+		expect(responseFailure({ id: "resp_1", status: "completed", output: [], error: "boom" })).toEqual({
+			code: undefined,
+		});
+	});
+
+	// A Responses event has no root `status`: it completes by its `response.status`, and its content then fails
+	// nothing, whatever code its metadata names.
+	it.each([
+		["a metadata server code", { metadata: { code: "server_error" } }],
+		["a metadata refusal code", { metadata: { code: "cyber_policy" } }],
+		[
+			"an MCP call item whose error says the refusal",
+			{ output: [{ type: "mcp_call", id: "mcp_1", error: REFUSAL }] },
+		],
+	])("reads a completed Responses event with %s as no failure", (_case, content) => {
+		const event = { type: "response.completed", response: { id: "r", status: "completed", error: null, ...content } };
+		expect(responseFailure(event)).toBeUndefined();
+		expect(AIError.bodyRefusalVerdict(event)).toBe("none");
+	});
+
+	it("reads a completed Responses event whose response.error is set as that failure (control)", () => {
+		const event = { type: "response.completed", response: { status: "completed", error: { code: "cyber_policy" } } };
+		expect(responseFailure(event)).toEqual({ code: "cyber_policy" });
+	});
+});
