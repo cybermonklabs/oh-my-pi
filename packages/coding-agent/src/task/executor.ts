@@ -169,13 +169,7 @@ import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
-import {
-	type FinalMessageReminders,
-	MAX_YIELD_TOOL_ERRORS,
-	remindUntilYield,
-	supersedesYield,
-	toolResultText,
-} from "./yield-driver";
+import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -3209,11 +3203,9 @@ function endsRun(err: unknown): boolean {
  * remind the agent to `yield` ({@link remindUntilYield}), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
- * come back as a real report. Without a `yield` tool (`structured: false`) the
- * final message is the result: a run that went idle without one is asked for it
- * up to two times ({@link remindUntilYield}), with its tools (a rate-limited turn
- * the session's retry removed lands exactly there, with no error left to read),
- * and a budget stop prompts one tool-less wrap-up turn.
+ * come back as a real report. Without a `yield` tool (`structured: false`) an
+ * idle turn already ended on the final message, so only a budget stop prompts
+ * again: one tool-less wrap-up turn.
  */
 async function driveSessionToResult(
 	session: AgentSession,
@@ -3360,15 +3352,10 @@ async function driveSessionToResult(
 			}
 		});
 
-		// One per drive: the barrier below enters the ladder again after every settled job.
-		const finalMessage: FinalMessageReminders | undefined = structured
-			? undefined
-			: { given: () => monitor.lastReportTurnText() !== undefined, sent: 0 };
 		const runYieldLadder = (): Promise<void> =>
 			remindUntilYield({
 				session,
 				structured,
-				finalMessage,
 				yielded: () => monitor.yieldCalled(),
 				stopped: () => abortSignal.aborted || session.isDisposed,
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
