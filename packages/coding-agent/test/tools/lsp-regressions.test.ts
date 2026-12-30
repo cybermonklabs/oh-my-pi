@@ -2006,6 +2006,42 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
 	}, 30_000);
 
+	it("puts the content back when the write's budget ends a Biome format, and writes nothing after it returns", async () => {
+		const target = path.join(cwd, "target.ts");
+		const command = biomeStandIn(
+			"biome-format-hang",
+			`require("node:fs").writeFileSync(process.argv[process.argv.length - 1], "export const val");
+setInterval(() => {}, 1_000);
+`,
+		);
+		// The runner's own bound outlasts the write's 5 s budget and the 4.5 s the write then waits for the formatter,
+		// so only the budget's abort can end this run before the later write below.
+		useServers({
+			biome: {
+				...FAKE_TS,
+				command: "biome",
+				resolvedCommand: command,
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 12_000 }),
+			},
+		});
+		const content = "export const value = 1;\n";
+		const started = Date.now();
+
+		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+		);
+
+		expect(result.finalContent).toBe(content);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+		const later = "export const later = 2;\n";
+		fs.writeFileSync(target, later);
+		// Real time: the bound that would end an unaborted run is the 12 s timer of a real child process, and a write
+		// the format makes after its run ends can land only before that bound plus its own write-back.
+		await Bun.sleep(Math.max(0, started + 13_000 - Date.now()));
+		expect(fs.readFileSync(target, "utf8")).toBe(later);
+	}, 40_000);
+
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {
 		const servers: Record<string, ServerConfig> = {};

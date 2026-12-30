@@ -275,8 +275,11 @@ export interface Hover {
  * Can be implemented using LSP protocol or CLI tools.
  */
 export interface LinterClient {
-	/** Format file content. Returns formatted content. */
-	format(filePath: string, content: string): Promise<string>;
+	/**
+	 * Format file content. Returns formatted content. An abort of `signal` ends the run and rejects without writing
+	 * the file: the caller that aborted owns the file's content from then on, and puts it back once this settles.
+	 */
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
 	/**
 	 * Get diagnostics for a file. Content should already be written to disk. `budgetMs` is how long the caller waits

@@ -347,6 +347,28 @@ child.unref();
 		expect(fs.readFileSync(target, "utf8")).toBe(content);
 	}, 40_000);
 
+	test("an aborted format ends Biome's tree and rejects without writing the file again", async () => {
+		const target = path.join(dir, "example.ts");
+		const partial = "export const val";
+		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome(
+			"biome-aborted-format",
+			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
+		);
+		const controller = new AbortController();
+		const formatting = client(command).format(target, "export const value = 1;\n", controller.signal);
+		const child = await waitForPid(childPidFile);
+		const wrapper = await waitForPid(wrapperPidFile);
+		expect(await waitUntil(() => fs.readFileSync(target, "utf8") === partial, 5_000)).toBe(true);
+
+		controller.abort();
+		const outcome = await settleWithin(formatting, 15_000);
+
+		expect(outcome.status).toBe("rejected");
+		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
+		// The caller that aborted owns the file now: a write-back here could land after that caller moved on.
+		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+	}, 40_000);
+
 	test("the exit of the process that runs the lint ends Biome's tree", async () => {
 		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-exit", HANG);
 		const host = path.join(dir, "exit-mid-lint.ts");

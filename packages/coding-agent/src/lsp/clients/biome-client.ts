@@ -28,10 +28,10 @@ const SEVERITIES: Record<string, DiagnosticSeverity> = { error: 1, warning: 2, i
 
 /**
  * Wall-clock bound of one linter run when its caller grants no longer budget ({@link LinterCliLimits.budgetMs}), so
- * that a caller whose signal never fires (`format`) is still bounded. It is the longest budget a caller gives a
- * post-write lint with default settings: the floor of the deferred writethrough fetch (`writethrough.ts`), above its
- * 22 s per-server pipeline (12 s wait + 10 s grace, `diagnostics.ts`). A legitimate lint of one file in a large
- * monorepo took 11 to 16 s on a loaded machine.
+ * that a caller without a signal, or whose signal never fires, is still bounded. It is the longest budget a caller
+ * gives a post-write lint with default settings: the floor of the deferred writethrough fetch (`writethrough.ts`),
+ * above its 22 s per-server pipeline (12 s wait + 10 s grace, `diagnostics.ts`). A legitimate lint of one file in a
+ * large monorepo took 11 to 16 s on a loaded machine.
  */
 export const LINTER_CLI_TIMEOUT_MS = 25_000;
 
@@ -233,15 +233,18 @@ export class BiomeClient implements LinterClient {
 		this.#limits = limits;
 	}
 
-	async format(filePath: string, content: string): Promise<string> {
+	async format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
+		signal?.throwIfAborted();
 		// Keep the standalone LinterClient contract: callers supply the content to
 		// format, regardless of what is currently on disk.
 		await Bun.write(filePath, content);
+		// An abort ends the run and rejects here once its process tree has ended, and writes nothing: the caller that
+		// aborted may have stopped waiting, and a later write of `content` would revert whatever was written since.
 		const result = await runLinterCli(
 			this.#config.resolvedCommand ?? "biome",
 			["format", "--write", filePath],
 			this.#cwd,
-			undefined,
+			signal,
 			this.#limits,
 		);
 		if (result.exitCode === 0) return await Bun.file(filePath).text();
