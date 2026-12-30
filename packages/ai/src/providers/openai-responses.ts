@@ -2143,14 +2143,15 @@ export function buildParams(
 		}
 	}
 
-	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, options)) {
+	const reasoningOptions = appendOnly ? appendOnlyReasoningOptions(model, options) : options;
+	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, reasoningOptions)) {
 		delete params.tool_choice;
 	}
 
 	const reasoningPolicy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
-		reasoning: options?.reasoning,
-		disableReasoning: options?.disableReasoning,
+		reasoning: reasoningOptions?.reasoning,
+		disableReasoning: reasoningOptions?.disableReasoning,
 		toolChoice: params.tool_choice,
 		strictResponsesPairing: options?.strictResponsesPairing,
 		includeEncryptedReasoning: options?.includeEncryptedReasoning,
@@ -2158,18 +2159,18 @@ export function buildParams(
 		omitReasoningEffort: options?.omitReasoningEffort,
 	});
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
-		reasoningSummary: resolveReasoningSummaryOption(model, options),
-		forceReasoningOff: options?.forceReasoningOff,
+		reasoningSummary: resolveReasoningSummaryOption(model, reasoningOptions),
+		forceReasoningOff: reasoningOptions?.forceReasoningOff,
 		mapEffort: effort => mapResponsesEffort(model, effort as NonNullable<OpenAIResponsesOptions["reasoning"]>),
 	});
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
 	// independent wire fields.
-	if (model.reasoningMode && !options?.forceReasoningOff) {
+	if (model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	applyResponsesStableEffort(model, params, messages, reasoningOptions, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2181,8 +2182,8 @@ export function buildParams(
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;
-	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
-		const effort = options.reasoning ?? "medium";
+	if (reasoningOptions?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
+		const effort = reasoningOptions.reasoning ?? "medium";
 		const juice = getJuiceValue(effort);
 		messages.push({
 			role: "developer",
@@ -2245,6 +2246,22 @@ function applyResponsesStableEffort(
 		...reasoning,
 		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
 	};
+}
+
+/**
+ * Reasoning options of a model that reads its input append-only ({@link isAppendOnlyModel}). Its prefix
+ * binds the request-level `reasoning`, so turning reasoning off (`disableReasoning`, `forceReasoningOff`)
+ * runs at the model's lowest supported effort instead: no `none` effort and no Juice instruction. The
+ * stable-effort plan then sends that change like any other effort change.
+ */
+function appendOnlyReasoningOptions(
+	model: Model<"openai-responses">,
+	options: OpenAIResponsesOptions | undefined,
+): OpenAIResponsesOptions | undefined {
+	if (!options?.disableReasoning && !options?.forceReasoningOff) return options;
+	const lowest = minimumSupportedEffort(model);
+	if (lowest === undefined) return options;
+	return { ...options, reasoning: lowest, disableReasoning: false, forceReasoningOff: false };
 }
 
 /** The model's lowest effort on the wire when the caller asked to minimize it (`minimizeEffort`). */

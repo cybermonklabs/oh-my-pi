@@ -458,6 +458,45 @@ describe("openai-responses configuration_update", () => {
 		expectUpdate(bodies[3], "low");
 	});
 
+	/** The same model with its reasoning bound to the prompt prefix: it reads its input append-only. */
+	const appendOnlyModel = {
+		...model,
+		thinking: { ...model.thinking!, prefixBinding: true },
+	} as Model<"openai-responses">;
+
+	it.each(["disableReasoning", "forceReasoningOff"] as const)(
+		"runs Off at the lowest effort through configuration_update on an append-only model (%s)",
+		async off => {
+			expect(appendOnlyModel.compat.requiresReasoningOffJuiceInstruction).toBe(true);
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				options: { reasoning?: "high"; disableReasoning?: boolean; forceReasoningOff?: boolean },
+			) =>
+				streamOpenAIResponses(
+					appendOnlyModel,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "append-only-off-session", ...options },
+				).result();
+			const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
+			const firstResponse = await run([firstUser], { reasoning: "high" });
+			await run(
+				[firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }],
+				off === "disableReasoning" ? { disableReasoning: true } : { forceReasoningOff: true },
+			);
+			expect(bodies).toHaveLength(2);
+			expect(bodies[0]!.reasoning).toEqual({ effort: "high", summary: "auto" });
+			expect(bodies[1]!.reasoning).toEqual(bodies[0]!.reasoning);
+			expectUpdate(bodies[1]!, "low");
+			expect(JSON.stringify(bodies[1])).not.toMatch(/"effort":"none"|Juice:/);
+		},
+	);
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],
