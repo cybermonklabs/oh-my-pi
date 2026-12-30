@@ -73,6 +73,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
 import { appendRetryAfterHint, getHeadersFromError } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
@@ -3218,12 +3219,14 @@ export class SessionMaintenance {
 			// provider transport already retried spent its retry budget, as in the
 			// blocking pass (#21885), so a transient cause does not keep it either.
 			// Native failures arrive wrapped in NativeCompactionError. Endpoint and
-			// handoff failures arrive unwrapped.
+			// handoff failures arrive unwrapped. A `cyber_policy` refusal ends only the
+			// request it answers: a later compaction tries the method again.
 			if (
 				method !== "soft" &&
 				model &&
 				key &&
 				!controller.signal.aborted &&
+				!AIError.isCyberPolicyRefusal(error) &&
 				(error instanceof HandoffTimeoutError ||
 					(error instanceof NativeCompactionError && error.transportRetried) ||
 					!AIError.retriable(
@@ -4568,6 +4571,10 @@ export class SessionMaintenance {
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
 		const providerRequiresCompaction =
 			assistantMessage.stopReason === "error" && assistantMessage.errorRequiresCompaction === true;
+		// OpenAI's refusal can read as an overflow as well. A compaction would send the refused content again.
+		if (assistantMessage.stopReason === "error" && AIError.isCyberPolicyRefusal(assistantMessage)) {
+			return COMPACTION_CHECK_NONE;
+		}
 		// A signed-content 400 fails the same way however short the request gets (#15377).
 		if (!providerRequiresCompaction && AIError.isSignedContentRejection(this.#model?.api, assistantMessage)) {
 			return COMPACTION_CHECK_NONE;
@@ -5383,7 +5390,10 @@ export class SessionMaintenance {
 						onAttempt(message);
 					};
 
+		const walk = new RefusalWalk();
+		let refusal: unknown;
 		for (const candidate of candidates) {
+			if (walk.skips(candidate)) continue;
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -5422,10 +5432,15 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				const refused = walk.note(candidate, error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
-				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				if (AIError.is(id, AIError.Flag.AuthFailed) && !refused) continue;
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
+					continue;
+				}
+				if (refused) {
+					refusal ??= error;
 					continue;
 				}
 				throw error;
@@ -5433,6 +5448,7 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		if (refusal) throw refusal;
 		throw this.#buildCompactionAuthError();
 	}
 
@@ -8187,8 +8203,10 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
+				const walk = new RefusalWalk();
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
+					if (walk.skips(candidate)) continue;
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
@@ -8255,6 +8273,11 @@ export class SessionMaintenance {
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
 								throw error;
+							}
+							// Whatever else its text says: a gateway can relay the refusal as a 5xx.
+							if (walk.note(candidate, error)) {
+								lastError = error;
+								break;
 							}
 
 							const message = error instanceof Error ? error.message : String(error);
