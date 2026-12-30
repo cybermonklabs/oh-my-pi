@@ -101,6 +101,13 @@ export type SessionStateField = keyof SessionMirrorState;
 export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
 
 /**
+ * State as a worker's publisher sends it: without `effectiveExtensionRoots` when the session's roots are main's
+ * own, which main's mirror reads from its own provider instead (see {@link SessionOpened.extensionRoots}).
+ */
+export type PublishedSessionState = Omit<SessionMirrorState, "effectiveExtensionRoots"> &
+	Partial<Pick<SessionMirrorState, "effectiveExtensionRoots">>;
+
+/**
  * Change to a mirrored message list. `seq` orders the deltas one session sends: a replacing delta can reach main
  * ahead of earlier ones (it rides the call that publishes the session's path), and main drops any delta older
  * than one it applied.
@@ -260,8 +267,15 @@ export interface SessionOpened {
 	readonly agentId: string | undefined;
 	/** The worker's publisher, imported on main as a `SessionHostClient`. */
 	readonly host: object;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
+	/**
+	 * Main's own provider of the session's extension roots: the function main passed at placement, sent back,
+	 * so it decodes to main's original. Null when the roots are the worker session's own default, which the
+	 * worker then publishes in `state`. A worker that read main's provider to publish its value would wait on
+	 * main, through a synchronous call, for as long as main's loop is busy.
+	 */
+	readonly extensionRoots: (() => EffectiveExtensionRoots) | null;
 	/** Main registry the session's registry mirrors; null when the worker built its own. */
 	readonly modelRegistry: ModelRegistry | null;
 	/** Main async job manager the session registers jobs with; null when it has none or a worker-local one. */

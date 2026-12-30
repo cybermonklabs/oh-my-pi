@@ -82,6 +82,7 @@ import type {
 	AnthropicSlowModeHookOptions,
 	AnthropicSlowModeLane,
 } from "../../session/anthropic-slow-mode";
+import type { AuthInputOp } from "../../session/auth-thread-protocol";
 import type { UsageLimitState } from "../../session/usage-limit";
 import { type RemoteObject, RpcClosedError } from "../rpc";
 import type {
@@ -284,14 +285,34 @@ class RemoteCredentials implements CredentialsApi {
 	}
 }
 
+/**
+ * How main's client sends the key overrides it owns: queued as one acknowledged revision instead of one notify
+ * each, so a worker's lookup on another port can never land between a models.yml reload's `clearConfig()` and the
+ * keys it restores (`../../session/auth-thread-protocol`). A worker's client has none: main alone writes overrides.
+ */
+export interface AuthInputBatcher {
+	/** Queue one override operation; it leaves with this microtask's batch. */
+	queue(op: AuthInputOp): void;
+	/** Resolves once every queued operation was applied, or `undefined` when nothing waits. */
+	settled(): Promise<void> | undefined;
+}
+
 /** Keys namespace of a worker `AuthStorage`; `source` and `keyless` read {@link RemoteAuthAvailability}. */
 class RemoteKeys implements KeysApi {
 	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
+	readonly #batcher: AuthInputBatcher | undefined;
 
-	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
+	constructor(remote: AuthRemote, availability: RemoteAuthAvailability, batcher?: AuthInputBatcher) {
 		this.#remote = remote;
 		this.#availability = availability;
+		this.#batcher = batcher;
+	}
+
+	/** The queued overrides reach the owner before `work` runs, so no lookup resolves from a half-applied map. */
+	#afterInputs<T>(work: () => Promise<T>): Promise<T> {
+		const pending = this.#batcher?.settled();
+		return pending ? pending.then(work) : work();
 	}
 
 	/** Drop the cached auth availability; the next read refetches it from main. */
@@ -300,20 +321,20 @@ class RemoteKeys implements KeysApi {
 	}
 
 	get(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
-		return this.#remote.call("keys.get", provider, sessionId, options);
+		return this.#afterInputs(() => this.#remote.call("keys.get", provider, sessionId, options));
 	}
 	prefetchUsage(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<void> {
-		return this.#remote.call("keys.prefetchUsage", provider, sessionId, options);
+		return this.#afterInputs(() => this.#remote.call("keys.prefetchUsage", provider, sessionId, options));
 	}
 	getWithCredential(
 		provider: string,
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
-		return this.#remote.call("keys.getWithCredential", provider, sessionId, options);
+		return this.#afterInputs(() => this.#remote.call("keys.getWithCredential", provider, sessionId, options));
 	}
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
-		return this.#remote.call("keys.peek", provider, options);
+		return this.#afterInputs(() => this.#remote.call("keys.peek", provider, options));
 	}
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
 		return this.#availability.source(provider, options?.env ?? "dedicated");
@@ -326,23 +347,28 @@ class RemoteKeys implements KeysApi {
 	}
 	setRuntime(provider: string, apiKey: string): void {
 		this.invalidate();
-		this.#remote.notify("keys.setRuntime", provider, apiKey);
+		if (this.#batcher) this.#batcher.queue({ kind: "keys.setRuntime", args: [provider, apiKey] });
+		else this.#remote.notify("keys.setRuntime", provider, apiKey);
 	}
 	removeRuntime(provider: string): void {
 		this.invalidate();
-		this.#remote.notify("keys.removeRuntime", provider);
+		if (this.#batcher) this.#batcher.queue({ kind: "keys.removeRuntime", args: [provider] });
+		else this.#remote.notify("keys.removeRuntime", provider);
 	}
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
 		this.invalidate();
-		this.#remote.notify("keys.setConfig", provider, apiKeyConfig, options);
+		if (this.#batcher) this.#batcher.queue({ kind: "keys.setConfig", args: [provider, apiKeyConfig, options] });
+		else this.#remote.notify("keys.setConfig", provider, apiKeyConfig, options);
 	}
 	removeConfig(provider: string): void {
 		this.invalidate();
-		this.#remote.notify("keys.removeConfig", provider);
+		if (this.#batcher) this.#batcher.queue({ kind: "keys.removeConfig", args: [provider] });
+		else this.#remote.notify("keys.removeConfig", provider);
 	}
 	clearConfig(): void {
 		this.invalidate();
-		this.#remote.notify("keys.clearConfig");
+		if (this.#batcher) this.#batcher.queue({ kind: "keys.clearConfig" });
+		else this.#remote.notify("keys.clearConfig");
 	}
 	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
 		this.#remote.notify("keys.setResolver", resolver);
@@ -648,11 +674,11 @@ export class RemoteAuthStorageBackend implements AuthStorageBackend {
 	readonly blocks: BlocksApi;
 	readonly #remote: AuthRemote;
 
-	constructor(remote: AuthRemote) {
+	constructor(remote: AuthRemote, batcher?: AuthInputBatcher) {
 		this.#remote = remote;
 		const availability = new RemoteAuthAvailability(remote);
 		this.credentials = new RemoteCredentials(remote);
-		this.keys = new RemoteKeys(remote, availability);
+		this.keys = new RemoteKeys(remote, availability, batcher);
 		this.oauth = new RemoteOAuth(remote, availability);
 		this.sessions = new RemoteSessions(remote, availability);
 		this.usage = new RemoteUsage(remote, availability);

@@ -395,10 +395,16 @@ function armHardExitWatchdog(): void {
  * the logger otherwise flushes on, which would drop the last batch on every
  * signal and fatal exit. The watchdog is armed before that flush, which writes
  * to a file descriptor that can itself block, and the record it writes names
- * the bound, so a process the kernel ends here says so in its log.
+ * the bound, so a process the kernel ends here says so in its log. The exit
+ * reports ({@link registerExitReport}) run before both, for the same reason.
  */
 export function exitProcess(code: number): never {
 	armHardExitWatchdog();
+	for (const report of [...exitReports]) {
+		try {
+			report();
+		} catch {}
+	}
 	logger.debug("Hard exit; kernel watchdog armed", { code, deadlineSeconds: HARD_EXIT_DEADLINE_SECONDS });
 	logger.flush();
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
@@ -415,6 +421,18 @@ export function exitProcess(code: number): never {
 		process.kill(process.pid, "SIGKILL");
 	} catch {}
 	throw new Error(`exitProcess(${code}) failed to terminate the process`);
+}
+
+const exitReports = new Set<() => void>();
+
+/**
+ * Run `report` synchronously when the process exits through {@link exitProcess}: the signal and fatal exits, which
+ * skip the `exit` event, also at their cleanup deadline. A report says what a teardown that is still running leaves
+ * undone; it writes with `fs.writeSync`, since nothing asynchronous runs after it. The call it returns removes it.
+ */
+export function registerExitReport(report: () => void): () => void {
+	exitReports.add(report);
+	return () => exitReports.delete(report);
 }
 let cleanupPromise: Promise<void> | undefined;
 // Published before starting exit callbacks or scheduling the handoff from a running manual pass.

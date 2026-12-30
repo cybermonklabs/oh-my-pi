@@ -53,6 +53,15 @@ export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | 
 }
 
 /**
+ * Every custom OAuth provider registered in this realm. A thread that opens the credential store after an extension
+ * registered its provider reads them here, and registers them there as well (each hook stays a call back to the
+ * realm that owns it).
+ */
+export function listCustomOAuthProviders(): readonly OAuthProviderInterface[] {
+	return [...customOAuthProviders.values()];
+}
+
+/**
  * Why `provider` is paused by its auth rules (`disabled "<reason>"`), or
  * undefined when it may be reached. An extension that registers its own OAuth
  * login under the paused id takes the id back: that is the end user's choice.

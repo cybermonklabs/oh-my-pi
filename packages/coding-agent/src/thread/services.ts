@@ -8,6 +8,7 @@
  * remote implementations as that thread's globals. The full list lives in
  * `./services/index.ts`; the pool and the worker entry install it in order.
  */
+import type { SessionStorage } from "../session/session-storage";
 import type { ThreadId } from "./identity";
 import type { MainThreadLink, WorkerThreadLink } from "./protocol";
 
@@ -23,6 +24,12 @@ export interface WorkerPeer {
 	 * took (a session's ownership lease) reads as held until this settles.
 	 */
 	readonly ended?: Promise<void>;
+	/**
+	 * The store this worker opens its sessions on, as main reaches it: main's client of the session storage thread
+	 * when the worker booted with a link to that thread (its default store is then a client of the same thread).
+	 * Unset: the worker keeps its transcripts in its own file default.
+	 */
+	readonly transcriptStorage?: SessionStorage;
 }
 
 /** One bridged concern; every hook is optional. */

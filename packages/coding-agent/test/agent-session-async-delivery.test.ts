@@ -22,7 +22,7 @@ import type { DaemonCompletionNotification } from "@oh-my-pi/pi-coding-agent/lau
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { buildAsyncResultBlock } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, RESULT_LEFT_OUT_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
 	buildAsyncResultBatchMessage,
@@ -41,7 +41,7 @@ import { type OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 function observeAsyncResultEnqueue(session: AgentSession): Promise<void> {
 	const queued = Promise.withResolvers<void>();
@@ -1430,6 +1430,359 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(manager.isJobResultConsumed("sub-job")).toBe(true);
 		expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("QUEUED RESULT"))).toBe(true);
 	});
+
+	/** A session owned by `SubAgent`, over a manager of its own, with no job running. */
+	async function subAgentSession(): Promise<{ manager: AsyncJobManager; mock: MockModel }> {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "SubAgent",
+			asyncJobManager: manager,
+		});
+		return { manager, mock };
+	}
+
+	/** The content of every custom entry the session writes to its transcript from now on. */
+	function customEntryTexts(manager: SessionManager): () => string[] {
+		const texts: string[] = [];
+		const append = manager.appendCustomMessageEntry.bind(manager);
+		vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(
+			(...args: Parameters<SessionManager["appendCustomMessageEntry"]>) => {
+				texts.push(JSON.stringify(args[1]));
+				return append(...args);
+			},
+		);
+		return () => texts;
+	}
+
+	/** How many delivery failures the warning log names as the yield queue's clear. */
+	function clearedDeliveries(warn: { mock: { calls: unknown[][] } }): number {
+		return warn.mock.calls.filter(([, details]) =>
+			JSON.stringify(details)?.includes("Yield queue entry cleared before dispatch"),
+		).length;
+	}
+
+	// A cross-model review's probe: a subagent's completed result queued for its owner reaches the owner whether
+	// the session settles or is disposed. Before the fix the dispose row failed: the disposal's clear rejected it.
+	for (const dispose of [false, true]) {
+		it(`keeps a queued subagent result for its owner when the session ${dispose ? "is disposed" : "settles"}`, async () => {
+			const { manager, mock } = await subAgentSession();
+			const written = customEntryTexts(session.sessionManager);
+			const resultQueued = observeAsyncResultEnqueue(session);
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				const marker = "REVIEW-QUEUED-SUBAGENT-RESULT";
+				manager.register("task", "subagent", async () => marker, { id: "review-task", ownerId: "SubAgent" });
+				await resultQueued;
+				expect(session.yieldQueue.has("async-result")).toBe(true);
+				if (dispose) await session.dispose();
+				else await session.settleAsyncWork();
+				const modelSaw = mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker));
+				const kept = written().some(text => text.includes(marker));
+				expect({ reached: modelSaw || kept, cleared: clearedDeliveries(warn) }).toEqual({
+					reached: true,
+					cleared: 0,
+				});
+				// A disposed session runs no turn: the result is in the transcript or it is nowhere.
+				if (dispose) expect(kept).toBe(true);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
+
+	it("keeps a subagent result that completes after the dispose began", async () => {
+		const { manager } = await subAgentSession();
+		const written = customEntryTexts(session.sessionManager);
+		const marker = "RESULT-AFTER-BEGIN-DISPOSE";
+		const gate = Promise.withResolvers<void>();
+		manager.register(
+			"task",
+			"subagent",
+			async () => {
+				await gate.promise;
+				return marker;
+			},
+			{ id: "late-task", ownerId: "SubAgent" },
+		);
+		// The sink stays registered until the teardown ends the owned jobs: a result finishing in between is
+		// handed to a session that is already disposing.
+		session.beginDispose();
+		gate.resolve();
+		await manager.waitForOwnerJobs("SubAgent", { excludeSuppressed: true });
+		await manager.drainDeliveries({ filter: { ownerId: "SubAgent" } });
+		await session.dispose();
+		expect(written().some(text => text.includes(marker))).toBe(true);
+	});
+
+	it("tells the user when a disposal cannot write a completed result to the transcript", async () => {
+		const { manager } = await subAgentSession();
+		const notices: Array<{ level: string; message: string; source?: string }> = [];
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event);
+		});
+		// The new session's transition holds in its flush of the session it leaves: from its start until it
+		// publishes, the agent subscription is paused, so a record has no transcript to go to.
+		const flushing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const flush = session.sessionManager.flush.bind(session.sessionManager);
+		vi.spyOn(session.sessionManager, "flush").mockImplementation(async () => {
+			flushing.resolve();
+			await release.promise;
+			return flush();
+		});
+		const gate = Promise.withResolvers<void>();
+		manager.register(
+			"task",
+			"subagent",
+			async () => {
+				await gate.promise;
+				return "RESULT-DURING-TRANSITION";
+			},
+			{ id: "transition-task", ownerId: "SubAgent" },
+		);
+		const transition = session.newSession().catch(() => false);
+		await flushing.promise;
+		const resultQueued = observeAsyncResultEnqueue(session);
+		gate.resolve();
+		await resultQueued;
+		// The precondition: the result is still queued, owed to no turn yet.
+		expect(session.yieldQueue.has("async-result")).toBe(true);
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const disposed = session.dispose();
+			release.resolve();
+			await disposed;
+			await transition;
+			const told = notices.filter(
+				notice =>
+					notice.source === RESULT_LEFT_OUT_NOTICE_SOURCE &&
+					notice.level === "warning" &&
+					notice.message.includes("transition-task"),
+			);
+			const logged = warn.mock.calls.filter(([, details]) =>
+				JSON.stringify(details)?.includes("transition-task"),
+			).length;
+			expect({ told: told.length, logged: logged > 0 }).toEqual({ told: 1, logged: true });
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	// Cross-model review probes (JG): a completed result still being formatted (a result over the inline limit waits
+	// for its artifact) when the session is disposed. The dispose waits for it up to its bound (10 s), and at the bound
+	// keeps it without the artifact: its preview and a note naming the artifact it could not finish go into the
+	// transcript, its job is logged with the cause, and the user is told, all before the dispose returns. Before the
+	// fix the two held rows failed (neither kept nor told). The first row is the wait's own: a dispose that does not
+	// wait fails it, since the allocation ends 2 s after it starts.
+	const DEADLINE_CASES = [
+		{ hold: "within", title: "finishes formatting within the dispose's wait" },
+		{ hold: "allocation", title: "is still allocating its artifact at the dispose's bound" },
+		{ hold: "write", title: "is still writing its artifact at the dispose's bound" },
+	] as const;
+	for (const { hold, title } of DEADLINE_CASES) {
+		it(`keeps a completed subagent result that ${title}`, async () => {
+			const { manager } = await subAgentSession();
+			const written = customEntryTexts(session.sessionManager);
+			const marker = "RESULT-ARTIFACT-AT-DEADLINE";
+			const jobId = "artifact-deadline-task";
+			const notices: Array<{ level: string; message: string; source?: string }> = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(event);
+			});
+			await using temp = await TempDir.create("@artifact-deadline-");
+			const heldPath = temp.join("held-artifact.md");
+			const formatting = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const allocate = session.sessionManager.allocateArtifactPath.bind(session.sessionManager);
+			const artifact = vi
+				.spyOn(session.sessionManager, "allocateArtifactPath")
+				.mockImplementation(async (...args) => {
+					if (hold === "write") return { path: heldPath, id: "held-artifact" };
+					formatting.resolve();
+					await (hold === "within" ? Bun.sleep(2_000) : release.promise);
+					return allocate(...args);
+				});
+			const write = Bun.write;
+			const writes =
+				hold === "write"
+					? vi.spyOn(Bun, "write").mockImplementation((async (destination: unknown, ...rest: unknown[]) => {
+							if (typeof destination === "string" && destination.startsWith(heldPath)) {
+								formatting.resolve();
+								await release.promise;
+							}
+							return (write as (...args: unknown[]) => Promise<number>)(destination, ...rest);
+						}) as typeof Bun.write)
+					: undefined;
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				manager.register("task", "subagent", async () => marker + "x".repeat(128_000), {
+					id: jobId,
+					ownerId: "SubAgent",
+				});
+				await formatting.promise;
+				await session.dispose();
+				const keptAtExit = written().filter(text => text.includes(marker));
+				const noted = keptAtExit.filter(text => text.includes("[Full output not saved: the session closed before"));
+				const toldAtExit = notices.filter(
+					notice =>
+						notice.source === RESULT_LEFT_OUT_NOTICE_SOURCE &&
+						notice.level === "warning" &&
+						notice.message.includes(jobId),
+				).length;
+				const loggedAtExit = warn.mock.calls
+					.filter(([message]) => String(message).includes("kept without its artifact at the dispose deadline"))
+					.map(([, details]) => details as { jobId?: string; cause?: string; artifactPath?: string });
+				// The format step ends after the dispose returned: it adds nothing to what the dispose kept.
+				release.resolve();
+				await manager.drainDeliveries({ filter: { ownerId: "SubAgent" } });
+				const late = hold !== "within";
+				expect({
+					keptAtExit: keptAtExit.length,
+					noted: noted.length,
+					namesHeldPath: noted.some(text => text.includes(heldPath)),
+					toldAtExit,
+					logged: loggedAtExit.map(details => ({
+						jobId: details.jobId,
+						withCause: typeof details.cause === "string" && details.cause.length > 0,
+						artifactPath: details.artifactPath,
+					})),
+					keptInTheEnd: written().filter(text => text.includes(marker)).length,
+				}).toEqual({
+					keptAtExit: 1,
+					noted: late ? 1 : 0,
+					namesHeldPath: hold === "write",
+					toldAtExit: late ? 1 : 0,
+					logged: late ? [{ jobId, withCause: true, artifactPath: hold === "write" ? heldPath : undefined }] : [],
+					keptInTheEnd: 1,
+				});
+			} finally {
+				release.resolve();
+				artifact.mockRestore();
+				writes?.mockRestore();
+				warn.mockRestore();
+			}
+		}, 40_000);
+	}
+
+	// A cross-model review's probe (KN): a signal ends the process through postmortem, whose 10 s cleanup deadline
+	// covers the whole teardown, so the dispose's own 10 s wait for a format step outlasts it and the process exited
+	// with the result in no transcript. A dispose for a process that is ending keeps the result at once.
+	it("keeps a completed subagent result still formatting at once when the dispose is for a process that is ending", async () => {
+		const { manager } = await subAgentSession();
+		const written = customEntryTexts(session.sessionManager);
+		const marker = "RESULT-AT-PROCESS-END";
+		const jobId = "process-end-task";
+		const formatting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const allocate = session.sessionManager.allocateArtifactPath.bind(session.sessionManager);
+		const artifact = vi.spyOn(session.sessionManager, "allocateArtifactPath").mockImplementation(async (...args) => {
+			formatting.resolve();
+			await release.promise;
+			return allocate(...args);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			manager.register("task", "subagent", async () => marker + "x".repeat(128_000), {
+				id: jobId,
+				ownerId: "SubAgent",
+			});
+			await formatting.promise;
+			const started = performance.now();
+			await session.dispose({ reason: postmortem.Reason.SIGTERM });
+			const elapsedMs = performance.now() - started;
+			const kept = written().filter(text => text.includes(marker));
+			const logged = warn.mock.calls
+				.filter(([message]) => String(message).includes("kept without its artifact as the process was ending"))
+				.map(([, details]) => JSON.stringify(details)?.includes(`"jobId":"${jobId}"`) ?? false);
+			release.resolve();
+			await manager.drainDeliveries({ filter: { ownerId: "SubAgent" } });
+			expect({
+				waited: elapsedMs >= 5_000,
+				kept: kept.length,
+				noted: kept.filter(text => text.includes("[Full output not saved: the session closed before")).length,
+				logged,
+				keptInTheEnd: written().filter(text => text.includes(marker)).length,
+			}).toEqual({ waited: false, kept: 1, noted: 1, logged: [true], keptInTheEnd: 1 });
+		} finally {
+			release.resolve();
+			artifact.mockRestore();
+			warn.mockRestore();
+		}
+	}, 40_000);
+
+	// A cross-model review's probe (KN): a completed job's wake turn waits in its preparation for the extensions the
+	// startup deferred, a wait no abort ends, when the session is disposed. Before the fix the wake ended on the
+	// disposed session in a discard: the result reached no transcript, and nobody was told.
+	it("keeps a completed job result in the stored transcript when the session is disposed while its wake waits for the deferred extensions", async () => {
+		await using temp = await TempDir.create("@dispose-deferred-wake-");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		const store = SessionManager.create(temp.path(), temp.join("sessions"));
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				convertToLlm,
+				streamFn: mock.stream,
+			}),
+			sessionManager: store,
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		const loaded = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const marker = "RESULT-OF-A-DEFERRED-WAKE";
+		try {
+			await session.prompt("a turn that stores the session");
+			await store.flush();
+			const file = store.getSessionFile();
+			if (!file) throw new Error("the session has no file after its first turn");
+			session.setDeferredExtensionLoader(async () => {
+				loaded.resolve();
+				await release.promise;
+			});
+			const receipts = vi.spyOn(session.yieldQueue, "enqueueWithReceipt");
+			manager.register("task", "worker", async () => marker, { id: "deferred-wake-task", ownerId: "Main" });
+			await loaded.promise;
+			const receipt = receipts.mock.results[0]?.value as Promise<void> | undefined;
+			if (!receipt) throw new Error("no delivery receipt entered the deferred wake");
+			const settled = receipt.then(
+				() => "delivered",
+				(error: unknown) => `discarded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			await session.dispose();
+			const stored = (await Bun.file(file).text()).includes(marker);
+			release.resolve();
+			expect({ stored, receipt: await settled }).toEqual({ stored: true, receipt: "delivered" });
+		} finally {
+			release.resolve();
+			await manager.dispose({ timeoutMs: 3_000 });
+		}
+	}, 30_000);
 
 	it("settles a session with no agent id while another owner's job runs", async () => {
 		// A session constructed without an `agentId` registers no delivery sink

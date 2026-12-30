@@ -282,11 +282,36 @@ export function getProjectDir(): string {
 	return projectDir;
 }
 
+/** Called with the new directory each time {@link setProjectDir} moves the process; see {@link onProjectDirChange}. */
+const projectDirListeners = new Set<(dir: string) => void>();
+
+/**
+ * Call `listener` with the new project directory every time {@link setProjectDir} moves the process, synchronously,
+ * before `setProjectDir` returns: a realm that keeps its own copy (the auth thread, which runs `!command` keys there)
+ * hears of each move in the order main made them, before anything main does next. Returns the unsubscribe.
+ */
+export function onProjectDirChange(listener: (dir: string) => void): () => void {
+	projectDirListeners.add(listener);
+	return () => {
+		projectDirListeners.delete(listener);
+	};
+}
+
 /** Set the project directory. */
 export function setProjectDir(dir: string): void {
 	const resolved = standardizeProjectPath(path.resolve(dir));
 	process.chdir(resolved);
 	projectDir = resolved;
+	for (const listener of projectDirListeners) listener(resolved);
+}
+
+/**
+ * Record `dir` as this realm's project directory without moving the process: a worker thread's `process.chdir`
+ * moves main's working directory too (one process has one), so a worker that only reads the project directory
+ * (`getProjectDir`) adopts main's instead of setting it.
+ */
+export function adoptProjectDir(dir: string): void {
+	projectDir = standardizeProjectPath(path.resolve(dir));
 }
 
 /** Reset the cached project directory (test seam). */

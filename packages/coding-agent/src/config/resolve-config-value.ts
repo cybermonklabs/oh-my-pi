@@ -27,6 +27,33 @@ function commandKey(valueConfig: string): string {
 	return valueConfig.slice(1).trim();
 }
 
+/**
+ * Where a `!command` key for a credential actually runs. With the auth thread, the key cascade runs the command on
+ * that thread, so main's caches below are not the ones a lookup reads: an invalidation here has to reach the thread
+ * too, and the backoff a failed command left is the thread's. `../session/auth-thread-host` installs this for main;
+ * with the store on main's own thread nothing is installed and nothing changes.
+ */
+export interface CommandConfigMirror {
+	/** Drop one command-backed value on the thread that runs it. */
+	invalidate(valueConfig: string): void;
+	/** Drop every command-backed value on the thread that runs them. */
+	invalidateAll(): void;
+	/** The backoff that thread holds for a failed command-backed value. */
+	retryAfterMs(valueConfig: string): Promise<number | undefined>;
+}
+
+let configCommandMirror: CommandConfigMirror | undefined;
+
+/** Install (or with `undefined` remove) the mirror of the command cache; see {@link CommandConfigMirror}. */
+export function setCommandConfigMirror(mirror: CommandConfigMirror | undefined): void {
+	configCommandMirror = mirror;
+}
+
+/** The installed mirror of the command cache, or undefined when the commands run on this thread. */
+export function commandConfigMirror(): CommandConfigMirror | undefined {
+	return configCommandMirror;
+}
+
 /** Invalidate one command-backed value, including its failure backoff and pending cache generation. */
 export function invalidateCommandConfig(valueConfig: string | undefined): void {
 	if (!isCommandConfigValue(valueConfig)) return;
@@ -35,6 +62,7 @@ export function invalidateCommandConfig(valueConfig: string | undefined): void {
 	commandFailureRetryAt.delete(command);
 	commandInFlight.delete(command);
 	commandGeneration.set(command, (commandGeneration.get(command) ?? 0) + 1);
+	configCommandMirror?.invalidate(valueConfig);
 }
 
 /** Invalidate every command-backed value without cancelling shared in-flight processes. */
@@ -49,6 +77,7 @@ export function invalidateAllCommandConfigs(): void {
 	commandResultCache.clear();
 	commandFailureRetryAt.clear();
 	commandInFlight.clear();
+	configCommandMirror?.invalidateAll();
 }
 
 /** Milliseconds until a failed command-backed value runs again; undefined when it is not backing off. */

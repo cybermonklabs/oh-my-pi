@@ -30,6 +30,9 @@ import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
+import { connectAuthClient, setWorkerAuthClient } from "../session/auth-thread-client";
+import { RemoteSessionStorage } from "../session/remote-session-storage";
+import { setDefaultSessionStorage } from "../session/session-storage";
 import { installWorkerRefusalHandling } from "../session/transition-refusal";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "./protocol";
@@ -72,6 +75,32 @@ let started = false;
 
 function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
+	// Main's store lives on the session storage thread: this realm's default is a client of it over the worker's own
+	// link, before any service can open a session. A sync call that meets the thread dead or past its deadline
+	// reports it to main, which ends the process (R-death); the call itself fails.
+	if (init.storage && init.storageCapabilities) {
+		setDefaultSessionStorage(
+			new RemoteSessionStorage(init.storage, init.storageCapabilities, {
+				// Every entry this worker's sessions make is owned by the storage thread before it counts as made.
+				spool: true,
+				onSyncFailure: error => {
+					port.postMessage({ type: "session-storage-fatal", reason: error.message });
+					return error;
+				},
+			}),
+		);
+	}
+	// The process's credential store lives on the auth thread: this worker builds its own client of it now, so the
+	// first key lookup of its first turn waits for the auth thread alone. A sync call that meets the thread dead or
+	// past its deadline reports it to main, which ends the process; the call itself fails.
+	if (init.auth) {
+		setWorkerAuthClient(
+			connectAuthClient(init.auth, error => {
+				port.postMessage({ type: "auth-thread-fatal", reason: error.message });
+				return error;
+			}),
+		);
+	}
 	const link: WorkerThreadLink = new RpcLink(
 		{
 			send: frame => port.postMessage(frame),

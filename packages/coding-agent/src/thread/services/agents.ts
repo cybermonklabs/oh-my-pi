@@ -48,7 +48,7 @@ import {
 } from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import { FileSessionStorage } from "../../session/session-storage";
+import { FileSessionStorage, type SessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
@@ -181,6 +181,11 @@ export class MainSessionBridge {
 		return this.#peer.threadId;
 	}
 
+	/** The storage the transcripts of this worker's agents are in, as main reaches it (see {@link workerRegistration}). */
+	get transcriptStorage(): SessionStorage {
+		return this.#peer.transcriptStorage ?? workerFileStorage;
+	}
+
 	/** Mirror of the open session `key` homed on this worker. */
 	session(key: string): RemoteAgentSession | undefined {
 		return this.#open.get(key)?.session;
@@ -198,6 +203,7 @@ export class MainSessionBridge {
 			agentId: opened.agentId,
 			host: opened.host,
 			state: opened.state,
+			extensionRoots: opened.extensionRoots,
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
@@ -380,26 +386,27 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 }
 
 /**
- * A worker agent's transcript is always a file: a worker run is given no
- * session storage (integrations.ts drops it) and any other storage stays on
- * main (subagent-worker.ts). No storage instance crosses the RPC, so main
- * records file storage for every ref a worker registers or reuses; a kill of
- * that agent then writes its tombstone as file storage does, whatever main's
- * own default is.
+ * Where a worker agent's transcript is: in the store the worker opens every session on. A worker run is given no
+ * session storage (integrations.ts drops it); the worker's default store is a client of main's session storage
+ * thread when it booted with a link there (subagent-worker-entry.ts), and its own file default otherwise; and the
+ * pool places a run on a worker only when the run's store is that one (subagent-worker.ts). No storage instance
+ * crosses the RPC, so main records the worker's store as it reaches it ({@link WorkerPeer.transcriptStorage}, else
+ * file storage) for every ref the worker registers or reuses: a kill of that agent then writes its tombstone as the
+ * transcript's storage does, whatever main's own default is.
  */
-const workerTranscriptStorage = new FileSessionStorage();
+const workerFileStorage = new FileSessionStorage();
 
-/** The registration a worker asked for, naming the storage its transcript is in. */
-export function workerRegistration(input: RegisterInput): RegisterInput {
-	return { ...input, storage: workerTranscriptStorage };
+/** The registration a worker asked for, naming `storage`, the store its transcript is in. */
+export function workerRegistration(input: RegisterInput, storage: SessionStorage): RegisterInput {
+	return { ...input, storage };
 }
 
 /** Main's side of the worker registry proxy; exported for tests. */
 export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, AgentRegistryProtocol> {
 	return {
-		register: (registry, input) => registry.register(workerRegistration(input)),
+		register: (registry, input) => registry.register(workerRegistration(input, bridge.transcriptStorage)),
 		registerIfAvailable: (registry, input, expected) =>
-			registry.registerIfAvailable(workerRegistration(input), expected),
+			registry.registerIfAvailable(workerRegistration(input, bridge.transcriptStorage), expected),
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
@@ -429,15 +436,15 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
-		// A worker's transcripts are files: main reads its roster calls through
-		// the storage it records for every ref a worker registers.
+		// Main reads the worker's roster calls through the storage its agents' transcripts are in: the one it records
+		// for every ref the worker registers.
 		rosterEnsure: (registry, sessionFileHint, verifyDirectories) =>
-			ensurePersistedRoster(registry, sessionFileHint, workerTranscriptStorage, verifyDirectories),
+			ensurePersistedRoster(registry, sessionFileHint, bridge.transcriptStorage, verifyDirectories),
 		rosterLookupMark: registry => rosterLookupMark(registry),
 		rosterLookupWait: (registry, scope, mark, waitMs) =>
-			rosterLookupWait(registry, { ...scope, storage: workerTranscriptStorage }, mark, waitMs),
+			rosterLookupWait(registry, { ...scope, storage: bridge.transcriptStorage }, mark, waitMs),
 		rosterSettledRevision: (registry, rootSessionFile, verifyDirectories) =>
-			settledRosterRevision(registry, rootSessionFile, verifyDirectories ? workerTranscriptStorage : undefined),
+			settledRosterRevision(registry, rootSessionFile, verifyDirectories ? bridge.transcriptStorage : undefined),
 		rosterRestorePending: (registry, rootSessionFile, id) => rosterRestorePending(registry, rootSessionFile, id),
 		rosterWriterChanged: (registry, before, after) => noteRemoteWriterChange(registry, before, after),
 	};
