@@ -44,9 +44,13 @@ import {
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
@@ -124,10 +128,12 @@ const ASSUMED_PROMPT_CACHE_TTL_SECONDS = 300;
 const KEEPALIVE_REFRESH_LEAD_MS = 60_000;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
-/** Minimum remaining cache lifetime for a warming decision to act. */
+/** Least cache lifetime a scheduled refresh leaves, and the most a warming decision needs left to act. */
 const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 /** Status reason while a bridge compaction holds the entry. */
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
+/** Stop reason when the entry has too little lifetime left for a refresh to reach it. */
+const EXPIRY_MARGIN_REASON = "cache expiry safety margin reached";
 
 /**
  * Prompt size from which a streaming wait may be bridged with compaction:
@@ -220,6 +226,18 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
 	if (message.model === model.id) return true;
 	const fallback = message.content.find(block => block.type === "fallback");
 	return fallback?.type === "fallback" && fallback.from.model === model.id;
+}
+
+/**
+ * The transport fetch a refresh goes out through, with `check` as the last step before every HTTP attempt, after any
+ * `PI_REQ_DEBUG` request dump: retries, provider resends, and an attempt whose credential lookup or signing ran after
+ * `onPayload`. The provider builds its own transport fetch without that check and takes a built one as it is. A
+ * caller's fetch that is already built gets the check added to its own transport, so it still runs after that
+ * transport's dump.
+ */
+function checkedTransportFetch(model: Model<Api>, options: SimpleStreamOptions, check: () => void): FetchImpl {
+	const deltaTunnel = options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined;
+	return transportFetch(model, options.fetch, check, deltaTunnel);
 }
 
 /**
@@ -393,6 +411,11 @@ interface ActiveRun extends CacheWarmRequest {
 	entry: TrackedCacheEntry;
 	/** The request can be refreshed without changing its cache key ({@link isReplayable}). */
 	replayable: boolean;
+	/**
+	 * The refresh goes out through hooks that check the entry's expiry again as it is sent, so a decision may act
+	 * on a short-lived entry with less than the full expiry margin left.
+	 */
+	sendChecked: boolean;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -689,6 +712,14 @@ export class CacheWarmer {
 			this.#stop("cache lifetime too short to refresh");
 			return dispatched;
 		}
+		// The warmer checks the entry's expiry again as the refresh goes out: in `onPayload`, once the provider slot is
+		// acquired, and in its transport fetch before every HTTP attempt. An auth gateway (`transport: "pi-native"`)
+		// builds and sends the request on its own host, and an extension's provider stream or custom API need call
+		// neither.
+		const sendChecked =
+			request.model.transport !== "pi-native" &&
+			!getProviderHooks(request.model.provider)?.stream &&
+			!getCustomApi(request.model.api);
 		this.#run = {
 			...request,
 			change,
@@ -702,6 +733,7 @@ export class CacheWarmer {
 			nextWarmAt: 0,
 			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
+			sendChecked,
 			spent: 0,
 			decisions: 0,
 			bridgeFailed: false,
@@ -786,6 +818,33 @@ export class CacheWarmer {
 	/** When the run's entry expires: its lifetime from the latest touch, or later while a keepalive holds it. */
 	#expiresAt(run: ActiveRun): number {
 		return Math.max(run.entry.touchedAt + promptCacheTtlMs(run.model, run.tier), keptAliveUntil(run.entry) ?? 0);
+	}
+
+	/**
+	 * Whether the run's entry, expiring at `expiresAt`, has less lifetime left than a warming action needs: the expiry
+	 * margin, or, where the refresh is checked again as it is sent, half of what the schedule leaves when that is less,
+	 * so a short-lived entry whose timer fires late is still refreshed.
+	 */
+	#pastExpiryFloor(run: ActiveRun, expiresAt: number): boolean {
+		const lifetime = expiresAt - run.entry.touchedAt;
+		const floor = run.sendChecked
+			? Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (lifetime - run.delayMs) / 2)
+			: CACHE_WARMING_EXPIRY_MARGIN_MS;
+		return Date.now() > expiresAt - floor;
+	}
+
+	/**
+	 * The check a refresh runs as it goes out, past any wait for a provider slot: in its `onPayload`, in its
+	 * `beforeDispatch` once the slot is acquired, and in its transport fetch before every HTTP attempt, retries,
+	 * provider resends and an attempt whose credential lookup ran after `onPayload` included. An entry that reached
+	 * its expiry floor meanwhile is not refreshed, and the throw keeps the request unsent.
+	 */
+	#refuseLateSend(run: ActiveRun): () => void {
+		return () => {
+			if (this.#run !== run || !this.#pastExpiryFloor(run, this.#expiresAt(run))) return;
+			this.#stop(EXPIRY_MARGIN_REASON);
+			run.controller.signal.throwIfAborted();
+		};
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
@@ -1051,12 +1110,21 @@ export class CacheWarmer {
 	 */
 	async #request(run: ActiveRun, options: SimpleStreamOptions): Promise<AssistantMessage | undefined> {
 		const onPayload = run.options.onPayload;
+		const refuseLateSend = this.#refuseLateSend(run);
 		let stream: CacheWarmStream;
 		try {
 			stream = await this.#deps.stream(run.model, run.context, {
 				...options,
 				signal: run.controller.signal,
+				// Once the provider slot is acquired, and in the transport fetch before every HTTP attempt: a refresh that
+				// waited past its entry's expiry floor is refused there and never sent.
+				beforeDispatch: () => {
+					options.beforeDispatch?.();
+					refuseLateSend();
+				},
+				fetch: checkedTransportFetch(run.model, options, refuseLateSend),
 				onPayload: (payload, model, signal) => {
+					refuseLateSend();
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
 				},
@@ -1141,8 +1209,7 @@ export class CacheWarmer {
 		if (this.#run !== run) return false;
 		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
-		if (!reason && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
-			reason = "cache expiry safety margin reached";
+		if (!reason && this.#pastExpiryFloor(run, this.#expiresAt(run))) reason = EXPIRY_MARGIN_REASON;
 		if (!reason) return true;
 		this.#stop(reason);
 		return false;
