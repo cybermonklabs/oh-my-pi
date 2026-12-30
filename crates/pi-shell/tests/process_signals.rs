@@ -42,6 +42,72 @@ macro_rules! dir_bound {
 	};
 }
 
+/// `/bin/sh` code that reads the process `$p` as
+/// [`pty_support::wait_blocked`] does, and sets `r` to the reading and `q`
+/// to whether each thread in it is in a state among `letters`. On Linux `r`
+/// holds one word `TID:STATE:RUN` for each thread of `$p`, read with
+/// builtins: its state letter from `/proc/$p/task/TID/stat`, and how long
+/// it has run, in nanoseconds, from its `schedstat` (empty where the kernel
+/// has none). `wait_blocked`'s `status` file, with its switch counts, is
+/// four times as long, and dash's `read` makes a system call for each byte.
+/// `ps -o stat` gives the first thread's state alone, and obash's first
+/// thread sleeps while its launcher thread still runs. Elsewhere `r` holds
+/// the one word `PID:STATE:`, the first letter of `ps -o stat`. `r` is
+/// empty once `$p` is gone. A thread whose state cannot be read has none,
+/// which is no letter of `letters`.
+macro_rules! read_threads {
+	($letters:literal) => {
+		concat!(
+			"r=; if [ -d /proc/$p/task ]; then for t in /proc/$p/task/*; do l=; n=; { read -r l \
+			 <\"$t/stat\"; read -r n <\"$t/schedstat\"; } 2>/dev/null; l=${l##*) }; r=\"$r \
+			 ${t##*/}:${l%% *}:${n%% *}\"; done; else s=$(ps -o stat= -p $p 2>/dev/null | tr -d \" \
+			 \" | cut -c1); [ -z \"$s\" ] || r=\" $p:$s:\"; fi; q=1; for w in $r; do s=${w#*:}; case \
+			 ${s%%:*} in [",
+			$letters,
+			"]) ;; *) q=;; esac; done"
+		)
+	};
+}
+
+/// `/bin/sh` code whose status is whether the process `$p` is gone, or two
+/// readings of it in a row ([`read_threads!`]) are the same and find each
+/// thread in a state among `letters`. A thread whose run time did not move
+/// between its two reads did not run between them, and the first reading
+/// ended before the second began, so each thread was in such a state at
+/// one instant ([`pty_support::wait_blocked`]): a launcher that wakes
+/// obash's first thread between the reads of the two is seen. obash's
+/// first thread wakes every 50 ms at most, so the two readings run back to
+/// back, with builtins only.
+macro_rules! each_thread_in {
+	($letters:literal) => {
+		concat!(
+			read_threads!($letters),
+			"; r0=$r; ",
+			read_threads!($letters),
+			"; [ -z \"$r\" ] || { [ -n \"$q\" ] && [ \"$r\" = \"$r0\" ]; }"
+		)
+	};
+}
+
+/// `/bin/sh` code that waits until [`each_thread_in!`] holds.
+macro_rules! until_each_thread_in {
+	($letters:literal) => {
+		concat!("until ", each_thread_in!($letters), "; do sleep 0.01; done")
+	};
+}
+
+/// `/bin/sh` code that sets `c` to the children of the process `$p`: from
+/// each of its threads' `children` file, or where the kernel has none, from
+/// `ps --ppid` (a scan of `/proc` with builtins takes seconds on a busy
+/// machine). Empty without `/proc`.
+macro_rules! children_of {
+	() => {
+		"c=; h=; for f in /proc/$p/task/*/children; do [ -e \"$f\" ] || continue; h=1; l=; { read -r \
+		 l <\"$f\" || [ -n \"$l\" ]; } 2>/dev/null && c=\"$c $l\"; done; [ -n \"$h\" ] || [ ! -d \
+		 /proc/$p ] || for l in $(ps -o pid= --ppid $p 2>/dev/null); do c=\"$c $l\"; done"
+	};
+}
+
 /// A `TRAPNAL` function is the signal's trap (zsh `settrap` with
 /// `ZSIG_FUNC`): a real `SIGUSR1` sent to the shell calls `TRAPUSR1` with
 /// the signal's number, and the shell goes on.
@@ -2588,7 +2654,8 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// once the trap has run for the one before it (`W1`, `W2`: the trap's
 /// lines in `$F`; or once the shell is gone or a zombie, so that a shell
 /// killed at the limit leaves no process holding its output). Each first
-/// stage ends only once the shell sleeps, in `wait` ([`KILLER`]'s test):
+/// stage ends only once the shell sleeps, in `wait` (each of its threads at
+/// one instant, [`until_each_thread_in!`], as for [`KILLER`]):
 /// bash runs the trap in `wait` for a child it reaps there, while one that
 /// ended before `wait` may get its trap only once `wait` returns (bash on
 /// macOS hung on such a row, its stage `echo x`). A foreground
@@ -2603,18 +2670,17 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	const TRAP: &str = "trap 'echo chld; echo >>\"$F\"' CHLD; ";
 	// The shell has gone, or is a zombie its runner has not reaped yet.
 	const GONE: &str =
-		"case $(ps -o stat= -p $PPID 2>/dev/null | tr -d \" \") in Z*|\"\") true;; *) false;; esac";
-	// Until the shell `pid` names sleeps, is a zombie or is gone.
-	let sleeps = |pid: &str| {
-		format!(
-			"until case $(ps -o stat= -p {pid} 2>/dev/null | tr -d \" \") in S*|Z*|\"\") true;; *) \
-			 false;; esac; do sleep 0.01; done"
-		)
-	};
+		concat!("{ p=$PPID; ", read_threads!("Z"), "; [ -z \"$r\" ] || [ -n \"$q\" ]; }");
+	// Until the shell `$p` sleeps (each of its threads at one instant), is a
+	// zombie or is gone.
+	const SLEEPS: &str = until_each_thread_in!("SZ");
 	// A first stage: a program that ends so once the shell sleeps, and a
-	// group (the shell's own fork, whose `$$` is the shell's).
-	let first = |end: &str| format!("/bin/sh -c '{}; {end}'", sleeps("$PPID"));
-	let group = |cmd: &str| format!("{{ {}; {cmd}; }}", sleeps("$$"));
+	// group (bash's own fork, an obash green thread in the shell's process;
+	// its `$$` is the shell's) that waits for one program that looks until
+	// then. A group that launched a program for each look would keep obash's
+	// launcher thread busy with them, and so the shell awake.
+	let first = |end: &str| format!("/bin/sh -c 'p=$PPID; {SLEEPS}; {end}'");
+	let group = |cmd: &str| format!("{{ /bin/sh -c 'p=$1; {SLEEPS}' sh $$; {cmd}; }}");
 	let e0 = first("exit 0");
 	let k = first("kill -KILL $$");
 	let echo = group("echo x");
@@ -4166,11 +4232,31 @@ fn bash_reports_a_subshell_as_the_processes_bash_forks() {
 /// What job `a` of
 /// [`bash_writes_a_waited_jobs_notice_before_it_waits_for_the_next`]
 /// runs (`/bin/sh -c "$KILLER"`): it kills itself with `SIGKILL` once its
-/// parent, the shell, has blocked (its state, `ps -o stat`, starts with
-/// `S`) or is gone. The shell then waits for it already: a plain `wait`
-/// skips a job that ended before it looked.
-const KILLER: &str = "until case $(ps -o stat= -p $PPID 2>/dev/null | tr -d \" \") in S*|\"\") \
-                      true;; *) false;; esac; do sleep 0.01; done; kill -KILL $$";
+/// parent, the shell, has blocked or is gone. The shell then waits for it
+/// already: a plain `wait` skips a job that ended before it looked. Blocked
+/// is each of the shell's threads asleep at one instant
+/// ([`each_thread_in!`]), not the first thread's state alone (`ps -o
+/// stat`): obash's first thread sleeps while its launcher thread still
+/// hands a program over, this job's or a later one's, before the shell has
+/// reached its `wait`. Or else a child of the shell that came after this
+/// job has gone ([`children_of!`]): the shell has waited for a foreground
+/// command since, so it is past this job's launch (its launcher serves one
+/// launch at a time). A poll that launches a program each time it looks
+/// (`while kill -0 $! …; do /bin/sleep 0.01; done`) may leave no instant
+/// where every thread sleeps. A child that is still there (a job, a
+/// pipeline's next stage) proves nothing: the shell may not have blocked
+/// yet.
+const KILLER: &str = concat!(
+	"p=$PPID; ",
+	children_of!(),
+	"; o=\" $c $$ \"; e=; until ",
+	each_thread_in!("S"),
+	" || { ",
+	children_of!(),
+	"; g=; for x in $e; do case \" $c \" in *\" $x \"*) ;; *) g=1;; esac; done; for x in $c; do \
+	 case \"$o$e \" in *\" $x \"*) ;; *) e=\"$e $x\";; esac; done; [ -n \"$g\" ]; }; do sleep \
+	 0.01; done; kill -KILL $$"
+);
 
 /// How long a row of
 /// [`bash_writes_a_waited_jobs_notice_before_it_waits_for_the_next`]
