@@ -687,7 +687,8 @@ fn await_pty_output_drain(
 		if reader_thread.is_finished() {
 			let _ = reader_thread.join();
 		}
-		return !matches!(end, Ok(PumpEnd::Delivered));
+		let _ = end;
+		return false;
 	}
 
 	loop {
@@ -696,7 +697,8 @@ fn await_pty_output_drain(
 			// Unbounded by design (#7421, same as shell.rs `await_drain`).
 			let end = pump_done_rx.recv();
 			let _ = reader_thread.join();
-			return !matches!(end, Ok(PumpEnd::Delivered));
+			let _ = end;
+			return false;
 		}
 
 		match pump_done_rx.recv_timeout(STUCK_SLAVE_IDLE) {
