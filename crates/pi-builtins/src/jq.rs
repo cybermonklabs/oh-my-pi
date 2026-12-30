@@ -2448,4 +2448,66 @@ mod tests {
 		assert_eq!(code, 0);
 		assert_eq!(out, "[\"x\",\"y\"]\n");
 	}
+
+	/// A capture group of an earlier repetition can start before a
+	/// later-numbered group: in `"ab" | match("((a)|(b))+")`, groups 1 and 3
+	/// are the `b` of the last repetition and group 2 is the `a` of the first.
+	/// jaq-std 3.0.3 mapped group offsets to characters with a cursor that only
+	/// moves forward, so it panicked (`regex.rs:108`) and jq ended with
+	/// `jq: internal error`. Each expected output is what the jq builtin of
+	/// upstream v19.9 (b07ddb6c) prints for the same filter and input.
+	#[test]
+	fn match_maps_a_group_that_starts_before_an_earlier_group() {
+		for (filter, input, expected) in [
+			(r#"[match("((a)|(b))+") | .offset]"#, r#""ab""#, "[0]\n"),
+			(r#"[match("((a)|(b))+") | .captures[] | .offset]"#, r#""ab""#, "[1,0,1]\n"),
+			// offsets and lengths in characters, not bytes: `é` is two bytes
+			(
+				r#"[match("((a)|(b))+") | .offset, (.captures[] | .offset, .length)]"#,
+				r#""éab""#,
+				"[1,2,1,1,1,2,1]\n",
+			),
+			(
+				r#"[match("((a)|(b))+"; "g") | [.offset, (.captures[] | .offset)]]"#,
+				r#""é ab ab""#,
+				"[[2,3,2,3],[5,6,5,6]]\n",
+			),
+			// `é` inside the match: a group's offset counts characters, not bytes,
+			// from the match start, also for a group that starts before group 1
+			(
+				r#"[match("(?:(a)|(é)|(b))+") | .offset, (.captures[] | [.offset, .length, .string])]"#,
+				r#""xaébz""#,
+				"[1,[1,1,\"a\"],[2,1,\"é\"],[3,1,\"b\"]]\n",
+			),
+			(
+				r#"[match("((a)|(é)|(b))+") | .offset, (.captures[] | [.offset, .length, .string])]"#,
+				r#""xaébz""#,
+				"[1,[3,1,\"b\"],[1,1,\"a\"],[2,1,\"é\"],[3,1,\"b\"]]\n",
+			),
+			(
+				r#"capture("(?<x>(?<y>a)|(?<z>b))+")"#,
+				r#""ab""#,
+				"{\"x\":\"b\",\"y\":\"a\",\"z\":\"b\"}\n",
+			),
+			(r#"sub("((a)|(b))+"; "X")"#, r#""xaby""#, "\"xXy\"\n"),
+			(r#"gsub("(?<w>(?<a>a)|(?<b>b))+"; "<\(.w)>")"#, r#""xaby ba""#, "\"x<b>y <a>\"\n"),
+			(r#"test("((a)|(b))+")"#, r#""ab""#, "true\n"),
+		] {
+			let (code, out, err) = run_jq(&["-c", filter], input);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, expected, ""), "{filter} on {input}");
+		}
+	}
+
+	/// The filter of a 2026-12-15 bash call that stripped command prefixes;
+	/// that call printed some results, then `jq: internal error`. These inputs
+	/// reproduce it: the first input that repeats the prefix group panicked,
+	/// so jq printed the outputs before it, then the error, and lost the rest.
+	#[test]
+	fn gsub_of_a_repeated_prefix_group_keeps_every_input() {
+		let filter = r#"gsub("^\\s*(set -[a-z]+( -o pipefail)?[;\\s]*|cd [^&;]+(&&|;)\\s*|[A-Za-z_]+=[^ ]+\\s+|timeout [0-9]+[smh]?\\s+)*";"")"#;
+		let stdin =
+			"\"cd /tmp && ls -la\"\n\"set -e -o pipefail; cd /tmp && ls -la\"\n\"timeout 5 make\"\n";
+		let (code, out, err) = run_jq(&["-r", filter], stdin);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "ls -la\nls -la\nmake\n", ""));
+	}
 }

@@ -19,6 +19,7 @@ members = [
    "crates/vendor/cfg_aliases",
    "crates/vendor/grep-searcher",
    "crates/vendor/jaq-core",
+   "crates/vendor/jaq-std",
    "crates/vendor/napi",
    "crates/vendor/tree-sitter-go",
 ]
@@ -44,6 +45,10 @@ grep-searcher = { path = "crates/vendor/grep-searcher" }
 # jaq-core 3.1.1 has no way to interrupt an iterator before its next output;
 # the vendored copy polls cancellation inside filter evaluation.
 jaq-core = { path = "crates/vendor/jaq-core" }
+# jaq-std 3.0.3 maps capture-group offsets with a cursor that only moves
+# forward and panics on a group that starts before the previous one; the
+# vendored copy counts each group from its match's start (see its README.md).
+jaq-std = { path = "crates/vendor/jaq-std" }
 # napi 3.13.0 pins every `bun test --isolate` realm through per-thread handles
 # of never-torn-down envs; the vendored copy releases them (see its README.md).
 napi = { path = "crates/vendor/napi" }
