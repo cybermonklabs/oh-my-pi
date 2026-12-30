@@ -1401,6 +1401,7 @@ const CORE_NON_SENDS = groups({
 			"finishInvokeAgentSpan",
 			"fireOnRunEnd",
 			"fitOutputTokensToContextWindow",
+			"holdModelCall",
 			"isExecutingToolCall",
 			"isLaterEventOrder",
 			"isNonBlankContext",
