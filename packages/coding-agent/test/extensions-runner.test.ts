@@ -1285,6 +1285,176 @@ describe("ExtensionRunner", () => {
 			});
 		});
 
+		// The session caches each tool's activation, so an activation the event's abort cancelled would leave the
+		// extension without its tool for the rest of the session. Only the handler's deadline may cancel it.
+		it.each(["tool_call", "context"] as const)(
+			"keeps activating a tool a %s handler registers after the event's signal aborts, until the handler's deadline",
+			async event => {
+				const { runner } = await setup({ "registration.ts": registerOn(event) });
+				vi.useFakeTimers();
+				testSetExtensionHandlerTimeoutMs(1_000);
+				const activationStarted = Promise.withResolvers<AbortSignal | undefined>();
+				runner.onToolRegistered((_tool, signal) => {
+					activationStarted.resolve(signal);
+					// Still queued, as behind a registry mutation already running.
+					return Promise.withResolvers<void>().promise;
+				});
+				const controller = new AbortController();
+				const emitted =
+					event === "tool_call"
+						? runner.emitToolCall(
+								{ type: "tool_call", toolName: "guarded", toolCallId: "abort-call", input: {} },
+								controller.signal,
+							)
+						: runner.emitContext([], controller.signal);
+				const activationSignal = await activationStarted.promise;
+				controller.abort();
+				await Promise.allSettled([emitted]);
+				const afterAbort = activationSignal?.aborted;
+				vi.advanceTimersByTime(1_000);
+				expect({ afterAbort, afterDeadline: activationSignal?.aborted }).toEqual({
+					afterAbort: false,
+					afterDeadline: true,
+				});
+			},
+		);
+
+		/** The handler-budget timers armed with `delay` (a value no other timer uses), and whether each was cleared. */
+		const watchBudgetTimers = (delay: number) => {
+			const create = vi.spyOn(globalThis, "setTimeout");
+			const clear = vi.spyOn(globalThis, "clearTimeout");
+			const armed = () =>
+				create.mock.calls.flatMap(([, wait], index) =>
+					wait === delay ? [create.mock.results[index]?.value as Timer] : [],
+				);
+			return {
+				states: () =>
+					armed().map(timer => ({
+						cleared: clear.mock.calls.some(([id]) => id === timer),
+						keepsProcess: timer.hasRef(),
+					})),
+				restore: () => {
+					for (const timer of armed()) clearTimeout(timer);
+					create.mockRestore();
+					clear.mockRestore();
+				},
+			};
+		};
+		const emitWith = (runner: ExtensionRunner, event: "tool_call" | "context", signal: AbortSignal) =>
+			event === "tool_call"
+				? runner.emitToolCall(
+						{ type: "tool_call", toolName: "guarded", toolCallId: "abort-call", input: {} },
+						signal,
+					)
+				: runner.emitContext([], signal);
+		const signalled = (name: string) => {
+			const reached = Promise.withResolvers<void>();
+			(globalThis as Record<string, unknown>)[name] = reached.resolve;
+			return reached.promise;
+		};
+
+		// A handler left running after an abort must not hold the process open for the rest of its budget.
+		it.each(["tool_call", "context"] as const)(
+			"ends the deadline of a %s handler that registered no tool once the event's signal aborts",
+			async event => {
+				const { runner } = await setup({
+					"hang.ts": ext(`pi.on("${event}", async () => {
+						globalThis.__handlerStarted();
+						await Promise.withResolvers().promise;
+					});`),
+				});
+				testSetExtensionHandlerTimeoutMs(18_123);
+				const started = signalled("__handlerStarted");
+				const timers = watchBudgetTimers(18_123);
+				try {
+					const controller = new AbortController();
+					const emitted = emitWith(runner, event, controller.signal);
+					await started;
+					controller.abort();
+					await Promise.allSettled([emitted]);
+					expect(timers.states()).toEqual([{ cleared: true, keepsProcess: false }]);
+				} finally {
+					timers.restore();
+				}
+			},
+		);
+
+		it.each(["tool_call", "context"] as const)(
+			"keeps the deadline of an activation a %s handler left pending at an abort, without holding the process open",
+			async event => {
+				const { runner } = await setup({ "registration.ts": registerOn(event) });
+				testSetExtensionHandlerTimeoutMs(18_123);
+				const activationStarted = Promise.withResolvers<AbortSignal | undefined>();
+				runner.onToolRegistered((_tool, signal) => {
+					activationStarted.resolve(signal);
+					return Promise.withResolvers<void>().promise;
+				});
+				const timers = watchBudgetTimers(18_123);
+				try {
+					const controller = new AbortController();
+					const emitted = emitWith(runner, event, controller.signal);
+					const activationSignal = await activationStarted.promise;
+					controller.abort();
+					await Promise.allSettled([emitted]);
+					expect({ activationAborted: activationSignal?.aborted, timers: timers.states() }).toEqual({
+						activationAborted: false,
+						timers: [{ cleared: false, keepsProcess: false }],
+					});
+				} finally {
+					timers.restore();
+				}
+			},
+		);
+
+		it("does not let a budget resumed after an abort hold the process open while an activation is pending", async () => {
+			const { runner } = await setup({
+				"dialog.ts": ext(`pi.on("tool_call", async (_event, ctx) => {
+					pi.registerTool({
+						name: "dialog_tool",
+						label: "Registered Tool",
+						description: "Registered from a hook.",
+						parameters: pi.typebox.Type.Object({}),
+						execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+					});
+					await ctx.ui.confirm("Allow?", "Allow this command?");
+					globalThis.__dialogClosed();
+					await Promise.withResolvers().promise;
+				});`),
+			});
+			const confirmationStarted = Promise.withResolvers<void>();
+			init(runner, {
+				ui: uiWith(runner, {
+					confirm: async (_title, _message, dialogOptions) => {
+						confirmationStarted.resolve();
+						const answer = Promise.withResolvers<boolean>();
+						dialogOptions?.signal?.addEventListener("abort", () => answer.resolve(false), { once: true });
+						return await answer.promise;
+					},
+				}),
+			});
+			runner.onToolRegistered(() => Promise.withResolvers<void>().promise);
+			// A still clock keeps the resumed budget's delay equal to the full budget.
+			vi.spyOn(performance, "now").mockImplementation(() => 0);
+			testSetExtensionHandlerTimeoutMs(18_123);
+			const dialogClosed = signalled("__dialogClosed");
+			const timers = watchBudgetTimers(18_123);
+			try {
+				const controller = new AbortController();
+				const emitted = emitWith(runner, "tool_call", controller.signal);
+				await confirmationStarted.promise;
+				controller.abort();
+				await Promise.allSettled([emitted]);
+				await dialogClosed;
+				// The dialog paused the first timer; closing it armed the second.
+				expect(timers.states()).toEqual([
+					{ cleared: true, keepsProcess: false },
+					{ cleared: false, keepsProcess: false },
+				]);
+			} finally {
+				timers.restore();
+			}
+		});
+
 		it("does not charge detached registrations to unrelated tool-call handlers", async () => {
 			const { runner, loaded, errors } = await setup({
 				"detached.ts": ext(`

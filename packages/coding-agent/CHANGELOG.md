@@ -191,6 +191,9 @@
 ### Fixed
 
 - A subagent whose run finishes while it is being released no longer keeps the resources its run held (such as an isolation workspace): their release now runs at once.
+### Fixed
+
+- A tool that an extension registers from a `tool_call` or `context` handler is no longer lost for the rest of the session when the call or turn is aborted while the tool is being activated. Only the handler's timeout can cancel the activation.
 
 ## [19.9.0] - 2026-12-29
 
