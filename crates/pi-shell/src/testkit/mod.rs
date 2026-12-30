@@ -11,7 +11,10 @@
 //!   restore at every k-th safepoint) and its oracle.
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
 //! - [`golden`]: the golden event checker.
+//! - [`absent`]: a test's record of a capability its run-time probe found
+//!   missing (sami checks' gVisor rows).
 
+pub mod absent;
 pub mod child;
 mod conformance;
 pub mod fault;

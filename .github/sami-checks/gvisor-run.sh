@@ -17,7 +17,10 @@
 # When a test that known-failures.txt lists `flaky: ` fails, the whole unit runs again in the same
 # shape (the same binary or filter and passes, the same threads, the same user, gVisor), at most
 # twice, while such a test has not passed: set.sh's and nextest.sh's rule.
-# Writes /sc/res/<unit>.json (sc.py's result) and /sc/res/logs/.
+# Each run of a unit, each retry too, gets a new, empty directory for its absence records
+# (SC_ABSENT_DIR: a test whose run-time probe finds a capability missing writes its line there,
+# pi_shell::testkit::absent), which sc.py reads beside the run's report (--absent).
+# Writes /sc/res/<unit>.json (sc.py's result), /sc/res/logs/ and /sc/res/absent/.
 set -uo pipefail
 who=$1 part=$2 shard=$3
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
@@ -55,13 +58,23 @@ envv=(HOME="$home" USER="$user" LOGNAME="$user" PATH="$SC_TEST_PATH" RUST_BACKTR
 	PI_TEST_STICKY_FIFO="$fifo" PI_VFS_TEST_KERNEL=gvisor)
 pf=$(cat /proc/sys/fs/protected_fifos 2>&1) || true
 echo "GVISOR $who $part $shard: uid=$("${as[@]}" id -u) kernel=$(uname -r) cpus=$(nproc) fs.protected_fifos=[$pf] [${b%%$'\n'*}]"
+# new_absent NAME: sets `absent` to a new, empty directory of absence records for one run of a unit,
+# WHO's to write. One it cannot make is a path that is not there, which sc.py reads UNKNOWN.
+mkdir -p "$res/absent"
+new_absent() {
+	absent=$res/absent/$1
+	if ! { mkdir "$absent" && { [ "$who" != uid1000 ] || chown 1000:1000 "$absent"; }; }; then
+		echo "::error::the absence records $absent were not made"
+		absent=$res/absent/$1.not-made
+	fi
+}
 
 if [ "$part" = set ]; then
-	# run_bin LOG TIMEOUT ARGS...: $bin as WHO in the tests' environment.
+	# run_bin LOG TIMEOUT ARGS...: $bin as WHO in the tests' environment, its absence records in $absent.
 	run_bin() {
 		local out=$1 bound=$2
 		shift 2
-		(cd "$SC_TREE/crates/pi-shell" && "${as[@]}" env -i "${envv[@]}" TMPDIR="$tmp" CARGO_PKG_NAME=pi-shell \
+		(cd "$SC_TREE/crates/pi-shell" && "${as[@]}" env -i "${envv[@]}" SC_ABSENT_DIR="$absent" TMPDIR="$tmp" CARGO_PKG_NAME=pi-shell \
 			CARGO_MANIFEST_DIR="$SC_TREE/crates/pi-shell" \
 			timeout --verbose -k 10 "$bound" python3 "$per_test" --nextest-config "$SC_TREE/.config/nextest.toml" \
 			--package pi-shell -- "$bin" -Z unstable-options --format json --report-time --show-output "$@") > "$out" 2>&1 < /dev/null
@@ -79,38 +92,42 @@ if [ "$part" = set ]; then
 			echo "{\"row\": \"gv-set-$who\", \"unit\": \"$ident\", \"who\": \"$who\", \"status\": \"UNKNOWN\", \"exit\": \"-\", \"seconds\": 0, \"passed\": 0, \"failed\": 0, \"ignored\": 0, \"self_skipped\": [], \"failures\": [], \"tests\": [], \"note\": \"the archive has no executable at $bin\"}" > "$res/$safe.json"
 			continue
 		fi
+		new_absent "$safe"
+		ran=$absent
 		s=$(date +%s.%N)
 		run_bin "$log" "$SC_BIN_BOUND" "${threads[@]}"
 		rc=$?
 		secs=$(python3 -c "import time; print(f'{time.time() - $s:.1f}')")
-		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-set-$who" "$ident" "$who" > "$res/$safe.json"
+		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-set-$who" "$ident" "$who" --absent "$ran" > "$res/$safe.json"
 		echo "BIN $ident $who exit=$rc ${secs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/$safe.json")"
 		flaky_read=$(python3 "$tool/sc.py" flaky-failed "$res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $ident to retry is not known"; exit 1; }
 		mapfile -t flaky < <(printf '%s' "$flaky_read")
 		for try in 1 2; do
 			[ "${#flaky[@]}" -gt 0 ] || break
 			rlog=$res/logs/$safe.retry$try.log
+			new_absent "$safe.retry$try"
 			run_bin "$rlog" "$SC_BIN_BOUND" "${threads[@]}"
 			rrc=$?
 			left=()
 			for t in "${flaky[@]}"; do
-				got=$(python3 "$tool/sc.py" retried "$res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who, gVisor runsc" "$rrc" libtest)
+				got=$(python3 "$tool/sc.py" retried "$res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who, gVisor runsc" "$rrc" libtest --absent "$absent")
 				echo "RETRY $ident $who $t: try $try of 2 (the whole binary), exit $rrc: $got"
 				[ "$got" = pass ] || left+=("$t")
 			done
 			flaky=(${left[@]+"${left[@]}"})
 		done
 		if [ "$ident" = pi-shell ]; then
-			python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-lib4-$who" "$ident" "$who" > "$res/gv-lib4.json"
+			python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-lib4-$who" "$ident" "$who" --absent "$ran" > "$res/gv-lib4.json"
 			# The control of the host's map limit (gvisor-host.sh): the orphan_jobs module at 4 threads
 			# died of SIGSEGV under the runner's default vm.max_map_count, and must pass here, with each
 			# of its tests by name (sc.py ORPHAN_CONTROL_TESTS; a filter that selects nothing is UNKNOWN).
 			olog=$res/logs/gv-orphan.log
 			s=$(date +%s.%N)
+			new_absent gv-orphan
 			run_bin "$olog" 600 --test-threads=4 testkit::suites::orphan_jobs
 			orc=$?
 			osecs=$(python3 -c "import time; print(f'{time.time() - $s:.1f}')")
-			python3 "$tool/sc.py" gv-control "$olog" "$orc" "$osecs" "gv-orphan-$who" testkit::suites::orphan_jobs "$who" > "$res/gv-orphan.json"
+			python3 "$tool/sc.py" gv-control "$olog" "$orc" "$osecs" "gv-orphan-$who" testkit::suites::orphan_jobs "$who" --absent "$absent" > "$res/gv-orphan.json"
 			echo "CONTROL orphan_jobs $who exit=$orc ${osecs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/gv-orphan.json")"
 		fi
 	done < /scratch/shard.tsv
@@ -132,10 +149,10 @@ junits=("$SC_TREE/target/nextest/default/junit.xml" "$CARGO_TARGET_DIR/nextest/d
 log=$res/logs/gv-builtins-$who.log
 junit=$res/logs/gv-builtins-$who.junit.xml
 : > "$log"
-# pass TMPDIR FILTERSET JUNIT: one nextest run as WHO; returns its exit code.
+# pass TMPDIR FILTERSET JUNIT: one nextest run as WHO, its absence records in $absent; returns its exit code.
 pass() {
 	rm -f "${junits[@]}"
-	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" TMPDIR="$1" CARGO_TERM_COLOR=never \
+	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" SC_ABSENT_DIR="$absent" TMPDIR="$1" CARGO_TERM_COLOR=never \
 		cargo-nextest nextest run --binaries-metadata /sc/meta/binaries-metadata.json --cargo-metadata /sc/meta/cargo-metadata.json \
 		--workspace-remap "$SC_TREE" --target-dir-remap "$CARGO_TARGET_DIR" --tool-config-file "sami-checks:$cfg" \
 		-E "$2" --no-fail-fast) >> "$log" 2>&1 < /dev/null
@@ -153,7 +170,7 @@ if [ -n "${SC_FOLDED:-}" ] && [ -d "$fold" ] &&
 	folds=yes
 fi
 echo "FOLD $who: names fold in $fold under gVisor: $folds (SC_FOLDED: ${SC_FOLDED:-none})"
-# unit JUNIT: the unit's run, one pass or two where names fold; returns its exit.
+# unit JUNIT: the unit's run, one pass or two where names fold (one directory of absence records); returns its exit.
 unit() {
 	local out=$1 rc rc1 rc2 c
 	if [ "$folds" = no ]; then
@@ -180,20 +197,22 @@ unit() {
 	return "$rc"
 }
 s=$(date +%s)
+new_absent gv-builtins
 unit "$junit"
 rc=$?
 secs=$(($(date +%s) - s))
-python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" > "$res/gv-builtins.json"
+python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" --absent "$absent" > "$res/gv-builtins.json"
 flaky_read=$(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of pi-builtins to retry is not known"; exit 1; }
 mapfile -t flaky < <(printf '%s' "$flaky_read")
 for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
+	new_absent "gv-builtins.retry$try"
 	unit "$rj"
 	rrc=$?
 	left=()
 	for t in "${flaky[@]}"; do
-		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc" "$rrc" nextest)
+		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc" "$rrc" nextest --absent "$absent")
 		echo "RETRY gv-builtins-$who $t: try $try of 2 (the whole unit), exit $rrc: $got"
 		[ "$got" = pass ] || left+=("$t")
 	done
