@@ -9,8 +9,11 @@ import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession, type ExtensionFactory, type WorkspaceTree } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { EvalRunner } from "@oh-my-pi/pi-coding-agent/session/eval-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import type { KernelSession } from "../src/eval/kernel-session-registry";
+import { SupersededKernelReaper } from "../src/eval/superseded-reclaim";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const OK_EXECUTION = { status: "ok", cancelled: false, timedOut: false, stdinRequested: false } as const;
@@ -74,6 +77,13 @@ class FakeKernel {
 		return { confirmed: true };
 	});
 }
+
+// Reusing a dead fake would spin through immediate replacement attempts and starve the test timeout.
+const serveKernel = (kernel: FakeKernel) =>
+	vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async () => {
+		if (!kernel.isAlive()) throw new Error("FakeKernel start: the kernel to serve was already shut down");
+		return kernel as unknown as PythonKernelInstance;
+	});
 
 const getModel = () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -347,57 +357,72 @@ describe("AgentSession python cleanup", () => {
 		const kernel = new FakeKernel();
 		const blockedExecution = Promise.withResolvers<typeof OK_EXECUTION>();
 		const blockedExecutionStarted = Promise.withResolvers<void>();
-		let blockedExecutionSettled = false;
-		blockedExecution.promise.then(
-			() => {
-				blockedExecutionSettled = true;
-			},
-			() => {
-				blockedExecutionSettled = true;
-			},
-		);
+		// Shutdown can reject the gate before the first cell has started waiting on it.
+		void blockedExecution.promise.catch(() => {});
 		kernel.blockedCode = "print('first')";
 		kernel.blockedExecution = blockedExecution.promise;
 		kernel.blockedExecutionStarted = () => blockedExecutionStarted.resolve();
 		kernel.blockedExecutionReject = error => blockedExecution.reject(error);
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		const startSpy = vi
-			.spyOn(pythonKernel.PythonKernel, "start")
-			.mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		const startSpy = serveKernel(kernel);
 		const firstSession = await createSession(tempDir, cwd);
 		const secondSession = await createSession(tempDir, cwd);
+		const firstOwner = firstSession.getEvalKernelOwnerId();
+		const secondOwner = secondSession.getEvalKernelOwnerId();
 		expect(startSpy).toHaveBeenCalledTimes(0);
-		let firstDisposed = false;
+		let firstSettled = false;
+		const firstExecution = firstSession.executePython("print('first')").finally(() => (firstSettled = true));
+		let disposeFirst: Promise<void> | undefined;
+		let firstSettledAtRelease: boolean | undefined;
 
 		try {
-			const firstExecution = firstSession.executePython("print('first')");
-			let firstExecutionSettled = false;
-			const observedFirstExecution = firstExecution.finally(() => {
-				firstExecutionSettled = true;
-			});
-			await blockedExecutionStarted.promise;
+			let retainedSession: KernelSession<PythonKernelInstance> | undefined;
+			try {
+				await Promise.race([
+					blockedExecutionStarted.promise,
+					firstExecution.then(() => {
+						throw new Error("First Python cell finished before reaching its gate");
+					}),
+				]);
 
-			const disposeFirst = firstSession.dispose().then(() => {
-				expect(blockedExecutionSettled).toBe(true);
-				expect(firstExecutionSettled).toBe(true);
-				firstDisposed = true;
-			});
-			await Bun.sleep(0);
-			expect(firstDisposed).toBe(false);
-			expect(blockedExecutionSettled).toBe(false);
-			expect(firstExecutionSettled).toBe(false);
+				// Reacquiring a kernel passes the live registry record to the reaper after adding the owner.
+				const reaper = SupersededKernelReaper.prototype as SupersededKernelReaper<
+					KernelSession<PythonKernelInstance>
+				>;
+				const cancelReclaim = vi.spyOn(reaper, "cancel");
+				await secondSession.executePython("print('second')");
+				retainedSession = cancelReclaim.mock.calls.find(([session]) => session.kernel.id === kernel.id)?.[0];
+				cancelReclaim.mockRestore();
+				expect(retainedSession?.ownerIds).toEqual(new Set([firstOwner, secondOwner]));
 
-			const secondExecution = secondSession.executePython("print('second')");
-			await Bun.sleep(0);
+				const phase = Promise.withResolvers<"cleanup" | "releasing">();
+				const releaseKernels = pythonExecutor.disposeKernelSessionsByOwner;
+				vi.spyOn(pythonExecutor, "disposeKernelSessionsByOwner").mockImplementation((...args) => {
+					if (args[0] === firstOwner) {
+						firstSettledAtRelease ??= firstSettled;
+						phase.resolve("releasing");
+					}
+					return releaseKernels(...args);
+				});
+				const disposeKernels = EvalRunner.prototype.disposeKernels;
+				vi.spyOn(EvalRunner.prototype, "disposeKernels").mockImplementation(function (this: EvalRunner) {
+					if (this.getKernelOwnerId() === firstOwner) phase.resolve("cleanup");
+					return disposeKernels.call(this);
+				});
 
-			expect(firstDisposed).toBe(false);
-			expect(blockedExecutionSettled).toBe(false);
-			expect(firstExecutionSettled).toBe(false);
-			expect(kernel.shutdownCalls).toBe(0);
-
-			blockedExecution.resolve(OK_EXECUTION);
-			await Promise.all([observedFirstExecution, secondExecution, disposeFirst]);
-
+				disposeFirst = firstSession.dispose().then(() => {
+					expect(firstSettled).toBe(true);
+				});
+				expect(await Promise.race([phase.promise, disposeFirst.then(() => "disposed")])).toBe("cleanup");
+				expect(firstSettled).toBe(false);
+				expect(kernel.shutdownCalls).toBe(0);
+			} finally {
+				blockedExecution.resolve(OK_EXECUTION);
+			}
+			const [result] = await Promise.all([firstExecution, disposeFirst]);
+			expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
+			expect(firstSettledAtRelease).toBe(true);
+			expect(retainedSession?.ownerIds).toEqual(new Set([secondOwner]));
 			expect(startSpy).toHaveBeenCalledTimes(1);
 			expect(kernel.shutdownCalls).toBe(0);
 			expect(kernel.executeCalls).toEqual(["print('first')", "print('second')"]);
@@ -407,9 +432,7 @@ describe("AgentSession python cleanup", () => {
 			expect(startSpy).toHaveBeenCalledTimes(1);
 			expect(kernel.executeCalls).toEqual(["print('first')", "print('second')", "print('third')"]);
 		} finally {
-			if (!firstDisposed) {
-				await firstSession.dispose();
-			}
+			await Promise.allSettled([firstExecution, disposeFirst ?? firstSession.dispose()]);
 			await secondSession.dispose();
 		}
 
@@ -492,9 +515,7 @@ describe("AgentSession python cleanup", () => {
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
 		const sleepSpy = vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
 
-		const startSpy = vi
-			.spyOn(pythonKernel.PythonKernel, "start")
-			.mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		const startSpy = serveKernel(kernel);
 
 		const firstSession = await createSession(tempDir, cwd);
 		const secondSession = await createSession(tempDir, cwd);
@@ -745,7 +766,7 @@ describe("AgentSession python cleanup", () => {
 		};
 
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(pythonKernel.PythonKernel, "start").mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		serveKernel(kernel);
 
 		const session = await createSession(tempDir, cwd);
 
