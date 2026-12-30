@@ -3541,6 +3541,23 @@ export class TurnRecovery {
 	#returnTokenizer: Tokenizer | undefined;
 
 	/**
+	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on ({@link #stayingOn}), read as the next
+	 * run's route request reads it; undefined when nothing holds the session (nothing is held while a retry saga is
+	 * open) or when that fallback cools, so the router lets another model serve. A compaction is written there, so
+	 * the requested model is not sent the whole context the hold keeps from it.
+	 */
+	heldFallback(): Model | undefined {
+		// The setting is read first: the compaction settings ask this, and a session without the hold builds no candidates.
+		if (cfgRetryFallbackReturn.get(this.#host.settings) !== "compaction") return undefined;
+		const requested = this.#host.requestedModel();
+		if (!requested || this.#retryAttempt > 0) return undefined;
+		const candidates = this.routeCandidates(requested);
+		const held = this.#stayingOn(requested, candidates, []);
+		if (held === undefined || this.#host.modelRouter().cooldownOf(candidates[held]!) !== undefined) return undefined;
+		return candidates[held]!.model;
+	}
+
+	/**
 	 * What the router is asked for a run whose requested model is `requested`: its candidates
 	 * ({@link routeCandidates}), the session's effort cap, and the session's own tests of a candidate. The agent's
 	 * route hook and the record site ask this one request, so the route the record site
