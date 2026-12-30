@@ -5936,9 +5936,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						...merged,
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-						onPayload: (payload, payloadModel, signal) => {
+						onPayload: async (payload, payloadModel, signal) => {
 							session.markPromptCacheDispatched(requestContext);
-							return onPayload?.(payload, payloadModel, signal);
+							const replacement = await onPayload?.(payload, payloadModel, signal);
+							if (!merged.signal?.aborted) session.noteRequestSent();
+							return replacement;
 						},
 					});
 				const member = promptCacheMember;

@@ -663,6 +663,8 @@ export interface SessionMaintenanceHost {
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	disconnectFromAgent(): void;
+	/** Whether the run aborted since {@link disconnectFromAgent} had not sent the prompt that opened it to the model. */
+	interruptedUnsentPrompt(): boolean;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
 	/**
@@ -1804,6 +1806,9 @@ export class SessionMaintenance {
 		// follows, e.g. plan-mode approve-and-compact); its outcome gates only the
 		// turn it interrupted itself — see the `finally`.
 		let resumeInterruptedTurn = false;
+		// The interrupted turn had not sent the prompt that opened it. That prompt was accepted, so it runs whatever
+		// becomes of this pass, as one that arrives during the pass does.
+		let unsentPrompt = false;
 		let interruptedTurnGeneration = 0;
 		let inheritedResume = false;
 		// The owning pass reports progress as one `manual_compaction_start`/`_end`
@@ -1849,10 +1854,11 @@ export class SessionMaintenance {
 				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
 				this.#host.disconnectFromAgent();
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
+				unsentPrompt = this.#host.interruptedUnsentPrompt();
 				resumeInterruptedTurn =
 					(interruptedActiveTurn || inheritedResume) &&
 					options?.suppressContinuation !== true &&
-					cfgCompactionAutoContinue.get(this.#host.settings) !== false;
+					(unsentPrompt || cfgCompactionAutoContinue.get(this.#host.settings) !== false);
 				interruptedTurnGeneration = this.#host.promptGeneration();
 			}
 			if (ownsCompactionController) {
@@ -2419,7 +2425,7 @@ export class SessionMaintenance {
 				// An inherited resume was earned by the pass that committed it; this
 				// pass's own outcome (hook cancel, summarizer failure) only decides the
 				// turn it interrupted itself, so the inherited one stays owed.
-				if ((compactionCommitted || rejectedAsNoOp || inheritedResume) && resumeInterruptedTurn) {
+				if ((compactionCommitted || rejectedAsNoOp || inheritedResume || unsentPrompt) && resumeInterruptedTurn) {
 					if (this.#promptsAwaitingCleanup > 0) {
 						// A prompt parked on the barrier just resolved is the user's next
 						// intent and takes the session instead (its continuation is a

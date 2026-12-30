@@ -1584,6 +1584,17 @@ export interface SessionUiTeardown {
 	rollback(): void;
 }
 
+/**
+ * A run cut while the session is disconnected from the agent (`/compact`, `/new`, a session switch). A run aborted
+ * before its request went out commits its input only as it ends, after the disconnect.
+ */
+interface CutRun {
+	/** The events of input that came since the disconnect, until the session takes them. */
+	readonly missed: AgentEvent[];
+	/** Ends the subscription the session had, which only collects now. */
+	readonly unsubscribe: () => void;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1699,6 +1710,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#agentDisconnectGeneration = 0;
 	/** Agent message count when {@link #disconnectFromAgent} unsubscribed; messages past it reached no persisting handler. */
 	#disconnectedMessageCount?: number;
+	/** Whether the current run sent a request to the model yet. */
+	#runRequested = false;
+	/** Whether the current run took input before it sent a request: the prompt that opened it, which no model has. */
+	#promptUnsent = false;
+	/** The run a transition cuts, from its disconnect to its reconnect. */
+	#cutRun?: CutRun;
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
@@ -2193,6 +2210,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
 	#promptGeneration = 0;
+	/** How many {@link #promptGeneration} bumps came from abort(): the only ones that leave the transcript as it was. */
+	#abortGenerations = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -4222,6 +4241,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
 			disconnectFromAgent: () => this.#disconnectFromAgent(),
+			interruptedUnsentPrompt: () => this.#promptUnsent,
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
@@ -4389,7 +4409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
-		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
+		this.#unsubscribeAgent = this.agent.subscribe(this.#hearAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		this.addDisposer(this.sessionManager.onPersistenceError(() => this.#queuePersistenceFailureMessage()));
@@ -6044,8 +6064,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#inFlightAgentEndMaintenance = new Set<Promise<void>>();
 
+	/** The session's subscription to the agent. While a transition cuts a run, it keeps the run's input for later. */
+	#hearAgentEvent = (event: AgentEvent): void => {
+		if (!this.#cutRun) void this.#handleAgentEvent(event);
+		else if (event.type === "agent_start") this.#noteRunStart();
+		else if (event.type === "message_start" || event.type === "message_end") {
+			const { role } = event.message;
+			if (role !== "assistant" && role !== "toolResult") this.#cutRun.missed.push(event);
+		}
+	};
+
 	/**
-	 * Subscriber entry point. Delegates to {@link #dispatchAgentEvent} and
+	 * Takes an event of the agent. Delegates to {@link #dispatchAgentEvent} and
 	 * records the dispatch in {@link #inFlightEventHandlers} until it settles so
 	 * {@link #drainInFlightEventHandlers} can await the session's async
 	 * event/persistence pipeline during teardown.
@@ -6159,6 +6189,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
+	/** The conversation a message belongs to. An abort keeps it; another session, a reset or another branch does not. */
+	#transcriptOwner(): string {
+		return `${this.sessionManager.getSessionId()}:${this.#promptGeneration - this.#abortGenerations}`;
+	}
+
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
@@ -6168,10 +6203,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.role === "assistant" && message.content.length > 0 ? this.#sentImages?.takePending() : undefined;
 		// Read now: the next request may replace it before this reply is saved.
 		const archiveFrames = this.#sentImages?.archiveFrames;
+		const owner = this.#transcriptOwner();
 		const pending = this.#messageEndPersistenceTail
 			.then(() => {
 				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
-				return this.#persistMessageEnd(message, promptGeneration, archiveFrames);
+				return this.#persistMessageEnd(message, promptGeneration, owner, archiveFrames);
 			})
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
@@ -6294,6 +6330,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#noteRunStart(): void {
+		this.#runRequested = false;
+		this.#promptUnsent = false;
+	}
+
+	/** The current run's request goes out. The session streamFn calls this once the provider is about to send it. */
+	noteRequestSent(): void {
+		this.#runRequested = true;
+		this.#promptUnsent = false;
+	}
+
+	/**
+	 * Takes the input this session missed while it was disconnected, as if it had listened: the transcript gets it in its
+	 * place and every listener sees it. The transition rewrites or leaves the session next, so this waits for the commit,
+	 * not for the listeners.
+	 */
+	async #recordCutRunInput(): Promise<void> {
+		const run = this.#cutRun;
+		if (!run) return;
+		// A listener can add input while it hears of this one, so the session collects until nothing is left.
+		for (let event = run.missed.shift(); event; event = run.missed.shift()) void this.#handleAgentEvent(event);
+		run.unsubscribe();
+		await this.#messageEndPersistenceTail;
+	}
+
 	/**
 	 * Builds the transient checkpoint-active reminder for a successful
 	 * checkpoint tool result, or undefined otherwise. The reminder is queued as
@@ -6322,10 +6383,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number, archiveFrames?: number): Promise<void> {
+	async #persistMessageEnd(
+		message: AgentMessage,
+		promptGeneration: number,
+		owner: string,
+		archiveFrames?: number,
+	): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
-		if (this.#promptGeneration !== promptGeneration) {
+		// An abort ends the prompt, not the conversation: input the run took stays part of it.
+		const runOutput = message.role === "assistant" || message.role === "toolResult";
+		if (runOutput ? this.#promptGeneration !== promptGeneration : this.#transcriptOwner() !== owner) {
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -6554,6 +6622,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			this.#noteRunStart();
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
@@ -6572,6 +6641,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
+		// Not every provider tells when it sends; a reply that starts tells too.
+		if (event.type === "message_start" && event.message.role === "assistant") this.noteRequestSent();
+		if (event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
+			this.#promptUnsent = !this.#runRequested;
+		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run
 		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the
@@ -9201,7 +9275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disconnectFromAgent(): number {
 		const generation = ++this.#agentDisconnectGeneration;
 		if (this.#unsubscribeAgent) {
-			this.#unsubscribeAgent();
+			this.#cutRun = { missed: [], unsubscribe: this.#unsubscribeAgent };
 			this.#unsubscribeAgent = undefined;
 			this.#disconnectedMessageCount = this.agent.state.messages.length;
 		}
@@ -9221,7 +9295,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
-		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
+		this.#cutRun?.unsubscribe();
+		this.#cutRun = undefined;
+		this.#unsubscribeAgent = this.agent.subscribe(this.#hearAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
 		this.#scheduleRunCheck();
@@ -9777,6 +9853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
+		this.#cutRun?.unsubscribe();
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
@@ -16790,6 +16867,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
 			this.#recovery.abortRetry();
 			this.#promptGeneration++;
+			this.#abortGenerations++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
@@ -16814,6 +16892,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
+			await this.#recordCutRunInput();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
 			// anything they scheduled before making the session revivable. Only

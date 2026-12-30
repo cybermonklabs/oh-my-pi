@@ -160,13 +160,10 @@
 - Without a session file, evicting a kept-alive subagent's delivered result while a release of the subagent (or a park whose session a host then removed) still disposes its session no longer deletes the transcript that dispose writes; the temporary directory goes once that release has finished.
 - A subagent whose session cleanup outlived its run and then failed (the link to its worker closed) no longer leaves its temporary directory or its isolated worktree behind.
 - Fixed request output limits cut by the wrong amount for a model registered again under the same provider, API and id with other counting rules (another tokenizer family or another deployment), and for two models whose provider and id read alike when joined by a null character
-### Fixed
-
 - `omp ps restart` and `omp ps mode <name> detached` no longer start a second process of a service whose stop left the first one running. Such a service now stays `stopping` until its process exits, also when a terminal run stops waiting for it or a daemon handover could not kill it, instead of being recorded as exited; the session that started it is still told when it exits. The restart reports `Service <name> did not stop`, as a replacing open already did, and a refused move to detached keeps the service's settings.
 - When a service's process outlives the stop's wait, `omp ps stop`, `omp ps kill` and the `omp ps` board report `Still stopping <name>` instead of stopped, and the commands exit with status 1. A `proc://<service>/kill` write also says `Still stopping`, and `o2ctl services stop` exits with status 1.
-### Fixed
-
 - A subagent without a `yield` tool that goes idle with no final message is now asked for it up to two times, with its tools, and returns the answer it then gives, instead of ending with "Subagent ended without a final message". A rate-limited turn that the session's retry removed left exactly this end, and the parent re-dispatched work one message would have resumed. A run whose last turn failed or was stopped is not asked again. (INFRA-9191)
+- A message sent just before `/compact` (or RPC `compact`, or an extension's `ctx.compact()`) stays in the session and is answered once the compaction ends, also when that fails or is cancelled. Before, it could be lost while the prompt reported success. One sent just before `/new` or a session switch stays in the session you leave, and one whose turn an extension aborts as it hears of the message stays too.
 
 ## [19.9.0] - 2026-12-29
 
