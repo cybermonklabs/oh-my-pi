@@ -673,7 +673,7 @@ async fn await_run<T>(
 fn run_result(res: Result<CommandResult>, deadline: &RunDeadline) -> Result<ShellRunResult> {
 	match res {
 		Err(err) if err.is::<DeadlinePassed>() => {
-			Ok(stopped_result(AbortReason::Timeout, deadline.output_dropped(), false))
+			Ok(stopped_result(AbortReason::Timeout, false, false))
 		},
 		res => {
 			Ok(ShellRunResult { output_dropped: deadline.output_dropped(), ..res?.into_run_result() })
