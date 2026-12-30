@@ -7,8 +7,8 @@
 //! once every step it needs has an answer. Each step is a
 //! [`Probe::Hist`] carrying its position in the sequence, so asking for the
 //! same operation twice (a lock retried after a sleep) is two probes.
-//! [`perform`] carries a step out through the pollable [`Fs`] and the host
-//! clock without blocking.
+//! [`perform`] carries a step out through the pollable [`Fs`](crate::bash::Fs)
+//! and the host clock without blocking.
 
 use std::{
 	io,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bash::{
 	diag,
-	fs::{FsPoll, OpenFlags, SeekFrom, Stat},
+	fs::{File, FsPoll, Mark, OpenFlags, Stat},
 	host::Deadline,
 	vm::{
 		Cx,
@@ -393,9 +393,20 @@ fn read(
 	}
 }
 
-/// [`HistOp::Write`]: open, then write `data` from where the file stood
-/// once opened (kept, as 8 bytes, in the scratch's input buffer: the
-/// file's position tells how much was written).
+/// A history file's in-flight marked write, owned by [`Live::HistWrite`].
+/// Ordinary inline writes keep using [`Live::File`] without this allocation.
+pub struct WriteState {
+	/// The opened file that accepted the chunk.
+	pub file: Box<dyn File>,
+	/// The chunk to settle before the next write or flush.
+	mark:     Option<Mark>,
+}
+
+/// [`HistOp::Write`]: open, then write `data`. How much is written is a
+/// count, kept as 8 bytes in the scratch's input buffer, which
+/// [`crate::bash::vm::probe::begin`] empties when the probe begins; never
+/// the file's position, which a FIFO, a pipe or a socket does not have (the
+/// seek fails, and the whole history would go out again on every poll).
 fn write(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
@@ -410,59 +421,419 @@ fn write(
 		WriteHow::Append => OpenFlags::APPEND,
 		WriteHow::Excl => OpenFlags::EXCL,
 	});
-	// The file's position once opened, beside `sc.live` (the file).
+	// The count of bytes written, beside `sc.live` (the file).
 	let input = &mut sc.io.get_or_insert_with(Box::default).input;
 	loop {
-		match &mut sc.live {
-			Live::None => match cx.host.fs().open(BStr::new(path), flags, mode) {
-				FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
-				FsPoll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
-				FsPoll::Pending(f) => sc.live = Live::Open(f),
-			},
-			Live::Open(f) => match f.poll(tcx) {
-				Poll::Ready(Ok(file)) => sc.live = Live::File(file),
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
-				Poll::Pending => return Poll::Pending,
-			},
-			Live::File(f) => {
-				let known = input
-					.get(..8)
-					.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-				let start = if let Some(s) = known {
-					s
-				} else {
-					let at = if how == WriteHow::Append {
-						f.seek(SeekFrom::End(0))
-					} else {
-						f.seek(SeekFrom::Current(0))
-					};
-					let at = at.unwrap_or(0);
-					input.clear();
-					input.extend_from_slice(&at.to_le_bytes());
-					at
-				};
-				let done = f
-					.seek(SeekFrom::Current(0))
-					.map_or(0, |p| usize::try_from(p.saturating_sub(start)).unwrap_or(0));
-				let rest = data.get(done..).unwrap_or_default();
-				if rest.is_empty() {
-					return match f.poll_flush(tcx) {
-						Poll::Ready(Ok(())) => Poll::Ready(Ok(HistOut::Done)),
-						Poll::Ready(Err(e)) => Poll::Ready(Err(HistErr::of(&e))),
-						Poll::Pending => Poll::Pending,
-					};
+		let f = match &mut sc.live {
+			Live::None => {
+				match cx.host.fs().open(BStr::new(path), flags, mode) {
+					FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
+					FsPoll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+					FsPoll::Pending(f) => sc.live = Live::Open(f),
 				}
-				match f.poll_write(tcx, rest) {
-					Poll::Ready(Ok(0)) => {
-						let e = io::Error::from(io::ErrorKind::WriteZero);
-						return Poll::Ready(Err(HistErr::of(&e)));
-					},
-					Poll::Ready(Ok(_)) => {},
+				continue;
+			},
+			Live::Open(f) => {
+				match f.poll(tcx) {
+					Poll::Ready(Ok(file)) => sc.live = Live::File(file),
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
 					Poll::Pending => return Poll::Pending,
 				}
+				continue;
 			},
-			_ => sc.live = Live::None,
+			Live::File(f) => f,
+			Live::HistWrite(write) => {
+				if let Some(mark) = &write.mark {
+					let settled = std::task::ready!(
+						write
+							.file
+							.poll_settle_marked(tcx, std::slice::from_ref(mark))
+					);
+					write.mark = None;
+					if let Err(e) = settled {
+						return Poll::Ready(Err(HistErr::of(&e)));
+					}
+				}
+				&mut write.file
+			},
+			_ => {
+				sc.live = Live::None;
+				continue;
+			},
+		};
+		let done = input
+			.get(..8)
+			.map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+		let done = usize::try_from(done).unwrap_or(usize::MAX);
+		let rest = data.get(done..).unwrap_or_default();
+		if rest.is_empty() {
+			return match f.poll_flush(tcx) {
+				Poll::Ready(Ok(())) => Poll::Ready(Ok(HistOut::Done)),
+				Poll::Ready(Err(e)) => Poll::Ready(Err(HistErr::of(&e))),
+				Poll::Pending => Poll::Pending,
+			};
 		}
+		let mark = match f.poll_write_marked(tcx, rest) {
+			Poll::Ready(Ok((0, _))) => {
+				let e = io::Error::from(io::ErrorKind::WriteZero);
+				return Poll::Ready(Err(HistErr::of(&e)));
+			},
+			Poll::Ready(Ok((n, mark))) => {
+				let total = u64::try_from(done.saturating_add(n)).unwrap_or(u64::MAX);
+				input.clear();
+				input.extend_from_slice(&total.to_le_bytes());
+				match mark {
+					Some(mark) => mark,
+					None => continue,
+				}
+			},
+			Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+			Poll::Pending => return Poll::Pending,
+		};
+		match f.poll_settle_marked(tcx, std::slice::from_ref(&mark)) {
+			Poll::Ready(Ok(())) => continue,
+			Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+			Poll::Pending => {},
+		}
+		match &mut sc.live {
+			Live::HistWrite(write) => write.mark = Some(mark),
+			live => {
+				let Live::File(file) = std::mem::take(live) else {
+					unreachable!("a history write holds its opened file");
+				};
+				*live = Live::HistWrite(Box::new(WriteState { file, mark: Some(mark) }));
+			},
+		}
+		return Poll::Pending;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use parking_lot::Mutex;
+
+	use super::*;
+	use crate::{
+		bash::{FileKind, MemStore, OsHandle, fs::SeekFrom},
+		testkit::FakeHost,
+	};
+
+	#[derive(Default)]
+	struct Writes {
+		mark:    Option<Mark>,
+		chunks:  usize,
+		flushes: usize,
+	}
+
+	/// A seekable file whose accepted chunk completes under the test's control.
+	struct MarkedFile {
+		writes: Arc<Mutex<Writes>>,
+		pos:    u64,
+	}
+
+	impl File for MarkedFile {
+		fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+			Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+		}
+
+		fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+			panic!("history writes must retain their chunk's mark");
+		}
+
+		fn poll_write_marked(
+			&mut self,
+			_: &mut Context<'_>,
+			bytes: &[u8],
+		) -> Poll<io::Result<(usize, Option<Mark>)>> {
+			let mark = Mark::new(bytes.to_vec());
+			let mut writes = self.writes.lock();
+			writes.chunks += 1;
+			writes.mark = Some(mark.clone());
+			self.pos += bytes.len() as u64;
+			Poll::Ready(Ok((bytes.len(), Some(mark))))
+		}
+
+		fn poll_settle_marked(
+			&mut self,
+			_: &mut Context<'_>,
+			marks: &[Mark],
+		) -> Poll<io::Result<()>> {
+			if marks.iter().any(|mark| !mark.is_done()) {
+				return Poll::Pending;
+			}
+			for mark in marks {
+				if let Err(err) = mark.take_error() {
+					return Poll::Ready(Err(err));
+				}
+			}
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+			self.writes.lock().flushes += 1;
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+			match pos {
+				SeekFrom::Current(0) | SeekFrom::End(0) => Ok(self.pos),
+				_ => Err(io::ErrorKind::Unsupported.into()),
+			}
+		}
+
+		fn kind(&self) -> FileKind {
+			FileKind::Regular
+		}
+
+		fn os_handle(&self) -> Option<OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn File>> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	#[test]
+	fn a_pending_history_write_keeps_its_own_mark_until_completion() {
+		for failed in [false, true] {
+			let writes = Arc::new(Mutex::new(Writes::default()));
+			let file = MarkedFile { writes: Arc::clone(&writes), pos: 0 };
+			let mut sc = Scratch { live: Live::File(Box::new(file)), ..Scratch::default() };
+			let mut host = FakeHost::new();
+			let mut store = MemStore::new();
+			let mut cx = Cx { host: &mut host, store: &mut store };
+			let mut tcx = Context::from_waker(std::task::Waker::noop());
+			let (path, data) = (BString::from("/history"), BString::from("echo one\n"));
+			let mut poll =
+				|sc: &mut Scratch| write(&mut tcx, &mut cx, sc, &path, &data, WriteHow::Trunc, 0o600);
+			assert!(poll(&mut sc).is_pending());
+			assert!(!sc.live.is_idempotent_fs(), "an accepted write must not be replayed");
+			assert!(poll(&mut sc).is_pending());
+			assert_eq!(writes.lock().chunks, 1, "waiting must not write the chunk twice");
+			assert_eq!(writes.lock().flushes, 0, "flush must follow the accepted chunk");
+			let mark = writes.lock().mark.as_ref().unwrap().clone();
+			mark.finish(if failed {
+				Err(io::ErrorKind::BrokenPipe.into())
+			} else {
+				Ok(())
+			});
+			let result = poll(&mut sc);
+			if failed {
+				assert!(matches!(result, Poll::Ready(Err(HistErr { kind: ErrKind::Other, .. }))));
+			} else {
+				assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
+			}
+			assert_eq!(writes.lock().chunks, 1);
+			assert_eq!(writes.lock().flushes, usize::from(!failed));
+		}
+	}
+
+	/// A history write to a regular file is done only once its bytes are in
+	/// the file: a real temporary file holds exactly them when it answers.
+	#[test]
+	fn a_history_write_to_a_regular_file_leaves_its_bytes_in_the_file() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("history");
+		let file = crate::sys::StdFile::new(std::fs::File::create(&path).unwrap());
+		let mut sc = Scratch { live: Live::File(Box::new(file)), ..Scratch::default() };
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		let mut tcx = Context::from_waker(std::task::Waker::noop());
+		let result = write(
+			&mut tcx,
+			&mut cx,
+			&mut sc,
+			&BString::from(&*path.to_string_lossy()),
+			&BString::from("echo one\n"),
+			WriteHow::Trunc,
+			0o600,
+		);
+		assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
+		assert_eq!(std::fs::read(&path).unwrap(), b"echo one\n");
+	}
+}
+#[cfg(all(test, target_os = "linux"))]
+mod writer_tests {
+	use std::{
+		os::unix::fs::OpenOptionsExt as _,
+		time::{Duration, Instant},
+	};
+
+	use bstr::ByteSlice as _;
+
+	use super::*;
+	use crate::bash::{MemStore, signal::SigSet};
+
+	/// `history -w` to a FIFO whose chunk the writer thread took, and whose
+	/// reader is gone before the thread writes it: the write fails with that
+	/// error (`EPIPE`), as the release's `write(2)` did. A plain write handed
+	/// the chunk to the thread and counted it written, and the error was
+	/// lost: the history write reported success. The writer thread is forced
+	/// in this test's own process, as Darwin always uses it.
+	#[test]
+	fn history_write_reports_a_chunk_that_fails_after_its_hand_off() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::history_write_reports_a_chunk_that_fails_after_its_hand_off"),
+			|| {
+				let dir = tempfile::tempdir().unwrap();
+				let fifo = dir.path().join("hist");
+				let made = std::process::Command::new("mkfifo")
+					.arg(&fifo)
+					.status()
+					.unwrap();
+				assert!(made.success(), "mkfifo: {made}");
+				// The reader is open first, so the write's open does not wait.
+				let reader = std::fs::OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo)
+					.unwrap();
+				let mut store = MemStore::new();
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = Cx { host: &mut host, store: &mut store };
+				let mut sc = Scratch::default();
+				let op = HistOp::Write {
+					path: BString::from(fifo.to_str().unwrap()),
+					data: BString::from("first\nsecond\n"),
+					how:  WriteHow::Trunc,
+					mode: 0o600,
+				};
+				let waker = std::task::Waker::noop();
+				let mut tcx = Context::from_waker(waker);
+				let held = crate::sys::hold_writers();
+				// Poll until the file is open and one write went to the thread,
+				// which holds it.
+				let deadline = Instant::now() + Duration::from_secs(10);
+				loop {
+					let polled = perform(&mut tcx, &mut cx, &mut sc, &op);
+					assert!(polled.is_pending(), "the write was done while the thread held its chunk");
+					if matches!(sc.live, Live::HistWrite(_)) {
+						let again = perform(&mut tcx, &mut cx, &mut sc, &op);
+						assert!(again.is_pending(), "the write was done while the thread held its chunk");
+						break;
+					}
+					assert!(Instant::now() < deadline, "DEADLINE: the file was not open within 10 s");
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				drop(reader);
+				drop(held);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				let answer = loop {
+					if let Poll::Ready(answer) = perform(&mut tcx, &mut cx, &mut sc, &op) {
+						break answer;
+					}
+					assert!(Instant::now() < deadline, "DEADLINE: no answer within 10 s");
+					std::thread::sleep(Duration::from_millis(5));
+				};
+				let err = answer.expect_err("the chunk's error was lost: the write reported success");
+				assert!(
+					err.msg
+						.to_str_lossy()
+						.to_lowercase()
+						.contains("broken pipe"),
+					"the error: {:?}",
+					err.msg
+				);
+			},
+		);
+	}
+
+	/// `history -w` to a FIFO through the writer thread, with a reader that
+	/// drains it as it goes: each chunk the thread takes settles OK, the
+	/// count of bytes written goes on past it, and `first\nsecond\n` arrives
+	/// once; the write succeeds. Counted by the file's position, the count
+	/// stays at nothing on a FIFO, which cannot seek, and the whole history
+	/// goes out again on every poll. The writer thread is forced in this
+	/// test's own process, as Darwin always uses it.
+	#[test]
+	fn history_write_through_the_writer_thread_sends_each_byte_once() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::history_write_through_the_writer_thread_sends_each_byte_once"),
+			|| {
+				use std::io::Read as _;
+
+				let dir = tempfile::tempdir().unwrap();
+				let fifo = dir.path().join("hist");
+				let made = std::process::Command::new("mkfifo")
+					.arg(&fifo)
+					.status()
+					.unwrap();
+				assert!(made.success(), "mkfifo: {made}");
+				// The reader is open first, so the write's open does not wait.
+				let mut reader = std::fs::OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo)
+					.unwrap();
+				let mut store = MemStore::new();
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = Cx { host: &mut host, store: &mut store };
+				let mut sc = Scratch::default();
+				let op = HistOp::Write {
+					path: BString::from(fifo.to_str().unwrap()),
+					data: BString::from("first\nsecond\n"),
+					how:  WriteHow::Trunc,
+					mode: 0o600,
+				};
+				let waker = std::task::Waker::noop();
+				let mut tcx = Context::from_waker(waker);
+				let mut got = Vec::new();
+				let mut drain = |got: &mut Vec<u8>| {
+					let mut buf = [0u8; 4096];
+					loop {
+						match reader.read(&mut buf) {
+							Ok(0) => break,
+							Ok(n) => got.extend_from_slice(&buf[..n]),
+							Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+							Err(e) => panic!("reading the FIFO: {e}"),
+						}
+					}
+				};
+				let deadline = Instant::now() + Duration::from_secs(10);
+				let answer = loop {
+					let polled = perform(&mut tcx, &mut cx, &mut sc, &op);
+					drain(&mut got);
+					if let Poll::Ready(answer) = polled {
+						break answer;
+					}
+					assert!(
+						Instant::now() < deadline,
+						"DEADLINE: no answer within 10 s; the reader got {} bytes, starting {:?}",
+						got.len(),
+						got.get(..64.min(got.len())).unwrap_or_default().as_bstr()
+					);
+					std::thread::sleep(Duration::from_millis(5));
+				};
+				if let Err(err) = answer {
+					panic!("the write failed: {:?}", err.msg);
+				}
+				// The last chunk may still be in the writer thread's write.
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while got.len() < b"first\nsecond\n".len() && Instant::now() < deadline {
+					drain(&mut got);
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				drain(&mut got);
+				assert_eq!(got.as_bstr(), b"first\nsecond\n".as_bstr());
+			},
+		);
 	}
 }

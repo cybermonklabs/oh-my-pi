@@ -22,7 +22,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	fs::{File, FileKind, SeekFrom},
+	fd::ReadAhead,
+	fs::{File, FileKind, Mark, SeekFrom},
 	host::{OsHandle, PipeMirror},
 };
 
@@ -32,15 +33,26 @@ pub const PIPE_CAPACITY: usize = 64 << 10;
 /// The shared state of a [`pipe`].
 #[derive(Default)]
 pub struct PipeState {
-	buf:     VecDeque<u8>,
-	readers: usize,
-	writers: usize,
+	buf:           VecDeque<u8>,
+	readers:       usize,
+	writers:       usize,
 	/// Tasks waiting for data (readers) or room (writers).
-	waiters: Vec<Waker>,
+	waiters:       Vec<Waker>,
 	/// Gets a copy of every byte written ([`tapped_pipe`]); closed and
 	/// dropped once the last writer or the last reader is gone. Not imaged:
 	/// a restored pipe is untapped.
-	mirror:  Option<Arc<dyn PipeMirror>>,
+	mirror:        Option<Arc<dyn PipeMirror>>,
+	/// Hosts that read this pipe ahead of the shell
+	/// ([`FdRef::read_ahead`](crate::bash::FdRef::read_ahead)): one for each fd
+	/// object of its read end that externals share (a `/dev/fd/N` copy handed
+	/// to one external beside the fd another inherited). Every read of the pipe
+	/// asks them all, whichever fd object it goes through. Not imaged: a
+	/// restored pipe feeds no external.
+	ahead:         Vec<Arc<dyn ReadAhead>>,
+	/// Tests: the tap told when the last writer goes, also after a reader's
+	/// end closed the mirror ([`PipeMirror::writers_gone`]).
+	#[cfg(test)]
+	writers_watch: Option<Arc<dyn PipeMirror>>,
 }
 
 impl PipeState {
@@ -50,6 +62,28 @@ impl PipeState {
 		if let Some(mirror) = self.mirror.take() {
 			mirror.close();
 		}
+	}
+
+	/// A read of the pipe's own bytes ([`PipeReader`]).
+	fn poll_read(&mut self, cx: &Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		if self.buf.is_empty() {
+			if self.writers == 0 {
+				return Poll::Ready(Ok(0));
+			}
+			// A zero-length read too waits while a writer may still write:
+			// it is how readiness is asked (`read -t 0`, `zselect`), and an
+			// empty pipe is not ready.
+			self.wait(cx.waker());
+			return Poll::Pending;
+		}
+		let n = buf.len().min(self.buf.len());
+		let (front, back) = self.buf.as_slices();
+		let split = n.min(front.len());
+		buf[..split].copy_from_slice(&front[..split]);
+		buf[split..n].copy_from_slice(&back[..n - split]);
+		self.buf.drain(..n);
+		self.wake_all();
+		Poll::Ready(Ok(n))
 	}
 
 	fn wait(&mut self, w: &Waker) {
@@ -88,22 +122,60 @@ pub fn tapped_pipe(mirror: Arc<dyn PipeMirror>) -> (PipeReader, PipeWriter) {
 	let state = Arc::new(Mutex::new(PipeState {
 		readers: 1,
 		writers: 1,
+		#[cfg(test)]
+		writers_watch: Some(Arc::clone(&mirror)),
 		mirror: Some(mirror),
 		..PipeState::default()
 	}));
 	(PipeReader(Arc::clone(&state)), PipeWriter(state))
 }
 
+/// The hosts reading an object ahead, without allocation for up to two.
+pub(crate) type Hosts = smallvec::SmallVec<[Arc<dyn ReadAhead>; 2]>;
+
 impl PipeReader {
-	/// Push `bytes` back ahead of the buffered data (beyond the capacity if
-	/// need be) and wake the waiters
+	/// `host` reads this pipe ahead of the shell until [`Self::end_ahead`].
+	pub(crate) fn read_ahead(&self, host: Arc<dyn ReadAhead>) {
+		self.0.lock().ahead.push(host);
+	}
+
+	/// The hosts that read this pipe ahead; no allocation for up to two.
+	pub(crate) fn hosts(&self) -> Hosts {
+		self.0.lock().ahead.iter().cloned().collect()
+	}
+
+	/// The host at `addr` stops reading ahead: `unread` goes back in front of
+	/// the buffered data (beyond the capacity if need be) in one step with
+	/// that, and the waiters are woken
 	/// ([`FdRef::end_read_ahead`](crate::bash::FdRef::end_read_ahead)).
-	pub fn unread(&self, bytes: &[u8]) {
+	pub(crate) fn end_ahead(&self, addr: *const (), unread: &[u8]) {
 		let mut s = self.0.lock();
-		for &b in bytes.iter().rev() {
+		let host = s
+			.ahead
+			.iter()
+			.position(|h| std::ptr::eq(Arc::as_ptr(h).cast(), addr))
+			.map(|i| s.ahead.remove(i));
+		for &b in unread.iter().rev() {
 			s.buf.push_front(b);
 		}
 		s.wake_all();
+		drop(s);
+		// Outside the lock: the last reference holds a read end of this pipe.
+		drop(host);
+	}
+
+	/// Read the pipe's own bytes, past `hosts`, which the read has asked;
+	/// `None` when they are not the pipe's hosts any more.
+	pub(crate) fn poll_read_past(
+		&self,
+		hosts: &[Arc<dyn ReadAhead>],
+		cx: &Context<'_>,
+		buf: &mut [u8],
+	) -> Option<Poll<io::Result<usize>>> {
+		let mut s = self.0.lock();
+		let same =
+			s.ahead.len() == hosts.len() && s.ahead.iter().zip(hosts).all(|(a, b)| Arc::ptr_eq(a, b));
+		same.then(|| s.poll_read(cx, buf))
 	}
 }
 
@@ -124,6 +196,10 @@ impl Drop for PipeWriter {
 		s.writers -= 1;
 		if s.writers == 0 {
 			s.close_mirror();
+			#[cfg(test)]
+			if let Some(watch) = s.writers_watch.take() {
+				watch.writers_gone();
+			}
 		}
 		s.wake_all();
 	}
@@ -135,25 +211,7 @@ fn unsupported<T>() -> Poll<io::Result<T>> {
 
 impl File for PipeReader {
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-		let mut s = self.0.lock();
-		if s.buf.is_empty() {
-			if s.writers == 0 {
-				return Poll::Ready(Ok(0));
-			}
-			// A zero-length read too waits while a writer may still write:
-			// it is how readiness is asked (`read -t 0`, `zselect`), and an
-			// empty pipe is not ready.
-			s.wait(cx.waker());
-			return Poll::Pending;
-		}
-		let n = buf.len().min(s.buf.len());
-		let (front, back) = s.buf.as_slices();
-		let split = n.min(front.len());
-		buf[..split].copy_from_slice(&front[..split]);
-		buf[split..n].copy_from_slice(&back[..n - split]);
-		s.buf.drain(..n);
-		s.wake_all();
-		Poll::Ready(Ok(n))
+		self.0.lock().poll_read(cx, buf)
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
@@ -300,14 +358,42 @@ impl Capture {
 		std::mem::take(&mut *self.0.lock())
 	}
 
+	/// Append `bytes`, as a write to it does.
+	pub fn append(&self, bytes: &[u8]) {
+		self.0.lock().extend_from_slice(bytes);
+	}
+
 	/// Identity of the shared buffer.
 	pub fn key(&self) -> usize {
 		Arc::as_ptr(&self.0).addr()
 	}
 
+	/// Whether anything but this handle still holds the buffer: an fd of
+	/// the substitution (its standard output, or a copy), or a program
+	/// writing into it. Asked by the one that reads it, holding one handle:
+	/// `false` is the end of its read (bash's `read_comsub` at end of file).
+	pub fn has_writers(&self) -> bool {
+		Arc::strong_count(&self.0) > 1
+	}
+
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
 		MemImage::Capture { data: self.0.lock().clone() }
+	}
+}
+
+/// Two captures are equal when they are the same buffer.
+impl PartialEq for Capture {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+impl Eq for Capture {}
+
+impl std::fmt::Debug for Capture {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "Capture({:#x})", self.key())
 	}
 }
 
@@ -432,6 +518,22 @@ impl File for MemFile {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.file().poll_flush(cx)
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.file().poll_settle(cx)
+	}
+
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.file().poll_write_marked(cx, buf)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.file().poll_settle_marked(cx, marks)
 	}
 
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {

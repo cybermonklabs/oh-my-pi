@@ -179,7 +179,7 @@ impl Setsid {
 		if let Some((command, placement)) = self.command.take() {
 			self
 				.child
-				.start(api, turn, &self.call, command, placement, "");
+				.start(api, turn, &self.call, command, placement, "", false);
 			if placement == Placement::Fork {
 				self.exit = Some(0);
 			}

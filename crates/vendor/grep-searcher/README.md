@@ -33,11 +33,14 @@ can be fed bytes as they come.
   (`pub(crate)`) for the `LineBuffer` methods the push search drives.
 - `src/searcher/mod.rs`, `src/lib.rs`: the `push` module and the `PushSearch`
   re-export.
-- `src/searcher/core.rs`: `is_line_by_line_fast` refuses the fast path for a
-  NUL line terminator whatever the matcher reports. Upstream keyed that guard
-  on the matcher's terminator, which grep-regex withholds for patterns with
-  text anchors, so `grep -z 'x$'` searched the whole buffer and `$` never
-  matched before a NUL.
+- `src/searcher/core.rs`: `Core::is_line_by_line_fast` refuses the fast
+  line-by-line path for a NUL line terminator (`grep -z`) whatever the matcher
+  reports. Other terminators besides `\n` take that path only when the matcher
+  reports the same terminator. grep-regex reports none for a regex with a text
+  anchor (`^` or `$` outside multi-line mode) and keeps such a regex off the
+  fast path only for `\n`; under NUL the regex ran over a buffer of many
+  records, so `grep -z '[0-9]$'` selected no NUL-terminated record. The slow
+  line-by-line path strips each record's terminator before matching.
 - `Cargo.toml`: `publish = false`. The crates.io `Cargo.toml.orig`, `Cargo.lock`
   and VCS metadata are dropped; `BUILD.bazel` and `rustfmt.toml` are workspace
   wiring.

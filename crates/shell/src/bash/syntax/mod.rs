@@ -61,7 +61,7 @@ pub use crate::bash::syntax::{
 	features::{AliasLookup, Features, NO_ALIASES, NoAliases},
 	json::to_json,
 	parser::{ParseError, ParseErrorKind, Parser, Resume, TextMode, parse_text},
-	print::{PrintStyle, command_string, print, print_function_as, print_list},
+	print::{PrintStyle, command_string, print, print_function_as, print_list, word_text},
 	span::{NodeId, Pos, Span},
 	tree::{
 		AndOr, ArithText, ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr,
@@ -71,7 +71,7 @@ pub use crate::bash::syntax::{
 };
 pub(crate) use crate::bash::syntax::{
 	parser::{MAX_NESTING, RESERVED_WORDS},
-	print::zsh_text,
+	print::{dq_part_text, zsh_text},
 	util::ansi_decode_all,
 };
 

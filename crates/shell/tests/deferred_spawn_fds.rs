@@ -7,19 +7,22 @@
 
 #[path = "obash_support/executable.rs"]
 mod executable;
-mod owned_shell;
+mod real_bash;
 
-use std::{path::Path, sync::mpsc, time::Duration};
-
-use owned_shell::start;
+use std::{
+	path::{Path, PathBuf},
+	process::{Command, Stdio},
+	sync::mpsc,
+	time::Duration,
+};
 
 /// A wait that only names a hang.
 const HANG: Duration = Duration::from_secs(30);
 
-fn shells() -> Vec<(&'static str, String)> {
-	let mut shells = vec![("obash", executable::obash_path().to_owned())];
-	if Path::new("/bin/bash").exists() {
-		shells.push(("bash", "/bin/bash".to_owned()));
+fn shells() -> Vec<(&'static str, PathBuf)> {
+	let mut shells = vec![("obash", PathBuf::from(executable::obash_path()))];
+	if let Some(bash) = real_bash::real_bash() {
+		shells.push(("bash", bash));
 	}
 	shells
 }
@@ -73,17 +76,20 @@ const ROWS: &[(&str, &str, bool)] = &[
 	("closed, its open still waiting", "4<&-", false),
 ];
 
-/// One run of `script` under `shell`: the first line it writes, within
-/// [`HANG`]. The shell and what it left in its process group are killed
-/// however the run ends ([`owned_shell::Owned`]), and its end is waited for
-/// within [`HANG`] too.
-fn run(shell: &str, script: &str) -> Result<String, String> {
+fn run(shell: &Path, script: &str) -> Result<String, String> {
 	let dir = tempfile::tempdir().unwrap();
 	mkfifo(&dir.path().join("fifo"));
 	mkfifo(&dir.path().join("gate"));
 	std::fs::write(dir.path().join("other"), "other\n").unwrap();
-	let mut owned = start(shell, script, dir.path());
-	let out = owned.child.as_mut().unwrap().stdout.take().unwrap();
+	let mut child = Command::new(shell)
+		.args(["-c", script])
+		.env("D", dir.path())
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let out = child.stdout.take().unwrap();
 	let (tx, line) = mpsc::channel();
 	std::thread::spawn(move || {
 		use std::io::BufRead;
@@ -96,9 +102,7 @@ fn run(shell: &str, script: &str) -> Result<String, String> {
 	// does any more (obash's process substitution ends with the shell).
 	poke(&dir.path().join("gate"));
 	poke(&dir.path().join("fifo"));
-	let status = owned
-		.end_within(HANG, |_| format!("{got:?}, then no end within {HANG:?}"))?
-		.status;
+	let status = child.wait().unwrap();
 	match got {
 		Ok(Some(Ok(line))) if status.success() => Ok(line),
 		other => Err(format!("{other:?} {status}")),
@@ -149,9 +153,20 @@ cat "$D/out"
 	for (name, shell) in shells() {
 		let dir = tempfile::tempdir().unwrap();
 		mkfifo(&dir.path().join("fifo"));
-		let out = start(&shell, script, dir.path())
-			.end_within(HANG, |_| format!("{name}: no end within {HANG:?}"))
-			.unwrap_or_else(|e| panic!("{e}"));
+		let child = Command::new(&shell)
+			.args(["-c", script])
+			.env("D", dir.path())
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let (tx, done) = mpsc::channel();
+		std::thread::spawn(move || tx.send(child.wait_with_output()));
+		let out = done
+			.recv_timeout(HANG)
+			.unwrap_or_else(|_| panic!("{name}: no end"))
+			.unwrap();
 		assert_eq!(
 			String::from_utf8_lossy(&out.stdout),
 			"x\ny\nz\n",

@@ -148,6 +148,26 @@ pub trait Host {
 	/// `None` restores the default disposition. Its current disposition
 	/// stays as it is. Hosts without OS signals keep the default: nothing.
 	fn forget_ignored(&mut self, _signal: Signal) {}
+	/// Whether the shell may catch `signal` by its own rules, with no trap
+	/// set for it ([`Self::set_signal_trap`] with a catching action: bash's
+	/// EXIT trap catches its fatal signals, zsh `HUP`). A host embedded in a
+	/// runtime keeps the runtime's handlers of the signals it does not hand
+	/// over (its fault handlers). The default: every signal.
+	fn may_catch(&self, _signal: Signal) -> bool {
+		true
+	}
+	/// Forward the OS signals caught since the last call, now, to the
+	/// shell's [`ControlHandle::signal`](crate::bash::ControlHandle::signal).
+	/// A run loop forwards them between steps; the line editor asks before it
+	/// answers a `zle -F` handler's file, as zsh, whose signal handler has run
+	/// (a resize redrawn) by the time `select` reports the file; the engine
+	/// asks at the safepoint a host's signal handler stops the running vproc
+	/// at (it marks the control word, the process host's `WakeOnSignal`),
+	/// before it spawns an external and as a wait for what the shell runs
+	/// begins, so that a signal that came before is taken as come while the
+	/// shell ran shell code. Hosts without OS signals keep the default:
+	/// nothing.
+	fn forward_signals(&mut self) {}
 	/// The filesystem (hookable: VFS, devices, `/dev/fd`, `/dev/tcp`).
 	fn fs(&mut self) -> &mut dyn Fs;
 	/// The shell's own standard stream `fd`; `None` leaves it closed.
@@ -177,6 +197,15 @@ pub trait Host {
 	fn ppid(&self) -> u32;
 	/// Current user (`~`, `$UID`, `$EUID`).
 	fn user(&self) -> UserInfo;
+	/// The login name of the process's session (`getlogin`), which zsh's
+	/// `LOGNAME` starts as when it is not empty (zsh 5.9
+	/// `Src/params.c:841-846`; else the password database's name, as
+	/// [`Host::user`]). It can name another user than the uid's (macOS
+	/// answers the session's login name). `None` (the default): the host
+	/// has no login session of its own.
+	fn login_name(&self) -> Option<BString> {
+		None
+	}
 	/// The current user's login shell from the password database, for
 	/// `SHELL`. [`Shell::create`](crate::bash::Shell::create) and the in-engine
 	/// nested shell call it only when `SHELL` is not imported (as bash
@@ -454,6 +483,49 @@ pub struct SpawnSpec<'a> {
 	/// has no such process). `None` for every other spawn. Hosts that
 	/// cannot do this on their platform fail the spawn with `Unsupported`.
 	pub ctty:        Option<OsHandle>,
+	/// What the host does with a program the kernel refuses as busy
+	/// (`ETXTBSY`: a process holds it open for writing) ([`OnBusy`]).
+	pub on_busy:     OnBusy,
+}
+
+/// What a host does with a program the kernel refuses to run because a
+/// process holds it open for writing (`ETXTBSY`) ([`SpawnSpec::on_busy`]).
+///
+/// Shell sessions that are threads of one process meet this when one
+/// writes a program while another forks: the child holds a copy of the
+/// write descriptor until its own exec. A host tries such a program again
+/// after waits of about 1 s in all, then fails with `ETXTBSY`, as at once
+/// before; a host whose kernel never refuses a busy program ignores this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OnBusy {
+	/// The spawn completes once the program ran, or its waits ran out.
+	#[default]
+	Retry,
+	/// The spawn fails with `ETXTBSY` at once, without waiting. The engine
+	/// asks this for the external that gives a background job its `$!`:
+	/// it renders the report a refusal would print, then asks again with
+	/// [`OnBusy::Child`].
+	Fail,
+	/// The spawn returns once a process exists that tries the program
+	/// again itself, as bash's forked child is `$!` before its exec: the
+	/// script goes on, and only a use of the job (`wait $!`) waits for the
+	/// tries. The process holds only the descriptors the program gets
+	/// while it waits. When its last try still finds the program busy it
+	/// writes `report` to its fd 2 and exits with `status`; any other exec
+	/// failure is reported as a [`ChildRedirs`] exec failure, with
+	/// `exec_diag`. A host spawns a possible shell text file (no `#!`, no
+	/// NUL in its first line) as for [`OnBusy::Retry`]: its exec may yet
+	/// fail with `ENOEXEC`, which the engine runs as a script, and a process
+	/// already returned could not.
+	Child {
+		/// What the engine prints when the program stays busy, newline
+		/// included.
+		report:    BString,
+		/// The status of the command then.
+		status:    u8,
+		/// What precedes the description of any other exec failure.
+		exec_diag: BString,
+	},
 }
 
 /// The redirections a spawned process applies itself ([`SpawnSpec::redirs`]).
@@ -812,6 +884,15 @@ pub trait ExtProc: Send {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		None
 	}
+	/// Let the process outlive this handle: dropping it then leaves the
+	/// process running, as a [`crate::bash::Lineage::detached`] one is,
+	/// where a drop otherwise ends it (`TERM`, then `KILL`). The shell's own
+	/// end after bash's EXIT trap or zsh's `HUP` handler leaves its
+	/// foreground command running, as bash and zsh do: nothing ends it after
+	/// (a host may still list it among the shell's leftovers, as the test
+	/// kit's sweep does). The default does nothing (a host whose processes
+	/// end with the handle).
+	fn release(&mut self) {}
 }
 
 /// Where the writer of a tapped stream is in the script: the pipeline stage
@@ -857,6 +938,10 @@ pub trait PipeMirror: Send + Sync {
 	/// The pipe carries no more: its last writer or its last reader is gone.
 	/// Called once.
 	fn close(&self);
+	/// Tests: the pipe's last writer is gone (called once, also when a
+	/// reader's end closed the mirror before).
+	#[cfg(test)]
+	fn writers_gone(&self) {}
 }
 
 /// How an external process ended.
