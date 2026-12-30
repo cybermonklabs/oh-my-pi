@@ -30,6 +30,9 @@ function assistant(text: string): AssistantMessage {
  * follow-up turn starts `jobsStartedByFirstWake` more jobs. `retryBackoff` puts the
  * prompt turn or the first follow-up turn into a retry backoff that, as in the real
  * session, keeps `waitForIdle()` pending until dispose cancels the retry.
+ * `waitNoticeAtDispose` is a line the session manager says to its wait-notice
+ * subscribers while dispose waits for writes, as a real close says it from
+ * `SESSION_WAIT_NOTICE_AFTER_MS` on (`SessionManager.onWaitNotice`).
  */
 function sessionWithJobs(
 	settings: Settings,
@@ -39,6 +42,7 @@ function sessionWithJobs(
 		jobsStartedByFirstWake?: number;
 		settleMs?: number;
 		retryBackoff?: "prompt" | "follow-up";
+		waitNoticeAtDispose?: string;
 	} = {},
 ) {
 	const events: string[] = [];
@@ -47,6 +51,7 @@ function sessionWithJobs(
 	let delivered = 0;
 	let retrying = false;
 	const retryCancelled = Promise.withResolvers<void>();
+	const waitNoticeListeners = new Set<(line: string) => void>();
 	const waitForIdle = async () => {
 		if (retrying) await retryCancelled.promise;
 	};
@@ -61,6 +66,12 @@ function sessionWithJobs(
 			getCwd: () => process.cwd(),
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: (listener: (line: string) => void) => {
+				waitNoticeListeners.add(listener);
+				return () => {
+					waitNoticeListeners.delete(listener);
+				};
+			},
 		},
 		disableStopTimeTodoReminders: () => {},
 		prepareForHeadlessAdvisorDrain: () => events.push("advisor-drain"),
@@ -94,6 +105,10 @@ function sessionWithJobs(
 		getLastAssistantMessage: () => last,
 		dispose: async () => {
 			retryCancelled.resolve();
+			if (options.waitNoticeAtDispose !== undefined) {
+				events.push(`wait-notice(listeners=${waitNoticeListeners.size})`);
+				for (const listener of waitNoticeListeners) listener(options.waitNoticeAtDispose);
+			}
 			events.push(`dispose(pending=${pending})`);
 		},
 	};
@@ -248,6 +263,30 @@ describe("print mode async-result wake", () => {
 
 		expect(code).toBe(1);
 		expect(events).toEqual(["prompt:go", "advisor-drain", "dispose(pending=1)"]);
+	});
+
+	test("a wait the session says while print mode disposes it reaches stderr before the run returns", async () => {
+		const { lines } = captureStdout();
+		const stderr: string[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+			stderr.push(String(chunk));
+			return true;
+		}) as never);
+		const said = "waiting for this session's writes on /sessions/a.jsonl (3s; 1 path still holds a write)";
+		const { session, events } = sessionWithJobs(Settings.isolated(), 0, { waitNoticeAtDispose: said });
+
+		expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
+
+		// Print mode holds one subscription when the close says its wait, and the line goes to stderr, not the answer.
+		expect(events).toEqual([
+			"prompt:go",
+			"advisor-drain",
+			"advisor-catchup",
+			"wait-notice(listeners=1)",
+			"dispose(pending=0)",
+		]);
+		expect(stderr.filter(chunk => chunk.includes(said))).toEqual([`Warning: session ${said}\n`]);
+		expect(lines.join("")).toBe("started\n");
 	});
 });
 

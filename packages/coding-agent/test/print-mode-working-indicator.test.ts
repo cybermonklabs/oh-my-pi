@@ -72,6 +72,7 @@ function createDelayedSession(
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 			appendModeChange: (mode: string, data?: Record<string, unknown>) => {
 				modeChanges.push({ mode, data });
 				return "mode-change";
@@ -308,6 +309,7 @@ describe("print mode working indicator", () => {
 				getEntries: () => [],
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			settings: Settings.isolated(),
 			extensionRunner: undefined,
@@ -373,6 +375,7 @@ describe("print mode working indicator", () => {
 				getEntries: () => [],
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			settings: Settings.isolated(),
 			extensionRunner: undefined,
@@ -421,6 +424,7 @@ describe("print mode working indicator", () => {
 				getEntries: () => [],
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 			},
 			settings: Settings.isolated(),
 			extensionRunner: undefined,
