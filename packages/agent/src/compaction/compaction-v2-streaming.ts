@@ -804,10 +804,13 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 	// Responses `error` events carry code/message at the top level.
 	const message = stringField(error ?? event, "message");
 	const code = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
-	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}`;
+	// In the position every reader of a refusal takes a code from.
+	const refusal = code === "cyber_policy" ? " (code=cyber_policy)" : "";
+	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}${refusal}`;
 }
 
 function isRetryableCompactionError(error: Error): boolean {
+	if (AIError.isCyberPolicyRefusal(error)) return false;
 	// Post-send WebSocket failures must not silently replay over HTTP.
 	if (error instanceof ResponsesWebSocketTransportError || error.name === "CodexWebSocketTransportError") {
 		return false;

@@ -2970,7 +2970,9 @@ export class SessionAdvisors {
 			phase,
 		});
 
+		const walk = new RefusalWalk();
 		for (const candidate of candidates) {
+			if (walk.skips(candidate)) continue;
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisorProviderSessionId, { signal });
 			if (!apiKey) continue;
 			if (
@@ -3032,6 +3034,7 @@ export class SessionAdvisors {
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				walk.note(candidate, error);
 				const id = AIError.classify(error, candidate.api);
 				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
