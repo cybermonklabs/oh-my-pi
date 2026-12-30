@@ -31,6 +31,7 @@ import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-cred
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
+import { productIdentityKeys } from "@oh-my-pi/pi-catalog/identity";
 import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import {
@@ -679,6 +680,20 @@ export class TurnRecovery {
 	 * saga (`#takeRetrySaga()`), so no turn inherits another turn's walk and no ending saga clears a newer one's.
 	 */
 	readonly #refusalWalkTried = new Set<string>();
+	/**
+	 * Refusal exclusions last the saga so cyclic chains cannot repeatedly resend content to a model that
+	 * already rejected it. The provider/id set covers models without catalog product keys; the product
+	 * set below also catches other providers and routes.
+	 */
+	readonly #refusedModels = new Set<string>();
+	/**
+	 * The catalog's product keys (`productIdentityKeys`) of each such model: the key of the id
+	 * its provider is sent and the key of its own catalog id, each when it has one. The same
+	 * model on another provider, under another spelling or on a route of it shares one of them,
+	 * and different products that share a class, family and revision do not. Cleared with
+	 * `#refusalWalkTried`.
+	 */
+	readonly #refusedIdentities = new Set<string>();
 	/** Unchanged resends each model got after its refusals in the current retry saga. Cleared when a saga starts. */
 	readonly #refusalRetries = new Map<string, number>();
 	/**
@@ -1500,9 +1515,30 @@ export class TurnRecovery {
 		return parsed ? formatRetryFallbackBaseSelector(parsed) : selector;
 	}
 
+	/**
+	 * Whether `model` refused in the current retry saga, under any name: by its `provider/id`,
+	 * which every spelling and route that resolves to it shares (an alias such as `pi/default`,
+	 * an id without the catalog revision suffix, `@upstream`), or by one of its product keys
+	 * (`productIdentityKeys`), which the same model served by another provider or on another
+	 * route shares.
+	 */
+	#refusedInTurn(model: Model): boolean {
+		if (this.#refusedModels.has(`${model.provider}/${model.id}`)) return true;
+		if (this.#refusedIdentities.size === 0) return false;
+		return productIdentityKeys(model).some(key => this.#refusedIdentities.has(key));
+	}
+
+	/** Records `model`, the model a classifier refusal came from, by every key `#refusedInTurn` reads. */
+	#recordRefusedModel(model: Model): void {
+		this.#refusedModels.add(`${model.provider}/${model.id}`);
+		for (const key of productIdentityKeys(model)) this.#refusedIdentities.add(key);
+	}
+
 	/** Resolve the pending retry promise; the saga is over, and so is its fallback walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
+		this.#refusedModels.clear();
+		this.#refusedIdentities.clear();
 		this.#heldRoutes.clear();
 		this.#walkStartedOver = false;
 		this.#accountPolicyRotationsRemaining.clear();
@@ -3122,7 +3158,7 @@ export class TurnRecovery {
 			const route = formatModelStringWithRouting(model);
 			return (
 				left.has(candidate) ||
-				(this.#refusalWalkTried.size > 0 && this.#refusalWalkTried.has(this.#refusalWalkKey(route))) ||
+				this.#refusedInTurn(model) ||
 				this.#heldRoutes.has(route) ||
 				// The retries of a turn are that turn, and a return belongs to the next one.
 				(candidate.returning === true && this.isRetrying && !this.#walkStartedOver) ||
@@ -4478,7 +4514,12 @@ export class TurnRecovery {
 					!connectionHold) ||
 					options?.fireworksFastFallback === true);
 			if (walks) {
-				if (classifierRefusal) this.#refusalWalkTried.add(refusalWalkKey);
+				if (classifierRefusal) {
+					this.#refusalWalkTried.add(refusalWalkKey);
+					// The walk passes over an entry by the model it resolves to, so the
+					// model in use is recorded, not only its selector.
+					this.#recordRefusedModel(currentModel);
+				}
 				if (longUsageLimitFallback) {
 					this.#spentQuotaProvider = currentModel.provider;
 					this.#heldRoutes.clear();

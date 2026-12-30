@@ -42,7 +42,7 @@ A session holds two models. The **requested model** is the one a person, a setti
 
 The agent asks the session once per run, before the run sends or records anything, which model serves it (`Agent.setRouteHook`), and every request of the run goes there. The router takes the requested model, then the entries of its `retry.fallbackChains` chain and of those models' own chains, and answers with the first that:
 
-- the turn has not left already (a model whose retries failed, the requested one included; a model that refused the content; a provider whose quota a long usage limit spent),
+- the turn has not left already (a model whose retries failed, the requested one included; a model that refused the content, also under another name: on another provider, in another spelling or on another route of it (`productIdentityKeys`); a provider whose quota a long usage limit spent),
 - has a thinking level within the session's ceiling,
 - holds the conversation in its context window. The requested model and the one that serves compact when they do not; another fallback is taken over its window only for a new turn that no fitting model can serve, with automatic compaction on,
 - is not cooling,
