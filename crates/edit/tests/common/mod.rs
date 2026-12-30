@@ -198,9 +198,19 @@ fn substitute_tags(value: &mut Value, tags: &[(String, String)]) {
 	}
 }
 
+/// Cargo runs from the crate root; Bazel stages the fixtures as `data`
+/// under the workspace runfiles root.
+pub fn fixtures_root() -> PathBuf {
+	let fixtures = Path::new("tests/fixtures");
+	if fixtures.is_dir() {
+		return fixtures.to_path_buf();
+	}
+	PathBuf::from("crates/edit/tests/fixtures")
+}
+
 /// Run every case in a fixture file for `default_mode`.
 pub async fn run_fixture(path: impl AsRef<Path>, default_mode: EditMode) {
-	let path = Path::new("tests/fixtures").join(path);
+	let path = fixtures_root().join(path);
 	let text = std::fs::read_to_string(&path)
 		.unwrap_or_else(|e| panic!("read fixture {}: {e}", path.display()));
 	let root: Value = serde_json::from_str(&text)
