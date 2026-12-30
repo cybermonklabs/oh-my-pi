@@ -25,7 +25,7 @@ import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
 import { SessionExclusiveStopError } from "../session/session-manager";
-import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
+import { attachStorageUserWarnings, storageWarningLine } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -165,42 +165,119 @@ class SerialStdout {
 }
 
 /**
- * Serialized print-mode stderr lines (persistence diagnostics, a session's wait lines, MCP readiness).
+ * How long print mode waits for stderr to take the lines it queued: from the first such wait at the end of a run, or
+ * from the start of a signal's teardown. It ends inside postmortem's 10 s cleanup pass, so the teardown gives up and
+ * names what stderr did not take before that pass can end the process.
+ */
+export const PRINT_MODE_STDERR_WAIT_MS = 8_000;
+
+/**
+ * Print mode's stderr lines, in order and with backpressure.
  *
  * process.stderr.write is fire-and-forget as well: a line buffered behind a full pipe is still undelivered when the
- * process ends. Each line is written once the one before it was accepted (`drain` on a full pipe), and both ends of a
- * run wait on {@link drained}: the return of {@link runPrintMode}, and a signal's teardown, after which postmortem
- * exits at once.
+ * process ends. A line is written at once while nothing waits, else once the stream took the line before it (`drain`).
+ * Both ends of a run wait on {@link flush}: the return of {@link runPrintMode}, and a signal's teardown, after which
+ * postmortem exits at once. That wait is bounded ({@link PRINT_MODE_STDERR_WAIT_MS}), so a stderr nobody reads cannot
+ * hold the run open; the log names each line stderr had not taken by then.
  */
 class SerialStderr {
-	#tail: Promise<void> = Promise.resolve();
+	/** Lines not yet handed to the stream, oldest first. */
+	readonly #queued: string[] = [];
+	/** The line after which the stream asked to wait: written, and not taken until `drain` (or `error`/`close`). */
+	#held: string | undefined;
+	#stopHolding: (() => void) | undefined;
+	/** The flushes waiting for the queue to empty. */
+	readonly #emptied: (() => void)[] = [];
+	/** The end of every wait: the earliest deadline a flush asked for. */
+	#deadlineAt = Number.POSITIVE_INFINITY;
+	/** Set once a wait ran out: the stream is taken as unread, and later lines go to it unpaced. */
+	#gaveUp = false;
+	/** Lines stderr had not taken when a wait ran out, or refused after it; the next flush names them. */
+	readonly #notTaken: string[] = [];
 
 	writeLine(line: string): void {
-		this.#tail = this.#tail
-			.then(async () => {
-				if (process.stderr.write(`${line}\n`)) return;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				// A closed stream never emits `drain`; resolve on error/close too so
-				// an undeliverable diagnostic cannot strand the tail.
-				const settle = (): void => {
-					process.stderr.off("drain", settle);
-					process.stderr.off("error", settle);
-					process.stderr.off("close", settle);
-					resolve();
-				};
-				process.stderr.on("drain", settle);
-				process.stderr.on("error", settle);
-				process.stderr.on("close", settle);
-				await promise;
-			})
-			// A stderr that throws (EPIPE) must not poison the tail: it would skip
-			// every later diagnostic and reject the awaited tail.
-			.catch(() => {});
+		if (this.#gaveUp) {
+			if (!this.#write(line)) this.#notTaken.push(line);
+			return;
+		}
+		this.#queued.push(line);
+		this.#pump();
 	}
 
-	/** Settles once every line written so far was accepted, or its stream failed or closed; never rejects. */
-	drained(): Promise<void> {
-		return this.#tail;
+	/**
+	 * Wait until the stream took every line queued so far, or failed, or closed: at most until
+	 * {@link PRINT_MODE_STDERR_WAIT_MS} after `since` (default now; an earlier deadline asked for before stands). The
+	 * lines it had not taken by then go to the stream unpaced, are named in the log, and are the answer. Never rejects.
+	 */
+	async flush(since: number = performance.now()): Promise<readonly string[]> {
+		this.#deadlineAt = Math.min(this.#deadlineAt, since + PRINT_MODE_STDERR_WAIT_MS);
+		if (!this.#gaveUp && this.#held !== undefined) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#emptied.push(resolve);
+			const timer = setTimeout(resolve, Math.max(0, this.#deadlineAt - performance.now()));
+			try {
+				await promise;
+			} finally {
+				clearTimeout(timer);
+			}
+			if (this.#held !== undefined) this.#giveUp();
+		}
+		const notTaken = this.#notTaken.splice(0);
+		if (notTaken.length > 0) {
+			logger.warn("Print mode stopped waiting for stderr; these lines may never reach it", {
+				waitMs: PRINT_MODE_STDERR_WAIT_MS,
+				lines: notTaken,
+			});
+		}
+		return notTaken;
+	}
+
+	/** Write queued lines until the stream asks to wait. */
+	#pump(): void {
+		while (this.#held === undefined && this.#queued.length > 0) {
+			const line = this.#queued.shift() as string;
+			if (!this.#write(line)) this.#hold(line);
+		}
+		if (this.#held === undefined) for (const resolve of this.#emptied.splice(0)) resolve();
+	}
+
+	/** Hand `line` to the stream; false when the stream asks to wait. */
+	#write(line: string): boolean {
+		try {
+			return process.stderr.write(`${line}\n`);
+		} catch {
+			// A stderr that throws (EPIPE) takes nothing: its line is dropped and the queue goes on, so no wait strands.
+			return true;
+		}
+	}
+
+	#hold(line: string): void {
+		this.#held = line;
+		// A closed stream never emits `drain`: `error` and `close` end the wait as well.
+		const stop = (): void => {
+			process.stderr.off("drain", release);
+			process.stderr.off("error", release);
+			process.stderr.off("close", release);
+			this.#stopHolding = undefined;
+		};
+		const release = (): void => {
+			stop();
+			this.#held = undefined;
+			this.#pump();
+		};
+		this.#stopHolding = stop;
+		process.stderr.on("drain", release);
+		process.stderr.on("error", release);
+		process.stderr.on("close", release);
+	}
+
+	#giveUp(): void {
+		this.#gaveUp = true;
+		this.#stopHolding?.();
+		this.#notTaken.push(this.#held as string, ...this.#queued);
+		this.#held = undefined;
+		for (const line of this.#queued.splice(0)) this.#write(line);
+		for (const resolve of this.#emptied.splice(0)) resolve();
 	}
 }
 
@@ -219,6 +296,8 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	let signalReason: postmortem.Reason | undefined;
 	const cancelSignalTeardown = postmortem.register("print-mode-session", async reason => {
 		signalReason = reason;
+		// The stderr waits below end PRINT_MODE_STDERR_WAIT_MS after the signal, inside postmortem's cleanup pass.
+		const signalledAt = performance.now();
 		// Join stdout only after dispose: event forwarding stays live through its
 		// bounded run drain, so a tool settling there still enqueues its terminal
 		// record. Postmortem exits once this callback settles (issue #18450).
@@ -227,20 +306,22 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		} catch (error) {
 			// The disposal failure stays primary; a write error behind it is secondary.
 			await stdout.drained().catch(() => {});
-			await stderr.drained();
+			await stderr.flush(signalledAt);
 			throw error;
 		}
 		try {
 			await stdout.drained();
 		} finally {
 			// What dispose said on stderr (a wait it held, a store failure) can be queued behind a full pipe, and
-			// postmortem exits once this callback settles: a line still queued then is never written. Postmortem's
-			// cleanup deadline bounds this wait for a stderr nobody reads.
-			await stderr.drained();
+			// postmortem exits once this callback settles: a line still queued then is never written. This wait ends
+			// before postmortem's 10 s pass deadline (which another registration's longer `deadlineMs`, such as an OAuth
+			// refresh, holds open), so the lines stderr did not take are named before the process ends.
+			await stderr.flush(signalledAt);
 		}
 	});
-	// The storage provider's warnings go to stderr: stdout is the answer (or the JSON stream).
-	const detachStorageWarnings = attachStorageUserWarnings(writeStorageWarningToStderr);
+	// The storage provider's warnings go to stderr: stdout is the answer (or the JSON stream). They take their turn in
+	// the stderr queue, so one said while a line waits there (during dispose, say) does not overtake it.
+	const detachStorageWarnings = attachStorageUserWarnings(message => stderr.writeLine(storageWarningLine(message)));
 	try {
 		return await runPrintModeCore(session, options, stdout, stderr, () => signalReason !== undefined);
 	} finally {
@@ -280,8 +361,10 @@ async function runPrintModeCore(
 			}
 		: undefined;
 
-	// Every stderr line of the run goes through `stderr`, in order and with backpressure; the run waits for it before it
-	// returns, and a signal's teardown waits for it before postmortem exits.
+	// Every line print mode itself writes to stderr goes through `stderr`, so each keeps its place behind the lines
+	// queued before it; the run and a signal's teardown both wait for it, bounded, before they end. Writers outside print
+	// mode (postmortem's own wait lines, the logger's console, a session's exclusive-stop line) write to the stream
+	// directly and can still land between these lines.
 	const writeStderrLine = (line: string): void => stderr.writeLine(line);
 	// Route slash input through the shared dispatcher so builtins run locally
 	// (e.g. `/mcp reauth <name>` opens the browser) instead of prompting the
@@ -430,12 +513,12 @@ async function runPrintModeCore(
 	await initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
 		reportSendError: (action, err) => {
-			process.stderr.write(
-				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
+			writeStderrLine(
+				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}`,
 			);
 		},
 		reportRuntimeError: err => {
-			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
+			writeStderrLine(`Extension error (${err.extensionPath}): ${err.error}`);
 		},
 		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
 	});
@@ -455,8 +538,8 @@ async function runPrintModeCore(
 		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
 		!planYolo;
 	if (planStartupIgnored) {
-		process.stderr.write(
-			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
+		writeStderrLine(
+			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.",
 		);
 	}
 
@@ -529,7 +612,7 @@ async function runPrintModeCore(
 	let wroteTextWorkingIndicator = false;
 	const writeTextWorkingIndicator = (): void => {
 		if (mode !== "text" || wroteTextWorkingIndicator) return;
-		process.stderr.write("Working...\n");
+		writeStderrLine("Working...");
 		wroteTextWorkingIndicator = true;
 	};
 	/**
@@ -694,7 +777,7 @@ async function runPrintModeCore(
 				assistantMsg.stopReason !== "error" &&
 				assistantMsg.stopReason !== "aborted"
 			) {
-				process.stderr.write(`${sanitizeText(assistantMsg.errorDisplayMessage ?? assistantMsg.errorMessage)}\n`);
+				writeStderrLine(sanitizeText(assistantMsg.errorDisplayMessage ?? assistantMsg.errorMessage));
 			}
 
 			// Output text content; narration the provider returned as thinking is part of the reply.
@@ -748,29 +831,31 @@ async function runPrintModeCore(
 		if (failures.some(failure => failure instanceof SessionExclusiveStopError)) durabilityFailure = true;
 		else {
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || !failures.includes(latched)) throw error;
+			if (!latched || !failures.includes(latched)) {
+				// Any other rejection leaves the run as it is. What dispose said on stderr first (a wait it held) goes out
+				// before it, within the bounded wait.
+				await stderr.flush();
+				throw error;
+			}
 			durabilityFailure = true;
 			// The store is still failing at teardown, so this is the moment the
 			// transcript stops being retryable and becomes lost.
 			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
-			await stderr.drained();
+			await stderr.flush();
 		}
 	}
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
-	// line, same ordering after dispose, without terminating the process here.
+	// line, after dispose and behind every stderr line queued before it, without
+	// terminating the process here.
 	if (mode === "text" && terminalFailure) {
 		const errorLine = routeStop
 			? routeStop.reason
 			: assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`);
-		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			process.stderr.once("drain", resolve);
-			await promise;
-		}
+		if (errorLine) writeStderrLine(sanitizeText(errorLine));
 	}
 
-	await stderr.drained();
+	await stderr.flush();
 	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
 	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
 	if (

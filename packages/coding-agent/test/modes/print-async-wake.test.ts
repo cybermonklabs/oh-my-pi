@@ -13,13 +13,15 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { warnStorageUser } from "@oh-my-pi/pi-coding-agent/session/storage-user-warnings";
 import { cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 
 function assistant(text: string): AssistantMessage {
 	return { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } as unknown as AssistantMessage;
@@ -127,7 +129,11 @@ function captureStdout(): { lines: string[] } {
 	return { lines };
 }
 
-afterEach(() => {
+/** What a row left running, joined when it ends: before its mocks are restored, also after a failed assertion. */
+const rowEnds: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+	for (const end of rowEnds.splice(0).reverse()) await end();
 	vi.restoreAllMocks();
 });
 
@@ -291,24 +297,172 @@ describe("print mode async-result wake", () => {
 	});
 });
 
+/** The `n`th wait line a session says in row `row`: each row's lines name their own file, so no row reads another's. */
+function waitSaid(row: string, n: 1 | 2): string {
+	return `${n === 1 ? "waiting" : "still waiting"} for this session's writes on /sessions/${row}.jsonl (${3 * n}s; 1 path still holds a write)`;
+}
+
+/** That wait line as print mode puts it on stderr, without its newline. */
+function waitLine(row: string, n: 1 | 2): string {
+	return `Warning: session ${waitSaid(row, n)}`;
+}
+
+/** The chunks of `stderr` that are row `row`'s wait lines. */
+function rowWaitLines(stderr: readonly string[], row: string): string[] {
+	return stderr.filter(chunk => chunk.includes(`/sessions/${row}.jsonl`));
+}
+
+const STDERR_EVENTS = ["drain", "error", "close"] as const;
+
+function nextTurn(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
 /**
- * A session whose dispose says each of `lines` to the session manager's wait-notice subscribers. With `holdPrompt`
- * the prompt stays pending until `releasePrompt`, as a turn a signal stops does.
+ * This row's stderr. The write of the chunk that holds `fullAt` returns false (the pipe is full); `drain` follows on a
+ * later macrotask, or with `neverDrain` only once the row ends. Returns every chunk written, in order. When the row
+ * ends, also after a failed assertion, the stream drains while this row's mock still holds it and the listeners the
+ * row left on it go: a line this row left queued cannot reach the next row.
  */
-function sessionSayingAtDispose(lines: readonly string[], options: { holdPrompt?: boolean } = {}) {
+function rowStderr(fullAt: string | undefined, options: { neverDrain?: boolean } = {}): string[] {
+	const chunks: string[] = [];
+	const before = new Map(STDERR_EVENTS.map(event => [event, new Set(process.stderr.listeners(event))]));
+	let full = false;
+	vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+		const text = String(chunk);
+		chunks.push(text);
+		if (fullAt === undefined || full || !text.includes(fullAt)) return true;
+		full = true;
+		if (!options.neverDrain) setImmediate(() => process.stderr.emit("drain"));
+		return false;
+	}) as never);
+	rowEnds.push(async () => {
+		await nextTurn();
+		process.stderr.emit("drain");
+		await nextTurn();
+		for (const event of STDERR_EVENTS) {
+			for (const listener of process.stderr.listeners(event)) {
+				if (!before.get(event)?.has(listener)) process.stderr.off(event, listener as (...args: unknown[]) => void);
+			}
+		}
+	});
+	return chunks;
+}
+
+/** A stdout that takes every write at once. Returns every chunk written. */
+function rowStdout(): string[] {
+	const chunks: string[] = [];
+	vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, cb?: (err?: Error | null) => void) => {
+		chunks.push(String(chunk));
+		cb?.();
+		return true;
+	}) as never);
+	return chunks;
+}
+
+/** A stdout that holds the first write's callback until `failHeld` fails it, as a pipe whose reader went away. */
+function heldStdout(): { chunks: string[]; failHeld: (error: Error) => void } {
+	const chunks: string[] = [];
+	let held: ((err?: Error | null) => void) | undefined;
+	vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, cb?: (err?: Error | null) => void) => {
+		chunks.push(String(chunk));
+		if (chunks.length === 1) held = cb;
+		else cb?.();
+		return true;
+	}) as never);
+	return { chunks, failHeld: error => held?.(error) };
+}
+
+/** The callback print mode registers for a signal's teardown; postmortem exits as soon as it settles. */
+function captureTeardown(): () => (reason: postmortem.Reason) => void | Promise<void> {
+	let teardown: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
+	vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
+		if (id === "print-mode-session") teardown = callback;
+		return () => {};
+	});
+	return () => {
+		if (!teardown) throw new Error("print mode registered no signal teardown");
+		return teardown;
+	};
+}
+
+/** Joins `work` when the row ends: its prompt released and its stderr drained, so nothing of it outlives the row. */
+function endWithRow(work: Promise<unknown>, releasePrompt?: () => void): void {
+	void work.catch(() => {});
+	rowEnds.push(async () => {
+		releasePrompt?.();
+		process.stderr.emit("drain");
+		// A cap, not a wait: a run the row's own failure left stuck must not hold every later row.
+		await Promise.race([work.catch(() => {}), Bun.sleep(5_000)]);
+	});
+}
+
+/** The lines print mode's log names as ones stderr did not take. */
+function namedNotTaken(warn: { mock: { calls: unknown[][] } }): unknown[] {
+	return warn.mock.calls
+		.filter(([message]) => String(message).includes("stopped waiting for stderr"))
+		.map(([, context]) => (context as { lines?: unknown } | undefined)?.lines);
+}
+
+/**
+ * A session that says two wait lines (row `row`'s) to the session manager's wait-notice subscribers: during its first
+ * dispose, or during the prompt with `sayAt: "prompt"`. With `holdPrompt` the prompt stays pending until
+ * `releasePrompt`, as a turn a signal stops does. With `extensions`, an extension runner whose runtime errors
+ * `extensionError` reports.
+ */
+function rowSession(
+	row: string,
+	options: {
+		sayAt?: "prompt" | "dispose";
+		holdPrompt?: boolean;
+		afterSay?: () => void;
+		disposeRejects?: Error;
+		last?: AssistantMessage;
+		settings?: Settings;
+		extensions?: boolean;
+	} = {},
+) {
 	const listeners = new Set<(line: string) => void>();
 	const promptStarted = Promise.withResolvers<void>();
 	const promptReleased = Promise.withResolvers<void>();
+	let reportExtensionError: ((error: unknown) => void) | undefined;
+	let disposed = false;
 	let last: AssistantMessage | undefined;
+	const say = (): void => {
+		for (const listener of listeners) {
+			listener(waitSaid(row, 1));
+			listener(waitSaid(row, 2));
+		}
+		options.afterSay?.();
+	};
+	const extensionRunner = {
+		initialize: () => {},
+		onError: (listener: (error: unknown) => void) => {
+			reportExtensionError = listener;
+		},
+		sends: {
+			withHeld: async (work: () => Promise<void>) => {
+				await work();
+			},
+			drain: async () => {},
+		},
+		emit: async () => {},
+	};
 	const session = {
-		extensionRunner: undefined,
+		extensionRunner: options.extensions ? extensionRunner : undefined,
+		getAgentId: () => undefined,
+		discoverStartupSkillPaths: async () => {},
+		refreshMCPTools: async () => {},
 		subscribe: () => () => {},
-		settings: Settings.isolated(),
+		settings: options.settings ?? Settings.isolated(),
 		isDisposed: false,
 		sessionManager: {
 			buildSessionContext: () => ({ messages: [] }),
 			getEntries: () => [],
 			getCwd: () => process.cwd(),
+			getHeader: () => ({ type: "session", id: row }),
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
 			onWaitNotice: (listener: (line: string) => void) => {
@@ -327,81 +481,298 @@ function sessionSayingAtDispose(lines: readonly string[], options: { holdPrompt?
 		getLastAssistantMessage: () => last,
 		waitForIdle: async () => {},
 		prompt: async () => {
-			last = assistant("started");
+			last = options.last ?? assistant("started");
 			promptStarted.resolve();
+			if (options.sayAt === "prompt") say();
 			if (options.holdPrompt) await promptReleased.promise;
 		},
 		dispose: async () => {
-			for (const listener of listeners) for (const line of lines) listener(line);
+			if (disposed) return;
+			disposed = true;
+			if (options.sayAt !== "prompt") say();
+			if (options.disposeRejects) throw options.disposeRejects;
 		},
 	};
 	return {
 		session: session as unknown as AgentSession,
 		promptStarted: promptStarted.promise,
 		releasePrompt: () => promptReleased.resolve(),
+		extensionError: (error: unknown) => reportExtensionError?.(error),
 	};
 }
 
-/**
- * A full stderr pipe: the write of the chunk that holds `fullAt` returns false, and `drain` comes on a later
- * macrotask. Returns every chunk written, in order.
- */
-function backpressuredStderr(fullAt: string): string[] {
-	const chunks: string[] = [];
-	let full = false;
-	vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-		chunks.push(String(chunk));
-		if (full || !String(chunk).includes(fullAt)) return true;
-		full = true;
-		setImmediate(() => process.stderr.emit("drain"));
-		return false;
-	}) as never);
-	return chunks;
+/** A failed final answer: text mode prints its error as the run's last stderr line and exits 1. */
+function failedAnswer(errorMessage: string): AssistantMessage {
+	return { role: "assistant", content: [], stopReason: "error", errorMessage } as unknown as AssistantMessage;
 }
 
 describe("print mode wait lines on a full stderr", () => {
-	const first = "waiting for this session's writes on /sessions/a.jsonl (3s; 1 path still holds a write)";
-	const second = "still waiting for this session's writes on /sessions/a.jsonl (6s; 1 path still holds a write)";
-
 	test("every wait line queued behind a full stderr is on stderr when the run returns", async () => {
-		const { lines } = captureStdout();
-		const stderr = backpressuredStderr(first);
-		const { session } = sessionSayingAtDispose([first, second]);
+		const stdout = rowStdout();
+		const stderr = rowStderr(waitSaid("p5", 1));
+		const { session } = rowSession("p5");
 
 		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
 		const atReturn = stderr.slice();
 
 		expect(code).toBe(0);
 		// The second line waits for `drain` behind the first: only a run that waits for its stderr queue has written it.
-		expect(atReturn.filter(chunk => chunk.includes("for this session's writes"))).toEqual([
-			`Warning: session ${first}\n`,
-			`Warning: session ${second}\n`,
-		]);
-		expect(lines.join("")).toBe("started\n");
+		expect(rowWaitLines(atReturn, "p5")).toEqual([`${waitLine("p5", 1)}\n`, `${waitLine("p5", 2)}\n`]);
+		expect(stdout.join("")).toBe("started\n");
 	});
 
 	test("a signal's teardown waits for the wait lines its dispose queued behind a full stderr", async () => {
-		captureStdout();
-		const stderr = backpressuredStderr(first);
-		let teardown: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
-		vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
-			if (id === "print-mode-session") teardown = callback;
-			return () => {};
-		});
-		const { session, promptStarted, releasePrompt } = sessionSayingAtDispose([first, second], { holdPrompt: true });
+		rowStdout();
+		const stderr = rowStderr(waitSaid("n2", 1));
+		const teardown = captureTeardown();
+		const { session, promptStarted, releasePrompt } = rowSession("n2", { holdPrompt: true });
 
 		const run = runPrintMode(session, { mode: "text", messages: ["go"] });
+		endWithRow(run, releasePrompt);
 		await promptStarted;
-		if (!teardown) throw new Error("print mode registered no signal teardown");
 		// Postmortem exits the process as soon as this teardown settles: a line still queued then is never written.
-		await teardown(postmortem.Reason.SIGTERM);
+		await teardown()(postmortem.Reason.SIGTERM);
 		const atTeardownEnd = stderr.slice();
-		releasePrompt();
-		await run;
 
-		expect(atTeardownEnd.filter(chunk => chunk.includes("for this session's writes"))).toEqual([
-			`Warning: session ${first}\n`,
-			`Warning: session ${second}\n`,
+		expect(rowWaitLines(atTeardownEnd, "n2")).toEqual([`${waitLine("n2", 1)}\n`, `${waitLine("n2", 2)}\n`]);
+	});
+
+	for (const full of [true, false]) {
+		const row = full ? "r1" : "c1";
+		test(`a signal's teardown whose dispose rejects waits for the wait lines that dispose queued (stderr full: ${full})`, async () => {
+			rowStdout();
+			const stderr = rowStderr(full ? waitSaid(row, 1) : undefined);
+			const teardown = captureTeardown();
+			const failure = new Error(`${row}: dispose failed`);
+			const { session, promptStarted, releasePrompt } = rowSession(row, {
+				holdPrompt: true,
+				disposeRejects: failure,
+			});
+
+			const run = runPrintMode(session, { mode: "text", messages: ["go"] });
+			endWithRow(run, releasePrompt);
+			await promptStarted;
+			let rejected: unknown;
+			await Promise.resolve(teardown()(postmortem.Reason.SIGTERM)).catch(error => {
+				rejected = error;
+			});
+			const atTeardownEnd = stderr.slice();
+
+			expect(rejected).toBe(failure);
+			expect(rowWaitLines(atTeardownEnd, row)).toEqual([`${waitLine(row, 1)}\n`, `${waitLine(row, 2)}\n`]);
+		});
+	}
+
+	test("a signal's teardown whose stdout fails waits for the wait lines dispose queued behind a full stderr", async () => {
+		const stdout = heldStdout();
+		const stderr = rowStderr(waitSaid("r2", 1));
+		const teardown = captureTeardown();
+		const epipe = Object.assign(new Error("write EPIPE (r2)"), { code: "EPIPE" });
+		const { session, promptStarted, releasePrompt } = rowSession("r2", {
+			holdPrompt: true,
+			afterSay: () => stdout.failHeld(epipe),
+		});
+
+		const run = runPrintMode(session, { mode: "json", messages: ["go"] });
+		endWithRow(run, releasePrompt);
+		await promptStarted;
+		let rejected: unknown;
+		await Promise.resolve(teardown()(postmortem.Reason.SIGTERM)).catch(error => {
+			rejected = error;
+		});
+		const atTeardownEnd = stderr.slice();
+
+		expect(stdout.chunks.length).toBeGreaterThan(0);
+		expect(rejected).toBe(epipe);
+		expect(rowWaitLines(atTeardownEnd, "r2")).toEqual([`${waitLine("r2", 1)}\n`, `${waitLine("r2", 2)}\n`]);
+	});
+
+	test("a dispose rejection leaves the run only after the wait lines that dispose queued are on stderr", async () => {
+		rowStdout();
+		const stderr = rowStderr(waitSaid("s5", 1));
+		const failure = new Error("s5: dispose failed");
+		const { session } = rowSession("s5", { disposeRejects: failure });
+
+		let rejected: unknown;
+		let atRejection: string[] = [];
+		await runPrintMode(session, { mode: "text", messages: ["go"] }).catch(error => {
+			rejected = error;
+			atRejection = stderr.slice();
+		});
+
+		expect(rejected).toBe(failure);
+		expect(rowWaitLines(atRejection, "s5")).toEqual([`${waitLine("s5", 1)}\n`, `${waitLine("s5", 2)}\n`]);
+	});
+});
+
+describe("print mode waits a bounded time for a stderr nobody reads", () => {
+	test("the run returns at the bound, and the log names the lines stderr did not take", async () => {
+		rowStdout();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		rowStderr(waitSaid("b1", 1), { neverDrain: true });
+		const { session } = rowSession("b1");
+
+		// Real time on purpose: the bound is a real timer that has to end before postmortem's real 10 s pass deadline.
+		// The 12 s cap reads an unbounded wait as "still pending" instead of a test timeout.
+		const startedAt = performance.now();
+		const run = runPrintMode(session, { mode: "text", messages: ["go"] });
+		endWithRow(run);
+		const outcome = await Promise.race([run.then(code => ({ code })), Bun.sleep(12_000).then(() => "still pending")]);
+		const elapsed = performance.now() - startedAt;
+
+		expect(outcome).toEqual({ code: 0 });
+		// PRINT_MODE_STDERR_WAIT_MS (8 s) from the first wait, inside postmortem's 10 s cleanup pass.
+		expect(elapsed).toBeGreaterThanOrEqual(7_500);
+		expect(elapsed).toBeLessThan(10_000);
+		expect(namedNotTaken(warn)).toEqual([[waitLine("b1", 1), waitLine("b1", 2)]]);
+	}, 30_000);
+
+	test("control: a run whose stderr drains returns at once and the log names nothing", async () => {
+		rowStdout();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const stderr = rowStderr(waitSaid("b1c", 1));
+		const { session } = rowSession("b1c");
+
+		const startedAt = performance.now();
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+		const elapsed = performance.now() - startedAt;
+
+		expect(code).toBe(0);
+		expect(elapsed).toBeLessThan(2_000);
+		expect(rowWaitLines(stderr, "b1c")).toEqual([`${waitLine("b1c", 1)}\n`, `${waitLine("b1c", 2)}\n`]);
+		expect(namedNotTaken(warn)).toEqual([]);
+	});
+
+	test("a signal's teardown settles at the bound, and the log names the lines stderr did not take", async () => {
+		rowStdout();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		rowStderr(waitSaid("b2", 1), { neverDrain: true });
+		const teardown = captureTeardown();
+		const { session, promptStarted, releasePrompt } = rowSession("b2", { holdPrompt: true });
+
+		const run = runPrintMode(session, { mode: "text", messages: ["go"] });
+		endWithRow(run, releasePrompt);
+		await promptStarted;
+		const startedAt = performance.now();
+		const settled = Promise.resolve(teardown()(postmortem.Reason.SIGTERM));
+		endWithRow(settled);
+		const outcome = await Promise.race([
+			settled.then(() => "settled"),
+			Bun.sleep(12_000).then(() => "still pending"),
+		]);
+		const elapsed = performance.now() - startedAt;
+
+		expect(outcome).toBe("settled");
+		// From the signal, so the teardown ends before postmortem's 10 s pass deadline can end the process.
+		expect(elapsed).toBeGreaterThanOrEqual(7_500);
+		expect(elapsed).toBeLessThan(10_000);
+		expect(namedNotTaken(warn)).toEqual([[waitLine("b2", 1), waitLine("b2", 2)]]);
+	}, 30_000);
+});
+
+describe("print mode stderr lines keep their order", () => {
+	for (const full of [true, false]) {
+		test(`the terminal error follows the wait lines queued before it (stderr full: ${full})`, async () => {
+			const row = full ? "term" : "termc";
+			rowStdout();
+			const stderr = rowStderr(full ? waitSaid(row, 1) : undefined);
+			const { session } = rowSession(row, { last: failedAnswer(`${row}: terminal failure`) });
+
+			const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+
+			expect(code).toBe(1);
+			expect(stderr.filter(chunk => chunk.includes(row))).toEqual([
+				`${waitLine(row, 1)}\n`,
+				`${waitLine(row, 2)}\n`,
+				`${row}: terminal failure\n`,
+			]);
+		});
+	}
+
+	test("the error line of an answer that still succeeded follows the wait lines queued before it", async () => {
+		rowStdout();
+		const stderr = rowStderr(waitSaid("note", 1));
+		const answer = { ...assistant("answer"), errorMessage: "note: provider error kept with the answer" };
+		const { session } = rowSession("note", { sayAt: "prompt", last: answer as AssistantMessage });
+
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+
+		expect(code).toBe(0);
+		expect(stderr.filter(chunk => chunk.includes("note"))).toEqual([
+			`${waitLine("note", 1)}\n`,
+			`${waitLine("note", 2)}\n`,
+			"note: provider error kept with the answer\n",
+		]);
+	});
+
+	test("the working indicator follows the MCP readiness warnings queued before it", async () => {
+		rowStdout();
+		const stderr = rowStderr('MCP server "mcp-row-a"');
+		const { session } = rowSession("mcp");
+		const mcpManager = {
+			waitForStartup: async () => ({ pending: ["mcp-row-a", "mcp-row-b"], failed: [] }),
+			getTools: () => [],
+		} as unknown as MCPManager;
+
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"], mcpManager });
+
+		expect(code).toBe(0);
+		expect(stderr.filter(chunk => chunk.includes("mcp-row-") || chunk === "Working...\n")).toEqual([
+			expect.stringContaining('MCP server "mcp-row-a" not ready'),
+			expect.stringContaining('MCP server "mcp-row-b" not ready'),
+			"Working...\n",
+		]);
+	});
+
+	test("an extension error said while dispose's wait lines wait follows them", async () => {
+		rowStdout();
+		const stderr = rowStderr(waitSaid("ext", 1));
+		const said = rowSession("ext", {
+			extensions: true,
+			afterSay: () =>
+				said.extensionError({ extensionPath: "/ext/row.ts", event: "session_shutdown", error: "ext: boom" }),
+		});
+
+		const code = await runPrintMode(said.session, { mode: "text", messages: ["go"] });
+
+		expect(code).toBe(0);
+		expect(stderr.filter(chunk => chunk.includes("ext"))).toEqual([
+			`${waitLine("ext", 1)}\n`,
+			`${waitLine("ext", 2)}\n`,
+			"Extension error (/ext/row.ts): ext: boom\n",
+		]);
+	});
+
+	test("a storage warning said while dispose's wait lines wait follows them", async () => {
+		rowStdout();
+		const stderr = rowStderr(waitSaid("store", 1));
+		const { session } = rowSession("store", { afterSay: () => warnStorageUser("store: blob tier unreachable") });
+
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+
+		expect(code).toBe(0);
+		expect(stderr.filter(chunk => chunk.includes("store"))).toEqual([
+			`${waitLine("store", 1)}\n`,
+			`${waitLine("store", 2)}\n`,
+			expect.stringContaining("Warning: store: blob tier unreachable"),
+		]);
+	});
+
+	test("the plan.defaultOnStartup note follows the storage warnings queued before the run", async () => {
+		rowStdout();
+		const stderr = rowStderr("plan-row: first");
+		warnStorageUser("plan-row: first");
+		warnStorageUser("plan-row: second");
+		const settings = Settings.isolated({ "plan.defaultOnStartup": true, "plan.enabled": true });
+		const { session } = rowSession("plan", { settings });
+
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+
+		expect(code).toBe(0);
+		expect(stderr.filter(chunk => chunk.includes("plan-row:") || chunk.includes("plan.defaultOnStartup"))).toEqual([
+			expect.stringContaining("plan-row: first"),
+			expect.stringContaining("plan-row: second"),
+			expect.stringContaining("Note: plan.defaultOnStartup is ignored in print mode"),
 		]);
 	});
 });

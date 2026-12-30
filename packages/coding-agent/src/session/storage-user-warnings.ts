@@ -29,7 +29,12 @@ export function attachStorageUserWarnings(next: (message: string) => void): () =
 	};
 }
 
+/** The stderr line of a storage warning, without its newline. */
+export function storageWarningLine(message: string): string {
+	return chalk.yellow(`Warning: ${message}`);
+}
+
 /** The stderr form of a storage warning, for the modes whose stdout is their output or protocol. */
 export function writeStorageWarningToStderr(message: string): void {
-	process.stderr.write(`${chalk.yellow(`Warning: ${message}`)}\n`);
+	process.stderr.write(`${storageWarningLine(message)}\n`);
 }
