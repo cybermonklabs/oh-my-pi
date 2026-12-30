@@ -22,7 +22,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { chipLabel } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, TempDir } from "@oh-my-pi/pi-utils";
 
 // A clipboard with no image on it — the deterministic default for the
 // not-found assertions so a real screenshot on the dev's clipboard cannot
@@ -107,7 +107,9 @@ describe("InputController.handleImagePathPaste (issue #2375)", () => {
 	it("locally: still avoids the misleading path-as-text fallback when the file is unreachable", async () => {
 		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx, EMPTY_CLIPBOARD);
-		const missing = "/tmp/definitely-does-not-exist-omp-2375.png";
+		// A path in a directory of the case's own: nothing another process left can be there.
+		using tempDir = TempDir.createSync("@omp-2375-missing-");
+		const missing = path.join(tempDir.path(), "missing.png");
 
 		await controller.handleImagePathPaste(missing);
 

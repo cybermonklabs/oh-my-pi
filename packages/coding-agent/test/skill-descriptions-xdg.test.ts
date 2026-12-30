@@ -44,7 +44,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			originalAgentDir = getAgentDir();
 			originalEnv = {};
 			for (const key of ENV_KEYS) originalEnv[key] = process.env[key];
-			tempRoot = path.join(os.tmpdir(), "omp-skill-descriptions-xdg", Snowflake.next());
+			tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-skill-descriptions-xdg-"));
 			// The legacy database lives under the default agent dir, which resolves from
 			// `os.homedir()`; a temp home keeps the suite off the real (possibly read-only) HOME.
 			const home = path.join(tempRoot, "home");

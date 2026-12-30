@@ -217,38 +217,45 @@ const mountExit = await Bun.spawn(["mount", "-t", "tmpfs", "tmpfs", "/proc"], {
 if (mountExit !== 0) throw new Error("failed to hide procfs");
 ${createLinuxSubreaperScript()}
 `;
-		const child = Bun.spawn(
-			[
-				"unshare",
-				"--user",
-				"--map-root-user",
-				"--mount",
-				"--propagation",
-				"private",
-				process.execPath,
-				"-e",
-				script,
-			],
-			{
-				cwd: "/tmp",
-				env: {
-					...Bun.env,
-					BUN_BE_BUN: "1",
-					OMP_PTREE_SUBREAPER_COMMAND: JSON.stringify(["/bin/sh", "-c", "printf procfs-free-ok"]),
+		// `bun -e` loads `bunfig.toml` (and its preloads) and `.env` from its cwd: a cwd of the case's own,
+		// where in the shared /tmp another process's files would run in the child.
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-procfs-free-"));
+		try {
+			const child = Bun.spawn(
+				[
+					"unshare",
+					"--user",
+					"--map-root-user",
+					"--mount",
+					"--propagation",
+					"private",
+					process.execPath,
+					"-e",
+					script,
+				],
+				{
+					cwd,
+					env: {
+						...Bun.env,
+						BUN_BE_BUN: "1",
+						OMP_PTREE_SUBREAPER_COMMAND: JSON.stringify(["/bin/sh", "-c", "printf procfs-free-ok"]),
+					},
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
 				},
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
-			},
-		);
-		const [exitCode, stdout, stderr] = await Promise.all([
-			child.exited,
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-		]);
+			);
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
 
-		expect(exitCode, stderr).toBe(0);
-		expect(stdout).toBe("procfs-free-ok");
+			expect(exitCode, stderr).toBe(0);
+			expect(stdout).toBe("procfs-free-ok");
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("clears the timeout timer once the child exits so a fast command does not hold the event loop", async () => {

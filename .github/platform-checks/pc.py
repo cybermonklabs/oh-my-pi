@@ -31,11 +31,21 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            list, a repeat with no JUnit report (build failed, crash, job ended), a selected
            test missing from a report or unable to start, a reported test the list did not
            select
-  FLAKY    every selected test passed in every repeat, some only on a nextest retry
+  UNKNOWN  a row that checked nothing said so: every attempt of it that failed ended with a panic
+           whose payload begins `UNKNOWN: <why>` on its FIRST line, or (with keep_success_output)
+           it passed and printed that line. Such a row never reads PASS, and never FAIL either: it
+           names what was not checked. One attempt that genuinely failed is the only evidence there
+           is, so the row reads FAIL: a marker on a later payload line, or on the output of an
+           attempt that failed, names nothing
+  FLAKY    every selected test passed in every repeat, some only on a nextest retry; a retry that
+           passed and said it checked nothing leaves the failure as the only evidence (FAIL)
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
 """
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import random
@@ -56,10 +66,39 @@ CRATES_OK = re.compile(r"^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$")
 WHOLE = re.compile(r"^(0|[1-9][0-9]{0,3})$")
 STRESS = re.compile(r"@stress-([0-9]+)$")
 MAX_LEGS = 200
-# nextest's JUnit types (nextest-runner reporter/aggregator/junit.rs): a timed-out test is
-# `test timeout`; a test failed for leaked handles is an <error> of this type.
-TIMEOUT_TYPE = "test timeout"
-LEAK_FAIL = "leaked handles so was marked failed"
+# How each outcome element of a report reads is one definition, in .github/sami/nextest_outcomes.py,
+# which .github/sami-checks/sc.py loads too: the type nextest wrote, what it names beyond the test's
+# own non-zero exit, and whether the attempt may say it checked nothing. A selftest row here proves
+# this reader follows that table for every shape in it.
+OUTCOMES_AT = Path(__file__).resolve().parent.parent / "sami" / "nextest_outcomes.py"
+
+
+def _load_outcomes(path=OUTCOMES_AT):
+    spec = importlib.util.spec_from_file_location("nextest_outcomes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+OUTCOMES = _load_outcomes()
+# A row that cannot check what it is for says so and does not pass: the marker is the FIRST line of
+# its own thread's panic payload and starts `UNKNOWN:` (crates/pi-natives/src/ipc/unix.rs as root),
+# and the attempt names nothing else (a timeout, a leak and an abort are failures of their own). A
+# later payload line, a backtrace, another thread's panic and a failing test's output never say it.
+# A passing attempt says it in its own output, which the report holds only with keep_success_output.
+UNCHECKED_MARK = re.compile(r"^UNKNOWN:", re.M)
+
+
+def unchecked_payload(tag, type_, text, test_names=()):
+    """The payload line by which this attempt says it checked nothing, else "" (the shared table)."""
+    return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+
+
+def shape_problem(tag, type_):
+    """Why an outcome element cannot be read, naming the shared table and its line, else "". The
+    table is closed: a type no row of it names reads as a failure here, and the leg reads UNKNOWN
+    with this text, the test's name and this file's."""
+    return OUTCOMES.shape_problem(tag, type_)
 
 
 def die(msg):
@@ -173,12 +212,19 @@ def plan():
 # ---------------------------------------------------------------- nextest results
 
 
-def junit_runs(path):
+def junit_runs(path, unnamed=None):
     """{sub-run index: {(binary id, test name): status}} for one JUnit report.
 
     A stress run names each suite `<binary id>@stress-<N>` (N from 0); a plain run is sub-run 0.
-    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start) or SKIPPED. Only nextest's
-    `type` attribute decides TIMEOUT; the message (a panic line naming the test) never does.
+    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start), SKIPPED, or UNCHECKED (every
+    attempt of the row that failed said it could not check what it is for, in its own thread's
+    panic payload's first line, or the row passed and printed that line: unchecked_payload and
+    UNCHECKED_MARK). What each outcome element names comes from the shared table
+    (.github/sami/nextest_outcomes.py): a timeout, a leak, an abort and a process that could not
+    run are failures of their own, so an attempt that names one is never UNCHECKED, and one
+    attempt that genuinely failed, in any repeat, makes the row FAIL. An outcome of a type no row
+    of the table describes raises UnknownShape, which the readers of this function turn into an
+    UNKNOWN that names the shape: it is never passed over.
     """
     runs = defaultdict(dict)
     for suite in ET.parse(path).getroot().iter("testsuite"):
@@ -186,21 +232,58 @@ def junit_runs(path):
         index = int(m.group(1)) if m else 0
         for case in suite.iter("testcase"):
             binary = case.get("classname") or STRESS.sub("", suite.get("name", ""))
-            key = (binary, case.get("name", ""))
+            name = case.get("name", "")
+            key = (binary, name)
+            own = (name, f"{binary}::{name}")
             types = {child.tag: [] for child in case}
+            texts = defaultdict(list)
             for child in case:
                 types[child.tag].append(child.get("type") or "")
-            timed_out = TIMEOUT_TYPE in types.get("failure", []) + types.get("rerunFailure", [])
+                texts[child.tag].append(child.text or "")
+            # Every attempt of the row that failed, the retries among them. nextest writes a retry
+            # that failed as <rerunFailure> and one it could not run to its end as <rerunError>.
+            attempts = [(tag, t, text) for tag in ("failure", "rerunFailure", "rerunError")
+                        for t, text in zip(types.get(tag, []), texts[tag])]
+            how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own)))
+                   for tag, t, text in attempts]
+            # Every outcome element of the case, the failed attempts of a flaky one among them:
+            # a flaky case carries a type on each attempt it failed, and a pass on a retry counts
+            # as a pass only where the table names what those attempts did.
+            shapes = [(tag, t) for tag, t, _ in attempts] + [
+                (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
+            # A retry element with no <failure> or <error> beside it, which nextest never writes:
+            # its type is read with the attempts above, and the case is a failure the leg cannot
+            # read, whatever that type (the shared table's case_problem).
+            alone = OUTCOMES.case_problem(types)
+            problems = [p for p in dict.fromkeys(shape_problem(tag, t) for tag, t in shapes) if p] + (
+                [alone] if alone else [])
+            # One entry per test and shape: two tests of one shape are two results this reader
+            # cannot read, and each is named.
+            if unnamed is not None:
+                for problem in problems:
+                    if (f"{binary}::{name}", problem) not in unnamed:
+                        unnamed.append((f"{binary}::{name}", problem))
+            said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
                 status = "SKIPPED"
             elif "error" in types:
-                status = "FAIL" if any(LEAK_FAIL in t for t in types["error"]) else "ERROR"
+                errors = [OUTCOMES.reads("error", t) for t in types["error"]]
+                status = "FAIL" if "fail" in errors else "ERROR"
             elif "failure" in types:
-                status = "TIMEOUT" if timed_out else "FAIL"
+                # Every attempt that failed must have checked nothing: one that genuinely failed,
+                # an error while rerunning among them, is the only evidence there is, and it stands.
+                status = ("TIMEOUT" if "timeout" in how else "UNCHECKED" if all(h == "unchecked" for h in how)
+                          else "FAIL")
             elif "flakyFailure" in types or "flakyError" in types:
-                status = "FLAKY"
+                # An attempt failed and the last one passed. When that last attempt checked nothing,
+                # the failure is again the only evidence: FLAKY would read as a pass. So is an
+                # attempt whose shape has no row: the reader cannot say the retry undid it, and the
+                # row's own count must not read as a pass while the leg reads UNKNOWN.
+                status = "FAIL" if said_unchecked or problems else "FLAKY"
+            elif alone:
+                status = "FAIL"
             else:
-                status = "PASS"
+                status = "UNCHECKED" if said_unchecked else "PASS"
             runs[index][key] = status
     return dict(runs)
 
@@ -230,7 +313,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
     n_ign = len(ignored)
     if not runnable:
         return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
-    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
+    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "UNCHECKED": 0, "MISSING": 0}
+            for key in runnable}
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
@@ -250,6 +334,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
             v = "TIMEOUT"
         elif c["FAIL"]:
             v = "FAIL"
+        elif c["UNCHECKED"]:
+            v = "UNCHECKED"
         elif c["ERROR"] or c["MISSING"]:
             v = "UNKNOWN"
         elif c["FLAKY"]:
@@ -281,22 +367,30 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
         return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select) {tail}", tests
     if counts["UNKNOWN"]:
         return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
+    if counts["UNCHECKED"]:
+        return f"UNKNOWN ({counts['UNCHECKED']} checked nothing and said so: {named('UNCHECKED')}) {tail}", tests
     if counts["FLAKY"]:
         return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}", tests
     return f"PASS ({len(runnable)} passed in {repeat} of {repeat} repeats) {tail}", tests
 
 
 def brief(path):
+    unnamed = []
     try:
-        runs = junit_runs(path)
+        runs = junit_runs(path, unnamed)
     except (OSError, ET.ParseError) as err:
         print(f"no JUnit report ({type(err).__name__})")
+        return
+    if unnamed:
+        print(f"UNKNOWN: {Path(__file__).name}: {UNNAMED_NOTE}"
+              + "; ".join(f"{t}: {p}" for t, p in unnamed))
         return
     c = defaultdict(int)
     for statuses in runs.values():
         for v in statuses.values():
             c[v] += 1
-    parts = [f"{k.lower()} {c[k]}" for k in ("PASS", "FLAKY", "FAIL", "TIMEOUT", "ERROR", "SKIPPED") if c[k]]
+    parts = [f"{k.lower()} {c[k]}"
+             for k in ("PASS", "FLAKY", "FAIL", "TIMEOUT", "ERROR", "UNCHECKED", "SKIPPED") if c[k]]
     print(f"{len(runs)} sub-run(s): " + (", ".join(parts) or "no tests"))
 
 
@@ -310,9 +404,30 @@ def read_kv(path):
     return out
 
 
-def leg_results(d, offset, count):
+# The note a reader writes about an outcome no row of the shared table names. One text, so the
+# report can tell such a note from any other and read the leg UNKNOWN for it.
+UNNAMED_NOTE = "a result this reader has no row for: "
+
+
+def leg_line(line, notes):
+    """A group's verdict line: the verdict the rows counted, its notes after it, and UNKNOWN before
+    both when a note says the reader has no row for a result of that group. The reading that could
+    not be made outranks the one that could: no policy of this report — a pass on a retry counting
+    as a pass among them — passes a leg holding a shape the table does not name, and the counted
+    verdict and the test rows stay as they were read."""
+    unreadable = [n for n in notes if UNNAMED_NOTE in n]
+    rest = [n for n in notes if n not in unreadable]
+    if rest:
+        line += " (" + "; ".join(rest) + ")"
+    if unreadable:
+        line = f"UNKNOWN ({'; '.join(unreadable)}) over the counted verdict: {line}"
+    return line
+
+
+def leg_results(d, offset, count, shapes=None):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
-    runnable is None when the leg left no usable test list."""
+    runnable is None when the leg left no usable test list. SHAPES, when given, gets each
+    (binary::test, shape) the reader could not read, as junit_runs gives them."""
     meta = read_kv(d / "meta.env")
     reports = {offset + s + 1: None for s in range(count)}
     if meta.get("list_exit") != "0" or not (d / "list.json").is_file():
@@ -321,11 +436,25 @@ def leg_results(d, offset, count):
         runnable, ignored = list_sets(d / "list.json")
     except (OSError, ValueError) as err:
         return None, None, reports, False, f"test list unreadable ({type(err).__name__})"
-    note = ""
+    note, unnamed = "", []
     try:
-        runs = junit_runs(d / "junit.xml") if (d / "junit.xml").is_file() else {}
+        runs = junit_runs(d / "junit.xml", unnamed) if (d / "junit.xml").is_file() else {}
     except ET.ParseError:
         runs, note = {}, "JUnit report unreadable"
+    if unnamed:
+        # Decision of the round: the shared table is closed. Such a result is a failure already
+        # (never a pass, never UNCHECKED), and the leg reads UNKNOWN naming this file, the test
+        # and the type, so the shape is never passed over and the table gets its row. What the
+        # reader did read of the repeat stands: every other test of it keeps the verdict it
+        # earned, and the test whose shape has no row keeps the failure its element already is.
+        # Dropping the repeat here would turn one unnamed type into "no JUnit report", and every
+        # test of the leg, passes included, into a missing one.
+        # Every test with such a shape is named, each with its own: a reader of the line must be
+        # able to tell which failures of it are ones this reader could not read.
+        note = (f"{Path(__file__).name}: {UNNAMED_NOTE}"
+                + "; ".join(f"{t}: {p}" for t, p in unnamed))
+        if shapes is not None:
+            shapes.extend(pair for pair in unnamed if pair not in shapes)
     cut = meta.get("cancelled") == "deadline"
     if cut and runs:
         # The repeat the deadline stopped is no repeat: the tests it stopped are not failures.
@@ -339,10 +468,12 @@ def verdict(d):
     d = Path(d)
     meta = read_kv(d / "meta.env")
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
-    runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
+    runnable, ignored, reports, cut, note = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
                            count, runnable is not None, cut)
-    print(line)
+    # The same line the report writes for this leg: controls.sh reads the first line of this
+    # command, so a shape the table cannot read must reach it here too.
+    print(leg_line(line, [note] if note else []))
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
 
@@ -350,8 +481,9 @@ def verdict(d):
 # ---------------------------------------------------------------- report
 
 
-def group_results(results_dir, platform, tree, who, members, repeat, images):
-    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs.
+def group_results(results_dir, platform, tree, who, members, repeat, images, shapes=None):
+    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs;
+    SHAPES, when given, gets each (binary::test, shape) of its legs that the reader could not read.
 
     The legs of one partition run the same tests (their lists must agree); the partitions'
     lists must not share a test, and the group's tests are their union. A repeat has a report
@@ -375,7 +507,7 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
-            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
+            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"], shapes)
             preps.update(reps)
             cut = cut or leg_cut
             if note:
@@ -472,17 +604,21 @@ def report(results_dir, builds_dir, out_dir):
     md.append("| platform | tree | user | verdict |")
     md.append("|---|---|---|---|")
     for (platform, tree, who), members in groups.items():
-        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat, images)
+        shapes = []
+        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat,
+                                                                      images, shapes)
         line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
-        if notes:
-            line += " (" + "; ".join(notes) + ")"
+        line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
         verdict_rows.append((platform, tree, who, line))
         md.append(f"| {platform} | {tree} | {who} | {line} |")
+        # Each test's shapes the reader could not read, in tests.tsv's last column: the leg's
+        # line names them all, and a reader of the table sees which failures they are.
         for (binary, test), t in sorted(tests.items()):
+            shape = "; ".join(p for n, p in shapes if n == f"{binary}::{test}")
             test_rows.append((platform, tree, who, binary, test, t["verdict"], f"{t['passed']}/{t['of']}",
-                              t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"]))
+                              t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"], shape))
     md.append("")
 
     # The run passes when head and base pass everywhere and, with a plant, the plant is caught
@@ -518,7 +654,7 @@ def report(results_dir, builds_dir, out_dir):
         md.append("| platform | tree | user | binary | test | verdict | passed | flaky | failed | timed out | not run |")
         md.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for r in shown[:300]:
-            md.append("| " + " | ".join(str(x) for x in r[:4]) + f" | `{r[4]}` | " + " | ".join(str(x) for x in r[5:]) + " |")
+            md.append("| " + " | ".join(str(x) for x in r[:4]) + f" | `{r[4]}` | " + " | ".join(str(x) for x in r[5:11]) + " |")
         if len(shown) > 300:
             md.append(f"\n{len(shown) - 300} more rows in tests.tsv (artifact pc-report).")
         md.append("")
@@ -553,7 +689,7 @@ def report(results_dir, builds_dir, out_dir):
         for r in verdict_rows:
             f.write("\t".join(r) + "\n")
     with open(out_dir / "tests.tsv", "w", encoding="utf-8") as f:
-        f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n")
+        f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\tshape\n")
         for r in test_rows:
             f.write("\t".join(str(x) for x in r) + "\n")
     text = "\n".join(md) + "\n"
@@ -690,7 +826,17 @@ def scan(paths):
 
 def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
-    kind pass|fail|timeout|flaky|error|leak|skip. More than one sub-run names suites @stress-N."""
+    kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail|
+    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail|unchecked-then-error.
+    More than one sub-run
+    names suites @stress-N. `unchecked` is a row whose panic payload starts with the UNKNOWN marker,
+    `said-unchecked` one that printed it and passed (the report holds a passing row's output only
+    with keep_success_output), `noisy-fail` a real failure whose own output held the marker,
+    `later-line-marker` an assertion failure whose payload has the marker on a later line,
+    `retry-unchecked` a failed attempt and then a retry that passed and printed the marker,
+    `unchecked-twice` two attempts that each checked nothing, `unchecked-then-fail` an attempt
+    that checked nothing and a retry that genuinely failed, and `unchecked-then-error` an attempt
+    that checked nothing and a retry nextest could not run to its end (<rerunError>)."""
     root = ET.Element("testsuites")
     for index, cases in enumerate(runs):
         suites = {}
@@ -704,15 +850,40 @@ def _junit(runs):
             if kind == "fail":
                 ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic)
             elif kind == "timeout":
-                ET.SubElement(case, "failure", type=TIMEOUT_TYPE)
+                ET.SubElement(case, "failure", type="test timeout")
             elif kind == "flaky":
                 ET.SubElement(case, "flakyFailure", type="test failure with exit code 101", message=panic)
             elif kind == "error":
                 ET.SubElement(case, "error", type="execution failure")
             elif kind == "leak":
-                ET.SubElement(case, "error", type="test exited with code 0, but " + LEAK_FAIL)
+                ET.SubElement(case, "error", type="test exited with code 0, but leaked handles so was marked failed")
             elif kind == "skip":
                 ET.SubElement(case, "skipped", message="Skipped: test ignored")
+            elif kind == "unchecked":
+                mark = "UNKNOWN: this row checked nothing"
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\n{mark}\nstack backtrace:\n"
+            elif kind == "said-unchecked":
+                ET.SubElement(case, "system-err").text = "UNKNOWN: this row checked nothing\n"
+            elif kind == "noisy-fail":
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nassertion failed\n"
+                ET.SubElement(case, "system-err").text = "UNKNOWN: an earlier part was not checked\n"
+            elif kind == "later-line-marker":
+                ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = (
+                    f"{panic}:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
+                    "UNKNOWN: a diagnostic line, not the payload's first\n")
+            elif kind == "retry-unchecked":
+                ET.SubElement(case, "flakyFailure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nassertion failed\n"
+                ET.SubElement(case, "system-err").text = "UNKNOWN: this row checked nothing\n"
+            elif kind in ("unchecked-twice", "unchecked-then-fail", "unchecked-then-error"):
+                mark = f"{panic}:\nUNKNOWN: this row checked nothing\n"
+                ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = mark
+                tag = "rerunError" if kind == "unchecked-then-error" else "rerunFailure"
+                ET.SubElement(case, tag, type="execution failure" if tag == "rerunError"
+                              else "test failure with exit code 101", message=panic).text = (
+                    mark if kind == "unchecked-twice" else "could not complete retry\n")
     return ET.tostring(root)
 
 
@@ -773,6 +944,177 @@ def classifier_selftest():
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "error")]), 1)))
         rows.append(("a test nextest failed for leaked handles", "FAIL (1 failed: pi-shell a::y)",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "leak")]), 1)))
+        # A row that cannot check what it is for says so, and never reads PASS or FAIL.
+        marked = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")]), 1)
+        rows.append(("a row that panicked with the UNKNOWN marker",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0", marked))
+        rows.append(("a row that printed the marker and passed (keep_success_output)",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y)",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "said-unchecked")]), 1)))
+        unchecked = marked[1][("pi-shell", "a::y")]
+        rows.append(("  the row that checked nothing is neither a pass nor a failure", "UNCHECKED 0/1",
+                     (f"{unchecked['verdict']} {unchecked['passed']}/{unchecked['of']}", None)))
+        # Control: a real failure whose output holds the marker from an earlier line is a failure.
+        rows.append(("a failure whose own output holds the marker", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "noisy-fail")]), 1)))
+        # Control: a marked row in one repeat and a failure in another is a failure.
+        rows.append(("a row marked in one repeat and failed in another", "FAIL (1 failed: pi-shell a::y)",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")],
+                                             [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 2)))
+        # Control: the marker counts only as a panic payload's first line. A failure's own
+        # diagnostics can hold `UNKNOWN:` on a later line, and that failure stands.
+        rows.append(("a failure whose payload holds the marker on a later line",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "later-line-marker")]), 1)))
+        # An attempt that genuinely failed is evidence; one that checked nothing is not. A row with
+        # both failed, whichever order nextest ran them in.
+        retried = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "retry-unchecked")]), 1)
+        rows.append(("a row that failed and then checked nothing on its retry",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0", retried))
+        failed_retry = retried[1][("pi-shell", "a::y")]
+        rows.append(("  the row that failed and then checked nothing is a failure, not a flake",
+                     "FAIL 0/1", (f"{failed_retry['verdict']} {failed_retry['passed']}/{failed_retry['of']}", None)))
+        rows.append(("a row that checked nothing and then failed on its retry",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-fail")]), 1)))
+        rows.append(("a row that checked nothing and whose retry could not run to its end",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-error")]), 1)))
+        # One table for every consumer of a test result (.github/sami/nextest_outcomes.py). Each
+        # shape in it, carried by a case whose panic payload says it checked nothing: this reader's
+        # status must be what the table reads for that shape, so the three consumers agree.
+        def one_case(elements, name="a::y", binary="pi-shell"):
+            root = ET.Element("testsuites")
+            suite = ET.SubElement(root, "testsuite", name=binary)
+            case = ET.SubElement(suite, "testcase", name=name, classname=binary)
+            for tag, type_, text in elements:
+                ET.SubElement(case, tag, type=type_).text = text
+            f = Path(d) / "shape.xml"
+            f.write_bytes(ET.tostring(root))
+            return junit_runs(f)[0][(binary, name)]
+
+        own_mark = "thread 'a::y' (7) panicked at src/lib.rs:1:1:\nUNKNOWN: this row checked nothing\n"
+        as_status = {"timeout": "TIMEOUT", "fail": "FAIL", "error": "ERROR", "unchecked": "UNCHECKED"}
+        disagree = []
+        for tag, type_, _ in OUTCOMES.SHAPES:
+            elements = [(tag, type_, own_mark)]
+            if tag in ("rerunFailure", "rerunError"):
+                elements.insert(0, ("failure", "test failure with exit code 101", own_mark))
+            got = one_case(elements)
+            unchecked = bool(unchecked_payload(tag, type_, own_mark, ("a::y", "pi-shell::a::y")))
+            want = as_status[OUTCOMES.reads(tag, type_, unchecked)]
+            if got != want:
+                disagree.append(f"<{tag}> type {type_!r}: {got}, the table reads {want}")
+        shapes = len(OUTCOMES.SHAPES)
+        rows.append(("every shape of the shared table reads as the table says",
+                     f"all {shapes} shapes agree",
+                     (f"all {shapes} shapes agree" if not disagree else "; ".join(disagree), None)))
+        # The reader's shapes, each red before this round: an outcome that names a timeout, a leak
+        # or a process that could not run is a failure, whatever the panic in it says; a panic from
+        # another thread is not the test saying it checked nothing.
+        rows.append(("a timeout whose panic payload says the row checked nothing", "TIMEOUT",
+                     (one_case([("failure", "test timeout", own_mark)]), None)))
+        rows.append(("a retry that timed out after the same payload", "TIMEOUT",
+                     (one_case([("failure", "test failure with exit code 101", own_mark),
+                                ("rerunFailure", "test timeout", own_mark)]), None)))
+        rows.append(("a leak failure whose text says the row checked nothing", "FAIL",
+                     (one_case([("error", "test exited with code 0, but leaked handles so was marked failed",
+                                 own_mark)]), None)))
+        rows.append(("a retry nextest could not run, whose text says the row checked nothing", "FAIL",
+                     (one_case([("failure", "test failure with exit code 101", own_mark),
+                                ("rerunError", "execution failure", own_mark)]), None)))
+        rows.append(("the only panic in the attempt is another thread's", "FAIL",
+                     (one_case([("failure", "test failure with exit code 101",
+                                 "thread '<unnamed>' (8) panicked at src/lib.rs:1:1:\n"
+                                 "UNKNOWN: a helper could not check\n")]), None)))
+        rows.append(("  control: the row's own thread said it", "UNCHECKED",
+                     (one_case([("failure", "test failure with exit code 101", own_mark)]), None)))
+        # The table is closed: a type no row of it names is a failure of the test — never a pass,
+        # never UNCHECKED — and the leg reads UNKNOWN naming this file, the test and the type.
+        # A type that holds a word of its own (`test infrastructure failure`) is such a shape:
+        # only `test`, `benchmark` and `script` name the unit's kind.
+        for type_, label in (("test wat", "a type the table does not name"),
+                             ("test infrastructure failure", "a type that reads like a plain failure")):
+            rows.append((f"{label} is a failure, not an attempt that checked nothing", "FAIL",
+                         (one_case([("failure", type_, own_mark)]), None)))
+            leg = Path(d) / f"shape-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><failure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, shape_note = leg_results(leg, 0, 1)
+            rows.append((f"  and {label} makes the leg UNKNOWN, named with the test and the type",
+                         f"{Path(__file__).name}: a result this reader has no row for: pi-shell::a::y: "
+                         f"nextest_outcomes.py:", (shape_note, None)))
+            rows.append(("  and the type it could not read is in that note", "named",
+                         ("named" if type_ in shape_note else f"not named: {shape_note}", None)))
+            # What the reader did read of that repeat stands beside the note: every test keeps the
+            # verdict it earned, and the one whose shape has no row keeps the failure its element
+            # already is. Dropping the repeat read the whole leg as "no JUnit report", so a passing
+            # test of it read as missing.
+            rows.append((f"  and the repeat it read stands: {label} still fails its own test",
+                         "FAIL (1 failed: pi-shell a::y) run=1 ignored=0",
+                         (classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], None)))
+        # A flaky case (an attempt failed, the last passed) carries a type on each failed attempt.
+        # Where a report counts a pass on a retry as a pass, that is the one place a shape the
+        # table cannot read could pass the gate, so the attempts of a flaky case are read too.
+        for type_, want in (("test infrastructure failure", "UNKNOWN ("), ("test failure with exit code 101", "FLAKY (")):
+            leg = Path(d) / f"flaky-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><flakyFailure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, note = leg_results(leg, 0, 1)
+            line = leg_line(classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], [n for n in [note] if n])
+            rows.append((f"a flaky attempt of type {type_!r} reads {want.split(' ')[0]}", want, (line, None)))
+            # The case's own row, not only the leg: an attempt whose shape has no row is a failure
+            # of that test, as a direct one is. The reader cannot say its retry undid what it did,
+            # so counting the last attempt as a pass would publish a pass inside an UNKNOWN leg.
+            t = classify(rs or set(), igs or set(), reps, 1, rs is not None)[1][("pi-shell", "a::y")]
+            rows.append((f"  and the case's own row reads {'FAIL' if want.startswith('UNKNOWN') else 'FLAKY'}",
+                         "FAIL 0/1" if want.startswith("UNKNOWN") else "FLAKY 1/1",
+                         (f"{t['verdict']} {t['passed']}/{t['of']}", None)))
+            # `pc.py verdict LEG` writes the line controls.sh reads: the same line the report
+            # writes for that leg, the UNKNOWN among it.
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                verdict(leg)
+            rows.append(("  and `pc.py verdict` prints that same line", want,
+                         (printed.getvalue().splitlines()[0], None)))
+            if want.startswith("UNKNOWN"):
+                rows.append(("  the leg's line names the test and the type it could not read", "named",
+                             ("named" if "pi-shell::a::y" in line and type_ in line else f"not named: {line}", None)))
+        # A retry element alone on its case, with no <failure> or <error>: nextest writes a retry
+        # only beside the failure it retried, so no row reads one alone, whatever its type. The case
+        # is a failure, never a pass, and the leg reads UNKNOWN naming the test and the shape. Red
+        # before: a lone element of a type the table names read PASS, and its leg read PASS.
+        for type_ in ("test failure with exit code 101", "test wat"):
+            rows.append((f"a <rerunFailure> of type {type_!r} alone on its case is a failure", "FAIL",
+                         (one_case([("rerunFailure", type_, "thread 'a::y' (7) panicked at src/lib.rs:1:1:\n"
+                                     "left 1, right 2\n")]), None)))
+            leg = Path(d) / f"alone-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><rerunFailure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, note = leg_results(leg, 0, 1)
+            line = leg_line(classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], [n for n in [note] if n])
+            rows.append(("  and the leg reads UNKNOWN, naming the test and the shape", "UNKNOWN (", (line, None)))
+            rows.append(("  the leg's line names the test and the lone element", "named",
+                         ("named" if "pi-shell::a::y" in line and "<rerunFailure> with no <failure> or <error>" in line
+                          else f"not named: {line}", None)))
+        rows.append(("a row that checked nothing on every attempt",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
         rows.append(("a test the list did not select in the report", "UNKNOWN (the reports hold 1 tests",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "c::z", "pass")]), 1)))
         rows.append(("ignored tests outside the filter in the report are not counted", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
@@ -857,6 +1199,80 @@ def partition_selftest():
     return int(bad)
 
 
+def shapes_selftest():
+    """Several tests of one leg with shapes no row of the table names: the leg's line names every
+    test with its shape, and tests.tsv gives each test its own. Two tests of one shape are two
+    results the reader cannot read; reading them as one named only the first, and the second read
+    as a plain failure in the table. The control: two shapes, one test each."""
+    rows = []
+    env = {"PC_REPEAT": "1", "PC_BUILDS_JSON": "[]", "PC_LEGS": "1", "PC_HEAD": "0" * 40, "PC_CRATES": "pi-shell",
+           "PC_FILTER": "all()", "PC_RETRIES": "1", "PC_FLAKY_PASSES": "true", "PC_TIMEOUT_MINUTES": "3",
+           "PC_AS_ROOT": "false", "PC_LEGS_JSON": json.dumps([{"platform": "windows", "tree": "head", "who": "user",
+                                                               "leg": 1, "offset": 0, "count": 1}])}
+    for label, second in (("two tests of one shape", "test wat"), ("  the control: two shapes, one test each", "test wot")):
+        with tempfile.TemporaryDirectory() as d:
+            leg = Path(d) / "pc-results-windows-head-user-1"
+            leg.mkdir()
+            (leg / "meta.env").write_text("platform=windows\ntree=head\nwho=user\nleg=1\nlist_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ("first", "second", "clean")}}}}),
+                encoding="utf-8")
+            (leg / "junit.xml").write_text(
+                '<testsuites><testsuite name="pi-shell">'
+                '<testcase classname="pi-shell" name="first"><flakyFailure type="test wat"/></testcase>'
+                f'<testcase classname="pi-shell" name="second"><flakyFailure type="{second}"/></testcase>'
+                '<testcase classname="pi-shell" name="clean"/></testsuite></testsuites>', encoding="utf-8")
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                verdict(leg)
+            line = printed.getvalue().splitlines()[0]
+            named = [f"pi-shell::{t}: nextest_outcomes.py:{OUTCOMES.TYPES_AT}: no row names a <flakyFailure> of type {y!r}"
+                     for t, y in (("first", "test wat"), ("second", second))]
+            rows.append((f"{label}: `pc.py verdict` names each test with its shape", "named",
+                         "named" if all(n in line for n in named) else f"not named: {line}"))
+            kept = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report(d, Path(d) / "builds", Path(d) / "out")
+            finally:
+                for k, v in kept.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            lines = [l.split("\t") for l in (Path(d) / "out" / "tests.tsv").read_text(encoding="utf-8").splitlines()]
+            table = [dict(zip(lines[0], l)) for l in lines[1:]]
+            got = {r["test"]: (r["verdict"], r.get("shape", "").endswith(f"<flakyFailure> of type {y!r}; add one to TYPES") if y
+                               else r.get("shape", "")) for r in table
+                   for y in [{"first": "test wat", "second": second}.get(r["test"])]}
+            rows.append((f"{label}: tests.tsv gives each test its shape", "each",
+                         "each" if got == {"first": ("FAIL", True), "second": ("FAIL", True), "clean": ("PASS", "")}
+                         else f"not each: {got}"))
+            verdicts = (Path(d) / "out" / "verdicts.tsv").read_text(encoding="utf-8")
+            rows.append((f"{label}: the report's verdict names each test with its shape", "named",
+                         "named" if all(n in verdicts for n in named) else f"not named: {verdicts}"))
+    # No cap on the names: eight tests of one shape are eight named.
+    with tempfile.TemporaryDirectory() as d:
+        leg = Path(d) / "pc-results-windows-head-user-1"
+        leg.mkdir()
+        many = [f"t{i}" for i in range(8)]
+        (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+            t: {"ignored": False, "filter-match": {"status": "matches"}} for t in many}}}}), encoding="utf-8")
+        (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell">' + "".join(
+            f'<testcase classname="pi-shell" name="{t}"><flakyFailure type="test wat"/></testcase>' for t in many)
+            + "</testsuite></testsuites>", encoding="utf-8")
+        note = leg_results(leg, 0, 1)[4]
+        rows.append(("eight tests of one shape: the leg's note names all eight", "8 named",
+                     f"{sum(f'pi-shell::{t}: nextest_outcomes.py:' in note for t in many)} named"))
+    bad = 0
+    for name, want, got in rows:
+        print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} shapes: {name}: {got}")
+        bad |= not got.startswith(want)
+    return int(bad)
+
+
 def scope_selftest():
     """The plan's scope rows: a dispatch runs only from platform-checks; a call runs anywhere."""
     caller = "cybermonklabs/oh-my-pi/.github/workflows/sami-checks.yml"
@@ -881,7 +1297,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")

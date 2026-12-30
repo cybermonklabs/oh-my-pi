@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -360,8 +361,13 @@ describe("real CLI Responses WebSocket recovery", () => {
 					expect(assistantText(await host.client.getMessages())).toBe("WS");
 				});
 			} catch (error) {
+				// The report goes to a directory of this failure's own, kept for whoever reads the failure: a fixed
+				// name in the shared temp directory is overwritten by every other copy of this file that fails, and
+				// overwrites whatever another process keeps there.
+				const reportDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-responses-cli-426-failure-"));
+				const report = path.join(reportDir, "failure.json");
 				await Bun.write(
-					"/tmp/omp-responses-cli-426-failure.json",
+					report,
 					JSON.stringify(
 						{
 							error: String(error),
@@ -378,6 +384,7 @@ describe("real CLI Responses WebSocket recovery", () => {
 						2,
 					),
 				);
+				console.error(`426 recovery failure report: ${report}`);
 				throw error;
 			} finally {
 				await fixture.server.stop(true);

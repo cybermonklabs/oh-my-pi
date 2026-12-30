@@ -15,8 +15,7 @@ describe("python gateway directory", () => {
 	beforeEach(async () => {
 		originalAgentDir = getAgentDir();
 		originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-		tempRoot = path.join(os.tmpdir(), "pi-utils-python-gateway", Snowflake.next());
-		await fs.mkdir(tempRoot, { recursive: true });
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-python-gateway-"));
 		// The config root is `<home>/<configDir>`: a home of this test's own, not the one
 		// the test process runs in (whose root the preload replaced).
 		homedirSpy = spyOn(os, "homedir").mockReturnValue(path.join(tempRoot, "home"));

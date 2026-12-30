@@ -350,6 +350,8 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("tombstoning a parked agent during revive prevents the stale session from attaching", async () => {
+		// The kill writes its tombstone beside the session file, so the file is in a directory of the case's own.
+		using tempDir = TempDir.createSync("@omp-lifecycle-revive-killed-");
 		const gate = deferred();
 		const revived = makeSessionStub();
 		const ref = registry.register({
@@ -357,7 +359,7 @@ describe("AgentLifecycleManager", () => {
 			displayName: "task",
 			kind: "sub",
 			session: null,
-			sessionFile: "/tmp/Revive-Killed.jsonl",
+			sessionFile: path.join(tempDir.path(), "Revive-Killed.jsonl"),
 			status: "parked",
 		});
 		lifecycle.adopt(
