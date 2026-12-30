@@ -388,9 +388,11 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 			Err(_) if release.spawner_ended() => release.spawn_failed(),
 			// The kernel has no such file: the spawn's child is this
 			// process's only child, found by its parent pid.
-			Err(error) if no_children_file(&task, &error) => {
-				children_by_parent().iter().map(i32::to_string).collect::<Vec<_>>().join(" ")
-			},
+			Err(error) if no_children_file(&task, &error) => children_by_parent()
+				.iter()
+				.map(i32::to_string)
+				.collect::<Vec<_>>()
+				.join(" "),
 			Err(error) => panic!("{children}: {error}; the spawn's child cannot be found without it"),
 		};
 		if let Some(child) = listed.split_whitespace().next() {
@@ -598,13 +600,20 @@ fn no_children_file(task: &Path, error: &std::io::Error) -> bool {
 }
 
 /// The children of this process, by the parent pid in each process's
-/// `/proc/<pid>/stat`.
+/// `/proc/<pid>/stat`. A process it cannot read fails the test, so no child
+/// it could not see passes for none.
 #[cfg(target_os = "linux")]
 fn children_by_parent() -> Vec<i32> {
 	// SAFETY: getpid has no preconditions.
 	let me = unsafe { libc::getpid() };
-	crate::proc_sys::pids()
-		.filter(|&pid| crate::proc_sys::parent_pid(pid) == Some(me))
+	crate::proc_sys::list_pids()
+		.expect("list /proc")
+		.into_iter()
+		.filter(|&pid| {
+			crate::proc_sys::lineage(pid)
+				.unwrap_or_else(|error| panic!("read /proc/{pid}/stat: {error}"))
+				.is_some_and(|lineage| lineage.parent == me)
+		})
 		.collect()
 }
 
@@ -876,7 +885,9 @@ fn a_child_left_is_found_by_its_parent_where_no_children_file_exists() {
 	if !crate::own_process::own_process() {
 		return;
 	}
-	let hidden = |_: &Path| -> std::io::Result<String> { Err(std::io::Error::from_raw_os_error(libc::ENOENT)) };
+	let hidden = |_: &Path| -> std::io::Result<String> {
+		Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+	};
 	let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
 	let left = std::panic::catch_unwind(|| assert_no_child_left_reading(hidden));
 	child.kill().unwrap();

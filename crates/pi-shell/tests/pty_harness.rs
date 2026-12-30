@@ -160,26 +160,33 @@ fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
 	}
 	/// Whether a thread of `pid` has a child: in its threads' `children`
 	/// files, or, where `/proc` has none (a kernel built without
-	/// `CONFIG_PROC_CHILDREN`), among the processes whose parent it is.
+	/// `CONFIG_PROC_CHILDREN`), among the processes whose parent it is. A
+	/// list it cannot read fails the test, so no wait passes on a child it
+	/// could not see.
 	fn has_children(pid: i32) -> bool {
+		let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+			Ok(tasks) => tasks,
+			Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+			Err(e) => panic!("list the threads of {pid}: {e}"),
+		};
 		let mut no_file = false;
-		let listed = std::fs::read_dir(format!("/proc/{pid}/task"))
-			.into_iter()
-			.flatten()
-			.flatten()
-			.any(|task| match std::fs::read_to_string(task.path().join("children")) {
-				Ok(c) => !c.trim().is_empty(),
-				Err(e) => {
-					no_file |= e.kind() == io::ErrorKind::NotFound;
-					false
-				},
-			});
-		listed
-			|| (no_file
-				&& proc::list()
-					.expect("list the processes")
-					.iter()
-					.any(|p| p.ppid == pid))
+		for task in tasks {
+			let children = task
+				.unwrap_or_else(|e| panic!("list the threads of {pid}: {e}"))
+				.path()
+				.join("children");
+			match std::fs::read_to_string(&children) {
+				Ok(c) if !c.trim().is_empty() => return true,
+				Ok(_) => {},
+				Err(e) if e.kind() == io::ErrorKind::NotFound => no_file = true,
+				Err(e) => panic!("read {}: {e}", children.display()),
+			}
+		}
+		no_file
+			&& proc::list()
+				.expect("list the processes")
+				.iter()
+				.any(|p| p.ppid == pid)
 	}
 	/// Whether `pid` is blocked, stopped or gone: not running and not in an
 	/// uninterruptible wait (state `R` or `D` in `/proc/PID/stat`).

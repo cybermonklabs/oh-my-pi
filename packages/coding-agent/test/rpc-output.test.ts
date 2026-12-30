@@ -5,6 +5,7 @@ import { Writable } from "node:stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder, RpcFrameEncoder } from "../src/modes/rpc/rpc-frame";
 import { RpcOutputWriter } from "../src/modes/rpc/rpc-output";
+import { killProcessTree } from "./helpers/kill-process-tree";
 
 afterEach(() => {
 	mock.restore();
@@ -303,20 +304,3 @@ it("delivers a spool opened while the sink still accepts writes", async () => {
 	await writer.close();
 	expect(Buffer.concat(chunks).toString()).toBe("first\nsecond\nthird\n");
 }, 5_000);
-
-/** Kill a process and its descendants (Linux /proc; elsewhere just the process). */
-function killProcessTree(pid: number): void {
-	let children: number[] = [];
-	try {
-		children = fs
-			.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
-			.trim()
-			.split(/\s+/)
-			.filter(Boolean)
-			.map(Number);
-	} catch {}
-	for (const child of children) killProcessTree(child);
-	try {
-		process.kill(pid, "SIGKILL");
-	} catch {}
-}

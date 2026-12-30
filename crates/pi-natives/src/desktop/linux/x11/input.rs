@@ -158,13 +158,13 @@ impl X11Input {
 			(Target::Window(id), DeliveryMode::Background) => {
 				let window = parse_window(id)?;
 				if self.requires_core_events(window) {
-					if self.drops_synthetic_input(window) {
-						return Err(background_unavailable(
-							id,
-							event_kind(&event),
-							"its toolkit needs core input, which cannot preserve MPX focus isolation",
-						));
-					}
+					self.refuse_dropped_synthetic(
+						window,
+						id,
+						event_kind(&event),
+						"its toolkit needs core input, which cannot preserve MPX focus isolation",
+						None,
+					)?;
 					return self.pointer_send_event(window, &event);
 				}
 				// Qt reads modifiers off the XI2 pointer events; other held keys
@@ -194,16 +194,16 @@ impl X11Input {
 						reason
 					},
 				};
-				if self.drops_synthetic_input(window) {
-					return Err(background_unavailable(
-						id,
-						event_kind(&event),
-						&format!(
-							"its toolkit filters XSendEvent and the XI2-MPX real-input route is \
-							 unavailable ({reason})"
-						),
-					));
-				}
+				self.refuse_dropped_synthetic(
+					window,
+					id,
+					event_kind(&event),
+					&format!(
+						"its toolkit filters XSendEvent and the XI2-MPX real-input route is unavailable \
+						 ({reason})"
+					),
+					Some(reason.as_str()),
+				)?;
 				self.pointer_send_event(window, &event)
 			},
 		}
@@ -300,13 +300,13 @@ impl X11Input {
 
 	fn background_keys(&mut self, id: &str, window: Window, keys: Keys<'_>) -> CoreResult<()> {
 		if self.requires_core_events(window) {
-			if self.drops_synthetic_input(window) {
-				return Err(background_unavailable(
-					id,
-					keys.kind(),
-					"its toolkit needs core input, which cannot preserve MPX focus isolation",
-				));
-			}
+			self.refuse_dropped_synthetic(
+				window,
+				id,
+				keys.kind(),
+				"its toolkit needs core input, which cannot preserve MPX focus isolation",
+				None,
+			)?;
 			let steps = keys.plan(&self.keymap)?;
 			return self.send_key_steps(window, &steps, keys.duration());
 		}
@@ -350,16 +350,16 @@ impl X11Input {
 				reason
 			},
 		};
-		if self.drops_synthetic_input(window) {
-			return Err(background_unavailable(
-				id,
-				keys.kind(),
-				&format!(
-					"its toolkit filters XSendEvent keyboard input and the XI2-MPX virtual keyboard is \
-					 unavailable ({reason})"
-				),
-			));
-		}
+		self.refuse_dropped_synthetic(
+			window,
+			id,
+			keys.kind(),
+			&format!(
+				"its toolkit filters XSendEvent keyboard input and the XI2-MPX virtual keyboard is \
+				 unavailable ({reason})"
+			),
+			Some(reason.as_str()),
+		)?;
 		let steps = keys.plan(&self.keymap)?;
 		self.send_key_steps(window, &steps, keys.duration())
 	}
@@ -1055,18 +1055,52 @@ impl X11Input {
 
 	/// Whether the client behind `window` is known to drop `XSendEvent`
 	/// input, judged from its `WM_CLASS` and its process's toolkit.
-	fn drops_synthetic_input(&self, window: Window) -> bool {
+	fn drops_synthetic_input(&self, window: Window) -> toolkit::Drops {
 		let class = self
 			.conn
 			.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.map_or_default(|reply| String::from_utf8_lossy_owned(reply.value));
-		toolkit::class_drops_synthetic(&class)
-			|| self
-				.wm()
-				.owning_pid(window)
-				.is_some_and(toolkit::process_drops_synthetic)
+		if toolkit::class_drops_synthetic(&class) {
+			return toolkit::Drops::Yes;
+		}
+		self
+			.wm()
+			.owning_pid(window)
+			.map_or(toolkit::Drops::No, toolkit::process_drops_synthetic)
+	}
+
+	/// Refuses input by `XSendEvent` to `window` when its client drops it
+	/// (`dropped` says why in the refusal), and when that cannot be told: its
+	/// process could not be read whole (out of descriptors, say), and a route
+	/// that cannot be proven is not taken. `unavailable` says why the XI2-MPX
+	/// route was not taken instead, where it was tried.
+	fn refuse_dropped_synthetic(
+		&self,
+		window: Window,
+		id: &str,
+		kind: &str,
+		dropped: &str,
+		unavailable: Option<&str>,
+	) -> CoreResult<()> {
+		match self.drops_synthetic_input(window) {
+			toolkit::Drops::No => Ok(()),
+			toolkit::Drops::Yes => Err(background_unavailable(id, kind, dropped)),
+			toolkit::Drops::Unknown(unread) => {
+				let reason = match unavailable {
+					Some(unavailable) => format!(
+						"whether its toolkit filters XSendEvent is unknown, since its process could not \
+						 be read whole ({unread}), and the XI2-MPX route is unavailable ({unavailable})"
+					),
+					None => format!(
+						"whether its toolkit filters XSendEvent is unknown, since its process could not \
+						 be read whole ({unread})"
+					),
+				};
+				Err(background_unavailable(id, kind, &reason))
+			},
+		}
 	}
 }
 

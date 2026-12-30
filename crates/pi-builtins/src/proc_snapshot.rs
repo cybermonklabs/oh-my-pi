@@ -133,6 +133,27 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
+	/// Every pid `/proc` lists, read whole before any is used, so a caller
+	/// that then reads each process holds one descriptor at a time.
+	///
+	/// # Errors
+	///
+	/// A failure to list `/proc` or read one of its entries (out of
+	/// descriptors, say): a process may then be missing.
+	pub fn list_pids() -> io::Result<Vec<i32>> {
+		let mut pids = Vec::new();
+		for entry in fs::read_dir("/proc")? {
+			if let Some(pid) = entry?
+				.file_name()
+				.to_str()
+				.and_then(|name| name.parse().ok())
+			{
+				pids.push(pid);
+			}
+		}
+		Ok(pids)
+	}
+
 	/// What [`pidfd_open`] gave.
 	#[derive(Debug)]
 	pub enum Pidfd {
@@ -214,6 +235,45 @@ pub mod sys {
 	/// The recorded parent pid (`ppid`, field 4).
 	pub fn parent_pid(pid: i32) -> Option<i32> {
 		stat_field(pid, 1)
+	}
+
+	/// A process's parent and start time, read together from one
+	/// `/proc/<pid>/stat` ([`lineage`]).
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub struct Lineage {
+		/// The recorded parent pid (`ppid`, field 4).
+		pub parent:     i32,
+		/// Start time in clock ticks since boot (`starttime`, field 22).
+		pub start_time: u64,
+	}
+
+	/// The parent and start time of process `pid` (`/proc/<pid>/stat`):
+	/// `Ok(None)` once no process has the pid (`ENOENT`, `ESRCH`), or when
+	/// its stat holds no such fields.
+	///
+	/// # Errors
+	///
+	/// Any other failure to read the stat (out of descriptors, say), which
+	/// says nothing about the process: [`start_time`] and [`parent_pid`]
+	/// read it as `None`, as for a process that has gone.
+	pub fn lineage(pid: i32) -> io::Result<Option<Lineage>> {
+		let bytes = match fs::read(format!("/proc/{pid}/stat")) {
+			Ok(bytes) => bytes,
+			Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+				return Ok(None);
+			},
+			Err(error) => return Err(error),
+		};
+		let stat = String::from_utf8_lossy(&bytes);
+		let Some(mut fields) = stat_fields(&stat) else {
+			return Ok(None);
+		};
+		// From `state` (0): `ppid` is field 1, `starttime` field 19.
+		let parent = fields.nth(1).and_then(|field| field.parse().ok());
+		let start_time = fields.nth(17).and_then(|field| field.parse().ok());
+		Ok(parent
+			.zip(start_time)
+			.map(|(parent, start_time)| Lineage { parent, start_time }))
 	}
 
 	/// The argument vector from `/proc/<pid>/cmdline`; `None` when unreadable.
