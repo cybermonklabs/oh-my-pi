@@ -2789,6 +2789,13 @@ const SENDERS: Record<string, Site[]> = {
 			notSend: "the data of a JSON-RPC error",
 		},
 	],
+	"packages/utils/src/fetch-retry.ts": [
+		{
+			in: "sendFollowingRedirects",
+			unreadable: "the caller's `init.method`, sent again to a redirect's target",
+			model: "a redirect hop of a request whose `url` fetchWithRetry reads before each send (the guarded senders' guardedRequestUrl or ticketedRequestUrl): it follows the redirect itself and reads that `url` again first",
+		},
+	],
 	"packages/utils/src/tls-fetch.ts": [
 		{
 			in: "withExtraCaInit",
@@ -2826,6 +2833,8 @@ const KNOWN_BYPASSES: Record<string, string> = {
 	"packages/coding-agent/src/web/search/providers/perplexity.ts#callPerplexityAsk": `INFRA-3570/wip-compose-fix-post-commit-switch: at 3c9e0fe1 the consumer ask endpoint still sent one POST after the scoped guard refused (ticketedFetch with no model, 20261229T115728Z-3c9e0fe1-c483); at 0171e8eb it hands ticketedFetch the ask model, and the row "holds the ask request while the Perplexity route cools down" holds it at run time; ${GUARD_UNSEEN}`,
 	"packages/coding-agent/src/web/search/providers/xai.ts#postXAIResponses": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, and search-ticketed-fetch.test.ts holds it at run time; ${GUARD_UNSEEN}`,
 	"packages/mnemopi/src/core/extraction/client.ts#callApi": `INFRA-3570/unguarded-model-senders-sami (97cef2b3: assertModelCallAllowed in the send step); at 0171e8eb the send point's read in the send step holds it at run time (the send-point rows' Mnemopi row); ${GUARD_UNSEEN}`,
+	"packages/utils/src/fetch-retry.ts#sendFollowingRedirects":
+		"reads the caller's `url` function again before each redirect hop, a read through a parameter that the census does not take as a guard read; every caller that reaches it hands fetchWithRetry guardedRequestUrl or ticketedRequestUrl (rows: packages/utils/test/fetch-retry.test.ts and the redirect tables of cost-cap-each-attempt.test.ts)",
 };
 
 const CENSUS_TIMEOUT = 120_000;

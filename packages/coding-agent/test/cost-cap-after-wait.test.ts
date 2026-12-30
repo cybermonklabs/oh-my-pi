@@ -9,6 +9,10 @@
  *   itself. Past the cap crossed in that wait, the hold's read refuses it, held and reported once, and the bridge
  *   starts nothing. The reply keeps the held mark (`heldByModelCallGuard`), so with retries on and a fallback chain
  *   that covers the model, turn recovery neither retries it nor falls back to another model.
+ * - The session's stream function (`sdk.ts`) reads the cap once more, after the loop's gates and its /pause waits.
+ *   Past the cap crossed in a gate that runs after the cost cap's gate, or while /pause holds the call after the gates,
+ *   it refuses the request, held and reported once, and the bridge starts nothing: with retries on and a fallback
+ *   chain, turn recovery neither retries it nor falls back to another model.
  * - Tiny local inference (`runLocalInference`): it reads the hold again at its own wire, after pi-ai's chokepoint
  *   read the guards and handed it the request. Past the cap crossed while it waits there, the hold's read refuses it,
  *   held, and the worker is asked for nothing.
@@ -43,7 +47,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	type CreateAgentSessionOptions,
+	createAgentSession,
+	initializeExtensions,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import { CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { installSendGates, noConversation, sendStream } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -141,6 +149,65 @@ afterEach(() => {
 	started.length = 0;
 });
 
+/**
+ * A session on an Apple on-device model served by the fake bridge, capped at `session.maxCost` 1, with its cost-gate
+ * error notices counted. With `recovery`, retries are on and a fallback chain covers the model, so a hard failure of
+ * its request could move the session to another model.
+ */
+async function appleSession(dir: TempDir, recovery: boolean, extensions: CreateAgentSessionOptions["extensions"] = []) {
+	const model = buildModel({
+		api: "apple-foundation-models",
+		provider: "apple",
+		id: "apple-fm-row",
+		name: "Apple row",
+		baseUrl: "http://127.0.0.1:9/apple",
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		reasoning: false,
+		contextWindow: 4096,
+		maxTokens: 1024,
+	});
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("apple", "unused");
+	authStorage.keys.setRuntime("openai", "unused");
+	const settings = Settings.isolated({
+		"session.maxCost": 1,
+		"compaction.enabled": false,
+		"providers.cacheWarming": "off",
+		"retry.enabled": recovery,
+		"retry.maxRetries": 1,
+		"retry.baseDelayMs": 1,
+		// A model the session could move to: a hard failure of an Apple request consults this chain.
+		...(recovery ? { "retry.fallbackChains": { "apple/*": ["openai/gpt-4o-mini"] } } : {}),
+	});
+	const { session } = await createAgentSession({
+		cwd: dir.path(),
+		agentDir: dir.path(),
+		sessionManager: SessionManager.inMemory(dir.path()),
+		disableExtensionDiscovery: true,
+		skills: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+		skipPythonPreflight: true,
+		cacheWarming: false,
+		toolNames: [],
+		authStorage,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), { settings }),
+		settings,
+		model,
+		extensions,
+	});
+	await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+	const notices = { cap: 0 };
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "cost-gate" && event.level === "error") notices.cap++;
+	});
+	return { model, session, authStorage, notices };
+}
+
 it.each([
 	["control: below the cap, it starts once", false, false],
 	["past the cap: the hold's read refuses it, held and reported once, and nothing starts", true, false],
@@ -149,63 +216,14 @@ it.each([
 	"an Apple on-device request of the session's scope that waited out /pause: %s",
 	async (_label, crossCap, recovery) => {
 		using dir = TempDir.createSync("@pi-cost-cap-after-wait-");
-		const model = buildModel({
-			api: "apple-foundation-models",
-			provider: "apple",
-			id: "apple-fm-row",
-			name: "Apple row",
-			baseUrl: "http://127.0.0.1:9/apple",
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			reasoning: false,
-			contextWindow: 4096,
-			maxTokens: 1024,
-		});
-		const authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("apple", "unused");
-		authStorage.keys.setRuntime("openai", "unused");
-		const settings = Settings.isolated({
-			"session.maxCost": 1,
-			"compaction.enabled": false,
-			"providers.cacheWarming": "off",
-			"retry.enabled": recovery,
-			"retry.maxRetries": 1,
-			"retry.baseDelayMs": 1,
-			// A model the session could move to: a hard failure of an Apple request consults this chain.
-			...(recovery ? { "retry.fallbackChains": { "apple/*": ["openai/gpt-4o-mini"] } } : {}),
-		});
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			sessionManager: SessionManager.inMemory(dir.path()),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			cacheWarming: false,
-			toolNames: [],
-			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), { settings }),
-			settings,
-			model,
-			extensions: [
-				pi => {
-					// Engaged after the chat dispatch read the guards: the request parks in Apple's own wire step's hold.
-					pi.on("before_provider_request", () => {
-						agentPauseGate.pause();
-					});
-				},
-			],
-		});
-		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
-		let capNotices = 0;
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "cost-gate" && event.level === "error") capNotices++;
-		});
+		const { model, session, authStorage, notices } = await appleSession(dir, recovery, [
+			pi => {
+				// Engaged after the chat dispatch read the guards: the request parks in Apple's own wire step's hold.
+				pi.on("before_provider_request", () => {
+					agentPauseGate.pause();
+				});
+			},
+		]);
 		let resumed = false;
 		let readsAfterResume = 0;
 		const check = session.costGate.check.bind(session.costGate);
@@ -237,7 +255,7 @@ it.each([
 				started: started.length,
 				stop: last?.stopReason,
 				held: last?.heldByModelCallGuard === true,
-				capNotices,
+				capNotices: notices.cap,
 				reported: session.costCapRefusal?.spent,
 			};
 			if (crossCap) {
@@ -260,6 +278,66 @@ it.each([
 				expect(outcome).toEqual({ started: 1, stop: "stop", held: false, capNotices: 0, reported: undefined });
 			}
 		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	},
+);
+
+it.each([
+	["control: below the cap, with /pause engaged after the gates, it starts once", "pause", false],
+	["past the cap crossed in a gate after the cap's gate (a side request that finished in between)", "gate", true],
+	["past the cap crossed while /pause holds the call after the gates", "pause", true],
+] as const)(
+	"an Apple request the session's stream function refuses, with retries and a fallback chain: %s",
+	async (_label, window, crossCap) => {
+		using dir = TempDir.createSync("@pi-cost-cap-after-wait-");
+		const { model, session, authStorage, notices } = await appleSession(dir, true);
+		// Added after the session's own gates, so it runs after the cost cap's gate read the cap: the stream function's
+		// read is the next one.
+		let gateRuns = 0;
+		const removeGate = session.agent.addBeforeModelCall(() => {
+			gateRuns++;
+			if (gateRuns !== 1) return undefined;
+			if (window === "gate" && crossCap) session.costGate.record(2);
+			if (window === "pause") agentPauseGate.pause();
+			return undefined;
+		});
+		try {
+			const parked = window === "pause" ? parkedOnPause() : undefined;
+			const prompt = session.prompt("One short response").then(
+				() => "completed",
+				error => String(error),
+			);
+			if (parked) {
+				expect(await Promise.race([parked, prompt])).toBe("parked");
+				expect(started).toEqual([]);
+				if (crossCap) session.costGate.record(2);
+				agentPauseGate.resume();
+			}
+			await prompt;
+			await session.waitForIdle();
+
+			const replies = session.agent.state.messages.filter(message => message.role === "assistant") as Array<{
+				heldByModelCallGuard?: true;
+				model?: string;
+				stopReason?: string;
+			}>;
+			const last = replies.at(-1);
+			expect({
+				started: started.length,
+				stop: last?.stopReason,
+				held: last?.heldByModelCallGuard === true,
+				capNotices: notices.cap,
+				replies: replies.map(reply => reply.model),
+				model: session.model?.id,
+			}).toEqual(
+				crossCap
+					? { started: 0, stop: "error", held: true, capNotices: 1, replies: [model.id], model: model.id }
+					: { started: 1, stop: "stop", held: false, capNotices: 0, replies: [model.id], model: model.id },
+			);
+		} finally {
+			removeGate();
 			await session.dispose();
 			authStorage.close();
 		}

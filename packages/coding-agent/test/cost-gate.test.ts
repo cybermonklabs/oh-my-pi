@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createModelJobWidgetAuthor } from "@oh-my-pi/pi-coding-agent/job-widgets/author";
 import {
 	type Api,
@@ -132,6 +133,23 @@ describe("CostGate", () => {
 		expect(gate.spent).toBe(0);
 	});
 
+	// The refusal is held, as a model-call guard's is: nothing went out, and a resend meets the same cap, so no retry
+	// (a provider's own, `fetchWithRetry`) sends it again, and a walk over models that reads the mark stops.
+	it("refuses with a held error that no provider retry sends again", () => {
+		const { gate } = gateWith({ "session.maxCost": 1 }, 1.5);
+		let refused: unknown;
+		try {
+			gate.admit();
+		} catch (error) {
+			refused = error;
+		}
+		expect(refused).toBeInstanceOf(CostCapError);
+		expect({
+			held: AIError.isHeldModelCall(refused),
+			retryable: AIError.isProviderRetryableError(refused),
+		}).toEqual({ held: true, retryable: false });
+	});
+
 	describe("at the send point", () => {
 		const source = "cost-gate-send-point";
 		afterEach(() => unregisterCustomApis(source));
@@ -158,6 +176,7 @@ describe("CostGate", () => {
 
 			const refused = await rejectionOf(Promise.resolve().then(send));
 			expect(refused).toBeInstanceOf(CostCapError);
+			expect(AIError.isHeldModelCall(refused)).toBe(true);
 			expect(calls).toBe(1);
 		});
 
