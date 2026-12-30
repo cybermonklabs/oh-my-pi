@@ -3274,7 +3274,8 @@ export class TurnRecovery {
 	 * Takes the refused reply, and the synthetic result of each tool call in it, out of the agent's
 	 * messages and the stored branch, so the next run sends none of it and a resume brings none of it
 	 * back. Every other message after it stays in both, in its place: the branch moves to the reply's
-	 * parent and takes a copy of each such entry.
+	 * parent and takes a copy of each such entry. The move is in the session's write order when this
+	 * settles, ahead of every entry the walk appends after it; this does not wait for the store to hold it.
 	 */
 	async #dropRefusedTurn(message: AssistantMessage): Promise<void> {
 		const isReply = (candidate: AgentMessage): boolean =>
@@ -3307,7 +3308,19 @@ export class TurnRecovery {
 		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
 		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
 		// keeps: no part of the reply stays on the branch.
-		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
+		const sessionManager = this.#host.sessionManager;
+		if (!sessionManager.discardEntry(droppedEntryId, kept, { recordErrorMessage: false })) return;
+		// The walk to the next route does not wait for the store to take the marker: on 2026-12-30 a store's flush held
+		// it 26 to 52 minutes. A write that fails stays latched in the session manager, which reports it to its
+		// persistence observers.
+		const sessionId = sessionManager.getSessionId();
+		void sessionManager.flush().catch(error => {
+			logger.warn("The store did not take the drop of a refused reply", {
+				sessionId,
+				discardedEntryId: droppedEntryId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
 	}
 
 	/**

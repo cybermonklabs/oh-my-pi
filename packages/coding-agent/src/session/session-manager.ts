@@ -305,7 +305,7 @@ const ACK_COMPARE_WINDOW_BYTES = 1 << 16;
  * alone. Bounds what a heal holds in memory however long the backlog grew.
  */
 export const SESSION_TAIL_APPEND_CHUNK_BYTES = 4 * 1024 * 1024;
-/** `details.kind` of the empty `branch_summary` {@link SessionManager.discardEntryDurably} writes. */
+/** `details.kind` of the empty `branch_summary` {@link SessionManager.discardEntry} writes. */
 export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /**
  * Read-back-and-retry passes one full rewrite makes after meeting another
@@ -11594,7 +11594,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * Durably move the active branch past a discarded entry.
+	 * Move the active branch past a discarded entry in the session's write order.
 	 *
 	 * The loader reconstructs the active branch from the last physical journal
 	 * entry, so changing the in-memory leaf alone is lost on reload. A
@@ -11612,14 +11612,20 @@ export class SessionManager {
 	 * cap sets it on the in-memory message after that append. A caller that
 	 * keeps every part of the turn off the branch (a refused reply's text)
 	 * passes `recordErrorMessage: false`.
+	 *
+	 * The marker and the copies are handed to storage before this returns, ahead
+	 * of any later entry, but the store may not hold them yet: a failed write is
+	 * latched as every append's is, and {@link flush} reports it.
+	 * {@link discardEntryDurably} waits for the store. Returns false, and writes
+	 * nothing, when the manager holds no entry `entryId`.
 	 */
-	async discardEntryDurably(
+	discardEntry(
 		entryId: string,
 		rowsAfter: readonly SessionEntry[] = [],
 		options: { recordErrorMessage?: boolean } = {},
-	): Promise<void> {
+	): boolean {
 		const entry = this.#index.get(entryId);
-		if (!entry) return;
+		if (!entry) return false;
 		const children = this.#index.childrenOf(entryId);
 		const errorMessage =
 			options.recordErrorMessage !== false && entry.type === "message" && entry.message.role === "assistant"
@@ -11635,7 +11641,16 @@ export class SessionManager {
 		} else if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
 			for (const child of children) this.appendServiceTierChange(child.serviceTier);
 		}
-		await this.flush();
+		return true;
+	}
+
+	/** {@link discardEntry}, then a wait for the store to hold the marker and the copies ({@link flush}). */
+	async discardEntryDurably(
+		entryId: string,
+		rowsAfter: readonly SessionEntry[] = [],
+		options: { recordErrorMessage?: boolean } = {},
+	): Promise<void> {
+		if (this.discardEntry(entryId, rowsAfter, options)) await this.flush();
 	}
 
 	/**
