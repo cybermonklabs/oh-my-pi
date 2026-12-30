@@ -2194,6 +2194,8 @@ export async function compact(
 						)
 					: undefined;
 			const requestTools = live ? live.tools : summaryOptions.tools;
+			// The live turn's prompt replacement time, so the request replays no reasoning bound to a replaced prompt.
+			const systemPromptReplacedAt = live?.systemPromptReplacedAt;
 			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
 			const { systemPrompt, messages } = defuseToolMarkup(model, {
 				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
@@ -2235,6 +2237,7 @@ export async function compact(
 						tools: requestTools,
 						inactiveTools: live?.inactiveTools,
 						supersededTools: live?.supersededTools,
+						systemPromptReplacedAt,
 					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
@@ -2298,6 +2301,7 @@ export async function compact(
 					tools: requestTools,
 					inactiveTools: live?.inactiveTools,
 					supersededTools: live?.supersededTools,
+					systemPromptReplacedAt,
 				},
 				turnOptions,
 				summaryOptions.providerSessionState,
@@ -2490,12 +2494,14 @@ export async function compact(
 				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
 				tools: live ? live.tools : summaryOptions.tools,
 			});
-			// The live history carries the replacement history in its summary.
+			// The live history carries the replacement history in its summary, and the live turn's prompt
+			// replacement time, so the request replays no reasoning bound to a replaced prompt.
 			const history = buildOpenAiNativeHistory(
 				messages,
 				model,
 				live ? undefined : previousReplacementHistory,
 				supportsOriginalDetail,
+				live?.systemPromptReplacedAt,
 			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};

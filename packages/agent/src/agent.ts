@@ -1319,6 +1319,9 @@ export class Agent {
 				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
 		if (wire?.superseded && !withoutNativeTools) context.supersededTools = [...wire.superseded];
+		// Like the main loop, so a side request replays no reasoning bound to a prompt an extension replaced.
+		const systemPromptReplacedAt = this.#systemPromptReplacedAt?.();
+		if (systemPromptReplacedAt !== undefined) context.systemPromptReplacedAt = systemPromptReplacedAt;
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
