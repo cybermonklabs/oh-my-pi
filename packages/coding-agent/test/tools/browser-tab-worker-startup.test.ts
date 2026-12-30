@@ -464,6 +464,87 @@ describe("browser tabs whose renderer crashed", () => {
 		await crashed;
 	}
 
+	/**
+	 * Route the tab workers `browser` starts through a WebSocket relay in this thread, so that one of them reads its
+	 * socket late, as on a busy host. After `hold()`, what Chromium sends the first worker from its next
+	 * `Inspector.targetCrashed` on waits, in order, until that worker sends a command, which `releasedBy` names.
+	 */
+	function relayWorkerSockets(browser: PuppeteerBrowserHandle): {
+		hold(): void;
+		readonly releasedBy: string | undefined;
+		close(): void;
+	} {
+		interface Link {
+			first: boolean;
+			chromium: WebSocket;
+			outbox: (string | Buffer)[];
+			held?: (string | ArrayBuffer)[];
+		}
+		const endpoint = browser.wsEndpoint;
+		let links = 0;
+		let armed = false;
+		let releasedBy: string | undefined;
+		const server = Bun.serve<Link>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req, server) {
+				const link: Link = { first: ++links === 1, chromium: new WebSocket(endpoint), outbox: [] };
+				link.chromium.binaryType = "arraybuffer";
+				if (server.upgrade(req, { data: link })) return undefined;
+				link.chromium.close();
+				return new Response("Expected a WebSocket upgrade", { status: 400 });
+			},
+			websocket: {
+				open(worker) {
+					const link = worker.data;
+					link.chromium.onopen = () => {
+						for (const frame of link.outbox.splice(0)) link.chromium.send(frame);
+					};
+					link.chromium.onmessage = event => {
+						const data: string | ArrayBuffer = event.data;
+						if (link.held) link.held.push(data);
+						else if (
+							armed &&
+							link.first &&
+							typeof data === "string" &&
+							data.includes('"method":"Inspector.targetCrashed"')
+						) {
+							armed = false;
+							link.held = [data];
+						} else worker.send(data);
+					};
+					link.chromium.onclose = () => worker.close();
+				},
+				message(worker, frame) {
+					const link = worker.data;
+					if (link.chromium.readyState === WebSocket.OPEN) link.chromium.send(frame);
+					else link.outbox.push(frame);
+					const held = link.held;
+					if (!held) return;
+					link.held = undefined;
+					releasedBy = /"method":"([^"]+)"/.exec(String(frame))?.[1];
+					for (const data of held) worker.send(data);
+				},
+				close(worker) {
+					worker.data.chromium.close();
+				},
+			},
+		});
+		browser.wsEndpoint = `ws://127.0.0.1:${server.port}${new URL(endpoint).pathname}`;
+		return {
+			hold: () => {
+				armed = true;
+			},
+			get releasedBy() {
+				return releasedBy;
+			},
+			close: () => {
+				browser.wsEndpoint = endpoint;
+				server.stop(true);
+			},
+		};
+	}
+
 	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next",
 		async () => {
@@ -657,6 +738,33 @@ describe("browser tabs whose renderer crashed", () => {
 				expect(reopened.tab.info.title).toBe(name);
 			} finally {
 				await releaseTab(name, { kill: true });
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"reports the reload when an open's run reaches the tab before the crash report does",
+		async () => {
+			const browser = headless();
+			const name = `crashed-late-report-${process.pid}`;
+			const url = `data:text/html,<title>${name}</title>`;
+			const relay = relayWorkerSockets(browser);
+			try {
+				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+				relay.hold();
+				await crashRenderer(browser, url);
+				const reopened = await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+				// The worker sent a command while the crash report waited for it, so the open's run reached it first.
+				// That command must not drive the dead page: a navigation sent there took Chromium down (SIGTRAP).
+				expect(relay.releasedBy).toBeDefined();
+				expect(relay.releasedBy).not.toBe("Page.navigate");
+				expect(reopened.created).toBe(false);
+				expect(reopened.note).toContain("This tab's renderer had crashed");
+				expect(reopened.tab.info.title).toBe(name);
+			} finally {
+				await releaseTab(name, { kill: true });
+				relay.close();
 			}
 		},
 		45_000,

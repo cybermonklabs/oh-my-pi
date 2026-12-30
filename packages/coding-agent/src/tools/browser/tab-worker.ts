@@ -2066,6 +2066,18 @@ export class WorkerCore {
 		let runStarted = false;
 		let runSettled = false;
 		try {
+			// Chromium reports a renderer crash to every session of the page at once, and one connection keeps its
+			// order, so a crash it has already reported reaches this worker ahead of the answer to a command sent
+			// now. Reading that answer first lets the crash answer this run (#onPageCrashed) before its code drives
+			// the dead page: a run whose message came in ahead of the report navigated the crashed page, and
+			// Chromium then exited (SIGTRAP) before the tab could be reattached. The command's own failure is left
+			// to the code's first page call.
+			await untilAborted(signal, () =>
+				this.#requirePage()
+					.mainFrame()
+					.client.send("Target.getTargetInfo")
+					.catch(() => undefined),
+			);
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
