@@ -15137,9 +15137,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#tools.takeMcpInstructionsNotice()
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
-			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
 			// Changed rules may not wait for a person, as tool and skill notices do: every turn start tells them.
 			const promptChangeNotice = this.#tools.takePromptChangeNotice();
+			// After the prompt change notice: a skill list that notice holds is not told again.
+			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
 			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			const toldRosterWithPrompt = this.#tools.toldRoster;

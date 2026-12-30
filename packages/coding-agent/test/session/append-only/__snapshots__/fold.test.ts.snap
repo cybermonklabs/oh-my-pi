@@ -1242,7 +1242,6 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
-        "user",
       ],
       "request": {
         "context_management": {
@@ -1280,20 +1279,11 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "text": "sha256:9f9ac2ef2e98f175 (11554 chars)",
-                "type": "text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
                 "cache_control": {
                   "ttl": "1h",
                   "type": "ephemeral",
                 },
-                "text": "sha256:d46c2f41b3948e55 (255 chars)",
+                "text": "sha256:9f9ac2ef2e98f175 (11554 chars)",
                 "type": "text",
               },
             ],
@@ -1375,7 +1365,6 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
-        "user",
         "assistant",
         "user",
       ],
@@ -1416,15 +1405,6 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
             "content": [
               {
                 "text": "sha256:9f9ac2ef2e98f175 (11554 chars)",
-                "type": "text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:d46c2f41b3948e55 (255 chars)",
                 "type": "text",
               },
             ],
@@ -1687,7 +1667,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
-        "user",
       ],
       "request": {
         "include": [
@@ -1721,15 +1700,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
             "content": [
               {
                 "text": "sha256:007b74912f6e0e10 (11547 chars)",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:d46c2f41b3948e55 (255 chars)",
                 "type": "input_text",
               },
             ],
@@ -1782,7 +1752,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
-        "user",
         "message/assistant",
         "user",
       ],
@@ -1818,15 +1787,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
             "content": [
               {
                 "text": "sha256:007b74912f6e0e10 (11547 chars)",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:d46c2f41b3948e55 (255 chars)",
                 "type": "input_text",
               },
             ],
@@ -14750,7 +14710,6 @@ exports[`notice-kinds skill-notice / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
-        "user",
       ],
       "request": {
         "context_management": {
@@ -14788,20 +14747,11 @@ exports[`notice-kinds skill-notice / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "text": "sha256:c333ceb219f5f144 (13036 chars)",
-                "type": "text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
                 "cache_control": {
                   "ttl": "1h",
                   "type": "ephemeral",
                 },
-                "text": "sha256:d123cd7951149c6a (250 chars)",
+                "text": "sha256:c333ceb219f5f144 (13036 chars)",
                 "type": "text",
               },
             ],
@@ -15134,7 +15084,6 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
-        "user",
       ],
       "request": {
         "include": [
@@ -15168,15 +15117,6 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
             "content": [
               {
                 "text": "sha256:2d3b33a75f77bb37 (13530 chars)",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:d123cd7951149c6a (250 chars)",
                 "type": "input_text",
               },
             ],
