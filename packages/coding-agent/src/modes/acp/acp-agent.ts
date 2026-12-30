@@ -83,6 +83,7 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
+import { closeSession, runProcessExitTeardown } from "../../registry/session-close";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
@@ -1104,6 +1105,14 @@ export class AcpAgent implements Agent {
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
+	/**
+	 * Closes of this connection's sessions still running, and `session/new`/load/fork calls of its factory (which
+	 * closes a session that fails its checks). A close leaves the process-wide state up once it settles, so the
+	 * connection's teardown waits for them before it runs the process exit's ({@link runProcessExitTeardown}).
+	 */
+	readonly #closesInFlight = new Set<Promise<unknown>>();
+	/** The connection's factory, held in {@link #closesInFlight}: a call closes the session it made when it fails. */
+	readonly #openSession: CreateAcpSession = (cwd, options) => this.#trackClose(this.#createSession(cwd, options));
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
@@ -2035,7 +2044,7 @@ export class AcpAgent implements Agent {
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(cwd), {
+			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
@@ -2101,7 +2110,7 @@ export class AcpAgent implements Agent {
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(params.cwd), {
+			await this.#openSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
@@ -2129,7 +2138,7 @@ export class AcpAgent implements Agent {
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(cwd), {
+			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
@@ -2144,6 +2153,16 @@ export class AcpAgent implements Agent {
 			throw error;
 		}
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+	}
+
+	/** Holds `work` in {@link #closesInFlight} until it settles. */
+	#trackClose<T>(work: Promise<T>): Promise<T> {
+		this.#closesInFlight.add(work);
+		const settled = (): void => {
+			this.#closesInFlight.delete(work);
+		};
+		work.then(settled, settled);
+		return work;
 	}
 
 	async #registerPreparedSession(
@@ -3942,7 +3961,13 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
+	/**
+	 * Ends a session of this connection. Without `teardown` (a `session/close`, a session that failed to open) the
+	 * server goes on serving its other sessions, so the session is closed ({@link closeSession}): only its own agents
+	 * end, and the global agent lifecycle and the process-wide model clients stay. The connection's teardown passes its
+	 * reason, and disposes each session as the process exit; so does a session that ends once that teardown has begun.
+	 */
+	async #disposeSessionRecord(record: ManagedSessionRecord, teardown?: { reason?: postmortem.Reason }): Promise<void> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
@@ -3957,21 +3982,36 @@ export class AcpAgent implements Agent {
 			}
 		}
 		try {
-			await record.session.dispose({ reason });
+			await this.#endSession(record.session, teardown);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
 		}
 	}
 
-	async #disposeStandaloneSession(session: AgentSession, reason?: postmortem.Reason): Promise<void> {
+	/**
+	 * Ends a session that has no record (one still opening, the connection's initial session), as
+	 * {@link #disposeSessionRecord} does.
+	 */
+	async #disposeStandaloneSession(session: AgentSession, teardown?: { reason?: postmortem.Reason }): Promise<void> {
 		try {
-			await session.dispose({ reason });
+			await this.#endSession(session, teardown);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
 		}
 	}
 
-	/** Dispose every session owned by this ACP connection and await persisted teardown. */
+	#endSession(session: AgentSession, teardown: { reason?: postmortem.Reason } | undefined): Promise<void> {
+		// A close or failed open that ends once the teardown began ends as the exit: the teardown runs the process
+		// exit's teardown only after the closes it found running, and this close would make it due again.
+		if (teardown || this.#disposePromise) return session.dispose(teardown);
+		return this.#trackClose(closeSession(session));
+	}
+
+	/**
+	 * Dispose every session owned by this ACP connection and await persisted teardown. The connection's end is the
+	 * process exit: once the closes still running settle, it runs the process exit's teardown if no session's dispose
+	 * did, as when the last session was closed before it ({@link runProcessExitTeardown}).
+	 */
 	async dispose(reason?: postmortem.Reason): Promise<void> {
 		if (this.#disposePromise) {
 			await this.#disposePromise;
@@ -3987,7 +4027,7 @@ export class AcpAgent implements Agent {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						await this.#cancelPromptForClose(record, abortReason);
-						await this.#disposeSessionRecord(record, reason);
+						await this.#disposeSessionRecord(record, { reason });
 					} catch (error) {
 						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });
 					}
@@ -3997,7 +4037,15 @@ export class AcpAgent implements Agent {
 			const initialSession = this.#initialSession;
 			this.#initialSession = undefined;
 			if (initialSession) {
-				await this.#disposeStandaloneSession(initialSession, reason);
+				await this.#disposeStandaloneSession(initialSession, { reason });
+			}
+			// A close still running, or a factory call that may close the session it makes, leaves the process-wide
+			// state up once it settles, also after a session's exit dispose above tore it down.
+			while (this.#closesInFlight.size > 0) await Promise.allSettled(this.#closesInFlight);
+			try {
+				await runProcessExitTeardown();
+			} catch (error) {
+				logger.warn("Failed to tear down ACP process state", { error });
 			}
 		})();
 

@@ -6,6 +6,7 @@
  * shares the unit with every omp process, reaps a wedged child (120 s embed
  * bound), and stops it once idle.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
 import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
@@ -251,8 +252,30 @@ function settle(pending: PendingRequest, reason: string): void {
 /** This process's embedding client. */
 export const mnemopiEmbedClient = new MnemopiEmbedClient();
 
-/** Drop this process's tunnels; the daemon keeps the units for other omp processes until idle. */
+/** Set while a session closes and the process goes on serving other sessions (see {@link keepMnemopiEmbedClient}). */
+const embedClientKept = new AsyncLocalStorage<{ kept: boolean }>();
+
+/**
+ * Run `close`, a session's close while the process goes on serving other sessions. A
+ * {@link shutdownMnemopiEmbedClient} it reaches before it settles (the session's own dispose, a subagent's it ends)
+ * leaves this process's tunnels up: the sessions still running may have memory requests in flight on them. Work it
+ * starts that runs after it settles (a `session_shutdown` handler's timer) is not part of the close.
+ */
+export async function keepMnemopiEmbedClient<T>(close: () => Promise<T>): Promise<T> {
+	const scope = { kept: true };
+	try {
+		return await embedClientKept.run(scope, close);
+	} finally {
+		scope.kept = false;
+	}
+}
+
+/**
+ * Drop this process's tunnels; the daemon keeps the units for other omp processes until idle. The process exit drops
+ * them with {@link MnemopiEmbedClient.terminate}, which no close keeps.
+ */
 export async function shutdownMnemopiEmbedClient(): Promise<void> {
+	if (embedClientKept.getStore()?.kept) return;
 	await mnemopiEmbedClient.terminate();
 }
 
