@@ -256,7 +256,11 @@ describe("streamPiNative request shape", () => {
 		expect({ reports, sends }).toEqual({ reports: 1, sends: 1 });
 		const removeGuard = addModelCallGuard({ refuse: () => "held for the test" });
 		try {
-			await streamSimple(fakeModel(), baseContext, { apiKey: "gw-bearer", fetch: fetchImpl, beforeDispatch }).result();
+			await streamSimple(fakeModel(), baseContext, {
+				apiKey: "gw-bearer",
+				fetch: fetchImpl,
+				beforeDispatch,
+			}).result();
 		} finally {
 			removeGuard();
 		}
