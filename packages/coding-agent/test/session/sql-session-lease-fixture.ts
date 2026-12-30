@@ -162,6 +162,36 @@ export interface LeaseDb extends AsyncDisposable {
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
+	/**
+	 * The disposal within `ms`, for a PostgreSQL case that opened no store and whose processes can leave a backend
+	 * that holds a lock on the fixture's tables: a process killed in the middle of a statement, which the server runs
+	 * on. It ends each backend {@link fixtureTableLockers} finds, drops the tables, closes the client (at once) and
+	 * removes the directory, all by `ms` from now: a step still running then is left to run on unawaited. It throws,
+	 * naming what may be left, when a step failed or did not end in time. The disposal does nothing after it.
+	 */
+	disposeWithin(ms: number): Promise<void>;
+}
+
+/**
+ * The server's limit (lock_timeout, statement_timeout) on each statement of {@link LeaseDb.disposeWithin}, which
+ * sends a statement only when this limit ends it within the time given. Each takes milliseconds; a drop waits for a
+ * lock only while a backend it ended exits.
+ */
+const DISPOSE_STATEMENT_MS = 1_000;
+
+/**
+ * The pids of the backends, other than the one that runs it, that hold or wait for a lock on a relation of the
+ * fixture whose session table is `table`: the table, or one whose name starts with it and `_` (its other tables and
+ * their indexes), in the store's schema (`public`, PG_SCHEMA in sql-session-storage.ts) of the current database.
+ * Found by the lock, not by `application_name`, which a store transaction sets to its own value.
+ */
+export function fixtureTableLockers(table: string): string {
+	return (
+		"SELECT DISTINCT pid FROM pg_locks WHERE locktype = 'relation' " +
+		"AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation IN " +
+		"(SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace " +
+		`AND (relname = '${table}' OR starts_with(relname, '${table}_'))) AND pid <> pg_backend_pid()`
+	);
 }
 
 export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
@@ -185,6 +215,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			values,
 		)) as Array<Record<string, unknown>>;
 	const resources = acquired.move();
+	let disposed = false;
 	return {
 		adapter,
 		server,
@@ -270,6 +301,8 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			};
 		},
 		async [Symbol.asyncDispose]() {
+			if (disposed) return;
+			disposed = true;
 			await using cleanup = new AsyncDisposableStack();
 			// Disposed last: the admin connection and the fixture's directory.
 			cleanup.defer(() => resources.disposeAsync());
@@ -283,6 +316,61 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 						await endLeaseClient(client);
 					}
 				});
+			}
+		},
+		async disposeWithin(ms) {
+			if (adapter !== "postgres" || stores.length > 0)
+				throw new Error("disposeWithin: only for a PostgreSQL fixture that opened no store");
+			if (disposed) return;
+			disposed = true;
+			const deadline = performance.now() + ms;
+			const leftover = `${table}, its parts, blobs, refs and ids tables and ${leaseTable} may be left`;
+			// The time left is read just before each statement after the two SETs (which wait for nothing) is sent,
+			// after every wait before it, so the server ends each one by the deadline.
+			const bounded = (tx: { unsafe(query: string): Promise<unknown> }) => ({
+				async unsafe(query: string): Promise<unknown> {
+					if (performance.now() + DISPOSE_STATEMENT_MS > deadline)
+						throw new Error(`no time left within ${ms} ms for: ${query}`);
+					return tx.unsafe(query);
+				},
+			});
+			const drop = admin.begin(async tx => {
+				await tx.unsafe(`SET LOCAL lock_timeout = ${DISPOSE_STATEMENT_MS}`);
+				await tx.unsafe(`SET LOCAL statement_timeout = ${DISPOSE_STATEMENT_MS}`);
+				const limited = bounded(tx);
+				await limited.unsafe(`SELECT pg_terminate_backend(pid) FROM (${fixtureTableLockers(table)}) AS holders`);
+				await dropSessionStoreTables(limited, table, leaseTable);
+			});
+			// Each step ends by the deadline: one still running then goes on unawaited, its result dropped.
+			const late = Promise.withResolvers<"late">();
+			const timer = setTimeout(() => late.resolve("late"), Math.max(0, deadline - performance.now()));
+			const within = (step: Promise<unknown>) =>
+				Promise.race([
+					step.then(
+						() => "done" as const,
+						(error: unknown) => ({ error }),
+					),
+					late.promise,
+				]);
+			try {
+				const dropped = await within(drop);
+				// The client closes at once, even after the deadline: nothing of the drop runs on it any more, or the
+				// server ends it by the deadline. Then the client's end and the directory's removal.
+				const released = await within(
+					(async () => {
+						await admin.close({ timeout: 0 });
+						await resources.disposeAsync();
+					})(),
+				);
+				if (dropped === "late") throw new Error(`the fixture's cleanup did not end within ${ms} ms: ${leftover}`);
+				if (dropped !== "done")
+					throw new Error(`the fixture's cleanup failed: ${leftover}`, { cause: dropped.error });
+				const kept = `its client's end and the removal of its directory ${dir.path()} may not have finished`;
+				if (released === "late") throw new Error(`the fixture's cleanup did not end within ${ms} ms: ${kept}`);
+				if (released !== "done")
+					throw new Error(`the fixture's cleanup failed: ${kept}`, { cause: released.error });
+			} finally {
+				clearTimeout(timer);
 			}
 		},
 	};
