@@ -11,7 +11,7 @@
  * another handle could move, so a pass means the wait ended, not that a shared position moved.
  * PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a database.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -19,18 +19,40 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
+	SESSION_WAIT_NOTICE_AFTER_MS,
 	SessionFlushNotDrainedError,
 	SessionManager,
 	setSessionCloseDrainBoundMs,
 	setSessionFlushDrainBoundMs,
+	setSessionWaitSaysAfterMs,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { HeldBackend, heldClient, holdOn } from "./held-session-backend";
-import { openLeaseDb, ROW_LEASE_BACKENDS, STILL, userTurn } from "./sql-session-lease-fixture";
+import { openLeaseDb, ROW_LEASE_BACKENDS, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 
 const HELD = "a write that is never let go";
 const MINE = "a line of the session that closes";
 const OTHER = "a line of an unrelated session";
+/** The header id of the session H3 opens from a file already in the store. */
+const OWNER_ID = "01a1f000-0000-7000-8000-0000000000f1";
+/** The interval H3 sets, a sixtieth of the default, so a line said on the default cannot pass for its own. */
+const SAYS_AFTER_MS = 50;
+
+/**
+ * Poll `find` with real sleeps until it returns a value or `ms` have passed, and return what it found. Real sleeps,
+ * not event-loop turns: the waits read here are said on a timer, and a turn-counting wait gives up before any timer
+ * fires. The loop ends on both arms: a loop only a `Promise.race` gave up on went on reading the spy after the row
+ * had restored it.
+ */
+async function pollFor<T>(find: () => T | undefined, ms: number): Promise<T | undefined> {
+	const deadline = Date.now() + ms;
+	for (;;) {
+		const found = find();
+		if (found !== undefined || Date.now() >= deadline) return found;
+		await Bun.sleep(10);
+	}
+}
 /**
  * How `step` ended within `ms`, or "hung" when it had not ended by then.
  *
@@ -223,5 +245,73 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await Promise.allSettled([flushing, closing, other.close()]);
 			expect({ flushed, closed }).toEqual({ flushed: "ended", closed: "ended" });
 		}, 60_000);
+
+		// MEASURED BEFORE THE STORE SAID ITS OWN WAITS: on PostgreSQL this close produced NO line in ten seconds.
+		// It never reached a wait the manager wraps; it stopped earlier, in the close of the session's writer,
+		// whose flush waits for the held append, and nothing there said anything. That is the case for the STORE
+		// being the sayer: a guarantee owned by a few call sites held for those call sites and for nothing else.
+		//
+		// The session is opened from a file already in the store, with no claim, as the writer's own wait needs:
+		// a session the manager creates and claims here sends its held line through a path the store drains, and
+		// its close says the store's "the drain of <path>" instead, with no writer waiting at all. A row on that
+		// setup asked for the writer's line, which never comes there, and stayed red on the fixed store.
+		it("H3: a close held by this engine says which path its writer waits for", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const hold = holdOn(HELD);
+			// No claim: a refused lease would move the manager to a new id, and the id lives in the header here.
+			const storage = await db.open({ claims: false, lease: STILL, wrap: client => heldClient(client, hold) });
+			const dir = db.dir.path();
+			const file = path.join(dir, "sessions", "-project-", "current.jsonl");
+			await storage.writeText(file, transcript(OWNER_ID, "the owner", dir));
+			const manager = await SessionManager.open(file, undefined, storage, {
+				initialCwd: dir,
+				suppressBreadcrumb: true,
+			});
+			// Set BEFORE the append, in process, as this file's doc says: the preload strips every OMP_ name that is
+			// not OMP_TEST_. The manager confirms the append with a flush of its writer, the writer's wait starts at
+			// that flush and reads the interval there, and the close's own flush joins that same wait. Set after the
+			// append, the line ran on the default, still landed in the window, and a store that ignored the knob passed.
+			setSessionWaitSaysAfterMs(SAYS_AFTER_MS);
+			const warn = vi.spyOn(logger, "warn");
+			let closing: Promise<string> | undefined;
+			try {
+				manager.appendMessage(createAssistantMessage(HELD));
+				await hold.met;
+				// Only what is said once the close waits counts.
+				const sinceClose = warn.mock.calls.length;
+				// The close keeps its own bound (CLOSE_DEADLINE_MS) and refuses at it, well before this row's window
+				// ends; its writer's flush still waits on the held append after that, which is the wait this row is
+				// about. The outcome is read at once, so a refusal at the bound is not an unhandled one.
+				closing = manager.close().then(
+					() => "ended",
+					(error: unknown) => `failed: ${error instanceof Error ? error.constructor.name : String(error)}`,
+				);
+				// The whole window, not its first line: the close is inside the manager's own disk-work queue AND
+				// inside the store's writer at once, and which timer fires first is a race no row may rest on.
+				const writerWait = `the drain of the writer appending to ${file}`;
+				const line = await pollFor(
+					() =>
+						warn.mock.calls
+							.slice(sinceClose)
+							.filter(([message]) => message === "A session is still waiting for the session store")
+							.map(([, fields]) => fields as { wait?: unknown; path?: unknown; waitedMs?: unknown } | undefined)
+							.find(fields => fields?.wait === writerWait),
+					10_000,
+				);
+				// ONE line carries all of it: the writer's wait, the closing path and the time waited. Read as the
+				// union of the window, another phase's line supplied the path and a closing writer that said nothing
+				// passed.
+				expect(line).toBeDefined();
+				expect(line?.path).toBe(file);
+				expect(line?.waitedMs).toBeTypeOf("number");
+				// On the interval this row set: a wait armed on the default says nothing before it.
+				expect(line?.waitedMs as number).toBeLessThan(SESSION_WAIT_NOTICE_AFTER_MS);
+			} finally {
+				setSessionWaitSaysAfterMs(undefined);
+				hold.open();
+				await closing;
+				warn.mockRestore();
+			}
+		}, 90_000);
 	});
 }

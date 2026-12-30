@@ -12,7 +12,7 @@ import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { IndexedSessionStorage, sessionScanReported } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager, setSessionWaitSaysAfterMs } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
@@ -272,13 +272,19 @@ test("a frozen failure the scan takes is reported by the close, not replaced by 
 	const warn = vi.spyOn(logger, "warn");
 	const errors = vi.spyOn(logger, "error");
 	try {
-		await owner.close();
+		// The scan took the store's last word on that write, so this close is the one that must say it: it refuses
+		// rather than answering success, and its report carries the store's own message.
+		const closed = await owner.close().then(
+			() => "ended",
+			(error: unknown) => `refused: ${error instanceof Error ? error.constructor.name : String(error)}`,
+		);
 		const said = [...warn.mock.calls, ...errors.mock.calls].map(call => JSON.stringify(call));
-		// The close's own report carries the store's message. A mark written onto the error object would throw a
-		// TypeError here, because this error is frozen, and that TypeError would take the refusal's place.
+		// A mark written onto the error object would throw a TypeError here, because this error is frozen, and
+		// that TypeError would take the refusal's place.
 		const reported = said.find(line => line.includes("refused a write, maybe another session's"));
 		expect(reported).toContain("the store refused the held write");
 		expect(said.some(line => line.includes("not extensible") || line.includes("read only"))).toBe(false);
+		expect(closed).toBe("refused: SessionCloseNotDrainedError");
 	} finally {
 		backend.release();
 		warn.mockRestore();
@@ -334,3 +340,225 @@ test("a close that waits says which path it waits for, how long, and how many ar
 	// The wait is over, so the store says nothing is pending.
 	expect(storage.pendingWritePaths()).toEqual([]);
 }, 60_000);
+
+/**
+ * A store whose looks a row can watch: `onLook` runs at every look of a scan, with the work that look found
+ * open. The rows below need the moment right after the look that found nothing, which no public call reaches.
+ */
+class WatchedStorage extends IndexedSessionStorage {
+	/** Runs at every look of a scan, with the open work that look found. */
+	onLook: ((open: ReadonlyArray<{ path: string; work: Promise<unknown> }>) => void) | undefined;
+	quietLooks = 0;
+	protected override _openWork(files: readonly string[]): Array<{ path: string; work: Promise<unknown> }> {
+		const open = super._openWork(files);
+		if (open.length === 0) this.quietLooks++;
+		this.onLook?.(open);
+		return open;
+	}
+}
+
+/** A backend that holds one write, then refuses it: a failure the store records for that path. */
+function refusingBackend(line: string): { backend: HeldBackend; issued: Promise<void>; letGo: () => void } {
+	const backend = new HeldBackend(() => false);
+	const issued = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const refuse = async (): Promise<never> => {
+		issued.resolve();
+		await gate.promise;
+		throw new Error("the store refused this write after holding it");
+	};
+	const append = backend.append.bind(backend);
+	const writeFull = backend.writeFull.bind(backend);
+	backend.append = async (file: string, text: string): Promise<void> =>
+		text.includes(line) ? refuse() : append(file, text);
+	backend.writeFull = async (file: string, content: string): Promise<void> =>
+		content.includes(line) ? refuse() : writeFull(file, content);
+	return { backend, issued: issued.promise, letGo: () => gate.resolve() };
+}
+
+// The scan takes the failures of the paths it covered with NO await after the look that found them quiet. Both
+// rows below put something in the microtask right after that look and show it finds nothing left to take: the
+// first reads the store's record, the second drains the whole store, which would take the record if it were
+// still there. Each is red when an `await` is put back before the scan takes its failures.
+test("a microtask after the quiet look cannot see the scan's covered failure", async () => {
+	const session = "/scan-boundary/current.jsonl";
+	const worker = "/scan-boundary/current/Worker.jsonl";
+	const failure = new Error("a worker write the store refuses during the scan");
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const afterQuiet = Promise.withResolvers<boolean>();
+	const backend = new HeldBackend(() => false);
+	const write = backend.writeFull.bind(backend);
+	backend.writeFull = async (file, text) => {
+		if (file !== worker) return write(file, text);
+		entered.resolve();
+		await release.promise;
+		throw failure;
+	};
+	const storage = new WatchedStorage(backend);
+	await storage.initialize();
+	await storage.writeText(session, transcript(OWNER_ID, "the owner"));
+	storage.writeTextSync(worker, transcript(WORKER_ID, "the worker line"));
+	await entered.promise;
+	let reached = false;
+	let scheduled = false;
+	storage.onLook = open => {
+		if (open.some(work => work.path === worker)) {
+			// The look that still SEES the worker's write lets it go, so the next look is the quiet one.
+			reached = true;
+			release.resolve();
+		} else if (reached && !scheduled && storage.refusedWritePaths().includes(worker)) {
+			scheduled = true;
+			queueMicrotask(() => afterQuiet.resolve(storage.refusedWritePaths().includes(worker)));
+		}
+	};
+	const scanned = await storage
+		.drainSessions(() => [session])
+		.then(
+			() => "quiet",
+			(error: unknown) => String(error),
+		);
+	// The instrument ran: a row whose hook never fired would otherwise read as a pass.
+	expect({ reached, scheduled }).toEqual({ reached: true, scheduled: true });
+	expect(backend.files.has(worker)).toBe(false);
+	expect(scanned).toContain(failure.message);
+	expect(await Promise.race([afterQuiet.promise, Bun.sleep(500).then(() => "not run")])).toBe(false);
+}, 30_000);
+
+test("a drain in the microtask after the quiet look finds the failure already taken", async () => {
+	const held = "a line the store holds and then refuses";
+	const made = refusingBackend(held);
+	const storage = new WatchedStorage(made.backend);
+	await storage.initialize();
+	const session = "/scan-boundary-drain/current.jsonl";
+	storage.writeTextSync(session, `${held}\n`);
+	await made.issued;
+	let sibling = "not run";
+	let scheduled = false;
+	storage.onLook = open => {
+		if (open.length > 0 || scheduled || !storage.refusedWritePaths().includes(session)) return;
+		scheduled = true;
+		queueMicrotask(() => {
+			sibling = "ran";
+			void storage.drain().then(
+				() => {
+					sibling = "clean";
+				},
+				(error: unknown) => {
+					sibling = `took: ${error instanceof Error ? error.message : String(error)}`;
+				},
+			);
+		});
+	};
+	const scanning = storage
+		.drainSessions(() => [session], { boundMs: 5_000 })
+		.then(
+			paths => `resolved ${JSON.stringify(paths)}`,
+			(error: unknown) =>
+				sessionScanReported(error) ? "rejected with the reported failure" : `rejected: ${String(error)}`,
+		);
+	made.letGo();
+	const scanned = await scanning;
+	await Bun.sleep(20);
+	// The other drain RAN: an instrument that never fired would leave "not run" here and prove nothing.
+	expect(sibling).not.toBe("not run");
+	expect({ scanned, sibling }).toEqual({ scanned: "rejected with the reported failure", sibling: "clean" });
+}, 30_000);
+
+// A line under the session, written by another writer (a subagent's transcript), that the store refuses while the
+// parent's close covers it. The scan TAKES that failure, so the question this row answers is whether the writer
+// that wrote the line still learns of it: if it did not, the refusal would be known to nobody who can act on it.
+test("a worker's own writer is told of a refusal the parent's close took from the store", async () => {
+	const held = "a worker line the store holds and then refuses";
+	const made = refusingBackend(held);
+	const storage = new IndexedSessionStorage(made.backend);
+	await storage.initialize();
+	const session = "/worker-told/current.jsonl";
+	const worker = "/worker-told/current/Worker.jsonl";
+	await storage.writeText(session, transcript(OWNER_ID, "the owner"));
+	const owner = await SessionManager.open(session, undefined, storage, {
+		initialCwd: "/project",
+		suppressBreadcrumb: true,
+	});
+	// The writer handle a subagent manager holds for its own transcript.
+	const writer = storage.openWriter(worker);
+	const appended = writer.append(`${held}\n`).then(
+		() => "landed",
+		(error: unknown) => `refused: ${error instanceof Error ? error.message : String(error)}`,
+	);
+	await made.issued;
+	const closing = owner.close().then(
+		() => "ended",
+		(error: unknown) => `refused: ${error instanceof Error ? error.constructor.name : String(error)}`,
+	);
+	await Bun.sleep(50);
+	made.letGo();
+	const closed = await closing;
+	const told = await appended;
+	const flushed = await writer.flush().then(
+		() => "clean",
+		(error: unknown) => `refused: ${error instanceof Error ? error.message : String(error)}`,
+	);
+	// The instrument saw the write fail: otherwise this row measures nothing.
+	expect(made.backend.files.get(worker)?.includes(held) ?? false).toBe(false);
+	// Its own writer learns, by the promise of the append and by its flush, whoever took the store's record.
+	expect(told).toContain("refused");
+	expect(flushed).toContain("refused");
+	// And the close that covered that line does not answer success on it.
+	expect(closed).toContain("refused");
+}, 30_000);
+
+/**
+ * A close drains the key it is closing inside its own disk queue, BEFORE the drain whose report the close makes.
+ * A drain TAKES the failure it reports, so a failure that reached a swallowing catch there was gone from the
+ * store by the time the close drained again: the report named nothing, `refusedWritePaths()` had nothing left,
+ * and the only record was the latch's "Session persistence error.", written for a session's FIRST failure alone.
+ *
+ * The row arms ONE drain of the closing key to throw, so it measures that phase and not the close's own drain:
+ * the store reports a failure once, which is what taking it means, and more than one drain of that key must have
+ * run for the phase under test to have run at all.
+ */
+test("a refusal an earlier close phase took out of the store is still named by the close", async () => {
+	const session = "/close-phase-took/current.jsonl";
+	const taken = new Error("the refusal the close's first drain took");
+	const backend = new HeldBackend(() => false);
+	class OneShotDrain extends IndexedSessionStorage {
+		armed = false;
+		drains = 0;
+		override async drain(file?: string): Promise<void> {
+			await super.drain(file);
+			if (file !== session) return;
+			this.drains++;
+			if (this.armed) {
+				this.armed = false;
+				throw taken;
+			}
+		}
+	}
+	const storage = new OneShotDrain(backend);
+	await storage.initialize();
+	await storage.writeText(session, transcript(OWNER_ID, "the owner"));
+	const owner = await SessionManager.open(session, undefined, storage, {
+		initialCwd: "/project",
+		suppressBreadcrumb: true,
+	});
+	const warn = vi.spyOn(logger, "warn");
+	const errors = vi.spyOn(logger, "error");
+	storage.armed = true;
+	try {
+		await owner.close().catch(() => undefined);
+		const lines = [...warn.mock.calls, ...errors.mock.calls].map(call => JSON.stringify(call));
+		// The failure a phase before the close's own drain took, named ONCE by the close's own report. Any line
+		// carrying the message is not enough: the latch logs a failed disk-work step with its message too, and
+		// that line is there whether or not the close names what it took.
+		const report = "refused a write, maybe another session's";
+		expect(lines.filter(line => line.includes(report) && line.includes(taken.message)).length).toBe(1);
+		// The cell is about a phase BEFORE the close's own drain, so it must be sure that phase ran: more than one
+		// drain of the closing key, and the store with nothing left to report afterwards.
+		expect(storage.drains).toBeGreaterThan(1);
+		expect(storage.refusedWritePaths()).toEqual([]);
+	} finally {
+		warn.mockRestore();
+		errors.mockRestore();
+	}
+}, 30_000);

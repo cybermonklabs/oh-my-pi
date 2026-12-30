@@ -18,6 +18,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionStoreWaitsSaid,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -409,6 +410,12 @@ interface EnqueueOptions {
 	 * skips the task, just before the operation rejects with that failure.
 	 */
 	onAbort?: (error: unknown) => void;
+	/**
+	 * The operation's caller takes a lease fence's refusal of it ({@link SessionLeaseLostError}): a writer, which
+	 * keeps the error, raises it again at its next append, flush and close, and calls its `onError`. A refusal of
+	 * an operation no caller takes stays for the drains (see {@link IndexedSessionStorage.confirmWrites}).
+	 */
+	refusalOwned?: true;
 }
 
 /** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
@@ -613,6 +620,39 @@ function withinLeft(work: Promise<"done">, ms: number): Promise<"done" | "timeou
 
 /** How often {@link IndexedSessionStorage.drainSessions} looks at its caller's `giveUp` while a write waits. */
 const DRAIN_GIVE_UP_POLL_MS = 100;
+
+/**
+ * How long a wait on the session store runs before it says it is waiting, and how often it says so again while
+ * it still waits. ONE value, the store's, read by its own sayer ({@link IndexedSessionStorage._sayWhileWaiting})
+ * and by the manager's phase waits alike: while each kept a copy, a row set the manager's to 50 ms and then
+ * waited ten seconds for a line the store was still holding for five.
+ */
+export const SESSION_WAIT_SAYS_AFTER_MS = 3_000;
+
+/** What {@link setSessionWaitSaysAfterMs} set, for a test. */
+let waitSaysAfterMs: number | undefined;
+
+/**
+ * Set how long a wait runs before it says what it waits for; `undefined` gives the default back. In process,
+ * which is the only way under `bun test`: the preload strips every `OMP_*` variable that is not `OMP_TEST_*`
+ * (`scripts/test-env.ts`), so a value named in the shell reaches no store in this process.
+ * `OMP_SESSION_WAIT_SAYS_MS` wins over it.
+ */
+export function setSessionWaitSaysAfterMs(ms: number | undefined): void {
+	waitSaysAfterMs = ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+/** What the environment or a test set, or `undefined` when neither did. */
+export function sessionWaitSaysOverrideMs(): number | undefined {
+	const set = Number(process.env.OMP_SESSION_WAIT_SAYS_MS);
+	if (Number.isFinite(set) && set > 0) return set;
+	return waitSaysAfterMs;
+}
+
+/** How long a wait on this store runs before the store says it ({@link SESSION_WAIT_SAYS_AFTER_MS}). */
+export function sessionWaitSaysAfterMs(): number {
+	return sessionWaitSaysOverrideMs() ?? SESSION_WAIT_SAYS_AFTER_MS;
+}
 
 /** A `..` segment: a key with one can resolve outside the directory its spelling starts with. */
 const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
@@ -1481,49 +1521,127 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * {@link SessionStorage.saysOwnWaits}: this store says the waits of both operations itself
+	 * ({@link _sayWhileWaiting}), so a caller logs no second line for them. Per OPERATION, not per class: a
+	 * subclass that adds a wait of its own to one of them, and does not say it, takes that operation out of
+	 * this record and its callers cover it again.
+	 */
+	readonly saysOwnWaits: SessionStoreWaitsSaid = { drain: true, drainSessions: true };
+	/**
+	 * The path a failure was recorded under, for a caller that catches it from a drain of ANOTHER path (the
+	 * store-wide hint of {@link drain}): the close that reports it then names the session that was refused and
+	 * not the one that happened to drain. Weak, so an error nobody holds any more is forgotten with it; read
+	 * through {@link refusalPath}. The first path wins: one error object recorded under several paths is one
+	 * failure, and any of its paths names a real session.
+	 */
+	readonly #refusalPaths = new WeakMap<Error, string>();
+	/** Queued operations whose lease fence refusal a {@link confirmWrites} caller took ({@link EnqueueOptions.refusalOwned}). */
+	readonly #refusalsTaken = new WeakSet<Promise<void>>();
+	/**
+	 * The failures a drain or a scan has already handed to a caller. The whole-store drain reports the store-wide
+	 * hint ({@link #unconfirmedFailure}) only while it is in none: a hint whose failure a scan took and its close
+	 * named was reported a second time by the next whole-store drain, to a caller with nothing to do with it.
+	 */
+	readonly #failuresHandedOut = new WeakSet<Error>();
+	/**
+	 * Say that a wait on this store is still going on, from {@link sessionWaitSaysAfterMs} on and again at every
+	 * such interval until the caller stops it with the returned call: the wait's name, the path it waits for (for
+	 * a scan, the first session it was given), how long it has waited, how many paths of the store still hold a
+	 * write and the first five of them.
+	 *
+	 * THE STORE SAYS IT, NOT ITS CALLERS. A guarantee the store owns holds for every caller; one owned by the
+	 * callers held for the three waits this manager wraps and for nothing else, so a wait from anywhere else said
+	 * nothing. Measured on PostgreSQL: a close whose append was held produced no line in ten seconds, because it
+	 * stopped in the writer's flush inside its own close, before any drain a caller had wrapped. Called by
+	 * {@link drain}, by {@link drainSessions} and by {@link IndexedSessionStorageWriter.flush}.
+	 */
+	_sayWhileWaiting(wait: string, path: string | undefined, sessions?: ReadonlySet<string>): () => void {
+		const started = Date.now();
+		const timer = setInterval(() => {
+			const pending = this._pathsWithQueuedWrites();
+			logger.warn("A session is still waiting for the session store", {
+				wait,
+				path: path ?? sessions?.values().next().value,
+				waitedMs: Date.now() - started,
+				pending: pending.length,
+				pendingPaths: pending.slice(0, 5),
+				...(sessions === undefined ? {} : { sessions: [...sessions].slice(0, 5) }),
+			});
+		}, sessionWaitSaysAfterMs());
+		// The wait may never hold the event loop open by itself: a process whose work is done exits while a store
+		// wait that nothing else waits for is still armed.
+		timer.unref();
+		return () => clearInterval(timer);
+	}
+
+	/**
 	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
 	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
 	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
 	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain, and a write still in flight on another path is never waited for.
+	 * `path`'s drain, and a write still in flight on another path is never waited for. A wait that lasts says so
+	 * ({@link _sayWhileWaiting}).
 	 */
 	async drain(path?: string): Promise<void> {
-		if (path === undefined) {
-			// Quiesce EVERY pending backend operation, not just the drain-tracked
-			// fire-and-forget publishes: an atomic write whose commit guard passed
-			// just before a terminal seal is still on the wire with
-			// `trackDrain: false`, and a graceful shutdown must not return while
-			// it can still publish under a reopened path. An asynchronous write
-			// still waiting for its turn, or preparing its body, has queued
-			// nothing yet, so its place in the write order counts too.
-			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-				await Promise.allSettled([
-					...this.#drainPending,
-					...this.#pathPending.values(),
-					...this.#asyncWriteTail.values(),
-				]);
+		const stopSaying = this._sayWhileWaiting(`the drain of ${path ?? "the whole store"}`, path);
+		try {
+			if (path === undefined) {
+				// Quiesce EVERY pending backend operation, not just the drain-tracked
+				// fire-and-forget publishes: an atomic write whose commit guard passed
+				// just before a terminal seal is still on the wire with
+				// `trackDrain: false`, and a graceful shutdown must not return while
+				// it can still publish under a reopened path. An asynchronous write
+				// still waiting for its turn, or preparing its body, has queued
+				// nothing yet, so its place in the write order counts too.
+				while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+					await Promise.allSettled([
+						...this.#drainPending,
+						...this.#pathPending.values(),
+						...this.#asyncWriteTail.values(),
+					]);
+				}
+				// EVERY failure, not the first: the record is cleared here, so one thrown and the rest dropped left
+				// refusals that no later drain could report and no caller could name. One failure throws as itself,
+				// so a caller reading its type (a lease loss, a conflict) still sees it.
+				const failures: SessionWriteRefusal[] = Array.from(this.#drainErrors, ([key, error]) => ({
+					path: key,
+					error,
+				}));
+				// The hint too, while no drain has handed its failure to anyone: a second failure on a path that
+				// already held one is kept nowhere else, and the record is cleared here.
+				const hint = this.#unconfirmedFailure?.error;
+				const hintPath = hint && this.#refusalPaths.get(hint);
+				if (hint && hintPath !== undefined && !this.#failuresHandedOut.has(hint)) {
+					if (!failures.some(({ error }) => error === hint)) failures.push({ path: hintPath, error: hint });
+				}
+				this.#drainErrors.clear();
+				this.#unconfirmedFailure = undefined;
+				if (failures.length === 1) throw failures[0].error;
+				if (failures.length > 1) throw new SessionWriteRefusalsError(failures);
+				return;
 			}
-			const first = this.#drainErrors.values().next().value;
-			this.#drainErrors.clear();
-			this.#unconfirmedFailure = undefined;
-			if (first) throw first;
-			return;
-		}
-		// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
-		// asynchronous write that took its place in the path's write order. An operation on a path runs after
-		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
-		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
-		await this._settlePath(path);
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
+			// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
+			// asynchronous write that took its place in the path's write order. An operation on a path runs after
+			// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
+			// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
+			await this._settlePath(path);
+			const own = this.#drainErrors.get(path);
+			this.#drainErrors.delete(path);
+			const unconfirmed = this.#unconfirmedFailure;
+			if (own) {
+				unconfirmed?.reportedTo.add(path);
+				this.#failuresHandedOut.add(own);
+				throw own;
+			}
+			if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
+				unconfirmed.reportedTo.add(path);
+				this.#failuresHandedOut.add(unconfirmed.error);
+				// The hint is ANOTHER path's failure. Its own path travels with it ({@link refusalPath}), so the
+				// caller names the session that was refused rather than the one that happened to drain.
+				throw unconfirmed.error;
+			}
+		} finally {
+			stopSaying();
 		}
 	}
 
@@ -1537,10 +1655,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		const unconfirmed = this.#unconfirmedFailure;
 		if (own) {
 			unconfirmed?.reportedTo.add(path);
+			this.#failuresHandedOut.add(own);
 			return own;
 		}
 		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
 			unconfirmed.reportedTo.add(path);
+			this.#failuresHandedOut.add(unconfirmed.error);
 			return unconfirmed.error;
 		}
 		return undefined;
@@ -1550,10 +1670,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Wait until one look finds no write queued on the sessions `files` names, their subagents' transcripts and
 	 * the rest of their trees ({@link keysOfSessions}), re-reading `files` at each look, so a write queued while
 	 * this waits counts too. No other path is waited for: with many sessions writing to one store, a moment with
-	 * nothing in flight on any path need not come. Reports no failure: each stays for its own path's
-	 * {@link drain}. `boundMs` ends the wait, and so does `giveUp` once the caller's claim is gone; the result
+	 * nothing in flight on any path need not come. A write failure on a path this scan covered is REPORTED by the
+	 * scan, as a rejection marked {@link markSessionScanReported}, and taken from the store's record, so no later
+	 * drain reports it again; a failure recorded before the scan began stays for its own path's {@link drain}.
+	 * `boundMs` ends the wait, and so does `giveUp` once the caller's claim is gone; the result
 	 * then names the keys still queued (empty when a look found none): the caller closes a session, after which
-	 * the process may exit, so it may not wait without end for a write the store never settles.
+	 * the process may exit, so it may not wait without end for a write the store never settles. A wait that lasts
+	 * says so ({@link _sayWhileWaiting}).
 	 */
 	async drainSessions(
 		files: () => readonly string[],
@@ -1563,52 +1686,58 @@ export class IndexedSessionStorage implements SessionStorage {
 		const giveUp = options?.giveUp;
 		const skip = options?.skip;
 		const deadline = bound === undefined ? undefined : Date.now() + Math.max(0, bound);
+		const stopSaying = this._sayWhileWaiting("the scan of the sessions a close named", undefined, new Set(files()));
 		// Every path this scan waited for, for the failures below; `_openWork` stays the one place the work comes
 		// from, since a backend overrides it to add its own (the SQL store waits there for a left claim's release).
 		const covered = new Set<string>();
 		let failure: unknown;
-		for (;;) {
-			const raw = keysOfSessions(files());
-			const mine = (path: string): boolean => raw(path) && !skip?.(path);
-			for (const path of this._pathsWithQueuedWrites().filter(mine)) covered.add(path);
-			const open = this._openWork(files()).filter(work => !skip?.(work.path));
-			if (open.length === 0) {
-				// Every path the scan covered is quiet NOW, and this turn does not yield again before it has taken
-				// their failures: a write that failed on one of them left its failure for that path's own drain,
-				// and after a close nothing drains these paths again, so an await here would both widen the window
-				// a new write can arrive in and leave the failure reported to nobody. The failures are read from
-				// the store's own record rather than through drain(), which would yield.
-				//
-				// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can see
-				// it. Its failure is NOT taken here: a sibling manager may hold that session open, and its own
-				// drain owes it the report ({@link refusedWritePaths} is how a closing session says it is there).
-				for (const path of covered) failure ??= this.#takeFailure(path);
-				// Then one more look, with the microtasks of that turn let through first: a write a caller queued
-				// while the scan was reading the last path has taken its place by then, and it is still this
-				// scan's to wait for. The failures above were taken BEFORE this yield, so nothing queued here can
-				// carry one away.
-				await Promise.resolve();
-				if (this._openWork(files()).filter(work => !skip?.(work.path)).length === 0) break;
-				continue;
+		try {
+			for (;;) {
+				const raw = keysOfSessions(files());
+				const mine = (path: string): boolean => raw(path) && !skip?.(path);
+				for (const path of this._pathsWithQueuedWrites().filter(mine)) covered.add(path);
+				const open = this._openWork(files()).filter(work => !skip?.(work.path));
+				if (open.length === 0) {
+					// Every path the scan covered is quiet NOW, and this turn does not yield again before it has
+					// taken their failures: a write that failed on one of them left its failure for that path's own
+					// drain, and after a close nothing drains these paths again, so an await here would both widen
+					// the window a new write can arrive in and leave the failure reported to nobody. The failures
+					// are read from the store's own record rather than through drain(), which would yield.
+					//
+					// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can
+					// see it. Its failure is NOT taken here: a sibling manager may hold that session open, and its
+					// own drain owes it the report ({@link refusedWritePaths} is how a closing session says it is
+					// there).
+					for (const path of covered) failure ??= this.#takeFailure(path);
+					// Then one more look, with the microtasks of that turn let through first: a write a caller
+					// queued while the scan was reading the last path has taken its place by then, and it is still
+					// this scan's to wait for. The failures above were taken BEFORE this yield, so nothing queued
+					// here can carry one away.
+					await Promise.resolve();
+					if (this._openWork(files()).filter(work => !skip?.(work.path)).length === 0) break;
+					continue;
+				}
+				const stillOpen = () => [
+					...new Set(
+						this._openWork(files())
+							.filter(work => !skip?.(work.path))
+							.map(work => work.path),
+					),
+				];
+				if (giveUp?.()) return stillOpen();
+				const left = deadline === undefined ? undefined : deadline - Date.now();
+				if (left !== undefined && left <= 0) return [...new Set(open.map(work => work.path))];
+				// With a `giveUp` to read, the wait runs in slices, so the claim is looked at while a write waits.
+				const slice = giveUp ? Math.min(left ?? DRAIN_GIVE_UP_POLL_MS, DRAIN_GIVE_UP_POLL_MS) : left;
+				const settled = Promise.allSettled(open.map(work => work.work)).then(() => "done" as const);
+				if ((await (slice === undefined ? settled : withinLeft(settled, slice))) === "timeout") {
+					// A slice that ran out looks again; only the bound itself ends the wait.
+					if (giveUp && (left === undefined || left > DRAIN_GIVE_UP_POLL_MS)) continue;
+					return stillOpen();
+				}
 			}
-			const stillOpen = () => [
-				...new Set(
-					this._openWork(files())
-						.filter(work => !skip?.(work.path))
-						.map(work => work.path),
-				),
-			];
-			if (giveUp?.()) return stillOpen();
-			const left = deadline === undefined ? undefined : deadline - Date.now();
-			if (left !== undefined && left <= 0) return [...new Set(open.map(work => work.path))];
-			// With a `giveUp` to read, the wait runs in slices, so the claim is looked at while a write waits.
-			const slice = giveUp ? Math.min(left ?? DRAIN_GIVE_UP_POLL_MS, DRAIN_GIVE_UP_POLL_MS) : left;
-			const settled = Promise.allSettled(open.map(work => work.work)).then(() => "done" as const);
-			if ((await (slice === undefined ? settled : withinLeft(settled, slice))) === "timeout") {
-				// A slice that ran out looks again; only the bound itself ends the wait.
-				if (giveUp && (left === undefined || left > DRAIN_GIVE_UP_POLL_MS)) continue;
-				return stillOpen();
-			}
+		} finally {
+			stopSaying();
 		}
 		if (failure !== undefined) throw markSessionScanReported(failure);
 		return [];
@@ -1705,9 +1834,26 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * one failed. The path tail is installed synchronously by `#enqueuePaths`,
 	 * so a caller confirming immediately after `writeTextSync` observes its own
 	 * write rather than a later one.
+	 *
+	 * The caller takes that operation's lease fence refusal: it hears it here, and a session manager, the caller
+	 * this exists for, republishes the entries elsewhere or stops. A refusal of a raw synchronous write that no
+	 * caller confirms has no such owner, so it stays for the drains: before this, every fence refusal was dropped
+	 * on that assumption, and a raw write's bytes were absent with no failure recorded, no drain reporting it and
+	 * no line saying it.
 	 */
 	confirmWrites(path: string): Promise<void> {
-		return this.#awaitPath(path);
+		const queued = this.#awaitPath(path);
+		this.#refusalsTaken.add(queued);
+		return queued;
+	}
+
+	/**
+	 * {@link SessionStorage.refusalPath}: the path this store recorded `error` under, for a caller that caught it
+	 * from a drain of another path. A close that reads it names the session whose write was refused; without it,
+	 * the store-wide hint of {@link drain} was reported under the closing session, which had refused nothing.
+	 */
+	refusalPath(error: unknown): string | undefined {
+		return error instanceof Error ? this.#refusalPaths.get(error) : undefined;
 	}
 
 	/**
@@ -2671,7 +2817,8 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (error) throw error;
 				await this.#backend.truncate(path, mtimeMs);
 			},
-			{ trackDrain: true },
+			// The writer that queued it takes a fence refusal: it keeps the error and raises it again.
+			{ trackDrain: true, refusalOwned: true },
 		);
 		this.#trackFrame(path, mtimeMs, tracked);
 		return tracked;
@@ -2745,7 +2892,8 @@ export class IndexedSessionStorage implements SessionStorage {
 					throw err;
 				}
 			},
-			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
+			// The writer that queued the lines takes a fence refusal: it keeps the error and raises it again.
+			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail, refusalOwned: true },
 		);
 		this.#gathering.set(path, lines);
 	}
@@ -2942,13 +3090,26 @@ export class IndexedSessionStorage implements SessionStorage {
 				// was not the whole store's.
 				if (wrote !== false) this.#unconfirmedFailure = undefined;
 			});
-		const tracked = operation.catch(err => {
+		const tracked: Promise<void> = operation.catch(err => {
 			const error = toError(err);
-			// A write the claim fence refused changed nothing, and its caller
-			// republishes those entries elsewhere: no durable write is missing.
-			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+			if (options.trackDrain) {
+				// A write the claim fence refused changed nothing, and it is no sign of the store refusing every
+				// write. It is the drains' to report unless a caller took it (a writer, a confirmWrites caller): a
+				// session manager republishes those entries elsewhere or stops. A raw synchronous write has no such
+				// owner, and dropping its refusal left its bytes absent with nothing recorded, reported or said.
+				const fenced = error instanceof SessionLeaseLostError;
+				if (!fenced || !(options.refusalOwned || this.#refusalsTaken.has(tracked))) {
+					for (const path of unique) {
+						if (this.#drainErrors.has(path)) continue;
+						this.#drainErrors.set(path, error);
+						// Whoever reports this failure, from whichever drain, can name the path it belongs to.
+						if (!this.#refusalPaths.has(error)) this.#refusalPaths.set(error, path);
+					}
+				}
+				if (!fenced) {
+					this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+					if (!this.#refusalPaths.has(error)) this.#refusalPaths.set(error, unique[0]);
+				}
 			}
 			throw error;
 		});
@@ -3052,6 +3213,10 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** How many callers wait in {@link flush} now: the wait is said once per writer, not once per caller. */
+	#waiters = 0;
+	/** Stops the line this writer's wait says ({@link IndexedSessionStorage._sayWhileWaiting}). */
+	#stopSaying: (() => void) | undefined;
 
 	constructor(
 		storage: IndexedSessionStorage,
@@ -3110,7 +3275,25 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
-		await this.#pendingChain;
+		// A close waits HERE (its writer's close is a flush) before it ever drains the store: measured on
+		// PostgreSQL, a close whose append was held waited here and said nothing at all for ten seconds, since no
+		// drain a caller had wrapped was reached. The line is the writer's, not each caller's: the manager
+		// confirms every appended entry with a flush, so a held store with a hundred entries queued would
+		// otherwise say the same wait a hundred times an interval.
+		if (this.#waiters++ === 0) {
+			this.#stopSaying = this.#storage._sayWhileWaiting(
+				`the drain of the writer appending to ${this.#path}`,
+				this.#path,
+			);
+		}
+		try {
+			await this.#pendingChain;
+		} finally {
+			if (--this.#waiters === 0) {
+				this.#stopSaying?.();
+				this.#stopSaying = undefined;
+			}
+		}
 		if (this.#error) throw this.#error;
 	}
 
@@ -3131,4 +3314,33 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	getError(): Error | undefined {
 		return this.#error;
 	}
+}
+
+/** A write the store refused, with the path it recorded the refusal under. */
+export interface SessionWriteRefusal {
+	readonly path: string;
+	readonly error: Error;
+}
+
+/**
+ * A whole-store {@link IndexedSessionStorage.drain} that took more than one failure: each, with the path it was
+ * recorded under. The drain clears the store's record, so one thrown and the rest dropped left refusals that no
+ * later drain could report and no caller could name. Its `failure` is the first of them, so a caller that reads
+ * one failure ({@link sessionScanFailure}) still reads a real one.
+ */
+class SessionWriteRefusalsError extends SessionScanReportedError {
+	constructor(readonly failures: readonly SessionWriteRefusal[]) {
+		super(failures[0]?.error);
+		this.message = failures.map(({ path, error }) => `${path}: ${error.message}`).join("; ");
+		this.name = "SessionWriteRefusalsError";
+	}
+}
+
+/**
+ * Every failure, each with its path, that a rejection of this store's carries when it took more than one, or
+ * `undefined`. Typed, never read by shape: a plain error that happens to have a `failures` property of another
+ * kind is one failure and is reported as one.
+ */
+export function sessionScanFailures(error: unknown): readonly SessionWriteRefusal[] | undefined {
+	return error instanceof SessionWriteRefusalsError ? error.failures : undefined;
 }

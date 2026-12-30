@@ -7,7 +7,7 @@
  * setters: under `bun test` the preload strips every `OMP_*` variable except `OMP_TEST_*`
  * (`scripts/test-env.ts`), so a bound named in the shell reaches no manager in this process.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -23,6 +23,7 @@ import {
 	setSessionCloseDrainBoundMs,
 	setSessionFlushDrainBoundMs,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { HeldBackend } from "./held-session-backend";
 
@@ -319,5 +320,141 @@ describe("the bound a close and a flush wait under, and what they say", () => {
 			left: manager.getLeftSessions().map(entry => entry.file),
 			reported: said.some(line => line.includes(former)),
 		}).toEqual({ outcome: "ended", left: [former], reported: true });
+	}, 30_000);
+
+	// The second close's own rescan can be the first reader of a NEW refusal: a write queued under the session
+	// after the first close gave up. A scan takes the failure it reports, so a second close that let its scan's
+	// refusal go answered success on a line the store does not hold, and nothing anywhere named it.
+	it.each([false, true])(
+		"a second close accounts for a write that settles during its rescan (refused: %s)",
+		async refuse => {
+			const backend = new HeldBackend(HELD);
+			const { storage, manager } = await openManager(backend);
+			const file = manager.getSessionFile() as string;
+			const key = file.slice(0, -".jsonl".length);
+			const firstWorker = `${key}/First.jsonl`;
+			const laterWorker = `${key}/Later.jsonl`;
+			const line = "the later worker's last line\n";
+			const refused = new Error("a worker write refused during the second close");
+			const write = backend.writeFull.bind(backend);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			backend.writeFull = async (target, text) => {
+				if (target !== laterWorker) return write(target, text);
+				started.resolve();
+				await release.promise;
+				if (refuse) throw refused;
+				return write(target, text);
+			};
+			manager.appendMessage(createAssistantMessage("the owner's line"));
+			await manager.flush();
+			const pending = storage.writeText(firstWorker, `${HELD}\n`).catch(() => undefined);
+			await backend.issued.promise;
+			const first = await manager.close().then(
+				() => "ended",
+				(error: unknown) => error,
+			);
+			expect(first).toBeInstanceOf(SessionCloseNotDrainedError);
+			backend.release();
+			await pending;
+			const drain = storage.drainSessions.bind(storage);
+			let issuedLater = false;
+			// The write arrives while the second close's scan is already running, and the scan's own look lets it
+			// go: this is the window in which the second close is the only reader the refusal will ever have.
+			storage.drainSessions = async (files, options) => {
+				if (!issuedLater) {
+					issuedLater = true;
+					storage.writeTextSync(laterWorker, line);
+					queueMicrotask(() => release.resolve());
+				}
+				await started.promise;
+				return await drain(files, options);
+			};
+			const warn = vi.spyOn(logger, "warn");
+			const errors = vi.spyOn(logger, "error");
+			try {
+				const second = await manager.close().then(
+					() => "ended",
+					() => "refused",
+				);
+				const stored = backend.files.get(laterWorker);
+				const named = [...warn.mock.calls, ...errors.mock.calls].some(call =>
+					JSON.stringify(call).includes(refused.message),
+				);
+				// The control is the same row with a backend that TAKES the line: it must end, and store it.
+				if (!refuse) expect({ second, stored }).toEqual({ second: "ended", stored: line });
+				else expect({ second, stored, named }).toEqual({ second: "refused", stored: undefined, named: true });
+			} finally {
+				release.resolve();
+				backend.release();
+				warn.mockRestore();
+				errors.mockRestore();
+			}
+		},
+		30_000,
+	);
+
+	it("a second close names a write failure its own drain of a path the first close named took", async () => {
+		const backend = new HeldBackend(HELD);
+		const { storage, manager } = await openManager(backend);
+		const file = manager.getSessionFile() as string;
+		const worker = `${file.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		const refused = new Error("a write refused between the two closes");
+		const between = "between\n";
+		const write = backend.writeFull.bind(backend);
+		backend.writeFull = async (target, text) => {
+			if (text === between) throw refused;
+			return write(target, text);
+		};
+		manager.appendMessage(createAssistantMessage("the owner's line"));
+		await manager.flush();
+		const pending = storage.writeText(worker, `${HELD}\n`).catch(() => undefined);
+		await backend.issued.promise;
+		const first = await manager.close().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(first).toBeInstanceOf(SessionCloseNotDrainedError);
+		// Which paths the first close names depends on which wait its bound ran out in (its own work names the
+		// file it holds, the scan names the worker's): the second close drains each of them again, whichever.
+		const named = (first as SessionCloseNotDrainedError).paths;
+		expect(named.length).toBeGreaterThan(0);
+		backend.release();
+		await pending;
+		// The first close's abandoned work holds nothing once the write is let go; give it time to end, so the
+		// drain below is the second close's own.
+		await Bun.sleep(300);
+		// The refused write is queued at the second close's own drain of a path the first close named: that drain
+		// then TAKES the failure, and it is the store's last report of it.
+		const drain = storage.drain.bind(storage);
+		let secondStarted = false;
+		let injectedAt: string | undefined;
+		storage.drain = async (target?: string) => {
+			if (secondStarted && injectedAt === undefined && target !== undefined && named.includes(target)) {
+				injectedAt = target;
+				storage.writeTextSync(target, between);
+				await storage.confirmWrites(target).catch(() => undefined);
+			}
+			return await drain(target);
+		};
+		const errors = vi.spyOn(logger, "error");
+		try {
+			secondStarted = true;
+			const second = await manager.close().then(
+				() => "ended",
+				(error: unknown) => (error instanceof SessionCloseNotDrainedError ? "refused" : String(error)),
+			);
+			const lines = errors.mock.calls
+				.filter(
+					([line, fields]) =>
+						line === "A second close took a write failure out of the session store" &&
+						JSON.stringify(fields).includes(refused.message),
+				)
+				.map(([, fields]) => (fields as { path?: string }).path);
+			expect(injectedAt).toBeDefined();
+			expect({ second, lines }).toEqual({ second: "refused", lines: [injectedAt] });
+		} finally {
+			errors.mockRestore();
+		}
 	}, 30_000);
 });
