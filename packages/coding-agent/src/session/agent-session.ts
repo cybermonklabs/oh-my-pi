@@ -2436,7 +2436,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#abortsStopping = 0;
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
-	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
+	/** In-flight {@link abort} calls, {@link resume} interrupt handoffs and turns of messages that a reset window held; each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
 	#abortUnwinds = new Set<Promise<void>>();
 	/** Submissions accepted by prompt()/promptCustomMessage()/sendCustomMessage() that have not
 	 *  yet dispatched a turn, queued, or bailed. Preprocessing (manual-compaction wait, slash
@@ -10088,13 +10088,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const sessionGeneration = this.#sessionGeneration;
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		void this.#promptAgentInitiatedMessage(message, options, outcome)
+		// No caller awaits this turn, so waitForIdle() has to, up to its settle, which wakes the peer messages behind it.
+		const turn: Promise<void> = this.#promptAgentInitiatedMessage(message, options, outcome)
 			.then(started => {
 				if (!started && !outcome.heldForReset) return this.#keepUnstartedMessage(message, sessionGeneration, true);
 			})
 			.catch(error => {
 				logger.warn("Turn of a held message failed", { customType: message.customType, error: String(error) });
+			})
+			.finally(() => {
+				this.#abortUnwinds.delete(turn);
+				this.#scheduleRunCheck();
 			});
+		this.#abortUnwinds.add(turn);
 	}
 
 	#dropHeldSend(held: HeldSend): void {
