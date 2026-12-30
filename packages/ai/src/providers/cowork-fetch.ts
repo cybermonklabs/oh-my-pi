@@ -373,16 +373,6 @@ function asBytes(value: string): string {
 	return Buffer.from(value, "utf8").toString("latin1");
 }
 
-/**
- * How many times `withoutSentCredentials` decodes a text's percent escapes, each decode of the bytes the one before
- * gave: a value a server repeats percent-encoded up to 4 times over is found. A text that still holds an escape after
- * the 4th decode can hold a value encoded once more, which no decode here reaches, so it is logged as `WITHHELD`.
- */
-const DECODE_LIMIT = 4;
-
-/** What `withoutSentCredentials` gives for a text that still holds a percent escape after `DECODE_LIMIT` decodes. */
-const WITHHELD = `[withheld: percent escapes left after ${DECODE_LIMIT} decodes]`;
-
 /** A percent escape: `%` and any two hexadecimal digits, in either letter case. */
 const PERCENT_ESCAPE = /%[0-9A-Fa-f]{2}/;
 
@@ -408,22 +398,18 @@ function textBytes(text: string): Decoded {
 
 /**
  * `text` decoded once, as a server reads it: each percent escape (`%` and any two hexadecimal digits, in either
- * letter case: `%2F`, `%2f`, `%20`, `%41`) is the byte it stands for, with `plus` each `+` is a space (as a form
- * encoder writes one), and each other byte is itself. Each byte comes from the place in the logged text of the bytes
- * it was decoded from. A value is found in it by its own bytes (`asBytes`).
+ * letter case: `%2F`, `%2f`, `%20`, `%41`) is the byte it stands for, and each other byte, a `+` too, is itself. Each
+ * byte comes from the place in the logged text of the bytes it was decoded from. A value is found in it by its own
+ * bytes (`asBytes`).
  */
-function percentDecoded(text: Decoded, plus: boolean): Decoded {
+function percentDecoded(text: Decoded): Decoded {
 	let bytes = "";
 	const start: number[] = [];
 	const end: number[] = [];
 	for (let at = 0; at < text.bytes.length;) {
 		const escape = text.bytes[at] === "%" && /^[0-9A-Fa-f]{2}$/.test(text.bytes.slice(at + 1, at + 3));
 		const width = escape ? 3 : 1;
-		bytes += escape
-			? String.fromCharCode(Number.parseInt(text.bytes.slice(at + 1, at + 3), 16))
-			: plus && text.bytes[at] === "+"
-				? " "
-				: text.bytes[at];
+		bytes += escape ? String.fromCharCode(Number.parseInt(text.bytes.slice(at + 1, at + 3), 16)) : text.bytes[at];
 		start.push(text.start[at]);
 		end.push(text.end[at + width - 1]);
 		at += width;
@@ -432,56 +418,60 @@ function percentDecoded(text: Decoded, plus: boolean): Decoded {
 }
 
 /**
+ * Each place `needle`, a value's bytes, occurs in `bytes`, a text or a decode of it, where a `+` of `bytes` stands for
+ * a `+` or a space of `needle`: a form encoder writes a space as `+`, and a server can mix form and percent encoding,
+ * layer on layer, so each `+` can be either. A space of `bytes` stands for a space only.
+ */
+function placesOf(bytes: string, needle: string): number[] {
+	const places: number[] = [];
+	if (!needle) return places;
+	if (!needle.includes(" ")) {
+		for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) places.push(at);
+		return places;
+	}
+	const spaced = needle.replaceAll(" ", "+");
+	const plain = bytes.replaceAll(" ", "+");
+	for (let at = plain.indexOf(spaced); at >= 0; at = plain.indexOf(spaced, at + 1)) {
+		// Each `+` of the needle is a `+` of `bytes` too, not a space.
+		if ([...needle].every((byte, index) => byte !== "+" || bytes[at + index] === "+")) places.push(at);
+	}
+	return places;
+}
+
+/**
  * `text` with each credential the request sent replaced by `[redacted]` wherever it occurs, at any length and inside
  * a longer word too, and each key-shaped token (`SENSITIVE_TOKEN_RE`, the shapes credential redaction scrubs from
  * outbound traffic) as well: a rejection log repeats no credential the request's headers sent, a value of a public
  * header included, in a logged header, the logged host or a logged segment of the path (`logTarget`), and no key the
  * server names. Each value and each key shape is found in the text as it came and in each decode of it: the text
- * with its percent escapes decoded (`percentDecoded`: every escape, in either letter case, and a `+` read both as
- * itself and as a space), then that decoded again, until a decode changes nothing or after `DECODE_LIMIT` (4)
- * decodes. So a value a server writes with some or all of its characters percent-encoded, or form-encoded, once or up
- * to 4 times over, is found too. Each run of characters any of them covers becomes one `[redacted]`, so a value that
- * begins inside another, or overlaps a key, is hidden whole. A text that still holds a percent escape after the 4th
- * decode is logged as `WITHHELD`, whole.
+ * with its percent escapes decoded (`percentDecoded`: every escape, in either letter case), then that decoded again,
+ * until no escape is left; in each, a `+` stands for itself or for a space, each `+` on its own (`placesOf`). So a
+ * value a server writes with some or all of its characters percent-encoded, or form-encoded, in any mix of the two and
+ * any number of times over, is found too. Each decode is shorter than the one before it, so the decodes end. Each run
+ * of characters any of them covers becomes one `[redacted]`, so a value that begins inside another, or overlaps a key,
+ * is hidden whole.
  *
- * Three limits:
+ * Two limits:
  * - a short sent value redacts the ordinary words of the log that hold it: with `x-api-key: en`, a `server: envoy`
  *   reads `[redacted]voy`. That is the same cost `PUBLIC_COOKIES` lists `locale` to avoid, and it costs log quality,
  *   never a secret.
- * - a text percent-encoded more than 4 times over, a value in it or not, is logged as `WITHHELD`: that too costs log
- *   quality, never a secret.
  * - a value the request sent in its body, and a part of a sent value the server repeats without the rest, are not
  *   matched: a server that echoes either gets it logged as it came, unless it is key-shaped.
  */
 function withoutSentCredentials(text: string, credentials: string[]): string {
 	const hidden = new Uint8Array(text.length);
-	for (const value of credentials) {
-		for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1)) {
-			hidden.fill(1, at, at + value.length);
+	const needles = credentials.map(asBytes);
+	for (let decoded = textBytes(text); ; decoded = percentDecoded(decoded)) {
+		const { bytes, start, end } = decoded;
+		/** Hide the characters of `text` the decoded bytes `first` to `last` came from. */
+		const cover = (first: number, last: number): void => {
+			hidden.fill(1, start[first], end[last]);
+		};
+		for (const needle of needles) {
+			for (const at of placesOf(bytes, needle)) cover(at, at + needle.length - 1);
 		}
-	}
-	for (const match of text.matchAll(SENSITIVE_TOKEN_RE)) hidden.fill(1, match.index, match.index + match[0].length);
-	for (const plus of [false, true]) {
-		let decoded = textBytes(text);
-		for (let decodes = 0; decodes < DECODE_LIMIT; decodes++) {
-			const next = percentDecoded(decoded, plus);
-			if (next.bytes === decoded.bytes) break;
-			decoded = next;
-			const { bytes, start, end } = decoded;
-			/** Hide the characters of `text` the decoded bytes `first` to `last` came from. */
-			const cover = (first: number, last: number): void => {
-				hidden.fill(1, start[first], end[last]);
-			};
-			for (const value of credentials) {
-				const needle = asBytes(value);
-				for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) {
-					cover(at, at + needle.length - 1);
-				}
-			}
-			for (const match of bytes.matchAll(SENSITIVE_TOKEN_RE)) cover(match.index, match.index + match[0].length - 1);
-		}
-		// An escape left after the last decode: a value encoded once more is not found, so no part of the text is logged.
-		if (PERCENT_ESCAPE.test(decoded.bytes)) return WITHHELD;
+		for (const match of bytes.matchAll(SENSITIVE_TOKEN_RE)) cover(match.index, match.index + match[0].length - 1);
+		if (!PERCENT_ESCAPE.test(bytes)) break;
 	}
 	let shown = "";
 	let at = 0;
