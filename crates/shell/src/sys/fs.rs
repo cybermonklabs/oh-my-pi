@@ -247,8 +247,10 @@ impl StdFile {
 		}
 	}
 
-	/// Write what fits without waiting: `ready::WRITE_CHUNK` bytes per
-	/// readiness check, as long as the descriptor stays writable.
+	/// Write what fits without waiting: per readiness check no more than
+	/// [`ready::write_room`] says the descriptor has free (at most
+	/// `ready::WRITE_CHUNK` bytes), as long as it stays writable. `Ok(0)`
+	/// when it polled writable but has no room: another writer filled it.
 	#[cfg(unix)]
 	fn write_ready(&mut self, buf: &[u8]) -> io::Result<usize> {
 		use std::os::fd::AsRawFd;
@@ -260,7 +262,11 @@ impl StdFile {
 			if done > 0 && !ready::now(fd, ready::WRITE)? {
 				break;
 			}
-			let end = buf.len().min(done + ready::WRITE_CHUNK);
+			let room = ready::write_room(fd);
+			if room == 0 {
+				break;
+			}
+			let end = buf.len().min(done + room);
 			match self.file.write(&buf[done..end]) {
 				Ok(n) => done += n,
 				Err(e) if done > 0 && e.kind() != io::ErrorKind::Interrupted => break,
@@ -452,7 +458,20 @@ impl File for StdFile {
 			if let Err(e) = std::task::ready!(self.ready(cx, crate::sys::ready::WRITE)) {
 				return Poll::Ready(Err(e));
 			}
-			return Poll::Ready(self.write_ready(buf));
+			return match self.write_ready(buf) {
+				// Writable, yet full: another writer took the room since the
+				// check. Wait for room; a pipe that still polls writable is
+				// tried again on the next turn.
+				Ok(0) => match self.ready(cx, crate::sys::ready::WRITE) {
+					Poll::Ready(Ok(())) => {
+						cx.waker().wake_by_ref();
+						Poll::Pending
+					},
+					Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+					Poll::Pending => Poll::Pending,
+				},
+				done => Poll::Ready(done),
+			};
 		}
 		#[cfg(not(unix))]
 		let _ = cx;
@@ -1446,6 +1465,151 @@ mod tests {
 			assert!(!mine.contains(&path), "{purpose:?} took a name already held: {path:?}");
 			fs::remove_file(&path).unwrap();
 		}
+	}
+
+	/// Runs `write` while a watchdog thread waits up to 10 s for it to
+	/// return; past that the watchdog reads `reader` until it does, so a
+	/// write that waits in the kernel for room ends. Whether the watchdog had
+	/// to read, and what `write` returned.
+	#[cfg(target_os = "linux")]
+	fn within_ten_seconds<T>(reader: &mut io::PipeReader, write: impl FnOnce() -> T) -> (bool, T) {
+		use std::{
+			os::fd::AsRawFd as _,
+			sync::mpsc::{RecvTimeoutError, TryRecvError, channel},
+		};
+		let (done, finished) = channel::<()>();
+		std::thread::scope(|scope| {
+			let watchdog = scope.spawn(move || {
+				if finished.recv_timeout(std::time::Duration::from_secs(10))
+					!= Err(RecvTimeoutError::Timeout)
+				{
+					return false;
+				}
+				// Reads only what the pipe holds: once `write` has returned, the
+				// pipe may be empty while the test still holds its write end, and
+				// a blocking read would then never return.
+				let mut page = [0u8; 4096];
+				while finished.try_recv() == Err(TryRecvError::Empty) {
+					let mut poll =
+						libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+					// SAFETY: one pollfd, valid for the call.
+					if unsafe { libc::poll(&raw mut poll, 1, 10) } > 0 {
+						assert!(reader.read(&mut page).unwrap() > 0, "the pipe held no byte");
+					}
+				}
+				true
+			});
+			let result = write();
+			drop(done);
+			(watchdog.join().unwrap(), result)
+		})
+	}
+
+	/// gVisor reports a pipe writable with one byte free; Linux only with a
+	/// free page, which holds `PIPE_BUF` bytes. A write after that report
+	/// takes no more than the pipe has free: a write of up to `PIPE_BUF`
+	/// bytes on the shared (blocking) description waits in the kernel until
+	/// all of it fits, on the engine thread, so no other vproc of that thread
+	/// runs until a reader makes room, and none does when the reader is a
+	/// vproc of the same engine. Here the pipe really has one byte free, and
+	/// the readiness seam (`ready::WRITABLE`) gives gVisor's answer for it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_pipe_that_polls_writable_with_one_byte_free_takes_one_byte() {
+		use std::os::fd::{AsRawFd as _, OwnedFd};
+
+		let (mut reader, mut writer) = io::pipe().unwrap();
+		// SAFETY: F_GETPIPE_SZ takes no argument; `writer` is our open pipe end.
+		let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+		let capacity = usize::try_from(capacity).expect("the pipe's capacity");
+		// Fills every page but the last byte: it fits, so it does not wait.
+		writer.write_all(&vec![b'z'; capacity - 1]).unwrap();
+		let fd = writer.as_raw_fd();
+		let mut file = StdFile::new(fs::File::from(OwnedFd::from(writer)));
+		crate::sys::ready::WRITABLE.with_borrow_mut(|fds| fds.push(fd));
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+
+		let (waited, first) =
+			within_ten_seconds(&mut reader, || file.poll_write(&mut cx, &[b'x'; 4096]));
+		assert!(
+			!waited,
+			"a write the pipe polled writable for waited in the kernel until a reader made room \
+			 ({first:?})"
+		);
+		assert!(matches!(first, Poll::Ready(Ok(1))), "the pipe had one byte free: {first:?}");
+
+		// Full: the seam still reports it writable, and a write takes nothing
+		// and returns, to be polled again.
+		let (waited, full) =
+			within_ten_seconds(&mut reader, || file.poll_write(&mut cx, &[b'x'; 4096]));
+		assert!(!waited, "a write to the full pipe waited in the kernel ({full:?})");
+		assert!(full.is_pending(), "a write to the full pipe: {full:?}");
+
+		crate::sys::ready::WRITABLE.with_borrow_mut(Vec::clear);
+		let mut got = vec![0u8; capacity];
+		reader.read_exact(&mut got).unwrap();
+		assert!(got[..capacity - 1].iter().all(|&b| b == b'z') && got[capacity - 1] == b'x');
+		// The control: an empty pipe still takes `PIPE_BUF` bytes at a time.
+		let (waited, empty) =
+			within_ten_seconds(&mut reader, || file.poll_write(&mut cx, &[b'y'; 8192]));
+		assert!(!waited);
+		assert!(matches!(empty, Poll::Ready(Ok(8192))), "an empty pipe: {empty:?}");
+	}
+
+	/// A pipe's write end and its read end, with all but `free` bytes of the
+	/// pipe's capacity queued.
+	#[cfg(target_os = "linux")]
+	fn pipe_with_free(free: usize) -> (fs::File, io::PipeReader) {
+		use std::os::fd::{AsRawFd as _, OwnedFd};
+
+		let (reader, writer) = io::pipe().unwrap();
+		let mut fill = fs::File::from(OwnedFd::from(writer));
+		// SAFETY: F_GETPIPE_SZ takes no argument; `fill` owns the descriptor.
+		let capacity = unsafe { libc::fcntl(fill.as_raw_fd(), libc::F_GETPIPE_SZ) };
+		let capacity = usize::try_from(capacity).expect("the pipe's capacity");
+		fill.write_all(&vec![b'q'; capacity - free]).unwrap();
+		let mut queued: libc::c_int = 0;
+		// SAFETY: FIONREAD writes one `c_int` through the pointer, valid for
+		// the call; `reader` owns the descriptor.
+		let status = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD as _, &raw mut queued) };
+		assert_eq!(status, 0);
+		assert_eq!(usize::try_from(queued).unwrap(), capacity - free, "all but {free} bytes queued");
+		(fill, reader)
+	}
+
+	/// The room a pipe has free, read apart from readiness: what it can take
+	/// (at most `WRITE_CHUNK`), nothing when full, and `WRITE_CHUNK` once its
+	/// reader is gone, so the write fails at once with `EPIPE`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn write_room_reports_free_full_and_reader_gone_pipes() {
+		use std::os::fd::AsRawFd as _;
+
+		use crate::sys::ready::{WRITE_CHUNK, write_room};
+
+		let (writer, _reader) = pipe_with_free(100);
+		assert_eq!(write_room(writer.as_raw_fd()), 100);
+		let (writer, _reader) = pipe_with_free(WRITE_CHUNK + 100);
+		assert_eq!(write_room(writer.as_raw_fd()), WRITE_CHUNK, "at most WRITE_CHUNK");
+		let (writer, reader) = pipe_with_free(0);
+		assert_eq!(write_room(writer.as_raw_fd()), 0);
+		drop(reader);
+		// A sibling test's fork can hold a copy of the read end until its
+		// exec; wait until the write end reports the reader gone.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		loop {
+			let mut p = libc::pollfd { fd: writer.as_raw_fd(), events: 0, revents: 0 };
+			// SAFETY: one pollfd, valid for the call.
+			let n = unsafe { libc::poll(&raw mut p, 1, 100) };
+			if n > 0 && p.revents & libc::POLLERR != 0 {
+				break;
+			}
+			assert!(std::time::Instant::now() < deadline, "the read end was not gone within 10 s");
+		}
+		assert_eq!(write_room(writer.as_raw_fd()), WRITE_CHUNK, "a write fails at once");
+		// Not a pipe: a socket takes `WRITE_CHUNK` per readiness check.
+		let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+		assert_eq!(write_room(socket.as_raw_fd()), WRITE_CHUNK);
 	}
 
 	#[test]
