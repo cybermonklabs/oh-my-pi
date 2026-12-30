@@ -11,6 +11,7 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import { proveRefusal } from "./journal-publication";
 import { UNVERSIONED } from "./redis-window-generation";
 import { STALE_STAGING_MS, utf8Parts } from "./session-staging";
 import {
@@ -1527,11 +1528,28 @@ function decodeTitleMeta(raw: unknown): SessionTitleUpdate | undefined {
 
 /**
  * The conflict a write script reports as `{0, actual, mark}`: `actual` is the
- * session's byte length, or -1 when it has none; a reply that carries no
- * number there (NaN) reads as none too.
+ * session's byte length, or -1 when it has none. Only a reply that
+ * {@link isSizeConflict} accepts is one.
  */
 function sizeConflict(path: string, expectedSize: number | null, actual: number): SessionWriteConflictError {
-	return new SessionWriteConflictError(path, expectedSize, actual === -1 || !Number.isFinite(actual) ? null : actual);
+	// The script checks the size before its first write: a conflict proves the write changed nothing.
+	return proveRefusal(new SessionWriteConflictError(path, expectedSize, actual === -1 ? null : actual));
+}
+
+/**
+ * Whether a write script's reply is its size conflict: status 0 and a whole-number size, both numbers. Any other
+ * reply (nil, a nil status, a size that is not a number) is not the script's, and proves nothing about the write.
+ */
+function isSizeConflict(status: number, size: number): boolean {
+	return status === 0 && Number.isInteger(size);
+}
+
+/** A number in a script reply: an integer reply, or a string of digits; NaN for anything else (nil included). */
+function replyNumber(value: unknown): number {
+	if (typeof value === "number") return value;
+	if (typeof value === "bigint") return Number(value);
+	if (typeof value === "string" && /^-?\d+$/.test(value)) return Number(value);
+	return Number.NaN;
 }
 
 /**
@@ -1539,7 +1557,15 @@ function sizeConflict(path: string, expectedSize: number | null, actual: number)
  * too), each NaN where the reply has no number there.
  */
 function writeReply(result: unknown): [status: number, size: number] {
-	return Array.isArray(result) ? [Number(result[0]), Number(result[1])] : [Number.NaN, Number.NaN];
+	return Array.isArray(result) ? [replyNumber(result[0]), replyNumber(result[1])] : [Number.NaN, Number.NaN];
+}
+
+/** A write script's reply that is none of its replies: the write's outcome is unknown, and this error proves nothing. */
+function unrecognizedWriteReply(path: string, result: unknown): Error {
+	const shape = Array.isArray(result)
+		? `[${result.map(value => (value === null ? "nil" : typeof value)).join(", ")}]`
+		: String(result);
+	return new Error(`RedisSessionStorage: a write of ${path} got an unrecognized script reply ${shape}`);
 }
 
 /**
@@ -2173,7 +2199,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		if (expectedSize === undefined) return;
 		const [status, size] = writeReply(result);
 		if (status === 1) return;
-		throw sizeConflict(path, expectedSize, size);
+		if (isSizeConflict(status, size)) throw sizeConflict(path, expectedSize, size);
+		throw unrecognizedWriteReply(path, result);
 	}
 
 	/**
@@ -2233,7 +2260,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		}
 		const [status, size] = writeReply(result);
 		if (status === 1) return;
-		if (status === 0) throw sizeConflict(path, expectedSize ?? null, size);
+		if (isSizeConflict(status, size)) throw sizeConflict(path, expectedSize ?? null, size);
+		if (!Number.isInteger(status) || !Number.isInteger(size)) throw unrecognizedWriteReply(path, result);
 		throw new Error(
 			`RedisSessionStorage: the staging key of a full write of ${path} held ${size} bytes, not ${byteLength}`,
 		);

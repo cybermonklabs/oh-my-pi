@@ -2,17 +2,20 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import { type JournalWriteEvidence, JournalWriteRefusedError, refusedAfter } from "./journal-publication";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	artifactsKeyPrefix,
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	rewriteAbandoned,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageScope,
 	type SessionStorageStat,
+	type SessionAppendOptions,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
 	type WriteTextAtomicOptions,
@@ -413,6 +416,19 @@ interface QueuedLine {
 	readonly frame: IndexAppend;
 	readonly getError: (() => Error | undefined) | undefined;
 	readonly settled: PromiseWithResolvers<void>;
+	/**
+	 * Whether a backend write carrying the line has started and not been proved rolled back: a line that fails
+	 * while this is false never reached the backend, so the failure proves it changed nothing.
+	 */
+	sent: boolean;
+}
+
+/**
+ * The proof a write that failed before any backend write carried it gives its receipt: it was refused, whatever
+ * `cause` (often an earlier write's failure, which the write's own promise keeps failing with) says about others.
+ */
+function unsentRefusal(path: string, cause: unknown): JournalWriteRefusedError {
+	return new JournalWriteRefusedError(`The write to ${path} was not sent: ${toError(cause).message}`, { cause });
 }
 
 /**
@@ -1460,9 +1476,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		this.#requireLoaded(path);
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#admitFullWrite(path, options);
+		// A body that cannot be built is the producer's failure, not a refusal of the store's: it stays unresolved.
+		const body = this.#bodies.text(path, content);
+		this.#queueFullWrite(path, body, options?.expectedSize, options?.receipt);
 	}
 
 	/**
@@ -1474,18 +1491,38 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * joined lines (see {@link FullBodies.linesSync}).
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
-		this.#requireLoaded(path);
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+		this.#admitFullWrite(path, options);
+		const body = this.#bodies.linesSync(path, lines);
+		this.#queueFullWrite(path, body, options?.expectedSize, options?.receipt);
+	}
+
+	/**
+	 * Admit a full rewrite: the index must hold the path and its size must be the one the caller expects. Either
+	 * failure denies the write before it can change anything, so it is refused.
+	 */
+	#admitFullWrite(path: string, options: SessionStorageWriteOptions | undefined): void {
+		try {
+			this.#requireLoaded(path);
+			this.#assertExpectedSize(path, options?.expectedSize);
+		} catch (err) {
+			options?.receipt?.refused(err);
+			throw err;
+		}
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(
+		path: string,
+		body: FullBody,
+		expectedSize: number | null | undefined,
+		receipt?: JournalWriteEvidence,
+	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
 		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		receipt?.queued(write);
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -2134,15 +2171,27 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * still queues at once, ahead of the publish, since it sets the index at
 	 * once. A body prepared at once adds no turn before the index takes it, as
 	 * one prepared off the event loop must.
+	 *
+	 * Reports to `options.receipt` from the write's own evidence: refused when it was denied before anything was
+	 * sent (an earlier write on the path that failed, the path's load, the commit guard, the size check); once queued,
+	 * the publish's outcome ({@link JournalWriteEvidence.queued}), refused when the commit guard stopped it there. A
+	 * body the backend holds after a failed publish settles the frame as landed and the call as done, but leaves the
+	 * receipt with the publish's own evidence (refused when its error proves the publish changed nothing): a
+	 * competitor may have stored the same bytes, so the bytes prove no commit. A body that could not be prepared is
+	 * the producer's failure, and stays unresolved.
 	 */
 	async #publishAtomic(
 		path: string,
 		options: WriteTextAtomicOptions | undefined,
 		prepare: () => FullBody | Promise<FullBody>,
 	): Promise<void> {
+		const receipt = options?.receipt;
 		if (this.#deferredOpen) await this.pendingOpen();
 		const commitGuard = options?.commitGuard;
-		if (commitGuard && !commitGuard()) return;
+		if (commitGuard && !commitGuard()) {
+			receipt?.refused(rewriteAbandoned(path));
+			return;
+		}
 		const reservation = this.#reserveAsyncWrite([path]);
 		// Awaited once the body is prepared. A preparation that fails leaves it unawaited, and a failure of what
 		// it waits for belongs to that operation's caller, not to an unhandled rejection here.
@@ -2152,14 +2201,27 @@ export class IndexedSessionStorage implements SessionStorage {
 			const prepared = prepare();
 			const ready = prepared instanceof Promise ? await prepared : prepared;
 			body = ready;
-			await reservation.turn;
-			// The size check and the frame below read the path's entry: load it first when it is not loaded.
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			try {
+				await reservation.turn;
+				// The size check and the frame below read the path's entry: load it first when it is not loaded.
+				if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			} catch (err) {
+				receipt?.refused(unsentRefusal(path, err));
+				throw err;
+			}
 			// A concurrent flushSync (writeTextSync) may have taken over while the
 			// body was prepared or the earlier writes settled, and bumped the epoch.
 			// Re-check before touching the index or enqueueing the backend publish.
-			if (commitGuard && !commitGuard()) return;
-			this.#assertExpectedSize(path, options?.expectedSize);
+			if (commitGuard && !commitGuard()) {
+				receipt?.refused(rewriteAbandoned(path));
+				return;
+			}
+			try {
+				this.#assertExpectedSize(path, options?.expectedSize);
+			} catch (err) {
+				receipt?.refused(err);
+				throw err;
+			}
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
 			this.#setIndex(path, ready.byteLength, mtimeMs);
@@ -2177,15 +2239,21 @@ export class IndexedSessionStorage implements SessionStorage {
 					refused = true;
 					return false;
 				});
+			const publication = this.#enqueuePath(
+				path,
+				async () => {
+					await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+					if (refused) return false;
+				},
+				{ trackDrain: false },
+			);
+			receipt?.queued(
+				publication.then(() => {
+					if (refused) throw rewriteAbandoned(path);
+				}),
+			);
 			try {
-				await this.#enqueuePath(
-					path,
-					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
-						if (refused) return false;
-					},
-					{ trackDrain: false },
-				);
+				await publication;
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
@@ -2375,12 +2443,29 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * backend once the path's earlier operations settle. The promise is the
 	 * line's own outcome; its index frame and its bytes of this store's
 	 * queued appends ({@link #appendAdmission}) settle with it.
+	 *
+	 * `receipt` follows the line's publish ({@link JournalWriteEvidence.queued}), except that a line that fails
+	 * before any backend write carried it (an earlier write on the path failed, or its writer did) settles it
+	 * refused: the line's promise keeps the error it fails with, which may be another write's.
 	 */
-	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
+	_queueAppend(
+		path: string,
+		line: string,
+		append: IndexAppend,
+		getError?: () => Error | undefined,
+		receipt?: JournalWriteEvidence,
+	): Promise<void> {
 		const { mtimeMs } = append;
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers() };
+		const queued: QueuedLine = {
+			line,
+			bytes,
+			frame: append,
+			getError,
+			settled: Promise.withResolvers(),
+			sent: false,
+		};
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
@@ -2395,6 +2480,11 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#appendAdmission.settle(bytes);
 				this.#failFrame(path, mtimeMs);
 			},
+		);
+		receipt?.queued(
+			settled.catch(err => {
+				throw queued.sent ? err : unsentRefusal(path, err);
+			}),
 		);
 		return settled;
 	}
@@ -2442,6 +2532,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
+			for (const queued of lines) queued.sent = true;
 			try {
 				await this.#backend.appendBatch(
 					path,
@@ -2453,11 +2544,14 @@ export class IndexedSessionStorage implements SessionStorage {
 				return;
 			} catch (err) {
 				if (!(err instanceof SessionAppendBatchRolledBackError)) throw err;
+				// The backend proved it rolled the batch back: no line of it is stored.
+				for (const queued of lines) queued.sent = false;
 			}
 		}
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
+			queued.sent = true;
 			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
 			queued.line = "";
 			queued.settled.resolve();
@@ -2717,6 +2811,8 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** Receipts of this writer's lines still queued: {@link close} settles them, since it may never see them land. */
+	readonly #pendingReceipts = new Set<JournalWriteEvidence>();
 
 	constructor(
 		storage: IndexedSessionStorage,
@@ -2757,20 +2853,68 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		return next;
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
-		const append = this.#storage._appendForWriter(this.#path, line);
-		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		void this.#queueTracked(line, options?.receipt);
 	}
 
-	async append(line: string): Promise<void> {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
-		const append = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		await this.#queueTracked(line, options?.receipt);
+	}
+
+	/**
+	 * Queue `line` ({@link #queueLine}) with its publish already on the chain {@link close} waits for: the queue's
+	 * first mark runs the receipt's `onOutcome`, and a close from there must wait for this line too. A line the
+	 * writer refuses throws here, synchronously, as before; its place on the chain settles with nothing to wait for.
+	 */
+	#queueTracked(line: string, receipt: JournalWriteEvidence | undefined): Promise<void> {
+		const queued = Promise.withResolvers<void>();
+		// The chain awaits it in turn, which can be after the publish failed: handled here, so that is not an
+		// unhandled rejection; the chain still sees it.
+		queued.promise.catch(() => {});
+		const tracked = this.#trackPromise(queued.promise);
+		try {
+			queued.resolve(this.#queueLine(line, receipt));
+		} catch (err) {
+			queued.resolve();
+			throw err;
+		}
+		return tracked;
+	}
+
+	/**
+	 * Admit `line` and queue its publish; the promise is the line's own outcome. A closed or failed writer, or an
+	 * index update that throws before it changes anything, refuses the line. Once queued, `receipt` follows the
+	 * line's publish ({@link IndexedSessionStorage._queueAppend}). The writer holds the receipt for {@link close}
+	 * before the queue's first mark runs its `onOutcome`, so a close from there abandons this write too.
+	 */
+	#queueLine(line: string, receipt: JournalWriteEvidence | undefined): Promise<void> {
+		let append: IndexAppend;
+		try {
+			if (this.#closed) throw new Error("Writer closed");
+			if (this.#error) throw this.#error;
+			append = this.#storage._appendForWriter(this.#path, line);
+		} catch (err) {
+			// A line not attempted after the writer failed gets its own proof, not the earlier failure's error.
+			receipt?.refused(err === this.#error ? refusedAfter(err) : err);
+			throw err;
+		}
+		if (receipt) this.#pendingReceipts.add(receipt);
+		let published: Promise<void>;
+		try {
+			published = this.#storage._queueAppend(this.#path, line, append, () => this.#error, receipt);
+		} catch (err) {
+			if (receipt) this.#pendingReceipts.delete(receipt);
+			throw err;
+		}
+		if (receipt) {
+			const settled = (): void => {
+				this.#pendingReceipts.delete(receipt);
+			};
+			void published.then(settled, settled);
+		}
+		return published;
 	}
 
 	async flush(): Promise<void> {
@@ -2786,6 +2930,12 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
+		// A line still queued may never land while this close waits (a held path queue): its result settles now.
+		if (this.#pendingReceipts.size > 0) {
+			const closing = new Error(`Session writer for ${this.#path} closed before its write settled`);
+			for (const receipt of this.#pendingReceipts) receipt.abandoned(closing);
+			this.#pendingReceipts.clear();
+		}
 		try {
 			await this.flush();
 		} finally {

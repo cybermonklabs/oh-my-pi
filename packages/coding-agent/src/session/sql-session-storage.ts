@@ -49,6 +49,7 @@ import {
 	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
+import { proveRefusal } from "./journal-publication";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
@@ -6834,7 +6835,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (expectedSize === null) {
 			const result = await run(transaction, this.#q.insertRowIfMissing, row);
 			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+			// In the write's transaction, which the throw rolls back: a conflict proves the write changed nothing.
+			if (!inserted)
+				throw proveRefusal(new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path)));
 			return;
 		}
 		// The size check reads `byte_len` under the row lock rather than
@@ -6842,7 +6845,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// as 0 for a matched row whose values did not change.
 		if (expectedSize !== undefined) {
 			const actualSize = await this.#lockSize(transaction, path);
-			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+			// As above: the transaction rolls back, so a conflict proves the write changed nothing.
+			if (actualSize !== expectedSize)
+				throw proveRefusal(new SessionWriteConflictError(path, expectedSize, actualSize));
 		}
 		await run(transaction, this.#q.upsertRow, row);
 	}
@@ -7019,10 +7024,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
-			throw new SessionWriteConflictError(
-				path,
-				expectedSize ?? null,
-				row.size === null ? null : rowNumber(row.size),
+			// The statement grew no row, and the throw rolls its transaction back: the append changed nothing.
+			throw proveRefusal(
+				new SessionWriteConflictError(path, expectedSize ?? null, row.size === null ? null : rowNumber(row.size)),
 			);
 		}
 		// The parts the statement could not carry, after the row grew.
@@ -7649,7 +7653,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		if (expectedSize === undefined || !this.#gate) return;
 		const actualSize = await this.#lockSize(transaction, path);
-		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		// Read before the append writes a row, in its transaction: a conflict proves the append changed nothing.
+		if ((actualSize ?? 0) !== expectedSize)
+			throw proveRefusal(new SessionWriteConflictError(path, expectedSize, actualSize));
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {
