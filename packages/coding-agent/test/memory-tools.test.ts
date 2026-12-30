@@ -1545,7 +1545,8 @@ describe("Mnemopi backend lifecycle", () => {
 				sample(sharedMemory, "flush");
 				const timeoutMs = busyTimeoutMs.get("shared bank at flush");
 				// An unbounded connection would hold the runner for Mnemopi's default 5 s
-				// wait; the read-back check below already fails the row.
+				// wait. Skip the write instead: the write check below then fails the row and
+				// names the timeout.
 				if (timeoutMs === undefined || timeoutMs > BUDGET_MS) {
 					sharedWrite = `not attempted: busy_timeout ${timeoutMs}`;
 					return;
