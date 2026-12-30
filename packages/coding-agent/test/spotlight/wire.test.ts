@@ -37,8 +37,9 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
-import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY, removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+import { onlySpillId } from "../helpers/spill";
 
 const tmpDirs: string[] = [];
 
@@ -1595,14 +1596,15 @@ describe("spotlight shaping of any tool", () => {
 
 		const again = await agentCall(fakeTool("board", NEXT_BOARD), run, "t2");
 
+		const copy = spillUrl(onlySpillId(resultText(again)));
 		expect(resultText(again)).toBe(
-			["board: 10 open, 2 done", "↺ :2-11", "- [done] add the edit gate setting", "[cut: local://0.log]"].join("\n"),
+			["board: 10 open, 2 done", "↺ :2-11", "- [done] add the edit gate setting", `[cut: ${copy}]`].join("\n"),
 		);
 		const entry = entries(run.manager, SPOTLIGHT_ENTRY.shape)[1];
 		expect(entry).toMatchObject({ toolCallId: "t2", steps: ["seen"], stats: { short: 1, seenLines: 10 } });
 		const original = spotlightDetails(again.details)?.original;
-		expect(original?.url).toBe("local://0.log");
-		expect(await readArtifactText(run.manager, "local://0.log")).toBe(NEXT_BOARD);
+		expect(original?.url).toBe(copy);
+		expect(await readArtifactText(run.manager, copy)).toBe(NEXT_BOARD);
 
 		const retry = await agentCall(fakeTool("board", NEXT_BOARD), run, "t3");
 		expect(resultText(retry)).toBe(NEXT_BOARD);

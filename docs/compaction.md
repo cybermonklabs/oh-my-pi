@@ -46,7 +46,7 @@ Compaction and branch summaries are first-class session entries, not plain assis
 When context is rebuilt (`buildSessionContext`):
 
 1. The latest compaction on the active path that `options.model` can read (any compaction when the option is omitted, and always for transcripts; see below) is converted to one `compactionSummary` message.
-2. Kept entries from `firstKeptEntryId` to the compaction point are re-included.
+2. Kept entries from `firstKeptEntryId` to the compaction point are re-included. Where a damaged line before the compaction cut the branch and took that entry with it, every entry still loaded before the compaction is re-included (`compactionKeptIndex`); so it is for `providerReplayThroughEntryId`, and in the next compaction's preparation. A turn the summary already covers can then be sent once more.
 3. Later entries on the path are appended.
 4. `branch_summary` entries are converted to `branchSummary` messages.
 5. `custom_message` entries are converted to `custom` messages.

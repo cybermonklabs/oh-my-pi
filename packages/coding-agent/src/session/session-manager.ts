@@ -4608,9 +4608,9 @@ export class SessionManager {
 	 *
 	 * Under `OMP_SESSION_EXCLUSIVE=1` it moves nothing: the session stops
 	 * ({@link #stopExclusive}) and this returns `undefined`: the session writes
-	 * nothing more, its old path least of all. A subagent transcript's fork (`place`: the
-	 * directory to fork into and the session its header names as parent)
-	 * moves under the variable too: its id is never the launcher's recorded one.
+	 * nothing more, its old path least of all. A subagent transcript moves under
+	 * the variable too, off a file that is no longer its own (`replaced`, `contested`) and as a fork
+	 * (`place`: the directory to fork into and the session its header names as parent).
 	 *
 	 * The artifact copy runs in the background so a move never blocks the turn
 	 * loop on a large artifacts directory; the sibling's artifact manager waits
@@ -4627,7 +4627,9 @@ export class SessionManager {
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
 	): string | undefined {
 		const from = this.#sessionFile as string;
-		if (isSessionExclusive() && !place) {
+		// A subagent's id is never the one the launcher named. It runs under its session's lease, though: once another
+		// process holds that, the whole process stops.
+		if (isSessionExclusive() && !place && (reason === "open-elsewhere" || this.#leaseId() === this.#sessionId)) {
 			this.#stopExclusive(reason, detail);
 			return undefined;
 		}

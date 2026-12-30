@@ -102,13 +102,15 @@ describe("tan clone artifacts", () => {
 			throw new Error("the clone session was not created");
 		}
 
-		// The parent already owns spill 0; the clone's spill must continue that id space.
-		expect(await tan.parent.saveArtifact("parent output")).toBe("0");
+		// Both spills are in the parent's folder, so the clone's id must not be the parent's.
+		const parentId = await tan.parent.saveArtifact("parent output");
 		const id = await cloneManager.saveArtifact("clone output");
-		expect(id).toBe("1");
-		const spill = await new LocalProtocolHandler().resolve(parseInternalUrl(`local://${id}.log`), {
-			localProtocolOptions,
-		});
-		expect(spill.content).toBe("clone output");
+		const read = async (spillId: string | undefined) =>
+			(
+				await new LocalProtocolHandler().resolve(parseInternalUrl(`local://${spillId}.log`), {
+					localProtocolOptions,
+				})
+			).content;
+		expect([await read(parentId), await read(id)]).toEqual(["parent output", "clone output"]);
 	});
 });

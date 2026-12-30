@@ -2,7 +2,8 @@
  * After a write conflict a session reads its file back, to keep what another writer added. A read that got no answer
  * says nothing of the file: the session keeps its id and its entries, reports the failure, and reads again at its next
  * write, flush or close. A close whose read gets no answer either leaves the file as it is and stores the transcript in
- * a sibling, once the store takes it, or stops the session under `OMP_SESSION_EXCLUSIVE=1`. A read that was answered
+ * a sibling, once the store takes it, or stops the session under `OMP_SESSION_EXCLUSIVE=1`; a subagent's transcript goes
+ * to a sibling under that variable too, and its session goes on. A read that was answered
  * with anything but the session's journal moves the session off that file, or stops it under that variable. A store in
  * memory and SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a
  * database.
@@ -35,15 +36,18 @@ import {
 import { storeUnreachable } from "../helpers/store-unreachable";
 
 const ID = "01a1f200-0000-7000-8000-0000000004ea";
+const WORKER = "01a1f200-0000-7000-8000-0000000004ec";
 
 /**
  * A store's connections to its server, which refuse every statement while `away`, and the next one with `failNext`.
- * With `dropsNextSelect` the server takes the connection and closes it at the next `SELECT`.
+ * With `dropsNextSelect` the server takes the connection and closes it at the next `SELECT`. With `losesNextAnswer` it
+ * commits the next write and is `away` before it says so.
  */
 class Link {
 	away = false;
 	failNext: Error | undefined;
 	dropsNextSelect = false;
+	losesNextAnswer = false;
 
 	readonly wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 		const reserve = client.reserve?.bind(client);
@@ -53,14 +57,20 @@ class Link {
 			transaction: async callback => {
 				this.#reach();
 				await client.transaction(transaction => callback(this.#watch(transaction)));
+				this.#answerCommit();
 			},
 			end: () => client.end?.() ?? Promise.resolve(),
 			...(reserve && {
 				reserve: async () => {
 					this.#reach();
 					const connection = await reserve();
+					const { unsafe } = this.#watch(connection);
 					return {
-						unsafe: this.#watch(connection).unsafe,
+						unsafe: async (query, values) => {
+							const rows = await unsafe(query, values);
+							if (query === "COMMIT") this.#answerCommit();
+							return rows;
+						},
 						release: () => connection.release(),
 						close: () => connection.close(),
 					};
@@ -68,6 +78,13 @@ class Link {
 			}),
 		};
 	};
+
+	#answerCommit(): void {
+		if (!this.losesNextAnswer) return;
+		this.losesNextAnswer = false;
+		this.away = true;
+		throw Object.assign(new Error("Connection closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+	}
 
 	#reach(): void {
 		const failure = this.failNext;
@@ -331,6 +348,76 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				paths: [file],
 			});
 		}, 30_000);
+
+		for (const [cause, conflict, stored, moved] of [
+			[
+				"an older build added an entry",
+				async (db: LeaseDb, _link: Link, subagent: SessionManager) => {
+					await appendAsOlderBuild(db, subagent.getSessionFile() ?? "", "older", "the older build's turn");
+				},
+				["the older build's turn", "the subagent's turn"],
+				["mine", "the subagent's turn"],
+			],
+			[
+				"the store went away before it answered the subagent's own write",
+				async (_db: LeaseDb, link: Link, subagent: SessionManager) => {
+					link.losesNextAnswer = true;
+					subagent.appendMessage(userTurn("stored without an answer"));
+					await settled(subagent.flush());
+					link.away = false;
+				},
+				["stored without an answer", "the subagent's turn"],
+				["mine", "stored without an answer", "the subagent's turn"],
+			],
+		] as const) {
+			// SQLite answers in this process: its store finds its own write there and meets no conflict.
+			if (stored[0] === "stored without an answer" && adapter !== "postgres") continue;
+			it(`moves a subagent's transcript to a sibling at its close under OMP_SESSION_EXCLUSIVE=1 with the store away, when ${cause}, and its session goes on`, async () => {
+				const exits = exclusiveExits();
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const link = new Link();
+				const storage = await db.open({ lease: STILL, wrap: link.wrap });
+				const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+				await storage.writeText(file, transcript(ID, "before"));
+				const session = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+				await session.claimOpenedSession({});
+				const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+				await storage.writeText(child, transcript(WORKER, "the subagent's turn"));
+				const subagent = await SessionManager.open(child, undefined, storage, { suppressBreadcrumb: true });
+				await subagent.flush();
+				await conflict(db, link, subagent);
+				onNextReadBack(storage, child, "after", () => {
+					link.away = true;
+				});
+				subagent.appendMessage(userTurn("mine"));
+				const flushed = await settled(subagent.flush());
+				subagent.seal();
+				await settled(subagent.close());
+				link.away = false;
+				session.appendMessage(userTurn("the session goes on"));
+				await session.flush();
+				await storage.drain();
+				const sibling = subagent.getSessionFile() ?? "";
+				expect({
+					flushed,
+					exits: exits(),
+					left: await storedTurns(db, child),
+					beside: path.dirname(sibling) === path.dirname(child) && sibling !== child,
+					moved: await storedTurns(db, sibling),
+					id: session.getSessionId(),
+					session: await storedTurns(db, file),
+				}).toEqual({
+					flushed: "Error: Failed to connect",
+					exits: 0,
+					left: [...stored],
+					beside: true,
+					moved: [...moved],
+					id: ID,
+					session: ["before", "the session goes on"],
+				});
+				await session.close();
+			}, 30_000);
+		}
 
 		it("goes on under OMP_SESSION_EXCLUSIVE=1 however often the read fails, and stores each entry once after it", async () => {
 			const exits = exclusiveExits();

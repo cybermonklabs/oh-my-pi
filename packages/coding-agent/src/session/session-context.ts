@@ -19,6 +19,7 @@ import {
 } from "./left-out-turns";
 import {
 	canReplayRemoteCompaction,
+	compactionKeptIndex,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -959,23 +960,14 @@ export function buildBranchContext(
 		// marker before the first retained entry instead (other lanes use the
 		// commit timestamp). The summary itself keeps the commit timestamp, which
 		// still retires the tail's pre-compaction usage reports.
-		const firstKeptIdx = path.findIndex(
-			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
-		);
-		const snapshotIdx = compaction.providerReplayThroughEntryId
-			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-			: -1;
+		const firstKeptIdx = compactionKeptIndex(path, compactionIdx, "from", compaction.firstKeptEntryId);
 		// Remote replacement items take the place of raw kept turns for the
 		// provider, but never for the display transcript.
 		const replaced = remoteReplacementHistory !== undefined && !options?.transcript;
 		const retainedStart =
-			!replaced && firstKeptIdx >= 0
-				? firstKeptIdx
-				: (replaced || (anthropicPayload && compaction.firstKeptEntryId === "")) &&
-					  snapshotIdx >= 0 &&
-					  snapshotIdx < compactionIdx
-					? snapshotIdx + 1
-					: compactionIdx;
+			(replaced || (anthropicPayload && compaction.firstKeptEntryId === "")
+				? compactionKeptIndex(path, compactionIdx, "after", compaction.providerReplayThroughEntryId)
+				: firstKeptIdx) ?? compactionIdx;
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
 			const firstRetained = path[retainedStart < compactionIdx ? retainedStart : compactionIdx + 1];
@@ -1003,7 +995,7 @@ export function buildBranchContext(
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
-						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
+						firstKeptIdx ?? compactionIdx,
 						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
 						options?.retainedPrompts,
 					)

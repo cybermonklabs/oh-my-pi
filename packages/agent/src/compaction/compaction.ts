@@ -1590,6 +1590,30 @@ export function findReadableCompactionIndex(
 }
 
 /**
+ * Index on `path` of the first entry kept by the compaction at `compactionIndex`, which names that entry
+ * (`firstKeptEntryId`: `kept: "from"`) or the last one its snapshot covers (`providerReplayThroughEntryId`:
+ * `kept: "after"`); `undefined` where `id` names no entry before the compaction. `positions` answers where an id lies
+ * on `path` without a walk.
+ */
+export function compactionKeptIndex(
+	path: readonly Pick<SessionEntry, "id" | "parentId">[],
+	compactionIndex: number,
+	kept: "from" | "after",
+	id: string | undefined,
+	positions?: { get(id: string): number | undefined },
+): number | undefined {
+	if (!id) return undefined;
+	const index = positions ? (positions.get(id) ?? -1) : path.findIndex(entry => entry.id === id);
+	if (index >= compactionIndex) return undefined;
+	if (index >= 0) return kept === "from" ? index : index + 1;
+	// A load skips a damaged line, which cuts the branch: its first entry then has a parent that is not loaded. The
+	// compaction descends from the entry it names, so an entry missing here lies at or before the cut, and all that is
+	// left before the compaction comes after it. Should the id be wrong instead, turns that the summary already covers
+	// are sent once more; the other choice drops turns that nothing covers, without a sign.
+	return path[0]?.parentId ? 0 : undefined;
+}
+
+/**
  * Pass the caller's warm `tokenizer` (the Agent's for the active model) so the
  * full-branch estimate walk hits its memo; the cold default is for one-shot
  * callers that have no live agent. A cold walk over a long branch blocks the
@@ -1651,33 +1675,23 @@ function prepareCompactionUnlabeled(
 		(getCompactionV2PreserveData(previousCompaction.preserveData) ||
 			getPreservedOpenAiRemoteCompactionData(previousCompaction.preserveData))
 	) {
-		if (previousCompaction.providerReplayThroughEntryId) {
-			const replayThroughIndex = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (replayThroughIndex >= 0 && replayThroughIndex < prevCompactionIndex) {
-				// Native replay covers the snapshot, not messages appended while the
-				// request was running. Include that interval in the next preparation.
-				boundaryStart = Math.max(replayThroughIndex, resetBoundaryIndex) + 1;
-			}
+		const { providerReplayThroughEntryId } = previousCompaction;
+		const keptIndex = compactionKeptIndex(pathEntries, prevCompactionIndex, "after", providerReplayThroughEntryId);
+		if (keptIndex !== undefined) {
+			// Native replay covers the snapshot, not messages appended while the
+			// request was running. Include that interval in the next preparation.
+			boundaryStart = Math.max(keptIndex, resetBoundaryIndex + 1);
 		}
 	} else if (previousCompaction) {
 		// Local and Anthropic summaries exclude the retained tail, whose
-		// original entries precede the compaction record.
-		for (let i = 0; i < prevCompactionIndex; i++) {
-			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
-				boundaryStart = i;
-				break;
-			}
-		}
-		if (previousCompaction.firstKeptEntryId === "" && previousCompaction.providerReplayThroughEntryId) {
-			// An empty snapshot tail can still have turns appended during
-			// background compaction; those start after the summarized snapshot.
-			const snapshotIdx = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (snapshotIdx >= 0 && snapshotIdx < prevCompactionIndex) boundaryStart = snapshotIdx + 1;
-		}
+		// original entries precede the compaction record. An empty snapshot tail
+		// can still have turns appended during background compaction; those start
+		// after the summarized snapshot.
+		const { firstKeptEntryId, providerReplayThroughEntryId } = previousCompaction;
+		boundaryStart =
+			(firstKeptEntryId === ""
+				? compactionKeptIndex(pathEntries, prevCompactionIndex, "after", providerReplayThroughEntryId)
+				: compactionKeptIndex(pathEntries, prevCompactionIndex, "from", firstKeptEntryId)) ?? boundaryStart;
 	}
 
 	// Keep original IDs beside the converted messages so estimation, cutting,
