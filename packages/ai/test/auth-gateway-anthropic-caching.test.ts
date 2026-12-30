@@ -5,15 +5,19 @@
  * block, drops them from the upstream wire, or fails to surface
  * `cache_creation_input_tokens` / `cache_read_input_tokens` in the response.
  *
- * Skips unless a local gateway is reachable at the default `127.0.0.1:4000`
- * (override via `OMP_E2E_GATEWAY_URL`) AND the bearer token file exists at
- * `~/.omp/auth-gateway.token`.
+ * Two legs run the same two turns. The local leg always runs: an in-process
+ * gateway in front of a fake Anthropic upstream that keeps a prompt cache by
+ * the API's rules (`./helpers/caching-upstream.ts`). The live leg needs
+ * `E2E=1`, a gateway reachable at `127.0.0.1:4000` (override via
+ * `OMP_TEST_E2E_GATEWAY_URL`) and its bearer token at `~/.omp/auth-gateway.token`;
+ * without them it skips.
  *
- * To run: `bun --cwd packages/ai test test/auth-gateway-anthropic-caching.test.ts`
+ * To run the live leg: `E2E=1 bun --cwd packages/ai test test/auth-gateway-anthropic-caching.test.ts`
  * with the gateway live (`omp auth-gateway serve` or pm2).
  */
 import { describe, expect, it } from "bun:test";
 import { AUTH_GATEWAY_E2E_URL, checkAuthGatewayE2EAvailable } from "./helpers";
+import { LOCAL_ANTHROPIC_MODEL, startLocalCachingGateway } from "./helpers/caching-upstream";
 
 interface AnthropicUsage {
 	input_tokens: number;
@@ -30,7 +34,7 @@ interface AnthropicResponse {
 	error?: { type: string; message: string };
 }
 
-const MODEL = Bun.env.OMP_E2E_ANTHROPIC_MODEL ?? "claude-sonnet-4-5";
+const MODEL = Bun.env.OMP_TEST_E2E_ANTHROPIC_MODEL ?? "claude-sonnet-4-5";
 
 const gateway = await checkAuthGatewayE2EAvailable();
 
@@ -60,8 +64,8 @@ interface MessageBlock {
 	content: string | Array<{ type: string; text?: string }>;
 }
 
-async function callGateway(body: unknown, token: string): Promise<AnthropicResponse> {
-	const res = await fetch(`${AUTH_GATEWAY_E2E_URL}/v1/messages`, {
+async function callGateway(baseUrl: string, body: unknown, token: string): Promise<AnthropicResponse> {
+	const res = await fetch(`${baseUrl}/v1/messages`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -88,74 +92,81 @@ function extractAssistantText(res: AnthropicResponse): string {
 	return block?.text ?? "";
 }
 
-describe.skipIf(!gateway.ok)("auth-gateway: anthropic prompt caching e2e", () => {
-	if (!gateway.ok) {
-		// Surface the skip reason once so a quick rerun with `-v` shows it.
-		console.warn(`[skip] anthropic caching e2e: ${gateway.reason}`);
-		return;
-	}
-	const token = gateway.token;
-	if (!token) throw new Error("invariant: token must be present when gateway.ok is true");
+/** Turn 1 writes the system prefix to the ephemeral cache and turn 2 reads it, through the gateway at `baseUrl`. */
+async function expectSystemPrefixCached(baseUrl: string, token: string, model: string): Promise<void> {
+	// Per-run nonce ensures we always start with a cold cache. The bytes
+	// before the breakpoint must be unique to this run; otherwise a
+	// previously-warm Anthropic cache entry hits on turn 1 and we lose the
+	// ability to assert "first turn writes, second turn reads" cleanly.
+	const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
+	const systemTextWithNonce = `${SYSTEM_TEXT}\n\n[run-nonce: ${nonce}]`;
+	const system = [{ type: "text", text: systemTextWithNonce, cache_control: { type: "ephemeral" } }];
 
+	// ── Turn 1 ───────────────────────────────────────────────────────
+	const turn1Messages: MessageBlock[] = [{ role: "user", content: "Respond with the single word: alpha" }];
+	const turn1 = await callGateway(
+		baseUrl,
+		{
+			model,
+			max_tokens: 4,
+			system,
+			messages: turn1Messages,
+		},
+		token,
+	);
+
+	const turn1Text = extractAssistantText(turn1);
+	expect(turn1Text.length).toBeGreaterThan(0);
+
+	// Anthropic populates cache_creation_input_tokens with the size of the
+	// content written to the cache. Above the 1024-token floor this MUST
+	// be > 0 on the first turn or the gateway stripped our cache_control.
+	const turn1Created = turn1.usage.cache_creation_input_tokens ?? 0;
+	const turn1Read = turn1.usage.cache_read_input_tokens ?? 0;
+	expect(turn1Created).toBeGreaterThan(0);
+	// First turn cannot hit the cache (nothing to read yet).
+	expect(turn1Read).toBe(0);
+
+	// ── Turn 2: append assistant + new user, re-send with same system ──
+	const turn2Messages: MessageBlock[] = [
+		...turn1Messages,
+		{ role: "assistant", content: turn1Text },
+		{ role: "user", content: "Respond with the single word: beta" },
+	];
+	const turn2 = await callGateway(
+		baseUrl,
+		{
+			model,
+			max_tokens: 4,
+			system,
+			messages: turn2Messages,
+		},
+		token,
+	);
+
+	const turn2Text = extractAssistantText(turn2);
+	expect(turn2Text.length).toBeGreaterThan(0);
+
+	// Second turn MUST read from the cache populated by turn 1. If
+	// cache_read_input_tokens is 0 the gateway either dropped the marker,
+	// rewrote the cached prefix bytes, or routed the request without
+	// Anthropic's cache-aware OAuth headers.
+	const turn2Read = turn2.usage.cache_read_input_tokens ?? 0;
+	expect(turn2Read).toBeGreaterThan(0);
+	// The cache read should cover at least the system block we wrote.
+	expect(turn2Read).toBeGreaterThanOrEqual(turn1Created);
+}
+
+describe("auth-gateway: anthropic prompt caching (local gateway, fake upstream)", () => {
 	it("writes the system prefix to ephemeral cache on turn 1 and reads it on turn 2", async () => {
-		// Per-run nonce ensures we always start with a cold cache. The bytes
-		// before the breakpoint must be unique to this run; otherwise a
-		// previously-warm Anthropic cache entry hits on turn 1 and we lose the
-		// ability to assert "first turn writes, second turn reads" cleanly.
-		const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
-		const systemTextWithNonce = `${SYSTEM_TEXT}\n\n[run-nonce: ${nonce}]`;
-		const system = [{ type: "text", text: systemTextWithNonce, cache_control: { type: "ephemeral" } }];
+		await using local = await startLocalCachingGateway();
+		await expectSystemPrefixCached(local.url, local.token, LOCAL_ANTHROPIC_MODEL);
+	}, 60_000);
+});
 
-		// ── Turn 1 ───────────────────────────────────────────────────────
-		const turn1Messages: MessageBlock[] = [{ role: "user", content: "Respond with the single word: alpha" }];
-		const turn1 = await callGateway(
-			{
-				model: MODEL,
-				max_tokens: 4,
-				system,
-				messages: turn1Messages,
-			},
-			token,
-		);
-
-		const turn1Text = extractAssistantText(turn1);
-		expect(turn1Text.length).toBeGreaterThan(0);
-
-		// Anthropic populates cache_creation_input_tokens with the size of the
-		// content written to the cache. Above the 1024-token floor this MUST
-		// be > 0 on the first turn or the gateway stripped our cache_control.
-		const turn1Created = turn1.usage.cache_creation_input_tokens ?? 0;
-		const turn1Read = turn1.usage.cache_read_input_tokens ?? 0;
-		expect(turn1Created).toBeGreaterThan(0);
-		// First turn cannot hit the cache (nothing to read yet).
-		expect(turn1Read).toBe(0);
-
-		// ── Turn 2: append assistant + new user, re-send with same system ──
-		const turn2Messages: MessageBlock[] = [
-			...turn1Messages,
-			{ role: "assistant", content: turn1Text },
-			{ role: "user", content: "Respond with the single word: beta" },
-		];
-		const turn2 = await callGateway(
-			{
-				model: MODEL,
-				max_tokens: 4,
-				system,
-				messages: turn2Messages,
-			},
-			token,
-		);
-
-		const turn2Text = extractAssistantText(turn2);
-		expect(turn2Text.length).toBeGreaterThan(0);
-
-		// Second turn MUST read from the cache populated by turn 1. If
-		// cache_read_input_tokens is 0 the gateway either dropped the marker,
-		// rewrote the cached prefix bytes, or routed the request without
-		// Anthropic's cache-aware OAuth headers.
-		const turn2Read = turn2.usage.cache_read_input_tokens ?? 0;
-		expect(turn2Read).toBeGreaterThan(0);
-		// The cache read should cover at least the system block we wrote.
-		expect(turn2Read).toBeGreaterThanOrEqual(turn1Created);
+describe.skipIf(!gateway.ok)("auth-gateway: anthropic prompt caching e2e", () => {
+	it("writes the system prefix to ephemeral cache on turn 1 and reads it on turn 2", async () => {
+		if (!gateway.token) throw new Error("invariant: token must be present when gateway.ok is true");
+		await expectSystemPrefixCached(AUTH_GATEWAY_E2E_URL, gateway.token, MODEL);
 	}, 60_000);
 });
