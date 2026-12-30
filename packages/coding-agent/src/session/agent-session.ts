@@ -663,6 +663,7 @@ import {
 	turnPersistenceReducer,
 } from "./turn-persistence";
 import {
+	FAILED_CALL_CONTINUE_SOURCES,
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
@@ -5524,7 +5525,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (`TurnRecovery.routeRequest`) after those of the models before it, a route once, each candidate judged by
 	 * the request of the model that listed it; a route of `tried` is passed over, and so is a route the side
 	 * request's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). `pending` is the side request's
-	 * own input (a handoff's instructions), which the hold's early return counts.
+	 * own input (a handoff's instructions), which the hold's early return counts. A walk past a route it tried (a
+	 * failed or keyless attempt) asks without the hold (`retry.fallbackReturn`), so the setting does not change where
+	 * a failed side request is retried.
 	 */
 	#sideRouteRequest(
 		models: readonly Model[],
@@ -5532,7 +5535,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		walk: RefusalWalk = new RefusalWalk(),
 		pending?: readonly AgentMessage[],
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
-		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk, { pending }));
+		const hold = tried.size > 0 ? false : undefined;
+		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk, { pending, hold }));
 		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
 		const routes = new Set<string>();
 		for (const request of requests) {
@@ -5605,10 +5609,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usageRefusal = undefined;
 			return this.#blockRun(usageRefusal);
 		}
+		// A run that continues a failed call is routed as without the hold (`retry.fallbackReturn`), so the setting does
+		// not change where the call is retried.
+		const retriesFailedCall = [...(this.#activeAgentContinue?.coalescedSources.keys() ?? [])].some(source =>
+			FAILED_CALL_CONTINUE_SOURCES.has(source),
+		);
 		for (;;) {
 			const requested = this.#requestedModel ?? serving;
 			// The run's input counts toward the early return of a session held on its fallback (`retry.fallbackReturn`).
-			const request = this.#recovery.routeRequest(requested, undefined, undefined, { pending });
+			const request = this.#recovery.routeRequest(requested, undefined, undefined, {
+				pending,
+				hold: retriesFailedCall ? false : undefined,
+			});
 			const answer = await this.#router.choose({ ...request, signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") {

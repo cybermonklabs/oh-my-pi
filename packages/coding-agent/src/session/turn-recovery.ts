@@ -515,6 +515,30 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
 const FALLBACK_RETURN_CACHE_MARGIN_MS = 5 * 60 * 1000;
 
 /**
+ * The `scheduleAgentContinue` sources of a run that continues a failed or broken call: a retry, `/retry`, a stall,
+ * an empty, unexpected or length stop, a malformed function call, and a context overflow resent after a shake, a
+ * compaction or a context promotion. Such a run is routed as without the hold of `retry.fallbackReturn`, so the
+ * setting does not change where a failed call is retried.
+ */
+export const FAILED_CALL_CONTINUE_SOURCES: ReadonlySet<string> = new Set([
+	// TurnRecovery
+	"automatic-retry",
+	"manual-retry",
+	"malformed-function-call-retry",
+	"stream-stall-continue",
+	"empty-stop-retry",
+	"unexpected-stop-retry",
+	// SessionMaintenance
+	"incomplete-retry",
+	"shake-retry",
+	"compaction-retry",
+	"experimental-context-rollover-retry",
+	"context-promotion-overflow",
+	"promoted-model-overflow",
+	"context-promotion-incomplete",
+]);
+
+/**
  * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
  * gateway's wrapper, or in the short form `429 rate_limit_error: ...`.
  */
@@ -3302,7 +3326,8 @@ export class TurnRecovery {
 	 * so a held candidate's own usage still decides first. The hold leaves a failed call alone, which the setting must
 	 * not change: nothing is held while a retry saga is open (`#retryAttempt`: the walk after a failure and the route
 	 * of each retried run), and `options.hold: false` asks without the hold (the rate-limit resend decision,
-	 * {@link hasRateLimitFallback}, which can run before the saga counts the failure). `options.pending` is the input of the
+	 * {@link hasRateLimitFallback}, which can run before the saga counts the failure; the run of a continuation of a
+	 * failed call, {@link FAILED_CALL_CONTINUE_SOURCES}; a side request's walk after a failed attempt). `options.pending` is the input of the
 	 * run about to start, which the hold's early return counts. The agent's route hook, the side requests
 	 * and the record site all ask this one request, so the route the record site counts on is the route the next run
 	 * takes.

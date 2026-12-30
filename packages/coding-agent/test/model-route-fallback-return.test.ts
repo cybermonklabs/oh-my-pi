@@ -950,6 +950,124 @@ describe("retry.fallbackReturn", () => {
 		expect(await run("compaction")).toEqual(today);
 	});
 
+	it("a malformed function call of the fallback, after Opus's cooldown ended, is retried on the same route under both settings", async () => {
+		const run = async (fallbackReturn: string) => {
+			const { live, requests } = detour(RATE_LIMITED, {
+				settings: { "retry.fallbackReturn": fallbackReturn },
+				answer: (model, attempt) => {
+					if (routeOf(model) === OPUS_ROUTE && attempt === 2) return RATE_LIMITED;
+					if (routeOf(model) === SOL_ROUTE && attempt === 2) {
+						// Opus's cooldown ends while Sol's request runs, and Sol answers with a malformed function call
+						// after committed text, which is not replayed: the turn continues with a corrective reminder.
+						pastCooldown(OPUS_ROUTE);
+						return {
+							content: ["Let me run the tool."],
+							stopReason: "error",
+							errorMessage: "Generation failed with finish reason: MALFORMED_FUNCTION_CALL",
+						};
+					}
+					return { content: ["ok"] };
+				},
+			});
+			await turn(live, "first, on Opus");
+			await turn(live, "second, refused by Opus");
+			expect(rows.isCooling(OPUS_ROUTE)).toBe(true);
+			const before = requests.length;
+			await settle(turn(live, "third, Sol's call is malformed"));
+			rows.registry.clearSuppressedSelectors();
+			return routesOf(requests.slice(before));
+		};
+		const today = await run("cooldown");
+		expect(today).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(await run("compaction")).toEqual(today);
+	});
+
+	it("an empty length stop of the fallback, after Opus's cooldown ended, is resent on the same route under both settings", async () => {
+		const run = async (fallbackReturn: string) => {
+			const { live, requests } = detour(RATE_LIMITED, {
+				settings: { "retry.fallbackReturn": fallbackReturn },
+				answer: (model, attempt) => {
+					if (routeOf(model) === OPUS_ROUTE && attempt === 2) return RATE_LIMITED;
+					if (routeOf(model) === SOL_ROUTE && attempt === 2) {
+						// Opus's cooldown ends while Sol's request runs, and Sol stops at its output cap with nothing
+						// delivered: the turn is dropped and sent again.
+						pastCooldown(OPUS_ROUTE);
+						return { content: [], stopReason: "length" };
+					}
+					return { content: ["ok"] };
+				},
+			});
+			await turn(live, "first, on Opus");
+			await turn(live, "second, refused by Opus");
+			expect(rows.isCooling(OPUS_ROUTE)).toBe(true);
+			const before = requests.length;
+			await settle(turn(live, "third, Sol stops at its cap"));
+			rows.registry.clearSuppressedSelectors();
+			return routesOf(requests.slice(before));
+		};
+		const today = await run("cooldown");
+		expect(today).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(await run("compaction")).toEqual(today);
+	});
+
+	it("/retry of a failed call of the fallback, after Opus's cooldown ended, goes to the same route under both settings", async () => {
+		const run = async (fallbackReturn: string) => {
+			const { live, requests } = detour(RATE_LIMITED, {
+				settings: { "retry.fallbackReturn": fallbackReturn, "retry.enabled": false },
+				answer: (model, attempt) => {
+					if (routeOf(model) === SOL_ROUTE && attempt === 2) {
+						// Opus's cooldown ends while Sol's request runs, and that request fails; nothing retries it.
+						pastCooldown(OPUS_ROUTE);
+						return OVERLOADED;
+					}
+					return { content: ["ok"] };
+				},
+			});
+			await turn(live, "first, on Opus");
+			// Another session's rate limit of Opus moves this one to Sol.
+			rows.registry.suppressSelector(OPUS_ROUTE, Date.now() + MINUTE_MS, "error: 429 rate_limit_error: slow down");
+			await turn(live, "second, on Sol");
+			await settle(turn(live, "third, Sol fails"));
+			const before = requests.length;
+			expect(await live.retry()).toBe(true);
+			await live.waitForIdle();
+			rows.registry.clearSuppressedSelectors();
+			return { before: routesOf(requests.slice(0, before)), retried: routesOf(requests.slice(before)) };
+		};
+		const today = await run("cooldown");
+		expect(today).toEqual({ before: [OPUS_ROUTE, SOL_ROUTE, SOL_ROUTE], retried: [OPUS_ROUTE] });
+		expect(await run("compaction")).toEqual(today);
+	});
+
+	it("a summary request that fails on the fallback, after Opus's cooldown ended, is retried on the same route under both settings", async () => {
+		const run = async (fallbackReturn: string) => {
+			const { live, requests } = detour(RATE_LIMITED, {
+				chains: { [OPUS_ROUTE]: [SOL_ROUTE, SONNET_ROUTE] },
+				settings: { "retry.fallbackReturn": fallbackReturn },
+				answer: (model, attempt, context) => {
+					if (routeOf(model) === OPUS_ROUTE && attempt === 2) return RATE_LIMITED;
+					if (routeOf(model) === SOL_ROUTE && JSON.stringify(context).includes("SUMMARIZE-FOR-RETRY")) {
+						// Opus's cooldown ends while the summary request runs on Sol, and that request fails.
+						pastCooldown(OPUS_ROUTE);
+						return { stopReason: "error", errorMessage: "401 authentication_error: invalid x-api-key" };
+					}
+					return { content: ["ok"] };
+				},
+			});
+			await turn(live, "first, on Opus");
+			await turn(live, "second, refused by Opus");
+			expect(rows.isCooling(OPUS_ROUTE)).toBe(true);
+			const before = requests.length;
+			await live.compact("SUMMARIZE-FOR-RETRY");
+			rows.registry.clearSuppressedSelectors();
+			return requests.slice(before).map(request => [request.route, request.by]);
+		};
+		const today = await run("cooldown");
+		expect(today[0]).toEqual([SOL_ROUTE, "side"]);
+		expect(today.at(-1)).toEqual([OPUS_ROUTE, "side"]);
+		expect(await run("compaction")).toEqual(today);
+	});
+
 	it("compaction: a switch restored before a new rate limit does not end the hold that rate limit made", async () => {
 		const { live, requests, sessionManager } = detour(RATE_LIMITED);
 		await turn(live, "first, on Opus");
