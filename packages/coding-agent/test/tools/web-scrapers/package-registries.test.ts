@@ -243,10 +243,13 @@ describe.skipIf(SKIP)("handleOllama", () => {
 	});
 
 	it("fetches model via root URL", async () => {
-		const result = await handleOllama("https://ollama.com/llama3", 20000);
+		// The handler takes a root shorthand only for a model that https://ollama.com/api/tags
+		// lists. That index now lists only the cloud models (gpt-oss, not llama3), and
+		// https://ollama.com/llama3 answers 404, so the shorthand names a listed model.
+		const result = await handleOllama("https://ollama.com/gpt-oss", 20000);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("ollama");
-		expect(result?.content).toContain("llama3");
+		expect(result?.content).toContain("gpt-oss");
 	});
 
 	it("handles model with tag", async () => {
