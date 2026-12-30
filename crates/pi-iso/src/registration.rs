@@ -233,7 +233,8 @@ pub struct RegistrationGuard {
 	/// holder could not remove ([`remove_dead_writers_registrations`]). They
 	/// stay in [`INTENT_FILE`], after this holder's own, for the next holder.
 	kept:     Vec<Intent>,
-	/// Whether this holder could not read [`INTENT_FILE`]. It then knows no
+	/// Whether this holder could not read [`INTENT_FILE`] as its last write
+	/// left it ([`restore_staged_intents`]). It then knows no
 	/// record in it and writes over none: it records no intent of its own, so
 	/// it writes no registration, and leaves the record for a holder that can
 	/// read it.
@@ -262,7 +263,8 @@ impl RegistrationGuard {
 		// step that would register goes no further.
 		if self.unread {
 			return Err(io::Error::other(format!(
-				"{INTENT_FILE} could not be read, so this registration cannot be recorded in it"
+				"{INTENT_FILE} could not be read as its last write left it, so this registration \
+				 cannot be recorded in it"
 			)));
 		}
 		let checkout = as_git_records_it(checkout).unwrap_or_else(|_| checkout.to_path_buf());
@@ -783,9 +785,15 @@ fn escaped(text: &str) -> String {
 /// removed: every other end of the look, a read that fails among them, keeps
 /// it in [`INTENT_FILE`], so that a later holder looks again (once a
 /// permission is given back, or a file let go). The intents kept are
-/// returned; `None` where [`INTENT_FILE`] itself could not be read, and so
-/// nothing was looked at and nothing is claimed.
+/// returned; `None` where [`INTENT_FILE`] itself could not be read as its
+/// last write left it ([`restore_staged_intents`]), and so nothing was looked
+/// at and nothing is claimed.
 fn remove_dead_writers_registrations(common_dir: &Path) -> Option<Vec<Intent>> {
+	// A write whose rename a crash or a power loss undid comes first: the
+	// record may be older than that write.
+	if !restore_staged_intents(common_dir) {
+		return None;
+	}
 	let intent_file = common_dir.join(INTENT_FILE);
 	let intents = match fs::read_to_string(&intent_file) {
 		Ok(text) => Intent::parse_all(&text),
@@ -886,17 +894,17 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Option<Vec<Intent>> {
 /// where there are none. A write that falls short says what it left
 /// ([`Unwritten`]): where nothing took the place of the file, the file as it
 /// was, with every intent it held (a later holder then reads intents whose
-/// registrations are gone, which name nothing); where only the flush of its
-/// directory failed, the new file. The removal of the file is not flushed: a
-/// power loss that brings it back brings back intents whose registrations
-/// are gone, which name nothing.
+/// registrations are gone, which name nothing); where only the flush of the
+/// rename failed, the new file. Where none are left, the copy a write left
+/// staged goes first ([`restore_staged_intents`] would put it back), then the
+/// file. Neither removal is flushed: a power loss that brings the file back
+/// brings back intents whose registrations are gone, which name nothing.
 fn keep_only(dir: &Path, kept: &[Intent]) {
 	let intent_file = dir.join(INTENT_FILE);
 	let written = if kept.is_empty() {
-		fs::remove_file(&intent_file).or_else(|err| match err.kind() {
-			io::ErrorKind::NotFound => Ok(()),
-			_ => Err(Unwritten::Kept(err)),
-		})
+		remove_if_there(&staging_path(dir))
+			.and_then(|()| remove_if_there(&intent_file))
+			.map_err(Unwritten::Kept)
 	} else {
 		write_intents(dir, &kept.iter().map(Intent::record).collect::<String>())
 	};
@@ -913,13 +921,21 @@ fn keep_only(dir: &Path, kept: &[Intent]) {
 		},
 		Err(Unwritten::Unflushed(err)) => {
 			notice(&format!(
-				"cannot flush to the disk the directory of {}, which names the worktree registrations \
-				 omp processes are writing ({err}): it holds the intents left, and a power loss may \
-				 bring back the ones it held before, which the next start of the repository reads \
-				 again",
+				"cannot flush to the disk the rename that put {} in place, which names the worktree \
+				 registrations omp processes are writing ({err}): it holds the intents left, and a \
+				 power loss may bring back the ones it held before, which the next start of the \
+				 repository reads again",
 				shown.display()
 			));
 		},
+	}
+}
+
+/// Remove the file `path`; nothing to do where no entry has that name.
+fn remove_if_there(path: &Path) -> io::Result<()> {
+	match fs::remove_file(path) {
+		Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+		_ => Ok(()),
 	}
 }
 
@@ -927,8 +943,8 @@ fn keep_only(dir: &Path, kept: &[Intent]) {
 enum Unwritten {
 	/// Nothing took the place of the file: it is as it was.
 	Kept(io::Error),
-	/// The new file is in place, and its directory could not be flushed to
-	/// the disk: a power loss may bring back the file it replaced.
+	/// The new file is in place, and its rename could not be flushed to the
+	/// disk: a power loss may bring back the file it replaced.
 	Unflushed(io::Error),
 }
 
@@ -941,41 +957,220 @@ impl Unwritten {
 			Self::Unflushed(err) => io::Error::new(
 				err.kind(),
 				format!(
-					"{INTENT_FILE} was written, and its directory cannot be flushed to the disk \
-					 ({err}), so a power loss may take the intent away"
+					"{INTENT_FILE} was written, and its rename cannot be flushed to the disk ({err}), \
+					 so a power loss may take the intent away"
 				),
 			),
 		}
 	}
 }
 
+/// The name [`write_intents`] stages [`INTENT_FILE`] of `dir` under.
+fn staging_path(dir: &Path) -> PathBuf {
+	dir.join(format!("{INTENT_FILE}.next"))
+}
+
+/// The start of the last line of each write of [`INTENT_FILE`]
+/// ([`with_check`]).
+const CHECK_LINE: &str = "# omp intents ";
+
+/// The intents `body` as a write of [`INTENT_FILE`] holds them: then a last
+/// line with the byte count of `body` and its 64-bit FNV-1a hash, by which
+/// the next holder tells a staged copy that is whole from one a write left
+/// cut short ([`record_body`]). A reader of the intents alone
+/// ([`Intent::parse_all`], and omp before this line was written) reads that
+/// line as an intent cut short, which ends the intents.
+fn with_check(body: &str) -> String {
+	format!("{body}{}", check_line(body.as_bytes()))
+}
+
+/// The last line [`with_check`] writes after `body`.
+fn check_line(body: &[u8]) -> String {
+	let hash = body.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+		(hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+	});
+	format!("{CHECK_LINE}{} {hash:016x}\n", body.len())
+}
+
+/// The intents a whole write of [`INTENT_FILE`] holds in `bytes`
+/// ([`with_check`]); `None` where its last line does not check them.
+fn record_body(bytes: &[u8]) -> Option<&[u8]> {
+	let rest = bytes.strip_suffix(b"\n")?;
+	let end = rest
+		.iter()
+		.rposition(|&byte| byte == b'\n')
+		.map_or(0, |at| at + 1);
+	let (body, line) = bytes.split_at(end);
+	(line == check_line(body).as_bytes()).then_some(body)
+}
+
+/// Put in place what a write of [`INTENT_FILE`] in `common_dir` left staged
+/// ([`write_intents`]) and never renamed, before the holder reads the
+/// record; whether the record can then be read as the last write left it.
+/// Only the holder of the lock of every omp process calls this, so no write
+/// is under way. A crash or a power loss can undo a rename that has not
+/// reached the disk; on Windows a tested power loss left the copy whole
+/// beside the record before it, or beside no record ([`flush_rename`]).
+///
+/// A whole copy ([`record_body`]) is as new as the record or newer: each
+/// write unlinks the copy before it makes its own, the rename takes the copy
+/// away, and [`keep_only`] removes it before the record. It takes the place
+/// of a record that differs or is not there, and the user is told; one equal
+/// to the record goes. A copy that is not whole (a write cut short before
+/// its rename) goes, told, and the record is read as the last whole write
+/// left it. An entry that no write of omp makes there (a symlink, a
+/// directory, a file with another link to it) is told, and not read.
+/// `false` where the copy cannot be read, or a whole one cannot be put in
+/// place: the record may then be older than the last write.
+fn restore_staged_intents(common_dir: &Path) -> bool {
+	let file = common_dir.join(INTENT_FILE);
+	let next = staging_path(common_dir);
+	let (shown, staged) = (git_spelling(&file), git_spelling(&next));
+	let copy = match read_staged(&next) {
+		Ok(None) => return true,
+		Ok(Some(copy)) => copy,
+		Err(Staged::NotOurs(what)) => {
+			notice(&format!(
+				"did not read {} as a copy of {}: it is {what}, which no write of it makes",
+				staged.display(),
+				shown.display()
+			));
+			return true;
+		},
+		Err(Staged::Unreadable(err)) => {
+			notice(&format!(
+				"cannot read {}, which may hold a newer copy of {} than the file itself: {err}; the \
+				 next start of the repository reads it again",
+				staged.display(),
+				shown.display()
+			));
+			return false;
+		},
+	};
+	if record_body(&copy).is_none() {
+		let removed = match fs::remove_file(&next) {
+			Ok(()) => format!("removed {}", staged.display()),
+			Err(err) => format!("cannot remove {} ({err})", staged.display()),
+		};
+		notice(&format!(
+			"{removed}, a copy of {} that a write of it left cut short (a killed process, a crash or \
+			 a power loss before its rename): it is not whole, so it is not used, and {} is read as \
+			 the last whole write left it",
+			shown.display(),
+			shown.display()
+		));
+		return true;
+	}
+	let was = match fs::read(&file) {
+		Ok(held) if held == copy => {
+			// The rename and its copy both outlived what came after it.
+			let _ = fs::remove_file(&next);
+			return true;
+		},
+		Ok(_) => "held the record before it",
+		Err(err) if err.kind() == io::ErrorKind::NotFound => "was not there",
+		Err(_) => "could not be read",
+	};
+	if let Err(err) = put_in_place(&next, &file) {
+		notice(&format!(
+			"cannot restore {} from {}, the whole copy a write of it left that never took its place: \
+			 {err}; nothing is claimed or recorded until a start of the repository restores it",
+			shown.display(),
+			staged.display()
+		));
+		return false;
+	}
+	let flushed = match flush_rename(common_dir, &file) {
+		Ok(()) => String::new(),
+		Err(err) => format!(
+			"; the restore cannot be flushed to the disk ({err}), and should a power loss undo it, \
+			 the next start of the repository restores it again"
+		),
+	};
+	notice(&format!(
+		"restored {} from {}, the whole copy its last write left beside it: that write's rename \
+		 never took effect (a crash or a power loss undid it, or it failed), and {} {was}{flushed}",
+		shown.display(),
+		staged.display(),
+		shown.display()
+	));
+	true
+}
+
+/// Why the copy a write of [`INTENT_FILE`] left staged is not read
+/// ([`read_staged`]).
+enum Staged {
+	/// The entry is `what`, which no write of omp makes there.
+	NotOurs(String),
+	/// It cannot be read.
+	Unreadable(io::Error),
+}
+
+/// The bytes of the copy at `path` that a write of [`INTENT_FILE`] left
+/// staged, where it is one such a write makes ([`fresh_file`]): a regular
+/// file with no other link to it (on Unix), read without following a link.
+/// `None` where no entry has the name.
+fn read_staged(path: &Path) -> Result<Option<Vec<u8>>, Staged> {
+	let entry = match fs::symlink_metadata(path) {
+		Ok(entry) => entry,
+		Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(Staged::Unreadable(err)),
+	};
+	staged_by_a_write(path, &entry)?;
+	// The entry can change between the look and the open: what was opened is
+	// read only where it is such a file too.
+	let mut file = open_no_follow(path).map_err(Staged::Unreadable)?;
+	staged_by_a_write(path, &file.metadata().map_err(Staged::Unreadable)?)?;
+	let mut bytes = Vec::new();
+	file.read_to_end(&mut bytes).map_err(Staged::Unreadable)?;
+	Ok(Some(bytes))
+}
+
+/// Whether the entry `path`, whose metadata is `meta`, is one a write of
+/// [`INTENT_FILE`] stages: not where it is anything but a regular file, or
+/// (on Unix) a file with another link to it.
+fn staged_by_a_write(path: &Path, meta: &fs::Metadata) -> Result<(), Staged> {
+	if !meta.file_type().is_file() {
+		return Err(Staged::NotOurs(kind_of_entry(path, meta)));
+	}
+	#[cfg(unix)]
+	if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+		return Err(Staged::NotOurs("a file with another link to it".to_owned()));
+	}
+	Ok(())
+}
+
 /// Write `text` as the whole of [`INTENT_FILE`] in `dir`, or leave that
-/// file as it was. `text` goes to a file beside it that is made new for this
-/// write ([`fresh_file`]), so that no write reaches another file through a
-/// link at that name; that file is flushed to the disk, renamed over
-/// [`INTENT_FILE`] ([`put_in_place`]), and the rename flushed ([`sync_dir`]).
-/// A write cut short (a full disk, a killed process) never leaves the record
-/// short of an intent it held, and once this returns, a power loss does not
-/// take the new record away where the file system flushes a directory. One
-/// name serves every holder: only the holder of the lock writes it, and what
-/// a holder that died part way left there the next one unlinks.
+/// file as it was. `text`, with a last line that checks it ([`with_check`]),
+/// goes to a file beside it that is made new for this write ([`fresh_file`]),
+/// so that no write reaches another file through a link at that name; that
+/// file is flushed to the disk, renamed over [`INTENT_FILE`]
+/// ([`put_in_place`]), and the rename flushed ([`flush_rename`]). A write cut
+/// short (a full disk, a killed process) never leaves the record short of an
+/// intent it held. Where a crash or a power loss undoes the rename and
+/// leaves the copy whole, the next holder puts the copy in place
+/// ([`restore_staged_intents`]); [`flush_rename`] says what each platform
+/// covers, and what none does. One name serves every holder: only the
+/// holder of the lock writes it, and what a holder that died part way left
+/// there the next one puts in place or unlinks.
 fn write_intents(dir: &Path, text: &str) -> Result<(), Unwritten> {
 	let file = dir.join(INTENT_FILE);
-	let next = dir.join(format!("{INTENT_FILE}.next"));
+	let next = staging_path(dir);
 	let placed = fresh_file(&next)
 		.and_then(|mut out| {
-			write_all_of(&mut out, text.as_bytes())?;
+			write_all_of(&mut out, with_check(text).as_bytes())?;
+			// `fsync`; `F_FULLFSYNC` on Apple systems, `FlushFileBuffers` on
+			// Windows.
 			out.sync_all()
 		})
-		.map_err(Unwritten::Kept)
 		.and_then(|()| put_in_place(&next, &file));
-	if let Err(Unwritten::Kept(_)) = &placed {
+	if placed.is_err() {
 		// Nothing took the place of the file; what is at `next` is this
 		// write's own file, or what it could not unlink.
 		let _ = fs::remove_file(&next);
 	}
-	placed?;
-	sync_dir(dir).map_err(Unwritten::Unflushed)
+	placed.map_err(Unwritten::Kept)?;
+	flush_rename(dir, &file).map_err(Unwritten::Unflushed)
 }
 
 /// A file made new at `path` for writing: whatever has that name (a file a
@@ -983,30 +1178,25 @@ fn write_intents(dir: &Path, text: &str) -> Result<(), Unwritten> {
 /// first, and the file is created only where no entry has the name
 /// (`O_CREAT | O_EXCL`), so a write to it never reaches another file.
 fn fresh_file(path: &Path) -> io::Result<File> {
-	match fs::remove_file(path) {
-		Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-		_ => {},
-	}
+	remove_if_there(path)?;
 	OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// Rename `next` over `file`. `rename` changes nothing where it fails.
 #[cfg(not(windows))]
-fn put_in_place(next: &Path, file: &Path) -> Result<(), Unwritten> {
-	fs::rename(next, file).map_err(Unwritten::Kept)
+fn put_in_place(next: &Path, file: &Path) -> io::Result<()> {
+	fs::rename(next, file)
 }
 
-/// Rename `next` over `file`, and return only once the rename is on the
-/// disk (`MOVEFILE_WRITE_THROUGH`): Windows gives no flush of a directory.
-/// Where it fails and `next` is gone, the rename went through and its flush
-/// did not.
+/// Rename `next` over `file` with `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`:
+/// the rename of the shape that the test [`flush_rename`] cites found
+/// renamed in every cut once the renamed file is flushed (`fs::rename` may
+/// rename another way). A rename that fails changes nothing.
 #[cfg(windows)]
-fn put_in_place(next: &Path, file: &Path) -> Result<(), Unwritten> {
+fn put_in_place(next: &Path, file: &Path) -> io::Result<()> {
 	use std::os::windows::ffi::OsStrExt as _;
 
-	use windows_sys::Win32::Storage::FileSystem::{
-		MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-	};
+	use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 	let wide = |path: &Path| {
 		path
 			.as_os_str()
@@ -1016,41 +1206,54 @@ fn put_in_place(next: &Path, file: &Path) -> Result<(), Unwritten> {
 	};
 	let (from, to) = (wide(next), wide(file));
 	// SAFETY: both are NUL-terminated wide strings that outlive the call.
-	let moved = unsafe {
-		MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-	};
-	if moved != 0 {
-		return Ok(());
+	if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+		Ok(())
+	} else {
+		Err(io::Error::last_os_error())
 	}
-	let err = io::Error::last_os_error();
-	Err(match fs::symlink_metadata(next) {
-		Err(gone) if gone.kind() == io::ErrorKind::NotFound => Unwritten::Unflushed(err),
-		_ => Unwritten::Kept(err),
-	})
 }
 
-/// Flush the directory `dir` to the disk, so that the rename just made in it
-/// outlives a power loss. A file system that has no such flush for a
-/// directory (`EINVAL`, `ENOTSUP`) has nothing more to do. On Windows the
-/// rename itself waited for the disk ([`put_in_place`]).
-#[cfg_attr(
-	not(unix),
-	allow(
-		clippy::missing_const_for_fn,
-		clippy::unnecessary_wraps,
-		reason = "off Unix the rename itself waited for the disk, so this flush has nothing to do"
-	)
-)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+/// Flush to the disk the rename that just put `file` in place in `dir`
+/// ([`put_in_place`]), as far as the platform lets a rename outlive a power
+/// loss.
+///
+/// On Unix, `fsync` of the directory; a file system that has no such flush
+/// for a directory (`EINVAL`, `ENOTSUP`) has nothing more to do. On Apple
+/// systems `fsync` can leave the rename in the drive's cache, so the flush
+/// is `F_FULLFSYNC`, and `fsync` only where the file system refuses that.
+///
+/// Windows documents no flush that makes a rename outlive a power loss, so
+/// the one made here is measured, not promised: `FlushFileBuffers` of the
+/// renamed file. In a published NTFS crash-replay test (QEMU, the disk cut
+/// at its last flush, 30 cuts per shape), a rename with
+/// `MOVEFILE_WRITE_THROUGH` and no other flush came back as the old file in
+/// 20 cuts and as no file in 8, with the flushed copy whole beside it in
+/// those 8; the rename followed by this flush came back renamed in 30 of 30,
+/// which bounds the rate of a loss (under 9.5%, one-sided 95%) and does not
+/// rule one out. Where the rename is lost and the copy is left whole, the
+/// next holder puts the copy in place ([`restore_staged_intents`]).
+///
+/// Not covered on any platform: a power loss that takes away both the
+/// record and its copy. A dead writer's half-written registration is then
+/// left, and told as one that no intent names.
+fn flush_rename(dir: &Path, file: &Path) -> io::Result<()> {
 	#[cfg(test)]
-	if DIR_SYNC_FAILS.with(std::cell::Cell::get) {
+	if RENAME_FLUSH_FAILS.with(std::cell::Cell::get) {
 		return Err(io::Error::other("the row failed this flush"));
 	}
 	#[cfg(unix)]
 	{
 		use std::os::fd::AsRawFd as _;
 
+		let _ = file;
 		let handle = File::open(dir)?;
+		#[cfg(target_vendor = "apple")]
+		// SAFETY: `fcntl` of a descriptor that `handle` owns and keeps open.
+		if unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
+			#[cfg(test)]
+			RENAME_FLUSHES.with(|flushes| flushes.borrow_mut().push("F_FULLFSYNC"));
+			return Ok(());
+		}
 		// SAFETY: `fsync` of a descriptor that `handle` owns and keeps open.
 		if unsafe { libc::fsync(handle.as_raw_fd()) } != 0 {
 			let err = io::Error::last_os_error();
@@ -1061,9 +1264,16 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 				return Err(err);
 			}
 		}
+		#[cfg(test)]
+		RENAME_FLUSHES.with(|flushes| flushes.borrow_mut().push("fsync"));
 	}
-	#[cfg(not(unix))]
-	let _ = dir;
+	#[cfg(windows)]
+	{
+		let _ = dir;
+		OpenOptions::new().write(true).open(file)?.sync_all()?;
+		#[cfg(test)]
+		RENAME_FLUSHES.with(|flushes| flushes.borrow_mut().push("FlushFileBuffers"));
+	}
 	Ok(())
 }
 
@@ -1072,9 +1282,12 @@ thread_local! {
 	/// Set by a row: each write of [`write_all_of`] on this thread writes this
 	/// many bytes and then fails, as a full disk would.
 	static WRITES_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-	/// Set by a row: each flush of a directory ([`sync_dir`]) on this thread
+	/// Set by a row: each flush of a rename ([`flush_rename`]) on this thread
 	/// fails.
-	static DIR_SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	static RENAME_FLUSH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	/// The flushes of a rename ([`flush_rename`]) made on this thread, by the
+	/// call that made each, for a row that checks the one of its platform.
+	static RENAME_FLUSHES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `out.write_all(bytes)`, which a row can cut short.
@@ -1407,6 +1620,21 @@ fn read_gitdir(path: &Path) -> Result<String, Unproven> {
 	// The entry can change between the look and the open: the open follows
 	// no link and waits for no writer, and what it opened is read only where
 	// it is a regular file.
+	let mut file = open_no_follow(path).map_err(Unproven::Gitdir)?;
+	match file.metadata() {
+		Ok(opened) if opened.file_type().is_file() => {},
+		Ok(opened) => return Err(Unproven::NotAFile { what: kind_of_entry(path, &opened) }),
+		Err(err) => return Err(Unproven::Gitdir(err)),
+	}
+	let mut text = String::new();
+	file.read_to_string(&mut text).map_err(Unproven::Gitdir)?;
+	Ok(text)
+}
+
+/// `path` opened to read: the open follows no link there (on Windows, no
+/// reparse point), and does not wait for a writer where `path` is a special
+/// file.
+fn open_no_follow(path: &Path) -> io::Result<File> {
 	let mut options = OpenOptions::new();
 	options.read(true);
 	#[cfg(unix)]
@@ -1419,15 +1647,7 @@ fn read_gitdir(path: &Path) -> Result<String, Unproven> {
 		&mut options,
 		windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
 	);
-	let mut file = options.open(path).map_err(Unproven::Gitdir)?;
-	match file.metadata() {
-		Ok(opened) if opened.file_type().is_file() => {},
-		Ok(opened) => return Err(Unproven::NotAFile { what: kind_of_entry(path, &opened) }),
-		Err(err) => return Err(Unproven::Gitdir(err)),
-	}
-	let mut text = String::new();
-	file.read_to_string(&mut text).map_err(Unproven::Gitdir)?;
-	Ok(text)
+	options.open(path)
 }
 
 /// What the entry `path`, whose metadata is `meta` and which is not a
@@ -3111,7 +3331,7 @@ mod tests {
 			noticed(Arc::default(), || drop(lock_worktree_registrations(&dir).unwrap()));
 		let left = (
 			admin.is_dir(),
-			fs::read_to_string(dir.join(INTENT_FILE)).is_ok_and(|text| text == intent),
+			fs::read_to_string(dir.join(INTENT_FILE)).is_ok_and(|text| body_of(&text) == intent),
 			notices,
 		);
 		let _ = fs::remove_dir_all(&dir);
@@ -3554,7 +3774,7 @@ mod tests {
 		let (before, after, removed, strays, notices) = run("intents-write-whole", false);
 		let kept: String = before.split_inclusive('\n').skip(4).collect();
 		assert!(removed, "{notices:?}");
-		assert_eq!(after, kept, "the control: b and c stay, a goes: {notices:?}");
+		assert_eq!(body_of(&after), kept, "the control: b and c stay, a goes: {notices:?}");
 		assert!(strays.is_empty(), "left beside the intents: {strays:?}");
 		assert!(
 			!notices
@@ -3586,7 +3806,7 @@ mod tests {
 		assert_eq!(intended, Err(io::ErrorKind::StorageFull), "{notices:?}");
 		let (held, after) = held;
 		// The control: the holder kept b and c, and that is what it held.
-		assert_eq!(held.lines().count(), 8, "{before:?} {held:?}");
+		assert_eq!(body_of(&held).lines().count(), 8, "{before:?} {held:?}");
 		assert_eq!(after, held, "the intents after a failed write of its own");
 		assert_eq!(after_drop, held, "the intents once the holder let go");
 	}
@@ -3922,7 +4142,11 @@ mod tests {
 		let stale = |dir: &Path| fs::write(staging_name(dir), "stale\n").unwrap();
 		let (before, after, staged, notices) = cleanup("intents-stale", &stale, false);
 		let kept: String = before.split_inclusive('\n').skip(4).collect();
-		assert_eq!(after, kept, "the control: a stale staged file goes, b and c stay: {notices:?}");
+		assert_eq!(
+			body_of(&after),
+			kept,
+			"the control: a stale staged file goes, b and c stay: {notices:?}"
+		);
 		assert!(!staged, "the stale staged file is left: {notices:?}");
 		assert!(!notices.iter().any(|notice| told_unwritten(notice)), "{notices:?}");
 		// The holder's own intent, written over a hard link at the staging
@@ -3942,14 +4166,18 @@ mod tests {
 		});
 		let _ = fs::remove_dir_all(&dir);
 		assert_eq!(intended, Err(io::ErrorKind::StorageFull), "{notices:?}");
-		assert_eq!(held.lines().count(), 8, "the control: the holder kept b and c: {held:?}");
+		assert_eq!(
+			body_of(&held).lines().count(),
+			8,
+			"the control: the holder kept b and c: {held:?}"
+		);
 		assert_eq!(after, held, "the intents after a failed write over a hard link");
 	}
 
-	/// Each write of the intents flushes its directory after the rename, so
-	/// that a power loss does not take the new record away; a flush that
-	/// fails is told as what it is: the new record is in place (not "left as
-	/// it was"), and a power loss may bring back the one it replaced, and
+	/// Each write of the intents flushes its rename ([`flush_rename`]), so
+	/// that a power loss is less likely to take the new record away; a flush
+	/// that fails is told as what it is: the new record is in place (not "left
+	/// as it was"), and a power loss may bring back the one it replaced, and
 	/// `intend` fails, as its intent may not outlive a power loss. The
 	/// control: the same holder whose flushes go through tells nothing.
 	#[test]
@@ -3958,12 +4186,12 @@ mod tests {
 			let dir = scratch(label);
 			let before = three_dead_intents(&dir);
 			let ((intended, held, after), notices) = noticed(Arc::default(), || {
-				DIR_SYNC_FAILS.with(|flush| flush.set(fails));
+				RENAME_FLUSH_FAILS.with(|flush| flush.set(fails));
 				let mut guard = lock_worktree_registrations(&dir).unwrap();
 				let held = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
 				let intended = guard.intend("d", &dir.join("d"));
 				let after = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
-				DIR_SYNC_FAILS.with(|flush| flush.set(false));
+				RENAME_FLUSH_FAILS.with(|flush| flush.set(false));
 				drop(guard);
 				(intended.map_err(|err| err.to_string()), held, after)
 			});
@@ -3972,10 +4200,10 @@ mod tests {
 			(kept, intended, held, after, notices)
 		};
 		let (kept, intended, held, after, notices) = run("intents-flush-fails", true);
-		assert_eq!(held, kept, "the new record is in place: {notices:?}");
+		assert_eq!(body_of(&held), kept, "the new record is in place: {notices:?}");
 		assert!(
 			notices.iter().any(|notice| {
-				notice.starts_with("cannot flush to the disk the directory of ")
+				notice.starts_with("cannot flush to the disk the rename that put ")
 					&& notice.contains("it holds the intents left, and a power loss may bring back")
 			}),
 			"{notices:?}"
@@ -3989,7 +4217,7 @@ mod tests {
 		assert!(
 			intended
 				.as_ref()
-				.is_err_and(|err| err.contains("its directory cannot be flushed to the disk")),
+				.is_err_and(|err| err.contains("its rename cannot be flushed to the disk")),
 			"{intended:?}"
 		);
 		assert!(
@@ -3997,15 +4225,326 @@ mod tests {
 			"the intent is in place, and told as not flushed: {after:?}"
 		);
 		let (kept, intended, held, after, notices) = run("intents-flush-goes", false);
-		assert_eq!(held, kept, "the control: {notices:?}");
+		assert_eq!(body_of(&held), kept, "the control: {notices:?}");
 		assert!(intended.is_ok() && after.starts_with("d\n"), "the control: {intended:?} {after:?}");
 		assert!(!notices.iter().any(|notice| told_unwritten(notice)), "{notices:?}");
 	}
 
 	/// Whether `notice` tells of a write of the intents that failed, or of a
-	/// flush of their directory that failed.
+	/// flush of its rename that failed.
 	fn told_unwritten(notice: &str) -> bool {
 		notice.starts_with("cannot write ") || notice.starts_with("cannot flush ")
+	}
+
+	/// How a crash or a power loss left a write of the intents
+	/// ([`after_a_replay`]).
+	#[derive(Clone, Copy, Debug)]
+	enum Replay {
+		/// The rename reached the disk: the new record is in place.
+		Renamed,
+		/// The rename reached the disk, and the name of the copy came back
+		/// too.
+		Both,
+		/// The rename was undone: the record before the write, and the copy
+		/// whole beside it (20 of the 30 cuts of the cited test).
+		Before,
+		/// The rename was undone: no record, and the copy whole beside where
+		/// it was (8 of the 30).
+		NoRecord,
+		/// The record before the write, and no copy: what no holder can put
+		/// back.
+		CopyLost,
+	}
+
+	/// A holder of the lock of a repository where a dead writer left its
+	/// registration `m` half written, after a crash or a power loss left a
+	/// write of the intents as `replay` says. The write is [`write_intents`]
+	/// itself. Where `names_m`, it adds the dead writer's intent for `m` to
+	/// the record before it, which holds the intent of a dead writer whose
+	/// registration is gone; else it takes the intent for `m` away from that
+	/// record. `plant` leaves at the staging name what the write staged there
+	/// (the bytes, and the intents they hold). Returns whether `m`, the
+	/// intents file and the staging name are left after the holder, and its
+	/// notices.
+	fn after_a_replay(
+		label: &str,
+		replay: Replay,
+		names_m: bool,
+		plant: impl FnOnce(&Path, Vec<u8>, &str),
+	) -> (bool, bool, bool, Vec<String>) {
+		let dir = scratch(label);
+		let admin = half_written(&dir, "m");
+		let (pid, start) = killed_process();
+		let gone = intent_record("gone", pid, start, &dir.join("gone"));
+		let with_m = format!("{}{gone}", intent_record("m", pid, start, &dir.join("m")));
+		let (before, written) = if names_m {
+			(gone, with_m)
+		} else {
+			(with_m, gone)
+		};
+		fs::write(dir.join(INTENT_FILE), &before).unwrap();
+		assert!(write_intents(&dir, &written).is_ok(), "the write of the intents failed");
+		let staged = fs::read(dir.join(INTENT_FILE)).unwrap();
+		match replay {
+			Replay::Renamed => {},
+			Replay::Both => plant(&staging_name(&dir), staged, &written),
+			Replay::Before => {
+				fs::write(dir.join(INTENT_FILE), &before).unwrap();
+				plant(&staging_name(&dir), staged, &written);
+			},
+			Replay::NoRecord => {
+				fs::remove_file(dir.join(INTENT_FILE)).unwrap();
+				plant(&staging_name(&dir), staged, &written);
+			},
+			Replay::CopyLost => fs::write(dir.join(INTENT_FILE), &before).unwrap(),
+		}
+		let (result, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		let left = (
+			admin.is_dir(),
+			dir.join(INTENT_FILE).exists(),
+			fs::symlink_metadata(staging_name(&dir)).is_ok(),
+			notices,
+		);
+		let _ = fs::remove_dir_all(&dir);
+		left
+	}
+
+	/// The staged bytes as the write left them.
+	fn as_staged(at: &Path, staged: Vec<u8>, _: &str) {
+		fs::write(at, staged).unwrap();
+	}
+
+	/// Whether `notices` hold one that begins `start` and holds `text`.
+	fn told(notices: &[String], start: &str, text: &str) -> bool {
+		notices
+			.iter()
+			.any(|notice| notice.starts_with(start) && notice.contains(text))
+	}
+
+	/// A write of the intents whose rename a crash or a power loss undid, as
+	/// the cited NTFS replay left it (the record before the write, or none,
+	/// with the copy whole beside it), is put in place by the next holder,
+	/// who says so; the dead writer's half-written registration it names is
+	/// removed, and nothing is left. The controls, in the same run: a write
+	/// that was renamed, and one whose copy's name came back beside it,
+	/// remove the registration with no word of a restore; one whose copy was
+	/// lost too leaves it, told as one that no intent names.
+	#[test]
+	fn a_write_of_the_intents_a_power_loss_undid_is_put_in_place_by_the_next_holder() {
+		for (label, replay, was) in [
+			("replay-before", Replay::Before, "held the record before it"),
+			("replay-no-record", Replay::NoRecord, "was not there"),
+		] {
+			let (left, file, staged, notices) = after_a_replay(label, replay, true, as_staged);
+			assert!(!left, "{replay:?}: the registration its intent names is left: {notices:?}");
+			assert!(!file && !staged, "{replay:?}: file {file}, copy {staged}: {notices:?}");
+			assert!(told(&notices, "restored ", was), "{replay:?}: {notices:?}");
+			assert!(
+				told(&notices, "removed the incomplete worktree registration ", ""),
+				"{replay:?}: {notices:?}"
+			);
+		}
+		for (label, replay) in [("replay-renamed", Replay::Renamed), ("replay-both", Replay::Both)] {
+			let (left, file, staged, notices) = after_a_replay(label, replay, true, as_staged);
+			assert!(!left && !file && !staged, "the control, {replay:?}: {notices:?}");
+			assert!(!told(&notices, "restored ", ""), "the control, {replay:?}: {notices:?}");
+		}
+		let (left, _, _, notices) =
+			after_a_replay("replay-copy-lost", Replay::CopyLost, true, as_staged);
+		assert!(left, "the control, the copy lost too: {notices:?}");
+		assert!(
+			told(&notices, "", "left the incomplete worktree registration "),
+			"the control, the copy lost too: {notices:?}"
+		);
+	}
+
+	/// A copy at the staging name that is not whole is not put in place: cut
+	/// short, a byte changed, zeros where a file system kept the length and
+	/// not the data, or no line that checks it (as omp wrote it before). The
+	/// next holder removes it, says so, and reads the record as the last
+	/// whole write left it. The record names the dead writer's registration
+	/// and the copy does not, so a copy put in place would leave it. The
+	/// control, in the same run: the same copy whole is put in place, and the
+	/// registration is left, told.
+	#[test]
+	fn a_staged_copy_that_is_not_whole_is_not_put_in_place() {
+		/// What a cut makes of the staged bytes and the intents they hold.
+		type Cut = fn(Vec<u8>, &str) -> Vec<u8>;
+		let cuts: [(&str, Cut); 5] = [
+			("short", |staged, _| staged[..staged.len() - 1].to_vec()),
+			("half", |staged, _| staged[..staged.len() / 2].to_vec()),
+			("changed", |mut staged, _| {
+				staged[0] ^= 1;
+				staged
+			}),
+			("zeros", |staged, _| vec![0; staged.len()]),
+			("unchecked", |_, written| written.as_bytes().to_vec()),
+		];
+		for (label, cut) in cuts {
+			let plant = |at: &Path, staged: Vec<u8>, written: &str| {
+				fs::write(at, cut(staged, written)).unwrap();
+			};
+			let (left, _, staged, notices) =
+				after_a_replay(&format!("replay-cut-{label}"), Replay::Before, false, plant);
+			assert!(!left, "{label}: the copy was put in place: {notices:?}");
+			assert!(!staged, "{label}: the copy is left: {notices:?}");
+			assert!(
+				told(&notices, "removed ", "it is not whole, so it is not used"),
+				"{label}: {notices:?}"
+			);
+			assert!(!told(&notices, "restored ", ""), "{label}: {notices:?}");
+		}
+		let (left, _, staged, notices) =
+			after_a_replay("replay-cut-control", Replay::Before, false, as_staged);
+		assert!(left && !staged, "the control: the whole copy was not put in place: {notices:?}");
+		assert!(told(&notices, "restored ", "held the record before it"), "the control: {notices:?}");
+	}
+
+	/// An entry at the staging name that no write of omp makes, a symlink or
+	/// a hard link to a whole copy, is not read as a copy: the record is read
+	/// as it is, the holder says so, and the file the link leads to is not
+	/// changed. Once no intents are left, the link goes with the record
+	/// ([`keep_only`]). The control is the one of
+	/// [`a_staged_copy_that_is_not_whole_is_not_put_in_place`]: the same copy
+	/// as a file of its own is put in place.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_at_the_staging_name_is_not_read_as_a_copy() {
+		/// A link to the first path made at the second.
+		type Link = fn(&Path, &Path);
+		let links: [(&str, &str, Link); 2] = [
+			("symlink", "it is a symlink to ", |to, at| std::os::unix::fs::symlink(to, at).unwrap()),
+			("hard-link", "it is a file with another link to it", |to, at| {
+				fs::hard_link(to, at).unwrap();
+			}),
+		];
+		for (label, what, link) in links {
+			let away = scratch(&format!("replay-link-{label}-away"));
+			let to = away.join("copy");
+			let copied = Arc::new(Mutex::new(Vec::new()));
+			let plant = {
+				let (to, copied) = (to.clone(), Arc::clone(&copied));
+				move |at: &Path, staged: Vec<u8>, _: &str| {
+					fs::write(&to, &staged).unwrap();
+					link(&to, at);
+					*copied.lock().unwrap() = staged;
+				}
+			};
+			let (left, file, staged, notices) =
+				after_a_replay(&format!("replay-link-{label}"), Replay::Before, false, plant);
+			let after = fs::read(&to).unwrap_or_default();
+			let _ = fs::remove_dir_all(&away);
+			let copied = copied.lock().unwrap().clone();
+			assert!(!left, "{label}: the linked copy was put in place: {notices:?}");
+			assert!(told(&notices, "did not read ", what), "{label}: {notices:?}");
+			assert!(!told(&notices, "restored ", ""), "{label}: {notices:?}");
+			assert!(!file && !staged, "{label}: file {file}, staging name {staged}: {notices:?}");
+			assert!(!copied.is_empty(), "{label}: nothing was planted");
+			assert_eq!(after, copied, "{label}: the file the link leads to changed");
+		}
+	}
+
+	/// Each write of the intents ends with a line that checks them
+	/// ([`with_check`]), and a reader of the intents alone reads them as
+	/// before: the line reads as an intent cut short, which ends them. The
+	/// controls: the intents without the line, and with a byte changed, are
+	/// not whole.
+	#[test]
+	fn a_write_of_the_intents_ends_with_a_line_that_checks_them() {
+		let dir = scratch("intents-checked");
+		let body = format!(
+			"{}{}",
+			intent_record("a", 1, 2, &dir.join("a")),
+			intent_record("b", 3, 4, &dir.join("b"))
+		);
+		let wrote = write_intents(&dir, &body).is_ok();
+		let written = fs::read(dir.join(INTENT_FILE)).unwrap_or_default();
+		let _ = fs::remove_dir_all(&dir);
+		assert!(wrote, "the write failed");
+		let text = String::from_utf8_lossy(&written).into_owned();
+		assert_eq!(record_body(&written), Some(body.as_bytes()), "{text:?}");
+		let line = &text[body.len()..];
+		assert!(line.starts_with(CHECK_LINE) && line.lines().count() == 1, "{text:?}");
+		let names: Vec<String> = Intent::parse_all(&text)
+			.into_iter()
+			.map(|intent| intent.name)
+			.collect();
+		assert_eq!(names, ["a", "b"], "a reader of the intents alone: {text:?}");
+		assert_eq!(record_body(body.as_bytes()), None, "the control: the intents alone");
+		let mut changed = written;
+		changed[body.len() - 2] ^= 1;
+		assert_eq!(record_body(&changed), None, "the control: a byte changed");
+	}
+
+	/// Each write of the intents flushes its rename as its platform can
+	/// ([`flush_rename`]): `FlushFileBuffers` of the renamed file on Windows,
+	/// `F_FULLFSYNC` of the directory on Apple systems, `fsync` of the
+	/// directory on other Unix systems. A row sees which call was made, not
+	/// what the disk kept.
+	#[test]
+	fn each_platform_flushes_the_rename_of_the_intents_as_it_can() {
+		let dir = scratch("intents-flush-call");
+		RENAME_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+		let wrote = write_intents(&dir, &intent_record("a", 1, 2, &dir.join("a"))).is_ok();
+		let flushes = RENAME_FLUSHES.with(RefCell::take);
+		let _ = fs::remove_dir_all(&dir);
+		let platform = if cfg!(windows) {
+			"FlushFileBuffers"
+		} else if cfg!(target_vendor = "apple") {
+			"F_FULLFSYNC"
+		} else {
+			"fsync"
+		};
+		assert!(wrote, "the write failed");
+		assert_eq!(flushes, [platform]);
+	}
+
+	/// A whole copy that cannot be put in place (here a directory has the
+	/// name of the intents file) leaves the holder claiming nothing: it says
+	/// so, removes no registration, keeps the copy, and records no intent of
+	/// its own, so its step writes no registration. The control, in the same
+	/// run: once the directory is gone, the next holder puts the copy in
+	/// place and removes the registration.
+	#[test]
+	fn a_whole_copy_that_cannot_be_put_in_place_claims_nothing() {
+		let dir = scratch("replay-blocked");
+		let admin = half_written(&dir, "m");
+		let (pid, start) = killed_process();
+		let wrote = write_intents(&dir, &intent_record("m", pid, start, &dir.join("m"))).is_ok();
+		assert!(wrote, "the write of the intent failed");
+		fs::rename(dir.join(INTENT_FILE), staging_name(&dir)).unwrap();
+		fs::create_dir_all(dir.join(INTENT_FILE).join("in-the-way")).unwrap();
+		let (intended, notices) = noticed(Arc::default(), || {
+			let mut guard = lock_worktree_registrations(&dir).unwrap();
+			guard
+				.intend("d", &dir.join("d"))
+				.map_err(|err| err.to_string())
+		});
+		let blocked = (admin.is_dir(), staging_name(&dir).is_file());
+		fs::remove_dir_all(dir.join(INTENT_FILE)).unwrap();
+		let (result, after) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let control = (result.is_ok(), admin.is_dir(), staging_name(&dir).exists());
+		let _ = fs::remove_dir_all(&dir);
+		assert!(told(&notices, "cannot restore ", "nothing is claimed or recorded"), "{notices:?}");
+		assert_eq!(blocked, (true, true), "the registration and the copy: {notices:?}");
+		assert!(
+			intended
+				.as_ref()
+				.is_err_and(|err| err.contains("could not be read as its last write left it")),
+			"{intended:?}"
+		);
+		assert_eq!(control, (true, false, false), "the control: {after:?}");
+		assert!(told(&after, "restored ", "was not there"), "the control: {after:?}");
+	}
+
+	/// The intents `text` holds, as a write of them holds them, without the
+	/// line that checks them ([`with_check`]); `text` itself where it has no
+	/// such line.
+	fn body_of(text: &str) -> String {
+		record_body(text.as_bytes())
+			.map_or_else(|| text.to_owned(), |body| String::from_utf8_lossy(body).into_owned())
 	}
 
 	/// `git` with `args` in `dir`, with no config of the user's or the

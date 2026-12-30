@@ -15,13 +15,15 @@
  * Each start runs in a probe process because the natives read the process's own environment and PATH, and the
  * processes signal each other through files in the state dir.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { ensureIsolation, taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 const PROBE = path.join(import.meta.dir, "../fixtures/worktree-registration-probe.ts");
 
@@ -1712,6 +1714,236 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's relative gitd
 				const deadline = Date.now() + 5_000;
 				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
 			}
+		}, 60_000);
+	}
+});
+
+/**
+ * A start whose backend failed, and a step after it that failed too. The start's error comes first, then each notice
+ * that asks a person to act, then the later failure: a failure after the start never takes the place of its error or
+ * its notices. The natives are stand-ins (`vi.spyOn`): the first backend to start tells an actionable notice and fails,
+ * and each row makes its fault where the step reads the file system. Each row has its control in the same run: the
+ * same start without the fault.
+ */
+describe("an isolated start that fails, and a step after it that fails too", () => {
+	const notice = "cannot read the DF record of the registrations; the next start of the repository reads it again";
+	const primary = "DF start failed";
+	const unavailable = "DF backend UNAVAILABLE";
+	const second = "DF second start failed";
+	const { Btrfs, Rcopy } = natives.IsoBackendKind;
+
+	interface Failed {
+		/** What the start rejected with. */
+		message: string;
+		/** How many backends started. */
+		starts: number;
+		/** Whether the fault of the row was made. */
+		faulted: boolean;
+		/** The run's dir. */
+		slot: string;
+	}
+
+	/** The run a fault is made in: its dir, and how many backends have started so far. */
+	interface Run {
+		slot: string;
+		starts: () => number;
+	}
+
+	/**
+	 * Starts agent `label` of a fresh repository named `label` with `candidates` for backends. The first backend to
+	 * start tells `notice`, then fails: as unavailable where another backend follows it, else with `primary`; a second
+	 * fails with `second`. `stop` stands in for the stop of each backend. `fault` makes the fault of the row in the
+	 * run, and returns whether it was made, read once the start is over.
+	 */
+	async function failedStart(
+		label: string,
+		candidates: [natives.IsoBackendKind, ...natives.IsoBackendKind[]],
+		stop: (slot: string) => Promise<void>,
+		fault: (run: Run) => () => boolean,
+	): Promise<Failed> {
+		const repo = path.join(root, label);
+		await fs.mkdir(repo);
+		for (const args of [
+			["init", "-q"],
+			["-c", "user.name=DF", "-c", "user.email=df@example.test", "commit", "--allow-empty", "-qm", "fixture"],
+		]) {
+			const git = Bun.spawnSync(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
+			expect(git.exitCode, git.stderr.toString()).toBe(0);
+		}
+		setWorktreesDir(path.join(root, "slots"));
+		try {
+			const slot = taskIsolationBaseDir(repo, label);
+			vi.spyOn(natives, "isoResolve").mockResolvedValue({ kind: candidates[0], candidates, fellBack: false });
+			vi.spyOn(natives, "isoIsUnavailableError").mockImplementation(message => message.includes("UNAVAILABLE"));
+			let starts = 0;
+			const faulted = fault({ slot, starts: () => starts });
+			vi.spyOn(natives, "isoStart").mockImplementation(async (_kind, _repo, _dir, _signal, notify) => {
+				starts += 1;
+				if (starts > 1) throw new Error(second);
+				notify?.(null, notice);
+				throw new Error(candidates.length > 1 ? unavailable : primary);
+			});
+			vi.spyOn(natives, "isoStop").mockImplementation(() => stop(slot));
+			const message = await ensureIsolation(repo, label).then(
+				() => "unexpected success",
+				error => (error instanceof Error ? error.message : String(error)),
+			);
+			return { message, starts, faulted: faulted(), slot };
+		} finally {
+			vi.restoreAllMocks();
+			setWorktreesDir(undefined);
+		}
+	}
+
+	const stops = () => Promise.resolve();
+	const noFault = () => () => false;
+
+	/** The `nth` removal of the run's dir (`fs.rm`) after the first start fails with EACCES; whether it did. */
+	const denyRemoval =
+		(nth: number) =>
+		({ slot, starts }: Run) => {
+			const rm = fs.rm;
+			let calls = 0;
+			vi.spyOn(fs, "rm").mockImplementation((async (
+				target: Parameters<typeof fs.rm>[0],
+				options?: Parameters<typeof fs.rm>[1],
+			) => {
+				if (target === slot && starts() === 1 && ++calls === nth)
+					throw Object.assign(new Error("DF rm EACCES"), { code: "EACCES" });
+				await rm(target, options);
+			}) as typeof fs.rm);
+			return () => calls >= nth;
+		};
+
+	/**
+	 * At the making of the run's dir (`fs.mkdir`) for the next backend, once the first has started: where `deny`, it
+	 * fails with EACCES; else a directory takes the name of the owner's record in it, so the record cannot be written.
+	 * Whether it was reached.
+	 */
+	const atNextMaking =
+		(deny: boolean) =>
+		({ slot, starts }: Run) => {
+			const mkdir = fs.mkdir;
+			let reached = false;
+			vi.spyOn(fs, "mkdir").mockImplementation((async (
+				target: Parameters<typeof fs.mkdir>[0],
+				options?: Parameters<typeof fs.mkdir>[1],
+			) => {
+				const at = target === slot && starts() === 1 && !reached;
+				reached ||= at;
+				if (at && deny) throw Object.assign(new Error("DF mkdir EACCES"), { code: "EACCES" });
+				const made = await mkdir(target, options);
+				if (at) await mkdir(path.join(slot, ownership.ISOLATION_OWNER_FILE));
+				return made;
+			}) as typeof fs.mkdir);
+			return () => reached;
+		};
+
+	/** Whether `message` holds each of `parts`, in that order. */
+	function inOrder(message: string, parts: string[]): boolean {
+		let at = 0;
+		for (const part of parts) {
+			const found = message.indexOf(part, at);
+			if (found < 0) return false;
+			at = found + part.length;
+		}
+		return true;
+	}
+
+	it("keeps the start's error and its notice when the record of a retained backend cannot be written", async () => {
+		// The backend cannot be stopped, so its dir stays with a record of it for `omp worktree clear`; a directory
+		// that has the record's name makes that write fail (EISDIR).
+		const blocked = await failedStart(
+			"df-retained",
+			[Btrfs],
+			async slot => {
+				await fs.mkdir(path.join(slot, ownership.RETAINED_BACKEND_FILE));
+				throw new Error("DF stop EBUSY");
+			},
+			({ slot }) =>
+				() =>
+					existsSync(path.join(slot, ownership.RETAINED_BACKEND_FILE)),
+		);
+		const control = await failedStart(
+			"df-retained-control",
+			[Btrfs],
+			async () => {
+				throw new Error("DF stop EBUSY");
+			},
+			noFault,
+		);
+		console.log("DF-RETAINED", JSON.stringify({ blocked, control }));
+		expect(blocked.faulted).toBe(true);
+		expect(
+			inOrder(blocked.message, [
+				primary,
+				notice,
+				"then stopping the backend of ",
+				"DF stop EBUSY",
+				"then recording the retained backend in ",
+				" failed too: ",
+			]),
+			blocked.message,
+		).toBe(true);
+		expect(inOrder(control.message, [primary, notice, "DF stop EBUSY"]), control.message).toBe(true);
+		expect(control.message).not.toContain("recording the retained backend");
+		expect((await fs.stat(path.join(control.slot, ownership.RETAINED_BACKEND_FILE))).isFile()).toBe(true);
+	}, 60_000);
+
+	it("keeps the start's error and its notice when the run's dir cannot be removed", async () => {
+		const blocked = await failedStart("df-removal", [Rcopy], stops, denyRemoval(1));
+		const control = await failedStart("df-removal-control", [Rcopy], stops, noFault);
+		console.log("DF-REMOVAL", JSON.stringify({ blocked, control }));
+		expect(blocked.faulted).toBe(true);
+		expect(
+			inOrder(blocked.message, [primary, notice, `then removing ${blocked.slot} failed too: DF rm EACCES`]),
+			blocked.message,
+		).toBe(true);
+		expect(inOrder(control.message, [primary, notice]), control.message).toBe(true);
+		expect(control.message).not.toContain("failed too");
+		expect(existsSync(control.slot)).toBe(false);
+	}, 60_000);
+
+	it("keeps the start's error and its notice when the backend cannot be stopped", async () => {
+		const blocked = await failedStart(
+			"df-stop",
+			[Rcopy],
+			async () => {
+				throw new Error("DF stop failed");
+			},
+			noFault,
+		);
+		const control = await failedStart("df-stop-control", [Rcopy], stops, noFault);
+		console.log("DF-STOP", JSON.stringify({ blocked, control }));
+		expect(
+			inOrder(blocked.message, [primary, notice, "then stopping the backend of ", "failed too: DF stop failed"]),
+			blocked.message,
+		).toBe(true);
+		expect(inOrder(control.message, [primary, notice]), control.message).toBe(true);
+		expect(control.message).not.toContain("stopping");
+	}, 60_000);
+
+	for (const [step, fault, told] of [
+		// The removal that clears the dir for the next backend: the one after the removal that follows the first
+		// backend's failure.
+		["its dir cannot be removed", denyRemoval(2), "then removing "],
+		["its dir cannot be made", atNextMaking(true), "then making "],
+		["its owner cannot be recorded", atNextMaking(false), "then recording the owner of "],
+	] as const) {
+		it(`keeps the first backend's error and its notice when the next backend is set up and ${step}`, async () => {
+			// The first backend is unavailable; the start goes on to the next, whose set-up fails.
+			const label = `df-next-${step.split(" ").at(-1)}`;
+			const blocked = await failedStart(label, [Btrfs, Rcopy], stops, fault);
+			const control = await failedStart(`${label}-control`, [Btrfs, Rcopy], stops, noFault);
+			console.log("DF-NEXT", step, JSON.stringify({ blocked, control }));
+			expect(blocked.faulted).toBe(true);
+			expect(blocked.starts).toBe(1);
+			expect(
+				inOrder(blocked.message, [unavailable, notice, told, " for the next backend failed too: "]),
+				blocked.message,
+			).toBe(true);
+			expect(control.starts).toBe(2);
+			expect(inOrder(control.message, [second, notice]), control.message).toBe(true);
 		}, 60_000);
 	}
 });

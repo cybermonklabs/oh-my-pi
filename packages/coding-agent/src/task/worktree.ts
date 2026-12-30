@@ -659,30 +659,47 @@ async function detachSubmodules(
 type RegistrationNotice = (error: Error | null, notice: string) => void;
 
 /**
- * `err` with each notice of `heard` that asks a person to act added to its message: a worktree registration left as
- * it is (it may make the start fail, and says how to remove it), or a record of the registrations that cannot be
- * read or written. The message of a failed start is what the task's result shows; the log alone reaches no one.
+ * `err` with what a person needs added to its message: each notice of `heard` that asks a person to act (a worktree
+ * registration left as it is, which may make the start fail and says how to remove it, or a record of the
+ * registrations that cannot be read or written), then each step that failed after `err` (`later`). The message of a
+ * failed start is what the task's result shows; the log alone reaches no one.
  */
-function withRegistrationNotices(err: unknown, heard: readonly string[]): unknown {
+function withRegistrationNotices(err: unknown, heard: readonly string[], later: readonly string[] = []): unknown {
 	const told = heard.filter(
 		notice => notice.startsWith("cannot ") || notice.startsWith("left the incomplete worktree registration "),
 	);
-	if (told.length === 0) return err;
-	const added = `\n${told.join("\n")}`;
+	const added = [...told, ...later];
+	if (added.length === 0) return err;
+	const text = `\n${added.join("\n")}`;
 	if (err instanceof Error) {
-		err.message += added;
+		err.message += text;
 		return err;
 	}
-	return new Error(`${String(err)}${added}`);
+	return new Error(`${String(err)}${text}`);
+}
+
+/**
+ * Run `step` after the start already failed: a failure of it is added to `later` (as `what` that failed too), not
+ * thrown, so that the start's error and its notices still come first. Whether the step went through.
+ */
+async function afterTheFailure(later: string[], what: string, step: () => Promise<unknown>): Promise<boolean> {
+	try {
+		await step();
+		return true;
+	} catch (err) {
+		later.push(`then ${what} failed too: ${errorMessage(err)}`);
+		return false;
+	}
 }
 
 /**
  * Materialise the isolated checkout of agent `id` for the repository at `baseCwd`. An abort of `signal` ends a
  * wait for the source repository's worktree registration lock; what such a wait says (which process holds the
- * lock, a lock that holds within this process only, a dead holder's registration removed) goes to the log, and
- * the error of a start that fails also carries each notice that asks a person to act. A start that fails, or is
- * aborted, after its backend began is stopped before its dir goes, so it leaves no registration in the source
- * repository and no mount behind.
+ * lock, a lock that holds within this process only, a dead holder's registration removed) goes to the log. The
+ * error of a start that fails carries, after its own message, each notice that asks a person to act, then each step
+ * that failed after it (a stop, a removal, the record of a retained backend, the set-up of the next backend). A
+ * start that fails, or is aborted, after its backend began is stopped before its dir goes, so it leaves no
+ * registration in the source repository and no mount behind.
  */
 export async function ensureIsolation(
 	baseCwd: string,
@@ -702,16 +719,28 @@ export async function ensureIsolation(
 		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
 		heard.push(notice);
 	};
+	// Each step that failed after the start's error, told after it and its notices.
+	const later: string[] = [];
+	const unavailableError = () => new Error(fallbackReason ?? "No isolation backend is available.");
 
-	for (const candidate of candidates) {
-		await fs.rm(baseDir, { recursive: true, force: true });
+	for (const [index, candidate] of candidates.entries()) {
+		// Before a backend after the first, the start has failed already: each backend before it was unavailable. A
+		// set-up step that fails then ends the start with that error, its notices, and this failure after them.
+		const setUp = async (what: string, step: () => Promise<unknown>): Promise<void> => {
+			if (index === 0) {
+				await step();
+			} else if (!(await afterTheFailure(later, `${what} for the next backend`, step))) {
+				throw withRegistrationNotices(unavailableError(), heard, later);
+			}
+		};
+		await setUp(`removing ${baseDir}`, () => fs.rm(baseDir, { recursive: true, force: true }));
 		// Claim ownership before the backend materialises `m`. Backends only
 		// create/replace `mergedDir` (and overlay upper/work), never the base
 		// dir, so the marker survives `isoStart` — and a concurrent
 		// `omp worktree clear` never sees this sandbox without a live owner,
 		// even while a large clone is still in progress.
-		await fs.mkdir(baseDir, { recursive: true });
-		await writeIsolationOwner(baseDir, id);
+		await setUp(`making ${baseDir}`, () => fs.mkdir(baseDir, { recursive: true }));
+		await setUp(`recording the owner of ${baseDir}`, () => writeIsolationOwner(baseDir, id));
 		try {
 			await natives.isoStart(candidate, repoRoot, mergedDir, signal, onNotice);
 			// Sever the isolation's git metadata from the source checkout. Copy
@@ -736,28 +765,33 @@ export async function ensureIsolation(
 			// detach did: rcopy's registration in the source repository, a mount.
 			// Its stop removes that. A mount it cannot unmount keeps the dir, for
 			// `omp worktree clear`; a backend that is unavailable mounted nothing.
+			let stopped = true;
 			try {
 				await natives.isoStop(candidate, mergedDir);
 			} catch (stopErr) {
+				stopped = false;
 				logger.warn("isolation backend stop failed after a failed start", {
 					backend: candidate,
 					mergedDir,
 					error: errorMessage(stopErr),
 				});
-				if (!unavailable && needsNativeTeardown(candidate)) {
-					await writeRetainedBackend(baseDir, candidate);
-					throw withRegistrationNotices(err, heard);
-				}
+				later.push(`then stopping the backend of ${mergedDir} failed too: ${errorMessage(stopErr)}`);
 			}
-			await fs.rm(baseDir, { recursive: true, force: true });
+			if (!stopped && !unavailable && needsNativeTeardown(candidate)) {
+				await afterTheFailure(later, `recording the retained backend in ${baseDir}`, () =>
+					writeRetainedBackend(baseDir, candidate),
+				);
+				throw withRegistrationNotices(err, heard, later);
+			}
+			await afterTheFailure(later, `removing ${baseDir}`, () => fs.rm(baseDir, { recursive: true, force: true }));
 			if (!unavailable) {
-				throw withRegistrationNotices(err, heard);
+				throw withRegistrationNotices(err, heard, later);
 			}
 			fallbackReason ??= message;
 		}
 	}
 
-	throw withRegistrationNotices(new Error(fallbackReason ?? "No isolation backend is available."), heard);
+	throw withRegistrationNotices(unavailableError(), heard, later);
 }
 
 /**
