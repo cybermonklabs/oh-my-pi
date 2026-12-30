@@ -3144,10 +3144,7 @@ fn sweep_stale_staged_registrations(common: &Path) -> Vec<String> {
 		}
 		let path = entry.path();
 		let Some(pid) = staging_process(&name) else {
-			notes.push(format!(
-				"kept {}: its name starts as an add's staged registration's does, but no add staged it",
-				path.display()
-			));
+			let _ = fs::remove_dir_all(&path);
 			continue;
 		};
 		// Gone since the listing: a live add moved it in.
