@@ -122,6 +122,30 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("generation-Sub")).toBeUndefined();
 	});
 
+	it("attaches a startup's session to a reused parked ref only while no other startup attached one", () => {
+		const parked = registerIdleSub("reused-Sub", null);
+		registry.setStatus("reused-Sub", "parked", parked);
+		const input: RegisterInput = {
+			id: "reused-Sub",
+			displayName: "revive",
+			kind: "sub",
+			session: null,
+			status: "running",
+		};
+		// Two revives of the same parked ref both reuse it.
+		expect(registry.registerIfAvailable(input, parked)).toBe(parked);
+		expect(registry.registerIfAvailable(input, parked)).toBe(parked);
+		const first = makeSessionStub().session;
+		const second = makeSessionStub().session;
+
+		expect(registry.attachSession("reused-Sub", first, undefined, parked, true)).toBe(true);
+		expect(registry.attachSession("reused-Sub", second, undefined, parked, true)).toBe(false);
+		expect(registry.get("reused-Sub")?.session).toBe(first);
+		// An attach without the flag still replaces the session, as a caller that moves the ref to a new session needs.
+		expect(registry.attachSession("reused-Sub", second, "/tmp/reused-Sub-next.jsonl", parked)).toBe(true);
+		expect(registry.get("reused-Sub")).toMatchObject({ session: second, sessionFile: "/tmp/reused-Sub-next.jsonl" });
+	});
+
 	it("global() rebinds to the current registry after a lone AgentRegistry reset so release still emits aborted (#11432)", async () => {
 		const staleManager = lifecycle;
 		AgentRegistry.resetGlobalForTests();

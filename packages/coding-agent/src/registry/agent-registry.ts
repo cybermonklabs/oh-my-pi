@@ -209,7 +209,9 @@ export interface AgentRegistryApi {
 	 * reservation of `id` and no agent holds it, reserve it and return a new token; a parked agent without a session
 	 * lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs while it holds the
 	 * reservation, can tell a dead one it reclaims from one that is revivable (a refusal there releases the
-	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`.
+	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`. A
+	 * top-level startup that revives a parked ref holds a reservation of its id too, until it attaches its session or
+	 * fails, so no other revive or launch of the id starts meanwhile.
 	 */
 	reserveLaunch(id: string, token?: string): string | undefined;
 	/** Release the launch reservation of `id` when `token` holds it. */
@@ -225,12 +227,17 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a roster heartbeat for `id` when it still matches `expected`. */
 	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void;
-	/** Attach a live session to `id` when it still matches `expected`. */
+	/**
+	 * Attach a live session to `id` when it still matches `expected`. With `requireDetached`, only while the ref holds
+	 * no session: a startup attaching the session it built must not replace the one another startup that reused the
+	 * same parked ref attached first.
+	 */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
+		requireDetached?: boolean,
 	): boolean;
 	/** Detach the live session of `id` when it still matches `expected`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
@@ -543,12 +550,14 @@ export class AgentRegistry implements AgentRegistryApi {
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
+		requireDetached?: boolean,
 	): boolean {
 		const ref = this.#refs.get(id);
 		// Never attach a late-created session to a hard-killed tombstone. This
 		// closes the race between a parked reviver claiming the ref and finishing
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		if (requireDetached && ref.session) return false;
 		ref.session = session;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {

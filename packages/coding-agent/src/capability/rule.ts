@@ -8,6 +8,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { LinearRegExp } from "@oh-my-pi/pi-utils/regex";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
+import { HeldValue } from "../utils/held-value";
 
 const CONDITION_GLOB_SCOPE_TOOLS = ["edit", "write"] as const;
 
@@ -392,15 +393,8 @@ function translateRuleCondition(pattern: string): LinearRegExp {
 	return optimizeRuleCondition(new LinearRegExp(pattern));
 }
 
-let activeRules: readonly Rule[] = [];
-/** Who published {@link activeRules}: a session's token, or undefined when no session named itself. */
-let activeRulesPublisher: object | undefined;
-/**
- * Rises by one at each publisher change to {@link activeRules}, and falls only when a session's hand-back restores the
- * generation its publish displaced ({@link restoreActiveRules}). A hand-back runs only while this still equals the
- * generation the session's own {@link setActiveRules} returned, so only the latest publish is ever undone.
- */
-let activeRulesGeneration = 0;
+/** The rules callers that name no session read; see {@link HeldValue} for who holds them. */
+const activeRules = new HeldValue<readonly Rule[]>([]);
 
 /** Observers of {@link setActiveRules} ({@link onActiveRulesChange}). */
 const activeRulesListeners = new Set<() => void>();
@@ -436,46 +430,25 @@ function notifyActiveRulesListeners(): void {
  * Read by internal URL protocol handlers (rule://).
  */
 export function getActiveRules(): readonly Rule[] {
-	return activeRules;
-}
-
-/** Who published the active rule snapshot ({@link setActiveRules}); undefined when the publisher named none. */
-export function getActiveRulesPublisher(): object | undefined {
-	return activeRulesPublisher;
-}
-
-/** The generation of the active rule snapshot ({@link setActiveRules}). */
-export function getActiveRulesGeneration(): number {
-	return activeRulesGeneration;
+	return activeRules.value;
 }
 
 /**
- * Replace the active rule snapshot. `publisher` identifies the session that publishes it, if any; a change of
- * publisher advances the generation. Returns the generation this publish was assigned, captured before observers run,
- * so an observer that publishes from inside the notify below cannot be mistaken for this publish by the caller.
+ * Replace the active rule snapshot. A top-level session names itself as `publisher` and holds the snapshot until it
+ * calls {@link releaseActiveRules}; a write without a publisher is the process's own.
  */
-export function setActiveRules(value: readonly Rule[], publisher?: object): number {
-	if (publisher !== activeRulesPublisher) activeRulesGeneration++;
-	activeRules = value;
-	activeRulesPublisher = publisher;
-	const generation = activeRulesGeneration;
-	notifyActiveRulesListeners();
-	return generation;
+export function setActiveRules(value: readonly Rule[], publisher?: object): void {
+	if (activeRules.publish(value, publisher)) notifyActiveRulesListeners();
 }
 
-/** Restore a rule snapshot a session's hand-back displaced: value, publisher and generation together, then notify. */
-export function restoreActiveRules(value: readonly Rule[], publisher: object | undefined, generation: number): void {
-	activeRules = value;
-	activeRulesPublisher = publisher;
-	activeRulesGeneration = generation;
-	notifyActiveRulesListeners();
+/** End `publisher`'s hold on the active rule snapshot, handing it back if `publisher`'s rules are published. */
+export function releaseActiveRules(publisher: object): void {
+	if (activeRules.release(publisher)) notifyActiveRulesListeners();
 }
 
 /** Reset the active rule snapshot. Test-only. */
 export function resetActiveRulesForTests(): void {
-	activeRules = [];
-	activeRulesPublisher = undefined;
-	activeRulesGeneration = 0;
+	activeRules.resetForTests([]);
 	notifyActiveRulesListeners();
 }
 

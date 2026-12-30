@@ -258,7 +258,7 @@ setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()
 ```
 
 A session created with `bindProcessState: false`, a nonempty `parentTaskPrefix` or a nonzero `taskDepth` installs only its session-local snapshot, never the process-global one.
-When the session ends, or its startup fails after this install, it puts back each snapshot it replaced, but only while that snapshot's generation (a counter that rises at each change of publisher) is still the one assigned to its own install. A hand-back never overwrites a publish another session made later.
+Each session that installs the process-global snapshot holds it until the session ends or its startup fails; the newest install, or reinstall on a rebuild, is the one `rule://` reads. When the session whose install is read lets go, the snapshot goes back to the newer of two: the newest install of a session still holding it, and the last value written without a session. A session that lets go of an older install changes nothing. A top-level session that names the agent ref it expects (`expectedAgentRef`) installs the snapshot only once it holds its agent id, after its built-in tools and MCP setup and before its custom tools and extensions load, so a startup refused its id installs nothing. A revive of a parked ref holds the id's launch reservation from then until it attaches its session, so a second revive of the same ref is refused before it installs anything. A startup whose id a synchronous observer of the install takes back fails before its custom tools and extensions load.
 
 Implications:
 

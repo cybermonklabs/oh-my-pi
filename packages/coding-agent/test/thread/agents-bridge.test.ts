@@ -196,6 +196,29 @@ describe("agent bridging across subagent workers", () => {
 		expect(await probe.manages()).toBe(true);
 	});
 
+	it("refuses a worker startup's attach to a parked ref another startup attached first", async () => {
+		// The startup attach passes `requireDetached`, and main's registry answers for the worker, so the flag must cross
+		// the worker boundary for the later of two revives of one parked ref to be refused.
+		const { probe } = await startWorker();
+		const parked = AgentRegistry.global().register({
+			id: "Parked",
+			displayName: "Parked",
+			kind: "sub",
+			status: "parked",
+			session: null,
+		});
+		await probe.open("First", {});
+		await probe.open("Second", {});
+		const first = liveRef("First").session;
+		expect(first).not.toBeNull();
+		expect(await probe.attachTo("First", "Parked", true)).toBe(true);
+		expect(await probe.attachTo("Second", "Parked", true)).toBe(false);
+		expect(parked.session).toBe(first);
+		// Without the flag an attach still replaces the session, as a caller that moves a ref to a new session needs.
+		expect(await probe.attachTo("Second", "Parked")).toBe(true);
+		expect(parked.session).toBe(liveRef("Second").session);
+	}, 60_000);
+
 	it("keeps late worker activity out of a same-id replacement's peer roster entry", async () => {
 		const { probe } = await startWorker();
 		const registry = AgentRegistry.global();

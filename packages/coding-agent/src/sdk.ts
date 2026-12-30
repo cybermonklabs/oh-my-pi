@@ -73,12 +73,9 @@ import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/con
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
-	getActiveRules,
-	getActiveRulesGeneration,
-	getActiveRulesPublisher,
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
-	restoreActiveRules,
+	releaseActiveRules,
 	ruleCapability,
 	setActiveRules,
 	SUB_AGENT_RULE_NAME,
@@ -184,15 +181,12 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
-	getActiveSkills,
-	getActiveSkillsGeneration,
-	getActiveSkillsPublisher,
 	type LoadSkillsOptions,
 	loadSkillPath,
 	loadSkills as loadSkillsInternal,
+	releaseActiveSkills,
 	type Skill,
 	type SkillWarning,
-	restoreActiveSkills,
 	setActiveSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
@@ -2931,42 +2925,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
-	/** This session's identity as the publisher of the process-wide skill and rule lists. */
+	/** This session's hold on the process-wide skill and rule lists it publishes. */
 	const listsPublisher = {};
-	/** The lists, with their publishers, that this session replaced when it published its own; undefined once handed back. */
-	let replacedLists:
-		| {
-				skills: {
-					value: readonly Skill[];
-					publisher: object | undefined;
-					generationBefore: number;
-					generationAfter: number;
-				};
-				rules: {
-					value: readonly Rule[];
-					publisher: object | undefined;
-					generationBefore: number;
-					generationAfter: number;
-				};
-		  }
-		| undefined;
 	/**
-	 * Puts back each list this session replaced, with its publisher, only while the generation assigned to this
-	 * session's first publish of that list is still current, so a hand-back never overwrites a publish another session
-	 * made later. Runs once: when the session ends, or its startup fails after it published its lists.
+	 * Ends this session's hold on the process-wide skill and rule lists: a list this session's publish is the newest of
+	 * goes back to the newest remaining hold, and a list published since stays. Runs when the session ends, or its
+	 * startup fails; a later publish from this session is ignored.
 	 */
 	const handBackLists = (): void => {
-		if (!replacedLists) return;
-		const { skills, rules } = replacedLists;
-		replacedLists = undefined;
-		// Only an exact undo: a list goes back only while its latest publish is still the session's own (the generation
-		// it was assigned is still current), so a hand-back never overwrites a publish another session made later.
-		if (getActiveSkillsGeneration() === skills.generationAfter) {
-			restoreActiveSkills(skills.value, skills.publisher, skills.generationBefore);
-		}
-		if (getActiveRulesGeneration() === rules.generationAfter) {
-			restoreActiveRules(rules.value, rules.publisher, rules.generationBefore);
-		}
+		releaseActiveSkills(listsPublisher);
+		releaseActiveRules(listsPublisher);
 	};
 	// Startup cleanup shares this count with the dispose wrapper: it must not hand lists back while another call is
 	// still running the session's shutdown hooks.
@@ -3058,6 +3026,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const resolvedAgentDisplayName = options.agentDisplayName ?? agentKind;
 	let registeredAgentRef: AgentRef | undefined;
 	/**
+	 * The launch reservation of this startup's agent id that it holds while it revives a parked ref and publishes
+	 * before it attaches (see `registerAgentId`); released once its session attaches or its startup fails.
+	 */
+	let reviveClaim: string | undefined;
+	const releaseReviveClaim = (): void => {
+		if (reviveClaim === undefined) return;
+		agentRegistry.releaseLaunch(resolvedAgentId, reviveClaim);
+		reviveClaim = undefined;
+	};
+	/**
 	 * Forget the agent ref on teardown — unless it is a retained terminal ref.
 	 * Parking disposes the session but keeps the ref addressable (history://,
 	 * revive); a hard kill leaves it as a terminal `aborted` tombstone. Both are
@@ -3074,6 +3052,88 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (AgentLifecycleManager.global().isParking(resolvedAgentId, ref)) return;
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
+	/**
+	 * Try this startup's agent id. When a fresh spawn finds the id registered since the check at the start, returns
+	 * the registration to try again once {@link freeAgentIdForSpawn} has reclaimed the id. The caller runs that wait
+	 * itself and ends with {@link confirmRegistration}, so nothing yields between a registration and its next step.
+	 */
+	const registerAgentId = (): (() => void) | undefined => {
+		// Pre-register in the global agent registry BEFORE building the system prompt,
+		// so that subagents launched in the same parallel batch can see each other in
+		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
+		// The session reference is attached after construction below.
+		const registrationInput = {
+			id: resolvedAgentId,
+			displayName: resolvedAgentDisplayName,
+			kind: agentKind,
+			parentId: options.parentAgentId,
+			parentSessionKey: options.parentSessionKey,
+			ownerKey: options.ownerKey,
+			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
+			session: null,
+			sessionFile: sessionManager.getSessionFile() ?? null,
+			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
+			sessionStorage: sessionManager.getSessionFile()
+				? customSessionStorage(sessionManager.getStorage())
+				: undefined,
+			status: "running" as const,
+		};
+		if (options.expectedAgentRef === undefined) {
+			registeredAgentRef = agentRegistry.register(registrationInput);
+		} else if (registersEarly && options.expectedAgentRef !== null) {
+			// Two revives of one parked ref both find it detached here, and this startup publishes process-wide values
+			// before it attaches its session. It first takes the id's launch reservation, which also refuses fresh
+			// launches of the id: a later revive is refused here, not after its values are published.
+			reviveClaim = agentRegistry.reserveLaunch(resolvedAgentId);
+			registeredAgentRef =
+				reviveClaim === undefined
+					? undefined
+					: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
+		} else {
+			registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
+		}
+		if (registeredAgentRef || options.expectedAgentRef !== null) return undefined;
+		// A fresh spawn collided with an id registered since the check at the
+		// start. If a provably-dead parked corpse holds it, reclaim it so this new
+		// generation can take the id instead of failing forever at construction
+		// (#8490).
+		return () => {
+			registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
+		};
+	};
+	/** Fail a startup whose agent id was taken back since its registration. */
+	const assertHoldsAgentId = (): void => {
+		if (agentRegistry.get(resolvedAgentId) !== registeredAgentRef) {
+			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
+		}
+	};
+	/**
+	 * Fail a startup refused its agent id. `onRegistered` runs in the same synchronous step as the registration, and
+	 * only while this startup still holds the id; a startup that loses the id while `onRegistered` notifies observers
+	 * fails before any later step.
+	 */
+	const confirmRegistration = (onRegistered?: () => void): void => {
+		if (!registeredAgentRef) {
+			throw new AgentIdOwnedError(resolvedAgentId);
+		}
+		// A reused parked ref remains parked until the new AgentSession is fully
+		// constructed and attached. Startup failure therefore leaves it revivable.
+		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
+		if (!onRegistered) return;
+		// Nothing since the registration yielded, but a synchronous `registered` listener may have taken the id back.
+		assertHoldsAgentId();
+		onRegistered();
+		// A synchronous observer of what `onRegistered` published (a rules observer) may have taken it back too. The
+		// startup-failure cleanup then hands the publication back before any custom tool or extension code runs.
+		assertHoldsAgentId();
+	};
+	// A top-level startup that names the ref it expects (`expectedAgentRef`: null for a fresh spawn, or the parked ref
+	// it revives) can be refused its id. It takes the id after its builtin tools and MCP setup, before any custom tool
+	// or extension code runs, and publishes its skill and rule lists in that step: a startup refused its id at
+	// registration publishes neither list, and one that gets its id publishes before its custom tools and extensions
+	// load. A startup that names none replaces whatever holds the id and is never refused: it publishes before its
+	// tools are built and registers before its system prompt is built.
+	const registersEarly = bindsProcessState && options.expectedAgentRef !== undefined;
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
 	try {
@@ -3432,26 +3492,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
-		if (bindsProcessState) {
-			// Put back when the session ends or its startup fails (`handBackLists`), but only as an exact undo.
-			const prevSkills = { value: getActiveSkills(), publisher: getActiveSkillsPublisher() };
-			const prevRules = { value: getActiveRules(), publisher: getActiveRulesPublisher() };
-			const skillsGenerationBefore = getActiveSkillsGeneration();
-			const rulesGenerationBefore = getActiveRulesGeneration();
-			const skillsGenerationAfter = setActiveSkills(skills, listsPublisher);
+		/** Publish this session's skill and rule lists to callers that name no session; see `registersEarly`. */
+		const publishLists = (): void => {
+			setActiveSkills(skills, listsPublisher);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			const rulesGenerationAfter = setActiveRules(
-				[...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
-				listsPublisher,
-			);
-			replacedLists = {
-				skills: { ...prevSkills, generationBefore: skillsGenerationBefore, generationAfter: skillsGenerationAfter },
-				rules: { ...prevRules, generationBefore: rulesGenerationBefore, generationAfter: rulesGenerationAfter },
-			};
-		}
+			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()], listsPublisher);
+		};
+		if (bindsProcessState && !registersEarly) publishLists();
 		if (!options.parentTaskPrefix && asyncJobManager && !AsyncJobManager.instance()) {
 			AsyncJobManager.setInstance(asyncJobManager);
 		}
@@ -3645,6 +3695,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the singleton to the same value is a no-op — keep the gate explicit
 		// to mirror the AsyncJobManager ownership rule.
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+
+		// A startup that registers early (see `registersEarly`) takes its agent id here and publishes its lists in the
+		// same step: after its builtin tools and MCP setup, and before any of its custom tool or extension code runs,
+		// so that code reads this session's lists.
+		if (registersEarly) {
+			const registerFreed = registerAgentId();
+			if (registerFreed && (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) registerFreed();
+			confirmRegistration(publishLists);
+		}
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		let customToolPaths: ToolPathWithSource[] = [];
@@ -5433,45 +5492,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
 
-		// Pre-register in the global agent registry BEFORE building the system prompt,
-		// so that subagents launched in the same parallel batch can see each other in
-		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
-		// The session reference is attached after construction below.
-		const registrationInput = {
-			id: resolvedAgentId,
-			displayName: resolvedAgentDisplayName,
-			kind: agentKind,
-			parentId: options.parentAgentId,
-			parentSessionKey: options.parentSessionKey,
-			ownerKey: options.ownerKey,
-			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
-			session: null,
-			sessionFile: sessionManager.getSessionFile() ?? null,
-			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
-			sessionStorage: sessionManager.getSessionFile()
-				? customSessionStorage(sessionManager.getStorage())
-				: undefined,
-			status: "running" as const,
-		};
-		registeredAgentRef =
-			options.expectedAgentRef === undefined
-				? agentRegistry.register(registrationInput)
-				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
-		if (!registeredAgentRef && options.expectedAgentRef === null) {
-			// A fresh spawn collided with an id registered since the check at the
-			// start. If a provably-dead parked corpse holds it, reclaim it so this new
-			// generation can take the id instead of failing forever at construction
-			// (#8490).
-			if (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId)) {
-				registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
-			}
+		// Every other startup takes its agent id here, before its system prompt is built.
+		if (!registersEarly) {
+			const registerFreed = registerAgentId();
+			if (registerFreed && (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) registerFreed();
+			confirmRegistration();
 		}
-		if (!registeredAgentRef) {
-			throw new AgentIdOwnedError(resolvedAgentId);
-		}
-		// A reused parked ref remains parked until the new AgentSession is fully
-		// constructed and attached. Startup failure therefore leaves it revivable.
-		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
 		// With `eval` selected, MCP tools of every server (`mcp.evalNamespaces`, exclusive) or of
 		// servers above `mcp.namespaceThreshold` present as eval namespace methods (same rule as
@@ -7202,6 +7228,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Attach the live session to the pre-registered ref so peers can route IRC
 		// messages here. Refresh sessionFile in case it was unavailable at pre-register
 		// time. The dispose wrapper below unregisters on teardown (unless parked).
+		// Two startups can reuse one parked ref, so the attach requires it to hold no
+		// session yet: the later one must not replace the session the earlier attached.
 		if (
 			!registeredAgentRef ||
 			!agentRegistry.attachSession(
@@ -7209,12 +7237,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session,
 				sessionManager.getSessionFile() ?? null,
 				registeredAgentRef,
+				true,
 			) ||
 			!agentRegistry.setStatus(resolvedAgentId, "running", registeredAgentRef)
 		) {
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		releaseReviveClaim();
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and
@@ -7227,14 +7257,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		{
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
-			// The hand-back belongs to the one dispose call that starts the shared teardown (`originalDispose`): it
-			// runs once that teardown settles, so the session's `session_shutdown` hooks resolve its own lists even
-			// while an overlapping call fails. A call that fails before any teardown started hands back only when no
-			// other call is still on its way to one; calls in flight are counted for that.
+			// The lists go back once the last of the overlapping dispose calls settles, and only after one of them started
+			// the shared teardown (`originalDispose`) or the session is marked disposed: the session's `session_shutdown`
+			// hooks, and those of adopted subagents another call is still tearing down, resolve the session's own lists
+			// even while an overlapping call fails. A disposal refused before any teardown started keeps them.
 			let teardownStarted = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
 				disposeCallsInFlight++;
-				let startsTeardown = false;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -7260,18 +7289,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const lifecycle = AgentLifecycleManager.global();
 						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseOwned(session.instanceKey));
 					}
-					if (!teardownStarted) {
-						teardownStarted = true;
-						startsTeardown = true;
-					}
+					teardownStarted = true;
 					await originalDispose(disposeOptions);
 				} finally {
 					disposeCallsInFlight--;
-					// The call that started the teardown, once it settled; else, with no teardown started or coming, the
-					// last call out once the session is marked disposed. A disposal refused before that keeps the lists.
-					if (startsTeardown || (!teardownStarted && disposeCallsInFlight === 0 && session.isDisposed)) {
-						handBackLists();
-					}
+					if (disposeCallsInFlight === 0 && (teardownStarted || session.isDisposed)) handBackLists();
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:
 					// that fails every request still in flight, and a repeat dispose must not
@@ -7770,6 +7792,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} finally {
 			// A concurrent dispose owns the hand-back while it is still in flight, including its shutdown hooks.
 			if (disposeCallsInFlight === 0) handBackLists();
+			releaseReviveClaim();
 		}
 		throw error;
 	}

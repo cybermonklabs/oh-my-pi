@@ -47,6 +47,7 @@ import {
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	updateActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
@@ -1110,7 +1111,10 @@ export class SessionTools {
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills, this.#listsPublisher);
+			// Where this session holds the process snapshot, its hold takes the new list where it stands: published only
+			// while it is the newest, and handed back to once a newer session ends.
+			if (this.#publishesSkills && this.#listsPublisher) updateActiveSkills(this.#skills, this.#listsPublisher);
+			else if (published) setActiveSkills(this.#skills);
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});

@@ -37,6 +37,7 @@ import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
 import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import type { SkillPromptDetails } from "../session/messages";
 import { expandTilde } from "../tools/path-utils";
+import { HeldValue } from "../utils/held-value";
 
 export { allowsSkillTokens, SKILL_TOKEN_RE };
 
@@ -256,57 +257,38 @@ function resolveCollision(
 	};
 }
 
-let activeSkills: readonly Skill[] = [];
-/** Who published {@link activeSkills}: a session's token, or undefined when no session named itself. */
-let activeSkillsPublisher: object | undefined;
-/**
- * Rises by one at each publisher change to {@link activeSkills}, and falls only when a session's hand-back restores the
- * generation its publish displaced ({@link restoreActiveSkills}). A hand-back runs only while this still equals the
- * generation the session's own {@link setActiveSkills} returned, so only the latest publish is ever undone.
- */
-let activeSkillsGeneration = 0;
+/** The skills callers that name no session read; see {@link HeldValue} for who holds them. */
+const activeSkills = new HeldValue<readonly Skill[]>([]);
 
 /**
  * Process-global snapshot of skills the active session loaded.
  * Read by internal URL protocol handlers (skill://).
  */
 export function getActiveSkills(): readonly Skill[] {
-	return activeSkills;
-}
-
-/** Who published the active skill snapshot ({@link setActiveSkills}); undefined when the publisher named none. */
-export function getActiveSkillsPublisher(): object | undefined {
-	return activeSkillsPublisher;
-}
-
-/** The generation of the active skill snapshot ({@link setActiveSkills}). */
-export function getActiveSkillsGeneration(): number {
-	return activeSkillsGeneration;
+	return activeSkills.value;
 }
 
 /**
- * Replace the active skill snapshot. `publisher` identifies the session that publishes it, if any; a change of
- * publisher advances the generation. Returns the generation this publish was assigned.
+ * Replace the active skill snapshot. A top-level session names itself as `publisher` and holds the snapshot until it
+ * calls {@link releaseActiveSkills}; a write without a publisher is the process's own.
  */
-export function setActiveSkills(value: readonly Skill[], publisher?: object): number {
-	if (publisher !== activeSkillsPublisher) activeSkillsGeneration++;
-	activeSkills = value;
-	activeSkillsPublisher = publisher;
-	return activeSkillsGeneration;
+export function setActiveSkills(value: readonly Skill[], publisher?: object): void {
+	activeSkills.publish(value, publisher);
 }
 
-/** Restore a skill snapshot a session's hand-back displaced: value, publisher and generation together. */
-export function restoreActiveSkills(value: readonly Skill[], publisher: object | undefined, generation: number): void {
-	activeSkills = value;
-	activeSkillsPublisher = publisher;
-	activeSkillsGeneration = generation;
+/** Replace the skills `publisher` holds without making its hold the newest (see {@link HeldValue.update}). */
+export function updateActiveSkills(value: readonly Skill[], publisher: object): void {
+	activeSkills.update(value, publisher);
+}
+
+/** End `publisher`'s hold on the active skill snapshot, handing it back if `publisher`'s skills are published. */
+export function releaseActiveSkills(publisher: object): void {
+	activeSkills.release(publisher);
 }
 
 /** Reset the active skill snapshot. Test-only. */
 export function resetActiveSkillsForTests(): void {
-	activeSkills = [];
-	activeSkillsPublisher = undefined;
-	activeSkillsGeneration = 0;
+	activeSkills.resetForTests([]);
 }
 
 /**

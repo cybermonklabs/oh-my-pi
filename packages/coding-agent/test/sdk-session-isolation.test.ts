@@ -192,14 +192,23 @@ describe("createAgentSession session storage isolation", () => {
 		{
 			failure: "is refused its agent id",
 			error: "already owned by another session generation",
-			// Only subagents pass `expectedAgentRef` in shipped code. Here the registration refuses the id that an
-			// inline extension takes during startup, so every startup step before the registration has run.
+			// Only subagents pass `expectedAgentRef` in shipped code. Here another agent takes the id while the startup
+			// waits for its settings, after its check that the id is free, so the registration refuses it.
 			extra: (): Partial<CreateAgentSessionOptions> => {
 				const registry = new AgentRegistry();
-				const takeMain = () => {
-					registry.register({ id: "Main", displayName: "main", kind: "main", session: null, status: "idle" });
+				const settingsAfterMainIsTaken = {
+					// oxlint-disable-next-line unicorn/no-thenable -- the startup awaits these settings; `then` runs once it does.
+					then(resolve: (value: Settings) => void) {
+						registry.register({ id: "Main", displayName: "main", kind: "main", session: null, status: "idle" });
+						resolve(Settings.isolated());
+					},
+				} as unknown as Promise<Settings>;
+				return {
+					agentRegistry: registry,
+					expectedAgentRef: null,
+					settings: undefined,
+					settingsManager: settingsAfterMainIsTaken,
 				};
-				return { agentRegistry: registry, expectedAgentRef: null, extensions: [takeMain] };
 			},
 		},
 	])("keeps the live skill:// and rule:// lists when a top-level startup $failure", async ({ error, extra }) => {
