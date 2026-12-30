@@ -966,6 +966,45 @@ describe("input that a cut turn leaves to the model", () => {
 		},
 	);
 
+	it.each([false, true])(
+		"is not sent when an explicit abort stops a run that its own listener started (compacts: %p)",
+		async compact => {
+			await using rig = await Rig.open("fails");
+			const { session } = rig;
+			const armed = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			let running: Promise<void> | undefined;
+			const capture = session.runAutolearnCapture(async signal => {
+				// The agent is idle as the abort starts; this listener of the abort starts the run that it then stops.
+				signal.addEventListener(
+					"abort",
+					() => {
+						running = session.agent.prompt("SECOND");
+						released.resolve();
+					},
+					{ once: true },
+				);
+				armed.resolve();
+				await released.promise;
+			});
+			await armed.promise;
+			expect(session.agent.state.isStreaming).toBe(false);
+			const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+			expect(session.agent.state.isStreaming).toBe(true);
+			expect(rig.requests).toEqual([]);
+			const compacting = compact
+				? session.compact().then(
+						() => "done",
+						(error: Error) => error.name,
+					)
+				: undefined;
+			await Promise.all([stopping, running, capture]);
+			expect(await compacting).toBe(compact ? ENDS.fails : undefined);
+			await session.waitForIdle();
+			expect(rig.requests).toEqual([]);
+		},
+	);
+
 	it.each(["the queue goes on", "the steer is withdrawn", "the client starts every turn"] as const)(
 		"is answered when a compaction starts as the agent cancels a queued delivery (%s)",
 		async mode => {
