@@ -1627,7 +1627,7 @@ describe.skipIf(!process.env.OMP_TEST_REDIS_URL)("RedisSessionStorage on a Redis
 		client.send("HGET", [`${prefix}${hash}`, field]);
 
 	beforeEach(() => {
-		const keys = `omp-test:${process.pid}:${Date.now().toString(36)}:`;
+		const keys = `omp-test:${process.pid}:${Date.now().toString(36)}:${crypto.randomUUID()}:`;
 		prefix = keys;
 		cleanup = new AsyncDisposableStack();
 		// Registered first, so it runs after the case's clients close, on a client of its own.

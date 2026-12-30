@@ -14,11 +14,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir, toError } from "@oh-my-pi/pi-utils";
+import { fixtureName } from "./sql-session-lease-fixture";
 
 const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e41";
 const FILE = `/sessions/p/2026-11-21T08-00-00-000Z_${ID}.jsonl`;
 const BLOB_FAILED = "Storing a session blob in the session database failed; the next write naming it tries again";
-let sequence = 0;
 
 /** `SqlBlobTier.land`, which `SessionBlobTier` does not name: land the queued blobs among `hashes`, or reject. */
 interface BlobLanding {
@@ -60,7 +60,7 @@ function freshStore(
 	adapter: "postgres" | "mysql",
 	url: string,
 ): { storage: SqlSessionStorage; drop: () => Promise<void> } {
-	const table = `omp_fu_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
+	const table = fixtureName("omp_fu");
 	const client = new SQL(url, { max: 2 });
 	const storage = SqlSessionStorage.createOnFirstUse(
 		{ client, table, leaseTable: `${table}_leases`, claims: true },

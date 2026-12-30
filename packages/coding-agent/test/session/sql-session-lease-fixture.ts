@@ -102,7 +102,7 @@ const MAX_FIXTURE_NAME = 63 - "_leases_holder".length;
  * containers) can hold one pid in one millisecond, and each would then drop the tables the other made under
  * the same name: the random part keeps their names apart.
  */
-function fixtureName(prefix: string): string {
+export function fixtureName(prefix: string): string {
 	const name = `${prefix}_${process.pid}_${Date.now().toString(36)}_${sequence++}_${randomBytes(6).toString("hex")}`;
 	if (name.length > MAX_FIXTURE_NAME) {
 		throw new Error(`fixture name ${name} is longer than ${MAX_FIXTURE_NAME} characters`);

@@ -30,14 +30,12 @@ import {
 	readStoredParts,
 	readStoredSession,
 } from "../helpers/sql-session-storage";
-import { POSTGRES_TRANSACTION_POOLER } from "./sql-session-lease-fixture";
+import { fixtureName, POSTGRES_TRANSACTION_POOLER } from "./sql-session-lease-fixture";
 
 const url = process.env.OMP_TEST_SQL_POSTGRES_URL;
 
 /** The session table's columns, by name, as `create()` leaves them. */
 const SESSION_COLUMNS = ["byte_len", "content", "mtime_ms", "path", "title", "title_source", "title_updated_at"];
-
-let tableSeq = 0;
 
 /** One test's database: its table names and its two clients. */
 interface Db {
@@ -72,7 +70,7 @@ afterEach(async () => {
 
 /** One test's database; `connection` sets start parameters on the store's connection. */
 async function connect(connection?: Record<string, string>): Promise<Db> {
-	const table = `omp_rw_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	const table = fixtureName("omp_rw");
 	const db: Db = {
 		client: new SQL(url!, { max: 1, idleTimeout: 0, connection }),
 		other: new SQL(url!),
@@ -492,7 +490,7 @@ function failure(reason: unknown): { errno: string | undefined; message: string 
 describe.skipIf(!url)("SqlSessionStorage starting beside other stores on PostgreSQL", () => {
 	it("starts six stores at once on tables that do not exist yet", async () => {
 		for (let round = 0; round < 5; round++) {
-			const table = `omp_rw_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+			const table = fixtureName("omp_rw");
 			const other = new SQL(url!);
 			const clients = Array.from({ length: 6 }, () => new SQL(url!, { max: 1, idleTimeout: 0 }));
 			try {

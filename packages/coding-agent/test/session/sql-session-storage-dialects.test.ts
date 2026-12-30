@@ -32,7 +32,7 @@ import {
 	readStoredParts,
 	readStoredSession,
 } from "../helpers/sql-session-storage";
-import { POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
+import { fixtureName, POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -107,11 +107,9 @@ function refsSchema(adapter: SqlSessionStorageAdapter, table: string): string[] 
 	];
 }
 
-let tableSeq = 0;
-
 /** One test's database: a fresh table name, its clients, and the cleanup that drops both tables. */
 class Db implements AsyncDisposable {
-	readonly table = `omp_test_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_test");
 	readonly client: SqlClient;
 	readonly #clients: SqlClient[] = [];
 
