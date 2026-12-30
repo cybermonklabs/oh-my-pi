@@ -3,7 +3,6 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
-	ProviderContextRequest,
 	StreamFn,
 	ThinkingLevel,
 	ToolCallContext,
@@ -40,25 +39,12 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-<<<<<<< HEAD
-import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
+import type { ExtensionPathEntry, ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { MCPLoadResult, MCPManagerApi } from "../mcp";
-||||||| 571236a1085b
-import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
-import type { MCPLoadResult } from "../mcp";
-=======
-import type { ExtensionPathEntry, ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
-import type { MCPLoadResult } from "../mcp";
-import type { AgentSession } from "./agent-session";
->>>>>>> 899836acd5f0
 import type { CacheWarmer } from "./cache-warmer";
-<<<<<<< HEAD
 import type { SentImages } from "./sent-images";
-||||||| 571236a1085b
-=======
 import type { DateCwdReminderInjector } from "./date-cwd-reminder";
->>>>>>> 899836acd5f0
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -75,16 +61,10 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-<<<<<<< HEAD
 import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { ModelInstruction } from "./model-instructions";
-||||||| 571236a1085b
-import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
-=======
-import type { LivePromptBuild, ModelFallbackOf } from "./session-entries";
-import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
->>>>>>> 899836acd5f0
+import type { ModelFallbackOf } from "./session-entries";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { ProcessSnapshotHold } from "./process-snapshots";
@@ -294,11 +274,6 @@ export interface InitialRetryFallbackState {
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
-<<<<<<< HEAD
-	/** Prevent automatic restoration of an explicitly pinned fallback. */
-||||||| 571236a1085b
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
-=======
 	/**
 	 * Picks the primary's level once restoration finds it, for a primary that
 	 * was not in the catalog at startup: session creation's own precedence for
@@ -308,8 +283,7 @@ export interface InitialRetryFallbackState {
 	 * Replaces `originalThinkingLevel` when set.
 	 */
 	resolveOriginalThinkingLevel?: (primary: Model) => ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
->>>>>>> 899836acd5f0
+	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
 	/** Only for usage fallbacks: earliest reported reset in epoch ms, shown to the user, or null when none was reported. */
 	usageResetAt?: number | null;
@@ -423,13 +397,7 @@ export interface AgentSessionConfig {
 	/** Tool bridge context used by user-initiated Python cells to project enabled eval preludes. */
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
-<<<<<<< HEAD
-	skills?: Skill[];
-	/**
-	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
-	 * state, which never publishes it. Default: true.
-	 */
-	publishesSkills?: boolean;
+	skills?: readonly Skill[];
 	/**
 	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
 	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
@@ -441,11 +409,6 @@ export interface AgentSessionConfig {
 		/** Takes over what applies here; returns the skills to use from now on, if those were handed down. */
 		adopt(parent: InheritedContext): Skill[] | undefined;
 	};
-||||||| 571236a1085b
-	skills?: Skill[];
-=======
-	skills?: readonly Skill[];
->>>>>>> 899836acd5f0
 	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
 	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
@@ -527,20 +490,9 @@ export interface AgentSessionConfig {
 	/** Persistent controls: projected onto main turns by `prepareConversationRequest`, replayed by side turns and native compaction. */
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
-<<<<<<< HEAD
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 	/** What the main loop's {@link transformProviderContext} did with images; its evictions are saved with each reply. */
 	sentImages?: SentImages;
-||||||| 571236a1085b
-	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
-=======
-	transformProviderContext?: (
-		context: Context,
-		model: Model,
-		signal?: AbortSignal,
-		request?: ProviderContextRequest,
-	) => Context | Promise<Context>;
->>>>>>> 899836acd5f0
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
 	 * conversation, so it gets its own transform state (the date/cwd reminder, sent images).
@@ -550,7 +502,6 @@ export interface AgentSessionConfig {
 		context: Context,
 		model: Model,
 		signal?: AbortSignal,
-		request?: ProviderContextRequest,
 	) => Context | Promise<Context>;
 	/**
 	 * Descriptions of input images for text-only models, shared with {@link transformProviderContext}. Summaries
@@ -595,30 +546,6 @@ export interface AgentSessionConfig {
 	toolCommands?: ToolCommandState;
 	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
 	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
-	/**
-	 * Digest of the prompt inputs the operator gives explicitly, or undefined when they cannot be compared; a
-	 * resumed transcript's stored prompt is sent again only while it is unchanged, or while {@link operatorFrameDigest}
-	 * is.
-	 */
-	operatorPromptDigest?: string;
-	/**
-	 * Digest of the operator's prompt inputs but the appended text (the system prompt, the custom system prompt and
-	 * the template), or undefined when they cannot be compared: a resumed transcript's stored prompt is sent again
-	 * while it is unchanged, the appended text's changed sections told to the model at the request's tail.
-	 */
-	operatorFrameDigest?: string;
-	/**
-	 * The session a `/tan` clone forks while that session withholds a change (`TanCommandController`): the clone's
-	 * fixed system prompt is that session's build, so a prompt the copied transcript stores is restored under that
-	 * session's operator inputs, not the clone's.
-	 */
-	tanParent?: AgentSession;
-	/**
-	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), beside the clone's fixed system
-	 * prompt: the live texts of the instruction sections the clone's notices tell while its base has the bytes of the
-	 * parent's.
-	 */
-	livePromptBuild?: LivePromptBuild;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
@@ -759,19 +686,13 @@ export interface PromptOptions {
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
-<<<<<<< HEAD
 	/**
 	 * What the user typed when the caller already rewrote it (e.g. a builtin `/goal` that returned its
 	 * objective). Queued-message removal and promotion match it (default: `text`).
 	 */
 	typedText?: string;
-||||||| 571236a1085b
-=======
-	/** Original slash invocation when the host rewrote it to the prompt. Queue edits match this text. */
-	typedText?: string;
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
->>>>>>> 899836acd5f0
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -907,14 +828,10 @@ export type PromptFollowUp =
 export interface FollowUpOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-<<<<<<< HEAD
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
-||||||| 571236a1085b
-=======
 	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
->>>>>>> 899836acd5f0
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -929,14 +846,10 @@ export interface FollowUpOptions {
 export interface SteerOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-<<<<<<< HEAD
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
-||||||| 571236a1085b
-=======
 	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
->>>>>>> 899836acd5f0
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -1119,17 +1032,11 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
-<<<<<<< HEAD
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
-||||||| 571236a1085b
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
-=======
 	/** Stable topic identity, independent of transport lineage rotations. Defaults to `conversationKey`. */
 	topicId?: string;
 	/** Notices saved with the topic, replayed only on their original prompt and history base. */
 	notices?: SideConversationNotices;
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
->>>>>>> 899836acd5f0
+	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
 	tools?: false;
 	/**
 	 * Built-in tools the turn may run, for up to `maxRounds` rounds of calls (absent: until the model stops
@@ -1196,19 +1103,13 @@ export type BtwAssistantMessage = AssistantMessage & { btwUsageOrigin?: BtwUsage
 /** A side-turn response that is not appended to session history. */
 export interface EphemeralTurnResult {
 	replyText: string;
-<<<<<<< HEAD
-	assistantMessage: AssistantMessage;
+	assistantMessage: BtwAssistantMessage;
 	/**
 	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
 	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this
 	 * one looked up, not only what it answered.
 	 */
 	messages: Message[];
-||||||| 571236a1085b
-	assistantMessage: AssistantMessage;
-=======
-	assistantMessage: BtwAssistantMessage;
 	/** Save with the topic and pass to its next request, including after reopening the session. */
 	notices?: SideConversationNotices;
->>>>>>> 899836acd5f0
 }

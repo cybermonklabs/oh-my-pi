@@ -75,7 +75,6 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
 }
 
 /**
-<<<<<<< HEAD
  * Query text of the user's own submission in a queued batch about to be delivered: its prompts' text, joined.
  * `""` when the submission carries no text (an image alone); `undefined` when the batch holds no user-authored
  * prompt, so it owes no cold-resume or model-switch compaction pass.
@@ -90,8 +89,9 @@ export function queuedSubmissionQuery(messages: readonly AgentMessage[]): string
 		if (text) texts.push(text);
 	}
 	return submitted ? texts.join("\n\n") : undefined;
-||||||| 571236a1085b
-=======
+}
+
+/**
  * Whether a queued user prompt may be handed back as editable text (editor restore,
  * Alt+Up, RPC removal). Input an extension forwarded with a `tag` (`sendUserInput`) may
  * not: the editor and RPC clients carry only text, so the bridge that matches the
@@ -100,7 +100,6 @@ export function queuedSubmissionQuery(messages: readonly AgentMessage[]): string
  */
 export function isRestorableQueuedMessage(message: AgentMessage): boolean {
 	return isUserAuthoredQueuedMessage(message) && queuedInputTag(message) === undefined;
->>>>>>> 899836acd5f0
 }
 
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */

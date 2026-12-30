@@ -82,12 +82,7 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-<<<<<<< HEAD
-||||||| 571236a1085b
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
-=======
 	/** Runs `task` after the prompt's run; `onSkip` runs instead when a cancellation skips it before it starts. */
->>>>>>> 0937feb22ad2
 	schedulePostPromptTask(
 		task: (signal: AbortSignal) => Promise<void>,
 		options?: { delayMs?: number; onSkip?: () => void },
@@ -441,15 +436,6 @@ export class TtsrCoordinator {
 		this.#resumeResolve();
 		this.#resumeResolve = undefined;
 		this.#resumePromise = undefined;
-	}
-
-	/** Ends the pending interrupt without a retry: clears its flag and pending injections and releases its gate. */
-	#releaseInterrupt(): void {
-		this.#abortPending = false;
-		this.#pendingInjections = [];
-		this.#pendingExcerpts = {};
-		this.#perToolInjections.clear();
-		this.resolveResume();
 	}
 
 	#ensureResumePromise(): void {
@@ -868,28 +854,10 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-<<<<<<< HEAD
 					this.#cancelRetry();
-||||||| 571236a1085b
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
-					this.resolveResume();
-=======
-					this.#releaseInterrupt();
->>>>>>> 0937feb22ad2
 					return;
 				}
-<<<<<<< HEAD
-				this.#abortPending = false;
 				this.#dropLoopToolBuckets();
-||||||| 571236a1085b
-				this.#abortPending = false;
-				this.#perToolInjections.clear();
-=======
-				this.#perToolInjections.clear();
->>>>>>> 0937feb22ad2
 				if (this.#manager?.getSettings().contextMode === "discard") {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
 					// provider 400), the hook context the loop appends right after them, and the empty aborted
@@ -942,7 +910,7 @@ export class TtsrCoordinator {
 						return;
 					}
 					if (signal.aborted || this.#host.promptGeneration() !== generation) {
-						this.#releaseInterrupt();
+						this.#cancelRetry();
 						return;
 					}
 				}
@@ -978,18 +946,11 @@ export class TtsrCoordinator {
 			},
 			{
 				delayMs: 50,
-<<<<<<< HEAD
 				// A skipped retry (the user's abort cancelled it) must not leave the latch for the next abort.
-				onSkip: () => {
-					if (this.#retryToken === retryToken) this.#cancelRetry();
-||||||| 571236a1085b
-			{ delayMs: 50 },
-=======
 				// The task's own checks end the interrupt once it runs; a cancellation before it starts ends it here,
 				// unless a newer interrupt owns the flag and the pending injections by then.
 				onSkip: () => {
-					if (this.#retryToken === retryToken) this.#releaseInterrupt();
->>>>>>> 0937feb22ad2
+					if (this.#retryToken === retryToken) this.#cancelRetry();
 				},
 			},
 		);

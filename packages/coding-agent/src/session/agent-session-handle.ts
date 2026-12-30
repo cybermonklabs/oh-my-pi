@@ -62,8 +62,8 @@ import type { CustomMessage } from "./messages";
 import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-<<<<<<< HEAD
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { ModelFallbackOf, ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 import type { TranscriptViewOptions } from "./transcript-view";
 
 /** What a session hands the subagents below it, as it stands when read. */
@@ -72,12 +72,6 @@ export interface InheritedContext {
 	contextFiles?: Array<{ path: string; content: string }>;
 	skills?: Skill[];
 }
-||||||| 571236a1085b
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
-=======
-import type { ModelFallbackOf, ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
-import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
->>>>>>> 0937feb22ad2
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -225,7 +219,6 @@ export interface AgentSessionHandle {
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/**
-<<<<<<< HEAD
 	 * `/reload` on this session: reload skills and commands, re-render and apply its head. A subagent first
 	 * takes what its spawn handed it from its live parent again.
 	 */
@@ -241,13 +234,6 @@ export interface AgentSessionHandle {
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
-||||||| 571236a1085b
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
-=======
-	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
-	 * waiting and a worker-homed session can release the worker hold for its reply.
->>>>>>> 0937feb22ad2
 	 */
 	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
@@ -377,6 +363,8 @@ export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "ru
 export interface TemporaryModelOptions {
 	ephemeral?: boolean;
 	speed?: ModelSpeed;
+	/** The selector the model stands in for, whose chain served it (`ModelChangeEntry.fallbackOf`). */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
@@ -462,13 +450,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-<<<<<<< HEAD
 		options?: TemporaryModelOptions,
-||||||| 571236a1085b
-		options?: { ephemeral?: boolean },
-=======
-		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
->>>>>>> 0937feb22ad2
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
