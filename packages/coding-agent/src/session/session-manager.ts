@@ -4582,16 +4582,23 @@ export class SessionManager {
 	 * could not take rejects with `SessionClaimRefusedError` once its tries
 	 * are spent (see `SessionAcquireOptions.waitMs`), the claim left unset.
 	 * It moves nothing. A storage without `acquireSessionClaim` answers
-	 * `held`.
+	 * `held`. `onHeld` runs wherever it answers `held`, in the same step that
+	 * holds the claim: work it starts there is work that a close which sees
+	 * the claim held finds to wait for ({@link claimOpenedSession}).
 	 */
 	async #holdClaim(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
+		onHeld?: () => void,
 	): Promise<"held" | "refused" | "superseded"> {
+		const held = (): "held" => {
+			onHeld?.();
+			return "held";
+		};
 		const sessionFile = this.#sessionFile;
-		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return "held";
+		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return held();
 		const sessionId = this.#sessionId;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return "held";
+		if (current?.sessionId === sessionId && current.release) return held();
 		if (current && current.sessionId !== sessionId) current.release?.();
 		this.#sessionClaim = undefined;
 		const closes = this.#closes;
@@ -4614,7 +4621,7 @@ export class SessionManager {
 			return "superseded";
 		}
 		this.#sessionClaim = { sessionId, release: release ?? undefined };
-		return release ? "held" : "refused";
+		return release ? held() : "refused";
 	}
 
 	/**
@@ -4642,13 +4649,21 @@ export class SessionManager {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) return this.#waitForOpenFileClaim(options);
 		let holder: SessionClaimHolder | undefined;
-		const outcome = await this.#holdClaim({
-			waitMs: options.waitMs,
-			onWait: found => {
-				holder = found;
-				options.onWait?.(found);
+		// The claim's check starts in the step that holds the claim, not once this call resumes: a close that began in
+		// between saw the claim held and no check to wait for, resolved, and let the claim go while the check still ran.
+		const started: { check?: Promise<void> } = {};
+		const outcome = await this.#holdClaim(
+			{
+				waitMs: options.waitMs,
+				onWait: found => {
+					holder = found;
+					options.onWait?.(found);
+				},
 			},
-		});
+			() => {
+				started.check = this.#recheckUnderClaim(true);
+			},
+		);
 		if (outcome === "refused") {
 			// A subagent transcript whose parent another process holds follows the parent instead.
 			if (this.#followParentMove()) return;
@@ -4662,7 +4677,7 @@ export class SessionManager {
 			}
 			this.#moveOffSessionFile("open-elsewhere", { holder, why: "another omp process holds its lease" });
 		} else if (outcome === "held") {
-			await this.#recheckUnderClaim(true);
+			await started.check;
 		}
 	}
 
@@ -5117,7 +5132,7 @@ export class SessionManager {
 
 	/** Wait until no run of the claim's check runs ({@link #claimChecks}), one started meanwhile too. Never rejects. */
 	async #claimChecksSettled(): Promise<void> {
-		while (this.#claimChecks.size > 0) await Promise.allSettled([...this.#claimChecks]);
+		while (this.#claimChecks.size > 0) await Promise.allSettled(this.#claimChecks);
 	}
 
 	/**

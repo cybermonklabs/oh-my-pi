@@ -8,8 +8,9 @@
  * lock this process holds, can refuse it. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
  *
- * An explicit claim's check that finds the journal replaced leaves it for a sibling that holds A's entries at once,
- * the one its notice names.
+ * An explicit claim's check starts in the step that holds the claim, so a close that begins the step after the claim
+ * lands still finds the check to wait for. A check that finds the journal replaced leaves it for a sibling that holds
+ * A's entries at once, the one its notice names.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
@@ -207,6 +208,117 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 					} finally {
 						if (!letGone) scan.letGo();
 						if (claim) await settled(claim);
+						await settled(manager.close());
+					}
+				},
+				60_000,
+			);
+		}
+
+		for (const at of ["the step after the claim lands", "once the check runs", "once the check settled"] as const) {
+			// If this regresses, a close that begins the step after an explicit claim lands, before the claim's call
+			// resumes to start the check, finds no check to wait for: it resolves and lets the claim go, and a second
+			// process takes the session while the check still runs.
+			it.skipIf(!url)(
+				`${adapter}: a close ${at} keeps an explicit claim until its check settles`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const file = db.dir.join("sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+					const old = await db.open({ claims: false });
+					const peer = await db.open({ claims: true, lease: STILL });
+					const reader = await db.open({ claims: true, lease: STILL });
+					const a = transcript(ID, "answer seen by A", db.dir.path());
+					const b = transcript(ID, "replacement by B", db.dir.path()).replace('"id":"m1"', '"id":"m2"');
+					await old.writeText(file, a);
+					await old.drain();
+					const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					expect(manager.getLeafId()).toBe("m1");
+					const peerRelease = await peer.acquireSessionClaim!(ID, file);
+					if (!peerRelease) throw new Error("UNKNOWN: the peer did not acquire the claim");
+					await peer.writeText(file, b);
+					await peer.drain();
+					peerRelease();
+					await peer.drain();
+					const scan = holdFirstWholeRead(reader, file);
+					// The store takes the explicit claim at once; the manager hears it only once `land` resolves.
+					const acquire = reader.acquireSessionClaim!.bind(reader);
+					const taken = Promise.withResolvers<(() => void) | null>();
+					const land = Promise.withResolvers<(() => void) | null>();
+					let gated = false;
+					spyOn(reader, "acquireSessionClaim").mockImplementation((sessionId, sessionFile, options) => {
+						if (gated || !options?.writer) return acquire(sessionId, sessionFile, options);
+						gated = true;
+						void acquire(sessionId, sessionFile, options).then(taken.resolve, taken.reject);
+						return land.promise;
+					});
+					const order: string[] = [];
+					void scan.inScan.then(() => order.push("check"));
+					const claim = settled(manager.claimOpenedSession());
+					let release: (() => void) | null | undefined;
+					let letGone = false;
+					try {
+						release = await taken.promise;
+						if (typeof release !== "function") throw new Error("UNKNOWN: the store did not take the claim");
+						// The control that the second process sees the claim the store took.
+						const refusedBeforeClose = !(await secondProcessClaims(db, file));
+						const closing = Promise.withResolvers<string>();
+						const close = () => {
+							order.push("close");
+							void settled(manager.close()).then(closing.resolve);
+						};
+						land.resolve(release);
+						// The step after the manager hears the claim, before its claim's call resumes.
+						if (at === "the step after the claim lands") queueMicrotask(close);
+						await scan.inScan;
+						if (at === "once the check settled") {
+							scan.letGo();
+							letGone = true;
+							await claim;
+						}
+						if (at !== "the step after the claim lands") close();
+						const first = await closing.promise;
+						const holds = manager.holdsTranscript();
+						const takenAtClose = await secondProcessClaims(db, file);
+						scan.letGo();
+						letGone = true;
+						const claimed = await claim;
+						await until(() => !manager.holdsTranscript(), 15_000, { what: "the check to settle" });
+						const secondClose = await settled(manager.close());
+						const takenAfterSettle = await secondProcessClaims(db, file);
+						const settledFirst = at === "once the check settled";
+						const seen = {
+							order,
+							refusedBeforeClose,
+							scanned: scan.held(),
+							first,
+							holds,
+							takenAtClose,
+							claimed,
+							secondClose,
+							takenAfterSettle,
+							notices: notices.map(notice => notice.reason),
+							journal: (await db.row(file))?.content === b ? "untouched" : "changed",
+						};
+						expect(seen, JSON.stringify(seen)).toEqual({
+							// The control that the close came where the row puts it: before the check's read began, or after.
+							order: at === "the step after the claim lands" ? ["close", "check"] : ["check", "close"],
+							refusedBeforeClose: true,
+							scanned: true,
+							first: settledFirst ? "resolved" : "SessionCloseNotDrainedError",
+							holds: !settledFirst,
+							takenAtClose: settledFirst,
+							claimed: "resolved",
+							secondClose: "resolved",
+							takenAfterSettle: true,
+							notices: ["replaced"],
+							journal: "untouched",
+						});
+					} finally {
+						land.resolve(release ?? null);
+						if (!letGone) scan.letGo();
+						await claim;
 						await settled(manager.close());
 					}
 				},
