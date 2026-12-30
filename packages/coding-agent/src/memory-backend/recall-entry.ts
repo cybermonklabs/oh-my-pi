@@ -14,6 +14,9 @@ import type { SessionManager } from "../session/session-manager";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
 
+/** Withdraws a recorded recall whose turn was cancelled before it was sent ({@link withdrawRecall}). */
+export const MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE = "memory_recall_withdrawn";
+
 /**
  * Hidden message reporting what changed in a reused recall's memories. Its details
  * ({@link MemoryRecallChangesDetails}) carry the memories still current, so the
@@ -91,6 +94,23 @@ function isMemoryRecallEntryData(data: unknown): data is MemoryRecallEntryData {
 	);
 }
 
+interface MemoryRecallWithdrawnEntryData {
+	version: 1;
+	/** Id of the {@link MEMORY_RECALL_ENTRY_TYPE} entry withdrawn. */
+	entryId: string;
+}
+
+function isMemoryRecallWithdrawnEntryData(data: unknown): data is MemoryRecallWithdrawnEntryData {
+	return (
+		typeof data === "object" &&
+		data !== null &&
+		"version" in data &&
+		data.version === 1 &&
+		"entryId" in data &&
+		typeof data.entryId === "string"
+	);
+}
+
 function isMemoryRecallChangesDetails(details: unknown): details is MemoryRecallChangesDetails {
 	return (
 		typeof details === "object" &&
@@ -107,7 +127,7 @@ function isMemoryRecallChangesDetails(details: unknown): details is MemoryRecall
  * memories still current per the latest change report delivered after it. Undefined
  * when the branch needs a fresh recall: none was recorded since the last context
  * reset, or no turn followed one (a branch that edits the first prompt asks a
- * different question).
+ * different question). A withdrawn recall is never reused, whatever follows it.
  */
 export function findPersistedRecall(
 	sessionManager: Pick<SessionManager, "getBranch">,
@@ -116,6 +136,7 @@ export function findPersistedRecall(
 	const entries: SessionEntry[] = sessionManager.getBranch();
 	let turnFollowed = false;
 	let reported: RecalledMemory[] | undefined;
+	let withdrawn: Set<string> | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry.type === "reset_boundary") return undefined;
@@ -125,10 +146,13 @@ export function findPersistedRecall(
 			if (reported === undefined && isMemoryRecallChangesDetails(entry.details) && entry.details.scope === scope) {
 				reported = entry.details.memories;
 			}
+		} else if (entry.type === "custom" && entry.customType === MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE) {
+			if (isMemoryRecallWithdrawnEntryData(entry.data)) (withdrawn ??= new Set()).add(entry.data.entryId);
 		} else if (
 			turnFollowed &&
 			entry.type === "custom" &&
 			entry.customType === MEMORY_RECALL_ENTRY_TYPE &&
+			!withdrawn?.has(entry.id) &&
 			isMemoryRecallEntryData(entry.data) &&
 			entry.data.scope === scope
 		) {
@@ -138,17 +162,28 @@ export function findPersistedRecall(
 	return undefined;
 }
 
-/** Records a fresh recall. */
+/** Records a fresh recall; returns its entry id for {@link withdrawRecall}. */
 export function persistRecall(
 	sessionManager: Pick<SessionManager, "appendCustomEntry">,
 	scope: string,
 	recall: PersistedRecall,
-): void {
-	sessionManager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, {
+): string {
+	return sessionManager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, {
 		version: 1,
 		scope,
 		text: recall.text,
 		memories: recall.memories,
 		...(recall.query === undefined ? {} : { query: recall.query }),
 	} satisfies MemoryRecallEntryData);
+}
+
+/**
+ * Withdraws the recall recorded as `entryId`, whose turn was cancelled before it was sent: later
+ * turns may follow it, but it reached no model, so no later turn reuses it.
+ */
+export function withdrawRecall(sessionManager: Pick<SessionManager, "appendCustomEntry">, entryId: string): void {
+	sessionManager.appendCustomEntry(MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE, {
+		version: 1,
+		entryId,
+	} satisfies MemoryRecallWithdrawnEntryData);
 }

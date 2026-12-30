@@ -2,7 +2,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "../utils/render-utils";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
-import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
+import { findPersistedRecall, persistRecall, withdrawRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
@@ -460,6 +460,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
 	#recallGeneration = 0;
+	/** Counts adopted first-turn recalls, so a give-back leaves a recall adopted after it in place. */
+	#recallAdoptions = 0;
 	/** Cached `<mental_models>` block injected into developer instructions. */
 	mentalModelsSnippet?: string;
 	/** When the current bootstrap/boundary load settled; gates the first-turn race. */
@@ -933,38 +935,53 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * Commits a first-turn recall at delivery and gives it back if that turn is cancelled before it
-	 * is sent. A recall it wrote to the transcript stays, but no message follows it, so it is not
-	 * reused: the next turn recalls afresh.
+	 * is sent: the state it replaced returns, and a recall it wrote to the transcript is withdrawn,
+	 * so the next turn recalls afresh.
 	 */
 	#stageRecall(
 		generation: number,
 		context: string,
 		persist: boolean,
 	): Pick<MemoryPromptPreparation, "commit" | "rollback"> {
-		let previousSnippet: string | undefined;
-		let committed = false;
+		let given:
+			| { adoption: number; hadRecalled: boolean; snippet: string | undefined; entryId: string | undefined }
+			| undefined;
 		return {
 			commit: () => {
-				previousSnippet = this.lastRecallSnippet;
-				committed = this.#commitRecall(generation, context, persist);
-				return committed;
+				const hadRecalled = this.hasRecalledForFirstTurn;
+				const snippet = this.lastRecallSnippet;
+				const adopted = this.#commitRecall(generation, context, persist);
+				if (!adopted) return false;
+				given = { adoption: this.#recallAdoptions, hadRecalled, snippet, entryId: adopted.entryId };
+				return true;
 			},
 			rollback: () => {
-				if (!committed || this.#recallGeneration !== generation) return;
-				committed = false;
-				this.hasRecalledForFirstTurn = false;
-				this.lastRecallSnippet = previousSnippet;
+				if (!given || this.#recallGeneration !== generation) return;
+				const { adoption, hadRecalled, snippet, entryId } = given;
+				given = undefined;
+				if (entryId) withdrawRecall(this.session.sessionManager, entryId);
+				// A recall adopted since keeps its place.
+				if (this.#recallAdoptions !== adoption) return;
+				this.hasRecalledForFirstTurn = hadRecalled;
+				this.lastRecallSnippet = snippet;
 			},
 		};
 	}
 
-	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
-	#commitRecall(generation: number, context: string, persist: boolean): boolean {
-		if (this.#recallGeneration !== generation) return false;
+	/**
+	 * Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing.
+	 * Returns the id of the transcript entry it wrote, or undefined when superseded.
+	 */
+	#commitRecall(generation: number, context: string, persist: boolean): { entryId: string | undefined } | undefined {
+		if (this.#recallGeneration !== generation) return undefined;
+		this.#recallAdoptions++;
 		this.hasRecalledForFirstTurn = true;
 		if (context) this.lastRecallSnippet = context;
-		if (persist) persistRecall(this.session.sessionManager, this.#recallScope(), { text: context, memories: [] });
-		return true;
+		return {
+			entryId: persist
+				? persistRecall(this.session.sessionManager, this.#recallScope(), { text: context, memories: [] })
+				: undefined,
+		};
 	}
 
 	/**
