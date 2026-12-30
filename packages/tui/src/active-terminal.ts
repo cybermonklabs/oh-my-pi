@@ -3,6 +3,7 @@
  * module so writers that `terminal.ts` itself imports (terminal capabilities,
  * notifications) can route through the active terminal without an import cycle.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { ProcessTerminal } from "./terminal";
 
 // The started terminal that owns stdout in this thread; also consulted by the
@@ -23,7 +24,7 @@ const stdoutErrorHandlers = new Set<(err: Error) => void>();
 let stdoutErrorListenerInstalled = false;
 
 function onStdoutError(err: Error): void {
-	for (const handler of stdoutErrorHandlers) handler(err);
+	notifyObservers(stdoutErrorHandlers, handler => handler(err), "Stdout error observer failed");
 }
 
 /**
