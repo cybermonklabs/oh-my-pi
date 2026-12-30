@@ -1213,6 +1213,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #unsaidPromises = new Set<AsyncJob>();
 	/** The notices of each held row still on their way out, so a withdrawal never passes the promise it withdraws. */
 	readonly #lostNoticeSends = new Map<AsyncJob, Set<LostNoticeSend>>();
+	/** The hold of each loss notice still out: whom it went to ({@link LostNoticeHold.to}), for its withdrawal. */
+	readonly #noticeHolds = new WeakMap<LostNoticeSend, LostNoticeHold>();
+	/**
+	 * The rows a copy of whose promise the bound dropped while it was still on its way ({@link #dropCopiesOnTheirWay}):
+	 * that copy still lands, saying a `wait` takes the result, so where the row goes its owner is told, whatever read
+	 * of another copy came between. Only a claim that takes the result, or a report the owner read, ends it.
+	 */
+	readonly #copiesPastWindow = new Set<AsyncJob>();
 	/**
 	 * What this manager has withdrawn from each owner, by owner: every job of every child, named together in that
 	 * owner's one withdrawal notice ({@link #withdraw}).
@@ -1794,6 +1802,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#heldLostResults.delete(job);
 			this.#endedHeldRetention.delete(job);
 			this.#unsaidPromises.delete(job);
+			this.#copiesPastWindow.delete(job);
 			if (this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 		}
 		// The report reached the owner, so the report ends: the result the manager kept for it goes, and the row's
@@ -1895,6 +1904,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#heldLostResults.delete(job);
 			this.#endedHeldRetention.delete(job);
 			this.#unsaidPromises.delete(job);
+			this.#copiesPastWindow.delete(job);
 			if (this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 			// The owner took a result: every route that hands one over (`wait`, an eval or vibe `wait()`, a work
 			// pool's batch, a sink's delivery) takes its claim here, so a withdrawal no mailbox kept goes with it.
@@ -1992,6 +2002,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				},
 			);
 			const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
+			this.#noticeHolds.set(send, hold);
 			sends.add(send);
 			this.#lostNoticeSends.set(job, sends);
 		}
@@ -2030,6 +2041,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			},
 		);
 		const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
+		this.#noticeHolds.set(send, hold);
 		sends.add(send);
 		this.#lostNoticeSends.set(job, sends);
 	}
@@ -2104,7 +2116,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const holds = this.#heldLostResults.get(job) ?? new Set<LostNoticeHold>();
 		holds.add(hold);
 		this.#heldLostResults.set(job, holds);
-		this.#evictionsAfterWatch.delete(job.id);
+		// A removal queued for the end of a watch would take a result this notice promises. A window queued there (a
+		// read's, {@link #scheduleEviction}) still runs once the watch ends, and passes over the held row as any
+		// window does: it bounds only a copy a read left on its way ({@link #dropCopiesOnTheirWay}).
+		if (this.#evictionsAfterWatch.get(job.id) === "now") this.#evictionsAfterWatch.delete(job.id);
 		this.#enforceHeldResultBudget(job);
 	}
 
@@ -2139,21 +2154,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#withdrawResult(row: AsyncJob): void {
 		const sends = this.#lostNoticeSends.get(row);
 		this.#lostNoticeSends.delete(row);
-		// This withdrawal says what an unread promise of the row left unsaid: the row's eviction after it does not say
-		// it again with nothing to wait for, which would let the notice pass a promise still on its way.
+		// This withdrawal says what an unread promise of the row, or a copy past its window, left unsaid: the row's
+		// eviction after it does not say it again with nothing to wait for, which would let the notice pass a promise
+		// still on its way.
 		this.#unsaidPromises.delete(row);
+		this.#copiesPastWindow.delete(row);
 		const pending = [...(sends ?? [])].filter(send => !send.cancel());
 		if (row.ownerId === undefined || row.agentId === undefined) return;
+		const entry: WithdrawnEntry = { jobId: row.id, registration: row.registration, agentId: row.agentId };
 		this.#withdraw(
 			row.ownerId,
-			{
-				jobId: row.id,
-				registration: row.registration,
-				agentId: row.agentId,
-				...(row.ownerConversation ? { conversation: row.ownerConversation } : {}),
-			},
+			row.ownerConversation ? { ...entry, conversation: row.ownerConversation } : entry,
 			pending.map(send => send.done),
 		);
+		// A former owner whose copy of the promise is still out (on its way, or kept unread) was promised the result
+		// too: it hears the withdrawal as well, after its own copies.
+		const formerOwners = new Map<string, Promise<void>[]>();
+		for (const send of pending) {
+			const to = this.#noticeHolds.get(send)?.to;
+			if (to === undefined || to === row.ownerId) continue;
+			formerOwners.set(to, [...(formerOwners.get(to) ?? []), send.done]);
+		}
+		for (const [to, waitFor] of formerOwners) this.#withdraw(to, entry, waitFor);
 	}
 
 	/**
@@ -2411,7 +2433,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const holds = this.#heldLostResults.get(job);
 		if (!holds) return;
 		for (const hold of [...holds]) {
-			if (hold.pastRead && !hold.landed) this.#releaseLostResult(job, hold, false);
+			if (!hold.pastRead || hold.landed) continue;
+			// The copy still lands later: a read of another copy in between does not make its promise true.
+			this.#copiesPastWindow.add(job);
+			this.#releaseLostResult(job, hold, false);
 		}
 	}
 
@@ -2625,6 +2650,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#endedHeldRetention.delete(kept.row);
 		this.#lostNoticeSends.delete(kept.row);
 		this.#unsaidPromises.delete(kept.row);
+		this.#copiesPastWindow.delete(kept.row);
 		if (this.#jobs.get(kept.row.id) !== kept.row) this.#runRetainedArtifactsCleanup(kept.row);
 	}
 
@@ -2911,6 +2937,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#endedHeldRetention.clear();
 		this.#lostNoticeSends.clear();
 		this.#unsaidPromises.clear();
+		this.#copiesPastWindow.clear();
 		this.#withdrawals.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
@@ -3090,13 +3117,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#evictionTimers.delete(jobId);
 		const row = this.#jobs.get(jobId);
 		if (row) {
-			// A promise of this result went unread: its owner hears that the result went, never nothing at all.
-			if (this.#unsaidPromises.delete(row)) this.#withdrawResult(row);
+			// A promise of this result went unread, or a copy of it the bound dropped is still to land: its owner hears
+			// that the result went, never nothing at all.
+			const unsaid = this.#unsaidPromises.delete(row);
+			const pastWindow = this.#copiesPastWindow.delete(row);
+			if (unsaid || pastWindow) this.#withdrawResult(row);
 			// This row goes, so a promise of its result ends with it; a later row under the id keeps its own hold.
 			this.#heldLostResults.delete(row);
 			this.#endedHeldRetention.delete(row);
 			this.#lostNoticeSends.delete(row);
 			this.#unsaidPromises.delete(row);
+			this.#copiesPastWindow.delete(row);
 			this.#keepEvictedResult(row, acknowledged);
 		}
 		this.#suppressedDeliveries.delete(jobId);
@@ -3164,8 +3195,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (this.#disposed) return;
 		// A row a live `wait` watches is held for it: the eviction waits for the watch to end (`unwatchJobs`).
 		if (this.#watchedJobs.has(jobId)) {
-			// A promised result waits for no watch either ({@link #holdLostResult}): nothing is queued for it.
-			if (this.#resultPromised(jobId)) return;
+			// A promised result waits for no watch either ({@link #holdLostResult}). The window a read of its promise
+			// starts does: it runs once the watch ends, so a copy that read left on its way is still bounded ({@link
+			// #dropCopiesOnTheirWay}). Such a window evicts no held row; its end only marks the hold's window over.
+			if (this.#resultPromised(jobId)) {
+				if (this.#retentionMs > 0 && this.#evictionsAfterWatch.get(jobId) !== "now") {
+					this.#evictionsAfterWatch.set(jobId, delayMs);
+				}
+				return;
+			}
 			clearTimeout(this.#evictionTimers.get(jobId));
 			this.#evictionTimers.delete(jobId);
 			if (this.#evictionsAfterWatch.get(jobId) !== "now") {
