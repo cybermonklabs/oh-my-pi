@@ -8086,6 +8086,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					maintenanceRoute("resume-post-turn-maintenance");
 				} else if (msg.stopReason !== "error") {
 					maintenanceRoute("skip-post-turn-maintenance");
+					// Speculation skips maintenance, not the stop hooks of a turn that ended on its own: a
+					// hook's continuation comes in this run, not later from the hook owner's own timer.
+					if (
+						msg.stopReason !== "aborted" &&
+						!successfulYieldMessage &&
+						!this.#yieldTerminationPending &&
+						!msg.content.some(content => content.type === "toolCall") &&
+						!event.stop &&
+						this.#routeLeft?.run !== loopEpoch &&
+						!this.#wakeSources()
+					) {
+						const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
+						endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
+						return;
+					}
 					endLoop();
 					return;
 				}
