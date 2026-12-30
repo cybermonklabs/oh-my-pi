@@ -5480,10 +5480,10 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
 }
 
 /**
- * Runs `before_agent_start` once on a revived subagent's rebuilt extensions. Its wake turns are
- * agent-initiated and skip the hook, so a tool an extension registers from it, as it did at the
- * parked session's first prompt, would never come back. The result is dropped: the transcript
- * already holds what the parked session's turns added.
+ * Runs `before_agent_start` once on a revived subagent's rebuilt extensions, so a tool an extension
+ * registers from it, as it did at the parked session's first prompt, is back as soon as the session
+ * revives, before a turn asks the hook again. The result is dropped: the transcript already holds
+ * what the parked session's turns added.
  */
 export async function replayRevivedAgentStart(session: AgentSession): Promise<void> {
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
