@@ -21,6 +21,14 @@ import { LEASE_BACKENDS, openLeaseDb } from "../sql-session-lease-fixture";
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 /** The reserving store's lease in the expiry rows: it renews every 300 ms and lapses 1.5 s after its last renewal. */
 const SHORT_LEASE = { expiryMs: 1500, heartbeatMs: 300 };
+/** How long the expiry row polls for the reserving store's last renewal to lapse after its connection is cut. */
+const LAPSE_WAIT_MS = SHORT_LEASE.expiryMs + 5000;
+/**
+ * The expiry row's time limit: its own waits (twice the expiry while the renewals run, then the lapse wait) and 5 s to
+ * open and close the stores. Bun's 5 s default is below the row's own path: on a Windows runner the row took 4.78 to
+ * 4.82 s, and once ran past 5 s and timed out.
+ */
+const EXPIRY_ROW_MS = 2 * SHORT_LEASE.expiryMs + LAPSE_WAIT_MS + 5000;
 
 interface Stores {
 	/** The store that reserves, on its own connection, with {@link SHORT_LEASE}. */
@@ -330,7 +338,7 @@ for (const { name, enabled, keyed, reaches, open } of STORES) {
 					expect(await outcome(() => other.storage.unlink(key))).toBe(REFUSED);
 					stores.cut();
 					// The delete is refused until the last renewal's expiry passes, then proceeds.
-					const deadline = Date.now() + SHORT_LEASE.expiryMs + 5000;
+					const deadline = Date.now() + LAPSE_WAIT_MS;
 					let answer = REFUSED;
 					while (answer === REFUSED && Date.now() < deadline) {
 						await Bun.sleep(100);
@@ -343,6 +351,7 @@ for (const { name, enabled, keyed, reaches, open } of STORES) {
 					await stores.dispose();
 				}
 			},
+			EXPIRY_ROW_MS,
 		);
 
 		it.skipIf(!reaches)("a reservation whose expiry passed is not revived by a renewal", async () => {
