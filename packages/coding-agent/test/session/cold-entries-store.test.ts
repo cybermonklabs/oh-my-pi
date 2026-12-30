@@ -1108,6 +1108,97 @@ describe("cold entry store", () => {
 		);
 	}
 
+	// If this regresses, a warning's sink that closes a store while that store's write fails (a sink that ends the
+	// session on a full disk) lets the append or the read that started the write go on as if nothing happened: the
+	// append hands back a record the closed store cannot read, which the caller learns of only when the entry is
+	// gone. Each must fail by name. The append of "next batch" writes the batch before its record, "own batch" the
+	// batch its record fills; "read" reads a record still gathered, which writes its batch; "entry" makes an entry
+	// cold with that append, and the entry stays whole. The controls are the same sink leaving the store open: the
+	// append returns a record, and both records read back; the entry goes cold and reads back.
+	const closedDuringAppend = "A cold entry store closed while it took a record, so the record was not kept.";
+	const readAfterClose = "An older session entry was read after its session closed.";
+	const arms = ["next batch", "own batch", "read", "entry", "open (control)", "entry, open (control)"] as const;
+	for (const arm of arms) {
+		it.skipIf(process.getuid === undefined)(
+			`fails by name when a warning's sink closes the store inside the failed write it started (${arm})`,
+			async () => {
+				using tmp = TempDir.createSync("@omp-cold-close-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+				// "own batch" appends one record past the batch's size; the others two that take it past together.
+				const size = arm === "own batch" ? 1_100_000 : 700_000;
+				const refused = Buffer.from(JSON.stringify({ type: "custom", id: "refused", data: "a".repeat(size) }));
+				const later = Buffer.from(JSON.stringify({ type: "custom", id: "later", data: "b".repeat(610_000) }));
+				const realWrite = fs.writeSync;
+				vi.spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof fs.writeSync>) => {
+					if (Buffer.isBuffer(args[1]) && args[1].equals(refused)) {
+						throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					}
+					return Reflect.apply(realWrite, fs, args);
+				}) as typeof fs.writeSync);
+				let warnings = 0;
+				const dropSink = logger.registerLogSink(event => {
+					if (!event.message.includes("writing their store failed")) return;
+					warnings++;
+					if (!arm.endsWith("(control)")) store.close();
+				});
+				/** What `work` returned, or the message of what it threw. */
+				const outcome = (work: () => string): string => {
+					try {
+						return work();
+					} catch (error) {
+						return error instanceof Error ? error.message : String(error);
+					}
+				};
+				try {
+					let result: string;
+					if (arm === "own batch") {
+						result = outcome(() => `appended at ${store.append(refused).offset}`);
+					} else if (arm === "read") {
+						const record = store.append(refused);
+						result = outcome(() => String(store.parse(record, false).id));
+					} else if (arm === "entry" || arm === "entry, open (control)") {
+						store.append(refused);
+						const entry: SessionEntry = {
+							type: "message",
+							id: "entry",
+							parentId: null,
+							timestamp: TIMESTAMP,
+							message: { role: "user", content: "b".repeat(610_000), timestamp: 1 },
+						};
+						result = outcome(() => {
+							const converted = convertToColdEntry(entry, () => store, { imagesExternalized: true });
+							const { length } = textOf(entry);
+							return `converted ${converted}, cold ${isColdEntry(entry)}, ${length} characters`;
+						});
+					} else {
+						const first = store.append(refused);
+						result = outcome(() => {
+							const second = store.append(later);
+							return `${store.parse(second, false).id} ${store.parse(first, false).id}`;
+						});
+					}
+					const expected = {
+						"next batch": closedDuringAppend,
+						"own batch": closedDuringAppend,
+						read: readAfterClose,
+						entry: "converted false, cold false, 610000 characters",
+						"open (control)": "later refused",
+						"entry, open (control)": "converted true, cold true, 610000 characters",
+					};
+					expect({ warnings, result, writable: store.writable }).toEqual({
+						warnings: 1,
+						result: expected[arm],
+						writable: arm.endsWith("(control)"),
+					});
+				} finally {
+					dropSink();
+					store.close();
+				}
+			},
+		);
+	}
+
 	describe("full rewrites of entries with images", () => {
 		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 		let agentDir: TempDir;

@@ -41,12 +41,15 @@
  * first prompt in is planted in a probe run of its own, and its readings must name the first prompt; the forms
  * the readings cannot see (a `Blob`'s bytes, a piece too short to hold a whole mark, and a function's source
  * text) have a run each that shows they are not seen. A reading in this process, with the JIT on, shows that
- * cells that die while it reads are not reported unread.
+ * cells that die while it reads are not reported unread, and another that a live property table whose shape
+ * reads as no table's is reported unread, not counted as died.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
  */
-import { expect, it } from "bun:test";
+import * as jsc from "bun:jsc";
+import { expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { layout, readHeapBytes } from "../helpers/heap-bytes";
@@ -495,3 +498,94 @@ it("reads the heap while cells the snapshot listed die, and reports none of them
 		),
 	);
 }, 600_000);
+
+const TABLE_MARK = ["<", "table", "live", ">"].join(":");
+// Bun's type declarations for `bun:jsc` leave `describe` out, though the module exports it.
+const { describe: describeCell } = jsc as unknown as { describe(value: unknown): string };
+
+/** A dictionary, held by the caller, whose property table keeps a key with {@link TABLE_MARK} in it. */
+function markedDictionary(): Record<string, number> {
+	const dictionary: Record<string, number> = {};
+	dictionary[Buffer.from(`${"m".repeat(266)}${TABLE_MARK}${"z".repeat(305)}`).toString()] = 37;
+	// Deleting most of many keys makes the object a dictionary, whose shape keeps its table.
+	for (let index = 0; index < 320; index++) dictionary[`table-tail-${index}`] = index;
+	for (let index = 0; index < 319; index++) delete dictionary[`table-tail-${index}`];
+	return dictionary;
+}
+
+/** The address of `dictionary`'s property table: the pointer its shape keeps to a cell with a table's shape. */
+function tableOf(dictionary: object): number {
+	if (typeof layout === "string") throw new Error(layout);
+	const match = /Structure (0x[0-9a-f]+)/.exec(describeCell(dictionary));
+	if (!match) throw new Error("The dictionary's description names no shape");
+	const shape = Number(match[1]);
+	const mem = fs.openSync("/proc/self/mem", "r");
+	try {
+		const pointer = Buffer.alloc(8);
+		const fields = Buffer.alloc(8);
+		const tables: number[] = [];
+		for (let offset = 8; offset < 192; offset += 8) {
+			fs.readSync(mem, pointer, 0, 8, shape + offset);
+			const address = Number(pointer.readBigUInt64LE());
+			if (address < 0x10000 || address >= 2 ** 48 || address % 8 !== 0) continue;
+			try {
+				if (fs.readSync(mem, fields, 0, 8, address) !== 8) continue;
+			} catch {
+				continue;
+			}
+			if (fields.readUInt32LE(0) === layout.tableStructure) tables.push(address);
+		}
+		if (tables.length !== 1) throw new Error(`The dictionary's shape points at ${tables.length} tables`);
+		return tables[0]!;
+	} finally {
+		fs.closeSync(mem);
+	}
+}
+
+// If this regresses, a live property table whose first 4 bytes read as neither a table's shape nor the cleared
+// shape of a freed cell is counted as died, and the keys it holds read as released with nothing reported. The
+// engine gives no live table another shape, so the reading simulates one by changing the shape it reads from the
+// table's cell. The control reads the same table as it is.
+for (const arm of ["as it is (control)", "with another shape"] as const) {
+	it(`reads a live dictionary's table ${arm}, or reports it unread`, () => {
+		const dictionary = markedDictionary();
+		const table = tableOf(dictionary);
+		const realRead = fs.readSync;
+		let changed = 0;
+		// Each read the reading makes is `readSync(fd, buffer, offset, length, position)`.
+		const spy = vi.spyOn(fs, "readSync").mockImplementation(((...args: unknown[]) => {
+			const count = Reflect.apply(realRead, fs, args) as number;
+			const [, into, , , position] = args;
+			if (arm !== "as it is (control)" && position === table && Buffer.isBuffer(into) && count >= 16) {
+				into.writeUInt32LE((into.readUInt32LE(0) ^ 0x10000) >>> 0, 0);
+				changed++;
+			}
+			return count;
+		}) as typeof fs.readSync);
+		let reading: ReturnType<typeof readHeapBytes>;
+		try {
+			reading = readHeapBytes((bytes, length, encoding) =>
+				encoding !== "either" &&
+				bytes.toString(encoding === "utf16" ? "utf16le" : "latin1", 0, length).includes(TABLE_MARK)
+					? ["TABLE"]
+					: [],
+			);
+		} finally {
+			spy.mockRestore();
+		}
+		if (typeof layout === "string") throw new Error(layout);
+		const control = arm === "as it is (control)";
+		expect({
+			held: Object.entries(dictionary).find(([key]) => key.includes(TABLE_MARK))?.[1],
+			// The first reading and the one after the second snapshot.
+			changed,
+			named: reading.strings.some(hit => hit.kind === "property name" && hit.found.includes("TABLE")),
+			unread: reading.unread,
+		}).toEqual({
+			held: 37,
+			changed: control ? 0 : 2,
+			named: control,
+			unread: control ? [] : [`PropertyTable shape ${((layout.tableStructure ^ 0x10000) >>> 0).toString(16)}`],
+		});
+	}, 600_000);
+}

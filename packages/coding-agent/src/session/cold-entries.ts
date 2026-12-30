@@ -468,9 +468,10 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
  * bytes count toward the next full collection
  * (`COLLECT_AFTER_RECORD_BYTES` in cold-entry-store.ts), as a read's do. Returns false,
  * changing nothing, when every value stays, `entry` is cold already, the
- * store is closed, or the record cannot be made, which only a value JSON
- * cannot write causes ({@link entryRecordText}; reported once per store): the
- * entry then stays whole.
+ * store is closed, also when it closes while it takes the record (a sink of a
+ * failed write's warning that ends the session), or the record cannot be made,
+ * which only a value JSON cannot write causes ({@link entryRecordText};
+ * reported once per store): the entry then stays whole.
  */
 export function convertToColdEntry(
 	entry: SessionEntry,
@@ -510,7 +511,14 @@ export function convertToColdEntry(
 	const data = Buffer.from(text, "utf8");
 	const slots: ColdEntrySlots = entry as object;
 	const former = slots[COLD_FORMER];
-	const record = former && store.holds(former, data) ? former : store.append(data);
+	let record: ColdRecord;
+	try {
+		record = former && store.holds(former, data) ? former : store.append(data);
+	} catch (error) {
+		// The store closed while it wrote a batch (cold-entry-store.ts `append`): it can read no record back.
+		if (!store.writable) return false;
+		throw error;
+	}
 	delete slots[COLD_FORMER];
 	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_CUSTOM_MESSAGE_KIND,
 	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_DIGEST.

@@ -38,6 +38,8 @@ const METADATA: Record<string, true> = {
 	getArtifactContent: true,
 	getSessionName: true,
 	getPersistenceFailure: true,
+	// A count of this writer's failed writes, as getPersistenceFailure is its latched failure: no entry answers it.
+	getPersistenceFailureCount: true,
 	getLeafId: true,
 	getHeader: true,
 	getTaskSiblingCandidate: true,

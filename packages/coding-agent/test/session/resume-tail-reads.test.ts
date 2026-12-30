@@ -1082,6 +1082,25 @@ function digest(value: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+/**
+ * `value`, plain data, with the id of each agent run (`runId` on the run's messages, which the session makes at random
+ * when the run starts) named by its order of first appearance in `names`: two opens of one session make other ids for
+ * the same runs, and the names keep which messages share a run.
+ */
+function withRunIdsNamed(value: unknown, names: Map<string, string>): unknown {
+	return JSON.parse(
+		JSON.stringify(value, (key, field) => {
+			if (key !== "runId" || typeof field !== "string") return field;
+			let name = names.get(field);
+			if (name === undefined) {
+				name = `run-${names.size + 1}`;
+				names.set(field, name);
+			}
+			return name;
+		}),
+	);
+}
+
 function snapshotOf(manager: SessionManager): unknown {
 	return JSON.parse(
 		JSON.stringify({ header: manager.getHeader(), leaf: manager.getLeafId(), entries: manager.getEntries() }),
@@ -1360,7 +1379,14 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 						),
 				}),
 			);
-			return { path: opened.path, answers, history, malformedRecords: opened.manager.loadedMalformedRecords };
+			// Each open makes its runs' ids at random: named the same way in both, the answers compare.
+			const runIds = new Map<string, string>();
+			return {
+				path: opened.path,
+				answers: withRunIdsNamed(answers, runIds),
+				history: withRunIdsNamed(history, runIds),
+				malformedRecords: opened.manager.loadedMalformedRecords,
+			};
 		} finally {
 			try {
 				await opened?.close();

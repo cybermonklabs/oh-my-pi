@@ -34,11 +34,13 @@
  * measurement that fails, or a cell whose fields do not read, is reported, never read as empty; a cell whose
  * fields do not read and that a second snapshot no longer lists died before the reading reached it, and is
  * counted apart. A property table's cell is read whole in one read and must carry the shape every live table
- * carries: a shape drops its table each time the collector runs and a later table can take the freed cell, so a
- * cell the snapshot listed that holds no live table when read is read again after a second snapshot, and one
- * that then still holds none died and is counted apart. The module keeps a shape's name and a property table's
- * key of its own and joins a rope of its own for each reading, and a reading that did not read each of them
- * reports it: the paths that read those forms cannot go blind without saying so.
+ * carries: a shape drops its table each time the collector runs, and the freed cell, or the whole block it was
+ * in, can be taken by another cell, so a cell the snapshot listed that holds no live table when read is read
+ * again after a second snapshot. One that snapshot lists as a table died if its shape is cleared, as the
+ * collector clears each cell it frees, and is counted apart; one with any other shape is reported. The module
+ * keeps a shape's name and a property table's key of its own and joins a rope of its own for each reading, and
+ * a reading that did not read each of them reports it: the paths that read those forms cannot go blind without
+ * saying so.
  *
  * What this cannot read: characters no string cell, shape or property table holds (a function's or a module's
  * source text, which the engine's source provider keeps and the snapshot does not show; the names compiled code
@@ -841,8 +843,8 @@ export interface HeapReading {
 	storesRead: number;
 	/**
 	 * Cells the snapshot listed whose fields did not read and that a second snapshot no longer listed, and
-	 * property tables the second snapshot listed that held no live table when read: they died before the reading
-	 * reached them.
+	 * property tables the second snapshot listed whose shape the collector cleared when it freed them: they died
+	 * before the reading reached them.
 	 */
 	died: number;
 }
@@ -1000,7 +1002,8 @@ function* snapshotCells(): Iterable<[cell: number, className: string]> {
  * holds nothing a program can reach, and is counted in `died`; one it lists is reported unread if its fields
  * still do not read. A property table dies each time the collector runs unless a dictionary or a pinned shape
  * keeps it, and a later table can take its cell, so the second snapshot can list a table's cell again: one
- * that holds no live table when read (it lacks the shape every table carries) is counted in `died` too.
+ * whose shape the collector cleared when it freed it is counted in `died` too. A table's cell with any other
+ * shape is reported unread: counted, a live table whose shape read wrong would read as released.
  */
 export function readHeapBytes(find: Finder): HeapReading {
 	const reading: HeapReading = { strings: [], stores: [], unread: [], stringsRead: 0, storesRead: 0, died: 0 };
@@ -1159,14 +1162,21 @@ export function readHeapBytes(find: Finder): HeapReading {
 
 /**
  * The key of each entry a property table holds, deleted ones left out, or what of the table did not read: its
- * fields, or its entries, with the fields it read. Undefined when the cell holds no live table: its first 4 bytes
- * are not the shape every table carries, or the cell lost that shape or changed its index pointer while its
- * entries were read. A shape drops its table each time the collector runs, and a later table can take the cell.
+ * fields, or its entries, with the fields it read, or a shape no table carries. Undefined when the cell holds a
+ * freed table: the collector clears the first 4 bytes of each cell it frees (JSC's `HeapCell::zap`, by which the
+ * engine itself tells a dead cell), also while the entries were read, or a later table took the cell then (a new
+ * index pointer). A shape drops its table each time the collector runs, and a cell freed with the rest of its
+ * block holds another kind of cell once the block is used again, so a cell the first snapshot listed can hold
+ * any shape: the reading reads it again after a second snapshot, which lists it as a table only while a table
+ * holds it. No live table carries another shape, and one that reads so is reported, never counted as died:
+ * counted, a live table's keys would read as released.
  */
 function tableKeys(at: Layout, cell: number): number[] | string | undefined {
 	const bytes = Math.max(at.tableIndexSize + 4, at.tableKeyCount + 4, at.tableDeletedCount + 4, at.tableVector + 8);
 	if (!readAt(tableCell, bytes, cell)) return "PropertyTable fields";
-	if (tableCell.readUInt32LE(0) !== at.tableStructure) return undefined;
+	const shape = tableCell.readUInt32LE(0);
+	if (shape === 0) return undefined;
+	if (shape !== at.tableStructure) return `PropertyTable shape ${shape.toString(16)}`;
 	const indexSize = tableCell.readUInt32LE(at.tableIndexSize);
 	const keyCount = tableCell.readUInt32LE(at.tableKeyCount);
 	const deleted = tableCell.readUInt32LE(at.tableDeletedCount);
@@ -1206,8 +1216,10 @@ function tableKeys(at: Layout, cell: number): number[] | string | undefined {
 	}
 	// A table freed while its entries were read has lost its shape, or a later table holds the cell.
 	if (!readAt(tableCell, bytes, cell)) return `PropertyTable fields (${fields})`;
-	if (tableCell.readUInt32LE(0) !== at.tableStructure || tableCell.readUIntLE(at.tableVector, 6) !== vector) {
+	const after = tableCell.readUInt32LE(0);
+	if (after === 0 || (after === at.tableStructure && tableCell.readUIntLE(at.tableVector, 6) !== vector)) {
 		return undefined;
 	}
+	if (after !== at.tableStructure) return `PropertyTable shape ${after.toString(16)} (${fields})`;
 	return keys;
 }

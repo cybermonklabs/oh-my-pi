@@ -78,6 +78,24 @@ const observePrompts: ExtensionFactory = pi => {
 	});
 };
 
+/**
+ * `contexts` with the id of each agent run (`runId` on the run's messages) named by its order of first appearance: a
+ * full and a partial open make the same runs' ids after a different count of other ids.
+ */
+function withRunIdsNamed(contexts: readonly string[]): string[] {
+	const names = new Map<string, string>();
+	return contexts.map(context =>
+		context.replace(/"runId":"([^"]*)"/g, (_match, id: string) => {
+			let name = names.get(id);
+			if (name === undefined) {
+				name = `run-${names.size + 1}`;
+				names.set(id, name);
+			}
+			return `"runId":"${name}"`;
+		}),
+	);
+}
+
 describe("a held settings change across a restart, under Hindsight with mental models", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -363,7 +381,7 @@ describe("a held settings change across a restart, under Hindsight with mental m
 					expect(observations.contexts).toHaveLength(resumed.requests.length);
 					outcomes.push({
 						starts: observations.starts,
-						contexts: observations.contexts,
+						contexts: withRunIdsNamed(observations.contexts),
 						requests: resumed.requests.map(request => withoutCacheControl(request)),
 					});
 				} finally {

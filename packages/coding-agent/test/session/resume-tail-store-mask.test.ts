@@ -417,12 +417,15 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					// Plain data: the answers hold cold entries, which read their store only while the session is open. A
 					// reply's wall-clock measures (`duration`, `ttft`) differ in every run and are left out. A partial
 					// manager skips every new id the record's id set may hold (`#takenIds`, `mayHoldId`), so the ids this
-					// run generates are named by their first appearance, keeping each parent link.
+					// run generates are named by their first appearance, keeping each parent link. The id of each agent
+					// run, which its messages record (`runId`, the whole minted id), is named the same way: it is made when
+					// the run starts, after a different count of ids on each path.
 					const names = new Map<string, string>();
+					const minted = /"((?:00000000-0000-4000-8000-0000)?0010[0-9a-f]{4})"/g;
 					const text = JSON.stringify(
 						{ before, first, appended, compacted, requests: opened.requests },
 						(key, field) => (key === "duration" || key === "ttft" ? undefined : field),
-					).replace(/"(0010[0-9a-f]{4})"/g, (_match, generated: string) => {
+					).replace(minted, (_match, generated: string) => {
 						if (!names.has(generated)) names.set(generated, `generated-${names.size + 1}`);
 						return `"${names.get(generated)}"`;
 					});
