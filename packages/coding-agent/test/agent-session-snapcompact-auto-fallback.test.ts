@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -222,6 +223,25 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 			const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
 			expect(Math.abs(waitedMs - waited)).toBeLessThan(1_000);
 		}
+	});
+
+	it("waits as long as the Retry-After header of OpenAI's compaction endpoint says", async () => {
+		const harness = createHarness({ provider: "openai", id: "gpt-5", methodOrder: ["remote"] });
+		const wait = mockSchedulerWaitWithClock();
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(
+				new ProviderHttpError("Remote compaction failed (429 Too Many Requests)", 429, {
+					headers: new Headers({ "retry-after": "45" }),
+				}),
+			),
+		);
+		harness.triggerThreshold();
+
+		expect((await harness.ended()).errorMessage).toBeUndefined();
+		await harness.session.waitForIdle();
+		expect(harness.compact).toHaveBeenCalledTimes(2);
+		const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
+		expect(Math.abs(waitedMs - 45_000)).toBeLessThan(1_000);
 	});
 
 	it("resumes a compaction waiting out a usage limit when a new account is signed in", async () => {
