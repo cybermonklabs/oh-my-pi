@@ -231,8 +231,10 @@ function releaseHolder(key: string, holder: SlotHolder): void {
  * Take the slot at `baseDir` for the run of agent `id`: the kernel lease on `<baseDir>.lock`, a lock file beside the
  * slot in the worktrees dir (never inside an overlay). The lease lasts until {@link SlotHold.release} or
  * {@link releaseIsolationSlotHold}, or until this process dies, when the kernel drops it. Only the run holding the
- * lease may remove or move what the slot holds, so two runs never reclaim one slot. Lock files are never deleted:
- * a process that opened one could still lock the old file while another locks a new one at the same path.
+ * lease may remove or move what the slot holds, so two runs never reclaim one slot. The release removes the lock file
+ * while it still holds the lease (`removeOnRelease`): a process that opened the file before the removal and locks it
+ * after finds the path gone or naming a new file, and does not keep that lock. A lease that ends with its process
+ * leaves its lock file, and the next run that takes the slot removes it as it gives the slot back.
  *
  * A slot a run of this process holds is refused at once when that run's workspace is open, and waited for (up to
  * {@link SLOT_HOLDER_WAIT_MS}) while it is not, since that run is still opening or a cancelled launch's late cleanup
@@ -257,7 +259,7 @@ export async function takeIsolationSlot(baseDir: string, id: string): Promise<Sl
 		}
 		let lease: FileLockHandle | null;
 		try {
-			lease = tryAcquireFileLock(key);
+			lease = tryAcquireFileLock(key, { removeOnRelease: true });
 		} catch (err) {
 			throw new Error(
 				`isolation failed: could not take the lease on the lock file of the slot ${baseDir} for the run of agent id ${JSON.stringify(id)}: ${err instanceof Error ? err.message : String(err)}`,

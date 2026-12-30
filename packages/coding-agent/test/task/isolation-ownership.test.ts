@@ -221,4 +221,30 @@ describe("a slot's lease", () => {
 			afterKill: "taken",
 		});
 	});
+
+	// If this regresses, every slot a run ever took leaves its `<slot>.lock` file in the worktrees dir.
+	it("leaves no lock file once a run gives its slot back, and removes the one a killed holder left", async () => {
+		using temp = TempDir.createSync("@omp-slot-lease-");
+		const slot = path.join(temp.path(), "slot");
+		// The directory is read at each check: one `Bun.file` read twice answers `exists()` from its first reading.
+		const hasLockFile = async () => (await fs.readdir(temp.path())).includes("slot.lock");
+		// A Windows lease is a named mutex, with no file.
+		const heldHasFile = process.platform !== "win32";
+		const first = await takeIsolationSlot(slot, "First");
+		const whileHeld = await hasLockFile();
+		first.release();
+		const afterRelease = await hasLockFile();
+		const other = await holdSlotLeaseElsewhere(slot);
+		await other.kill("SIGKILL");
+		const afterKill = await hasLockFile();
+		const next = await attempt(slot, "Next");
+
+		expect({ whileHeld, afterRelease, afterKill, next, afterNext: await hasLockFile() }).toEqual({
+			whileHeld: heldHasFile,
+			afterRelease: false,
+			afterKill: heldHasFile,
+			next: "taken",
+			afterNext: false,
+		});
+	});
 });

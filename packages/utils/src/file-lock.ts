@@ -2,7 +2,9 @@
  * Cross-process advisory lock for packages that serialize access to an
  * on-disk resource. The native handle is process-owned and automatically
  * released on exit: Windows uses named mutexes, Linux an open-file-description
- * lock on `${filePath}.lock`, and other Unix platforms `flock(2)` on it.
+ * lock on `${filePath}.lock`, and other Unix platforms `flock(2)` on it. The
+ * lock file stays after a release unless the lease was taken with
+ * `removeOnRelease`.
  */
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -23,6 +25,18 @@ export interface FileLockHandle {
 	release(): void;
 }
 
+/** How a lease taken by {@link tryAcquireFileLock} ends. */
+export interface TryAcquireFileLockOptions {
+	/**
+	 * Remove `${filePath}.lock` as the lease is released, while it is still held, so a released lease leaves no
+	 * file (Unix; a Windows lease has no file). A lease that ends with its process leaves the file, and the next
+	 * holder removes it. Every Unix attempt keeps a lock only on the file the path still names, so a process that
+	 * opened the file just before its removal does not hold the lock of a removed file. Use it only for a path that
+	 * no older build locks: an older build does not make that check.
+	 */
+	removeOnRelease?: boolean;
+}
+
 const DEFAULT_OPTIONS = {
 	retries: 50,
 	retryDelayMs: 100,
@@ -32,16 +46,16 @@ function getLockPath(filePath: string): string {
 	return `${path.resolve(filePath)}.lock`;
 }
 
-function tryAcquireLock(lockPath: string): NativeFileLock | null {
-	const lock = NativeFileLock.tryAcquire(lockPath);
+function tryAcquireLock(lockPath: string, removeOnRelease = false): NativeFileLock | null {
+	const lock = NativeFileLock.tryAcquire(lockPath, { removeOnRelease });
 	if (lock.acquired) return lock;
 	lock.release();
 	return null;
 }
 
 /** Acquire an exclusive lease without waiting; `null` while another holder owns it. */
-export function tryAcquireFileLock(filePath: string): FileLockHandle | null {
-	return tryAcquireLock(getLockPath(filePath));
+export function tryAcquireFileLock(filePath: string, options: TryAcquireFileLockOptions = {}): FileLockHandle | null {
+	return tryAcquireLock(getLockPath(filePath), options.removeOnRelease === true);
 }
 
 /**

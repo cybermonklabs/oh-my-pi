@@ -3,23 +3,23 @@ use std::fs::TryLockError;
 use std::{
 	fs::{File, OpenOptions},
 	io,
-	os::unix::fs::OpenOptionsExt,
+	os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
-/// Unix lock held by a persistent sidecar's open file description.
+/// Unix lock held by an open file description of the lock file.
 pub struct PlatformFileLock {
 	file: Option<File>,
 }
 
+/// Lock the file at `path`, made when missing.
+///
+/// A holder may remove its lock file as it lets go
+/// ([`PlatformFileLock::remove_file`]), so a process that opened the file just
+/// before can lock it just after, on a file no path names any more. An attempt
+/// therefore keeps its lock only while `path` still names the file it locked,
+/// and otherwise opens `path` again.
 pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
-	let file = OpenOptions::new()
-		.read(true)
-		.write(true)
-		.create(true)
-		.truncate(false)
-		.mode(0o600)
-		.open(path)?;
-	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
+	lock_opened(path, open_lock_file(path)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -96,5 +96,159 @@ impl PlatformFileLock {
 	pub fn release(&mut self) -> io::Result<()> {
 		drop(self.file.take());
 		Ok(())
+	}
+
+	/// Remove the lock file at `path` while this handle still holds its lock,
+	/// when `path` still names the file this handle locked. An attempt that
+	/// opened the file before the removal and locks it after finds the path
+	/// gone or naming a new file, and does not keep that lock ([`try_acquire`]).
+	/// A file that cannot be removed stays, as every lock file did before; the
+	/// release that follows lets go of the lock either way.
+	pub fn remove_file(&self, path: &str) {
+		let Some(file) = self.file.as_ref() else {
+			return;
+		};
+		if matches!(is_linked_at(file, path), Ok(true)) {
+			let _ = std::fs::remove_file(path);
+		}
+	}
+}
+
+/// Times an attempt opens the path again after the file it locked was removed
+/// or replaced. Each time, another holder took and gave back the path in
+/// between; past this many the attempt fails instead of trying forever.
+const REOPEN_LIMIT: usize = 64;
+
+fn open_lock_file(path: &str) -> io::Result<File> {
+	OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.mode(0o600)
+		.open(path)
+}
+
+/// Lock `file`, which was opened from `path`, and keep the lock only while
+/// `path` still names that file; otherwise open `path` again and retry.
+fn lock_opened(path: &str, mut file: File) -> io::Result<Option<PlatformFileLock>> {
+	for _ in 0..REOPEN_LIMIT {
+		if !lock_exclusive(&file)? {
+			return Ok(None);
+		}
+		if is_linked_at(&file, path)? {
+			return Ok(Some(PlatformFileLock { file: Some(file) }));
+		}
+		// A holder removed the file between this open and this lock; closing it
+		// lets go of the lock on a file nobody can open any more.
+		drop(file);
+		file = open_lock_file(path)?;
+	}
+	Err(io::Error::other(format!(
+		"the lock file {path} was removed or replaced {REOPEN_LIMIT} times while it was being locked"
+	)))
+}
+
+/// Whether `path` names the file `file` has open: the same device and inode.
+/// A missing path names no file.
+fn is_linked_at(file: &File, path: &str) -> io::Result<bool> {
+	let held = file.metadata()?;
+	match std::fs::metadata(path) {
+		Ok(linked) => Ok(linked.dev() == held.dev() && linked.ino() == held.ino()),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		os::unix::fs::MetadataExt,
+		path::Path,
+		time::{SystemTime, UNIX_EPOCH},
+	};
+
+	use super::{lock_opened, open_lock_file, try_acquire};
+
+	fn unique_lock_path(label: &str) -> String {
+		let nonce = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.expect("system clock")
+			.as_nanos();
+		let path =
+			std::env::temp_dir().join(format!("omp-unix-lock-{label}-{}-{nonce}", std::process::id()));
+		path.to_str().expect("utf-8 temp path").to_owned()
+	}
+
+	/// The race a removed lock file opens: a second process opens the file while
+	/// its holder still holds it, the holder removes it and lets go, a third
+	/// takes the path and so makes a new file, and the second then locks the
+	/// file it opened. The kernel grants that lock, since nobody holds the
+	/// removed file; it must not count as a hold, or two processes hold the
+	/// lock of one path.
+	#[test]
+	fn a_lock_on_a_removed_lock_file_is_not_a_hold() {
+		let path = unique_lock_path("removed-race");
+		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
+		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
+		first.remove_file(&path);
+		first.release().expect("release the first");
+		let mut third = try_acquire(&path)
+			.expect("acquire after the removal")
+			.expect("the path is free once the first let go");
+
+		let second = lock_opened(&path, opened_before_the_removal).expect("lock the opened file");
+
+		assert!(second.is_none(), "the second holds the lock of a path the third holds");
+		third.remove_file(&path);
+		third.release().expect("release the third");
+		assert!(!Path::new(&path).exists(), "the third's lock file is gone");
+	}
+
+	/// The same race with no third process: the second opens the path again and
+	/// ends up holding the file the path names.
+	#[test]
+	fn a_lock_on_a_removed_lock_file_opens_the_path_again() {
+		let path = unique_lock_path("removed-reopen");
+		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
+		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
+		first.remove_file(&path);
+		first.release().expect("release the first");
+
+		let mut second = lock_opened(&path, opened_before_the_removal)
+			.expect("lock the opened file")
+			.expect("the path is free");
+
+		let held = second
+			.file
+			.as_ref()
+			.expect("a held lock has its file")
+			.metadata()
+			.expect("stat the held file");
+		let linked = std::fs::metadata(&path).expect("the path names a file");
+		assert_eq!(
+			(held.dev(), held.ino()),
+			(linked.dev(), linked.ino()),
+			"the second holds a file the path does not name"
+		);
+		second.remove_file(&path);
+		second.release().expect("release the second");
+	}
+
+	/// A holder whose lock file was replaced behind its back (not by a holder:
+	/// by a process outside the lock) removes nothing as it lets go, since the
+	/// path names a file it does not hold.
+	#[test]
+	fn a_holder_removes_only_the_file_it_locked() {
+		let path = unique_lock_path("replaced");
+		let mut holder = try_acquire(&path).expect("acquire").expect("free lock");
+		std::fs::remove_file(&path).expect("remove the held file from outside");
+		std::fs::write(&path, b"another file").expect("make another file at the path");
+
+		holder.remove_file(&path);
+		holder.release().expect("release");
+
+		assert_eq!(std::fs::read(&path).expect("the other file stays"), b"another file".to_vec());
+		std::fs::remove_file(&path).expect("clean up");
 	}
 }

@@ -14,15 +14,15 @@ export interface ForeignSlotLease {
 const FILE_LOCK_MODULE = new URL("../../../utils/src/file-lock.ts", import.meta.url).pathname;
 
 /**
- * Take the lease of the slot `baseDir` in a Bun process of its own (`tryAcquireFileLock`, the lock `takeIsolationSlot`
- * takes), and keep it until {@link ForeignSlotLease.release} or {@link ForeignSlotLease.kill}. Throws when that process
- * could not take it.
+ * Take the lease of the slot `baseDir` in a Bun process of its own (`tryAcquireFileLock` with `removeOnRelease`, the
+ * lock `takeIsolationSlot` takes), and keep it until {@link ForeignSlotLease.release} or {@link ForeignSlotLease.kill}.
+ * Throws when that process could not take it.
  */
 export async function holdSlotLeaseElsewhere(baseDir: string): Promise<ForeignSlotLease> {
 	await fs.mkdir(path.dirname(baseDir), { recursive: true });
 	const script = `
 		import { tryAcquireFileLock } from ${JSON.stringify(FILE_LOCK_MODULE)};
-		const lease = tryAcquireFileLock(${JSON.stringify(baseDir)});
+		const lease = tryAcquireFileLock(${JSON.stringify(baseDir)}, { removeOnRelease: true });
 		console.log(lease === null ? "refused" : "held");
 		await new Response(Bun.stdin.stream()).text();
 		lease?.release();

@@ -263,7 +263,7 @@ export declare class EditStore {
  */
 export declare class FileLock {
   /** Try to acquire `path` without blocking. */
-  static tryAcquire(path: string): FileLock
+  static tryAcquire(path: string, options?: FileLockOptions | undefined | null): FileLock
   /**
    * Whether any handle, in any process including this one, holds `path`.
    *
@@ -2195,6 +2195,19 @@ export interface ExtractSegmentsResult {
   after: string
   /** Visible width of the `after` segment. */
   afterWidth: number
+}
+
+/** How a [`FileLock`] taken by `tryAcquire()` ends. */
+export interface FileLockOptions {
+  /**
+   * Remove the lock file as the lock is let go, while it is still held, so a
+   * released lock leaves no file (Unix; a Windows lock has no file). A lock
+   * that ends with its process leaves its file, and the next holder removes
+   * it. Use it only for a path that no older build locks: an older build can
+   * keep a lock on the removed file while the next holder locks the new file
+   * at that path.
+   */
+  removeOnRelease?: boolean
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */

@@ -295,14 +295,6 @@ function clearOrphans(): Promise<Cleared> {
 	return clearWorktrees({ all: false, dryRun: false, json: true });
 }
 
-/**
- * What the worktrees dir `dir` holds, apart from the slots' lease files (`<slot>.lock`, `takeIsolationSlot`): a lease
- * file stays once its slot is gone, since a process that opened it could still lock it after it was removed.
- */
-async function leftBesideLeaseFiles(dir: string): Promise<string[]> {
-	return (await fs.readdir(dir)).filter(name => !name.endsWith(".lock"));
-}
-
 /** Whether `file` is there; `false` for none. */
 async function onDisk(file: string | undefined): Promise<boolean> {
 	if (file === undefined) return false;
@@ -430,7 +422,7 @@ it.skipIf(CHILD_ROOT !== undefined).each(["similar", "same"] as const)(
 					baselines: await baselinesBeside(slot),
 				};
 				await replacement.kill();
-				const afterBoth = { cleared: await clearOrphans(), left: await leftBesideLeaseFiles(worktrees) };
+				const afterBoth = { cleared: await clearOrphans(), left: await fs.readdir(worktrees) };
 				// The row: the first agent's baseline is kept while it lives. Once it is killed, the old baseline goes,
 				// and the new agent's stays: a new agent with the same id removes the old one as it starts, beside the
 				// task-isolation dir it takes over, and `clear` removes it with its old dir beside another id's. Once
@@ -513,7 +505,7 @@ it.skipIf(CHILD_ROOT !== undefined).each([
 					duringRun,
 					afterRun: await baselinesBeside(slot),
 					cleared: await clearOrphans(),
-					left: await leftBesideLeaseFiles(worktrees),
+					left: await fs.readdir(worktrees),
 				}).toEqual({
 					whileChildLives: { cleared: { removed: 0, failed: 0 }, baselines: ONE_LIVE_BASELINE },
 					error: undefined,

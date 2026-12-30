@@ -418,10 +418,11 @@ function slotLeaseHeld(dir: string): boolean {
  * Remove the task-isolation dir `dir`: stop a retained mount, remove the ovnfs checkouts its record names, then the
  * dir. A dir named as a slot is removed only while this command holds the slot's lease, so no run opens in it
  * meanwhile; one a run holds is refused by name, except with `--all` (`all`), which removes live sandboxes too. A
- * checkout that cannot be removed keeps the dir, and the error names it.
+ * checkout that cannot be removed keeps the dir, and the error names it. The lease's release removes the slot's lock
+ * file, as a run's does.
  */
 async function removeTaskIsolationDir(dir: string, all: boolean): Promise<void> {
-	const lease = isTaskIsolationSlot(dir) ? tryAcquireFileLock(dir) : undefined;
+	const lease = isTaskIsolationSlot(dir) ? tryAcquireFileLock(dir, { removeOnRelease: true }) : undefined;
 	if (lease === null && !all) {
 		throw new Error(`a run holds the lease of the slot ${dir}; its workspace stays as it is`);
 	}
