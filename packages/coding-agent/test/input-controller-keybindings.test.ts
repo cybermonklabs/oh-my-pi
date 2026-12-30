@@ -466,7 +466,8 @@ describe("InputController keybinding setup", () => {
 		const { ctx, editor, handleCompactCommand } = withCompactionQueue();
 		editor.setText("/compact");
 		await new InputController(ctx).handleFollowUp();
-		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, undefined);
+
+		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, undefined, undefined, { origin: "outside" });
 		expect(ctx.yieldCompaction).toBeUndefined();
 	});
 
@@ -584,6 +585,7 @@ describe("InputController keybinding setup", () => {
 			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
+			origin: "outside",
 		});
 		expect(editor.text()).toBe("/compact");
 	});
@@ -600,6 +602,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			richText: ["c"],
+			origin: "outside",
 		});
 	});
 });

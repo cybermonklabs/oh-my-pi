@@ -42,10 +42,11 @@ const AGENTS = [
 	agent("autoloads", { skills: [], autoloadSkills: ["beta"] }),
 ];
 
-/** A child's first main-loop request: the skills its system prompt lists and the skills whose bodies it carries. */
+/** A child's first main-loop request: its system prompt, the skills it lists, and the skills whose bodies it carries. */
 interface ChildRequest {
 	listed: string[];
 	loaded: string[];
+	systemPrompt: string;
 }
 
 /** A parent session holding {@link SKILL_NAMES}, and the first main-loop request of each child it spawns. */
@@ -75,6 +76,7 @@ async function skillParent(): Promise<SkillParent> {
 			requests.push({
 				listed: SKILL_NAMES.filter(name => systemPrompt.includes(`${name}-description`)),
 				loaded: SKILL_NAMES.filter(name => messages.includes(`${name}-body`)),
+				systemPrompt,
 			});
 		}
 		if (tools.some(tool => tool.name === "yield")) {
@@ -202,6 +204,7 @@ it("loads an autoloaded skill the allowlist leaves out, unlisted but still resol
 	}
 }, 60_000);
 
+<<<<<<< HEAD
 // If this regresses, `/reload tree` hands a subagent skills its agent's allowlist leaves out, or a subagent parked
 // after the reload comes back with the skills of its spawn.
 it("narrows skills handed down by a reload to the allowlist and keeps them through a warm revive", async () => {
@@ -239,6 +242,54 @@ it("narrows skills handed down by a reload to the allowlist and keeps them throu
 		const revived = await child("Reloaded").inheritableContext();
 		expect(revived.rules?.map(rule => rule.name)).toEqual(["added"]);
 		expect(revived.contextFiles).toEqual(contextFiles);
+||||||| 571236a1085b
+=======
+// SDK skill records are mutable even when their array is readonly. A cached hidden overlay must not make the
+// next child read the previous file after its caller updates the record; a child already spawned keeps its copy.
+it("resolves a hidden skill's updated file in later children and preserves earlier children", async () => {
+	const parent = await skillParent();
+	try {
+		parent.session.hiddenSkillNames = new Set(["beta"]);
+		const beta = parent.session.skills?.find(skill => skill.name === "beta");
+		if (!beta) throw new Error("expected the parent's beta skill");
+		await spawnTask(parent, "inherits", "BeforeSkillEdit");
+		const before = localSession(AgentRegistry.global().get("BeforeSkillEdit")?.session);
+		const beforeRead = before.getToolByName("read");
+		if (!beforeRead) throw new Error("expected the first child's read tool");
+		const first = await beforeRead.execute("read-before-edit", { path: "skill://beta" });
+		expect(JSON.stringify(first.content)).toContain("beta-body");
+
+		const baseDir = workspace.join("skills", "moved-beta");
+		const filePath = path.join(baseDir, "SKILL.md");
+		await Bun.write(filePath, "---\nname: beta\ndescription: updated beta\n---\nupdated-hidden-skill-body\n");
+		beta.filePath = filePath;
+		beta.baseDir = baseDir;
+		beta.description = "updated beta";
+
+		const nextRequest = await spawnTask(parent, "inherits", "AfterSkillEdit");
+		const after = localSession(AgentRegistry.global().get("AfterSkillEdit")?.session);
+		const afterRead = after.getToolByName("read");
+		if (!afterRead) throw new Error("expected the later child's read tool");
+		const updated = await afterRead.execute("read-after-edit", { path: "skill://beta" });
+		expect(JSON.stringify(updated.content)).toContain("updated-hidden-skill-body");
+		expect(JSON.stringify(updated.content)).not.toContain("beta-body");
+		expect(nextRequest?.listed).toEqual(["alpha", "review-code", "review-docs"]);
+		// `listed` looks for the original descriptions; the request must not advertise beta under its updated ones.
+		// A listing names each skill as `- <name>:` (default prompt) or `<skill name="<name>">` (custom prompt).
+		const prompt = nextRequest?.systemPrompt ?? "";
+		const listsSkill = (name: string) => [`- ${name}:`, `<skill name="${name}">`].some(row => prompt.includes(row));
+		expect({ alpha: listsSkill("alpha"), beta: listsSkill("beta") }).toEqual({ alpha: true, beta: false });
+		expect(prompt).not.toContain("updated beta");
+		expect(after.skills.find(skill => skill.name === "beta")?.description).toBe("updated beta");
+		expect(before.skills.find(skill => skill.name === "beta")?.description).toBe("beta-description");
+		const earlier = await beforeRead.execute("read-earlier-child", { path: "skill://beta" });
+		expect(JSON.stringify(earlier.content)).toContain("beta-body");
+		expect(JSON.stringify(earlier.content)).not.toContain("updated-hidden-skill-body");
+
+		await spawnTask(parent, "inherits", "UnchangedSkill");
+		const unchanged = localSession(AgentRegistry.global().get("UnchangedSkill")?.session);
+		expect(unchanged.skills).toBe(after.skills);
+>>>>>>> 899836acd5f0
 	} finally {
 		await parent.close();
 	}

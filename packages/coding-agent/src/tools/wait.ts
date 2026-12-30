@@ -67,8 +67,18 @@ const WAIT_SHORT_MS = 5_000;
 const WAIT_TOP_MIN_MS = 4 * 60_000;
 /** How long before its cache entry expires a wait's top window returns. */
 const WAIT_CACHE_MARGIN_MS = 60_000;
+<<<<<<< HEAD
 /** Longest top window of a wait, whatever the cache lifetime: how long a stuck job can go unnoticed. */
 const WAIT_TOP_MAX_MS = 10 * 60_000;
+||||||| 571236a1085b
+/** Longest top window of a wait, whatever the cache lifetime. */
+const WAIT_TOP_MAX_MS = 30 * 60_000;
+=======
+/** Longest top window of a wait, whatever the cache lifetime. */
+const WAIT_TOP_MAX_MS = 30 * 60_000;
+/** Largest `setTimeout` delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+>>>>>>> 899836acd5f0
 /** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
@@ -88,6 +98,15 @@ const RECENTLY_EVICTED_SHOWN = 3;
 function waitTopMs(entry: PromptCacheEntry | undefined): number {
 	if (!entry) return WAIT_TOP_MIN_MS;
 	return Math.min(Math.max(entry.ttlMs - WAIT_CACHE_MARGIN_MS, WAIT_TOP_MIN_MS), WAIT_TOP_MAX_MS);
+}
+
+/**
+ * How long a wait on an agent's own jobs blocks with nothing new when the agent has nothing else to
+ * do: the `wait.idleTimeout` duration, the ladder's top window, or no limit (undefined).
+ */
+export function jobWaitLimitMs(idleTimeout: WaitIdleTimeout, entry: PromptCacheEntry | undefined): number | undefined {
+	if (idleTimeout === "none") return undefined;
+	return idleTimeout === "ladder" ? waitTopMs(entry) : Math.min(idleTimeout, MAX_TIMER_MS);
 }
 
 /** Back-to-back waits that each elapsed with nothing new. */
@@ -189,8 +208,12 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
+		if (pendingReply) {
+			replies.from.push(to);
+			continue;
+		}
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
@@ -716,6 +739,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
+			unsubscribers.push(IrcBus.global().onQueuedSendSettled(messaging.senderId, checkReplies));
 			for (const id of asked) {
 				const session = messaging.registry.get(id)?.session;
 				if (!session) continue;
@@ -727,6 +751,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					}),
 				);
 			}
+			// On a worker, a queued reply can settle between the checks above, with no one left to wait for.
+			checkReplies();
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, and a reply or parent wait on the agents that can still answer (a

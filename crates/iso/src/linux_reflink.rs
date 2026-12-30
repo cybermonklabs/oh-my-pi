@@ -8,38 +8,193 @@
 //! is no mount or kernel state to undo, so [`stop`](IsolationBackend::stop) is
 //! a recursive remove.
 
+<<<<<<< HEAD
 os_clone_backend!(
 	LinuxReflinkBackend,
 	LinuxReflink,
 	target_os = "linux",
 	"Linux FICLONE reflink isolation is only available on Linux"
 );
+||||||| 571236a1085b
+use std::path::Path;
+
+use async_trait::async_trait;
+
+#[cfg(not(target_os = "linux"))]
+use crate::IsoError;
+use crate::{BackendKind, IsoResult, IsolationBackend, ProbeResult};
+
+pub struct LinuxReflinkBackend;
+
+pub fn backend() -> &'static dyn IsolationBackend {
+	&LinuxReflinkBackend
+}
+
+#[async_trait]
+impl IsolationBackend for LinuxReflinkBackend {
+	fn kind(&self) -> BackendKind {
+		BackendKind::LinuxReflink
+	}
+
+	fn probe(&self) -> ProbeResult {
+		#[cfg(target_os = "linux")]
+		{
+			ProbeResult::available()
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			ProbeResult::unavailable("Linux FICLONE reflink isolation is only available on Linux")
+		}
+	}
+
+	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::start(lower, merged)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (lower, merged);
+			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
+		}
+	}
+
+	fn clone_tree(&self, lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::clone_tree(lower, merged, skip)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (lower, merged, skip);
+			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
+		}
+	}
+
+	fn stop(&self, merged: &Path) -> IsoResult<()> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::stop(merged)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = merged;
+			Ok(())
+		}
+	}
+}
+=======
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+
+#[cfg(not(target_os = "linux"))]
+use crate::IsoError;
+use crate::{BackendKind, CloneExclusions, IsoResult, IsolationBackend, ProbeResult};
+
+pub struct LinuxReflinkBackend;
+
+pub fn backend() -> &'static dyn IsolationBackend {
+	&LinuxReflinkBackend
+}
+
+#[async_trait]
+impl IsolationBackend for LinuxReflinkBackend {
+	fn kind(&self) -> BackendKind {
+		BackendKind::LinuxReflink
+	}
+
+	fn probe(&self) -> ProbeResult {
+		#[cfg(target_os = "linux")]
+		{
+			ProbeResult::available()
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			ProbeResult::unavailable("Linux FICLONE reflink isolation is only available on Linux")
+		}
+	}
+
+	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::start(lower, merged)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (lower, merged);
+			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
+		}
+	}
+
+	fn clone_tree(
+		&self,
+		lower: &Path,
+		merged: &Path,
+		exclusions: &CloneExclusions,
+	) -> IsoResult<Vec<PathBuf>> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::clone_tree(lower, merged, exclusions)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (lower, merged, exclusions);
+			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
+		}
+	}
+
+	fn stop(&self, merged: &Path) -> IsoResult<()> {
+		#[cfg(target_os = "linux")]
+		{
+			imp::stop(merged)
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = merged;
+			Ok(())
+		}
+	}
+}
+>>>>>>> 899836acd5f0
 
 #[cfg(target_os = "linux")]
 mod imp {
 	use std::{
 		fs::{self, FileTimes, FileType},
 		os::unix::fs::PermissionsExt,
-		path::Path,
+		path::{Path, PathBuf},
 	};
 
 	use crate::{
-		IsoError, IsoResult, cow,
+		CloneExclusions, IsoError, IsoResult, cow,
 		tree::{self, TreeCopy},
 	};
 
 	pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
-		clone_tree(lower, merged, &[])
+		clone_tree(lower, merged, &CloneExclusions::default()).map(drop)
 	}
 
-	pub fn clone_tree(lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
+	pub fn clone_tree(
+		lower: &Path,
+		merged: &Path,
+		exclusions: &CloneExclusions,
+	) -> IsoResult<Vec<PathBuf>> {
 		let lower = tree::canonical_existing_dir(lower, "reflink source", IsoError::other)?;
-		tree::prepare_destination(merged, "reflink clone", tree::remove_existing)?;
+		// An empty directory already there is filled in place: its caller may
+		// know it by its inode. Anything else is replaced.
+		let fill_in_place = tree::is_empty_dir(merged);
+		if !fill_in_place {
+			tree::prepare_destination(merged, "reflink clone", tree::remove_existing)?;
+		}
 		let result = (|| {
-			fs::create_dir(merged)
-				.map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
-			tree::copy_dir_contents(&lower, merged, skip, &Reflink)?;
-			Reflink.finish_dir(&lower, merged)
+			if !fill_in_place {
+				fs::create_dir(merged)
+					.map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
+			}
+			let marked = tree::copy_dir_contents(&lower, merged, exclusions, &Reflink)?;
+			Reflink.finish_dir(&lower, merged)?;
+			Ok(marked)
 		})();
 		if result.is_err() {
 			let _ = fs::remove_dir_all(merged);

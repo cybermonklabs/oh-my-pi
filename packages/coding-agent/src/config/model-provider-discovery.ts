@@ -78,6 +78,14 @@ export interface BuiltInDiscoveryResult {
 	authoritativeProviders: Set<string>;
 	/** Providers whose successful endpoint refresh replaces their prior dynamic discovery slice. */
 	replaceRuntimeProviders: Set<string>;
+	/** Providers whose rows land beside their running rows and remove none (a runtime key's list). */
+	additiveProviders?: Set<string>;
+}
+
+/** A built-in discovery pass, with the model-cache payload behind each provider's rows where one is known. */
+export interface BuiltInDiscoveryPass extends BuiltInDiscoveryResult {
+	/** Per provider with one manager in the pass: the payload its manager reports its rows came from. */
+	payloads: ReadonlyMap<string, string>;
 }
 
 export type ProviderDiscoveryStatus = "idle" | "ok" | "empty" | "cached" | "unavailable" | "unauthenticated";

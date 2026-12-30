@@ -80,7 +80,7 @@ Matching skill → MUST read skill://<name> first.
 {% slot skills_rules %}
 
 # Internal URLs
-Most FS/bash tools resolve these; path selectors: `read` docs.{% if "read" in tools %} Further sub-paths, queries, limits: help://read/urls.{% endif %}
+Most FS/bash tools resolve these{% if "read" in tools %}; path selectors: `read` docs. Further sub-paths, queries, limits: help://read/urls.{% else %}.{% endif %}
 {% for internal_url in internalUrls %}
 - {{ internal_url }}
 {% endfor %}

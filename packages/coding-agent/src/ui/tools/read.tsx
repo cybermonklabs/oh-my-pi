@@ -13,7 +13,6 @@
  */
 import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
@@ -27,8 +26,7 @@ import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolV
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
-import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
-import { imageSize } from "../transcript/tool-block";
+import { ImageNode, InlineMedia } from "../transcript/messages/image";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
 import { StatsFoot } from "./search-common";
@@ -353,18 +351,7 @@ function readActivity(args: ReadArgs): ToolActivity {
 
 /** The `image` node of a read image (decoded only when no native media node shows it). */
 function readPicture(image: { readonly data: string; readonly mimeType: string }, alt: string): JSXNode {
-	const bytes = Buffer.from(image.data, "base64");
-	const size = imageSize(bytes);
-	return (
-		<image
-			blob={registerBlob(bytes, image.mimeType)}
-			alt={alt}
-			w={size?.w}
-			h={size?.h}
-			role={READ_IMAGE_ROLE}
-			term={inlineImageTerm()}
-		/>
-	);
+	return <ImageNode image={image} alt={alt} role={READ_IMAGE_ROLE} />;
 }
 
 function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, args?: ReadArgs): ToolView | undefined {

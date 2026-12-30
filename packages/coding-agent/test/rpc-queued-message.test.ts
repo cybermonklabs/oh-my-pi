@@ -158,8 +158,9 @@ describe("RPC queued-message editing", () => {
 			expect(updates.at(-1)?.followUp).toEqual(["second"]);
 			expect((await client.getState()).queuedMessages).toEqual(updates.at(-1)!);
 
-			// Snapshot-string-removal invariant: every chip string in a snapshot, passed back
-			// verbatim to remove_queued_message with its queue, removes that message.
+			// Snapshot-string-removal invariant: every untagged chip string in a snapshot,
+			// passed back verbatim to remove_queued_message with its queue, removes
+			// that message (tagged sendUserInput chips are listed but never removable).
 			const snapshot = (await client.getState()).queuedMessages;
 			for (const queue of ["steering", "followUp"] as const) {
 				for (const text of snapshot[queue]) {
@@ -534,13 +535,18 @@ describe("RPC queued-message editing", () => {
 			30_000,
 		);
 
-		test("gives an aborted prompt its own run's outcome, not that of the run resume starts for the held follow-up", async () => {
-			const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
-			await client.resume();
-			await client.waitForSettled(10_000);
-			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
-			expect(userTexts(await client.getMessages()).at(-1)).toEqual([{ type: "text", text: FOLLOW_UP }]);
-		}, 30_000);
+		test.each(["resume", "promote_queued_message"] as const)(
+			"gives an aborted prompt its own run's outcome, not that of the run %s starts for the held follow-up",
+			async command => {
+				const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
+				if (command === "resume") await client.resume();
+				else expect(await client.promoteQueuedMessage(FOLLOW_UP)).toEqual({ promoted: true });
+				await client.waitForSettled(10_000);
+				expect(frames.resultsOf(promptId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+				expect(userTexts(await client.getMessages()).at(-1)).toEqual([{ type: "text", text: FOLLOW_UP }]);
+			},
+			30_000,
+		);
 
 		// A regression leaves the queued prompt's result owed, so a host awaiting it hangs.
 		test.each<[string, () => Promise<unknown>, unknown]>([

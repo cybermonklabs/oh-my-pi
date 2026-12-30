@@ -233,6 +233,7 @@ describe("fullscreen screen mode", () => {
 	it("writes the whole transcript into history once at the shutdown flush", () => {
 		const { term } = mount([block("a", 4), block("b", 4)]);
 		scrollTo(term, 0);
+		for (const node of term.surface.main()) settle(node);
 		term.backend.flush();
 		expect(term.fullscreen()).toBeUndefined();
 		expect(term.history()).toEqual([...block("a", 4).lines, ...block("b", 4).lines]);
@@ -257,6 +258,7 @@ describe("fullscreen screen mode", () => {
 		screen.set("inline");
 		term.render();
 		expect(term.fullscreen()).toBeUndefined();
+		for (const node of term.surface.main()) settle(node);
 		term.backend.flush();
 		expect(term.history()).toEqual([...block("a", 8).lines, ...block("b", 3).lines]);
 	});

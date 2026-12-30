@@ -41,12 +41,19 @@ function harness(
 	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
 		{
-			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			applyThinkingLevel: () => {},
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
+<<<<<<< HEAD
 			notePromptShapeChanging: () => {},
 			clearActiveRetryFallback: () => {},
+||||||| 571236a1085b
+			clearInheritedProviderPromptCacheKey: () => {},
+			clearActiveRetryFallback: () => {},
+=======
+			clearInheritedProviderPromptCacheKey: () => {},
+>>>>>>> 899836acd5f0
 			emit: () => {},
 		} as unknown as ModelControlsHost,
 		{ thinkingLevelCeiling: options.ceiling },

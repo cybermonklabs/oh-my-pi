@@ -4,7 +4,9 @@ import { getLogsDir, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-utils/acp";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
-import { AcpAgent } from "./acp-agent";
+import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../../session/storage-user-warnings";
+import { AcpAgent, type AcpAgentOptions } from "./acp-agent";
+import { ACP_LINE_BYTE_LIMIT, shortenAcpMessage } from "./acp-line-limit";
 
 /** Session and deferred tool UI hook created for an ACP client workspace. */
 export interface AcpSessionHandle {
@@ -29,12 +31,18 @@ export function createAcpConnection(
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
 	onAgent?: (agent: AcpAgent) => void,
+	options?: AcpAgentOptions,
 ): AgentSideConnection {
 	return new AgentSideConnection(connection => {
-		const agent = new AcpAgent(connection, createSession, initialSession);
+		const agent = new AcpAgent(connection, createSession, initialSession, options);
 		onAgent?.(agent);
 		return agent;
 	}, transport);
+}
+
+/** The transport of `omp acp`: JSON-RPC on lines of at most {@link ACP_LINE_BYTE_LIMIT} to the client. */
+export function createAcpTransport(output: WritableStream<Uint8Array>, input: ReadableStream<Uint8Array>): Stream {
+	return ndJsonStream(output, input, { maxBytes: ACP_LINE_BYTE_LIMIT, shorten: shortenAcpMessage });
 }
 
 /**
@@ -71,7 +79,11 @@ function formatConsoleArgs(args: unknown[]): string {
 }
 
 /** Serves ACP over stdio until the peer disconnects, then awaits session teardown before exit. */
-export async function runAcpMode(createSession: AcpSessionFactory, initialSession?: AgentSession): Promise<void> {
+export async function runAcpMode(
+	createSession: AcpSessionFactory,
+	initialSession?: AgentSession,
+	options?: AcpAgentOptions,
+): Promise<void> {
 	// Humans who run `omp acp` by hand see a silent process and assume it is
 	// broken (stdout is the JSON-RPC transport, so nothing may be printed
 	// there). When stdin is a TTY no ACP client is attached — say so on stderr
@@ -86,12 +98,20 @@ export async function runAcpMode(createSession: AcpSessionFactory, initialSessio
 	let agent: AcpAgent | undefined;
 	postmortem.register("acp-session-teardown", reason => agent?.dispose(reason));
 	postmortem.registerStdioDisconnectHandling();
+	// stdout is the transport: the storage provider's warnings go to stderr until the process ends.
+	attachStorageUserWarnings(writeStorageWarningToStderr);
 	const input = stream.Writable.toWeb(isolateProtocolStdout());
 	const output = stream.Readable.toWeb(process.stdin);
-	const transport = ndJsonStream(input, output);
-	const connection = createAcpConnection(transport, createSession, initialSession, createdAgent => {
-		agent = createdAgent;
-	});
+	const transport = createAcpTransport(input, output);
+	const connection = createAcpConnection(
+		transport,
+		createSession,
+		initialSession,
+		createdAgent => {
+			agent = createdAgent;
+		},
+		options,
+	);
 	await connection.closed;
 	await postmortem.quit(0);
 }

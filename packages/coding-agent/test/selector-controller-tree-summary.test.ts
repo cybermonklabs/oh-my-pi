@@ -155,7 +155,12 @@ describe("SelectorController tree branch summaries", () => {
 			summarize,
 			customInstructions: undefined,
 			allowAskReopen: true,
+<<<<<<< HEAD
 			requireIdle: true,
+||||||| 571236a1085b
+=======
+			origin: "outside",
+>>>>>>> 899836acd5f0
 		});
 	});
 });

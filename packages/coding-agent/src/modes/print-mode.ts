@@ -5,21 +5,59 @@
  * - `omp -p "prompt"` - text output
  * - `omp --mode json "prompt"` - JSON event stream
  */
+<<<<<<< HEAD
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+||||||| 571236a1085b
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+=======
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
+>>>>>>> 899836acd5f0
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
+<<<<<<< HEAD
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+||||||| 571236a1085b
+import { $flag, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+=======
+import {
+	$flag,
+	escapeJsonLineBreakers,
+	formatDuration,
+	logger,
+	postmortem,
+	sanitizeText,
+	stringifyDeepJson,
+} from "@oh-my-pi/pi-utils";
+import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
+>>>>>>> 899836acd5f0
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
-import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+} from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
+<<<<<<< HEAD
 import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
+||||||| 571236a1085b
+import { isSilentAbort } from "../session/messages";
+=======
+import { isSilentAbort } from "../session/messages";
+import { SessionExclusiveStopError } from "../session/session-manager";
+import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
+>>>>>>> 899836acd5f0
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -145,6 +183,9 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 	}
 }
 
+/** JSON events can carry tool arguments nested past `JSON.stringify`'s stack. */
+const EVENT_JSON = { probeDepth: true } as const;
+
 /**
  * Serialized print-mode stdout.
  *
@@ -217,9 +258,12 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		}
 		await stdout.drained();
 	});
+	// The storage provider's warnings go to stderr: stdout is the answer (or the JSON stream).
+	const detachStorageWarnings = attachStorageUserWarnings(writeStorageWarningToStderr);
 	try {
 		return await runPrintModeCore(session, options, stdout, () => signalReason !== undefined);
 	} finally {
+		detachStorageWarnings();
 		cancelSignalTeardown();
 	}
 }
@@ -246,41 +290,21 @@ async function runPrintModeCore(
 	if (mode === "json") {
 		const header = session.sessionManager.getHeader();
 		if (header) {
-			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
+			stdout.writeLine(`${escapeJsonLineBreakers(stringifyDeepJson(header, EVENT_JSON)!)}\n`);
 		}
 	}
-	// Set up extensions for print mode (no UI, no command context)
-	await initializeExtensions(session, {
-		mode: mode === "json" ? "json" : "print",
-		reportSendError: (action, err) => {
-			process.stderr.write(
-				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
-			);
-		},
-		reportRuntimeError: err => {
-			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
-		},
-	});
-
-	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
-	// human can review the plan before it executes. Headless print mode has no
-	// surface to review, approve, or exit a plan from, and the turn carries no
-	// deterministic way out of plan mode — the model must voluntarily submit a
-	// valid plan with `propose`, and when it does not the run strands until
-	// the deadline (issue #8272). So do not honor the startup default here; the
-	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
-	// which is wired independently through the prewalk coordinator.
-	const planStartupIgnored =
-		cfgPlanDefaultOnStartup.get(session.settings) &&
-		cfgPlanEnabled.get(session.settings) &&
-		session.sessionManager.buildSessionContext().messages.length === 0 &&
-		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
-		!planYolo;
-	if (planStartupIgnored) {
-		process.stderr.write(
-			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
-		);
-	}
+	// Typed built-ins and extension input share the live MCP manager.
+	const mcpManager = options.mcpManager;
+	const reconnectMcpServer: SlashCommandRuntime["reconnectMcpServer"] = mcpManager
+		? async (name, selected) => {
+				const state = await reconnectMcpManagerServer(mcpManager, name, selected);
+				if (state) {
+					// Print mode has no tools-changed callback to refresh the session binding.
+					await session.refreshMCPTools(mcpManager.getTools());
+				}
+				return state;
+			}
+		: undefined;
 
 	// process.stderr.write is fire-and-forget as well: a diagnostic buffered
 	// behind a backpressured pipe would still be undelivered when runPrintMode
@@ -302,27 +326,18 @@ async function runPrintModeCore(
 	// The runtime is rebuilt per dispatch: an earlier positional message (e.g.
 	// `/move`, `/wt`) may have changed the session cwd, and manager state may
 	// have moved since the last one.
-	const mcpManager = options.mcpManager;
 	const builtinRuntimeFor = (): SlashCommandRuntime => ({
 		session,
 		sessionManager: session.sessionManager,
 		settings: session.settings,
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
+		// The CLI's command: input from outside the session.
+		origin: "outside",
 		refreshCommands: () => {},
 		reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 		mcpManager,
-		reconnectMcpServer: mcpManager
-			? async (name, selected) => {
-					const state = await reconnectMcpManagerServer(mcpManager, name, selected);
-					if (state) {
-						// Print mode wires no tools-changed callback; refresh the
-						// session binding so later prompts see the recovered tools.
-						await session.refreshMCPTools(mcpManager.getTools());
-					}
-					return state;
-				}
-			: undefined,
+		reconnectMcpServer,
 		// `/retry` only schedules its continuation (`session.retry()` posts a
 		// post-prompt task) and returns before the retried turn streams: hold
 		// the dispatch open until the session is idle — same pairing as the
@@ -344,6 +359,12 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The drop of an input the session handed back unserved (it was disposing, say): no earlier answer is printed as
+	// that input's, and the run fails unless a signal's teardown owns its exit.
+	let droppedInput: PromptDroppedError | undefined;
+	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
+	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
+	let lastRunRouteStop: AgentRouteStop | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -414,10 +435,12 @@ async function runPrintModeCore(
 		persistenceFailure = error;
 		writeStderrLine(formatPersistenceFailure(error.message));
 	});
-	session.sessionManager.onPersistenceNotice(notice => {
-		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
-	});
+	session.sessionManager.onPersistenceNotice(
+		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
+		{ includeArchive: true },
+	);
 
+<<<<<<< HEAD
 	// An --output-schema run's result is the yield that ended its last prompt.
 	const schemaRun = options.outputSchema !== undefined;
 	const yieldItems: YieldItem[] = [];
@@ -488,11 +511,24 @@ async function runPrintModeCore(
 	};
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
+||||||| 571236a1085b
+	// Always subscribe to enable session persistence via _handleAgentEvent
+=======
+	// Always subscribe to enable session persistence via _handleAgentEvent.
+	// Subscribed before initializeExtensions so events from a turn a
+	// session_start/resources_discover handler triggers are not lost.
+>>>>>>> 899836acd5f0
 	session.subscribe(event => {
+<<<<<<< HEAD
 		if (schemaRun) trackYield(event);
+||||||| 571236a1085b
+=======
+		if (event.type === "agent_start") lastRunRouteStop = undefined;
+		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
+>>>>>>> 899836acd5f0
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
+			stdout.writeLine(`${escapeJsonLineBreakers(stringifyDeepJson(printableEvent(event), EVENT_JSON)!)}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -509,10 +545,46 @@ async function runPrintModeCore(
 			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
-			// (offline, an outage) must say why instead of looking like a slow answer.
-			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+			// (offline, an outage) must say why instead of looking like a slow answer,
+			// and how long it waits, as the terminal's retry line does.
+			writeStderrLine(
+				`Retrying (${event.attempt}/${event.maxAttempts}) in ${formatDuration(event.delayMs)}: ${singleLine(httpErrorReason(event.errorMessage))}`,
+			);
 		}
 	});
+	// Set up extensions for print mode (no UI, no command context)
+	await initializeExtensions(session, {
+		mode: mode === "json" ? "json" : "print",
+		reportSendError: (action, err) => {
+			process.stderr.write(
+				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
+			);
+		},
+		reportRuntimeError: err => {
+			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
+		},
+		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+	});
+
+	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
+	// human can review the plan before it executes. Headless print mode has no
+	// surface to review, approve, or exit a plan from, and the turn carries no
+	// deterministic way out of plan mode — the model must voluntarily submit a
+	// valid plan with `propose`, and when it does not the run strands until
+	// the deadline (issue #8272). So do not honor the startup default here; the
+	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
+	// which is wired independently through the prewalk coordinator.
+	const planStartupIgnored =
+		cfgPlanDefaultOnStartup.get(session.settings) &&
+		cfgPlanEnabled.get(session.settings) &&
+		session.sessionManager.buildSessionContext().messages.length === 0 &&
+		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
+		!planYolo;
+	if (planStartupIgnored) {
+		process.stderr.write(
+			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
+		);
+	}
 
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
@@ -614,12 +686,30 @@ async function runPrintModeCore(
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
+<<<<<<< HEAD
 		// Each prompt owes its own result; a `/retry` goes on with the same prompt.
 		if (schemaRun) {
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+||||||| 571236a1085b
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
+=======
+		try {
+			await logger.time("print:prompt", () =>
+				submitCliPrompt(cliPromptHost, text, { images, commandStart, throwOnDrop: true }),
+			);
+		} catch (error) {
+			if (!(error instanceof PromptDroppedError)) throw error;
+			// The session handed the input back with no turn. A cost-cap refusal reports itself below. Any other drop
+			// leaves this input unserved, so no earlier answer is printed as its result; a signal's teardown still owns
+			// the error report and the exit status then.
+			if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
+			droppedInput = error;
+			if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
+		}
+>>>>>>> 899836acd5f0
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -630,7 +720,13 @@ async function runPrintModeCore(
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
+<<<<<<< HEAD
 		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
+||||||| 571236a1085b
+		if (strictMCPFailure) break;
+=======
+		if (strictMCPFailure || droppedInput) break;
+>>>>>>> 899836acd5f0
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -657,6 +753,7 @@ async function runPrintModeCore(
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait.
 	let asyncWaitExpired = false;
+<<<<<<< HEAD
 	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
 		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
@@ -666,6 +763,11 @@ async function runPrintModeCore(
 			if (schemaRun) await session.waitForIdle();
 			return;
 		}
+||||||| 571236a1085b
+	if (admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings)) {
+=======
+	if (admittedAgentTurn && !strictMCPFailure && !droppedInput && cfgAsyncPrintWake.get(session.settings)) {
+>>>>>>> 899836acd5f0
 		const { deadline } = options;
 		const deadlineReached = Promise.withResolvers<true>();
 		// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
@@ -725,15 +827,20 @@ async function runPrintModeCore(
 	// includes and only dispose cancels: skip it so teardown can run.
 	if (!asyncWaitExpired) await session.waitForIdle();
 
-	// Read via the session accessor, not the raw state tail: a classifier
-	// refusal is pruned from active context at settle, and an aborted turn
-	// can trail synthetic tool results — both would hide the terminal
-	// assistant message (and its error) from a last-element read.
-	const assistantMsg = admittedAgentTurn ? session.getLastAssistantMessage() : undefined;
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.
 	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
+	// A run the route hook stopped before any request ends with no assistant message: reading the session's
+	// last assistant message would print an earlier turn's answer (or nothing on a fresh session) and exit 0.
+	const routeStop = admittedAgentTurn && !strictMCPFailure && !costCapped ? lastRunRouteStop : undefined;
+	// Read via the session accessor, not the raw state tail: a classifier
+	// refusal is pruned from active context at settle, and an aborted turn
+	// can trail synthetic tool results — both would hide the terminal
+	// assistant message (and its error) from a last-element read.
+	// After a dropped input the last assistant message answers an earlier input, not that one: it is not the result.
+	const assistantMsg =
+		admittedAgentTurn && !routeStop && !droppedInput ? session.getLastAssistantMessage() : undefined;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
 	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
@@ -743,6 +850,7 @@ async function runPrintModeCore(
 		invalidYieldLoop === undefined &&
 		!strictMCPFailure &&
 		!costCapped &&
+<<<<<<< HEAD
 		assistantMsg !== undefined &&
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
@@ -797,17 +905,36 @@ async function runPrintModeCore(
 		}
 	}
 
+||||||| 571236a1085b
+		assistantMsg !== undefined &&
+		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
+		!isSilentAbort(assistantMsg) &&
+		!signalTeardownActive();
+
+=======
+		!signalTeardownActive() &&
+		(routeStop !== undefined ||
+			(assistantMsg !== undefined &&
+				(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
+				!isSilentAbort(assistantMsg)));
+>>>>>>> 899836acd5f0
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
+<<<<<<< HEAD
 	if (mode === "text" && answered) {
+||||||| 571236a1085b
+	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+=======
+	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped && !droppedInput) {
+>>>>>>> 899836acd5f0
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
 				assistantMsg.stopReason !== "error" &&
 				assistantMsg.stopReason !== "aborted"
 			) {
-				process.stderr.write(`${sanitizeText(assistantMsg.errorMessage)}\n`);
+				process.stderr.write(`${sanitizeText(assistantMsg.errorDisplayMessage ?? assistantMsg.errorMessage)}\n`);
 			}
 
 			// Output text content; narration the provider returned as thinking is part of the reply.
@@ -833,7 +960,7 @@ async function runPrintModeCore(
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
+			terminalFailure || costCapped || droppedInput
 				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
 				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
@@ -850,19 +977,23 @@ async function runPrintModeCore(
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
 	//
 	// A latched store failure rethrows from `dispose()`; report it as lost
-	// durability rather than letting it escape as a raw fatal dump.
+	// durability rather than letting it escape as a raw fatal dump. The latch
+	// holds the latest failure, which may not be the one the observer first heard.
+	// An exclusive stop already wrote its reason to stderr.
 	let durabilityFailure = false;
 	try {
 		await stdout
 			.drained()
 			.finally(() => session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS }));
 	} catch (error) {
-		if (!persistenceFailure || error !== persistenceFailure) throw error;
-		durabilityFailure = true;
-		// The store is still failing at teardown, so this is the moment the
-		// transcript stops being retryable and becomes lost.
-		writeStderrLine(formatPersistenceDurabilityFailure(persistenceFailure.message));
-		await stderrTail;
+		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
+		else {
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
+			durabilityFailure = true;
+			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
+			await stderrTail;
+		}
 	}
 
 	// Event forwarding stays live during disposal (e.g. a settling tool).
@@ -870,9 +1001,11 @@ async function runPrintModeCore(
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.
-	if (mode === "text" && terminalFailure && assistantMsg) {
-		const errorLine = sanitizeText(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
-		if (!process.stderr.write(`${errorLine}\n`)) {
+	if (mode === "text" && terminalFailure) {
+		const errorLine =
+			routeStop?.reason ??
+			(assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`));
+		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			process.stderr.once("drain", resolve);
 			await promise;
@@ -880,9 +1013,26 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
+<<<<<<< HEAD
 	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
 	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
 	if (schemaFailed) return OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE;
 	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+||||||| 571236a1085b
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+=======
+	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
+	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
+	if (
+		terminalFailure ||
+		durabilityFailure ||
+		strictMCPFailure ||
+		builtinFailed ||
+		asyncWaitExpired ||
+		droppedFailure
+	) {
+		return 1;
+	}
+>>>>>>> 899836acd5f0
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

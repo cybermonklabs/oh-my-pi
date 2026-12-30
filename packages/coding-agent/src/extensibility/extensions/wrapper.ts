@@ -6,10 +6,12 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	isToolDeadlineMs,
+	ToolCallDeadline,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { deepEqualsAnyDepth, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -76,11 +78,23 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	declare name: string;
 	get description(): string {
 		const description = this.registeredTool.definition.description;
-		const guidance = this.runner.getNativeDelegationGuidance(this.name);
-		return guidance
-			? prompt.render(nativeDelegationTemplate, { description, name: this.name, guidance })
-			: description;
+		const name = this.name;
+		const guidance = this.runner.getNativeDelegationGuidance(name);
+		if (!guidance) return description;
+		const cached = this.#description;
+		if (
+			cached &&
+			Object.is(cached.description, description) &&
+			Object.is(cached.name, name) &&
+			Object.is(cached.guidance, guidance)
+		) {
+			return cached.value;
+		}
+		const value = prompt.render(nativeDelegationTemplate, { description, name, guidance });
+		this.#description = { description, name, guidance, value };
+		return value;
 	}
+	#description: { description: string; name: string; guidance: string; value: string } | undefined;
 	declare parameters: any;
 	declare label: string;
 	declare strict: boolean;
@@ -384,6 +398,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		let replacementInputProvided = false;
+		// Direct dispatches bypass the loop, so their wrapper owns the execution deadline.
+		let deadline: ToolCallDeadline | undefined;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -422,6 +438,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					replacementInputProvided = true;
 					effectiveParams = applied.input as typeof params;
 				}
+				if (isToolDeadlineMs(callResult?.deadlineMs)) {
+					deadline = new ToolCallDeadline(callResult.deadlineMs);
+				}
 			} catch (err) {
 				if (err instanceof Error) {
 					throw err;
@@ -458,11 +477,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Check the actual target against local policy, but never let a masked target
 		// consume or create a cached grant, or reuse approval of different ACP input.
 		const privateApproval = privateParams !== effectiveParams || observableArgs !== displayedArgs;
+		// ACP arguments and their approval snapshot may nest as deep as a transcript line.
 		const acpBypass =
 			!privateApproval &&
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+			deepEqualsAnyDepth(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
 		const resolved = resolveApproval(
@@ -554,6 +574,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				if (context?.approvalUnavailable) {
 					throw new Error(`Tool "${this.tool.name}" requires approval, but ${context.approvalUnavailable}.`);
 				}
+				using approvalWait = new DisposableStack();
+				const resumeDeadline = context?.toolCall?.holdDeadline?.();
+				if (resumeDeadline) approvalWait.defer(resumeDeadline);
 				const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 				if (
 					scheduledCall?.id === toolCallId &&
@@ -569,6 +592,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		if (approvalCheck.required) {
+			using approvalWait = new DisposableStack();
+			const resumeDeadline = context?.toolCall?.holdDeadline?.();
+			if (resumeDeadline) approvalWait.defer(resumeDeadline);
 			const safetyChecks = pendingSafetyChecks.length > 0;
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
@@ -730,18 +756,48 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
+		const executeSignal = deadline ? AbortSignal.any(signal ? [signal, deadline.signal] : [deadline.signal]) : signal;
+		const executeUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined =
+			deadline && onUpdate
+				? partialResult => {
+						if (!deadline.expired) onUpdate(partialResult);
+					}
+				: onUpdate;
+		let executeContext = context;
+		if (deadline && context && (context.addAdditionalContext || context.toolCall?.earlierSettled)) {
+			executeContext = { ...context };
+			if (context.addAdditionalContext) {
+				executeContext.addAdditionalContext = additional => {
+					if (!deadline.expired) context.addAdditionalContext?.(additional);
+				};
+			}
+			const inheritedToolCall = context.toolCall;
+			if (inheritedToolCall?.earlierSettled) {
+				executeContext.toolCall = {
+					...inheritedToolCall,
+					earlierSettled: matches => {
+						// A nested dispatch must pause its own clock as well as the inherited loop clock.
+						const earlier = inheritedToolCall.earlierSettled?.(matches);
+						if (!earlier) return earlier;
+						return earlier.finally(deadline.hold());
+					},
+				};
+			}
+		}
 
 		try {
+			deadline?.start();
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
-			result = await this.runner.runScoped(() =>
+			const running = this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () => {
-					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					executeSignal?.throwIfAborted();
+					return this.tool.execute(toolCallId, privateParams, executeSignal, executeUpdate, executeContext);
 				}),
 			);
+			result = await (deadline ? deadline.race(running) : running);
 		} catch (err) {
 			executionError = toError(err);
 			result = {
@@ -749,6 +805,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				details: undefined as TDetails,
 				isError: true,
 			};
+		} finally {
+			deadline?.dispose();
 		}
 		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		if (!loopDispatchedToolCall) {

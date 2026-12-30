@@ -26,13 +26,16 @@ import {
 	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
+	LOGGED_OUT_BY_USER,
 	matchesReplacementCredential,
 	type OAuthCredential,
 	type OAuthRefreshReason,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import {
-	AuthBrokerClient,
+	type AuthBrokerClientConfig,
+	AuthBrokerCredentialFileError,
+	createAuthBrokerClient,
 	DEFAULT_AUTH_BROKER_BIND,
 	openLocalAuthCredentialStore,
 	startAuthBroker,
@@ -66,8 +69,13 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+<<<<<<< HEAD
 import { EventBus } from "../utils/event-bus";
 import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
+||||||| 571236a1085b
+=======
+import { collectLogoutProviders } from "../slash-commands/helpers/logout";
+>>>>>>> 899836acd5f0
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile } from "./token-file";
@@ -80,6 +88,7 @@ export interface AuthBrokerCommandArgs {
 	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
+		bearerDigestsFile?: string;
 		trustProxyHeaders?: boolean;
 		regenerate?: boolean;
 		via?: string;
@@ -209,9 +218,17 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	postmortem.exitCleanlyOnStopSignals();
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
+<<<<<<< HEAD
 	const token = await ensureTokenFile(getTokenFilePath());
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
+||||||| 571236a1085b
+	const token = await ensureToken();
+	applyUnpausedProviders(await resolveEffectiveSettings());
+=======
+	const bearerTokens = flags.bearerDigestsFile === undefined ? [await ensureToken()] : [];
+	applyUnpausedProviders(await resolveEffectiveSettings());
+>>>>>>> 899836acd5f0
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
@@ -220,12 +237,15 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const handle = startAuthBroker({
 		storage,
 		bind,
-		bearerTokens: [token],
+		bearerTokens,
+		bearerDigestsFile: flags.bearerDigestsFile,
 		trustProxyHeaders: flags.trustProxyHeaders,
 		version: VERSION,
 	});
 	logger.info("auth-broker listening", { url: handle.url });
-	logger.info("auth-broker bearer token loaded", { path: getTokenFilePath(), mode: "0600" });
+	if (flags.bearerDigestsFile === undefined) {
+		logger.info("auth-broker bearer token loaded", { path: getTokenFilePath(), mode: "0600" });
+	}
 
 	// Stopping returns from `serve` and leaves the exit to the process signal handler, which first
 	// waits for a refresh still saving a token the provider already rotated. Exiting here would
@@ -351,7 +371,13 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		if (!providerArg) {
-			const stored = store.listProviders();
+			// Also the providers whose only logins a failure disabled: the logout retires those
+			// tombstones, which a turn would otherwise keep retrying the provider's key for.
+			const stored = [
+				...(await collectLogoutProviders(store.listProviders(), provider =>
+					store.listDisabledCredentials(provider),
+				)),
+			];
 			if (stored.length === 0) {
 				process.stdout.write("No credentials stored.\n");
 				return;
@@ -363,7 +389,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 				rl.close();
 			}
 		}
-		await store.deleteAuthCredentials(providerArg, "logged out by user");
+		await store.deleteAuthCredentials(providerArg, LOGGED_OUT_BY_USER);
 		process.stdout.write(`Logged out of ${providerArg}\n`);
 	} finally {
 		store.close();
@@ -573,7 +599,7 @@ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (brokerConfig) {
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const client = createAuthBrokerClient(brokerConfig);
 		for (const entry of entries) {
 			try {
 				await client.uploadCredential(entry.provider, entry.credential);
@@ -653,7 +679,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"OMP_AUTH_BROKER_URL must be set (or `auth.broker.url` in config.yml). `migrate` uploads local credentials to a configured broker.",
+			"`migrate` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 	if (flags.fromLocal !== true) {
@@ -662,7 +688,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		);
 	}
 
-	const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+	const client = createAuthBrokerClient(brokerConfig);
 	const snapshotResult = await client.fetchSnapshot();
 	if (snapshotResult.status !== 200) throw new Error("Auth broker returned no snapshot");
 	const existing = snapshotResult.snapshot.credentials;
@@ -813,14 +839,23 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 }
 
 async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	const cfg = await resolveAuthBrokerConfig();
+	let cfg: AuthBrokerClientConfig | null;
+	try {
+		cfg = await resolveAuthBrokerConfig();
+	} catch (error) {
+		if (!(error instanceof AuthBrokerCredentialFileError)) throw error;
+		if (flags.json) process.stdout.write(`${JSON.stringify({ ok: false, error: error.message })}\n`);
+		else process.stderr.write(`${error.message}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	if (!cfg) {
-		const message = "No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).";
+		const message = "No auth broker configured. Set OMP_AUTH_BROKER_TOKEN_FILE or OMP_AUTH_BROKER_URL.";
 		if (flags.json) process.stdout.write(`${JSON.stringify({ ok: false, reason: "not_configured" })}\n`);
 		else process.stdout.write(`${chalk.yellow(message)}\n`);
 		return;
 	}
-	const client = new AuthBrokerClient({ url: cfg.url, token: cfg.token });
+	const client = createAuthBrokerClient(cfg);
 	try {
 		const health = await client.healthz();
 		if (flags.json) {

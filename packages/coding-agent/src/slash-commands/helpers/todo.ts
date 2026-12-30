@@ -84,8 +84,9 @@ export function findTaskFuzzy(phases: TodoPhase[], query: string): TodoTaskMatch
 	return undefined;
 }
 
+/** The newest list on the branch, else the session's own. */
 function currentPhases(runtime: SlashCommandRuntime): TodoPhase[] {
-	const fromEntries = getLatestTodoPhasesFromEntries(runtime.sessionManager.getBranch());
+	const fromEntries = getLatestTodoPhasesFromEntries(runtime.sessionManager.getBranchView());
 	return fromEntries.length > 0 ? fromEntries : runtime.session.getTodoPhases();
 }
 

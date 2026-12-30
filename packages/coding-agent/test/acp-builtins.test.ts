@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { PROVENANCE_LABELS, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
@@ -38,7 +38,7 @@ function createRuntime() {
 		_sessionName: undefined as string | undefined,
 		getSessionId: () => "fake-session-id",
 		getSessionFile: () => fakeSessionManager._sessionFile,
-		getBranch: () => [],
+		getBranchView: () => [],
 		appendCustomEntry(customType: string, data?: unknown) {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";
@@ -117,12 +117,15 @@ function createRuntime() {
 		modelRegistry: {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
+			/** The typed resolution asks whether a matched model has credentials; this fake's models all do. */
+			hasConfiguredAuth: () => true,
 			awaitBackgroundRefresh: async () => {},
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
 		setModelSpeed: (_speed: string) => true,
 		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
+		hydratePersistedSubagents: async () => {},
 	};
 	return {
 		output,
@@ -192,9 +195,17 @@ const emptySnapshot = () => ({
 const outputCases: Array<{
 	cmd: string;
 	failed?: boolean;
+<<<<<<< HEAD
 	out: Array<string | RegExp>;
 	/** Substrings the output must not contain. */
 	absent?: string[];
+||||||| 571236a1085b
+const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+=======
+	/** What stopped a compaction, which the host gets with `failed`. */
+	error?: Error;
+	out: Array<string | RegExp>;
+>>>>>>> 0937feb22ad2
 	setup?: (t: Fake) => void;
 }> = [
 	{
@@ -265,6 +276,7 @@ const outputCases: Array<{
 		cmd: "/compact",
 		failed: true,
 		out: ["Compaction failed: no available model"],
+		error: new Error("no available model"),
 		setup: t =>
 			(t.session.compact = async () => {
 				throw new Error("no available model");
@@ -290,10 +302,16 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
+<<<<<<< HEAD
 	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
+||||||| 571236a1085b
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+=======
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, error, out, setup }) => {
+>>>>>>> 0937feb22ad2
 		const t = createRuntime();
 		setup?.(t);
-		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
+		expect(await run(cmd, t.runtime)).toEqual(failed ? { ...FAILED, error } : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
 		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
@@ -396,6 +414,47 @@ describe("ACP builtin slash commands", () => {
 			"Extended context disabled for this session.",
 			"Extended context is off.",
 		]);
+	});
+
+	it.each([
+		{ name: "an overlay value", layer: "overlay", overlay: "extendedContext: true\n", cmd: "off", effective: true },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
+		{ name: "an overlay null", layer: "overlay", overlay: "extendedContext: null\n", cmd: "on", effective: false },
+		{ name: "a project value", layer: "project", project: "extendedContext: true\n", cmd: "off", effective: true },
+		{
+			name: "an overlay over a project value",
+			layer: "overlay",
+			overlay: "extendedContext: true\n",
+			project: "extendedContext: false\n",
+			cmd: "off",
+			effective: true,
+		},
+	] as const)("names the layer that keeps extended context: $name", async row => {
+		using tempDir = TempDir.createSync("@pi-extended-context-shadowed-");
+		const cwd = tempDir.join("project");
+		const overlay = tempDir.join("overlay.yml");
+		if (row.overlay) await Bun.write(overlay, row.overlay);
+		if (row.project) await Bun.write(path.join(cwd, ".omp", "config.yml"), row.project);
+		// Ambient overlays would join the layers under test.
+		const previousConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		try {
+			const { output, runtime } = createRuntime();
+			runtime.settings = await Settings.loadReadOnly({
+				agentDir: tempDir.join("agent"),
+				cwd,
+				configFiles: row.overlay ? [overlay] : [],
+			});
+			expect(await run(`/extended-context ${row.cmd}`, runtime)).toEqual(CONSUMED);
+			expect(cfgExtendedContext.get(runtime.settings)).toBe(row.effective);
+			// The reply reports the global write and the layer that keeps the old state here.
+			expect(output).toHaveLength(1);
+			expect(output[0]).toContain(PROVENANCE_LABELS.global);
+			expect(output[0]).toContain(`${PROVENANCE_LABELS[row.layer]} keeps it ${row.effective ? "on" : "off"}`);
+		} finally {
+			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+			else process.env.PI_CONFIG_FILES = previousConfigFiles;
+		}
 	});
 
 	it("forces a tool and returns remaining prompt text", async () => {
@@ -909,6 +968,23 @@ describe("/move", () => {
 		}
 	});
 
+	it("refreshes discovery once through the shared cwd rescope instead of reloading plugins again", async () => {
+		using target = TempDir.createSync("@omp-move-discover-once-");
+		const { runtime, session } = createRuntime();
+		const originalProjectDir = getProjectDir();
+		const discover = spyOn(session, "refreshSkillsAndCommands");
+		const reload = spyOn(runtime, "reloadPlugins");
+		try {
+			expect(await run(`/move ${target.path()}`, runtime)).toEqual(CONSUMED);
+			expect(discover).toHaveBeenCalledTimes(1);
+			expect(reload).not.toHaveBeenCalled();
+		} finally {
+			discover.mockRestore();
+			reload.mockRestore();
+			setProjectDir(originalProjectDir);
+		}
+	});
+
 	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
 		using target = TempDir.createSync("omp-acp-move-streaming-");
 		const targetDir = target.path();
@@ -955,8 +1031,16 @@ describe("/move", () => {
 		expect(fakeSessionManager._movedTo).toBeUndefined();
 	});
 
+<<<<<<< HEAD
 	it("disposes the session when headless workspace rollback cannot recover", async () => {
 		using target = TempDir.createSync("omp-acp-move-fatal-");
+||||||| 571236a1085b
+	it("disposes the session when headless workspace rollback cannot recover", async () => {
+		using target = TempDir.createSync("@omp-acp-move-fatal-");
+=======
+	it("disposes the session with a stop of its jobs when headless workspace rollback cannot recover", async () => {
+		using target = TempDir.createSync("@omp-acp-move-fatal-");
+>>>>>>> 0937feb22ad2
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
 		const dispose = spyOn(session, "dispose");
@@ -964,6 +1048,7 @@ describe("/move", () => {
 		try {
 			expect(await run(`/move ${target.path()}`, runtime)).toEqual(CONSUMED);
 			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose).toHaveBeenCalledWith({ ownedJobsEnd: "stop" });
 			expect(output.some(text => text.includes("failed to re-align workspace"))).toBe(true);
 		} finally {
 			setProjectDir(originalProjectDir);

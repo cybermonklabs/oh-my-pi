@@ -42,6 +42,7 @@ import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { holdSettle, type OverlayHandle, type TranscriptBlock } from "../../ui/shell";
 import "../../ui/styles/apps/screen/look";
+<<<<<<< HEAD
 import {
 	type BtwAsideDelivery,
 	type BtwAsideHandBack,
@@ -54,6 +55,21 @@ import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { sideTernExe } from "../../tools/side-tern";
 import { cfgBtwInject, cfgBtwTernActions, cfgSteeringTarget } from "../settings";
+||||||| 571236a1085b
+import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
+import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
+import { sanitizeErrorLine } from "../view-model/chrome/error-block";
+import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
+import type { DroppedPrompt } from "../../session/agent-session-types";
+import { cfgBtwInject } from "../settings";
+=======
+import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
+import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
+import { sanitizeErrorLine } from "../view-model/chrome/error-block";
+import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
+import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
+import { cfgBtwInject } from "../settings";
+>>>>>>> 899836acd5f0
 import type { InteractiveModeContext } from "../types";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -74,6 +90,8 @@ interface BtwRequest extends BtwTurnStart {
 	store: BtwHistoryStore;
 	/** At least one checkpoint belongs to this request; later failures must block lifecycle changes. */
 	persisted: boolean;
+	/** Notice placement from the answered turn, retained through a failed terminal checkpoint. */
+	notices?: SideConversationNotices;
 	/** `btw.inject` eligibility when asked, fixed so instruction, highlighted block, and inject key agree. */
 	injectEnabled: boolean;
 	/** Set when the request completed while active with visible text: what copy and branch act on. */
@@ -1411,6 +1429,7 @@ export class BtwController {
 			},
 		};
 		try {
+<<<<<<< HEAD
 			if (submission) {
 				await session.prompt(text, {
 					...delivery,
@@ -1430,6 +1449,35 @@ export class BtwController {
 					{ ...delivery, queueChipText: text, keywordSource },
 				);
 			}
+||||||| 571236a1085b
+			await session.prompt(text, {
+				expandPromptTemplates: false,
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				onPromptQueued: () => {
+					queued = true;
+				},
+				onPromptAdmitted: () => {
+					admitted = true;
+					settle(true);
+				},
+			});
+=======
+			await session.prompt(text, {
+				expandPromptTemplates: false,
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				// A person's `/btw` inject: input from outside the session.
+				origin: "outside",
+				onPromptQueued: () => {
+					queued = true;
+				},
+				onPromptAdmitted: () => {
+					admitted = true;
+					settle(true);
+				},
+			});
+>>>>>>> 899836acd5f0
 			// A drop while queueing resolves without admission: nothing was sent.
 			if (!admitted && !reclaimed) settle(false);
 		} catch (error) {
@@ -1560,8 +1608,15 @@ export class BtwController {
 			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
 			this.#storeKey = key;
 		}
+<<<<<<< HEAD
 		this.#storeSession = this.#viewSession;
 		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
+||||||| 571236a1085b
+		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
+=======
+		const manager = this.#sessionManager;
+		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, { scope, storeMask: () => manager.storeMask() });
+>>>>>>> 899836acd5f0
 		const pending = this.#storePromise;
 		try {
 			const store = await pending;
@@ -1887,7 +1942,9 @@ export class BtwController {
 	}
 
 	#persist(request: BtwRequest, retry = false): Promise<boolean> {
-		const pending = retry ? request.store.retry(request.record) : request.store.upsert(request.record);
+		const pending = retry
+			? request.store.retry(request.record, request.notices)
+			: request.store.upsert(request.record, request.notices);
 		const write = pending.then(
 			() => {
 				request.persisted = true;
@@ -1943,6 +2000,7 @@ export class BtwController {
 
 	async #runRequest(request: BtwRequest): Promise<void> {
 		try {
+<<<<<<< HEAD
 			await this.#answer(request);
 		} finally {
 			if (request.span) this.#spanTurnSettled(request, request.span);
@@ -1964,12 +2022,19 @@ export class BtwController {
 				this.#replays.get(request.record.id) ??
 				(model ? btwHistoryMessages(model, request.history ?? [], flags) : []);
 			const { replyText, assistantMessage, messages } = await runBtwTurn(request.session, {
+||||||| 571236a1085b
+			const { replyText, assistantMessage } = await runBtwTurn(request.session, {
+=======
+			const { replyText, assistantMessage, notices } = await runBtwTurn(request.session, {
+>>>>>>> 899836acd5f0
 				question: request.question,
 				images: request.images,
 				replay,
 				// The same eligibility as the block and the key: no instruction where a block could never be sent.
 				...flags,
 				conversationKey: request.conversationKey,
+				topicId: request.record.id,
+				notices: request.store.getNotices(request.record.id),
 				onTextDelta: delta => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
@@ -2008,11 +2073,22 @@ export class BtwController {
 				request.span.metaByTurn.set(request.spanTurnIndex, { ...prev, delivery: "sending" });
 			}
 			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+<<<<<<< HEAD
 			// A span turn's block that never closed mid-stream (the final text differs) still steers main now.
 			if (resolved !== undefined && request.span) void this.#steerHeld(request, key, resolved.text);
 			else if (resolved !== undefined) {
 				this.#injects.set(key, "ready");
 				this.#injectsChanged(request.record);
+||||||| 571236a1085b
+			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
+			if (request.injectEnabled && getBtwRecordInject(request.record) !== undefined) {
+				this.#injects.set(getBtwTurnKey(request.record), "ready");
+=======
+			request.notices = notices;
+			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
+			if (request.injectEnabled && getBtwRecordInject(request.record) !== undefined) {
+				this.#injects.set(getBtwTurnKey(request.record), "ready");
+>>>>>>> 899836acd5f0
 			}
 			if (this.#isActiveRequest(request)) {
 				request.panel?.setAnswer(replyText);

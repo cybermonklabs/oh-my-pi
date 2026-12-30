@@ -121,8 +121,6 @@ export interface MCPAddWizardCallbacks {
 export interface MCPAddWizardClock {
 	/** Resolves after `ms`. */
 	delay(ms: number): Promise<void>;
-	/** Calls `tick` every `ms` until the returned stop runs. */
-	every(ms: number, tick: () => void): () => void;
 }
 
 export interface MCPAddWizardOptions {
@@ -303,11 +301,19 @@ function errorText(error: unknown): string {
 
 const REAL_CLOCK: MCPAddWizardClock = {
 	delay: ms => Bun.sleep(ms),
+<<<<<<< HEAD
 	every(ms, tick) {
 		const handle = setInterval(tick, ms);
 		handle.unref?.();
 		return () => clearInterval(handle);
 	},
+||||||| 571236a1085b
+	every(ms, tick) {
+		const handle = setInterval(tick, ms);
+		return () => clearInterval(handle);
+	},
+=======
+>>>>>>> 899836acd5f0
 };
 
 function defaultConfigPathLabel(scope: MCPAddScope): string {
@@ -347,8 +353,6 @@ export class MCPAddWizardModel {
 	/** The input step's field. */
 	field = { text: "", cursor: 0 };
 	selected = 0;
-	/** Health-check spinner ticks (the terminal frame). */
-	ticks = 0;
 	readonly cancelKey: string;
 	readonly configPathLabel: (scope: MCPAddScope) => string;
 	#validationError: string | null = null;
@@ -1172,7 +1176,6 @@ export class MCPAddWizardModel {
 			lead: "omp tries the new credentials before saving.",
 			checks: true,
 		};
-		this.ticks = 0;
 		this.#async({
 			...checking,
 			lines: [
@@ -1181,6 +1184,7 @@ export class MCPAddWizardModel {
 			],
 			statuses: [signedIn, { key: "health", state: "busy", label: "Waiting for the server to answer…" }],
 		});
+<<<<<<< HEAD
 		const stop = this.#clock.every(80, () => {
 			if (attempt !== this.#attempt) {
 				stop();
@@ -1191,6 +1195,13 @@ export class MCPAddWizardModel {
 			this.touch();
 		});
 		this.#stopHealthSpinner = stop;
+||||||| 571236a1085b
+		const stop = this.#clock.every(80, () => {
+			this.ticks++;
+			this.touch();
+		});
+=======
+>>>>>>> 899836acd5f0
 		let failure: unknown;
 		let failed = false;
 		try {
@@ -1214,7 +1225,12 @@ export class MCPAddWizardModel {
 			stop();
 			if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
 		}
+<<<<<<< HEAD
 		if (attempt !== this.#attempt) return;
+||||||| 571236a1085b
+		stop();
+=======
+>>>>>>> 899836acd5f0
 		this.#async(
 			failed
 				? {

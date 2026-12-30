@@ -10,8 +10,9 @@ import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
@@ -19,12 +20,21 @@ import {
 	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
+	isRestoreSkippedCallResult,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { RESTORED_SUBAGENTS_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+<<<<<<< HEAD
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool, type EvalToolParams } from "@oh-my-pi/pi-coding-agent/tools/eval";
+||||||| 571236a1085b
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+=======
+import { restoreRunsBatchAgain } from "@oh-my-pi/pi-coding-agent/task/restore";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+>>>>>>> 899836acd5f0
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
@@ -177,6 +187,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		return { manager, toolSession, tools: [waitTool as AgentTool], replayedText: () => replayedText };
 	}
 
+	/** The model's answer to a cut-off `wait` whose outcome is unknown: it calls `wait` again. */
+	const waitAgain: MockResponse = { content: [{ type: "toolCall", name: "wait", arguments: {} }] };
+
 	/** A wait harness plus a session restoring a turn exit recovery closed in `wait` after backgrounding `command` as bg_1. */
 	function openWait(command: string, responses: MockHandler[], ...between: Step[]) {
 		const wait = waitHarness();
@@ -213,18 +226,139 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	const largeHeredoc = `cat <<'EOF'\n${"echo payload-line\n".repeat(1_200)}EOF_SENTINEL\nEOF`;
 
-	it("goes on with a turn a crash cut off before its tool call started, running the call", async () => {
+	it("goes on with a crash-cut turn without replaying the call whose outcome is unknown", async () => {
 		const executed: string[] = [];
-		// The process died before `probe` started: no start marker, no tool result, no session_exit record.
+		// The process died with `probe` unanswered: no start marker, no tool result, no session_exit record.
 		const { session, mock } = open(
 			transcript(user("run the probe"), call("call_1", "probe", { value: "again" })),
 			[probeTool(v => executed.push(v))],
 			[reply("done after restore")],
 		);
 		await restoreAndSettle(session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "done after restore" }] });
+	});
+
+	/** Exit recovery's closing of the cut-off batch, each result passed through `edit`. */
+	const closedWith =
+		(edit: (result: ToolResultMessage) => ToolResultMessage): ((manager: SessionManager) => void) =>
+		m => {
+			const branch = m.getBranch();
+			const closing = createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true });
+			if (!closing) throw new Error("Expected an unfinished turn to close");
+			for (const result of createInterruptedToolResults(branch)) m.appendMessage(edit(result));
+			m.appendMessage(closing);
+		};
+
+	it.each([false, true])("persists a child receipt without replaying an unknown sibling (closed=%s)", async closed => {
+		const previousError = { type: "text" as const, text: "The request failed after the job started" };
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(
+				user("run the probes"),
+				assistantMessage(
+					model,
+					[
+						{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "child" } },
+						{ type: "toolCall", id: "call_2", name: "probe", arguments: { value: "write" } },
+					],
+					{ stopReason: "toolUse" },
+				),
+				// Startup's exit recovery may close the batch first; the child call keeps its own error.
+				...(closed
+					? [
+							closedWith(result =>
+								result.toolCallId === "call_1" ? { ...result, content: [previousError] } : result,
+							),
+						]
+					: []),
+			),
+			[probeTool(v => executed.push(v))],
+			[reply("recovered")],
+		);
+		const forecast = restoreRunsBatchAgain(session.sessionManager.getBranch(), new Set(["call_1", "call_2"]));
+		await expect(session.restoreInterruptedTurn({ relaunched: { call_1: ["Worker"] } })).resolves.toBe(true);
+		await session.waitForIdle();
+		expect({ forecast, executed }).toEqual({ forecast: false, executed: [] });
+		const sent = mock.calls[0]?.context.messages;
+		expect(sent?.find(message => message.role === "toolResult" && message.toolCallId === "call_2")).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
+		expect(sent?.find(message => message.role === "toolResult" && message.toolCallId === "call_1")).toMatchObject({
+			isError: true,
+			content: [
+				{ type: "text", text: expect.stringContaining("Subagent Worker it started was relaunched") },
+				closed ? previousError : { type: "text", text: expect.stringContaining("outcome is unknown") },
+			],
+		});
+		const entry = session.sessionManager
+			.getBranch()
+			.findLast(
+				entry =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "call_1",
+			);
+		expect(entry?.type === "message" && isRestoreSkippedCallResult(entry.message)).toBe(true);
+	});
+
+	it.each([{ __synthetic: true, executed: false }, { mcpOutcome: "not_sent" }])(
+		"forecasts and replays a batch with explicit proof of non-dispatch: %j",
+		async details => {
+			const executed: string[] = [];
+			const { session } = open(
+				transcript(
+					user("run the probe"),
+					call("call_1", "probe", { value: "again" }),
+					closedWith(result => ({ ...result, details })),
+				),
+				[probeTool(v => executed.push(v))],
+				[reply("done")],
+			);
+			expect(restoreRunsBatchAgain(session.sessionManager.getBranch(), new Set(["call_1"]))).toBe(true);
+			await restoreAndSettle(session);
+			expect(executed).toEqual(["again"]);
+		},
+	);
+
+	it("updates an earlier child receipt in the saved transcript without duplicating its tool result", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		manager.appendMessage(user("run the probe"));
+		manager.appendMessage(call("call_1", "probe", { value: "write" }));
+		closedWith(result => ({
+			...result,
+			content: [{ type: "text", text: "Earlier child receipt" }, ...result.content],
+			details: { restoreSkippedCall: true, existingEvidence: "previous restore" },
+		}))(manager);
+		const executed: string[] = [];
+		const { session } = open(manager, [probeTool(v => executed.push(v))], [reply("done")]);
+
+		await expect(session.restoreInterruptedTurn({ ran: { call_1: ["Worker"] } })).resolves.toBe(true);
+		await session.waitForIdle();
+		await manager.flush();
+
+		const results = (await SessionManager.open(file))
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+		expect(results).toHaveLength(1);
+		expect(results[0]).toMatchObject({
+			toolCallId: "call_1",
+			isError: true,
+			content: [
+				{ type: "text", text: expect.stringContaining("read it with `read agent://Worker`") },
+				{ type: "text", text: expect.stringContaining("outcome is unknown") },
+			],
+			details: { restoreSkippedCall: true, existingEvidence: "previous restore" },
+		});
+		expect(executed).toEqual([]);
 	});
 
 	it.each([
@@ -260,7 +394,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			[probeTool(v => executed.push(v))],
 			[reply("waiting on Cut")],
 		);
-		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"], call_old: ["Stale"] })).resolves.toBe(true);
+		await expect(
+			session.restoreInterruptedTurn({ relaunched: { call_1: ["Cut"], call_old: ["Stale"] } }),
+		).resolves.toBe(true);
 		await session.waitForIdle();
 		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
@@ -269,8 +405,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(sent).not.toContain("Stale");
 	});
 
-	it("reports an unfinished background bash job, its label bounded, with unknown outcome to wait and proc without preempting tool replay", async () => {
-		const { manager, toolSession, replayedText, session, mock } = openWait(largeHeredoc, [reply("done")]);
+	it("reports an unfinished background bash job, its label bounded, with unknown outcome to the wait the model calls again and to proc", async () => {
+		const { manager, toolSession, replayedText, session, mock } = openWait(largeHeredoc, [waitAgain, reply("done")]);
 		await restoreAndSettle(session);
 
 		const label = manager.getJob("bg_1")?.label ?? "";
@@ -285,7 +421,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(proc.content).toContain(label);
 		expect(`${replayedText()}${proc.content}`).not.toContain("EOF_SENTINEL");
 		expect(replayedText()).not.toContain("Nothing to wait for");
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls.length).toBe(2);
 		expect(asyncResultText(session)).toBeUndefined();
 
 		manager.evictCompletedJobs();
@@ -294,6 +430,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await manager.getJob(nextId)?.promise;
 	});
 
+<<<<<<< HEAD
 	it("keeps proc handles for shell children and Eval-launched Bash jobs after a JSON round trip", async () => {
 		const dir = TempDir.createSync("omp-restore-bash-jobs-");
 		const cwd = dir.path();
@@ -384,6 +521,11 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 	});
 
 	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
+||||||| 571236a1085b
+	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
+=======
+	it("answers a cut-off tool batch from its unknown outcome before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
+>>>>>>> 899836acd5f0
 		const executed: string[] = [];
 		const { manager, toolSession } = waitHarness();
 		const batch = open(
@@ -403,7 +545,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			toolSession,
 		);
 		await restoreAndSettle(batch.session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
 		const batchText = asyncResultText(batch.session);
 		expect(batchText).toContain("outcome is unknown");
 		expect(batchText).toContain(`── Job bg_1 (${manager.getJob("bg_1")?.label}) ──`);
@@ -418,12 +560,30 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getJob("bg_1")).toBeUndefined();
 	});
 
+<<<<<<< HEAD
 	it("does not turn delivered Bash results into process-exit failures", async () => {
 		const { manager, replayedText, session } = openWait("sleep 1", [reply("done")], m => {
 			m.appendMessage(call("child", "bash", { command: "sleep 2 &" }));
 			m.appendMessage(
 				toolResult("child", "bash", "proc://sleep-2", {
 					details: { backgroundJobs: [{ id: "sleep-2", label: "sleep 2" }] },
+||||||| 571236a1085b
+	it("does not turn an already delivered bash result into a process-exit failure", async () => {
+		const { manager, replayedText, session } = openWait(
+			"sleep 1",
+			[reply("done")],
+			m =>
+				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
+					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
+=======
+	it("does not turn an already delivered bash result into a process-exit failure", async () => {
+		const { manager, replayedText, session } = openWait(
+			"sleep 1",
+			[waitAgain, reply("done")],
+			m =>
+				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
+					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
+>>>>>>> 899836acd5f0
 				}),
 			);
 			m.appendMessage(call("cell", "eval", { language: "js", code: 'await sh("sleep 3 &")' }));
@@ -441,7 +601,93 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getAllJobs()).toEqual([]);
 	});
 
-	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {
+	for (const [label, skipped] of [
+		["records a relaunched subagent without rerunning either crash-cut call", { relaunched: { call_1: ["Worker"] } }],
+		[
+			"does not run again a cut-off call an earlier restore did not run again, whose subagent ran since, and says where its result is",
+			{ ran: { call_1: ["Worker"] } },
+		],
+		["reports ordinary unknown outcomes when restore relaunched no subagent", { relaunched: {} }],
+	] as const) {
+		it(label, async () => {
+			// If this regresses, a call that started a subagent `--restore` relaunched, now or at an earlier restore,
+			// runs again: its subagent's work starts a second time, and the parent gets two results for it.
+			const executed: string[] = [];
+			// The process died while both calls ran: no tool results, no session_exit record.
+			const { session, mock } = open(
+				transcript(
+					user("run both probes"),
+					assistantMessage(
+						model,
+						[
+							{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "first" } },
+							{ type: "toolCall", id: "call_2", name: "probe", arguments: { value: "second" } },
+						],
+						{ stopReason: "toolUse" },
+					),
+				),
+				[probeTool(value => executed.push(value))],
+				[{ content: ["done after restore"], stopReason: "stop" }],
+			);
+
+			await expect(session.restoreInterruptedTurn(skipped)).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(executed).toEqual([]);
+			expect(mock.calls.length).toBe(1);
+			const first = session.agent.state.messages.findLast(
+				message => message.role === "toolResult" && message.toolCallId === "call_1",
+			);
+			const text =
+				first?.role === "toolResult"
+					? first.content.map(part => (part.type === "text" ? part.text : "")).join("")
+					: "";
+			if ("relaunched" in skipped && "call_1" in skipped.relaunched) {
+				expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("`Worker`");
+				expect(text).toContain("is not run again");
+				expect(text).toContain("Subagent Worker it started was relaunched by --restore and goes on with its work.");
+				expect(text).toContain("as its own follow-up turn unless a `wait` takes it");
+				expect(text).toContain(
+					"Any of this call's work that had not started when it was cut off did not run either",
+				);
+			} else if ("ran" in skipped) {
+				expect(text).toContain("is not run again");
+				expect(text).toContain("Subagent Worker it started is not running");
+				expect(text).toContain("read it with `read agent://Worker`");
+			} else {
+				expect(text).not.toContain("is not run again");
+			}
+			// The skip is marked in its details, which a later `--restore` reads, in memory and in the transcript.
+			const isSkip = ("relaunched" in skipped && "call_1" in skipped.relaunched) || "ran" in skipped;
+			expect(first !== undefined && isRestoreSkippedCallResult(first)).toBe(isSkip);
+			await session.sessionManager.flush();
+			const persisted = session.sessionManager
+				.getBranch()
+				.findLast(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolCallId === "call_1",
+				);
+			expect(persisted?.type === "message" && isRestoreSkippedCallResult(persisted.message)).toBe(isSkip);
+			if ("relaunched" in skipped && "call_1" in skipped.relaunched) {
+				expect(
+					session.sessionManager
+						.getBranch()
+						.filter(
+							entry => entry.type === "custom_message" && entry.customType === RESTORED_SUBAGENTS_MESSAGE_TYPE,
+						),
+				).toEqual([
+					expect.objectContaining({
+						content: expect.stringContaining("`Worker`"),
+						display: false,
+					}),
+				]);
+			}
+		});
+	}
+
+	it("goes on with a turn exit recovery closed when the eval state snapshot follows it, answering from its outcome (#16195)", async () => {
 		const executed: string[] = [];
 		// Eval history makes the reopened session persist an eval state snapshot right
 		// after the turn the previous process's exit cut off and resume recovery closed.
@@ -465,7 +711,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(session.hasAbortedToolCallTail).toBe(true);
 
 		await restoreAndSettle(session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
 	});
 
@@ -594,5 +840,186 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	it.each(Object.entries(notRestorable))("hasRestorableTurn rejects: %s", (_label, steps) => {
 		expect(hasRestorableTurn(transcript(...steps).getBranch())).toBe(false);
+	});
+
+	/** The exit record a quit or a `/restart` writes as its session is disposed. */
+	function appendDisposeExit(manager: SessionManager): void {
+		const pendingToolCalls = collectPendingToolCalls(manager.getBranch());
+		manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "dispose",
+			kind: "normal",
+			recordedAt: new Date().toISOString(),
+			...(pendingToolCalls.length > 0 ? { pendingToolCalls } : {}),
+		});
+	}
+
+	/** Exit recovery as a process starts on the session: it closes a turn the recorded exit left unfinished. */
+	function appendExitRecovery(manager: SessionManager): void {
+		const branch = manager.getBranch();
+		const abort = createInterruptedTurnAbortMessage(branch);
+		if (abort) {
+			for (const result of createInterruptedToolResults(branch)) manager.appendMessage(result);
+			manager.appendMessage(abort);
+		}
+	}
+
+	/** What a process writes as it starts on an eval session: exit recovery's closing of a cut-off turn, then a snapshot. */
+	function appendProcessStart(manager: SessionManager): void {
+		appendExitRecovery(manager);
+		manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+	}
+
+	it("runs a cut-off batch again exactly when restoreRunsBatchAgain says so, for each shape writers leave after its reply", async () => {
+		// `task/restore` reads the first run of a batch a replay left only when restore runs that batch again
+		// (`restoreRunsBatchAgain`). If this regresses, that decision and what `restoreInterruptedTurn` does part ways:
+		// a subagent is relaunched beside a batch that runs again, or left while nothing runs its work again.
+		const shapes: Array<{ label: string; after: (manager: SessionManager) => void; runsAgain: boolean }> = [
+			{ label: "nothing after the reply (a crash mid call)", after: () => {}, runsAgain: false },
+			{
+				label: "a model change (a /retry replay's fallback revert), then a kill",
+				after: manager => {
+					manager.appendModelChange(`${model.provider}/${model.id}`);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "exit recovery's closing, then the startup snapshot",
+				after: manager => {
+					appendDisposeExit(manager);
+					appendProcessStart(manager);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "an eval snapshot (a /tree move to the reply), then a kill",
+				after: manager => {
+					manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a model change, then a quit and the next start's exit recovery",
+				after: manager => {
+					manager.appendModelChange(`${model.provider}/${model.id}`);
+					appendDisposeExit(manager);
+					appendExitRecovery(manager); // the reply calls `probe`, not eval: the start writes no eval snapshot
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a model change, then a quit, omp -c and a /restart with no input, in a session with no eval call",
+				after: manager => {
+					manager.appendModelChange(`${model.provider}/${model.id}`);
+					appendDisposeExit(manager);
+					appendExitRecovery(manager);
+					appendDisposeExit(manager);
+					appendExitRecovery(manager);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a model change, then the startup snapshot",
+				after: manager => {
+					manager.appendModelChange(`${model.provider}/${model.id}`);
+					manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a /tree move's snapshot and summary, then a kill",
+				after: manager => {
+					manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+					manager.branchWithSummary(manager.getLeafId(), "S: what the branch did.");
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a /tree move's snapshot, then a /restart",
+				after: manager => {
+					manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+					appendDisposeExit(manager);
+					appendProcessStart(manager);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a /tree move's snapshot, then a quit, omp -c and a /restart with no input",
+				after: manager => {
+					manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime state", false);
+					appendDisposeExit(manager);
+					appendProcessStart(manager);
+					appendDisposeExit(manager);
+					appendProcessStart(manager);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a compaction and the eval snapshot it stores as a message, then a kill",
+				after: manager => {
+					const kept = manager.getLeafId();
+					if (!kept) throw new Error("Expected the reply to keep");
+					manager.appendCompaction("S: the work so far.", undefined, kept, 10_000);
+					manager.appendMessage({
+						role: "custom",
+						customType: EVAL_STATE_CONTEXT_TYPE,
+						content: "eval runtime state",
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					});
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a session switch's closing: the interrupted-turn abort with no results",
+				after: manager => {
+					const abort = createInterruptedTurnAbortMessage(manager.getBranch(), undefined, { assumeExit: true });
+					if (!abort) throw new Error("Expected the switch to close the turn");
+					manager.appendMessage(abort);
+				},
+				runsAgain: false,
+			},
+			{
+				label: "a compaction, then a reply that failed on its key",
+				after: manager => {
+					const kept = manager.getLeafId();
+					if (!kept) throw new Error("Expected the reply to keep");
+					manager.appendCompaction("S: the work so far.", undefined, kept, 10_000);
+					manager.appendMessage(
+						assistantMessage(model, [], {
+							stopReason: "error",
+							errorMessage: "No API key for provider: anthropic",
+							credentialUnavailable: true,
+						}),
+					);
+				},
+				runsAgain: false,
+			},
+		];
+		const seen: Array<{ label: string; rule: boolean; ran: boolean }> = [];
+		for (const { label, after } of shapes) {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({ role: "user", content: "run the probe", timestamp: Date.now() });
+			manager.appendMessage(
+				assistantMessage(
+					model,
+					[{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+					{ stopReason: "toolUse" },
+				),
+			);
+			after(manager);
+			const rule = restoreRunsBatchAgain(manager.getBranch(), new Set(["call_1"]));
+			const executed: string[] = [];
+			const { session: restored } = open(
+				manager,
+				[probeTool(value => executed.push(value))],
+				[{ content: ["done after restore"], stopReason: "stop" }],
+			);
+			if (await restored.restoreInterruptedTurn()) await restored.waitForIdle();
+			await restored.dispose();
+			seen.push({ label, rule, ran: executed.includes("again") });
+		}
+
+		expect(seen).toEqual(shapes.map(({ label, runsAgain }) => ({ label, rule: runsAgain, ran: runsAgain })));
 	});
 });

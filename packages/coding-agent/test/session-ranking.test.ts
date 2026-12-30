@@ -1,12 +1,7 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { gzipSync } from "node:zlib";
-import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { rankSessionSearchMatches } from "./helpers/session-selector";
 import { listSessions, type SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getHistoryDbPath, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 
 function makeSession(id: string, overrides: Partial<SessionInfo> = {}): SessionInfo {
 	return {
@@ -33,7 +28,7 @@ describe("slotted session headers", () => {
 		storage.writeTextSync(
 			"/sessions/project/slotted.jsonl",
 			jsonl(
-				{ type: "title", v: 1, title: "Slot Title", updatedAt },
+				{ type: "title", v: 1, title: "Slot Title", updatedAt, pad: "" },
 				{ type: "session", id: "header-id", cwd: "/repo", title: "Stale Header Title", timestamp: updatedAt },
 				{ type: "message", message: { role: "user", content: "first prompt" } },
 			),
@@ -44,6 +39,7 @@ describe("slotted session headers", () => {
 		]);
 		expect(ids(rankSessionSearchMatches(sessions, "slot"))).toEqual(["header-id"]);
 	});
+<<<<<<< HEAD
 
 	it("cleans history rows for archived slotted sessions by reading the header after the title slot", async () => {
 		using tempDir = TempDir.createSync("test-slotted-archive-");
@@ -79,6 +75,44 @@ describe("slotted session headers", () => {
 		check.close();
 		expect(await Bun.file(path.join(getSessionsDir(root), "project", "legacy-name.jsonl")).exists()).toBe(false);
 	});
+||||||| 571236a1085b
+
+	it("cleans history rows for archived slotted sessions by reading the header after the title slot", async () => {
+		using tempDir = TempDir.createSync("@test-slotted-archive-");
+		const root = tempDir.path();
+		await Bun.write(
+			path.join(root, "archive", "sessions", "project", "legacy-name.jsonl.gz"),
+			gzipSync(
+				jsonl(
+					{ type: "title", v: 1, title: "Archived Slot Title", updatedAt },
+					{ type: "session", version: 3, id: "archive-header-id", timestamp: updatedAt, cwd: "/repo" },
+				),
+			),
+		);
+		const db = new Database(getHistoryDbPath(root));
+		db.run("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL, session_id TEXT)");
+		db.run("INSERT INTO history (prompt, session_id) VALUES ('old prompt', 'archive-header-id')");
+		db.close();
+
+		const result = await runGcCommand({
+			flags: {
+				agentDir: root,
+				archive: true,
+				coldArchiveAfterDays: 30,
+				retainNewestGlobal: 0,
+				retainNewestPerCwd: 0,
+				apply: true,
+			},
+		});
+
+		expect(result.archive?.historyRowsDeleted).toBe(1);
+		const check = new Database(getHistoryDbPath(root));
+		expect(check.prepare("SELECT session_id FROM history").all()).toEqual([]);
+		check.close();
+		expect(await Bun.file(path.join(getSessionsDir(root), "project", "legacy-name.jsonl")).exists()).toBe(false);
+	});
+=======
+>>>>>>> 899836acd5f0
 });
 
 // #16502: a session started with `/skill:<name>` previewed its second prompt or "(no messages)".

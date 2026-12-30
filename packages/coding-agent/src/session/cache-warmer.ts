@@ -25,6 +25,7 @@
  * so an entry whose lifetime outlasts it (Anthropic's 1h tier) is only warmed
  * while a run is active.
  *
+<<<<<<< HEAD
  * A model is warmed only when the catalog declares its refresh: an undeclared
  * provider, an endpoint that refuses its pre-warm, and a request the refresh
  * cannot carry leave the entry to expire. A tier without a declared lifetime
@@ -32,25 +33,67 @@
  * Anthropic's cache keepalive renews the entry's request (`cache_touch`), the
  * entry lives at least until the renewal lapses and the warmer holds its own
  * refreshes off.
+||||||| 571236a1085b
+ * A model is warmed only when its catalog entry (or a models.yml `promptCache`
+ * override) declares a lifetime for the retention tier the request used, so
+ * providers whose replay behavior is unvalidated are never touched.
+=======
+ * A model is warmed only when its catalog entry (or a models.yml `promptCache`
+ * override) declares a lifetime for the retention tier the request used, so
+ * providers whose replay behavior is unvalidated are never touched.
+ *
+ * A request whose `tool_choice` on the wire is another than the default (a
+ * forced tool its provider sends as given, or `none`) is neither tracked nor
+ * warmed ({@link sendsNonDefaultToolChoice}): Anthropic keys the cached messages
+ * on `tool_choice`, so it writes messages the next request, back on the default
+ * choice, does not read, and refreshes none of the entry the request before it
+ * left, which stays the one tracked and kept warm. The agent loop forces a
+ * tool for one turn when the model skips a soft tool requirement.
+>>>>>>> 899836acd5f0
  */
+<<<<<<< HEAD
 import { wireModelKey } from "@oh-my-pi/pi-agent-core";
+||||||| 571236a1085b
+=======
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+>>>>>>> 899836acd5f0
 import {
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	type DispatchHold,
 	type Model,
+	openAICompletionsReasoningOptions,
 	resolveCacheRetention,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+<<<<<<< HEAD
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
+||||||| 571236a1085b
+import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/prompt-cache-prewarm";
+=======
+import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { bedrockSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { openAICompletionsSendsNonDefaultToolChoice } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { mapOpenAIResponsesToolChoiceForTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isOpenAIToolsModel, openAIToolsApi } from "@oh-my-pi/pi-ai/providers/openai-tool-strict";
+import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
+import { isForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
+import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/prompt-cache-prewarm";
+>>>>>>> 899836acd5f0
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult };
+
+/** Why the warmer stopped: a replay would send content OpenAI refused for cyber policy again. */
+const CYBER_POLICY_STOP_REASON = "OpenAI refused the cached request's content (cyber_policy)";
 
 /** Warming mode: "off" disables it, "streaming" protects active runs, "idle" also covers gaps between runs. */
 export type CacheWarmingMode = "off" | "streaming" | "idle";
@@ -124,10 +167,12 @@ const ASSUMED_PROMPT_CACHE_TTL_SECONDS = 300;
 const KEEPALIVE_REFRESH_LEAD_MS = 60_000;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
-/** Minimum remaining cache lifetime for a warming decision to act. */
+/** Least cache lifetime a scheduled refresh leaves, and the most a warming decision needs left to act. */
 const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 /** Status reason while a bridge compaction holds the entry. */
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
+/** Stop reason when the entry has too little lifetime left for a refresh to reach it. */
+const EXPIRY_MARGIN_REASON = "cache expiry safety margin reached";
 
 /**
  * Prompt size from which a streaming wait may be bridged with compaction:
@@ -205,21 +250,45 @@ export function observedPromptCacheTier(usage: Usage): PromptCacheTier | undefin
 	return undefined;
 }
 
+/**
+ * Lifetime of the entry a completed response wrote, as the provider named it in
+ * its per-TTL cache-write breakdown (Anthropic `usage.cache_creation`): the
+ * `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` fields name
+ * their entries' lifetimes. A response that wrote both names the shorter: the
+ * cached prefix lives only as long as its shortest part. Undefined when the
+ * response wrote nothing or the provider does not report the split.
+ */
+export function observedPromptCacheTtlMs(usage: Usage): number | undefined {
+	if ((usage.cttl?.ephemeral5m ?? 0) > 0) return 5 * 60_000;
+	if ((usage.cttl?.ephemeral1h ?? 0) > 0) return 60 * 60_000;
+	return undefined;
+}
+
 /** Prompt size of a response: what its request sent, cached or not. */
 export function promptTokensOf(usage: Usage): number {
 	return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
 /**
- * Whether `message` is the response to a request sent to `model`. A
- * server-side fallback retags the response with the served model, so its
- * fallback marker's `from` names the model the request went to.
+ * The id of the model the request `message` answers went to. A server-side
+ * fallback retags the response with the served model, so its fallback
+ * marker's `from` names the model the request went to.
  */
-function answers(message: AssistantMessage, model: Model<Api>): boolean {
-	if (message.provider !== model.provider) return false;
-	if (message.model === model.id) return true;
+export function requestedModelId(message: AssistantMessage): string {
 	const fallback = message.content.find(block => block.type === "fallback");
-	return fallback?.type === "fallback" && fallback.from.model === model.id;
+	return fallback?.type === "fallback" ? fallback.from.model : message.model;
+}
+
+/**
+ * Whether `message` is the response to a request sent to `model`: the model
+ * the request went to ({@link requestedModelId}) is `model`, or the model a
+ * wrapper transport sent it as ({@link wireModel}: GitLab Duo tags its
+ * responses with the upstream id).
+ */
+export function answersRequestTo(message: AssistantMessage, model: Model<Api>): boolean {
+	if (message.provider !== model.provider) return false;
+	const requested = requestedModelId(message);
+	return requested === model.id || requested === wireModel(model).id;
 }
 
 /**
@@ -239,9 +308,104 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 	return true;
 }
 
+<<<<<<< HEAD
 function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
 	// A successful empty reply already refreshed the cache. Resampling would pay for it twice.
 	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
+||||||| 571236a1085b
+/**
+ * True once the replay starts generating output. Providers with early cache
+ * usage are cut off here; Converse must continue to terminal metadata under
+ * its one-token wire cap.
+ */
+function isGenerationEvent(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_start":
+		case "thinking_start":
+		case "toolcall_start":
+		case "image_end":
+			return true;
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return event.delta.length > 0;
+		default:
+			return false;
+	}
+=======
+/** Whether `model` goes out on `api`, so its compat is that API's. */
+function isApiModel<TApi extends Api>(model: Model<Api>, api: TApi): model is Model<TApi> {
+	return model.api === api;
+}
+
+/**
+ * Whether `request` sends another `tool_choice` than the default (`auto`) on its model: `none`, or a forced choice the
+ * provider sends as given, by the provider's own rule, read on the model the request goes out as ({@link wireModel}: a
+ * wrapper transport's inner model, as Factory Droid's route sends it) and on the API it goes out on (an `openrouter`
+ * model's on Responses, or on chat completions, as {@link openAIToolsApi} routes it). Bedrock sends `auto` for a model
+ * that takes no forced tool use and for a prefix-bound line thinking on the request
+ * ({@link bedrockSendsForcedToolChoice}); chat completions and Responses send no `tool_choice` to a host that takes
+ * none, and `auto` for a forced choice a host does not take, chat completions under the compat it resolves for the
+ * request, the `whenThinking` view with thinking on ({@link openAICompletionsSendsNonDefaultToolChoice},
+ * {@link mapOpenAIResponsesToolChoiceForTools}); elsewhere a forced choice goes out as `auto`, or on Anthropic as no
+ * `tool_choice`, where the compat says `supportsForcedToolChoice` is off. A forced choice Anthropic sends also drops
+ * thinking.
+ */
+export function sendsNonDefaultToolChoice(request: Pick<CacheWarmRequest, "model" | "context" | "options">): boolean {
+	const { context, options } = request;
+	const toolChoice = options.toolChoice;
+	if (toolChoice === undefined || toolChoice === "auto") return false;
+	const model = wireModel(request.model, options);
+	// An `openrouter` model goes out on the API it is routed to under its own compat, as `stream` sends it.
+	const api = isOpenAIToolsModel(model) ? openAIToolsApi(model) : model.api;
+	if (api === "openai-completions") {
+		const completions = model as Model<"openai-completions">;
+		return openAICompletionsSendsNonDefaultToolChoice(
+			completions,
+			{ ...openAICompletionsReasoningOptions(completions, options), toolChoice },
+			Boolean(context.tools?.length),
+		);
+	}
+	if (api === "openai-responses") {
+		const sent = mapOpenAIResponsesToolChoiceForTools(
+			toolChoice,
+			context.tools ?? [],
+			model as Model<"openai-responses">,
+		);
+		return sent !== undefined && sent !== "auto";
+	}
+	if (!isForcedToolChoice(toolChoice)) {
+		return !(toolChoice === "none" && options.toolFreeTurn && isApiModel(model, "anthropic-messages"));
+	}
+	if (isApiModel(model, "bedrock-converse-stream")) {
+		// The reasoning the stream hands the provider: none once the request turns it off.
+		const reasoning = options.disableReasoning || options.forceReasoningOff ? undefined : options.reasoning;
+		return bedrockSendsForcedToolChoice(model, reasoning);
+	}
+	const { compat } = model;
+	return !(compat !== undefined && "supportsForcedToolChoice" in compat && !compat.supportsForcedToolChoice);
+}
+
+/**
+ * True once the replay starts generating output. Providers with early cache
+ * usage are cut off here; Converse must continue to terminal metadata under
+ * its one-token wire cap.
+ */
+function isGenerationEvent(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_start":
+		case "thinking_start":
+		case "toolcall_start":
+		case "image_end":
+			return true;
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return event.delta.length > 0;
+		default:
+			return false;
+	}
+>>>>>>> 899836acd5f0
 }
 
 function price(
@@ -393,6 +557,11 @@ interface ActiveRun extends CacheWarmRequest {
 	entry: TrackedCacheEntry;
 	/** The request can be refreshed without changing its cache key ({@link isReplayable}). */
 	replayable: boolean;
+	/**
+	 * The refresh goes out through hooks that check the entry's expiry again as it is sent, so a decision may act
+	 * on a short-lived entry with less than the full expiry margin left.
+	 */
+	sendChecked: boolean;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -642,10 +811,16 @@ export class CacheWarmer {
 
 	/**
 	 * Keep the prompt cache entry written by `request` warm until `change` reports a difference in the next request.
-	 * Returns the request's dispatch hook: call it each time the provider sends the request (its `onPayload`),
-	 * so the entry's lifetime counts from when it left rather than from a wait for a provider slot.
+	 * Returns the request's dispatch hook: call it each time the transport sends the request, with the time it handed
+	 * the request to its send (`DispatchHold.onDispatch`), so the entry's lifetime counts from when it left rather than
+	 * from a wait for a provider slot. Undefined for a request with another tool choice than the default
+	 * ({@link sendsNonDefaultToolChoice}): it is not tracked, and the entry and run of the request before it stay.
 	 */
-	start(request: CacheWarmRequest, change: () => PromptCacheChange | undefined): () => void {
+	start(
+		request: CacheWarmRequest,
+		change: () => PromptCacheChange | undefined,
+	): ((sentAt?: number) => void) | undefined {
+		if (sendsNonDefaultToolChoice(request)) return undefined;
 		this.#clearRun();
 		// A string key is classified up front. Resolver keys (rotating
 		// credentials) cannot be inspected without consuming them; they start on
@@ -660,9 +835,9 @@ export class CacheWarmer {
 				? undefined
 				: { model: request.model, tier, touchedAt: Date.now(), change, sessionId: request.options.sessionId };
 		// The entry's lifetime, and so the next decision, counts from the send, past any wait for a provider slot.
-		const dispatched = () => {
+		const dispatched = (sentAt = Date.now()) => {
 			if (!entry) return;
-			entry.touchedAt = Date.now();
+			entry.touchedAt = sentAt;
 			const run = this.#run;
 			if (run?.entry !== entry || run.timer === undefined) return;
 			clearTimeout(run.timer);
@@ -689,6 +864,13 @@ export class CacheWarmer {
 			this.#stop("cache lifetime too short to refresh");
 			return dispatched;
 		}
+		// The warmer checks the entry's expiry again as the refresh goes out, in `onPayload` and in its dispatch hold,
+		// which runs before every HTTP attempt. An auth gateway (`transport: "pi-native"`) builds and sends the request
+		// on its own host, and an extension's provider stream or custom API need call neither.
+		const sendChecked =
+			request.model.transport !== "pi-native" &&
+			!getProviderHooks(request.model.provider)?.stream &&
+			!getCustomApi(request.model.api);
 		this.#run = {
 			...request,
 			change,
@@ -702,6 +884,7 @@ export class CacheWarmer {
 			nextWarmAt: 0,
 			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
+			sendChecked,
 			spent: 0,
 			decisions: 0,
 			bridgeFailed: false,
@@ -714,13 +897,21 @@ export class CacheWarmer {
 	 * Confirm the in-flight request's cache entry and adopt the retention tier
 	 * its response actually wrote, so the schedule follows the provider's
 	 * decision rather than a guess about the credential. A failed response, or
+<<<<<<< HEAD
 	 * one that neither read nor wrote the cache, never publishes its entry; a
 	 * completed one that did neither stops warming it, as nothing was cached.
+||||||| 571236a1085b
+	 * one that neither read nor wrote the cache, never publishes its entry.
+=======
+	 * one that neither read nor wrote the cache, never publishes its entry. With
+	 * `stopOnRateLimit` (`retry.rateLimitMaxTotalDelayMs` is set), a request a 429
+	 * refused is not replayed: only the turn sends it again, once its wait is over.
+>>>>>>> 899836acd5f0
 	 */
-	onResponse(message: AssistantMessage): void {
+	onResponse(message: AssistantMessage, stopOnRateLimit = false): void {
 		const observed = observedPromptCacheTier(message.usage);
 		const pending = this.#pendingEntry;
-		if (pending && answers(message, pending.model)) {
+		if (pending && answersRequestTo(message, pending.model)) {
 			this.#pendingEntry = undefined;
 			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
@@ -737,8 +928,22 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
-		if (!run || run.timer === undefined) return;
-		if (!answers(message, run.model)) return;
+		// A replay of a request OpenAI refused for cyber policy is the refused content sent again.
+		if (
+			run &&
+			message.stopReason === "error" &&
+			AIError.isCyberPolicyRefusal(message) &&
+			answersRequestTo(message, run.model)
+		) {
+			this.#stop(CYBER_POLICY_STOP_REASON);
+			return;
+		}
+		if (!run || !answersRequestTo(message, run.model)) return;
+		if (stopOnRateLimit && message.stopReason === "error" && message.errorStatus === 429) {
+			this.#stop("provider rate limited");
+			return;
+		}
+		if (run.timer === undefined) return;
 		if (observed === undefined || observed === run.tier) return;
 		const delayMs = this.#delayFor(run.model, observed);
 		if (delayMs === undefined) {
@@ -786,6 +991,40 @@ export class CacheWarmer {
 	/** When the run's entry expires: its lifetime from the latest touch, or later while a keepalive holds it. */
 	#expiresAt(run: ActiveRun): number {
 		return Math.max(run.entry.touchedAt + promptCacheTtlMs(run.model, run.tier), keptAliveUntil(run.entry) ?? 0);
+	}
+
+	/**
+	 * Whether the run's entry, expiring at `expiresAt`, has less lifetime left than a warming action needs: the expiry
+	 * margin, or, where the refresh is checked again as it is sent, half of what the schedule leaves when that is less,
+	 * so a short-lived entry whose timer fires late is still refreshed.
+	 */
+	#pastExpiryFloor(run: ActiveRun, expiresAt: number): boolean {
+		const lifetime = expiresAt - run.entry.touchedAt;
+		const floor = run.sendChecked
+			? Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (lifetime - run.delayMs) / 2)
+			: CACHE_WARMING_EXPIRY_MARGIN_MS;
+		return Date.now() > expiresAt - floor;
+	}
+
+	/**
+	 * The check a refresh runs as it goes out, past any wait for a provider slot or a pause: in its `onPayload`, and
+	 * as its dispatch hold before every HTTP attempt, retries and provider resends included. An entry that reached its
+	 * expiry floor meanwhile is not refreshed, and the throw keeps the request unsent. The transport reads the hold's
+	 * probe again in the step that sends, after it authorized the attempt: a credential lookup or signing that ran
+	 * past the floor sends the attempt back to the hold, which then refuses it.
+	 */
+	#refuseLateSend(run: ActiveRun): DispatchHold {
+		const late = (): boolean => {
+			const expiresAt = this.#expiresAt(run);
+			return this.#run === run && expiresAt !== undefined && this.#pastExpiryFloor(run, expiresAt);
+		};
+		const refuse: DispatchHold = () => {
+			if (!late()) return;
+			this.#stop(EXPIRY_MARGIN_REASON);
+			run.controller.signal.throwIfAborted();
+		};
+		refuse.isClosed = late;
+		return refuse;
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
@@ -1051,12 +1290,16 @@ export class CacheWarmer {
 	 */
 	async #request(run: ActiveRun, options: SimpleStreamOptions): Promise<AssistantMessage | undefined> {
 		const onPayload = run.options.onPayload;
+		const refuseLateSend = this.#refuseLateSend(run);
 		let stream: CacheWarmStream;
 		try {
 			stream = await this.#deps.stream(run.model, run.context, {
 				...options,
 				signal: run.controller.signal,
+				// A refresh owns its lifetime; it must not reuse the ended turn's hold.
+				beforeDispatch: agentPauseGate.dispatchHold(run.controller.signal, refuseLateSend),
 				onPayload: (payload, model, signal) => {
+					refuseLateSend();
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
 				},
@@ -1064,6 +1307,113 @@ export class CacheWarmer {
 		} catch {
 			return undefined;
 		}
+<<<<<<< HEAD
+||||||| 571236a1085b
+		try {
+			for await (const event of stream) {
+				if (event.type === "done") return event.message;
+				if (event.type === "error") return event.error;
+			}
+		} catch {
+			// A broken stream still settles its result below.
+		}
+		try {
+			return await stream.result();
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Requests one output token. Anthropic Messages cuts off at its first
+	 * generated block after reporting early cache usage. Converse suppresses
+	 * adaptive allowance and runs to terminal metadata under a true one-token
+	 * total-generation cap.
+	 */
+	async #replay(run: ActiveRun): Promise<AssistantMessage | undefined> {
+		const cutoff = new AbortController();
+		let stream: CacheWarmStream;
+		const onPayload = run.options.onPayload;
+		const replayOptions: SimpleStreamOptions = {
+			...run.options,
+			maxTokens: 1,
+			signal: AbortSignal.any([run.controller.signal, cutoff.signal]),
+			onPayload: (payload, model, signal) => {
+				run.refreshSentAt = Date.now();
+				return onPayload?.(payload, model, signal);
+			},
+		};
+		if (run.model.api === "bedrock-converse-stream" && run.model.thinking?.mode === "anthropic-adaptive") {
+			// Adaptive Converse ignores thinkingBudgets on the wire. Zero each
+			// supported effort so the generic mapper cannot inflate maxTokens,
+			// including after mandatory-effort normalization selects its default.
+			const thinkingBudgets = { ...run.options.thinkingBudgets };
+			for (const effort of run.model.thinking.efforts) thinkingBudgets[effort] = 0;
+			replayOptions.thinkingBudgets = thinkingBudgets;
+		}
+		try {
+			stream = await this.#deps.stream(run.model, run.context, replayOptions);
+		} catch {
+			return undefined;
+		}
+		const needsTerminalUsage = run.model.api === "bedrock-converse-stream";
+=======
+		try {
+			for await (const event of stream) {
+				if (event.type === "done") return event.message;
+				if (event.type === "error") return event.error;
+			}
+		} catch {
+			// A broken stream still settles its result below.
+		}
+		try {
+			return await stream.result();
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Requests one output token. Anthropic Messages cuts off at its first
+	 * generated block after reporting early cache usage. Converse suppresses
+	 * adaptive allowance and runs to terminal metadata under a true one-token
+	 * total-generation cap.
+	 */
+	async #replay(run: ActiveRun): Promise<AssistantMessage | undefined> {
+		const cutoff = new AbortController();
+		let stream: CacheWarmStream;
+		const replaySignal = AbortSignal.any([run.controller.signal, cutoff.signal]);
+		const onPayload = run.options.onPayload;
+		const refuseLateSend = this.#refuseLateSend(run);
+		const replayOptions: SimpleStreamOptions = {
+			...run.options,
+			maxTokens: 1,
+			signal: replaySignal,
+			// The armed options carry the agent loop's own hold, bound to a turn
+			// that has ended and to its pause reporting. A refresh is a request of
+			// the warmer's, so `/pause` holds it on the warmer's own lifetime.
+			beforeDispatch: agentPauseGate.dispatchHold(replaySignal, refuseLateSend),
+			onPayload: (payload, model, signal) => {
+				refuseLateSend();
+				run.refreshSentAt = Date.now();
+				return onPayload?.(payload, model, signal);
+			},
+		};
+		if (run.model.api === "bedrock-converse-stream" && run.model.thinking?.mode === "anthropic-adaptive") {
+			// Adaptive Converse ignores thinkingBudgets on the wire. Zero each
+			// supported effort so the generic mapper cannot inflate maxTokens,
+			// including after mandatory-effort normalization selects its default.
+			const thinkingBudgets = { ...run.options.thinkingBudgets };
+			for (const effort of run.model.thinking.efforts) thinkingBudgets[effort] = 0;
+			replayOptions.thinkingBudgets = thinkingBudgets;
+		}
+		try {
+			stream = await this.#deps.stream(run.model, run.context, replayOptions);
+		} catch {
+			return undefined;
+		}
+		const needsTerminalUsage = run.model.api === "bedrock-converse-stream";
+>>>>>>> 899836acd5f0
 		let partial: AssistantMessage | undefined;
 		try {
 			for await (const event of stream) {
@@ -1141,8 +1491,23 @@ export class CacheWarmer {
 		if (this.#run !== run) return false;
 		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
+<<<<<<< HEAD
 		if (!reason && Date.now() > this.#expiresAt(run) - CACHE_WARMING_EXPIRY_MARGIN_MS)
 			reason = "cache expiry safety margin reached";
+||||||| 571236a1085b
+		if (!reason) {
+			const expiresAt = this.#expiresAt(run);
+			if (expiresAt === undefined) reason = "cache lifetime unavailable";
+			else if (Date.now() > expiresAt - CACHE_WARMING_EXPIRY_MARGIN_MS)
+				reason = "cache expiry safety margin reached";
+		}
+=======
+		if (!reason) {
+			const expiresAt = this.#expiresAt(run);
+			if (expiresAt === undefined) reason = "cache lifetime unavailable";
+			else if (this.#pastExpiryFloor(run, expiresAt)) reason = EXPIRY_MARGIN_REASON;
+		}
+>>>>>>> 899836acd5f0
 		if (!reason) return true;
 		this.#stop(reason);
 		return false;

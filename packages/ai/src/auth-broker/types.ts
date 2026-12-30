@@ -185,8 +185,20 @@ export const AUTH_BROKER_API_PREFIX = "/v1";
 /** Request header used by clients to advertise optional auth-broker protocol features. */
 export const AUTH_BROKER_CAPABILITIES_HEADER = "OMP-Auth-Broker-Capabilities";
 
+/**
+ * A 401 with this header rejected the bearer before any mutation the client asked for ran (a snapshot
+ * long-poll may have waited first), so the client may send the request again with another bearer.
+ */
+export const AUTH_BROKER_BEARER_REJECTED_HEADER = "OMP-Auth-Broker-Bearer-Rejected";
+
 /** Client understands independent Codex `chat` and `spark` credential-block scopes. */
 export const AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES = "codex-meter-block-scopes";
+
+/**
+ * Client of `GET /v1/snapshot/stream` understands a `retired` event: a broker with a bearer digest file
+ * sends it before it closes a stream whose bearer it no longer accepts, and the client reconnects at once.
+ */
+export const AUTH_BROKER_CAPABILITY_BEARER_RETIRED = "bearer-retired";
 
 /**
  * Request header carrying the client's omp version on every broker request
@@ -196,6 +208,13 @@ export const AUTH_BROKER_CLIENT_VERSION_HEADER = "x-omp-version";
 
 /** Response header carrying the broker's omp version on every response. */
 export const AUTH_BROKER_VERSION_HEADER = "OMP-Auth-Broker-Version";
+
+/**
+ * Client accepts `identityKey` on disabled-credential summaries (`GET /v1/credentials/disabled`).
+ * Clients that predate the field validate summaries strictly and reject it, so the broker leaves
+ * it out for them.
+ */
+export const AUTH_BROKER_CAPABILITY_DISABLED_IDENTITY_KEY = "disabled-identity-key";
 
 /** Default port when none is configured. Loopback-only, no external exposure. */
 export const DEFAULT_AUTH_BROKER_BIND = "127.0.0.1:8765";

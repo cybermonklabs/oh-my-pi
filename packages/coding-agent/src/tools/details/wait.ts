@@ -3,6 +3,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import type { EvalHeldAgentResult } from "./eval";
 
 /** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -29,7 +30,13 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
+<<<<<<< HEAD
 	type: "bash" | "task" | "eval" | "extension";
+||||||| 571236a1085b
+	type: "bash" | "task" | "eval";
+=======
+	type: "bash" | "task" | "eval" | "message";
+>>>>>>> 899836acd5f0
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** The shell step executing when sampled, or the final step of a settled command. */
@@ -93,6 +100,8 @@ export interface JobSnapshot {
 	 * turn's output; undefined where the body does not report it.
 	 */
 	agentOutputPublished?: boolean;
+	/** Subagents whose results this settled job hands over with its own (a work pool's workers). */
+	agentResults?: EvalHeldAgentResult[];
 }
 
 /** Outcome of cancelling one background job. */
@@ -141,6 +150,8 @@ export interface CoordinationDetails {
 	to?: string;
 	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 	toLabel?: string;
+	/** Delivery job accepted by a write that has yet to return a receipt. */
+	jobId?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];

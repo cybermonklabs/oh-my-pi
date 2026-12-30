@@ -184,13 +184,21 @@ function appendToolDefinitionEntries(session: AgentSession, state: SnapshotBuild
 	const toolSourcesByName = new Map(session.getAllToolInfos().map(info => [info.name, info.sourceInfo]));
 	const normalized = session.agent.contextTools();
 	const pruneDescriptions = session.agent.prunesToolDescriptions(session.model);
-	for (const [index, tool] of (normalized ?? session.agent.state.tools).entries()) {
+	// The definitions the next request declares: on a model that keeps its tool declaration, a tool taken off the
+	// roster stays declared while a tool is on it, and every such request counts it. Each shows as the session holds
+	// it, a definition the session no longer holds as it was sent.
+	const active = new Set(session.agent.state.tools.map(tool => tool.name));
+	const withdrawn = session.agent
+		.declaredTools(session.model)
+		.filter(tool => !active.has(tool.name))
+		.map(({ name, description, parameters }) => session.getToolByName(name) ?? { name, description, parameters });
+	for (const [index, tool] of [...(normalized ?? session.agent.state.tools), ...withdrawn].entries()) {
 		const categoryId = session.hasBuiltInTool(tool.name) ? "built-in-tools" : "custom-tools";
 		// Count the compact wire text; show the same fragments with an indented schema.
 		const { fragments, display, schemaError } = toolSchemaFragments(tool, {
 			displayIndent: 2,
 			pruneDescriptions,
-			normalized: normalized !== undefined,
+			normalized: normalized !== undefined && active.has(tool.name),
 		});
 		const tokens = session.model?.toolSchemasInContext === false ? 0 : session.agent.tokenizer.countTokens(fragments);
 		const shown = display ?? fragments;
@@ -272,10 +280,9 @@ function appendAssistantMessageEntries(
 	session: AgentSession,
 	state: SnapshotBuildState,
 	message: AssistantMessage,
-	{ sourceIndex, convertedIndex }: ContextViewMessage,
+	{ sourceIndex, sourceMessage, convertedIndex }: ContextViewMessage,
 	isLatestSurviving: boolean,
 ): void {
-	const sourceMessage = session.agent.state.messages[sourceIndex]!;
 	const entryIdPrefix = `${sourceIndex}/${convertedIndex}`;
 	const info = messageOriginInfo(sourceMessage, message.role);
 	const { blockTokenEstimates, thinkingBlockCount, reasoningReplayTokens, isInterruptedThinkingPlaceholder } =
@@ -372,7 +379,7 @@ function appendMessageEntries(session: AgentSession, state: SnapshotBuildState):
 		({ message }) => message.role === "assistant" && isSurvivingAssistant(message, session.model ?? undefined),
 	);
 	for (const convertedMessage of convertedMessages) {
-		const { message, sourceIndex, convertedIndex } = convertedMessage;
+		const { message, sourceIndex, sourceMessage, convertedIndex } = convertedMessage;
 		if (message.role === "assistant") {
 			appendAssistantMessageEntries(
 				session,
@@ -383,7 +390,6 @@ function appendMessageEntries(session: AgentSession, state: SnapshotBuildState):
 			);
 			continue;
 		}
-		const sourceMessage = sourceMessages[sourceIndex]!;
 		const executionToolName =
 			sourceMessage.role === "bashExecution"
 				? "bash"

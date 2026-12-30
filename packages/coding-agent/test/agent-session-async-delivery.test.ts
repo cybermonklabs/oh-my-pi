@@ -35,6 +35,7 @@ import {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -221,6 +222,27 @@ function gatedJob<T>(result: T, onAbort = false) {
 }
 
 describe("AgentSession owner-routed async delivery", () => {
+	it.each([
+		{ name: "another owner's", ownerId: "Main" },
+		{ name: "an unowned", ownerId: undefined },
+	])("ends an ownerless run while $name background job is still running", async ({ ownerId }) => {
+		const { manager } = await startSession();
+		const gate = Promise.withResolvers<string>();
+		const jobId = manager.register("bash", "background job", () => gate.promise, { ownerId });
+		try {
+			// Without an agent id this session is no job's delivery sink: an unowned job reports to the
+			// manager's caller callback and another owner's job to that owner, so neither keeps its run open.
+			expect(session.wakeSources).toBeUndefined();
+			await session.prompt("Finish without waiting for the background job");
+			await session.waitForRunEnd();
+			expect(isSessionSettled(session)).toBe(true);
+			expect(manager.getJob(jobId)?.status).toBe("running");
+		} finally {
+			gate.resolve("done");
+			await manager.getJob(jobId)?.promise;
+		}
+	});
+
 	it("delivers background text and images to the owning model and reaches quiescence", async () => {
 		const { mock, manager } = await startSession({ agentId: "SubAgent" });
 		const image: ImageContent = {

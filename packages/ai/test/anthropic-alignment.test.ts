@@ -969,6 +969,34 @@ describe("Anthropic request fingerprint alignment", () => {
 		});
 	});
 
+	it("sends a side request with its parent's session id in the header and metadata", async () => {
+		// A gateway pins a conversation to one organization by this id, and each organization
+		// keeps its own prompt cache. A side request that sent `<parent>:side:<n>` had no id the
+		// gateway accepts, so it went to either organization and read the parent's prefix cold.
+		const sent = await send(ANTHROPIC_MODEL, ctx(), {
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			sessionId: `${SESSION_ID}:side:1`,
+			parentSessionId: SESSION_ID,
+		});
+		expect(sent.headers.get("X-Claude-Code-Session-Id")).toBe(SESSION_ID);
+		expect(parseUserId(sent.body.metadata?.user_id).session_id).toBe(SESSION_ID);
+		const { defaultHeaders } = clientOptions({
+			model: ANTHROPIC_MODEL,
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			sessionId: `${SESSION_ID}:side:1`,
+			parentSessionId: SESSION_ID,
+		});
+		expect(Object.keys(defaultHeaders).slice(0, 5)).toEqual([
+			"Accept",
+			"Content-Type",
+			"User-Agent",
+			"X-Claude-Code-Session-Id",
+			"X-Stainless-Arch",
+		]);
+	});
+
 	it.each([
 		[
 			"escapes client tool names for unambiguous round-trips",
@@ -1530,7 +1558,7 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it.each(["claude-fable-5", "claude-mythos-5"])(
-		"downgrades forced tool choice for %s without deleting adaptive thinking",
+		"sends no tool_choice for a forced choice on %s, keeping adaptive thinking",
 		async id => {
 			const fable = model({ id, contextWindow: 1_000_000, maxTokens: 128_000, thinking: ADAPTIVE });
 			const payload = await capture(fable, TOOL_CONTEXT, {
@@ -1539,7 +1567,7 @@ describe("Anthropic request fingerprint alignment", () => {
 				toolChoice: "any",
 			});
 
-			expect(payload.tool_choice).toEqual({ type: "auto" });
+			expect(payload.tool_choice).toBeUndefined();
 			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
 			expect(payload.output_config).toEqual({ effort: "high" });
 		},

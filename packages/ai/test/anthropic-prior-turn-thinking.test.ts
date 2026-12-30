@@ -4,9 +4,9 @@ import type { AssistantMessage, Message, Model, ModelSpec } from "@oh-my-pi/pi-a
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 /**
- * Cross-model `anthropic-messages` continuations must preserve prior turns'
- * reasoning (Anthropic's all-or-none thinking contract, #2257). Signatures are
- * kept within one deployment and stripped across deployment boundaries (#2265).
+ * Non-Claude Anthropic-compatible targets preserve cross-model thinking.
+ * Claude targets receive only their own thinking; other models' answers,
+ * tool calls and results remain, but their reasoning never replays.
  */
 type Block = AssistantMessage["content"][number];
 type WireBlock = { type: string; [key: string]: unknown };
@@ -115,7 +115,13 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		},
 	);
 
+<<<<<<< HEAD
 	it("omits foreign thinking from assistant and tool result blocks for official Anthropic", () => {
+||||||| 571236a1085b
+	it("relocates structured foreign thinking into tool_result and drops redacted_thinking for official Anthropic", () => {
+=======
+	it("drops structured foreign thinking and redacted siblings even when relocation is enabled", () => {
+>>>>>>> 899836acd5f0
 		const target = official();
 		const structured = "- `src/core.ts:12`: `parseHeader()` rejects zero-length frames";
 		const messages: Message[] = [
@@ -140,23 +146,41 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		expect(ofType(blocks, "text")).toEqual([]);
 		expect(ofType(blocks, "thinking")).toEqual([]);
 		expect(ofType(blocks, "redacted_thinking")).toEqual([]);
+<<<<<<< HEAD
+||||||| 571236a1085b
+		expect(toolResultTexts(messages, target).join("\n")).toContain(structured);
+=======
+		expect(toolUseId(blocks)).toBe("toolu_prior");
+>>>>>>> 899836acd5f0
 		expect(toolResultTexts(messages, target).join("\n")).not.toContain(structured);
 	});
 
 	it.each(["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-fable-5", "claude-mythos-5"])(
-		"preserves official Anthropic prior signatures across a same-deployment switch to %s",
+		"drops another Claude model's signed thinking across a same-deployment switch to %s",
 		id => {
 			const sourceModel = id === "claude-sonnet-4-6" ? "claude-opus-4-8" : "claude-sonnet-4-6";
-			const blocks = toolTurnBlocks(
-				official(id),
-				[thinking("preserve the plan", "sig_source")],
-				{ provider: "anthropic", model: sourceModel },
-				{ provider: "anthropic", model: id, content: [text("I found the relevant notes.")] },
-			);
-			expect(ofType(blocks, "thinking")).toEqual([
-				{ type: "thinking", thinking: "preserve the plan", signature: "sig_source" },
-			]);
-			expect(ofType(blocks, "text")).toEqual([]);
+			const reasoning = "preserve the plan";
+			const messages: Message[] = [
+				user("go"),
+				assistant(
+					[
+						thinking(reasoning, "sig_source"),
+						{ type: "toolCall", id: "toolu_prior", name: "read", arguments: {} },
+					],
+					{ provider: "anthropic", model: sourceModel },
+				),
+				{ ...toolResult, content: [{ type: "text", text: "notes body" }] },
+				assistant([text("I found the relevant notes.")], { provider: "anthropic", model: id, stopReason: "stop" }),
+				user("next"),
+			];
+			const params = convertAnthropicMessages(messages, official(id), false);
+			const assistants = params.filter(p => p.role === "assistant");
+			expect(assistants).toHaveLength(2);
+			const priorBlocks = assistants[0]?.content as WireBlock[];
+			expect(priorBlocks.map(b => b.type)).toEqual(["tool_use"]);
+			expect(JSON.stringify(params)).not.toContain(reasoning);
+			expect(JSON.stringify(params)).not.toContain("sig_source");
+			expect(JSON.stringify(params)).toContain("notes body");
 		},
 	);
 
@@ -221,7 +245,15 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		const resultFor = (messages: Message[], opts: AnthropicConversionOptions = {}) =>
 			toolResultTexts(messages, target, { credentialId: TARGET_CREDENTIAL, ...opts }).join("\n");
 
+<<<<<<< HEAD
 		it("omits another provider's reasoning across credential and compaction boundaries", () => {
+||||||| 571236a1085b
+		it("relocates another provider's structured reasoning past another credential or compaction into tool_result", () => {
+			expect(resultFor(toolConversation(codexTurn))).toContain(CODEX_SPEC);
+			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).toContain(KIMI_SPEC);
+=======
+		it("drops another provider's reasoning past another credential or compaction, even with relocation enabled", () => {
+>>>>>>> 899836acd5f0
 			expect(resultFor(toolConversation(codexTurn))).not.toContain(CODEX_SPEC);
 			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).not.toContain(KIMI_SPEC);
 			const compacted = [
@@ -231,13 +263,20 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 				user("Continue"),
 			];
 			expect(resultFor(compacted)).not.toContain(KIMI_SPEC);
+<<<<<<< HEAD
 			// Assistant blocks carry only the visible answer and tool_use, never raw reasoning.
+||||||| 571236a1085b
+			expect(resultFor(compacted)).toContain(KIMI_SPEC);
+			// Assistant blocks carry only the visible answer and tool_use, never raw reasoning.
+=======
+			// Assistant blocks still carry the visible answer and tool_use.
+>>>>>>> 899836acd5f0
 			expect(
 				ofType(assistantBlocks(toolConversation(codexTurn), target, { credentialId: TARGET_CREDENTIAL }), "text"),
 			).toEqual([{ type: "text", text: "Codex answer" }]);
 		});
 
-		it("keeps a non-Claude model's reasoning from before a compaction on the same gateway", () => {
+		it("drops a non-Claude model's reasoning from before a compaction on the same gateway", () => {
 			const gatewayTarget = makeModel({ provider: "openrouter", id: "anthropic/claude-fable-5-1" });
 			expect(gatewayTarget.thinking?.prefixBinding).toBe(true);
 			const messages: Message[] = [
@@ -254,10 +293,7 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 				),
 				user("Continue"),
 			];
-			expect(assistantBlocks(messages, gatewayTarget)).toEqual([
-				{ type: "thinking", thinking: "kimi private plan", signature: "" },
-				{ type: "text", text: "Kimi answer" },
-			]);
+			expect(assistantBlocks(messages, gatewayTarget)).toEqual([{ type: "text", text: "Kimi answer" }]);
 		});
 
 		it.each([
@@ -280,6 +316,26 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 			]);
 			expect(resultFor(msgs)).not.toContain(CODEX_SPEC);
 		});
+<<<<<<< HEAD
+||||||| 571236a1085b
+
+		it("leaves the relocated reasoning out under omitDemotedReasoning", () => {
+			const opts = { omitDemotedReasoning: true };
+			expect(resultFor(toolConversation(codexTurn), opts)).not.toContain(CODEX_SPEC);
+			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })), opts)).not.toContain(
+				KIMI_SPEC,
+			);
+		});
+=======
+
+		it("also leaves foreign reasoning out under omitDemotedReasoning", () => {
+			const opts = { omitDemotedReasoning: true };
+			expect(resultFor(toolConversation(codexTurn), opts)).not.toContain(CODEX_SPEC);
+			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })), opts)).not.toContain(
+				KIMI_SPEC,
+			);
+		});
+>>>>>>> 899836acd5f0
 	});
 
 	// Same-model Anthropic replay is not a dialect transition: unsigned (empty or
@@ -382,7 +438,13 @@ describe("Latest-turn foreign thinking signatures (model switch mid tool-loop)",
 	const KIMI_SIG = "kimi-issued-foreign-signature";
 
 	it.each(["toolUse", "stop"] as const)(
+<<<<<<< HEAD
 		"strips foreign signatures and reasoning on the latest tool-use turn (stopReason %s)",
+||||||| 571236a1085b
+		"strips foreign signatures and relocates structured reasoning on latest tool-use turn (stopReason %s)",
+=======
+		"drops foreign thinking on the latest tool-use turn (stopReason %s)",
+>>>>>>> 899836acd5f0
 		stopReason => {
 			const note = "- `src/loop.ts:7`: `maxTurns = 8`";
 			const messages: Message[] = [

@@ -54,6 +54,8 @@ export default {
 			onFileChange: opts.onFileChange,
 			onMedia: opts.onMedia,
 			parentToolCallId: opts.parentToolCallId,
+			onAgentResults: opts.onAgentResults,
+			spawnCallId: opts.spawnCallId,
 			session: opts.session,
 			localRoots: resolveEvalUrlRoots(opts.session),
 		});

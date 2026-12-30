@@ -25,7 +25,7 @@ import {
 	getOrFetchMrDiff,
 	resolveDefaultGitlabProjectMemoized,
 } from "../tools/glab-mr";
-import { formatFreshnessNote } from "../tools/github-cache";
+import { formatFreshnessNote, keepSharedCopy } from "../tools/github-cache";
 import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
@@ -322,10 +322,14 @@ export class MrProtocolHandler implements ProtocolHandler {
 			signal: context?.signal,
 			settings: context?.settings,
 		});
-		return renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
-			baseUrl: `mr://${project}/${parsed.iid}`,
-			heading: `Merge Request Diff: ${project}!${parsed.iid}`,
-			noun: "MR",
-		});
+		// Copies of this resource, including the router's, keep the shared decoded copy alive.
+		return keepSharedCopy(
+			renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
+				baseUrl: `mr://${project}/${parsed.iid}`,
+				heading: `Merge Request Diff: ${project}!${parsed.iid}`,
+				noun: "MR",
+			}),
+			lookup.payload,
+		);
 	}
 }

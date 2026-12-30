@@ -9,9 +9,9 @@
  *   on; from a worker, to main, which routes it on.
  * - {@link revivePersistedPlaced} cold-revives a parked agent where the pool places it, like
  *   a fresh spawn.
- * - A worker that dies mid-run or mid-turn turns the call into a failed `SingleResult` whose
- *   error names the worker; the agent's ref is left `parked` (revivable from its transcript)
- *   or `aborted` (no transcript).
+ * - A worker that dies mid-run or mid-turn turns the call into a failed `SingleResult`
+ *   (`workerLost`) whose error names the worker; the agent's ref is left `parked` (revivable
+ *   from its transcript) or `aborted` (no transcript).
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
@@ -20,8 +20,8 @@ import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { customSessionStorage } from "../session/session-storage";
 import {
-	type ExecutorOptions,
 	type FollowUpTurnOptions,
+	type SubagentRunOptions,
 	type SubagentRunRequest,
 	subagentRunRequest,
 } from "../task/executor";
@@ -31,7 +31,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
-import { bridgeIntegrationOptions } from "./services/integrations";
+import { bridgeIntegrationOptions, bridgePersistedReviveSpec } from "./services/integrations";
 import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
 
 /** This worker's link to main, once the executor thread service installed it. */
@@ -63,9 +63,10 @@ function workerGone(worker: SubagentWorker | undefined, home: ThreadId): string 
 }
 
 /**
- * The failed result of a run whose worker died. The worker's own `settled` frame never
- * came, so emit it here; a ref the worker never attached a session to is settled too
- * (refs with an attached session were already detached by the agents service).
+ * The failed result of a run whose worker died, marked `workerLost`. The worker's own
+ * `settled` frame never came, so emit it here; a ref the worker never attached a session
+ * to is settled too (refs with an attached session were already detached by the agents
+ * service).
  */
 function lostRunResult(run: LostRun, error: string, startTime: number): SingleResult {
 	const registry = AgentRegistry.global();
@@ -102,6 +103,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
 		error,
+		workerLost: true,
 	};
 }
 
@@ -127,8 +129,8 @@ async function callOnWorker(
  */
 export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
-	options: ExecutorOptions,
-	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	options: SubagentRunOptions,
+	runHere: (options: SubagentRunOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
 	// A custom backend can close over thread-local clients and synchronous hooks.
 	if (customSessionStorage(options.sessionStorage)) return runHere(options);
@@ -207,8 +209,15 @@ export async function runFollowUpTurnOnHome(
 
 /**
  * Main thread: cold-revive the agent of `spec` where `pool` places it, like a fresh spawn: in a
+<<<<<<< HEAD
  * worker (returning its mirror) or through `reviveHere` on this thread. Once `wait` aborts (the
  * caller stopped waiting), the revive no longer counts on its worker, so it keeps nothing alive.
+||||||| 571236a1085b
+ * worker (returning its mirror) or through `reviveHere` on this thread.
+=======
+ * worker (returning its mirror), its live inputs bridged as a run's are, or through `reviveHere`
+ * on this thread.
+>>>>>>> 899836acd5f0
  */
 export async function revivePersistedPlaced(
 	pool: SubagentWorkerPool,
@@ -225,7 +234,17 @@ export async function revivePersistedPlaced(
 	}
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
+<<<<<<< HEAD
 		return await placement.worker.link.call("revivePersisted", { ...spec, sessionStorage: undefined }, expected);
+||||||| 571236a1085b
+		return await placement.worker.link.call("revivePersisted", spec, expected);
+=======
+		return await placement.worker.link.call(
+			"revivePersisted",
+			bridgePersistedReviveSpec({ ...spec, storage: undefined }),
+			expected,
+		);
+>>>>>>> 899836acd5f0
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
 		wait?.removeEventListener("abort", placement.release);

@@ -246,9 +246,28 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
+	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		return this.#classifySource(provider, options, runtimeKey => runtimeKey !== undefined);
+	}
+
+	/**
+	 * Where a request made now would take its auth from. It answers as {@link KeyCascade.source}
+	 * does, with one difference: a runtime override counts only when it is non-empty, the test
+	 * {@link KeyCascade.peek} and the fallback apply before they select a runtime key. `source`
+	 * itself keeps its meaning, so no other reader moves.
+	 */
+	currentSource(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		return this.#classifySource(provider, options, runtimeKey => Boolean(runtimeKey));
+	}
+
+	/** {@link KeyCascade.source}'s precedence, with `countsAsRuntime` deciding the first step. */
+	#classifySource(
+		provider: string,
+		{ env = "dedicated" }: AuthSourceOptions = {},
+		countsAsRuntime: (runtimeKey: string | undefined) => boolean,
+	): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
+		if (countsAsRuntime(this.#deps.overrides.runtimeKey(provider))) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
 		const bearing = this.#getAuthBearingCredentials(provider);
 		const concrete = bearing.length > 0 || this.#envConcrete(provider);
@@ -483,7 +502,12 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		return {
+			apiKey,
+			credentialId,
+			credentialType: "api_key",
+			...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
+		};
 	}
 
 	/**
@@ -519,7 +543,7 @@ export class KeyCascade implements KeysApi {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
 			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-			return { apiKey: envKey };
+			return { apiKey: envKey, credentialType: this.#envCredentialType(provider, envKey) };
 		}
 
 		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
@@ -614,6 +638,8 @@ export class KeyCascade implements KeysApi {
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
+				credentialType: "oauth",
+				...(credential.loginProvider ? { loginProvider: credential.loginProvider } : {}),
 				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
@@ -621,11 +647,20 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
+<<<<<<< HEAD
 			if (this.#deps.pool.isSealed(provider)) throw new AIError.SealedCredentialError(provider);
 			throw new AIError.MissingApiKeyError(
 				provider,
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
 			);
+||||||| 571236a1085b
+			throw new AIError.MissingApiKeyError(
+				provider,
+				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
+			);
+=======
+			throw new AIError.AccountPoolUnavailableError(provider, sessionId);
+>>>>>>> 899836acd5f0
 		}
 		const loginApiKey = await this.#selectStoredApiKey(
 			provider,
@@ -646,7 +681,13 @@ export class KeyCascade implements KeysApi {
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) {
+			const resolved = this.#unstoredKey(provider, envKey, options);
+			if (resolved && envKey !== AUTHENTICATED_SENTINEL) {
+				resolved.credentialType = this.#envCredentialType(provider, envKey);
+			}
+			return resolved;
+		}
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
@@ -660,6 +701,12 @@ export class KeyCascade implements KeysApi {
 			throw new AIError.SealedCredentialError(provider);
 		}
 		return undefined;
+	}
+
+	/** An env bearer is OAuth when it came from one of the provider's OAuth-token env vars. */
+	#envCredentialType(provider: string, envKey: string): "oauth" | "api_key" {
+		const oauthTokenEnv = authPolicyFor(provider)?.oauthTokenEnv;
+		return oauthTokenEnv?.some(name => $env[name]?.trim() === envKey.trim()) ? "oauth" : "api_key";
 	}
 
 	/**

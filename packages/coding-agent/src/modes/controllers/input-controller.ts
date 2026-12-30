@@ -500,7 +500,7 @@ export class InputController {
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
 	#pasteIntoComposer(text: string): void {
-		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.insertText(text.replace(/\r\n?/g, "\n"));
+		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.pasteText(text.replace(/\r\n?/g, "\n"));
 	}
 
 	#handleComposerTextPaste(raw: string, inBand = false): boolean {
@@ -675,7 +675,13 @@ export class InputController {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
+<<<<<<< HEAD
 				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText }),
+||||||| 571236a1085b
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText }),
+=======
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText, origin: "outside" }),
+>>>>>>> 899836acd5f0
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
@@ -859,7 +865,9 @@ export class InputController {
 		}
 		if (km.matches(key, "app.exit")) {
 			// The default exit chord doubles as forward-delete: with text in the draft it deletes.
-			if (this.ctx.composer.text() !== "" && km.matches(key, "tui.editor.deleteCharForward")) {
+			// A paste that still waits for its menu is text too, and quitting would lose it.
+			const draft = this.ctx.composer.text() !== "" || this.#pendingLargePaste !== undefined;
+			if (draft && km.matches(key, "tui.editor.deleteCharForward")) {
 				this.ctx.composer.deleteCharForward();
 				return true;
 			}
@@ -1373,13 +1381,13 @@ export class InputController {
 				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawQueuedMessages({ forInterrupt: true }))) return;
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			});
-		} else if (this.ctx.session.isBashRunning) {
+		} else if (this.ctx.bashRun || this.ctx.session.isBashRunning || this.ctx.session.isBashWaiting) {
 			this.ctx.session.abortBash();
 		} else if (this.ctx.isBashMode) {
 			this.ctx.composer.setText("");
 			this.ctx.isBashMode = false;
 			this.ctx.updateEditorBorderColor();
-		} else if (this.ctx.session.isEvalRunning) {
+		} else if (this.ctx.pythonRun || this.ctx.session.isEvalRunning || this.ctx.session.isEvalWaiting) {
 			this.ctx.session.abortEval();
 		} else if (this.ctx.isPythonMode) {
 			this.ctx.composer.setText("");
@@ -1834,12 +1842,12 @@ export class InputController {
 			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) {
 				if (this.ctx.onInputCallback) {
 					this.#clearDraft();
-					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
+					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true, origin: "outside" });
 				} else if (this.ctx.session.isStreaming) {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.#clearDraft();
 					try {
-						await this.ctx.session.resume();
+						await this.ctx.session.resume({ origin: "outside" });
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -2022,7 +2030,7 @@ export class InputController {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
-					if (this.ctx.session.isBashRunning) {
+					if (this.ctx.bashRun || this.ctx.session.isBashRunning || this.ctx.session.isBashWaiting) {
 						this.ctx.showWarning(
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
@@ -2043,7 +2051,7 @@ export class InputController {
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
-					if (this.ctx.session.isEvalRunning) {
+					if (this.ctx.pythonRun || this.ctx.session.isEvalRunning || this.ctx.session.isEvalWaiting) {
 						this.ctx.showWarning(
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
@@ -2077,7 +2085,13 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
+<<<<<<< HEAD
 					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
+||||||| 571236a1085b
+					await this.ctx.session.prompt(text, { images: inputImages, richText });
+=======
+					await this.ctx.session.prompt(text, { images: inputImages, richText, origin: "outside" });
+>>>>>>> 899836acd5f0
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -2172,7 +2186,13 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
+<<<<<<< HEAD
 					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
+||||||| 571236a1085b
+					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer" },
+=======
+					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer", origin: "outside" },
+>>>>>>> 899836acd5f0
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -2430,9 +2450,17 @@ export class InputController {
 			if (resume) {
 				await target.resume();
 			} else {
+				// A person's input to the focused subagent crossed the session's boundary, so it carries
+				// `origin: "outside"`; that changes no behaviour.
 				await this.ctx.withLocalSubmission(
 					text,
+<<<<<<< HEAD
 					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
+||||||| 571236a1085b
+					() => target.prompt(text, { streamingBehavior, images, richText }),
+=======
+					() => target.prompt(text, { streamingBehavior, images, richText, origin: "outside" }),
+>>>>>>> 899836acd5f0
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2659,7 +2687,14 @@ export class InputController {
 	handleDequeue(): void {
 		const popped = this.#popLastQueuedMessage();
 		if (!popped) {
-			this.ctx.showStatus("No queued messages to restore");
+			// Chips still listed (beyond live-steered ones) are tagged extension input, which the
+			// dequeue steps over so its tag is never lost.
+			const { steering, followUp, liveSteered } = this.ctx.viewSession.getQueuedMessages();
+			this.ctx.showStatus(
+				steering.length + followUp.length > liveSteered
+					? "Queued extension input keeps its tag and cannot be edited"
+					: "No queued messages to restore",
+			);
 			return;
 		}
 		// Drop only the popped message's local-submission signature; the messages
@@ -2762,6 +2797,7 @@ export class InputController {
 				richText,
 				optimistic: true,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			if (!dispatched) restoreDraft();
 			return dispatched;
@@ -2913,6 +2949,7 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							origin: "outside",
 						}),
 					);
 				} else {
@@ -2925,6 +2962,7 @@ export class InputController {
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
+									origin: "outside",
 								}),
 							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
@@ -2941,7 +2979,7 @@ export class InputController {
 				const item = messages[queuedCount]!;
 				await this.ctx.withLocalSubmission(
 					item.text,
-					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
+					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText, origin: "outside" }),
 					{
 						imageCount: item.images?.length ?? 0,
 						richText: item.richText,
@@ -3123,8 +3161,15 @@ export class InputController {
 						const pending = this.ctx.session.prompt(text, {
 							streamingBehavior: "followUp",
 							images,
+<<<<<<< HEAD
 							audios,
 							richText,
+||||||| 571236a1085b
+						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images, richText });
+=======
+							richText,
+							origin: "outside",
+>>>>>>> 899836acd5f0
 						});
 						admitted();
 						return pending;
@@ -3144,7 +3189,13 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
+<<<<<<< HEAD
 					const pending = this.ctx.session.prompt(text, { images, audios, richText });
+||||||| 571236a1085b
+					const pending = this.ctx.session.prompt(text, { images, richText });
+=======
+					const pending = this.ctx.session.prompt(text, { images, richText, origin: "outside" });
+>>>>>>> 899836acd5f0
 					admitted();
 					return pending;
 				},
@@ -3190,8 +3241,24 @@ export class InputController {
 			...(yieldCompaction ? [yieldCompaction] : []),
 			...compactionQueued.filter(e => e.mode === "followUp"),
 		];
+<<<<<<< HEAD
 		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		return allQueued.length;
+||||||| 571236a1085b
+		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		if (options?.abort) {
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+		}
+		return restored;
+=======
+		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		if (options?.abort) {
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+			// Abort synchronously withdrew tagged input still shown as queue chips.
+			this.ctx.updatePendingMessagesDisplay();
+		}
+		return restored;
+>>>>>>> 899836acd5f0
 	}
 
 	/**
@@ -3527,7 +3594,7 @@ export class InputController {
 			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video", keptPath: kept?.url });
 		} catch (error) {
 			if (error instanceof VideoError) {
-				this.ctx.composer.insertText(pastedPath);
+				this.ctx.composer.pasteText(pastedPath);
 				// Failing the last load can synchronously submit this draft.
 				load.fail();
 				this.ctx.showStatus(error.message);

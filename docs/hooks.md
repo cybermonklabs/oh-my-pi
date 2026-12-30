@@ -62,16 +62,33 @@ The factory can:
 
 With ambient discovery enabled, sessions load JS/TS hook factories discovered
 by `hookCapability` through the extension runner.
-`discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds?, options?)`:
+`discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds?, options?)`
+returns one `{ path, scope }` entry per source, gathered in this order:
 
 1. Loads extension modules from the native provider only
 2. Loads importable `.ts`/`.js` hook factories from the hook capability registry (unless `includeAmbientHooks: false`)
 3. Appends enabled plugin extension entry points
 4. Resolves explicitly configured files/directories
 
-Paths are deduplicated by absolute path. With `ambient: false`, native/installed
+A native hook of the project's `.omp/hooks/` has scope `project`, one of the
+agent directory's `hooks/` has scope `user`, a hook of an installed plugin has
+the plugin's install scope, a hook of a plugin loaded with `--plugin-dir` has
+scope `user`, and a hook of a package root named by `--extension`,
+`additionalExtensionPaths` or the `extensions` setting has scope `explicit`.
+A hook of another provider's directory keeps that directory's level: the
+`claude` provider's `.ts`/`.js` files of `.claude/hooks/pre/` and
+`.claude/hooks/post/` are `project`, and those of the same directories under
+Claude's user directory (`~/.claude` by default) are `user`; the
+`codex` provider's `pre-<tool>.{ts,js}` and `post-<tool>.{ts,js}` files of
+`.codex/hooks/` are `project`, and those of `~/.codex/hooks/` are `user`.
+`loadExtensions()` takes these entries; it also takes a bare path string, which
+it reads as an `explicit` entry. See
+[Extension Loading](./extension-loading.md#load-order-and-precedence) for what each scope means.
+
+Entries are deduplicated by real file. With `ambient: false`, native/installed
 discovery is skipped, but configured package roots can still contribute hook
-factories.
+factories, each `explicit`. Foreign user sources require opt-in via
+`enabledProviders`; project sources are unaffected by that user-level gate.
 
 ### Native discovery location
 
@@ -124,7 +141,7 @@ Hook events are strongly typed in `types.ts`.
 - `session_tree`
 - `session_shutdown`
 
-`session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session.
+`session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session under its own id: never a label, which the new session re-creates under a new id, but the newest entry before it.
 
 `session_clear` is a non-cancellable notification after `/clear` (or
 `AgentSession.resetSessionContext()`) successfully resets context in place.
@@ -149,7 +166,7 @@ for a busy/rejected reset, and does not change the session id, file, or history.
 
 ### Tool events (pre/post model)
 
-- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
+- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string; deadlineMs?: number }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
 - `tool_result` (post-execution) → can return `{ content?; details?; isError?; additionalContext?: string }`. Context is delivered outside tool output on both success and failure; check `event.isError` when guidance applies to only one outcome. Overrides merge per field across handlers, so a later return that omits a field (including a context-only return) never erases an earlier handler's value for it.
 
 Returned `input` is not applied to provider-native `computer` calls, whose event
@@ -161,8 +178,10 @@ In the normal extension-runner path, model-issued `tool_call` runs during
 argument preparation, before scheduling, `tool_execution_start`, and approval.
 Replacement input is revalidated and becomes the displayed/persisted/executed
 call. The extension wrapper emits the event for nested or direct dispatches
-the loop did not handle, and approval evaluates the revised input. This differs
-from the standalone `HookToolWrapper` described below.
+the loop did not handle, and approval evaluates the revised input. A
+`deadlineMs` return bounds the call's execution there (see
+[Extensions](./extensions.md#bounding-a-tool-calls-execution-time)). This differs
+from the standalone `HookToolWrapper` described below, which ignores `deadlineMs`.
 
 Eval prelude invocations such as `browser.open(...)`, direct `BrowserTab`
 helpers, `tab.run(...)`, direct `computer` helpers, and

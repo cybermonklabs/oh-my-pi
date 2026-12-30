@@ -18,7 +18,16 @@ import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/sta
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPHttpServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { FakeHost, type FakeTunnel, type Message, paramsOf, settled, unauthorized } from "./link-fake-host";
+import { until } from "../helpers/fake-clock";
+import {
+	FakeHost,
+	type FakeTunnel,
+	type Message,
+	paramsOf,
+	selectInnerDiscoveryDeadlineFirst,
+	settled,
+	unauthorized,
+} from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const SERVER = "srv";
@@ -71,6 +80,7 @@ describe("MCPManager on a scripted host", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		vi.useRealTimers();
 		await manager.disconnectAll();
 		removeSyncWithRetries(workDir);
 		if (savedTimeout === undefined) delete Bun.env[TIMEOUT_ENV];
@@ -125,6 +135,62 @@ describe("MCPManager on a scripted host", () => {
 		answers[method] = (message, tunnel) =>
 			refused.has(tunnel) ? { error: encodeHostError(unauthorized()) } : normally?.(message, tunnel);
 	}
+
+	it.each(["host replacement", "automatic reconnect"])(
+		"keeps a dormant catalog disconnected after %s without a connected event",
+		async recovery => {
+			await manager.connectServers({ [SERVER]: { type: "http", url: URL, lazy: true } }, {}, undefined, 0);
+			expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
+			events.length = 0;
+			if (recovery === "host replacement") {
+				host.replace();
+				await host.attached(2);
+				await settled();
+				await manager.waitForStartup(0);
+			} else {
+				expect(await manager.reconnectServer(SERVER)).not.toBeNull();
+			}
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+			expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
+			expect(link().cacheOnly).toBe(true);
+			expect(events.filter(event => event.type === "connected")).toEqual([]);
+			expect(host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call")).toEqual(
+				[],
+			);
+		},
+	);
+
+	it.each(["mount", "reconnect", "reload"])(
+		"waits for a mounted server's %s even outside configured startup names",
+		async work => {
+			const config: MCPHttpServerConfig = { type: "http", url: URL };
+			if (work !== "mount") await manager.mountServer(SERVER, config);
+			const entered = Promise.withResolvers<void>();
+			const held: { message: Message; tunnel: FakeTunnel }[] = [];
+			answers["tools/list"] = (message, tunnel) => {
+				held.push({ message, tunnel });
+				entered.resolve();
+				return undefined;
+			};
+			let attempt: Promise<unknown> | undefined;
+			if (work === "mount") attempt = manager.mountServer(SERVER, config);
+			else if (work === "reconnect") attempt = manager.reconnectServer(SERVER);
+			else host.replace();
+			await entered.promise;
+			let complete = false;
+			const readiness = manager.waitForStartup(0).then(status => {
+				complete = true;
+				return status;
+			});
+			await settled();
+			expect(complete).toBe(false);
+			for (const { message, tunnel } of held) tunnel.push({ id: message.id, result: TOOLS });
+			await attempt;
+			expect(await readiness).toEqual({ connected: [], pending: [], failed: [] });
+			expect(manager.getConnectionStatus(SERVER)).toBe("connected");
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+		},
+	);
 
 	it("does not call a server connected when the reload after a re-attach failed", async () => {
 		const first = await connect();
@@ -196,29 +262,50 @@ describe("MCPManager on a scripted host", () => {
 	});
 
 	it("keeps a timed-out startup connect's retry in the startup until the refresh it starts is done", async () => {
-		// The first discovery never answers, so the startup connect times out and retries; the retry is answered.
+		const forcing = selectInnerDiscoveryDeadlineFirst();
 		const answered = answers["server/discover"];
 		let discovers = 0;
 		answers["server/discover"] = (message, tunnel) => (++discovers === 1 ? undefined : answered?.(message, tunnel));
-		// A real 50 ms connect timeout: the timeout is what starts the retry under test.
 		manager = discovering({ type: "http", url: URL, timeout: 50 });
 		const refreshing = Promise.withResolvers<string>();
 		const release = Promise.withResolvers<void>();
+		let retrying = false;
+		const outcome = Promise.withResolvers<{ connected: true } | { connected: false; error: string }>();
+		const stop = manager.addConnectionStatusListener(event => {
+			events.push(event);
+			if (event.type === "reconnecting") retrying = true;
+			if (event.type === "connected") outcome.resolve({ connected: true });
+			if (event.type === "failed" && retrying) outcome.resolve({ connected: false, error: event.error });
+		});
 		manager.setOnToolsChanged(async tools => {
 			const [tool] = tools;
 			if (!tool) return;
 			refreshing.resolve(tool.name);
 			await release.promise;
 		});
-		await manager.discoverAndConnect({ startup: true });
-
-		// The retry mounted the tools and settled; the owner's refresh it fired is still running: still the startup.
-		const name = await refreshing.promise;
-		await settled();
-		expect(manager.isStartupMount(name)).toBe(true);
-		release.resolve();
-		await settled();
-		expect(manager.isStartupMount(name)).toBe(false);
+		try {
+			const discovery = manager.discoverAndConnect({ startup: true });
+			await forcing.registered;
+			forcing.deliverInner();
+			const result = await discovery;
+			if (!retrying) throw new Error(`Startup timeout did not start a retry: ${result.errors.get(SERVER)}`);
+			const retry = await outcome.promise;
+			if (!retry.connected) throw new Error(`Startup timeout retry failed before owner refresh: ${retry.error}`);
+			const name = await refreshing.promise;
+			expect(forcing.innerDelivered).toBe(true);
+			expect(forcing.outerDelivered).toBe(false);
+			expect(discovers).toBe(2);
+			expect(manager.isStartupMount(name)).toBe(true);
+			release.resolve();
+			await manager.waitForStartup(0);
+			await until(() => !manager.isStartupMount(name), "startup ownership released after owner refresh");
+			expect(manager.isStartupMount(name)).toBe(false);
+		} finally {
+			release.resolve();
+			stop();
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not claim a server an earlier connect already brought up for the startup", async () => {
@@ -350,6 +437,9 @@ describe("MCPManager on a scripted host", () => {
 		refused.add(second);
 		fs.writeFileSync(tokenFile, "Bearer token-2");
 
+		// The refused call reached the server, so it is not sent again; the refresh serves the next one.
+		const refusedCall = await ping();
+		expect(refusedCall.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
 		const recovered = await ping();
 
 		expect(recovered.details?.isError).toBeFalsy();
@@ -471,9 +561,10 @@ describe("MCPManager on a scripted host", () => {
 		await failed;
 		await settled();
 
-		// One refresh served the call; the refused reload ended the recovery instead of minting again.
-		expect(result.content[0]).toEqual({ type: "text", text: "pong" });
+		// One refresh moved the link; the refused reload ended the recovery instead of minting again.
+		expect(result.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
 		expect(host.tunnels).toHaveLength(2);
+		expect(host.tunnels[1]?.sent.filter(message => message.method === "tools/call")).toEqual([]);
 		expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
 	});
 

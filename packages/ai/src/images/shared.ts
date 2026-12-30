@@ -4,7 +4,12 @@ import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
+<<<<<<< HEAD
 import { mediaRequestError, mediaRequestHeaders, modelHeaders } from "../utils/media-request";
+||||||| 571236a1085b
+=======
+import { requestBaseUrl } from "../utils/request-base-url";
+>>>>>>> 899836acd5f0
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -33,9 +38,9 @@ export function usageFromWire(value: unknown): Usage {
 	);
 }
 
+/** The root an image request appends its path to; refuses a model with none (`requestBaseUrl`). */
 export function imageBaseUrl(model: Model): string {
-	if (!model.baseUrl) throw new AIError.ValidationError(`Image model ${model.provider}/${model.id} has no base URL`);
-	return model.baseUrl.replace(/\/+$/, "");
+	return requestBaseUrl(model);
 }
 
 export function errorMessage(rawText: string): string {
@@ -47,8 +52,36 @@ export function errorMessage(rawText: string): string {
 	}
 }
 
+<<<<<<< HEAD
 async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
+||||||| 571236a1085b
+export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
+=======
+/**
+ * The error a failed image response raises, for every image client: `<label> (<status>): <reason>`, and the
+ * body's code read through the shared reader (`responseFailure`) on the error, where the shared classifiers read
+ * it, so a `cyber_policy` refusal is recognized whatever message comes with it.
+ */
+export function imageResponseError(label: string, response: Response, text: string): ImageApiError {
+	return new ImageApiError(`${label} (${response.status}): ${errorMessage(text)}`, response.status, {
+		headers: response.headers,
+		code: AIError.responseErrorCode(text),
+	});
+}
+
+/**
+ * The error a reply that failed without an error status raises (a failed HTTP 200 body, a failed stream event),
+ * or undefined when `body` is no failure: its code read through the shared reader, as {@link imageResponseError}.
+ */
+export function imageFailureError(body: unknown, message: string): AIError.ProviderResponseError | undefined {
+	const failure = AIError.responseFailure(body);
+	return failure ? new AIError.ProviderResponseError(message, { code: failure.code }) : undefined;
+}
+
+export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
+>>>>>>> 899836acd5f0
 	const text = await response.text();
+<<<<<<< HEAD
 	if (!response.ok) {
 		throw mediaRequestError(
 			model,
@@ -60,6 +93,17 @@ async function parseImageApiResponse(model: Model, response: Response): Promise<
 			text,
 		);
 	}
+||||||| 571236a1085b
+	if (!response.ok) {
+		throw new ImageApiError(
+			`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
+			response.status,
+			{ headers: response.headers },
+		);
+	}
+=======
+	if (!response.ok) throw imageResponseError(`${model.provider}/${model.id} image request failed`, response, text);
+>>>>>>> 899836acd5f0
 	try {
 		return JSON.parse(text) as unknown;
 	} catch (cause) {
@@ -134,12 +178,7 @@ export async function postMultipart(options: {
 
 async function imageFromUrl(url: string, fetch: FetchImpl, signal?: AbortSignal): Promise<GeneratedImage> {
 	const response = await fetch(url, { signal });
-	if (!response.ok) {
-		const text = await response.text();
-		throw new ImageApiError(`Image download failed (${response.status}): ${text}`, response.status, {
-			headers: response.headers,
-		});
-	}
+	if (!response.ok) throw imageResponseError("Image download failed", response, await response.text());
 	const mimeType = response.headers.get("content-type")?.split(";")[0];
 	if (!mimeType?.startsWith("image/")) {
 		throw new AIError.ProviderResponseError(`Image URL returned unsupported content type: ${mimeType ?? "missing"}`, {

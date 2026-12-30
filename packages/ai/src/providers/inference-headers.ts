@@ -5,6 +5,8 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { APP_NAME, APP_URL, CLIENT_IDENTITY, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import type { StreamOptions } from "../types";
+import { resolveCacheAffinitySessionId } from "../utils";
 
 /** Options controlling provider and protocol inference headers. */
 export interface InferenceHeaderOptions {
@@ -25,10 +27,12 @@ export interface InferenceHeaderOptions {
 	protocol: "anthropic" | "google" | "openai";
 	sessionId?: string;
 	/**
-	 * Session the request routes under for prompt-cache affinity
-	 * (`resolveCacheAffinitySessionId`). Routing headers (`session-id`,
-	 * `x-session-id`, `x-opencode-session`) carry it; identity headers keep
-	 * {@link sessionId}. Unset routes by {@link sessionId}.
+	 * Session whose prompt cache the request routes to
+	 * (`resolveCacheAffinitySessionId`): a side request's parent, or the session
+	 * an independent fork reads. Session headers that route a conversation to its
+	 * prompt cache carry it in place of {@link sessionId}; the thread id and
+	 * per-request ids (`x-client-request-id`) keep {@link sessionId}. Unset
+	 * routes by {@link sessionId}.
 	 */
 	affinitySessionId?: string;
 	/**
@@ -81,6 +85,22 @@ export function resolveOpenCodeGoCacheAffinity(
 	// An empty key must never replace a known real conversation header.
 	if (!promptCacheKey) return undefined;
 	return resolveCatalogPolicy(model).sharedPromptCache === true ? promptCacheKey : undefined;
+}
+
+/**
+ * The conversation id a request presents to gateways and providers: the session
+ * whose prompt cache it routes to (`resolveCacheAffinitySessionId`: a side
+ * request's parent), else its own `sessionId`. Gateways and providers route a
+ * conversation's requests to its prompt cache by this id, so a side request that
+ * reads its parent's cached prefix must present the parent's. The side request's
+ * own `sessionId` keeps its provider state apart.
+ */
+export function conversationSessionId(
+	options:
+		| Pick<StreamOptions, "sessionId" | "parentSessionId" | "cacheAffinitySessionId" | "cacheRetention">
+		| undefined,
+): string | undefined {
+	return resolveCacheAffinitySessionId(options) ?? options?.sessionId;
 }
 
 /** Set a header unless the map already contains that field under any casing. */
@@ -142,20 +162,20 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 
 	const isOpenCode = backend === "opencode-go" || backend === "opencode-zen";
 	const sessionId = options.sessionId;
+	const conversation = options.affinitySessionId ?? sessionId;
 	// The conversation id and the explicit cache key are independently
 	// optional: a Go sibling lane can carry its family affinity with no
 	// conversation session in hand (V1 compaction, direct client-options
 	// builds), while every other lane still needs the conversation id.
-	if (!sessionId && !options.cacheAffinity) return;
+	if (!conversation && !options.cacheAffinity) return;
 
-	if (sessionId) {
-		const routingSessionId = options.affinitySessionId ?? sessionId;
+	if (conversation) {
 		// A host with its own session header gets only that. Every other OpenAI-
 		// or Anthropic-protocol host also gets `x-session-id`, which most
 		// gateways and proxies route on; a caller-set value wins.
 		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
 		if (options.protocol === "anthropic") {
-			setHeader(headers, "X-Claude-Code-Session-Id", sessionId);
+			setHeader(headers, "X-Claude-Code-Session-Id", conversation);
 			// Official Anthropic keeps Claude Code's exact header set.
 			hostHeader ||= backend === "anthropic";
 		} else if (options.protocol === "openai" && backend === "openai") {
@@ -163,20 +183,20 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 			// path, API key included; a root thread's session and thread ids coincide.
 			// Gateways route prompt-cache affinity by `session-id`, so a side request
 			// shares its parent's while keeping its own thread and request ids.
-			setHeader(headers, OPENAI_HEADERS.SESSION_ID, routingSessionId);
-			setHeader(headers, OPENAI_HEADERS.THREAD_ID, sessionId);
-			setHeader(headers, "x-client-request-id", sessionId);
+			setHeader(headers, OPENAI_HEADERS.SESSION_ID, conversation);
+			setHeader(headers, OPENAI_HEADERS.THREAD_ID, sessionId ?? conversation);
+			setHeader(headers, "x-client-request-id", sessionId ?? conversation);
 			hostHeader = true;
 		} else if (backend === "openai-codex") {
 			// The Codex transport sets codex-rs's session headers itself.
 			hostHeader = true;
 		}
 		if (!hostHeader && options.protocol !== "google") {
-			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, routingSessionId);
+			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, conversation);
 		}
 		// e.g. Copilot's `/v1/messages` answers `msg_blocked` without `X-Client-Session-Id` (#20678).
 		const additive = additiveSessionHeader(options.compat);
-		if (additive) setHeaderIfAbsent(headers, additive, sessionId);
+		if (additive) setHeaderIfAbsent(headers, additive, conversation);
 	}
 
 	if (isOpenCode) {
@@ -185,7 +205,6 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 		// opted-in sibling lanes (see resolveOpenCodeGoCacheAffinity) share one
 		// task cache key there; side requests ride their parent conversation's
 		// id; every other lane keeps the conversation id.
-		const conversation = options.affinitySessionId ?? sessionId;
 		const goSession = backend === "opencode-go" ? (options.cacheAffinity ?? conversation) : conversation;
 		if (goSession) setHeader(headers, "x-opencode-session", goSession);
 	}

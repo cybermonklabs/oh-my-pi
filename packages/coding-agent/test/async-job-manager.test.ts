@@ -11,6 +11,7 @@ import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/se
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { logger } from "@oh-my-pi/pi-utils";
+import { plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -377,8 +378,10 @@ describe("AsyncJobManager", () => {
 			{ ownerId: "owner" },
 		);
 
-		const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now());
-		expect(reap).toMatchObject({ settled: false, pendingJobIds: [jobId] });
+		const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now(), plainTurnAbortReason("stop"));
+
+		expect(reap.settled).toBe(false);
+		expect(reap.pendingJobIds).toEqual([jobId]);
 		expect(manager.getJob(jobId)?.status).toBe("cancelled");
 
 		release.resolve();
@@ -403,8 +406,9 @@ describe("AsyncJobManager", () => {
 			if (kind === "single") manager.cancel(jobId);
 			else manager.cancelAll({ ownerId: "owner" });
 			vi.advanceTimersByTime(50);
-			const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now());
-			expect(reap).toMatchObject({ settled: false, pendingJobIds: [jobId] });
+			const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now(), plainTurnAbortReason("stop"));
+			expect(reap.settled).toBe(false);
+			expect(reap.pendingJobIds).toEqual([jobId]);
 			release.resolve();
 			await reap.completion;
 			expect(manager.getJob(jobId)?.resultText).toBe("cleanup finished");
@@ -416,6 +420,76 @@ describe("AsyncJobManager", () => {
 			await manager.waitForAll();
 			await manager.dispose();
 			vi.useRealTimers();
+		}
+	});
+
+	/** Registers `count` jobs that each run until `release` settles; returns their ids. */
+	function registerHeldJobs(manager: AsyncJobManager, count: number, release: Promise<void>): string[] {
+		const ids: string[] = [];
+		for (let i = 0; i < count; i++) {
+			ids.push(
+				manager.register("bash", `held ${i}`, async () => {
+					await release;
+					return "done";
+				}),
+			);
+		}
+		return ids;
+	}
+
+	test("a cap of 0 means no limit: 101 jobs run at once", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 0, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		try {
+			const ids = registerHeldJobs(manager, 101, release.promise);
+			expect(manager.getRunningJobs().map(job => job.id)).toEqual(ids);
+			expect(manager.atCapacity).toBe(false);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+		}
+	});
+
+	test("a negative cap means no limit too", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: () => -1, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		try {
+			expect(registerHeldJobs(manager, 101, release.promise)).toHaveLength(101);
+			expect(manager.atCapacity).toBe(false);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+		}
+	});
+
+	test("a cap between 0 and 1 still allows one job, as before", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: () => 0.5, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		try {
+			registerHeldJobs(manager, 1, release.promise);
+			expect(manager.atCapacity).toBe(true);
+			expect(() => registerHeldJobs(manager, 1, release.promise)).toThrow("Background job limit reached (1)");
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+		}
+	});
+
+	test("a manager with the default cap of async.maxJobs, 100, still refuses the 101st job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: () => 100, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		try {
+			registerHeldJobs(manager, 100, release.promise);
+			expect(manager.atCapacity).toBe(true);
+			expect(() => registerHeldJobs(manager, 1, release.promise)).toThrow("Background job limit reached (100)");
+			expect(manager.getRunningJobs()).toHaveLength(100);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
 		}
 	});
 
@@ -917,10 +991,18 @@ describe("AsyncJobManager", () => {
 		const done = manager.register("bash", "done", async () => "done", { id: "done", ownerId: "Sub" });
 		await manager.getJob(done)?.promise;
 
+<<<<<<< HEAD
 		expect(manager.transferJobs("Sub", "Main")).toEqual([
 			{ id: build, label: "build", deadlineAt: undefined, observeOnly: true },
 		]);
 		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
+||||||| 571236a1085b
+		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
+		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
+=======
+		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
+		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500, plainTurnAbortReason("stop"));
+>>>>>>> 899836acd5f0
 		expect(reap.settled).toBe(true);
 		expect(manager.getJob(build)?.status).toBe("running");
 		expect(manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id)).toEqual([build]);
@@ -930,6 +1012,101 @@ describe("AsyncJobManager", () => {
 		expect(await manager.drainDeliveries({ timeoutMs: 500 })).toBe(true);
 		expect(delivered).toContain("Main:build");
 		expect(delivered).not.toContain("Sub:build");
+	});
+
+	test("routes a settled message failure to its parent when the sender closes before delivery", async () => {
+		const notices: Array<{ owner: string; id: string }> = [];
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", id => {
+			notices.push({ owner: "Main", id });
+		});
+		const unregister = manager.registerDeliverySink("Sender", id => {
+			notices.push({ owner: "Sender", id });
+		});
+		const seed = Promise.withResolvers<string>();
+		const failure = Promise.withResolvers<string>();
+		manager.register("task", "first delivery", () => seed.promise);
+		const id = manager.register("message", "peer send", () => failure.promise, {
+			ownerId: "Sender",
+			messageFailureOwners: ["Main"],
+		});
+		let pendingAtClose: string[] = [];
+		const stopWatching = manager.onJobSettled(() => {
+			if (manager.getJob(id)?.status !== "failed") return;
+			pendingAtClose = manager.getDeliveryState({ ownerId: "Sender" }).pendingJobIds;
+			unregister();
+			manager.cancelAll({ ownerId: "Sender" }, plainTurnAbortReason("stop"));
+			manager.evictCompletedJobs({ ownerId: "Sender" });
+		});
+		seed.resolve("first result");
+		failure.reject(new Error("receiver refused this send"));
+		await manager.waitForAll();
+		stopWatching();
+		expect(pendingAtClose).toEqual([id]);
+		expect(manager.getJob(id)?.status).toBe("failed");
+		await manager.drainDeliveries();
+		expect(notices).toEqual([{ owner: "Main", id }]);
+		await manager.dispose();
+	});
+
+	test("hands an accepted send to its original live ancestor when caller cleanup runs", async () => {
+		const manager = new AsyncJobManager({});
+		const release = Promise.withResolvers<void>();
+		const notices: string[] = [];
+		manager.registerDeliverySink("Parent", id => {
+			notices.push(id);
+		});
+		const unregister = manager.registerDeliverySink("Sender", () => {
+			throw new Error("Caller sink closed");
+		});
+		const id = manager.register(
+			"message",
+			"peer send",
+			async ({ signal }) => {
+				await release.promise;
+				signal.throwIfAborted();
+				throw new Error("peer refused delivery");
+			},
+			{ ownerId: "Sender", queued: true, messageFailureOwners: ["Parent"] },
+		);
+		try {
+			unregister();
+			manager.registerDeliverySink("Sender", () => {
+				notices.push("unrelated sender session");
+			});
+			manager.cancelAll({ ownerId: "Sender" }, plainTurnAbortReason("stop"));
+			manager.evictCompletedJobs({ ownerId: "Sender" });
+			expect(manager.getJob(id)?.ownerId).toBe("Parent");
+			release.resolve();
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect(manager.getJob(id)?.status).toBe("failed");
+			expect(notices).toEqual([id]);
+		} finally {
+			release.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("keeps a successful message silent after a result watcher leaves", async () => {
+		const manager = new AsyncJobManager({});
+		const notices: string[] = [];
+		manager.registerDeliverySink("Sender", id => {
+			notices.push(id);
+		});
+		try {
+			const id = manager.register("message", "peer send", async () => ({ text: "delivered", silent: true }), {
+				ownerId: "Sender",
+			});
+			manager.watchJobs([id]);
+			await manager.waitForAll();
+			expect(manager.getJob(id)).toMatchObject({ status: "completed", resultText: "delivered" });
+			manager.unwatchJobs([id]);
+			await manager.drainDeliveries();
+			expect(notices).toEqual([]);
+		} finally {
+			await manager.dispose();
+		}
 	});
 
 	test("delivers a completion that settled while a wait watched it but returned something else", async () => {

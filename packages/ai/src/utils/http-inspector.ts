@@ -200,15 +200,30 @@ export async function pruneHttpRequestDumps(dir: string, retention: HttpRequestD
 	}
 }
 
-export async function finalizeErrorMessage(
+/**
+ * The provider's error text: the thrown message, with a captured response body
+ * folded in. It carries none of omp's display additions (retry hint,
+ * request-dump path), so it is what decisions about the error read. Providers
+ * store it as `errorMessage`.
+ */
+export function formatProviderErrorText(error: unknown, capturedErrorResponse?: CapturedHttpErrorResponse): string {
+	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
+	return captured
+		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
+		: errorMessageText(error);
+}
+
+/**
+ * {@link formatProviderErrorText} as omp shows it: the response's retry hint,
+ * then, for a 400-class rejection with a `rawRequestDump`, the path of the
+ * dumped request. Display only: the path is local text.
+ */
+export async function finalizeErrorDisplayMessage(
 	error: unknown,
 	rawRequestDump: RawHttpRequestDump | undefined,
 	capturedErrorResponse?: CapturedHttpErrorResponse,
 ): Promise<string> {
-	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
-	const body = captured
-		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
-		: errorMessageText(error);
+	const body = formatProviderErrorText(error, capturedErrorResponse);
 	const message = appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
 	return appendRawHttpRequestDumpFor400(message, error, rawRequestDump);
 }
@@ -239,7 +254,7 @@ function withSuffix(message: string, captured: CapturedHttpErrorText): string {
 
 /**
  * Rewrite error message for GitHub Copilot request failures.
- * Must run AFTER finalizeErrorMessage since it replaces the message entirely.
+ * Must run AFTER finalizeErrorDisplayMessage since it replaces the message entirely.
  *
  * 401 = token invalid/expired → credential removal is safe, prompt re-login.
  * 403 = token valid but access denied (plan, model policy, org restriction) →

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type AuthStorage, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+<<<<<<< HEAD
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
+||||||| 571236a1085b
+=======
+import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
+>>>>>>> 899836acd5f0
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -288,6 +293,93 @@ describe("searchGemini tools serialization", () => {
 				fetch: mockGeminiFetch("data: {}\n\n"),
 			}),
 		).rejects.toThrow("Gemini API returned an empty grounded response");
+	});
+	// A Gemini developer search passes the model-call checkpoint. A held model sends nothing, a hold that begins
+	// after a 503 holds the retry, and the search's outcome reaches the guards.
+	// Synthetic responses only.
+	const SEARCH_PATHS = [
+		[
+			"developer API",
+			() => ({
+				model: developerModel,
+				registry: apiKeyRegistry,
+				sse: developerResponse(),
+				answer: "Developer answer",
+			}),
+		],
+	] as const;
+
+	describe.each(SEARCH_PATHS)("model-call checkpoint, %s path", (_path, searchPath) => {
+		it.each([
+			["sends nothing while a hold stands", "start", 0],
+			["holds the retry when a hold begins after a 503", "after503", 1],
+			["retries after a 503 when no hold begins (control)", "none", 2],
+		] as const)("%s", async (_label, holdFrom, expectedRequests) => {
+			const { model, registry, sse, answer } = searchPath();
+			let held = holdFrom === "start";
+			let requests = 0;
+			const removeGuard = addModelCallGuard({
+				refuse: candidate => (held && candidate.id === model.id ? "held: cyber_policy" : undefined),
+			});
+			const fetchMock: FetchImpl = () => {
+				requests++;
+				if (requests === 1 && holdFrom !== "start") {
+					if (holdFrom === "after503") held = true;
+					return Promise.resolve(new Response("unavailable", { status: 503, headers: { "retry-after-ms": "1" } }));
+				}
+				return Promise.resolve(
+					new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+				);
+			};
+			try {
+				const outcome = await searchGemini({
+					...makeParams("held search", model, registry),
+					fetch: fetchMock,
+				}).then(
+					response => response.answer,
+					(error: unknown) => error,
+				);
+
+				expect(requests).toBe(expectedRequests);
+				if (holdFrom === "none") expect(outcome).toBe(answer);
+				else expect(outcome).toBeInstanceOf(ModelCallRefusedError);
+			} finally {
+				removeGuard();
+			}
+		});
+
+		// The search's outcome reaches the guards: the model-call guard's `settled` callback sees the request's
+		// error, so a provider failure a search meets is reported to whatever guard a caller installed.
+		it("reports the search request's outcome to the guards", async () => {
+			const { model, registry } = searchPath();
+			const outcomes: unknown[] = [];
+			const removeGuard = addModelCallGuard({
+				refuse: () => undefined,
+				settled: (settledModel, outcome) => {
+					if (settledModel.id === model.id) outcomes.push(outcome);
+				},
+			});
+			const fetchMock: FetchImpl = () =>
+				Promise.resolve(
+					new Response(
+						JSON.stringify({
+							error: { message: "Invalid request.", type: "invalid_request_error", code: "invalid_value" },
+						}),
+						{ status: 400 },
+					),
+				);
+			try {
+				const error = await searchGemini({
+					...makeParams("refused search", model, registry),
+					fetch: fetchMock,
+				}).catch((cause: unknown) => cause);
+
+				expect(error).toBeInstanceOf(Error);
+				expect(outcomes).toEqual([error]);
+			} finally {
+				removeGuard();
+			}
+		});
 	});
 });
 

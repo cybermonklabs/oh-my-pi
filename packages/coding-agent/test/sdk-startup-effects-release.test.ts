@@ -7,9 +7,15 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
 import { isSharedLspEnabled } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { cfgLspShared } from "@oh-my-pi/pi-coding-agent/lsp/settings";
+<<<<<<< HEAD
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+||||||| 571236a1085b
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+=======
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
+>>>>>>> 899836acd5f0
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 

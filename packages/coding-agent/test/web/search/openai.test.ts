@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -246,4 +247,44 @@ describe("OpenAI API-billed Responses web search", () => {
 			expect(String((error as Error).message)).not.toContain(API_KEY);
 		},
 	);
+	// A web search is a model call (its query is drawn from the conversation): while a model-call hold stands
+	// on the selected model it sends nothing; with no hold the same search is sent.
+	it.each([
+		["holds a search while a model-call hold stands on the selected model", true],
+		["sends the same search when no hold stands (control)", false],
+	])("%s", async (_name, held) => {
+		const fixture = setup({});
+		let requests = 0;
+		const fetch: FetchImpl = async () => {
+			requests++;
+			return Response.json({
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							query: "held lookup",
+							sources: [{ type: "url", url: "https://search.example.test/held", title: "Held result" }],
+						},
+					},
+					{ type: "message", content: [{ type: "output_text", text: "Found it." }] },
+				],
+			});
+		};
+		const removeGuard = addModelCallGuard({
+			refuse: model => (held && model.id === fixture.params.model.id ? "held: cyber_policy" : undefined),
+		});
+		try {
+			const outcome = await searchOpenAIResponses({ ...fixture.params, fetch }).then(
+				() => "sent",
+				(error: unknown) => String(error),
+			);
+			expect(requests).toBe(held ? 0 : 1);
+			if (held) expect(outcome).toContain("held: cyber_policy");
+			else expect(outcome).toBe("sent");
+		} finally {
+			removeGuard();
+		}
+	});
 });

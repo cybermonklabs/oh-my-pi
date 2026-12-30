@@ -257,6 +257,30 @@ describe("resume of a session whose directory is gone", () => {
 		15_000,
 	);
 
+	it("rpc relocates a session filed in the launch directory's own session directory with a missing recorded cwd without asking", async () => {
+		const elsewhere = path.join(root, "gone-too");
+		await fs.promises.mkdir(elsewhere);
+		const stored = await answeredManager(elsewhere);
+		const sourcePath = stored.getSessionFile()!;
+		const sessionId = stored.getSessionId();
+		await stored.close();
+		const sessionDir = SessionManager.getDefaultSessionDir(launchDir);
+		const sessionPath = path.join(sessionDir, path.basename(sourcePath));
+		await fs.promises.mkdir(sessionDir, { recursive: true });
+		await fs.promises.rename(sourcePath, sessionPath);
+		await fs.promises.rm(elsewhere, { recursive: true, force: true });
+		expect(normalized(await headerCwd(sessionPath))).toBe(normalized(elsewhere));
+
+		const run = await runCli(["--mode", "rpc", "--resume", sessionId.slice(0, 8)], true);
+
+		await expectRelocation(run, launchDir, 0);
+		expect(exitCodes).toEqual([]);
+		expect(stderrWrites.join("")).not.toContain("no longer exists");
+		expect(normalized(run.manager?.getCwd())).toBe(normalized(launchDir));
+		expect(normalized(await headerCwd(sessionPath))).toBe(normalized(launchDir));
+		expect(stdoutWrites).toEqual([]);
+	}, 15_000);
+
 	it("interactive asks, and yes moves", async () => {
 		answer = "y";
 		const run = await runCli(["--resume", storedId.slice(0, 8)], true);

@@ -218,6 +218,7 @@ zpty -d t",
 	);
 }
 
+<<<<<<< HEAD
 /// A write to a `-b` pty reaches the command; once the master fd is readable
 /// (`zselect`), a pattern read takes the echoed line.
 /// [`zsh_mod_zpty_non_blocking_read_takes_what_is_there`] writes nothing, and
@@ -230,6 +231,21 @@ zpty -b x cat
 fd=$REPLY
 zpty -w x hello; w=$?; print w=$w
 (( w == 0 )) && zselect -t 500 -r $fd && zpty -r x line $'*\\n'
+||||||| 571236a1085b
+=======
+/// A write to a `-b` pty reaches the command; the line it echoes is read
+/// once it is there (`-t`), with a pattern read that waits for the newline.
+/// [`zsh_mod_zpty_non_blocking_read_takes_what_is_there`] writes nothing, and
+/// the other cases write only to a pty made without `-b`.
+#[test]
+fn zsh_mod_zpty_non_blocking_write_reaches_the_command() {
+	check(
+		"zmodload zsh/zpty
+zpty -b x cat
+zpty -w x hello; print w=$?
+for i in {1..100}; do zpty -t x && break; sleep 0.05; done
+zpty -t x && zpty -r x line $'*\\n'
+>>>>>>> 899836acd5f0
 print -r -- st=$? ${(q+)line}
 zpty -d x",
 		"w=0\nst=0 $'hello\\C-M\\n'\n",

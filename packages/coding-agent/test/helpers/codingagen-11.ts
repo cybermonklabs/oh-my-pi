@@ -1,5 +1,6 @@
-import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { openDaemonTouch } from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
@@ -12,6 +13,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { $which, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./settings-test-state";
 import { trackedFilesPrefix } from "./tracked-files";
 
@@ -57,6 +59,22 @@ export function evalToolSandbox(
 } {
 	let temp: TempDir | undefined;
 	let settingsState: SettingsTestState;
+	if (options?.trackFileChanges) {
+		// A cell's file I/O reaches its log only over the daemon's touch channel, which the test runner opens
+		// only to a daemon of its own. Start it before any cell so a missing channel fails here.
+		let daemon: IsolatedDaemon | undefined;
+		beforeAll(async () => {
+			daemon = await IsolatedDaemon.create();
+			// openDaemonTouch() alone gives the daemon 10 s to start; this wait may take as long as the hook.
+			await daemon.client();
+			const route = await openDaemonTouch("eval-sandbox-warmup");
+			expect(route).toBeDefined();
+			route?.close();
+		}, 30_000);
+		afterAll(async () => {
+			await daemon?.dispose();
+		}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
+	}
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
 		temp = TempDir.createSync(options?.trackFileChanges ? trackedFilesPrefix(`${prefix}-`) : `${prefix}-`);

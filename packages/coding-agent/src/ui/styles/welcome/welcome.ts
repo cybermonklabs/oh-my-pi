@@ -131,7 +131,7 @@ function paintWelcome(node: UiNode, cx: PaintContext): Block {
 		if (form) rows[VERSION_ROW] = `${versionRow} ${form}`;
 	}
 	if (width >= TIP_MIN_COLUMNS) {
-		const phase = look.isNew && look.introStart !== null ? cx.now() / NEW_GLOW_MS : 0;
+		const phase = look.isNew && look.introStart !== null && !cx.reduceMotion ? cx.now() / NEW_GLOW_MS : 0;
 		const tip = tipRows(look, Math.min(room, TIP_MEASURE), cx, phase);
 		if (tip.length > 0) rows.push("", ...tip.flatMap(line => centered([line], width)));
 	}

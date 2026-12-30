@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { seedModels } from "../compat/providers";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
@@ -497,7 +498,7 @@ async function fetchGitLabJson(
 		return null;
 	}
 	try {
-		return { payload: await response.json(), headers: response.headers };
+		return { payload: await readJsonInSlices(response), headers: response.headers };
 	} catch {
 		return null;
 	}

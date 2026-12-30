@@ -19,18 +19,21 @@ import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
 	runSubagentFollowUpTurn,
 	runSubprocess,
+	SUBAGENT_WARNING_MISSING_YIELD_WAKE,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	SessionObserverRegistry,
 	type SubagentLifecyclePayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import * as widgetInputs from "@oh-my-pi/pi-coding-agent/task/widget-inputs";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -40,8 +43,14 @@ import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodi
 
 const AGENT_ID = "accepted-result";
 const ACCEPTED = '{"report":"accepted verdict"}';
+<<<<<<< HEAD
 /** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
 const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
+||||||| 571236a1085b
+=======
+/** A run's final `agent_end` whose null content block makes the run monitor throw while handling it. */
+const UNREADABLE_RUN_END = { type: "agent_end", messages: [{ role: "assistant", content: [null] }] };
+>>>>>>> 899836acd5f0
 
 type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -54,8 +63,18 @@ interface SessionHarness {
 	emitAssistantContent(content: AssistantMessage["content"], stopReason?: AssistantMessage["stopReason"]): void;
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
-	emitToolResult(toolName: string, text: string): void;
+	emitToolResult(toolName: string, text: string, details?: unknown): void;
+	/** Unchecked, so a run's final `agent_end` can carry a malformed message its report turn did not. */
+	emit(event: unknown): void;
+	/** Consume a queued parent IRC steer in the running turn. */
+	emitParentSteer(text: string): void;
 	emitReadResult(): void;
+	/**
+	 * The read call, then its result as the agent loop sends a local tool's: `tool_execution_end`, then the
+	 * tool-result message. A session aborted by then ends the turn on an aborted assistant message, as the loop
+	 * does in place of the model call the result owes.
+	 */
+	emitLocalReadResult(): void;
 	/** The session restarting an ended run with a todo reminder. */
 	emitTodoReminder(): void;
 	/** The session starting a loop on a new prompt; a synthetic prompt is a developer message. */
@@ -75,6 +94,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 	const promptEntered = Promise.withResolvers<void>();
 	let seq = 0;
 	let wakeObserver: WakeObserver | undefined;
+	const parentSteers = new WeakSet<AgentMessage>();
 	const emitToolResult = (toolName: string, text: string, details?: unknown) =>
 		fake.emit({
 			type: "tool_execution_end",
@@ -98,6 +118,18 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
+		emit: event => fake.emit(event),
+		emitParentSteer: text => {
+			const message: AgentMessage = {
+				role: "user",
+				content: text,
+				attribution: "agent",
+				timestamp: Date.now(),
+				steering: true,
+			};
+			parentSteers.add(message);
+			fake.emit({ type: "message_end", message });
+		},
 		emitReadResult: () => {
 			emitAssistantContent(
 				[
@@ -118,6 +150,26 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 				},
 			});
 		},
+		emitLocalReadResult: () => {
+			emitAssistantContent(
+				[{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } }],
+				"toolUse",
+			);
+			const content = [{ type: "text", text: "file contents" }];
+			fake.emit({ type: "tool_execution_end", toolCallId: "read-1", toolName: "read", result: { content } });
+			fake.emit({
+				type: "message_end",
+				message: {
+					role: "toolResult",
+					toolCallId: "read-1",
+					toolName: "read",
+					content,
+					isError: false,
+					timestamp: Date.now(),
+				},
+			});
+			if (fake.aborts > 0) emitAssistantContent([], "aborted");
+		},
 		emitTodoReminder: () => {
 			fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 });
 			fake.emit({ type: "agent_start" });
@@ -136,6 +188,8 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			}),
 		wakeObserver: () => wakeObserver,
 	};
+	// Teardowns the executor registers, run at dispose as AgentSession runs its own.
+	const disposers: Array<() => void> = [];
 	const fake = fakeSession({
 		onPrompt: async handle => {
 			promptEntered.resolve();
@@ -145,6 +199,12 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		},
 		extra: {
 			state: { messages },
+			addDisposer: (dispose: () => void) => {
+				disposers.push(dispose);
+			},
+			dispose: async () => {
+				for (const dispose of disposers.splice(0)) dispose();
+			},
 			setWorkPoolYieldItems: () => {},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			setIrcWakeTurnObserver: (observer: WakeObserver | undefined) => {
@@ -152,6 +212,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			},
 			trackIrcReply: () => {},
 			hasIrcInterrupts: () => false,
+			isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
 			asyncJobManager: options?.asyncJobManager,
 		},
 	});
@@ -163,11 +224,17 @@ const registerRunning = (session: AgentSession) =>
 	AgentRegistry.global().register({ id: AGENT_ID, displayName: AGENT_ID, kind: "sub", session, status: "running" });
 
 /** Register the harness as an idle child of "Parent" with a wake monitor and return its wake observer. */
+<<<<<<< HEAD
 function idleChild(
 	harness: SessionHarness,
 	artifactsDir?: string,
 	monitor: Partial<IrcWakeTurnMonitorOptions> = {},
 ): WakeObserver {
+||||||| 571236a1085b
+function idleChild(harness: SessionHarness, artifactsDir?: string): WakeObserver {
+=======
+function idleChild(harness: SessionHarness, artifactsDir?: string, outputSchema?: unknown): WakeObserver {
+>>>>>>> 899836acd5f0
 	AgentRegistry.global().register({
 		id: AGENT_ID,
 		displayName: AGENT_ID,
@@ -177,7 +244,19 @@ function idleChild(
 		status: "idle",
 	});
 	if (artifactsDir) harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
+<<<<<<< HEAD
 	attachIrcWakeTurnMonitor(harness.session, { ...monitor, id: AGENT_ID, agent: taskAgent, artifactsDir });
+||||||| 571236a1085b
+	attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, artifactsDir });
+=======
+	attachIrcWakeTurnMonitor(harness.session, {
+		id: AGENT_ID,
+		agent: taskAgent,
+		artifactsDir,
+		storeMaskCwd: "/tmp",
+		outputSchema,
+	});
+>>>>>>> 899836acd5f0
 	const observer = harness.wakeObserver();
 	if (!observer) throw new Error("wake-turn observer was not registered");
 	return observer;
@@ -213,6 +292,27 @@ const parentToolSession = (manager: AsyncJobManager) =>
 		asyncJobManager: manager,
 		getAgentId: () => "Parent",
 	}) as unknown as ToolSession;
+
+// IrcBus drops sends to an unregistered recipient without enqueueing them, so "Parent"
+// must be registered with a recording inbox for duplicate-relay checks to observe a send.
+function registerParent(): IrcMessage[] {
+	const relays: IrcMessage[] = [];
+	const session = createHarness().session;
+	Object.assign(session, {
+		deliverIrcMessage: async (msg: IrcMessage) => {
+			relays.push(msg);
+			return "injected" as const;
+		},
+	});
+	AgentRegistry.global().register({
+		id: "Parent",
+		displayName: "Parent",
+		kind: "main",
+		session,
+		status: "running",
+	});
+	return relays;
+}
 
 async function writeAccepted(dir: string, md = ACCEPTED, json: string | undefined = ACCEPTED) {
 	await Bun.write(path.join(dir, `${AGENT_ID}.md`), md);
@@ -307,6 +407,21 @@ describe("runSubprocess result acceptance", () => {
 		},
 	);
 
+	it("keeps a first run's message result when handling the run's final event throws", async () => {
+		const harness = createHarness();
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitAssistantText("rows are sorted");
+			harness.emit(UNREADABLE_RUN_END);
+			return true;
+		});
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+
+		expect(await runOnce()).toMatchObject({ exitCode: 0, output: "rows are sorted" });
+	});
+
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
 		const harness = createHarness({ hangPrompt: true });
 		let ref: AgentRef | undefined;
@@ -341,7 +456,10 @@ describe("runSubprocess result acceptance", () => {
 	it("terminalizes an existing ref on a follow-up turn whose run-state mirror omits idle", async () => {
 		registerRunning(createHarness().session);
 
-		expect((await runSubagentFollowUpTurn({ id: AGENT_ID, agent: taskAgent, message: "continue" })).exitCode).toBe(0);
+		expect(
+			(await runSubagentFollowUpTurn({ id: AGENT_ID, agent: taskAgent, message: "continue", storeMaskCwd: "/tmp" }))
+				.exitCode,
+		).toBe(0);
 		expectTerminalized();
 	});
 
@@ -390,6 +508,7 @@ describe("runSubprocess result acceptance", () => {
 				agent: taskAgent,
 				message: "continue",
 				eventBus,
+				storeMaskCwd: "/tmp",
 			});
 			expect(result.exitCode).toBe(0);
 			expect(attempts).toBe(2);
@@ -402,7 +521,7 @@ describe("runSubprocess result acceptance", () => {
 	it("terminalizes the ref when an autonomous wake turn's yield is accepted", async () => {
 		const harness = createHarness();
 		registerRunning(harness.session);
-		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent });
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, storeMaskCwd: "/tmp" });
 		const finish = harness.wakeObserver()?.([
 			{
 				role: "custom",
@@ -575,10 +694,45 @@ describe("runSubprocess result acceptance", () => {
 			message: "continue",
 			artifactsDir,
 			signal: AbortSignal.abort("cancelled"),
+			storeMaskCwd: "/tmp",
 		});
 
 		expect(result.aborted).toBe(true);
 		await expectAcceptedKept(artifactsDir);
+	});
+
+	it.each([
+		["successful", { status: "success", data: { report: "late" } }],
+		["aborted", { status: "aborted", error: "cannot finish" }],
+	])("fails a follow-up its own failure stopped before a %s yield arrived", async (_status, details) => {
+		const harness = createHarness();
+		registerRunning(harness.session);
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			// The yield is a sibling call, already running when the read's failure stops the run.
+			harness.emitToolResult("read", "file contents");
+			harness.emitToolResult("yield", "Result submitted.", details);
+			return true;
+		});
+		let progressViewOpen = true;
+
+		const result = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: taskAgent,
+			message: "continue",
+			outputSchema: { type: "object" },
+			storeMaskCwd: "/tmp",
+			onProgress: () => {
+				if (!progressViewOpen) return;
+				progressViewOpen = false;
+				throw new Error("progress view is closed");
+			},
+		});
+
+		expect(result).toMatchObject({
+			exitCode: 1,
+			aborted: false,
+			error: expect.stringContaining("Subagent event processing failed: progress view is closed"),
+		});
 	});
 
 	it.each([true, false])(
@@ -660,6 +814,28 @@ describe("runSubprocess result acceptance", () => {
 		expect((await notice)?.body).toContain("ended after a tool result without answering");
 	});
 
+	it("tells the parent why a peer-woken turn stopped after a tool result whose handling threw", async () => {
+		const jobs = manager();
+		const delivered: string[] = [];
+		jobs.registerDeliverySink("Parent", (_jobId, text) => {
+			delivered.push(text);
+		});
+		vi.spyOn(widgetInputs, "appendToolResult").mockImplementation(() => {
+			throw new Error("tools widget is closed");
+		});
+		const harness = createHarness({ asyncJobManager: jobs });
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		harness.emitLocalReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		await jobs.drainDeliveries({ timeoutMs: 1000 });
+
+		expect(harness.session.getLastAssistantMessage()?.stopReason).toBe("aborted");
+		expect(jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status)).toEqual(["failed"]);
+		expect(delivered).toEqual([expect.stringContaining("Subagent event processing failed: tools widget is closed")]);
+		expect(delivered[0]).toContain(`history://${AGENT_ID}`);
+	});
+
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
@@ -681,6 +857,7 @@ describe("runSubprocess result acceptance", () => {
 		expect(IrcBus.global().take("Parent")).toBeUndefined();
 	});
 
+<<<<<<< HEAD
 	it.each(["Parent", "OtherAgent"])(
 		"settles a structured agent's prose answer to a wake from %s as completed, delivers it, and keeps its accepted result",
 		async waker => {
@@ -719,6 +896,27 @@ describe("runSubprocess result acceptance", () => {
 			}
 		},
 	);
+||||||| 571236a1085b
+=======
+	it("keeps a woken agent's message result when handling the run's final event throws", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
+
+		const finish = observer([ircRecord("Parent", "recheck the mask path")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText("mask path is fine");
+		harness.emit(UNREADABLE_RUN_END);
+		await finish?.(undefined);
+
+		expect((await waiting).details?.jobs?.[0]).toMatchObject({
+			status: "completed",
+			resultText: "mask path is fine",
+		});
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text()).toBe("mask path is fine");
+	});
+>>>>>>> 899836acd5f0
 
 	it("owes the parent no reply once the wake job its message started has delivered the turn's answer", async () => {
 		const jobs = manager();
@@ -733,6 +931,10 @@ describe("runSubprocess result acceptance", () => {
 			emitSessionEvent: async () => {},
 			wakeForIrc: (records: AgentMessage[]) => {
 				finish = observer(records);
+			},
+			recordIdle: ({ make, save }: IdleRecord) => {
+				make?.();
+				save?.();
 			},
 		} as unknown as IrcBridgeHost);
 		Object.assign(harness.session, { deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg) });
@@ -933,5 +1135,155 @@ describe("runSubprocess result acceptance", () => {
 		});
 		expect(body).not.toContain("Running the tests.");
 		expect(body).toContain("produced no output");
+	});
+
+	it.each([
+		["report", "## Findings\nThe mask path is fixed."],
+		["status only", "Everything verified; writing the report now."],
+	])("completes a malformed-schema parent wake with a warning and no duplicate reply (%s)", async (_kind, reply) => {
+		const jobs = manager();
+		const parentRelays = registerParent();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir, "");
+		await writeAccepted(artifactsDir);
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText(reply);
+		await finish?.(undefined);
+
+		const waited = await waiting;
+		expect(parentRelays).toEqual([]);
+		const job = waited.details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\n${reply}`);
+		expect(job?.resultText?.split(SUBAGENT_WARNING_MISSING_YIELD_WAKE)).toHaveLength(2);
+		expect(job?.errorText).toBeUndefined();
+		await expectAcceptedKept(artifactsDir);
+	});
+
+	it("completes a malformed-schema wake joined by a parent steer without changing the peer reply", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		AgentRegistry.global().register({
+			id: "OtherAgent",
+			displayName: "OtherAgent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const observer = idleChild(harness, undefined, "");
+		const finish = observer([ircRecord("OtherAgent", "is line 42 fine?")]);
+		const peerReply = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		harness.emitParentSteer("report your findings");
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText("Line 42 is fine.");
+		await finish?.(undefined);
+
+		const job = (await waiting).details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\nLine 42 is fine.`);
+		expect(job?.errorText).toBeUndefined();
+		expect((await peerReply)?.body).toBe("Line 42 is fine.");
+		expect(IrcBus.global().take("OtherAgent")).toBeUndefined();
+	});
+
+	it("delivers only a malformed-schema parent wake's final report with its completion warning", async () => {
+		const jobs = manager();
+		const parentRelays = registerParent();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, undefined, "");
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitReadResult();
+		harness.emitAssistantText("Answer.");
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+
+		const waited = await waiting;
+		expect(parentRelays).toEqual([]);
+		const job = waited.details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\nAnswer.`);
+		expect(job?.resultText).not.toContain("Checking.");
+		expect(job?.errorText).toBeUndefined();
+	});
+
+	it.each([
+		["status only", "Everything verified; writing the report now."],
+		["empty", ""],
+		["whitespace", " \n "],
+	])("fails a parent-owned schema-bound wake with a missing-yield warning (%s)", async (_kind, reply) => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir, { type: "object" });
+		await writeAccepted(artifactsDir);
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText(reply);
+		await finish?.(undefined);
+
+		const job = (await waiting).details?.jobs?.[0];
+		expect(job?.status).toBe("failed");
+		expect(job?.errorText).toContain('missing-yield="wake"');
+		expect(job?.errorText).toContain("SYSTEM WARNING: Structured subagent replied without calling yield.");
+		expect(job?.errorText).not.toContain("after 3 reminders");
+		if (reply.trim()) expect(job?.errorText).toContain(reply);
+		await expectAcceptedKept(artifactsDir);
+	});
+
+	it.each(["Everything verified; writing the report now.", "", " \n "])(
+		"marks a schema-bound wake that a parent steer joins mid-turn (%p)",
+		async reply => {
+			const jobs = manager();
+			const harness = createHarness({ asyncJobManager: jobs });
+			AgentRegistry.global().register({
+				id: "OtherAgent",
+				displayName: "OtherAgent",
+				kind: "sub",
+				session: createHarness().session,
+				status: "running",
+			});
+			const observer = idleChild(harness, undefined, { type: "object" });
+			const finish = observer([ircRecord("OtherAgent", "is line 42 fine?")]);
+			const peerReply = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+			harness.emitParentSteer("report your findings");
+			const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+			harness.emitAssistantText(reply);
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(job?.status).toBe("failed");
+			expect(job?.errorText).toContain('missing-yield="wake"');
+			expect(job?.errorText).toContain("SYSTEM WARNING: Structured subagent replied without calling yield.");
+			if (reply.trim()) expect(job?.errorText).toContain(reply);
+			// The peer receives the conversational answer, not the parent's protocol warning.
+			const peerBody = (await peerReply)?.body;
+			if (reply.trim()) expect(peerBody).toBe(reply);
+			expect(peerBody).not.toContain("SYSTEM WARNING");
+		},
+	);
+
+	it("delivers only a parent-owned schema-bound wake's final report with its warning", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, undefined, { type: "object" });
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitReadResult();
+		harness.emitAssistantText("Answer.");
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+
+		const job = (await waiting).details?.jobs?.[0];
+		expect(job?.status).toBe("failed");
+		expect(job?.errorText).toContain('missing-yield="wake"');
+		expect(job?.errorText).toContain("SYSTEM WARNING: Structured subagent replied without calling yield.\n\nAnswer.");
+		expect(job?.errorText).not.toContain("Checking.");
 	});
 });

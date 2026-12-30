@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `HostOptions.historyCap` (`TermBackendOptions.historyCap`): the terminal renderer hands back to the program, to drop from `main`, each committed transcript block whose every row lies more than the cap plus the screen's rows above the newest committed row, and a replay writes only the committed blocks within that reach.
+- Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
+- Configured terminal frame intervals now also limit clock-driven repaints, including after live interval increases, so accessibility modes can cap every scheduled repaint ([#8336](https://github.com/can1357/oh-my-pi/issues/8336)).
+- Added `renderMarkdownHead` and `MarkdownHead` to `text/markdown`, which render only the leading rows of a Markdown document and report whether it was cut ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
+- Added `ProcessTerminalDriver.settleOutput()` to drain or drop the pre-handoff backlog before title and protocol restoration; a failed settle suppresses shutdown history retirement ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added optional `StreamSink.flushSync()`, `discard()`, and `close()` hooks for unbounded synchronous exit draining, permanent no-write disconnects, and private-descriptor cleanup ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added an optional final-output drain callback to `releaseTerminal()`, with a returned disposer, so emergency cleanup can drain a stopped driver's output after terminal ownership is released ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added `HostOptions.exitFlush`, `HistoryFlushOptions` and `EXIT_FLUSH_MAX_ROWS` (2,000) to bound an exiting host's eligible transcript flush without truncating blocks. Non-signal emergency restoration reads the same policy; signals and disconnects always use the cap ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Test harnesses can observe input held by the terminal tokenizer through `TokenizerOptions.observePending` without changing key delivery or timers ([#23928](https://github.com/can1357/oh-my-pi/pull/23928) by [@sjawhar](https://github.com/sjawhar)).
+
+### Changed
+
+- `claimTerminal(driver, restoreOwner, stdinListeners, fatalHandBack)` requires a synchronous restore callback, used for hard exits, signals and a fatal error on a terminal without TSP, so none can overtake terminal restoration; a fatal error on a TSP terminal first gets the asynchronous `fatalHandBack` (DA1 exit fence, pending acknowledgements read) and falls back to the synchronous drain ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- The status line's event-triggered git reads now back off when `git status` stays slow across consecutive calls, instead of using a fixed minimum interval regardless of cost ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
+- A tmux pane whose session has no attached client now animates at most once a second; a keystroke, a resize or an attach restores the full rate, and a terminal whose audience cannot be established keeps it. `TerminalDriver.hasAudience` reports the state ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- A background-colour query still gives up after five seconds without an answer and runs the refresh queued behind it, but its late answer is now dropped instead of switching light/dark detection to a stale colour or being taken as a later query's answer. Ten seconds after the query gave up, at most two such queries still hold a claim; each claim drops the next colour answer, so when a late answer never comes, a later query's own answer is dropped in its place ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed stopping the terminal driver after a large write leaving restore bytes queued behind the resume hint, including when raw-mode restoration throws ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shell cursor placement after discarded output or a quit during an in-place resize ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a dropped fullscreen close leaving the terminal on its alternate screen with the wrong keyboard protocol ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- The debug socket's `quit` operation waits for process cleanup before exiting, including SQL session lease release, even while extensions load.
+- Fixed capped shutdown flushes rendering older blocks that will not be written. Exiting flushes cancel queued destructive replays without erasing committed scrollback, stop at active predecessors, and report the number of skipped older blocks ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed pressure retirement and shutdown flushes preferring older inline images when their row measurements ran out of display order ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed inline editor and job-control handoffs leaving settled transcript rows out of scrollback; inline handoffs flush in full while fullscreen handoffs still flush nothing ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed fullscreen exits and crash restoration writing the composer onto the normal screen when no transcript rows are eligible to flush.
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed
@@ -353,3 +384,20 @@
 - Fixed terminal-row modal sheets allowing interaction with the content behind them, incorrect click and hover targets after scrolling, and mouse settings not being restored after closing fullscreen views.
 - Fixed terminal replies leaking into the shell prompt after returning from a native session, including after fatal errors.
 - Improved handling of large Tern transcript redraws when resuming sessions or returning from a subagent view.
+## [18.18.6-sami.20261221-175147] - 2026-12-21
+
+### Fixed
+
+- The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Fixed
+
+- Space and Enter now dismiss the `/pause` screen on terminals that send keys as xterm `modifyOtherKeys` sequences, such as tmux with extended keys on ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+
+## [18.4.5-sami.20261001-012147] - 2026-10-01
+
+### Fixed
+
+- Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).

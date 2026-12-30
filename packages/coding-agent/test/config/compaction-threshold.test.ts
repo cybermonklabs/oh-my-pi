@@ -16,7 +16,7 @@ import {
 	resolveModelCompactionSettings as resolve,
 	setModelCompactionPoint as setPoint,
 } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
-import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { cfgTaskAgentCompactionThresholdOverrides as agentOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 const OVERRIDES = "task.agentCompactionThresholdOverrides";

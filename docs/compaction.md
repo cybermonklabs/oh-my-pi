@@ -65,6 +65,13 @@ Disabling future native compaction does not disable normal replay of an existing
 
 The LLM context is built for the model that reads it. When the active model cannot replay the latest OpenAI payload (another provider, including `openai` ↔ `openai-codex`), the context stands on the newest compaction it can read and carries the raw history behind the unreadable one; a model switch rebuilds the agent's messages when the two models stand on different boundaries. The pre-prompt threshold then measures that history, so a target whose window cannot hold it compacts before its first request. Retry fallback and context promotion judge a candidate's window against the context that candidate would read, and plan approval's compact-first pass skips a native method whose payload the execution model cannot replay. When that model cannot hold the history behind the compaction, the pass starts with a handoff by the active model, even if `compaction.methodOrder` leaves `handoff` out: one request instead of a summary of all that history. `/switch` and Alt+P switch at once; the target's next turn compacts the history it reads (see the idle model-switch trigger below), and shake, spotlight, smolscan and per-turn pruning trim the history behind an unreadable native compaction like any other. Likewise, while a retry fallback stands in for a primary model, compaction skips a native method whose payload that primary cannot replay, since the session returns to it.
 
+Compaction reads the whole chain. Every model a run of the session may be served by (the route candidates of its requested model: the model, its Fireworks Standard pair, and the models of its fallback chains that have configured auth) must read the compaction and fit what it leaves:
+
+- Method: when one of those models cannot replay a remote compaction the active model makes (`canReplayRemoteCompactionFrom`; an OpenAI remote compaction is readable only by OpenAI routes of the same provider), `remote` leaves `compaction.methodOrder` for the session, so a chain that holds a model of another family compacts with the next configured method, which every model reads. An order of `remote` alone becomes a local summary (`soft`). An armed remote speculation is then refused. A chain of OpenAI models only keeps `remote`.
+- Threshold: the threshold, the recovery band, the speculation band and the snapcompact budgets are computed on the smallest context window among the active model and those models, with the active model's compaction settings. Overflow detection keeps the active model's own window, since it judges the request that went out.
+
+A session compacted before this rule, or before its chain changed, can still stand on a compaction the route a run chooses cannot read. Before that run's first request the session rebuilds the context for the route and, when it does not fit, runs the configured methods for it with Auto-Compact off too (`fitContextToRoute`); when nothing makes it fit, the run ends with the `context_overflow` stop and sends nothing.
+
 ## Compaction pipeline
 
 ### Triggers
@@ -147,7 +154,8 @@ The automatic paths are intentionally different:
    - Trigger: successful, non-error assistant message whose adjusted context tokens exceed `resolveThresholdTokens(...)`. The measured count comes from `calculateContextTokens(...)`, which subtracts provider-side orchestration tokens (billable, but never replayed into the conversation prefix) so auto-compaction and context-promotion thresholds are not inflated by them.
    - Mid-turn maintenance also checks safe tool-loop boundaries before the next provider request when `compaction.midTurnEnabled !== false`.
    - The initial trigger uses adjusted provider usage floored by the stored-conversation estimate; pruning does not retroactively reduce the just-billed prompt. Reclaimed tokens affect the subsequent maintenance target. Usage predating the latest compaction is ignored in favor of the live stored estimate.
-   - Context promotion is tried before post-turn compaction.
+   - The stored-conversation estimate counts the system prompt, the tool definitions the next request declares and the stored messages. On a model that keeps its tool declaration across a conversation (none does while Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to its provider), a tool taken off the roster is still declared by every later request that declares a tool on the roster, so it counts too, from the definition last sent (whose description already carries its rendered examples); a request with no tool on the roster declares none, and none counts. Counted from the roster alone, the estimate would be too low and compaction could start late; it would not make the prompt cache be written more often.
+   - Context promotion is tried before post-turn and mid-turn compaction. A promotion at a mid-turn boundary changes the session's requested model, not the run's route: the run ends at that boundary and goes on in a new run whose route hook serves the promoted model, so no later request of the run goes to the smaller window.
    - If promotion is unavailable, auto maintenance walks `compaction.methodOrder` with `reason: "threshold"` and `willRetry: false`.
    - Every method, `handoff` included, runs inline: post-turn maintenance generates the handoff document and commits it as a compaction entry before the run's `agent_end` settles, so the settle's `willContinue`/`yielded` reflects whether a continuation was actually scheduled.
    - On success, if `compaction.autoContinue !== false`, post-turn maintenance schedules an agent-authored developer auto-continue prompt from `prompts/system/auto-continue.md`; mid-turn maintenance never schedules a separate continuation because the core loop already owns the next provider request.
@@ -164,6 +172,14 @@ The automatic paths are intentionally different:
 HTTP 413 / payload rejections are not automatically treated as token overflow. A known window with at least 10% locally estimated headroom and provider input usage within that window, or explicit image-limit evidence without usage-backed overflow, blocks automatic continuation and emits a payload-budget warning rather than promoting or compacting.
 
 When provider usage proves token overflow, maintenance can still shrink context. Snapcompact is excluded for byte/media-shaped rejections unless usage proves a token overflow without explicit media-limit evidence. With an unknown window, maintenance may attempt a runnable overflow method; an unavailable or no-progress recovery blocks automatic continuation rather than resubmitting unchanged history.
+
+### Image clamps
+
+A conversation's provider-context transform holds one `ProviderImageClamp`, so its count clamp drops the same images from one request to the next: it remembers which images it dropped, each by the turn that carries it (its role and timestamp, and a tool result's call id, as the results of one parallel batch can finish in the same millisecond) and its bytes. While the other images a request sends fit the image budget, it drops exactly those again, and the prompt prefix keeps its bytes. When a new image would exceed the budget the request cannot be sent without a drop: the clamp drops the oldest images down to half the budget, rounded up, in one step, so the next forced drop is at least half the budget of new images away. Where the newest message that sends images sends more than half the budget, it keeps as many of them as the budget carries instead. The images dropped beyond the one the budget needed come after it in the prompt, so they add nothing to the write the forced drop already causes. A dropped image keeps its placement: an image-only message still carries the omission text.
+
+A request that sends part of what the conversation already sent (a side request's prefix, a prune, a branch switch) drops the dropped images it still sends and keeps every other image, so its shared prefix keeps its bytes and no image the budget carries is dropped in place of one the request no longer sends. The clamp finds a conversation's drops by the turn that carried its oldest image when it first had to drop, which such a request still carries even where a prune blanked that turn's images. A compaction replaces that turn, so the history it leaves starts again from its own images. A model with another image budget drops for its own budget and keeps those drops beside the first model's, so a request back on the first model drops what that model's requests dropped and reads its cached prompt. Without this, past the budget each new image dropped one more old image, and every request rewrote the prompt from the oldest image it still sent. Each forced drop is also written to the session (a `provider-image-drop` entry on the branch current then, see [session](./session.md)), and so are remembered drops the session file lacks (a branch copied into another file), at the next request that uses them. A process that resumes the session, or switches to it, and remembers no drops for the conversation a request continues reads them there, from every branch, before it counts the request's images, and drops the same images again: its first request keeps the prompt the previous process sent, on a branch that went on from before the drop and after a prune that brought the images under the budget too, instead of sending them again or making a new forced drop of another set. Each time the session file is read again (a `/resume` back to a session another process continued meanwhile), the clamp forgets the drops it remembers and reads the entries again, so its first request drops what the other process's last request dropped. A session that holds no such entry was written by a release that recorded none; that release dropped the oldest images past the budget in each request, so the clamp takes the drops its last request made (in the history before the newest reply, when the same model gave it), and keeps and records them: the first request after the resume reads the cache entry the transcript left instead of writing the conversation again.
+
+The byte clamp keeps the newest user message and the newest image tool result past the byte budget while they fit the request-body limit, and which messages those are moves with every turn, so a remembered drop would evict a different set of images. It keeps its per-request behaviour. A side request is no part of the conversation's history: a `/btw` or other ephemeral turn (the title, recap, prediction and subagent completion requests among them), a compaction summary request and a handoff, all built by `Agent.buildSideRequestContext`, which tells the transform so, and the auto-learn capture. It drops the images the conversation drops, so it reads the session's cached prompt, but its own drops stay its own: a forced count drop it makes is neither remembered nor recorded, and it keeps its own byte count, so only the main loop's requests change the conversation's drops.
 
 ### Experimental notes-backed context windows
 
@@ -231,6 +247,8 @@ Manual and automatic shakes append edits to the current branch. Future model req
 
 `/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
+A shake elide pass persists the entries it shortened, and the usage anchor's `contextSnapshot`, as one appended `entry_patch` record (see [session format](./session.md)) instead of rewriting the session file. Whole-file loads, memory extraction, session picker previews/search/status, Agent Activity, parked-agent tool counts and output attribution, the RPC subagent transcript, and local or collab-backed transcript viewers replay these records. Viewers keep a replay across windows, so a later record updates an entry shown from an earlier window and an earlier record waits for its target. The collab live guest applies records to its replica. Older binaries still show fields as first written.
+
 ### Snapcompact method
 
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):
@@ -262,6 +280,8 @@ When the pass cannot get context under the trigger, or no configured method can 
 
 Compaction within a turn, and idle and cold-resume passes, are back once a pass succeeds, or after `/compact`, a manual `/shake` that frees context, a changed model, trigger or method order, session tree navigation, a rewind, or once context is at or below 80% of the trigger.
 
+The dead-end `warning` stamped on the compaction entry, the `tokensAfter` projected again after the rescue tiers ran, and the snapcompact archive view without reasoning stored in `preserveData` are appended as `entry_patch` records (see [session format](./session.md)) instead of rewriting the session file; the image-drop tier still rewrites it.
+
 ### Display transcript
 
 Compaction rewrites only the LLM context; the session journal keeps every entry. How much of that history the interactive transcript shows depends on `display.collapseCompacted` (**Collapse Compacted History** in `/settings`, Appearance tab), which defaults to `true`:
@@ -286,7 +306,7 @@ Pruned tool results are replaced with:
 
 - `[Output truncated - N tokens]`
 
-If pruning changes entries, session storage is rewritten and agent message state is refreshed before compaction decisions.
+If pruning changes entries, the session appends a `tool_result_prune` record naming the blanked results (see [session format](./session.md)) instead of rewriting the session file, and agent message state is refreshed before compaction decisions.
 
 ### Useless-result elision
 
@@ -355,17 +375,17 @@ Final stored summary is merged as:
 
 1. Convert messages via `convertToLlm()`.
 2. Serialize with `serializeConversationForSummary()` using the target model's preferred dialect.
-3. Wrap in `<conversation>...</conversation>`.
-4. Optionally include `<previous-summary>...</previous-summary>`.
-5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
-6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
+3. Put any previous summary first, as `<previous-summary>...</previous-summary>` labelled as earlier work, then wrap both in `<conversation>...</conversation>`.
+4. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
+5. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`. Every compaction writes a fresh summary; the output limit is the model's own maximum output, bounded by the room its context window has left; the request also lowers the model's output limit to that room, so thinking a provider adds on top stays inside the window. A custom remote endpoint uses the cap of `min(0.8 × reserveTokens, 16,384)` and is not bounded by the session model's window; the rest of a fold after a context-overflow rejection uses the same cap. A configured `compaction.summaryMaxTokens` is the limit in all of these cases. A retry asks for no more output than the request it replaces, and its prompt plus output is smaller; a retry that would not be smaller is re-planned smaller, or the rejection surfaces.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
+Oversized local-summary input is folded through budgeted conversation windows, carrying each window's summary into the next as the head of its conversation. A provider context-overflow rejection, or a window that leaves less than 1,024 tokens of output room (or less than a smaller output limit), halves and re-plans the window down to a minimum input budget, then drops whole messages down to one; a window too large for its output room is re-planned without a call. A prompt that leaves no output room at all fails as a context overflow; other failures surface normally.
+
+An answer that ends without text is a failed request, not an empty summary. The history and turn-prefix requests, the custom remote endpoint and the branch summary take it for a transient failure: it gets the same new tries and next models, and when no answer has text, the compaction fails and the conversation stays as it was. A summary that an extension returns from `session_before_compact` is stored as it is, also when it is empty.
 
 Prompt selection:
 
-- first compaction: `compaction-summary.md`
-- iterative compaction with prior summary: `compaction-update-summary.md`
+- every compaction, with or without a prior summary: `compaction-summary.md`
 - split-turn second pass: `compaction-turn-prefix.md`
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
@@ -391,9 +411,13 @@ When a native remote compaction (V2, V1, or Anthropic) succeeds, local LLM summa
 
 When native compaction starts from an ordinary local summary, that summary is included as a context message alongside the prepared conversation. Later native passes reuse the provider payload instead of re-injecting its placeholder summary. Snapcompact source text keeps its separate archive migration path.
 
+With a file-capable blob tier, native V2 compaction materializes user-authored image bytes in detached copies before serializing the retained-user items.
+The persisted replacement history therefore retains those images for replay after reopen.
+Main-session maintenance and advisor maintenance use the same boundary; retained session messages keep their blob references.
+
 For speculative native compaction, `providerReplayThroughEntryId` records the snapshot's last entry, not the later commit position. Context rebuilding and the next compaction preparation both include messages appended between those positions, followed by post-commit messages. The native payload and uncovered interval are replayed once each; `/clear` discards both when it supersedes that compaction.
 
-Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider.
+Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider. An advisor's maintenance check floors its provider usage by a local estimate: its system prompt, the tool definitions its next request declares (a tool taken off its roster that a kept declaration still sends included, counted from its sent definition again only when that definition changes, not at every check), its stored messages and the incoming update.
 
 ### Handoff generation
 
@@ -487,9 +511,10 @@ After navigation with summary:
 `prepareBranchEntries(...)` then:
 
 1. First pass: collect cumulative file ops from all summarized entries, including prior pi-generated `branch_summary` details.
-2. Second pass: walk newest → oldest, adding messages until token budget is reached.
-3. Prefer preserving recent context.
-4. May still include large summary entries near budget edge for continuity.
+2. Second pass: walk newest → oldest, adding messages until token budget is reached. Each message costs the tokens of its own summarizer transcript; one over the remaining budget is measured again beside the newer messages already kept, because a converter can send it shorter there.
+3. Then drop the oldest messages until the selection, converted and serialized together as the request sends it, fits the budget (turn labels, separators, and text a converter adds only for messages converted together count).
+4. Prefer preserving recent context.
+5. May still include large summary entries near budget edge for continuity.
 
 Compaction entries are included as messages (`compactionSummary`) during branch summarization input.
 
@@ -516,6 +541,10 @@ Can:
 
 - cancel compaction (`{ cancel: true }`): ends the whole attempt, skipping every remaining method in `methodOrder`; automatic attempts log the veto at debug level and report `aborted: true` on `auto_compaction_end`
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
+
+A manual `/compact` asks the hook once for each method it tries. When a method fails and the command falls back to the next method of `compaction.methodOrder`, the hook is asked again with that method's own preparation: `preparation.settings.strategy` and `preparation.settings.remoteEnabled` name the method (`snapcompact`, or `context-full` with `remoteEnabled` true for remote and false for soft). An answer covers only the method it was asked about: `{ cancel: true }` at any attempt ends the command before that method sends anything, and `{ compaction }` ends the fallback.
+
+The command walks the method order it read when it started: a change to `compaction.methodOrder` during the command, a hook's included, applies to the next `/compact` and neither repeats nor skips a method of this one.
 
 The hook's `customInstructions` carries only the public user focus. Internal summarizer guidance — currently the plan-mode "Approve and compact context" distillation prompt — travels a separate `internalGuidance` channel on `CompactOptions` that reaches only native summarization, never this hook or `session.compacting`; when both are set the summarizer uses `internalGuidance` while hooks still see the public `customInstructions` (issue #4359).
 
@@ -554,7 +583,8 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 - In the TUI, `/compact` sent with the follow-up key (`app.message.followUp`, Ctrl+Q / Ctrl+Enter) during a run does not abort it: the request waits in the "After yield" queue and runs when the run settles. Follow-ups sent after it wait for that compaction; follow-ups sent before it run first. Alt+Up dequeues it back into the editor; stopping the run (Esc), switching sessions, or moving to another branch of the tree hands it back with the follow-ups held behind it. Enter keeps the immediate abort-and-compact behavior, and while idle both keys compact at once.
 - `abortCompaction()` cancels manual compaction, auto-compaction, and handoff generation controllers.
 - Auto compaction emits start/end session events for UI/state updates.
-- Auto compaction can try multiple model candidates and retry transient failures; long retry delays prefer the next candidate when one is available.
+- Auto compaction can try multiple model candidates and retry transient failures; a retry delay over 30 s prefers the next route only while one can take the request now (not cooling, admitted, with a key); otherwise the route waits within `retry.maxDelayMs`.
+- Manual and automatic compaction choose each summary request's route with one question to the model router over every summary candidate (the model's `compactionModel`, the active model, the role models, the largest window) and each one's fallback chain, in that order, passing over the routes already tried. A candidate that cools while another can serve is passed over at once; the summary waits for the soonest cooldown only while every candidate cools, within `retry.maxDelayMs`, and past that bound the compaction fails with the `model_cooldown` stop of the soonest deadline.
 - Overflow errors are excluded from generic retry path because they are handled by context promotion/compaction.
 - If auto-compaction fails:
    - overflow path emits `Context overflow recovery failed: ...`
@@ -573,7 +603,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including Bedrock Converse's Runtime side request) when available; unavailable or failed methods advance to the next preference.
 - `compaction.asyncEnabled` = `true`. Async (speculative) compaction: when context enters the pre-threshold band `[threshold − lead, threshold)` (lead = `clamp(threshold × 0.125, 8192, 32000)`), maintenance starts a background summarization for the first configured LLM-backed method (`remote`, `handoff`, or `soft`) off a branch snapshot, isolated from the live turn by a side session id. The armed result is committed instantly when the threshold is actually crossed, hiding summarization latency; post-snapshot turns are appended after the summary unchanged. Armed results are discarded when the branch prefix changes (new compaction, reset boundary, `/tree` navigation), when a provider-native replay payload is no longer readable by the active model, or when context grows past `keepRecentTokens` since compute (a fresh speculation replaces it). Speculation is skipped while an extension registers `session_before_compact`. The status line pulses the auto-compact icon while a speculation runs and holds it in accent when a result is armed.
 - `compaction.reserveTokens` is unset by default. The effective reserve is `max(floor(contextWindow × 0.15), configuredReserve ?? 16384)`. Budget checks use the proportional reserve when the unset default is impractical on a small window, or when the effective reserve reaches/exceeds the whole window. Explicit reserves otherwise retain the 15% floor.
-- `compaction.summaryMaxTokens` is unset by default, so a regular history summary may emit at most `min(floor(0.8 × reserve), 16384)` tokens. A positive value replaces that budget for regular summaries, clamped to the summarizer model's output limit (`maxTokens`); turn-prefix and provider-native (`remote`) summaries keep their defaults. Raise it when dense sessions stop compacting with an incomplete (length-capped) summary.
+- `compaction.summaryMaxTokens` is unset by default, so a regular history summary may emit up to the summarizer model's output limit (`maxTokens`), or `min(floor(0.8 × reserve), 16384)` tokens when the catalog has none. A positive value replaces that budget for regular summaries, clamped to the same limit, and the input leaves all of it free; turn-prefix and provider-native (`remote`) summaries keep their defaults. Lower it to bound how long a summary may take to write.
 - `compaction.keepRecentTokens` = `20000`. Preparation caps this budget so the compacted context lands in the recovery band (80% of the trigger): at most `0.8 × trigger − reserveFloor`, where `reserveFloor` is the smaller of the effective budget reserve and `compaction.reserveTokens` (or `16384` when unset), or half the band when the floor alone fills it. The cap applies before adjusting for measured usage, so a low trigger on a small or provider-capped window keeps less history instead of compacting again right away.
 - `compaction.autoContinue` = `true`
 - `compaction.midTurnEnabled` = `true`; a `false` value applies to the session that configured it, not to spawned subagents — each subagent keeps mid-run checks so its single-turn assignment still compacts at the configured threshold.

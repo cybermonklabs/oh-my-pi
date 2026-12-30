@@ -12,6 +12,7 @@ const ENV: Record<string, string> = {
 	PI_OAUTH_TOKEN_URL: "https://provider.example/token",
 	PI_OAUTH_CLIENT_ID: "oauth-client-id",
 	PI_OAUTH_REDIRECT_URI: "https://public.example/oauth/callback",
+	PI_MCP_LAZY: "true",
 };
 
 /** `${NAME}` placeholder the loader expands from the environment. */
@@ -78,5 +79,25 @@ describe("MCP config discovery", () => {
 			},
 		});
 		expect(servers.get("markitdown")?.enabled).toBe(false);
+	});
+
+	// The Claude importer must forward `lazy` the way it forwards `enabled`, or a lazy server starts eagerly.
+	test.each([
+		{ lazy: true, expected: true },
+		{ lazy: "0", expected: false },
+	])("claude importer forwards lazy $lazy", async ({ lazy, expected }) => {
+		const servers = await load("claude", {
+			".claude/.mcp.json": { markitdown: { command: "uvx", args: ["markitdown-mcp"], type: "stdio", lazy } },
+		});
+		expect(servers.get("markitdown")?.lazy).toBe(expected);
+	});
+
+	test("expands a standalone env-var placeholder for lazy before boolean coercion", async () => {
+		const servers = await load("mcp-json", {
+			"mcp.json": {
+				deferred: { command: "deferred-server", lazy: envRef("PI_MCP_LAZY") },
+			},
+		});
+		expect(servers.get("deferred")?.lazy).toBe(true);
 	});
 });

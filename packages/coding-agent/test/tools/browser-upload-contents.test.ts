@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { findFreeCdpPort, gracefulKillTreeOnce, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { prepareElementUpload } from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
 import { ensureChromiumExecutable, RENDERER_PRIORITY_ARGS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -16,7 +16,7 @@ import {
 import type { ElementHandle, Page } from "puppeteer-core";
 import { chromiumHost } from "../helpers/Ucodingagen3";
 import { rejectionOf } from "../helpers/rejection";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, chromiumDevToolsListening } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
@@ -157,7 +157,7 @@ async function connected(route: UploadRoute, options: { page?: string; maxMessag
 			`--user-data-dir=${root}`,
 			`--remote-debugging-port=${port}`,
 		],
-		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+		{ stdin: "ignore", stdout: "ignore", stderr: "pipe" },
 	);
 	const proxy = startCdpProxy(port, { ...options, denyFilePaths: route === "contents" });
 	const tab = chromiumHost("browser-upload-connected", tempDir).tab(`upload-${crypto.randomUUID()}`);
@@ -169,7 +169,7 @@ async function connected(route: UploadRoute, options: { page?: string; maxMessag
 		await fs.rm(root, { recursive: true, force: true });
 	};
 	try {
-		await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
+		await chromiumDevToolsListening(child);
 		await tab.open(`${url}${options.page ?? ""}`, { app: `http://127.0.0.1:${proxy.port}` });
 	} catch (error) {
 		await close();

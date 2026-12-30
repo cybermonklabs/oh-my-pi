@@ -28,6 +28,7 @@ import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+import type { MCPManagerApi } from "../../mcp/manager";
 import type { ExtensionRender, ExtensionTheme } from "../extensions/render-types";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { TodoItem } from "../../tools/details/todo";
@@ -79,6 +80,14 @@ export interface CustomToolAPI {
 	pi: typeof PiCodingAgent;
 	/** Push a preview action that can later be resolved with the hidden resolve tool */
 	pushPendingAction(action: CustomToolPendingAction): void;
+	/**
+	 * The loading session's `local://` mapping. Resolve `local://` with it (`{ localProtocolOptions }` as resolution
+	 * context) rather than the process-global mapping, which names the newest live session and, while this session
+	 * is still starting, another session's. Absent when the loader was given no session.
+	 */
+	localProtocolOptions?: LocalProtocolOptions;
+	/** The loading session's MCP manager, for the same reason; absent without MCP or without a session. */
+	mcpManager?: MCPManagerApi;
 }
 
 /**
@@ -148,6 +157,10 @@ export type CustomToolSessionEvent =
 			success: boolean;
 			attempt: number;
 			finalError?: string;
+			/** `AIError.stringify` of the final error id: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality. */
+			kind?: string;
+			/** Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner. */
+			resetAtMs?: number;
 			retryErrors?: RetryErrorUpdate[];
 	  }
 	| {

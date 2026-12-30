@@ -1,6 +1,6 @@
 /**
  * Protocol handler for `session://` URLs: read-only access to past conversations
- * (sessions) stored on disk, rendered with the same concise transcript view as
+ * (sessions) in the configured storage, rendered with the same concise transcript view as
  * `history://`.
  *
  * URL forms:
@@ -10,7 +10,6 @@
  *   `?detail=brief|normal|full|user:full,call:brief|brief,user:full`, `?budget=<chars>`,
  *   and `?turns=-5|1,3` (one turn or an inclusive range).
  */
-import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import sessionPromptDoc from "../prompts/internal-urls/session.md" with { type: "text" };
@@ -22,7 +21,7 @@ import {
 } from "../session/session-listing";
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import { sessionDirForCwd } from "../session/session-paths";
-import { FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -133,14 +132,8 @@ function matchSession(sessions: readonly SessionInfo[], idQuery: string): Sessio
 	return prefixed.length === 1 ? prefixed[0] : undefined;
 }
 
-async function listProjectSessions(cwd: string): Promise<SessionInfo[]> {
-	const storage = new FileSessionStorage();
+async function listProjectSessions(cwd: string, storage: SessionStorage): Promise<SessionInfo[]> {
 	const dir = sessionDirForCwd(cwd);
-	try {
-		await fs.access(dir);
-	} catch {
-		return [];
-	}
 	const listing = await listSessionsForPicker(dir, storage, new Set());
 	const scanned = await listing.complete;
 	return scanned.length > 0 ? scanned : listing.sessions;
@@ -162,7 +155,8 @@ export class SessionProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const cwd = context?.cwd ?? process.cwd();
 		const targetId = decodeURIComponent(url.rawHost || url.hostname).trim();
-		const local = await listProjectSessions(cwd);
+		const storage = context?.storage ?? defaultSessionStorage();
+		const local = await listProjectSessions(cwd, storage);
 
 		if (!targetId) {
 			const lines = ["# Recent Sessions", ""];
@@ -187,14 +181,20 @@ export class SessionProtocolHandler implements ProtocolHandler {
 
 		let found = matchSession(local, targetId);
 		if (!found) {
-			const allListing = await listAllSessionsForPicker(new FileSessionStorage(), new Set(), getSessionsDir());
+			const allListing = await listAllSessionsForPicker(storage, new Set(), getSessionsDir());
 			found = matchSession(allListing.sessions, targetId) ?? matchSession(await allListing.complete, targetId);
 		}
 		if (!found) {
 			throw new Error(`Session not found: ${targetId}. List recent project sessions with session://`);
 		}
 
+<<<<<<< HEAD
 		const messages = await loadSessionTranscriptReadOnly(found.path);
+||||||| 571236a1085b
+		const messages = await loadSessionMessagesReadOnly(found.path);
+=======
+		const messages = await loadSessionMessagesReadOnly(found.path, storage);
+>>>>>>> 899836acd5f0
 		const title = sessionDisplayName(found);
 		const options = sessionViewOptions(url, `# ${title} (${found.id})`);
 		const reader = context?.session?.getActiveModel?.();
@@ -219,7 +219,7 @@ export class SessionProtocolHandler implements ProtocolHandler {
 
 	async complete(_query: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const cwd = context?.cwd ?? process.cwd();
-		const sessions = await listProjectSessions(cwd);
+		const sessions = await listProjectSessions(cwd, context?.storage ?? defaultSessionStorage());
 		return sessions.slice(0, LIST_CAP).map(info => ({
 			value: info.id,
 			label: sessionDisplayName(info),

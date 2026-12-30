@@ -30,12 +30,16 @@ import {
 	storeCredentialMasterKey,
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredential,
+	DELETED_BY_USER,
+	type DisabledCredentialSummary,
+	isAutoDisabledCredential,
+	isUserRemovalCause,
+	type OAuthCredential,
+	REPLACED_BY_CAUSE_PREFIX,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -173,6 +177,30 @@ const VAULT_RETRY_WAIT_MS = 3_000;
 // pre-existing `@oh-my-pi/pi-ai/auth-storage` surface.
 export { isSqliteBusyError, isSqliteCorruptionError };
 
+/** Sorts after every TEXT value in SQLite: the upper bound of a key prefix no string succeeds. */
+const ABOVE_ALL_TEXT = new Uint8Array(0);
+
+/**
+ * The least string above every string that starts with `prefix` under SQLite's BINARY collation
+ * (UTF-8 byte order, which is code point order), or `null` when there is none: the prefix with its
+ * last code point incremented, U+D7FF stepping over the surrogate range to U+E000. Trailing U+10FFFF
+ * code points cannot grow and are dropped first. `prefix` must be well formed.
+ */
+function prefixSuccessor(prefix: string): string | null {
+	let end = prefix.length;
+	while (end > 0) {
+		const last = prefix.charCodeAt(end - 1);
+		// A low surrogate ends a supplementary code point that starts one unit earlier.
+		const start = last >= 0xdc00 && last <= 0xdfff ? end - 2 : end - 1;
+		const codePoint = prefix.codePointAt(start) as number;
+		if (codePoint !== 0x10ffff) {
+			return prefix.slice(0, start) + String.fromCodePoint(codePoint === 0xd7ff ? 0xe000 : codePoint + 1);
+		}
+		end = start;
+	}
+	return null;
+}
+
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
 	const normalized = accountId?.trim();
 	return normalized && normalized.length > 0 ? normalized : null;
@@ -273,9 +301,16 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
 			identifiers.find(identifier => identifier.startsWith("account:")) ??
 			identifiers.find(identifier => identifier.startsWith("project:"));
 		const orgIdentifier = identifiers.find(identifier => identifier.startsWith("org:"));
-		if (base) return orgIdentifier ? `${base}|${orgIdentifier}` : base;
+		// A workspace-scoped grant (an Anthropic Console login) is a separate
+		// credential from a subscription grant for the same org, so the
+		// workspace further qualifies the org.
+		const workspaceIdentifier = orgIdentifier
+			? identifiers.find(identifier => identifier.startsWith("workspace:"))
+			: undefined;
+		const scope = workspaceIdentifier ? `${orgIdentifier}|${workspaceIdentifier}` : orgIdentifier;
+		if (base) return scope ? `${base}|${scope}` : base;
 		// No base identity at all: the org alone still distinguishes the row.
-		return orgIdentifier ?? null;
+		return scope ?? null;
 	}
 	const accountIdentifier = identifiers.find(identifier => identifier.startsWith("account:"));
 	if (accountIdentifier) return accountIdentifier;
@@ -298,7 +333,7 @@ export function resolveCredentialIdentityKey(provider: string, credential: AuthC
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
 	if (orgScoped) {
 		const email = normalizeStoredEmail(credential.email);
-		if (email) {
+		if (email && !normalizeStoredAccountId(credential.workspaceId)) {
 			const org = normalizeStoredAccountId(credential.orgId);
 			return org ? `email:${email}|org:${org}` : `email:${email}`;
 		}
@@ -409,6 +444,7 @@ export function matchesReplacementCredential(
 export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
 	const orgId = normalizeStoredAccountId(a.orgId);
 	if (orgId !== normalizeStoredAccountId(b.orgId)) return false;
+	if (normalizeStoredAccountId(a.workspaceId) !== normalizeStoredAccountId(b.workspaceId)) return false;
 	const emailA = normalizeStoredEmail(a.email);
 	const emailB = normalizeStoredEmail(b.email);
 	if (emailA !== null && emailB !== null) return emailA === emailB;
@@ -426,6 +462,8 @@ function extractOAuthCredentialIdentifiers(credential: OAuthCredential): string[
 	if (projectId) identifiers.add(`project:${projectId}`);
 	const orgId = normalizeStoredAccountId(credential.orgId);
 	if (orgId) identifiers.add(`org:${orgId}`);
+	const workspaceId = normalizeStoredAccountId(credential.workspaceId);
+	if (workspaceId) identifiers.add(`workspace:${workspaceId}`);
 	const accessIdentifiers = extractOAuthTokenIdentifiers(credential.access) ?? [];
 	for (const identifier of accessIdentifiers) {
 		identifiers.add(identifier);
@@ -541,6 +579,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
+	#retireTombstoneStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
@@ -618,12 +657,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#deleteByProviderStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
 			);
+			this.#retireTombstoneStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NOT NULL`,
+			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
 			this.#getCacheIncludingExpiredStmt = prepare("SELECT value FROM cache WHERE key = ?");
 			this.#upsertCacheStmt = prepare(
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
+<<<<<<< HEAD
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
 			this.#deleteCachePrefixExceptStmt = prepare(
 				"DELETE FROM cache WHERE substr(key, 1, ?) = ? AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE substr(cache.key, 1, length(value)) = value)",
@@ -631,6 +674,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#listCacheKeysStmt = prepare(
 				`SELECT key FROM cache WHERE substr(key, 1, ?) = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
 			);
+||||||| 571236a1085b
+			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+=======
+			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE key >= ? AND key < ?");
+>>>>>>> 899836acd5f0
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -1904,6 +1952,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
+		return this.#listDisabled(provider);
+	}
+
+	#listDisabled(provider?: string): DisabledCredentialSummary[] {
 		const results: DisabledCredentialSummary[] = [];
 		for (const row of this.#disabledRows(provider)) {
 			const credential = deserializeCredential(row);
@@ -1914,6 +1966,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				cause: row.disabled_cause ?? "disabled",
 			};
 			if (credential?.type === "oauth") {
+				const identityKey = resolveCredentialIdentityKey(row.provider, credential);
+				if (identityKey !== null) summary.identityKey = identityKey;
 				if (credential.email) summary.email = credential.email;
 				if (credential.accountId) summary.accountId = credential.accountId;
 				if (credential.orgId) summary.orgId = credential.orgId;
@@ -1925,6 +1979,25 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			results.push(summary);
 		}
 		return results;
+	}
+
+	/**
+	 * Record the user's removal on tombstones a failure left: an OAuth login a
+	 * failure disabled reads as capacity a new login restores
+	 * ({@link isAutoDisabledCredential}), so once the user removes the provider's
+	 * credentials, they must read as removed by them; `deleteAuthCredential`
+	 * does the same for one credential.
+	 * Without this, removing a provider whose only login a failure had already
+	 * disabled would change no row, and the failure would stay its latest teardown.
+	 */
+	#retireAutoDisabledTombstones(provider: string, disabledCause: string): number {
+		if (!isUserRemovalCause(disabledCause)) return 0;
+		let retired = 0;
+		for (const tombstone of this.#listDisabled(provider)) {
+			if (!isAutoDisabledCredential(tombstone)) continue;
+			retired += this.#retireTombstoneStmt.run(normalizeDisabledCause(disabledCause), tombstone.id).changes;
+		}
+		return retired;
 	}
 
 	async replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
@@ -1960,7 +2033,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 			for (const row of existing) {
 				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
+					this.#deleteStmt.run(`${REPLACED_BY_CAUSE_PREFIX} newer credential`, row.id);
 				}
 			}
 
@@ -1986,7 +2059,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (item.type === "oauth") {
 				for (const row of existing) {
 					if (row.credential && row.credential.type === "api_key") {
-						this.#deleteStmt.run("replaced by oauth login", row.id);
+						this.#deleteStmt.run(`${REPLACED_BY_CAUSE_PREFIX} oauth login`, row.id);
 					}
 				}
 			}
@@ -1999,7 +2072,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					this.#updateRow(row.id, serialized);
 					continue;
 				}
-				this.#deleteStmt.run("replaced by newer credential", row.id);
+				this.#deleteStmt.run(`${REPLACED_BY_CAUSE_PREFIX} newer credential`, row.id);
 			}
 
 			if (targetId === null) this.#insertRow(providerName, serialized);
@@ -2151,7 +2224,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		try {
 			const result = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
-			return result.changes > 0;
+			if (result.changes > 0) return true;
+			if (!isUserRemovalCause(disabledCause)) return false;
+			const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+			if (row == null) return false;
+			const tombstone: DisabledCredentialSummary = {
+				id,
+				provider: row.provider,
+				type: row.credential_type === "api_key" ? "api_key" : "oauth",
+				cause: row.disabled_cause ?? "disabled",
+			};
+			return (
+				isAutoDisabledCredential(tombstone) &&
+				this.#retireTombstoneStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0
+			);
 		} catch {
 			// Ignore delete failures
 			return false;
@@ -2181,7 +2267,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+			this.#db.transaction(() => {
+				this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+				this.#retireAutoDisabledTombstones(provider, disabledCause);
+			})();
 		} catch {
 			// Ignore delete failures
 		}
@@ -2208,8 +2297,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
 	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		try {
+<<<<<<< HEAD
 			if (except?.length) this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
 			else this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+||||||| 571236a1085b
+			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+=======
+			// A bound string stores each lone surrogate as U+FFFD, so the range starts from that form.
+			const start = prefix.toWellFormed();
+			this.#deleteCachePrefixStmt.run(start, prefixSuccessor(start) ?? ABOVE_ALL_TEXT);
+>>>>>>> 899836acd5f0
 		} catch {
 			// Ignore cache delete failures
 		}
@@ -2682,7 +2779,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Delete all credentials for a provider.
 	 */
 	async deleteProvider(provider: string): Promise<void> {
-		await this.deleteAuthCredentials(provider, "deleted by user");
+		await this.deleteAuthCredentials(provider, DELETED_BY_USER);
 	}
 
 	/**

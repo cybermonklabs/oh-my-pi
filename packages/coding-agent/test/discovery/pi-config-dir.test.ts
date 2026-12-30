@@ -6,7 +6,15 @@ import { resolveClaudePaths } from "@oh-my-pi/pi-coding-agent/config/claude-path
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 
-const ENV_KEYS = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "CLAUDE_CONFIG_DIR"];
+// OMP_CONFIG_ROOT too: the test preload's config root replaces `~/<PI_CONFIG_DIR>`, the base checked here.
+const ENV_KEYS = [
+	"PI_CONFIG_DIR",
+	"PI_CODING_AGENT_DIR",
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"CLAUDE_CONFIG_DIR",
+	"OMP_CONFIG_ROOT",
+];
 const original = new Map(ENV_KEYS.map(key => [key, process.env[key]]));
 
 afterEach(() => {

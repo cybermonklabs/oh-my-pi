@@ -3,7 +3,11 @@
  * the catalog model generator. Keeps the precedence logic (env → config.yml/config.yaml →
  * token file → local SQLite) in one place so build-time tooling sees the same
  * credentials as the TUI.
+ *
+ * Under the test runtime a broker resolves only when the test declared it through
+ * {@link allowAuthBrokerForTests}.
  */
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -14,6 +18,7 @@ import {
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
 	getConfigRootDir,
+	isBunTestRuntime,
 	isEnoent,
 	isRetryableStatus,
 	logger,
@@ -32,6 +37,11 @@ import {
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+} from "./credential-file-bearers";
 import { HybridAuthCredentialStore } from "./hybrid-store";
 import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
 import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
@@ -40,6 +50,22 @@ import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
 export interface AuthBrokerClientConfig {
 	url: string;
 	token: string;
+	/** Absolute private file to reopen when this client authorizes a request. */
+	credentialFile?: string;
+}
+
+/** Keep malformed credential diagnostics safe to print before masking starts. */
+export class AuthBrokerCredentialFileError extends AIError.ConfigurationError {
+	constructor(reason: string) {
+		super(`${AUTH_BROKER_TOKEN_FILE_ENV} ${reason}.`);
+	}
+}
+
+/** The path named one file at its link check and another at its open: a replacement landed between them. */
+class AuthBrokerCredentialFileReplacedError extends AuthBrokerCredentialFileError {
+	constructor() {
+		super("must name a regular file");
+	}
 }
 
 /** Values from one already-loaded main config, before environment and command resolution. */
@@ -97,6 +123,73 @@ export function getAuthBrokerTokenFilePath(): string {
 }
 
 /**
+ * Live declarations made through {@link allowAuthBrokerForTests}, counted per origin, so a
+ * broker stays declared until every declaration of it is withdrawn.
+ */
+const testBrokerDeclarations = new Map<string, number>();
+/** Bumped by every declaration and withdrawal; see {@link getAuthBrokerDeclarationGeneration}. */
+let testBrokerDeclarationGeneration = 0;
+
+/**
+ * Let this test process connect to an auth broker it set up itself.
+ *
+ * Under the test runtime {@link resolveAuthBrokerConfig} resolves a broker only when its
+ * origin was declared here, and resolves none while nothing is declared. A test inherits
+ * `OMP_AUTH_BROKER_URL` and `OMP_AUTH_BROKER_TOKEN` from the developer's shell, and reads
+ * the developer's own `config.yml` and token file. They name the developer's real broker,
+ * so without this a test that only inherits them reads that broker's credentials, writes
+ * its own fixtures into it and reports usage to it, all with the developer's token. The
+ * declaration lives in this process: a child does not inherit it.
+ *
+ * @param broker URL of the broker; only its origin counts.
+ * @returns a handle that withdraws this declaration when disposed. The broker stays
+ *   declared while another declaration of it is still live.
+ * @throws outside the test runtime.
+ */
+export function allowAuthBrokerForTests(broker: string | URL): Disposable {
+	if (!isBunTestRuntime()) throw new Error("allowAuthBrokerForTests is test-only");
+	const { origin } = new URL(broker);
+	testBrokerDeclarations.set(origin, (testBrokerDeclarations.get(origin) ?? 0) + 1);
+	testBrokerDeclarationGeneration++;
+	let withdrawn = false;
+	return {
+		[Symbol.dispose]() {
+			if (withdrawn) return;
+			withdrawn = true;
+			const remaining = (testBrokerDeclarations.get(origin) ?? 1) - 1;
+			if (remaining > 0) testBrokerDeclarations.set(origin, remaining);
+			else testBrokerDeclarations.delete(origin);
+			testBrokerDeclarationGeneration++;
+		},
+	};
+}
+
+/**
+ * Changes whenever this test process declares or withdraws a broker through
+ * {@link allowAuthBrokerForTests}; it stays 0 outside the test runtime.
+ *
+ * {@link resolveAuthBrokerConfig} decides from the declarations live while it runs, so a
+ * memo of its result must key on this value too. Without it a memo would keep handing out
+ * a broker after the test withdrew it, and keep refusing one the test declared later. A
+ * generation rather than the set of declared origins, because a lookup refused while a
+ * withdrawal raced it must not come back when the same broker is declared again.
+ */
+export function getAuthBrokerDeclarationGeneration(): number {
+	return testBrokerDeclarationGeneration;
+}
+
+/** Whether `url` is a broker this test process declared through {@link allowAuthBrokerForTests}. */
+function isDeclaredTestBroker(url: string): boolean {
+	let origin: string;
+	try {
+		origin = new URL(url).origin;
+	} catch {
+		return false;
+	}
+	return testBrokerDeclarations.has(origin);
+}
+
+/**
  * Default resolver for config values: checks `process.env` first, then treats
  * the value as a literal. Does NOT execute `!command` syntax; such values are
  * left unresolved so the caller can fall back to the token file.
@@ -117,6 +210,125 @@ async function readTokenFile(): Promise<string | null> {
 		logger.warn("auth-broker token file unreadable", { error: String(err) });
 		return null;
 	}
+}
+
+async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+	// Without O_NOFOLLOW the path is checked with lstat before it is opened, and an atomic replacement,
+	// which is how the credential rotates, can land between the two. Read it again; a path that keeps
+	// changing fails as before.
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return await readBrokerCredentialFileOnce(file);
+		} catch (error) {
+			if (!(error instanceof AuthBrokerCredentialFileReplacedError) || attempt >= 3) throw error;
+		}
+	}
+}
+
+async function readBrokerCredentialFileOnce(file: string): Promise<AuthBrokerClientConfig> {
+	if (!path.isAbsolute(file)) {
+		throw new AuthBrokerCredentialFileError("must be an absolute path");
+	}
+	try {
+		const noFollow = constants.O_NOFOLLOW ?? 0;
+		const before = noFollow === 0 ? await fs.lstat(file, { bigint: true }) : undefined;
+		if (before && !before.isFile()) throw new AuthBrokerCredentialFileError("must name a regular file");
+		const handle = await fs.open(file, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = await handle.stat({ bigint: true });
+			const uid = process.getuid?.();
+			if (!stat.isFile()) throw new AuthBrokerCredentialFileError("must name a regular file");
+			if (before && (before.dev !== stat.dev || before.ino !== stat.ino)) {
+				throw new AuthBrokerCredentialFileReplacedError();
+			}
+			if (uid !== undefined && stat.uid !== BigInt(uid)) {
+				throw new AuthBrokerCredentialFileError("must be owned by the client user");
+			}
+			if (uid !== undefined && (stat.mode & 0o077n) !== 0n) {
+				throw new AuthBrokerCredentialFileError("must not grant any permission to group or other users");
+			}
+			if (stat.size > AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES) {
+				throw new AuthBrokerCredentialFileError("must be at most 1 MiB");
+			}
+			// Read one byte beyond the stat size to detect growth without an unbounded read.
+			const buffer = Buffer.allocUnsafe(Number(stat.size) + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			if (length === buffer.length) {
+				throw new AuthBrokerCredentialFileError("must not grow while it is read");
+			}
+			const text = buffer.toString("utf8", 0, length);
+			let value: unknown;
+			try {
+				value = JSON.parse(text);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain valid JSON");
+			}
+			if (typeof value !== "object" || value === null || Array.isArray(value)) {
+				throw new AuthBrokerCredentialFileError("must contain a JSON object with url and token fields");
+			}
+			const { url, token } = value as Record<string, unknown>;
+			if (typeof token !== "string" || !token || /[^!-~]/.test(token)) {
+				throw new AuthBrokerCredentialFileError(
+					"must contain a nonempty bearer token without spaces or control characters",
+				);
+			}
+			if (typeof url !== "string") {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
+			let target: URL;
+			try {
+				target = new URL(url);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
+			if (
+				(target.protocol !== "http:" && target.protocol !== "https:") ||
+				target.username ||
+				target.password ||
+				/[?#]/.test(url)
+			) {
+				throw new AuthBrokerCredentialFileError(
+					"must contain a valid HTTP(S) URL without embedded credentials, a query or fragment",
+				);
+			}
+			return { url: target.href.replace(/\/+$/, ""), token, credentialFile: file };
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		if (error instanceof AuthBrokerCredentialFileError) throw error;
+		const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+		if (code === "ENOENT") throw new AuthBrokerCredentialFileError("does not name an existing file");
+		if (code === "ELOOP") throw new AuthBrokerCredentialFileError("must not name a symbolic link");
+		throw new AuthBrokerCredentialFileError("could not be read");
+	}
+}
+
+/**
+ * Attach a client to this broker URL for its entire lifetime, while allowing its bearer to rotate.
+ * A file-backed client reads its credential file before each authenticated request.
+ */
+export function createAuthBrokerClient(config: AuthBrokerClientConfig): AuthBrokerClient {
+	const { url, token, credentialFile } = config;
+	if (credentialFile === undefined) return new AuthBrokerClient({ url, token });
+	// Compared, and sent to, as the file's URL is: parsed, with trailing slashes trimmed.
+	const pinnedUrl = URL.canParse(url) ? new URL(url).href.replace(/\/+$/, "") : url;
+	return new AuthBrokerClient({
+		url: pinnedUrl,
+		token: async () => {
+			const current = await readBrokerCredentialFile(credentialFile);
+			if (current.url !== pinnedUrl) {
+				throw new AuthBrokerCredentialFileError("changed its broker URL; restart to use the new broker");
+			}
+			observeAuthBrokerFileBearer(credentialFile, current.token);
+			return current.token;
+		},
+	});
 }
 
 type ReadAuthSettings = () => Promise<PersistedAuthSettings>;
@@ -487,13 +699,17 @@ function initialSnapshotRetriesSpent(lastError: AIError.AuthBrokerError): AIErro
 /**
  * Resolve broker connection configuration using the same precedence as the TUI:
  *
+ * An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies the URL and bearer together.
+ * Otherwise:
+ *
  * 1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
  * 2. `auth.broker.url` / `auth.broker.token` from supplied main config or the main YAML file.
  * 3. `<config-root>/auth-broker.token` file (paired with a URL from env/config).
  *
  * Returns `null` when no broker URL is configured — callers should fall back to
  * the local SQLite store. Throws when a URL is configured but no token is
- * available, matching the TUI behavior.
+ * available, matching the TUI behavior. Under the test runtime it also returns
+ * `null` for every broker the test did not declare through {@link allowAuthBrokerForTests}.
  */
 export function resolveAuthBrokerConfig(
 	options: ResolveAuthBrokerConfigOptions = {},
@@ -505,6 +721,17 @@ async function resolveBrokerConfig(
 	readConfig: ReadAuthSettings,
 	resolveConfig = defaultResolveConfigValue,
 ): Promise<AuthBrokerClientConfig | null> {
+	// Do not read the developer's broker config, commands, token file or
+	// credential file until this test process has declared a broker it owns.
+	if (isBunTestRuntime() && testBrokerDeclarations.size === 0) return null;
+	const credentialFile = process.env[AUTH_BROKER_TOKEN_FILE_ENV];
+	if (credentialFile !== undefined) {
+		const config = await readBrokerCredentialFile(credentialFile);
+		if (isBunTestRuntime() && !isDeclaredTestBroker(config.url)) return null;
+		observeAuthBrokerFileBearer(credentialFile, config.token);
+		return config;
+	}
+
 	let url = process.env.OMP_AUTH_BROKER_URL;
 	let token = process.env.OMP_AUTH_BROKER_TOKEN;
 	if (!url) {
@@ -512,6 +739,10 @@ async function resolveBrokerConfig(
 		if (configured) url = await resolveConfig(configured);
 	}
 	if (!url) return null;
+	if (isBunTestRuntime() && !isDeclaredTestBroker(url)) {
+		logger.debug("Auth broker ignored: a test process connects only to a broker it declared", { url });
+		return null;
+	}
 
 	if (!token) {
 		const { token: configured } = await readConfig();
@@ -571,9 +802,11 @@ async function openCredentialStore(
 	const brokerConfig = options.brokerConfig;
 	if (brokerConfig) {
 		const accountPool = options.accountPool ?? (await loadAuthBrokerAccountPool());
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const client = createAuthBrokerClient(brokerConfig);
 		const cachePath = options.cachePath ?? getAuthBrokerSnapshotCachePath();
-		const ttlMs = resolveSnapshotTtlMs();
+		// A file-backed client can already be using a different bearer than its
+		// startup value. Never persist fresh provider credentials under that old binding.
+		const ttlMs = brokerConfig.credentialFile === undefined ? resolveSnapshotTtlMs() : 0;
 		// Coalesced fire-and-forget: the first snapshot lands immediately (so a
 		// fresh boot seeds the cache), bursts collapse into one trailing write,
 		// and anything pending is flushed on shutdown.

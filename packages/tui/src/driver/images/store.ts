@@ -151,7 +151,7 @@ interface Entry {
 	readonly key: string;
 	readonly id: number;
 	/** Addition order: larger is newer. */
-	readonly seq: number;
+	seq: number;
 	source: ImageSource;
 	/** Painting computations currently showing this image. */
 	refs: number;
@@ -186,6 +186,7 @@ export class TerminalImages {
 	#budget: number;
 	readonly #entries = new Map<string, Entry>();
 	#seq = 0;
+	#ordering = false;
 	readonly #idBase: number;
 	#idNext = 0;
 	/** Reference counts changed since the last settle. */
@@ -225,6 +226,16 @@ export class TerminalImages {
 		if (budget === this.#budget) return;
 		this.#budget = budget;
 		this.#dirty = true;
+	}
+
+	/** Prefer the last images painted by `paint`, regardless of their measurement order. */
+	order(paint: () => void): void {
+		this.#ordering = true;
+		try {
+			paint();
+		} finally {
+			this.#ordering = false;
+		}
 	}
 
 	/**
@@ -407,6 +418,14 @@ export class TerminalImages {
 		this.#queued.main += out;
 	}
 
+	/** {@link cleared} for an erase no frame follows: the deletes alone, without the data of images still drawn. */
+	takeCleared(): string {
+		this.cleared();
+		const out = this.#queued.main;
+		this.#queued.main = "";
+		return out;
+	}
+
 	/**
 	 * The terminal display was reset (history and screen cleared): free every
 	 * kitty image now; the next sequences transmit the drawn ones again.
@@ -480,6 +499,7 @@ export class TerminalImages {
 			entry.file = undefined;
 		}
 		entry.source = source;
+		if (this.#ordering) entry.seq = ++this.#seq;
 		entry.refs++;
 		this.#dirty = true;
 		const held = entry;

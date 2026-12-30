@@ -8,10 +8,12 @@ import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
+	type BashResult,
 	buildMinimizerOptions,
 	drainAbortedShells,
 	executeBash,
 	isPersistentShellCdCommand,
+	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
@@ -35,9 +37,30 @@ import * as shellSnapshot from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
+<<<<<<< HEAD
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { fileToolSession } from "./helpers/Ucodingagen24";
+||||||| 571236a1085b
+import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
+=======
+import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	threadNices,
+	UNTIL_TOOL_NICE,
+} from "../../utils/test/helpers/tool-process";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { createProductionChildEnv } from "../../../scripts/test-env";
+
+import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
+>>>>>>> 899836acd5f0
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -55,6 +78,20 @@ const sleepBin = $which("sleep") ?? "sleep";
 
 function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Make `dir` a zsh `$ZDOTDIR` that loads only the fixture's own startup files. The command runs through an
+ * interactive login zsh, which also reads the system's `/etc/zprofile`, `/etc/zshrc` and `/etc/zlogin` (Debian:
+ * `/etc/zsh/…`). Those belong to the machine, not the test: Ubuntu's `/etc/zsh/zshrc` runs `compinit`, which asks
+ * before it loads completions from an fpath directory `compaudit` calls insecure ("not interactive and can't open
+ * terminal" without a terminal, a prompt that waits for a key on one), and macOS's pulls in
+ * `/etc/zshrc_Apple_Terminal`, which appends "Saving session..." lines under Apple Terminal. The `.zshenv` written
+ * here turns `GLOBAL_RCS` off, so zsh skips every system startup file after `/etc/zshenv`; it is also a startup
+ * file, so zsh does not start `zsh-newuser-install`.
+ */
+function writeZshFixtureEnv(dir: string): void {
+	fs.writeFileSync(path.join(dir, ".zshenv"), "unsetopt GLOBAL_RCS\n");
 }
 
 async function pollUntil(predicate: () => boolean, deadlineMs = Date.now() + 4000): Promise<void> {
@@ -161,6 +198,8 @@ function savedImagePaths(output: string): string[] {
 		.filter(line => line.startsWith("Image saved: "))
 		.map(line => line.slice("Image saved: ".length));
 }
+// Several cases route the native `Shell.run` by the exact command it receives, which a prefix rewrites.
+withoutAmbientShellPrefix();
 
 describe("executeBash", () => {
 	let tempDir: string;
@@ -179,6 +218,7 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
+<<<<<<< HEAD
 	it("does not resend a snapshot newer than the polled revision", async () => {
 		const release = path.join(tempDir, "release");
 		const nativeVersion = piNatives.RunTrace.prototype.version;
@@ -232,6 +272,157 @@ describe("executeBash", () => {
 			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
 		}
 	});
+||||||| 571236a1085b
+=======
+	/** How long a PTY user shell of these tests may run before its spawner kills it. */
+	const PTY_DEADLINE_MS = 10_000;
+	/** How long past that deadline a run may stay unsettled before the test ends it itself. */
+	const PTY_GRACE_MS = 5_000;
+
+	/**
+	 * `run`, or a failure where it outlasts `ms`: `stop` then ends what it runs. The deadline settles whether `stop`
+	 * returns or throws (a `PtySession.kill()` whose session teardown already closed), and its error then says so. A
+	 * wall-clock deadline on purpose: it bounds real processes, which no fake clock stops.
+	 */
+	async function within<T>(ms: number, stop: () => void, run: Promise<T>): Promise<T> {
+		const expired = new Error(`still running after ${ms} ms`);
+		try {
+			return await withTimeout(run, ms, expired);
+		} catch (error) {
+			if (error !== expired) throw error;
+			try {
+				stop();
+			} catch (failure) {
+				const reason = failure instanceof Error ? failure.message : String(failure);
+				throw new Error(`${expired.message}; stopping it failed: ${reason}`, { cause: failure });
+			}
+			throw expired;
+		}
+	}
+
+	/**
+	 * `command` as a `!` command of a PTY user shell named `zsh` whose file is `body`, its terminal's output to
+	 * `onChunk`, killed where it outlasts {@link PTY_DEADLINE_MS}, and ended through its abort where it stays
+	 * unsettled {@link PTY_GRACE_MS} after; that file.
+	 */
+	async function runInPtyUserShell(
+		body: string,
+		command: string,
+		onChunk: (chunk: string) => void = () => {},
+	): Promise<{ shell: string; run: Promise<BashResult> }> {
+		const shell = path.join(tempDir, "zsh");
+		await fs.promises.writeFile(shell, body, { mode: 0o700 });
+		pinShell(shell, { HOME: tempDir, SHELL: shell }, ["-c"]);
+		const abort = new AbortController();
+		const run = executeBash(command, {
+			cwd: tempDir,
+			useUserShell: true,
+			timeout: PTY_DEADLINE_MS,
+			signal: abort.signal,
+			pty: { cols: 80, rows: 24, onChunk },
+		});
+		return { shell, run: within(PTY_DEADLINE_MS + PTY_GRACE_MS, () => abort.abort(), run) };
+	}
+
+	// Failure mode: the PTY user shell of a `!` command, its child included, keeps Oh My Pi's OOM adjustment, so the
+	// kernel, picking one process to kill for lack of memory, may kill Oh My Pi in its place; or the spawn changes Oh
+	// My Pi's own value.
+	const PTY_SCORE = "sets the score of the PTY user shell and its child, not the host";
+	it.skipIf(!BELOW_TOOL_SCORE || Bun.env.PI_NO_PTY === "1")(
+		PTY_SCORE,
+		async () => {
+			await belowToolScore(import.meta.path, PTY_SCORE, async before => {
+				// The zsh PTY route, without depending on a machine's zsh installation or startup files.
+				const score = "/proc/self/oom_score_adj";
+				const { run } = await runInPtyUserShell(
+					'#!/bin/sh\nexec /bin/sh -c "$3"\n',
+					`[ -t 1 ] || exit 1; read -r score < ${score}; printf '%s\\n' "$score"; /bin/cat ${score}; :`,
+				);
+				const result = await run;
+				expect(await Bun.file(score).text()).toBe(before);
+				expect(result.exitCode).toBe(0);
+				expect(result.output.trim()).toBe("1000\n1000");
+			});
+		},
+		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+
+	// Failure mode: the PTY user shell of a `!` command, a child it starts before it reaches the command (as an rc
+	// file does), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's
+	// own; or the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
+	it.skipIf(!BELOW_TOOL_NICE || Bun.env.PI_NO_PTY === "1")(
+		"starts the PTY user shell, a child of its startup, and the command's child at the tool nice value, not the host",
+		async () => {
+			const before = os.getPriority();
+			const { run } = await runInPtyUserShell(
+				`#!/bin/sh\n${UNTIL_TOOL_NICE}\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c "$3"\n`,
+				`[ -t 1 ] || exit 1; ${SHELL_AND_CHILD_NICE}`,
+			);
+			const result = await run;
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+			expect(result.exitCode).toBe(0);
+			expect(result.output.trim()).toBe(`${TOOL_NICE}\n${TOOL_NICE}\n${TOOL_NICE}`);
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
+	);
+
+	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a
+	// command that ran and exited 127, the exit of the shell that tried to exec it. The `!` command must report
+	// what the PTY spawner reports for the shell itself: the error of its exec (the published natives leaf
+	// PR CI loads reports its child's exit instead).
+	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1")(
+		"reports a PTY user shell that cannot exec as its spawn does",
+		async () => {
+			const { shell, run } = await runInPtyUserShell("#!/nonexistent/interpreter\n", "true");
+			const outcome = (start: Promise<{ exitCode?: number | null; timedOut?: boolean }>) =>
+				start.then(
+					result => (result.timedOut ? "timed out" : `ran: ${result.exitCode}`),
+					(error: Error) => error.message,
+				);
+			const failure = await outcome(run);
+			// The direct spawn, under the same deadline: the native session kills and reaps its child at it.
+			const session = new piNatives.PtySession();
+			const direct = await outcome(
+				within(
+					PTY_DEADLINE_MS + PTY_GRACE_MS,
+					() => session.kill(),
+					session.startArgv({
+						application: shell,
+						args: ["-i", "-c", "true"],
+						cwd: tempDir,
+						timeoutMs: PTY_DEADLINE_MS,
+					}),
+				),
+			);
+			expect(failure).not.toMatch(/^timed out$|^still running/);
+			expect(failure).toBe(direct);
+		},
+		2 * (PTY_DEADLINE_MS + PTY_GRACE_MS) + 5_000,
+	);
+
+	// Failure mode: the `!` command of a PTY user shell that cannot exec is reported as a command that ran and
+	// exited 1. The spawner's forked copy of Oh My Pi, with no way left to report the failed exec, aborts: it runs
+	// Oh My Pi's crash handler, whose report ("Bun has crashed") lands in the terminal, and dumps Oh My Pi's memory
+	// where core dumps are on, the command lasting as long as the dump: past its deadline on CI's runners, where
+	// it then timed out. Needs this PR's rust; PR CI loads the published natives leaf.
+	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1" || Bun.env.GITHUB_EVENT_NAME === "pull_request")(
+		"fails a PTY user shell that cannot exec with the error of its exec",
+		async () => {
+			let terminal = "";
+			const { shell, run } = await runInPtyUserShell("#!/nonexistent/interpreter\n", "true", chunk => {
+				terminal += chunk;
+			});
+			const failure = await run.then(
+				result => `ran: ${result.timedOut ? "timed out" : result.exitCode}`,
+				(error: Error) => error.message,
+			);
+			expect(failure).toStartWith(`Failed to spawn PTY command: ${shell}: `);
+			expect(failure).toEndWith("(os error 2)");
+			expect(terminal).toBe("");
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
+	);
+>>>>>>> 899836acd5f0
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
@@ -308,12 +499,13 @@ describe("executeBash", () => {
 	it("marks a run whose output stream stopped early incomplete, keeping its exit status", async () => {
 		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
 			onChunk?.(null, "first\n");
-			return nativeResult({ exitCode: 0, cancelled: false, outputIncomplete: true });
+			return nativeResult({ exitCode: 0, cancelled: false, outputDropped: false, outputIncomplete: true });
 		});
 		const result = await run("printf 'first\\n'; sleep 1; printf 'last\\n'");
 		expect(result.exitCode).toBe(0);
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
+		expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
 		expect(result.output).toContain("first");
 
 		const session = { ...fileToolSession(tempDir, Settings.isolated({})), getSessionId: () => tempDir };
@@ -569,12 +761,12 @@ describe("executeBash", () => {
 		}
 	});
 
-	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own); macOS
-	// /etc/zshrc_Apple_Terminal appends "Saving session..." unless SHELL_SESSIONS_DISABLE=1.
-	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir, SHELL_SESSIONS_DISABLE: "1" });
+	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own).
+	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir });
 
 	it.skipIf(!unix || !zshPath)("loads zshrc aliases for user-shell shortcut commands", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_shell_alias='printf zsh-alias-ok\\\\n'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const result = await run("pi_shell_alias", { sessionKey: "zsh-shell-path", useUserShell: true });
 		expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
@@ -595,6 +787,7 @@ describe("executeBash", () => {
 
 	it.skipIf(!pty || !zshPath)("runs zsh shortcut commands on a headless PTY with a color-capable TTY", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_pty_alias='printf pty-alias-ok'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const rawChunks: string[] = [];
 		const result = await run("pi_pty_alias; [ -t 1 ] && printf ' is-tty'; printf ' \\033[31mred\\033[0m'", {
@@ -614,8 +807,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"lets the user answer a prompt in a zsh shortcut command through the PTY stdin writer (#17210)",
 		async () => {
-			// Without any startup file zsh-newuser-install (Debian/Ubuntu) blocks on a menu first.
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// Answer once the prompt is on screen and stdin is writable, in either callback order.
 			let screen = "";
@@ -651,7 +843,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"answers a terminal cursor query from a zsh shortcut command so the probe gets its reply (#10214)",
 		async () => {
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// The probe writes a cursor-position query and waits 3 s for the reply, as gh's terminal probe does.
 			const result = await run(
@@ -669,12 +861,18 @@ describe("executeBash", () => {
 	);
 
 	itUnix("returns a real PID for background external commands", async () => {
+		// A session of its own: the shell reports the killed job at its next command, which must be no other test's.
+		const sessionKey = crypto.randomUUID();
 		// Redirected so the job does not hold the output pipe open.
-		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);
+		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`, { sessionKey });
 		const pid = Number.parseInt(result.output.trim(), 10);
-		expect(pid).toBeGreaterThan(0);
-		expect(isAlive(pid)).toBe(true);
-		killPid(pid);
+		try {
+			expect(pid).toBeGreaterThan(0);
+			expect(isAlive(pid)).toBe(true);
+		} finally {
+			killPid(pid);
+			releaseShellSessions(sessionKey);
+		}
 	});
 
 	itUnix("does not arm a deadline when timeout is zero", async () => {
@@ -684,6 +882,77 @@ describe("executeBash", () => {
 		expect(result.cancelled).toBe(false);
 		expect(result.output.trim()).toBe("done");
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"keeps a real native bridge tail after the JavaScript watchdog's former total cap",
+		async () => {
+			const sessionKey = crypto.randomUUID();
+			const release = path.join(tempDir, "bridge-release");
+			const timeout = 1_000;
+			const formerCap = timeout + 5_000;
+			const realSetTimeout = globalThis.setTimeout;
+			let watchdog: (() => void) | undefined;
+			let watchdogChecked = false;
+			// Run the actual watchdog after the first native callback returns,
+			// before another N-API callback can race it. Time itself stays real.
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				handler: () => void,
+				ms?: number,
+				...rest: unknown[]
+			) => {
+				if (ms === formerCap && watchdog === undefined) {
+					watchdog = handler;
+					return realSetTimeout(() => {}, ms);
+				}
+				return realSetTimeout(handler, ms, ...rest);
+			}) as typeof globalThis.setTimeout);
+			const controller = new AbortController();
+			const chunks: string[] = [];
+			let firstDeliveredAt: number | undefined;
+			let lastConsumedAt = 0;
+			try {
+				const result = await run(`printf 'first\\n'; ${awaitRelease(release)}; printf 'last\\n'; exit 17`, {
+					timeout,
+					sessionKey,
+					signal: controller.signal,
+					minimize: false,
+					chunkThrottleMs: 0,
+					onChunk: chunk => {
+						const first = firstDeliveredAt === undefined;
+						firstDeliveredAt ??= performance.now();
+						chunks.push(chunk);
+						lastConsumedAt = performance.now() - firstDeliveredAt;
+						if (!first) return;
+						// Release the producer; never wait for it in this callback.
+						// All 11 output bytes fit the 64-slot bridge even with
+						// one-byte reads. This tests the bridge/JS backstop, not
+						// the core reader's separately tested DRAIN_STALL.
+						fs.writeFileSync(release, "");
+						Bun.sleepSync(formerCap + 250);
+						queueMicrotask(() => {
+							if (watchdog) {
+								watchdogChecked = true;
+								watchdog();
+							}
+						});
+					},
+				});
+				expect(watchdogChecked).toBe(true);
+				expect(lastConsumedAt).toBeGreaterThan(formerCap);
+				expect(chunks.join("")).toBe("first\nlast\n");
+				expect(result).toMatchObject({ exitCode: 17, cancelled: false, exited: true });
+				expect(result.timedOut).not.toBe(true);
+				expect(result.outputIncomplete).not.toBe(true);
+				expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
+				expect(result.output).not.toContain("shell unresponsive");
+				expect(result.output).not.toContain("[output incomplete:");
+			} finally {
+				controller.abort();
+				releaseShellSessions(sessionKey);
+			}
+		},
+		30_000,
+	);
 
 	itUnix("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
 		const originalRun = piNatives.Shell.prototype.run;
@@ -706,6 +975,37 @@ describe("executeBash", () => {
 		expect((await run("echo next", { sessionKey: "hung-native-abort" })).output.trim()).toBe("next");
 		expect(runCalls).toBe(2);
 	});
+
+	it.each([false, true])(
+		"uses only the dropped-output notice and keeps its exit code (bridge incomplete: %s)",
+		async outputIncomplete => {
+			// The shell's run_deadline tests cover the stalled drain; this tests its native result.
+			vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+				onChunk?.(null, "first\n");
+				return Promise.resolve(
+					nativeResult({
+						exitCode: 0,
+						cancelled: false,
+						outputDropped: true,
+						outputIncomplete,
+					}),
+				);
+			});
+
+			const result = await executeBash("printf 'first\\nsecond\\n'", {
+				cwd: tempDir,
+				timeout: 5000,
+				sessionKey: "output-dropped",
+			});
+
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			expect(result.outputIncomplete).toBeUndefined();
+			expect(result.timedOut).toBeUndefined();
+			expect(result.output.split("\n")[0]).toBe(`[${OUTPUT_DROPPED_NOTICE}]`);
+			expect(result.output).not.toContain("[output incomplete:");
+			expect(result.output).toContain("first");
+		},
+	);
 
 	itUnix("restores persistent sessions after native abort cleanup settles", async () => {
 		const settled = Promise.withResolvers<ShellRunResult>();
@@ -1009,7 +1309,8 @@ describe("executeBash", () => {
 					"",
 				].join("\n"),
 			);
-			mockShellConfig(snapshotBash, { HOME: Bun.env.HOME ?? tempDir });
+			// A login shell must read no profile from the developer's home.
+			mockShellConfig(snapshotBash, createProductionChildEnv({ PATH: Bun.env.PATH }));
 			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath);
 			await run("true", { sessionKey: "snapshot-test" });
 			const result = await run("shout\necho $PI_SNAPSHOT_TEST", { sessionKey: "snapshot-test" });
@@ -1026,11 +1327,9 @@ describe("executeBash", () => {
 			const body = Array.from({ length: 200 }, (_, index) => `    echo "snapshot ${index}"`).join("\n");
 			fs.writeFileSync(path.join(tempDir, ".bashrc"), `pi_snapshot_large_function ()\n{\n${body}\n}\n`);
 			vi.spyOn(os, "homedir").mockReturnValue(tempDir);
-			mockShellConfig(bashPath, { HOME: tempDir });
-			const snapshotPath = await shellSnapshot.getOrCreateSnapshot(bashPath, {
-				PATH: Bun.env.PATH ?? "",
-				HOME: tempDir,
-			});
+			const env = { ...createProductionChildEnv({ PATH: Bun.env.PATH }), HOME: tempDir };
+			mockShellConfig(bashPath, env);
+			const snapshotPath = await shellSnapshot.getOrCreateSnapshot(bashPath, env);
 			const snapshot = fs.readFileSync(snapshotPath!, "utf8");
 			expect(snapshot).toContain("pi_snapshot_large_function");
 			expect(snapshot).not.toContain("base64 -d");

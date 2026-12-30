@@ -6,7 +6,9 @@
  * records the attached client's terminal-type reply (`#{client_termtype}`)
  * and `TERM` (`#{client_termname}`), so asking it recovers the emulator.
  */
+import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
+import { terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import type { Env, MultiplexerId } from "./detect";
 
 /** Runs `tmux <args>` and returns stdout, or null on failure/timeout. */
@@ -138,4 +140,55 @@ export function setTmuxPaneApcTitles(on: boolean, env: Env, run: TmuxRunner = sp
 		? ["set-option", "-pu", "-t", pane, "allow-set-title"]
 		: ["set-option", "-p", "-t", pane, "allow-set-title", "off"];
 	run(args, env, OPTION_LOOKUP_TIMEOUT_MS);
+}
+
+/** Whether this process can ask tmux which clients watch its pane. */
+export function canQueryTmuxAttachment(env: Env): boolean {
+	return Boolean(env.TMUX && env.TMUX_PANE && Bun.which("tmux", { PATH: env.PATH ?? "" }));
+}
+
+const TMUX_ATTACHMENT_FORMAT = "#{session_attached}\t#{session_group_attached}\t#{pane_tty}";
+
+/** Only an owned pane with parseable zero client counts establishes an empty audience. */
+export function parseTmuxAttachmentReport(report: string, ownsTty: (paneTty: string) => boolean): boolean | undefined {
+	const [attached, groupAttached, paneTty] = report.split("\t");
+	// GUI terminals launched from a pane inherit TMUX/TMUX_PANE without sharing its tty.
+	if (!paneTty?.trim() || !ownsTty(paneTty.trim())) return undefined;
+	// A client on a grouped sibling also watches this pane; both session counts matter.
+	const counts = [attached, groupAttached]
+		.map(field => Number.parseInt(field ?? "", 10))
+		.filter(count => !Number.isNaN(count));
+	return counts.length === 0 ? undefined : counts.some(count => count > 0);
+}
+
+function paneIsOwnTerminal(paneTty: string): boolean {
+	try {
+		// Stdout may be a log; compare against the private terminal descriptor the driver renders through.
+		return fs.statSync(paneTty).rdev === fs.fstatSync(terminalOutputFd() ?? 1).rdev;
+	} catch {
+		return false;
+	}
+}
+
+/** Ask asynchronously: a slow tmux round trip must not block a frame or keep the process alive. */
+export async function tmuxSessionHasAttachedClients(env: Env): Promise<boolean | undefined> {
+	const pane = env.TMUX_PANE;
+	if (!pane) return undefined;
+	const tmux = Bun.which("tmux", { PATH: env.PATH ?? "" });
+	if (!tmux) return undefined;
+	try {
+		const child = Bun.spawn([tmux, "display-message", "-p", "-t", pane, TMUX_ATTACHMENT_FORMAT], {
+			env: { ...env },
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: CLIENT_LOOKUP_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+		});
+		child.unref();
+		const [text] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (child.exitCode !== 0) return undefined;
+		return parseTmuxAttachmentReport(text.trimEnd(), paneIsOwnTerminal);
+	} catch {
+		return undefined;
+	}
 }

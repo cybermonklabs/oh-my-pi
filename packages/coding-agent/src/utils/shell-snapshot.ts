@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { quotePosixArgument } from "./shell-quote";
 import fnEnvHelper from "./shell-snapshot-fn-env.sh" with { type: "text" };
 
@@ -295,7 +296,11 @@ async function createSnapshot(
 				spawnEnv[key] = value;
 			}
 		}
-		const child = Bun.spawn([shell, "-c", script], {
+		// The script sets the shell's own OOM adjustment before sourcing the user's rc files. The shell keeps this
+		// process's nice value, the one exception among tool processes: this process waits on it at startup and drops
+		// the snapshot past `timeoutMs`. On one CPU beside a busy loop, an rc file with 50 ms of work took 192-260 ms
+		// at this process's value, and more than the 2 s deadline at nice 19.
+		const child = Bun.spawn([shell, "-c", toolShellScript(script)], {
 			cwd: getSafeProjectCwd(),
 			env: spawnEnv,
 			stdin: "ignore",

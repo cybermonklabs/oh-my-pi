@@ -276,6 +276,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		expect(JSON.stringify(live.messages)).not.toContain(kimiPlan);
 		expectPrefix(compaction, live);
 		expect(JSON.stringify(compaction.messages)).not.toContain(kimiPlan);
+<<<<<<< HEAD
 	});
 
 	it("summarizes no kept tool calls when a context hook appends a message to every request", async () => {
@@ -323,5 +324,9 @@ describe("AgentSession Anthropic native compaction", () => {
 		expect(summarized).toContain("question 2");
 		expect(summarized).not.toContain("toolu_batch");
 		expect(summarized).not.toContain("No result provided");
+||||||| 571236a1085b
+		expect(JSON.stringify(compaction.messages)).not.toContain("kimi private plan");
+=======
+>>>>>>> 899836acd5f0
 	});
 });

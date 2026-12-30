@@ -26,6 +26,7 @@ import {
 	shakeRegionKey,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
+import { resolveBoundaryIndex } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import { logger } from "@oh-my-pi/pi-utils";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
@@ -542,13 +543,7 @@ export async function planSpotlightCompaction(
 		...config,
 		targetTokens: config.targetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
 	};
-	const boundaryIndex =
-		effectiveConfig.keepBoundaryId === undefined
-			? 0
-			: Math.max(
-					0,
-					entries.findIndex(entry => entry.id === effectiveConfig.keepBoundaryId),
-				);
+	const boundaryIndex = resolveBoundaryIndex(entries, effectiveConfig.keepBoundaryId);
 	const candidates = collectAllShakeRegions(entries, tokenizer, effectiveConfig);
 	const filtered = options.toolResultsOnly ? candidates.filter(region => region.kind === "toolResult") : candidates;
 	const ranking = await rankShakeRegionsWithSpotlight(entries, filtered, {

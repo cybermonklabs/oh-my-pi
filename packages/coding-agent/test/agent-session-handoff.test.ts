@@ -1,9 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -33,7 +35,12 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+<<<<<<< HEAD
 import { fileToolSession } from "./helpers/Ucodingagen24";
+||||||| 571236a1085b
+=======
+import { rejectionMessage, rejectionOf } from "./helpers/rejection";
+>>>>>>> 0937feb22ad2
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
@@ -241,6 +248,57 @@ describe("AgentSession handoff", () => {
 		vi.restoreAllMocks();
 	});
 
+	it("routes a real handoff request to the live conversation at an Anthropic gateway", async () => {
+		const requests: Array<{ headers: Headers; userId: string }> = [];
+		const gateway = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body = (await request.json()) as { metadata: { user_id: string } };
+				requests.push({ headers: request.headers, userId: body.metadata.user_id });
+				const text = requests.length === 1 ? "Ready" : HANDOFF_TEXT;
+				const frames = [
+					{
+						type: "message_start",
+						message: { id: `msg_${requests.length}`, usage: { input_tokens: 16, output_tokens: 0 } },
+					},
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } },
+					{ type: "message_stop" },
+				];
+				return new Response(
+					frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		try {
+			const gatewayModel = { ...model, baseUrl: gateway.url.origin };
+			await rebuild({
+				agent: {
+					initialState: { model: gatewayModel },
+					streamFn: streamSimple,
+					getApiKey: () => "test-key",
+				},
+				config: { sideStreamFn: streamSimple },
+			});
+			await session.prompt("Keep this conversation for the handoff.");
+			await session.compact(undefined, { mode: "handoff" });
+
+			expect(requests).toHaveLength(2);
+			const parent = requests[0].headers.get("x-claude-code-session-id");
+			expect(parent).toBe(session.sessionId);
+			expect(requests[1].headers.get("x-claude-code-session-id")).toBe(parent);
+			expect(JSON.parse(requests[1].userId).session_id).toBe(parent);
+		} finally {
+			await gateway.stop(true);
+		}
+	});
+
 	it.each([
 		["a Goal-first document", HANDOFF_TEXT],
 		["a Goal section after a title line", `# Handoff\n\n${HANDOFF_TEXT}`],
@@ -263,6 +321,7 @@ describe("AgentSession handoff", () => {
 		expect(countEvents("auto_compaction_end")).toBe(0);
 	});
 
+<<<<<<< HEAD
 	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {
 		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "sloppy" }));
 		session.agent.setTools([new ReadTool(tools), new EditTool(tools, "sloppy")]);
@@ -314,6 +373,84 @@ describe("AgentSession handoff", () => {
 			readFiles: [],
 			modifiedFiles: ["new.txt", "obsolete.txt", "old.txt"],
 		});
+||||||| 571236a1085b
+=======
+	it("runs an idle prompt's turn while background handoff generates, then commits it without losing that turn", async () => {
+		const { started, document } = pendingHandoff();
+		const mock = useMock([{ content: ["answer during handoff"] }]);
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		expect(session.isBackgroundCompacting).toBe(true);
+		await started;
+		// The prompt does not wait for the summary: its turn runs to its end while the handoff is still pending.
+		await session.prompt("next task");
+		expect(mock.calls).toHaveLength(1);
+		expect(session.isBackgroundCompacting).toBe(true);
+		expect(hasCompaction()).toBe(false);
+
+		document.resolve("## Goal\nContinue from handoff");
+		await handoff;
+		await drainMaintenance();
+
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+		const occurrences = (messages: readonly AgentMessage[], role: AgentMessage["role"], text: string) =>
+			messages.filter(message => message.role === role && JSON.stringify(message).includes(text)).length;
+		const stored = sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const rebuilt = sessionManager.buildSessionContext().messages;
+		for (const messages of [stored, rebuilt, session.agent.state.messages]) {
+			expect(occurrences(messages, "user", "next task")).toBe(1);
+			expect(occurrences(messages, "assistant", "answer during handoff")).toBe(1);
+		}
+		expect(rebuilt.some(message => message.role === "compactionSummary")).toBe(true);
+		expect(session.agent.state.messages.some(message => message.role === "compactionSummary")).toBe(true);
+	});
+
+	it("releases a waiting prompt when background handoff fails", async () => {
+		const { started, document } = pendingHandoff();
+		const mock = useMock([{ content: ["resumed answer"] }]);
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		await started;
+		const prompt = session.prompt("continue after failure");
+		document.reject(new Error("summary request failed"));
+		await expect(handoff).rejects.toThrow("summary request failed");
+		await prompt;
+		expect(session.isBackgroundCompacting).toBe(false);
+		expect(hasCompaction()).toBe(false);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("takes the compaction slot in the same tick as a handoff call, before its first await settles", async () => {
+		// An RPC client or an extension can call again right after it calls a handoff, before the handoff's first
+		// await settles: a second handoff or a /compact then meets the handoff instead of running beside it.
+		const finish = Promise.withResolvers<string>();
+		const mock = useMock([{ content: ["answer during handoff"] }]);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockReturnValue(finish.promise);
+
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		const secondHandoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		const compact = rejectionMessage(session.compact());
+		expect(session.isBackgroundCompacting).toBe(true);
+		await session.prompt("next task");
+		expect(mock.calls).toHaveLength(1);
+
+		finish.resolve("## Goal\nContinue from handoff");
+		await handoff;
+		expect(await secondHandoff).toBe("Compaction already in progress");
+		expect(await compact).toBe("Compaction already in progress");
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+	});
+
+	it("cancels a handoff that runs in the background when the maintenance is cancelled", async () => {
+		// The TUI's Esc cancels active context maintenance (`abortCompaction`).
+		const { started } = pendingHandoff();
+
+		const handoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		await started;
+		session.abortCompaction();
+
+		expect(await handoff).toBe("Compaction cancelled");
+		expect(session.isBackgroundCompacting).toBe(false);
+		expect(hasCompaction()).toBe(false);
+>>>>>>> 0937feb22ad2
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
@@ -542,6 +679,7 @@ describe("AgentSession handoff", () => {
 		}
 
 		it("stay aligned with provider-anchored usage", async () => {
+			const seedOutput = 10;
 			const mock = await rebuildOpenAI([{ content: ["ok"], stopReason: "stop", usage: usage(1_005, 20) }], {
 				seed: openai => [
 					userMessage("seed"),
@@ -561,16 +699,19 @@ describe("AgentSession handoff", () => {
 							},
 							{ type: "text", text: "done" },
 						],
-						{ usage: usage(1_000, 10) },
+						{ usage: usage(1_000, seedOutput) },
 					),
 				],
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
+			// The provider's prompt, and the answer at the output it reported for it: the
+			// opaque reasoning payload is not charged at its byte size.
+			const anchoredTokens = 1_000 + seedOutput;
 			expect(session.getContextUsage({ contextWindow: 10_000 })).toMatchObject({
-				tokens: 1_000,
+				tokens: anchoredTokens,
 				contextWindow: 10_000,
-				percent: 10,
+				percent: (anchoredTokens / 10_000) * 100,
 			});
 			await session.prompt("small pending prompt");
 
@@ -583,16 +724,18 @@ describe("AgentSession handoff", () => {
 			// ~20k tokens of compressible text (what a before_provider_request hook like Headroom
 			// shrinks), but the provider billed only ~1k prompt tokens — compaction MUST still fire.
 			const bulkText = "alpha beta gamma delta epsilon ".repeat(3_000);
+			const seedOutput = 10;
 			await rebuildOpenAI([{ content: ["ok"], stopReason: "stop" }], {
 				seed: openai => [
 					userMessage("seed"),
-					assistantMessage(openai, [{ type: "text", text: bulkText }], { usage: usage(1_000, 10) }),
+					assistantMessage(openai, [{ type: "text", text: bulkText }], { usage: usage(1_000, seedOutput) }),
 				],
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
-			// Display keeps the provider-anchored usage; only the compaction decision takes the floor.
-			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000);
+			// Display keeps the provider-anchored usage, the answer counted at the output the provider
+			// reported for it; only the compaction decision takes the floor.
+			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000 + seedOutput);
 			await session.prompt("small pending prompt");
 
 			expect(compactSpy).toHaveBeenCalled();
@@ -710,7 +853,13 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
+<<<<<<< HEAD
 	it("generates the handoff over the live prompt prefix, cache-routed to the main conversation", async () => {
+||||||| 571236a1085b
+	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
+=======
+	it("generates the handoff from the live system prompt with the agent's prompt-cache key", async () => {
+>>>>>>> 0937feb22ad2
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
@@ -726,7 +875,13 @@ describe("AgentSession handoff", () => {
 		await session.compact(undefined, { mode: "handoff" });
 
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
+<<<<<<< HEAD
 		expect(context.systemPrompt).toEqual(["Live prompt"]);
+||||||| 571236a1085b
+		expect(context.systemPrompt).toEqual(["Test"]);
+=======
+		expect(context.systemPrompt).toEqual(["Hook override"]);
+>>>>>>> 0937feb22ad2
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
 		// Side-request lineage stays unique so append-only provider state never mixes,
 		// while cache affinity follows the main conversation.
@@ -867,6 +1022,32 @@ describe("AgentSession handoff", () => {
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(hasCompaction()).toBe(false);
 		expect(session.isBackgroundCompacting).toBe(false);
+	});
+
+	// A client that reads the failure (ACP mode's `retryable`) learns from the flag that it can ask again.
+	it.each(["   \n  ", "Here are the exact texts."])(
+		"marks a handoff without a document (%j) as transient",
+		async outcome => {
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(outcome);
+			const error = await rejectionOf(session.compact(undefined, { mode: "handoff" }));
+			expect(AIError.is(AIError.classify(error), AIError.Flag.Transient)).toBe(true);
+		},
+	);
+
+	it("marks a handoff that meets a changing conversation or another compaction as transient", async () => {
+		const handoff = async () => {
+			const error = await rejectionOf(session.compact(undefined, { mode: "handoff" }));
+			return [error instanceof Error && error.message, AIError.is(AIError.classify(error), AIError.Flag.Transient)];
+		};
+		const { started, document } = pendingHandoff();
+		const first = session.compact(undefined, { mode: "handoff" });
+		await started;
+		expect(await handoff()).toEqual(["Compaction already in progress", true]);
+		document.resolve("## Goal\nContinue from handoff");
+		await first;
+		Object.defineProperty(session, "isSessionTransitioning", { configurable: true, value: true });
+		expect(await handoff()).toEqual(["Conversation is changing; cannot compact", true]);
+		Reflect.deleteProperty(session, "isSessionTransitioning");
 	});
 
 	it("falls through to soft after an oversized cross-provider handoff without sending it", async () => {

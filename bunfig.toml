@@ -13,8 +13,11 @@ saveTextLockfile = true
 ".lark" = "text"
 
 [test]
-# Keep the shell's PI_CONFIG_FILES overlays out of test processes (packages/coding-agent/test/preload.ts).
-preload = ["./packages/coding-agent/test/preload.ts"]
+# Scrubs ambient configuration (PI_CONFIG_FILES overlays among it) before any test imports product
+# modules, and marks every child a test spawns as a test child; see scripts/test-preload.ts. Bun reads
+# only the bunfig.toml of the directory `bun test` starts in, so each test root names it.
+preload = ["./scripts/test-preload.ts"]
+
 # bun test does NOT honor .gitignore; prune build outputs and scratch
 # dirs so a root-level `bun test` doesn't walk into them.
 #

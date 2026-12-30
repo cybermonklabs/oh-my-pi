@@ -3,9 +3,8 @@
  * registered agent sessions.
  */
 
-import type { Dirent } from "node:fs";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
+<<<<<<< HEAD
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
@@ -13,10 +12,29 @@ import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
+||||||| 571236a1085b
+import { isEnoent } from "@oh-my-pi/pi-utils";
+import { AgentRegistry } from "../registry/agent-registry";
+=======
+import { AgentRegistry } from "../registry/agent-registry";
+import {
+	artifactsTreeScope,
+	artifactsTreeStems,
+	defaultSessionStorage,
+	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+} from "../session/session-storage";
+>>>>>>> 0937feb22ad2
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
+
+interface SessionFilesScanOptions {
+	onlyPreferred?: boolean;
+	storage?: SessionStorage;
+	directorySnapshot?: TranscriptDirectorySnapshot;
+}
 
 export function registerArtifactsDir(dir: string): () => void {
 	extraArtifactsDirs.add(dir);
@@ -48,14 +66,22 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * registered at all). Absent a preferred dir, the pre-existing process-global
  * ordering is preserved unchanged.
  */
+<<<<<<< HEAD
 export function artifactsDirsFromRegistry(options?: {
 	preferredDir?: string;
 	diskTranscriptsOnly?: boolean;
 }): string[] {
 	const dirs: string[] = [];
+||||||| 571236a1085b
+export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
+	const dirs: string[] = [];
+=======
+export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
+	// A set keeps first-insertion order and dedupes each dir in constant time.
+	const dirs = new Set<string>();
+>>>>>>> 0937feb22ad2
 	const addDir = (dir: string | null | undefined) => {
-		if (!dir) return;
-		if (!dirs.includes(dir)) dirs.push(dir);
+		if (dir) dirs.add(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
@@ -64,7 +90,21 @@ export function artifactsDirsFromRegistry(options?: {
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
 	for (const dir of extraArtifactsDirs) addDir(dir);
-	return dirs;
+	return [...dirs];
+}
+
+/**
+ * The {@link artifactsTreeStems} of `dirs`, without each one that another of them holds: a subagent's artifacts
+ * directory lies inside its parent's, and a SQL store runs one statement for each range it is given.
+ */
+function outermostStems(dirs: readonly string[]): string[] {
+	const stems = new Set(dirs.flatMap(dir => artifactsTreeStems(dir)));
+	return [...stems].filter(stem => {
+		for (let end = stem.lastIndexOf(path.sep); end > 0; end = stem.lastIndexOf(path.sep, end - 1)) {
+			if (stems.has(stem.slice(0, end))) return false;
+		}
+		return true;
+	});
 }
 
 /**
@@ -78,55 +118,66 @@ export function artifactsDirsFromRegistry(options?: {
  * `<artifactsDir>/<AgentId>.jsonl`, and its own children nest one level deeper
  * under `<artifactsDir>/<AgentId>/<AgentId>.<ChildId>.jsonl`. Advisor
  * transcripts (`__advisor*.jsonl`) are observability-only and excluded;
- * EPERM-rewrite backups (`.bak`) are skipped. When the same id appears in
- * multiple dirs, the first hit wins (registry dirs are scanned first; a
- * `preferredDir` from the caller root is scanned before them). Directory
- * listings are prefetched in parallel; the walk itself stays a sequential
- * depth-first pass so first-hit order is unaffected.
- * `preserveDuplicates` retains every candidate path per id for ambiguity checks.
+ * EPERM-rewrite backups (`.bak`) are skipped. The walk goes through the
+ * session storage (`options.storage`, else the configured one), which is where
+ * the transcripts are: under a key-indexed backend (`session.storage: sql`) a
+ * resumed session's subagent transcripts are rows, and a directory walk of
+ * the artifacts tree finds nothing. When the same id appears in multiple dirs,
+ * the first hit wins (registry dirs are scanned first; a `preferredDir` from
+ * the caller root is scanned before them), and within one directory a
+ * transcript beats a nested same-id copy. `preserveDuplicates` retains every
+ * candidate path per id for ambiguity checks. `onlyPreferred` limits discovery
+ * to the supplied directory and its descendants, excluding registered roots.
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true },
+	options: SessionFilesScanOptions & { preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
+<<<<<<< HEAD
 	const dirs = artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
+||||||| 571236a1085b
+	const dirs = artifactsDirsFromRegistry();
+=======
+	const storage = options?.storage ?? defaultSessionStorage();
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
+>>>>>>> 0937feb22ad2
 	if (preferredDir) dirs.unshift(preferredDir);
-	const listings = new Map<string, Promise<Dirent[] | null>>();
-	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
-		let listing = listings.get(dir);
-		if (listing) return listing;
-		listing = readDirEntries(dir);
-		listings.set(dir, listing);
-		// Fan out to subdirectories as soon as this listing lands. Rejections
-		// are surfaced (in walk order) by the awaiting scan below.
-		listing.then(
-			entries => {
-				if (!entries || depth >= MAX_SCAN_DEPTH) return;
-				for (const entry of entries) {
-					if (entry.isDirectory()) list(path.join(dir, entry.name), depth + 1);
-				}
-			},
-			() => {},
-		);
-		return listing;
-	};
-	for (const dir of dirs) list(dir, 0);
+	if (storage.refresh || storage.load) {
+		const scope = artifactsTreeScope(...outermostStems(dirs));
+		await storage.refresh?.(scope);
+		// A custom store can implement `load` without `refresh`, and its listings refuse a directory it has not loaded.
+		await storage.load?.(scope);
+	}
+	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
 	const seenDirs = new Set<string>();
+<<<<<<< HEAD
 	const recordFile = (dir: string, entry: Dirent): void => {
 		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
 		if (entry.name === CHANGE_JOURNAL_FILE || entry.name.startsWith("__advisor")) return;
 		const id = entry.name.slice(0, -".jsonl".length);
 		const file = path.join(dir, entry.name);
+||||||| 571236a1085b
+	const recordFile = (dir: string, entry: Dirent): void => {
+		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
+		if (entry.name.startsWith("__advisor")) return;
+		const id = entry.name.slice(0, -".jsonl".length);
+		const file = path.join(dir, entry.name);
+=======
+	const recordFile = (file: string): void => {
+		const name = path.basename(file);
+		if (!name.endsWith(".jsonl") || name.startsWith("__advisor")) return;
+		const id = name.slice(0, -".jsonl".length);
+>>>>>>> 0937feb22ad2
 		if (options?.preserveDuplicates) {
 			const files = found as Map<string, string[]>;
 			const candidates = files.get(id);
@@ -137,19 +188,14 @@ export async function sessionFilesFromDisk(
 			if (!files.has(id)) files.set(id, file);
 		}
 	};
-	const scan = async (dir: string, depth: number): Promise<void> => {
+	const scan = (dir: string, depth: number): void => {
 		if (depth > MAX_SCAN_DEPTH || seenDirs.has(dir)) return;
 		seenDirs.add(dir);
-		const entries = await list(dir, depth);
-		if (!entries) return;
-		for (const entry of entries) {
-			if (entry.isDirectory()) {
-				await scan(path.join(dir, entry.name), depth + 1);
-				continue;
-			}
-			recordFile(dir, entry);
-		}
+		snapshot?.observe(dir);
+		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
+		for (const name of storage.listDirsSync(dir, snapshot)) scan(path.join(dir, name), depth + 1);
 	};
+<<<<<<< HEAD
 	for (const dir of dirs) await scan(dir, 0);
 	return found;
 }
@@ -196,19 +242,68 @@ async function readDirEntries(dir: string): Promise<Dirent[] | null> {
 	} catch (err) {
 		if (isEnoent(err) || (err as NodeJS.ErrnoException).code === "ENOTDIR") return null;
 		throw err;
+||||||| 571236a1085b
+	for (const dir of dirs) await scan(dir, 0);
+	return found;
+}
+
+/** Directory entries of `dir`, or null when it is missing or not a directory. */
+async function readDirEntries(dir: string): Promise<Dirent[] | null> {
+	try {
+		return await fs.readdir(dir, { withFileTypes: true });
+	} catch (err) {
+		if (isEnoent(err) || (err as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+		throw err;
+=======
+	for (const dir of dirs) {
+		// Most registered agents are leaves whose artifacts dir never got a
+		// child: a store that knows a listing of one names nothing is spared
+		// listing it, and the dir counts as walked, as a listing would leave it.
+		if (!seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
+			seenDirs.add(dir);
+			continue;
+		}
+		scan(dir, 0);
+>>>>>>> 0937feb22ad2
 	}
+	return found;
 }
 
 /**
  * Availability half of the `history://` resolution semantics: true when a
  * transcript for `agentId` can be served from a registered ref's live session
+<<<<<<< HEAD
  * or a retained transcript in the caller's backend. Hint surfaces use this
  * so they only advertise `history://<agentId>` links that can actually resolve.
  * A retained key is checked in its own backend, and probing never throws.
+||||||| 571236a1085b
+ * or retained session file, or from an on-disk `.jsonl` under a known
+ * artifacts dir. Hint surfaces use this so they only advertise
+ * `history://<agentId>` links that `HistoryProtocolHandler` can actually
+ * resolve. A retained sessionFile path is verified on disk before it counts,
+ * and probing never throws: a stale path or unreadable artifacts subtree
+ * reads as unavailable instead of disturbing the caller's delivery path.
+=======
+ * or retained session file, or from a stored `.jsonl` under a known artifacts
+ * dir. Hint surfaces use this so they only advertise `history://<agentId>`
+ * links that `HistoryProtocolHandler` can actually resolve. `storage` is the
+ * caller's session tree storage, the one `history://` reads for the same
+ * caller ({@link ResolveContext.storage}); omitted, the default session
+ * storage. A retained sessionFile path is verified against that storage
+ * before it counts, and probing never throws: a stale path or unreadable
+ * artifacts subtree reads as unavailable instead of disturbing the caller's
+ * delivery path.
+>>>>>>> 0937feb22ad2
  */
 export async function hasResolvableTranscript(
 	agentId: string,
+<<<<<<< HEAD
 	context?: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "agentRegistry">,
+||||||| 571236a1085b
+export async function hasResolvableTranscript(agentId: string): Promise<boolean> {
+=======
+	storage: SessionStorage = defaultSessionStorage(),
+>>>>>>> 0937feb22ad2
 ): Promise<boolean> {
 	try {
 		const storage = callerTranscriptStorage(context);
@@ -225,25 +320,24 @@ export async function hasResolvableTranscript(
 		if (ref?.session) return true;
 		// A running worker resolves to a "no transcript yet" note, not an error.
 		if (ref?.status === "running") return true;
+<<<<<<< HEAD
 		if (ref?.sessionFile && (await (storage?.exists(ref.sessionFile) ?? isReadableFile(ref.sessionFile))))
 			return true;
 		const files = await transcriptFiles(root, storage);
+||||||| 571236a1085b
+		if (ref?.sessionFile && (await isReadableFile(ref.sessionFile))) return true;
+		const files = await sessionFilesFromDisk();
+=======
+		// Asked asynchronously: a key-indexed store reads a path it has not loaded by its key.
+		if (ref?.sessionFile && (await storage.exists(ref.sessionFile))) return true;
+		const files = await sessionFilesFromDisk(undefined, { storage });
+>>>>>>> 0937feb22ad2
 		for (const id of files.keys()) {
 			if (id.toLowerCase() === lower) return true;
 		}
 	} catch {
-		// Availability probing is advisory; any filesystem failure means the
+		// Availability probing is advisory; any storage failure means the
 		// transcript cannot be promised, never that delivery should fail.
 	}
 	return false;
-}
-
-/** True when `file` exists and is a regular file; never throws. */
-async function isReadableFile(file: string): Promise<boolean> {
-	try {
-		const stat = await fs.stat(file);
-		return stat.isFile();
-	} catch {
-		return false;
-	}
 }

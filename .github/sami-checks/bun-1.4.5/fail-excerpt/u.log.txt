@@ -1,0 +1,19 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | test("fails, skipping nothing", () => {
+3 | 	expect(1).toBe(2);
+               ^
+error: expect(received).toBe(expected)
+
+Expected: 2
+Received: 1
+
+      at <anonymous> (/mnt/scratch/sami/session-tmp/gva13.axyfh4/fix/f5c/case.test.ts:3:12)
+(fail) fails, skipping nothing [0.21ms]
+
+ 0 pass
+ 1 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [15.00ms]

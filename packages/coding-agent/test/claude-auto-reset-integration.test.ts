@@ -28,6 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { servedByCredential } from "./helpers/served-by-credential";
 
 const ACCOUNT_ID = "claude-account";
 const EMAIL = "claude@example.com";
@@ -120,6 +121,9 @@ interface SessionOptions {
 	blocked?: boolean;
 	withExtensionRunner?: boolean;
 	transientFailures?: number;
+	/** Leading requests that fail with the usage limit, each tagged with the stored row that served it. */
+	failuresServedBy?: number[];
+	maxRetries?: number;
 	listFailures?: number;
 	maxDelayMs?: number;
 	quota?: { restored: boolean };
@@ -198,6 +202,11 @@ describe("Claude saved-reset trigger integration", () => {
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (requestedModel, context, streamOptions) => {
 				calls++;
+				const servedBy = options.failuresServedBy?.[calls - 1];
+				if (servedBy !== undefined) {
+					mock.push({ throw: CLAUDE_USAGE_LIMIT_ERROR });
+					return servedByCredential(mock.stream(requestedModel, context, streamOptions), servedBy);
+				}
 				const transientFailures = options.transientFailures ?? 0;
 				if (calls <= transientFailures) mock.push({ throw: "503 Service unavailable" });
 				else if (blocked && (calls === transientFailures + 1 || !quota.restored)) {
@@ -210,7 +219,7 @@ describe("Claude saved-reset trigger integration", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxDelayMs": options.maxDelayMs ?? 100,
-			"retry.maxRetries": 1,
+			"retry.maxRetries": options.maxRetries ?? 1,
 			"codexResets.autoRedeem": "no",
 			"claudeResets.autoRedeem": options.autoRedeem ?? "yes",
 			"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
@@ -390,6 +399,7 @@ describe("Claude saved-reset trigger integration", () => {
 		);
 	});
 
+<<<<<<< HEAD
 	it("tells the user why it held the account's wider reset while it restores another account", async () => {
 		const farExpiry = new Date(Date.now() + 20 * 24 * HOUR).toISOString();
 		/** Blocked by the 5h window only; the weekly window has room. */
@@ -447,6 +457,32 @@ describe("Claude saved-reset trigger integration", () => {
 		expect(notices.mock.calls.some(([, message]) => message.includes(`anthropic/${CREDENTIAL_ID}:wide-reset`))).toBe(
 			true,
 		);
+||||||| 571236a1085b
+=======
+	it("trusts a later credential switch after a saved reset restores the failing account", async () => {
+		// The row hits the limit with no free sibling and a saved reset restores it.
+		// When the row hits the limit again and the rotation check now finds a free
+		// sibling, that switch is genuine, not a repeat of the restored row.
+		const { session, targets, run } = buildSession({
+			report: claudeReport(1),
+			status: claudeStatus(true),
+			failuresServedBy: [CREDENTIAL_ID, CREDENTIAL_ID],
+			maxRetries: 3,
+		});
+		vi.spyOn(authStorage.limits, "markReached")
+			.mockResolvedValueOnce({ switched: false })
+			.mockResolvedValue({ switched: true });
+		mockSchedulerWaitWithClock();
+		const retryOutcomes: boolean[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") retryOutcomes.push(event.success);
+		});
+
+		await run("trigger a Claude usage limit twice");
+
+		expect(targets.map(target => target.credentialId)).toEqual([CREDENTIAL_ID]);
+		expect(retryOutcomes).toEqual([true]);
+>>>>>>> 899836acd5f0
 	});
 
 	it.each([

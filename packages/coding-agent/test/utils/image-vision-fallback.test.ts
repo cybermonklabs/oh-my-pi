@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import * as nodeFs from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { agentPauseGate, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Api, Context, completeSimple, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
@@ -10,8 +14,9 @@ import {
 	type DescribeAttachedImagesDeps,
 	describeAttachedImagesForTextModel,
 	ImageDescriptions,
+	type StagedImageDescriptionFiles,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
 // 1x1 transparent PNG, and a second, distinct 1x1 red PNG.
@@ -23,6 +28,8 @@ const TINY = image(TINY_PNG_BASE64);
 /** Distinct (undecodable) images labelled by index. */
 const images = (count: number, label = "image") =>
 	Array.from({ length: count }, (_, index) => image(Buffer.from(`${label} ${index}`).toString("base64")));
+const RED_1X1_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const visionModel: Model<"openai-responses"> = buildModel({
 	id: "gpt-4o",
@@ -84,11 +91,18 @@ beforeEach(() => {
 	artifacts = TempDir.createSync("vision-fallback-");
 });
 afterEach(async () => {
+	// The gate is process-global: a failed assertion inside a pause would strand every later test.
+	agentPauseGate.resume();
 	vi.restoreAllMocks();
 	await artifacts.remove();
 });
 
-function makeDeps(available: Model<Api>[], completeImpl: typeof completeSimple, settings = Settings.isolated()) {
+function makeDeps(
+	available: Model<Api>[],
+	completeImpl: typeof completeSimple,
+	settings = Settings.isolated(),
+	artifactsDir = artifacts.path(),
+) {
 	const deps: DescribeAttachedImagesDeps = {
 		activeModel: textModel,
 		modelRegistry: {
@@ -102,7 +116,7 @@ function makeDeps(available: Model<Api>[], completeImpl: typeof completeSimple, 
 			resolver: () => async () => "test-key",
 		} as unknown as DescribeAttachedImagesDeps["modelRegistry"],
 		settings,
-		localProtocolOptions: { getArtifactsDir: () => artifacts.path(), getSessionId: () => "test-session" },
+		localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" },
 		activeModelString: `${textModel.provider}/${textModel.id}`,
 		completeImpl,
 	};
@@ -116,6 +130,13 @@ async function savedImage(text: string): Promise<string> {
 	return Buffer.from(bytes).toString("base64");
 }
 
+/** A result in which every image is expected to have its block; any image without one fails the case. */
+function savedBlocks(blocks: readonly (TextContent | undefined)[]): TextContent[] {
+	const saved = blocks.filter((block): block is TextContent => block !== undefined);
+	expect(saved).toHaveLength(blocks.length);
+	return saved;
+}
+
 describe("describeAttachedImagesForTextModel", () => {
 	it("saves the image under local:// and injects a vision description block", async () => {
 		const stub = makeCompleteStub("A man holding a red balloon.");
@@ -126,6 +147,51 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(block!.text).toMatch(/^<image path="local:\/\/[^"]+\.png">\nA man holding a red balloon\.\n<\/image>$/);
 		expect(stub.calls).toHaveLength(1);
 		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
+	});
+
+	it("does not save or describe withdrawn images after a held credential lookup", async () => {
+		const stub = makeCompleteStub("A retained image.");
+		const deps = makeDeps([textModel, visionModel], stub.fn);
+		const retainedImage = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" } as const;
+		const retained = await describeAttachedImagesForTextModel([retainedImage], deps);
+		expect(retained[0]?.text).toContain("A retained image.");
+		const localDir = artifacts.join("local");
+		// The accepted image is the file its block names; its saved description sits beside it.
+		const retainedName = retained[0]!.text.match(/path="local:\/\/([^"]+)"/)![1]!;
+		const retainedDescription = `${retainedName}.description.md`;
+		const retainedFiles = (await fs.readdir(localDir)).sort();
+		expect(retainedFiles).toEqual([retainedName, retainedDescription].sort());
+		expect((await fs.readFile(path.join(localDir, retainedName))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readFile(path.join(localDir, retainedDescription), "utf8")).toBe("A retained image.");
+		expect(stub.calls).toHaveLength(1);
+
+		const checkingCredentials = Promise.withResolvers<void>();
+		const credentials = Promise.withResolvers<string>();
+		deps.modelRegistry.getApiKey = () => {
+			checkingCredentials.resolve();
+			return credentials.promise;
+		};
+		const controller = new AbortController();
+		const pending = describeAttachedImagesForTextModel(
+			[retainedImage, { ...retainedImage, data: RED_1X1_PNG_BASE64 }],
+			deps,
+			controller.signal,
+		);
+		await Promise.race([
+			checkingCredentials.promise,
+			pending.then(() => {
+				throw new Error("Image fallback finished without requesting vision credentials");
+			}),
+		]);
+		controller.abort();
+		credentials.resolve("test-key");
+		const blocks = await pending;
+
+		expect((await fs.readdir(localDir)).sort()).toEqual(retainedFiles);
+		expect((await fs.readFile(path.join(localDir, retainedName))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readFile(path.join(localDir, retainedDescription), "utf8")).toBe("A retained image.");
+		expect(stub.calls).toHaveLength(1);
+		expect(blocks).toEqual([]);
 	});
 
 	it("counts each description against the session's cost cap and describes nothing at it", async () => {
@@ -227,6 +293,126 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await savedImage(blocks[0]!.text)).toBe(TINY_PNG_BASE64);
 	});
 
+	it.each(["complete", "wrong bytes", "directory"])("publishes only usable attachment files (%s)", async collision => {
+		const testDir = artifacts.path();
+		const stub = makeCompleteStub("should not be used");
+		const artifactsDir = path.join(testDir, "artifacts");
+		const deps = makeDeps([textModel], stub.fn, Settings.isolated(), artifactsDir);
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
+		};
+		// Span two read chunks so a matching prefix cannot hide a mismatched tail.
+		const bytes = Buffer.alloc(64 * 1024 + 1, 0x61);
+		const described = await describeAttachedImagesForTextModel(
+			[
+				{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+				{ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" },
+			],
+			deps,
+		);
+		const blocks = savedBlocks(described);
+		expect(stub.calls).toHaveLength(0);
+		expect(blocks).toHaveLength(2);
+		for (const block of blocks) expect(block.text).toContain("No vision-capable model");
+		const localDir = path.join(artifactsDir, "local");
+		const [existing, fresh] = blocks.map(block =>
+			path.join(localDir, block.text.match(/path="local:\/\/([^"]+)"/)![1]!),
+		);
+		expect(await Bun.file(existing!).exists()).toBe(false);
+		expect(await Bun.file(fresh!).exists()).toBe(false);
+		await fs.mkdir(localDir, { recursive: true });
+		const competingBytes = Buffer.from(bytes);
+		if (collision === "wrong bytes") competingBytes[competingBytes.length - 1] = 0;
+		if (collision === "directory") await fs.mkdir(existing!);
+		else await fs.writeFile(existing!, competingBytes);
+
+		if (!staged) throw new Error("No deferred image publication");
+		expect(staged.publish()).toEqual(collision === "complete" ? blocks : [blocks[1]]);
+
+		if (collision === "directory") expect((await fs.stat(existing!)).isDirectory()).toBe(true);
+		else expect(await fs.readFile(existing!)).toEqual(competingBytes);
+		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+		expect(await fs.readdir(testDir)).toEqual(["artifacts"]);
+	});
+
+	it("rolls back only new attachment links after a late collision", async () => {
+		const testDir = artifacts.path();
+		const stub = makeCompleteStub("should not be used");
+		const artifactsDir = path.join(testDir, "artifacts");
+		const deps = makeDeps([textModel], stub.fn, Settings.isolated(), artifactsDir);
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
+		};
+		const resized = await new Bun.Image(Buffer.from(TINY_PNG_BASE64, "base64"))
+			.resize(2, 2, { fit: "fill", filter: "nearest" })
+			.png()
+			.toBase64();
+		const described = await describeAttachedImagesForTextModel(
+			[TINY_PNG_BASE64, RED_1X1_PNG_BASE64, resized].map(data => ({ type: "image", data, mimeType: "image/png" })),
+			deps,
+		);
+		const blocks = savedBlocks(described);
+		if (!staged) throw new Error("No deferred image publication");
+		const localDir = path.join(artifactsDir, "local");
+		const [reused, fresh, blocked] = blocks.map(block =>
+			path.join(localDir, block.text.match(/path="local:\/\/([^"]+)"/)![1]!),
+		);
+		await fs.mkdir(localDir, { recursive: true });
+		const existingBytes = Buffer.from(TINY_PNG_BASE64, "base64");
+		await fs.writeFile(reused!, existingBytes);
+		const publication = staged.preparePublication();
+		expect(publication.replacements).toBeUndefined();
+		expect(await fs.readdir(localDir)).toEqual([path.basename(reused!)]);
+		await fs.mkdir(blocked!);
+		const rollback: Array<() => void> = [];
+		expect(publication.publish(rollback)).toEqual(blocks.slice(0, 2));
+		expect(rollback).toHaveLength(1);
+		for (const unlink of rollback) unlink();
+		expect(await Bun.file(fresh!).exists()).toBe(false);
+		expect(await fs.readFile(reused!)).toEqual(existingBytes);
+		expect((await fs.stat(blocked!)).isDirectory()).toBe(true);
+		await fs.rmdir(blocked!);
+		rollback.length = 0;
+		expect(publication.publish(rollback)).toBeUndefined();
+		expect(rollback).toHaveLength(1);
+		expect(await Bun.file(blocked!).exists()).toBe(false);
+		for (const unlink of rollback) unlink();
+
+		expect(staged.publish()).toEqual(blocks);
+		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+		expect((await fs.readFile(blocked!)).toString("base64")).toBe(resized);
+	});
+
+	it("removes closed staging without exposing any local attachment", async () => {
+		const testDir = artifacts.path();
+		const stub = makeCompleteStub("should not be used");
+		const deps = makeDeps([textModel], stub.fn, Settings.isolated(), path.join(testDir, "artifacts"));
+		const withdrawal = new AbortController();
+		deps.discardSignal = withdrawal.signal;
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
+		};
+		const blocks = await describeAttachedImagesForTextModel(
+			[{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+			deps,
+		);
+		expect(blocks).toHaveLength(1);
+		const [stage] = await fs.readdir(testDir);
+		expect(stage).toMatch(/^\.image-/);
+		const names = await fs.readdir(path.join(testDir, stage!));
+		expect(names).toHaveLength(1);
+		expect((await fs.readFile(path.join(testDir, stage!, names[0]!))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readdir(testDir)).toEqual([stage!]);
+
+		withdrawal.abort();
+		if (!staged) throw new Error("No deferred image publication");
+		expect(staged.publish()).toEqual([]);
+		expect(await fs.readdir(testDir)).toEqual([]);
+	});
+
 	it("falls back to a note when the vision model returns no text", async () => {
 		const stub = makeCompleteStub("   ");
 		const blocks = await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], stub.fn));
@@ -235,12 +421,174 @@ describe("describeAttachedImagesForTextModel", () => {
 	});
 
 	it("is content-addressed: identical images reuse one saved file path", async () => {
-		const blocks = await describeAttachedImagesForTextModel(
+		const described = await describeAttachedImagesForTextModel(
 			[TINY, TINY],
 			makeDeps([textModel, visionModel], makeCompleteStub("desc").fn),
 		);
+		const blocks = savedBlocks(described);
 		const paths = blocks.map(block => block.text.match(/path="(local:\/\/[^"]+)"/)![1]);
 		expect(paths[0]).toBe(paths[1]);
+	});
+
+	it("gives two identical images one description, whatever a second request would answer", async () => {
+		const answers = ["A red balloon.", "A balloon, red."];
+		const requested: string[] = [];
+		const complete = (async (...args: CompleteArgs) => {
+			const answer = answers[requested.length]!;
+			requested.push(answer);
+			return await makeCompleteStub(answer).fn(...args);
+		}) as typeof completeSimple;
+
+		const blocks = savedBlocks(
+			await describeAttachedImagesForTextModel(
+				[TINY, image(TINY_PNG_BASE64)],
+				makeDeps([textModel, visionModel], complete),
+			),
+		);
+
+		expect(blocks.map(block => block.text)).toEqual([blocks[0]!.text, blocks[0]!.text]);
+		expect(blocks[0]!.text).toContain("A red balloon.");
+		expect(requested).toEqual(["A red balloon."]);
+		const saved = await fs.readdir(artifacts.join("local"));
+		expect(saved.filter(name => name.endsWith(".description.md"))).toHaveLength(1);
+		expect(saved).toHaveLength(2);
+	});
+
+	it("saves nothing when another session takes over while the vision credential resolves", async () => {
+		const stub = makeCompleteStub("should not be used");
+		const deps = makeDeps([textModel, visionModel], stub.fn);
+		let session = { id: "first-session", artifactsDir: artifacts.join("first") };
+		deps.localProtocolOptions = { getArtifactsDir: () => session.artifactsDir, getSessionId: () => session.id };
+		deps.modelRegistry.getApiKey = async () => {
+			session = { id: "second-session", artifactsDir: artifacts.join("second") };
+			return "test-key";
+		};
+
+		const blocks = await describeAttachedImagesForTextModel([TINY], deps);
+
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0]).toBeUndefined();
+		expect(stub.calls).toHaveLength(0);
+		// Neither session's `local://` holds the image, and the private staging is gone.
+		expect(await fs.readdir(artifacts.path())).toEqual([]);
+	});
+
+	it("keeps a published image's description when its staging cannot be removed", async () => {
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const deps = makeDeps([textModel, visionModel], stub.fn);
+		const rmSync = nodeFs.rmSync.bind(nodeFs);
+		vi.spyOn(nodeFs, "rmSync").mockImplementation((target, options) => {
+			if (path.basename(String(target)).startsWith(".image-")) {
+				throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+			}
+			rmSync(target, options);
+		});
+		const warn = vi.spyOn(logger, "warn");
+
+		const [block] = await describeAttachedImagesForTextModel([TINY], deps);
+
+		expect(block?.text).toContain("A man holding a red balloon.");
+		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
+		expect(warn).toHaveBeenCalledWith("failed to remove staged image attachments", {
+			error: "EBUSY: resource busy or locked",
+		});
+	});
+
+	it("keeps each description at its image's position when an earlier image cannot be saved", async () => {
+		const deps = makeDeps([textModel, visionModel], makeCompleteStub("A described image.").fn);
+		const [first] = await describeAttachedImagesForTextModel([TINY], deps);
+		const blockedName = first!.text.match(/path="local:\/\/([^"]+)"/)![1]!;
+		const localDir = artifacts.join("local");
+		await fs.rm(localDir, { recursive: true });
+		// A directory under the first image's name refuses its link; the second image saves as usual.
+		await fs.mkdir(path.join(localDir, blockedName), { recursive: true });
+
+		const blocks = await describeAttachedImagesForTextModel([TINY, image(RED_PNG_BASE64)], deps);
+
+		// The ask tool attaches `blocks[i]` after the i-th image.
+		expect(blocks).toHaveLength(2);
+		expect(blocks[0]).toBeUndefined();
+		expect(await savedImage(blocks[1]!.text)).toBe(RED_PNG_BASE64);
+	});
+
+	it("holds the paid description at the gate when a pause lands while the api key resolves", async () => {
+		// The caller holds before this helper runs, so a `/pause` entered while
+		// the key resolves or the image is written must stop the vision call.
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const base = makeDeps([textModel, visionModel], stub.fn);
+		const deps: DescribeAttachedImagesDeps = {
+			...base,
+			modelRegistry: {
+				...base.modelRegistry,
+				getApiKey: async () => {
+					agentPauseGate.pause(); // the user pauses while this await runs
+					return "test-key";
+				},
+			} as DescribeAttachedImagesDeps["modelRegistry"],
+		};
+
+		const run = describeAttachedImagesForTextModel([TINY], deps);
+		// Real file I/O runs between the save and the call, so this waits on the saved file, then gives a
+		// call the gate should have stopped room to happen.
+		const deadline = Date.now() + 2_000;
+		while ((await fs.readdir(artifacts.join("local")).catch(() => [])).length === 0) {
+			if (Date.now() > deadline) throw new Error("the image was never saved");
+			await Bun.sleep(1);
+		}
+		await Bun.sleep(5);
+		expect(stub.calls).toHaveLength(0);
+
+		agentPauseGate.resume();
+		const blocks = await run;
+		expect(stub.calls).toHaveLength(1);
+		expect(blocks[0]!.text).toContain("red balloon");
+	});
+
+	it("holds a provider-made redispatch of the description at the gate", async () => {
+		// The retries `completeSimple` makes itself never re-enter this module,
+		// so the request carries a hook each of them goes through.
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], stub.fn));
+		const beforeDispatch = stub.calls[0]?.[2]?.beforeDispatch;
+		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		let released = false;
+		const held = Promise.resolve(beforeDispatch()).then(() => {
+			released = true;
+		});
+		// A macrotask turn: every continuation a released hold would run has run by then.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(released).toBe(false);
+
+		agentPauseGate.resume();
+		await held;
+		expect(released).toBe(true);
+	});
+
+	it("W10b: withdrawal closes the dispatch gate for a pending description retry", async () => {
+		const image = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" } as const;
+		const described = makeCompleteStub("a description from the first request");
+		const controller = new AbortController();
+		const received = await describeAttachedImagesForTextModel(
+			[image],
+			makeDeps([textModel, visionModel], described.fn),
+			controller.signal,
+		);
+		expect(received[0]?.text).toContain("a description from the first request");
+		const options = described.calls[0]?.[2] as { beforeDispatch?: () => void | Promise<void> } | undefined;
+		const beforeDispatch = options?.beforeDispatch;
+		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		const retry = beforeDispatch();
+		const cancelled = new DOMException("queued input withdrawn", "AbortError");
+		controller.abort(cancelled);
+		await expect(retry).rejects.toBe(cancelled);
+		agentPauseGate.resume();
+		await expect(beforeDispatch()).rejects.toBe(cancelled);
 	});
 });
 
@@ -533,5 +881,94 @@ describe("ImageDescriptions", () => {
 
 		expect(shown(await transform(imageContext(), textModel))).toContain("A red pixel.");
 		expect(stub.calls).toHaveLength(1);
+	});
+	it("keeps another queued owner's shared vision work and publishes only for the surviving input", async () => {
+		const stub = makeCompleteStub("A shared red pixel.");
+		const entered = Promise.withResolvers<AbortSignal | undefined>();
+		const release = Promise.withResolvers<void>();
+		const held = (async (...args: CompleteArgs) => {
+			entered.resolve(args[2]?.signal);
+			await release.promise;
+			return stub.fn(...args);
+		}) as typeof completeSimple;
+		const cache = new ImageDescriptions(() => makeDeps([textModel, visionModel], held));
+		const first: AgentMessage = { role: "user", content: [image(RED_PNG_BASE64)], timestamp: 1, tag: "withdrawn" };
+		const survivor: AgentMessage = { role: "user", content: [image(RED_PNG_BASE64)], timestamp: 2, tag: "survivor" };
+		cache.bindInput(first);
+		cache.bindInput(survivor);
+		const caller = new AbortController();
+		const withdrawn = cache.transform({ systemPrompt: [], messages: [first] }, textModel, caller.signal).then(
+			() => false,
+			() => true,
+		);
+		let surviving: Promise<Context> | undefined;
+		try {
+			const signal = await withTimeout(entered.promise, 2_000, "the shared vision request did not start");
+			surviving = cache.transform({ systemPrompt: [], messages: [survivor] }, textModel);
+			cache.discardInput(first);
+			caller.abort();
+			expect(await withdrawn).toBe(true);
+			expect(signal?.aborted).toBe(false);
+			expect(
+				await fs.readdir(artifacts.join("local")).catch(error => {
+					if (error.code !== "ENOENT") throw error;
+					return [];
+				}),
+			).toEqual([]);
+			release.resolve();
+			const described = await surviving;
+			expect(shown(described)).toContain("A shared red pixel.");
+			expect(stub.calls).toHaveLength(1);
+			const publication = cache.prepareInputSettlement([survivor]);
+			expect(publication).toBeDefined();
+			expect(publication?.replacements).toBeUndefined();
+			expect(publication?.publish()).toBeUndefined();
+			publication?.finish("accept");
+			const block = described.messages[0]?.content;
+			if (!Array.isArray(block) || block[0]?.type !== "text")
+				throw new Error("Expected the surviving image description");
+			expect(await savedImage(block[0].text)).toBe(RED_PNG_BASE64);
+			const name = block[0].text.match(/path="local:\/\/([^"]+)"/)![1]!;
+			expect(await fs.readFile(artifacts.join("local", `${name}.description.md`), "utf8")).toBe(
+				"A shared red pixel.",
+			);
+			cache.discardInput(first);
+			expect(await fs.readFile(artifacts.join("local", name), "base64")).toBe(RED_PNG_BASE64);
+			expect((await fs.readdir(artifacts.join("local"))).sort()).toEqual([name, `${name}.description.md`]);
+		} finally {
+			release.resolve();
+			caller.abort();
+			await Promise.allSettled([withdrawn, surviving]);
+			cache.dispose();
+		}
+	});
+	it("keeps a shared owner's accepted image and description when an earlier attempt rolls back", async () => {
+		const stub = makeCompleteStub("An accepted shared pixel.");
+		const cache = new ImageDescriptions(() => makeDeps([textModel, visionModel], stub.fn));
+		const first: AgentMessage = { role: "user", content: [image(RED_PNG_BASE64)], timestamp: 1, tag: "first" };
+		const survivor: AgentMessage = { role: "user", content: [image(RED_PNG_BASE64)], timestamp: 2, tag: "survivor" };
+		cache.bindInput(first);
+		cache.bindInput(survivor);
+		try {
+			const described = await cache.transform({ systemPrompt: [], messages: [first] }, textModel);
+			const original = cache.prepareInputSettlement([first]);
+			const accepted = cache.prepareInputSettlement([survivor]);
+			expect(original?.publish()).toBeUndefined();
+			expect(accepted?.publish()).toBeUndefined();
+			accepted?.finish("accept");
+			original?.finish("rollback");
+			cache.discardInput(first);
+			const block = described.messages[0]?.content;
+			if (!Array.isArray(block) || block[0]?.type !== "text") throw new Error("Expected the shared description");
+			const name = block[0].text.match(/path="local:\/\/([^"]+)"/)![1]!;
+			expect(await fs.readFile(artifacts.join("local", name), "base64")).toBe(RED_PNG_BASE64);
+			expect(await fs.readFile(artifacts.join("local", `${name}.description.md`), "utf8")).toBe(
+				"An accepted shared pixel.",
+			);
+			expect((await fs.readdir(artifacts.join("local"))).sort()).toEqual([name, `${name}.description.md`]);
+			expect(stub.calls).toHaveLength(1);
+		} finally {
+			cache.dispose();
+		}
 	});
 });

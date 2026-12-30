@@ -36,7 +36,7 @@ import {
 	type ModelPreset,
 	type SessionModelPreset,
 } from "./model-settings";
-import type { Settings, SettingProvenance } from "./settings";
+import { setOwn, type Settings, type SettingProvenance } from "./settings";
 
 /** Preset names: a letter, then letters, digits, `-` or `_` (the model hub's role-name rule). */
 const PRESET_NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
@@ -59,7 +59,7 @@ function parseModelPreset(raw: unknown): ModelPreset | string {
 		if (value !== null && (typeof value !== "string" || value.trim() === "")) {
 			return `role \`${role}\` is not a model selector`;
 		}
-		modelRoles[role] = value;
+		setOwn(modelRoles, role, value);
 	}
 	const level = raw.defaultThinkingLevel;
 	if (level === undefined) return { modelRoles };
@@ -227,10 +227,10 @@ function sessionModelPresetToSave(settings: Settings): ModelPreset {
 		// The effective roles; a role the session cleared stays `null`, so the preset unsets it over config too.
 		const modelRoles: Record<string, string | null> = {};
 		for (const [role, selector] of Object.entries(settings.getModelRoles())) {
-			if (selector) modelRoles[role] = selector;
+			if (selector) setOwn(modelRoles, role, selector);
 		}
 		for (const [role, value] of Object.entries(current?.roles ?? {})) {
-			if (value === null) modelRoles[role] = null;
+			if (value === null) setOwn(modelRoles, role, null);
 		}
 		return { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
 	}

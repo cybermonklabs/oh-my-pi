@@ -46,17 +46,29 @@ Does not cover:
 
 `SessionHandoff.generateDocument(focus, options)` supplies the document to the compaction pass:
 
-- Requires a selected model and an API key/resolver for that model.
+- Requires a selected model. The handoff model is the route the model router answers for the session's requested model (not the route that served the last run, so a requested model whose cooldown ended serves it again), chosen before anything is built; it needs an API key/resolver.
 - Builds the handoff request through the **same side-request pipeline a live turn uses**, shared with ephemeral turns:
    1. Renders the handoff prompt (`renderHandoffPrompt(...)` with optional focus, after secret obfuscation) and appends it as an agent-attributed `user` message to the captured messages.
+<<<<<<< HEAD
    2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion, and obfuscation).
    3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages)` — the live system prompt, normalized tools and provider-context transforms matching the loop, so the handoff is one more turn over the cached prefix.
    4. Builds options with `AgentSession.sideRequestOptions(...)`: the loop's conversation options (reasoning, sampling, provider session state), a unique side `sessionId` (`<sid>:side:<snowflake>`) with `parentSessionId` routing to the live conversation's cache, the live cache key, service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal. `AgentSession.prepareConversationRequest(...)` then applies the conversation's request policy (forced-off reasoning under External Thinking, omitted demoted reasoning, replayed Persistent controls) as for every request over this prefix. The side session's provider state is released when the request settles.
+||||||| 571236a1085b
+   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion, and obfuscation).
+   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, baseSystemPrompt)` — normalized tools and provider-context transforms matching the loop. The base system prompt is pinned, so the committed summary does not inherit a per-turn `before_agent_start` override.
+   4. Builds simple-stream options with the live provider cache key, a unique side `sessionId` (`<sid>:side:<snowflake>`), service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal.
+=======
+   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion with the images as that model reads them, and obfuscation).
+   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, { model })`, using the live Agent system prompt, including any per-turn `before_agent_start` override. The chosen route determines the tool dialect, description pruning, image handling and provider transforms, as it does for live requests. Side-request transforms do not change the conversation's recorded image drops.
+   4. Builds simple-stream options with the live provider cache key, a unique side `sessionId` (`<sid>:side:<snowflake>`), the Agent's current reasoning and disable-reasoning controls, service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal. The side stream supplies the main loop's thinking budgets and Kimi API format.
+>>>>>>> 899836acd5f0
 - Obfuscates the final provider context and calls `generateHandoffFromContext(...)` through the host side-stream transport.
-- Deobfuscates the returned handoff text.
+- Keeps the returned document in provider-safe form, with secrets masked.
 - For auto-triggered generations with `compaction.handoffSaveToDisk`, writes a timestamped `handoff-*.md` artifact under the session's artifacts directory.
 
-`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning, `toolChoice: "none"`, and `maxTokens: MAX_SUMMARY_TOKENS` (the summary output cap, so a server without its own limit cannot stream forever).
+`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, retaining the supplied thinking controls and setting `toolChoice: "none"` and `maxTokens: MAX_SUMMARY_TOKENS`.
+
+On Anthropic Messages, `toolFreeTurn: true` normally omits wire `tool_choice` while retaining the cached tool inventory. A request whose final payload declares provider-run tools retains hard `none`. No client tool call executes. A reply ending on a declined tool call, or length-cut after one, gets at most one hard-`none` continuation.
 
 Before the oneshot, the prepared context (handoff instruction, system prompt, and tool schemas included) is counted locally against the model's context window (`countContextOverrun` in `packages/agent/src/output-budget.ts`). A request that leaves no room for the transport's minimum fitted output fails without network I/O. The count carries no tokenizer margin, so a near-full request is still sent.
 
@@ -69,7 +81,6 @@ await generateHandoffFromContext(context, model, {
 	streamOptions,
 	completeImpl,
 	telemetry,
-	thinkingLevel,
 });
 ```
 
@@ -79,7 +90,7 @@ Important generation properties:
 
 - The request shares the live provider cache prefix because the `Context` is built by the identical transform + normalization pipeline the loop uses, and routed with the same `promptCacheKey` the turn used.
 - The handoff instruction is a trailing `user` message, not a developer message, so the cached prefix remains aligned with the prior turn (the trailing message is the only divergence point).
-- `toolChoice: "none"` prevents intentional tool dispatch on normal providers; the compatibility retry uses `"auto"` only after an explicit-tool-choice rejection.
+- The handoff executes no client tool calls; provider-run tools require wire `none`, and the compatibility retry uses `"auto"` only after an explicit-tool-choice rejection.
 - Returned assistant content is filtered to text blocks and joined with `\n`; tool-call blocks are ignored.
 - `stopReason === "error"` after the compatibility retry throws a generation error.
 
@@ -92,6 +103,8 @@ Capture is direct from the oneshot response; no agent-loop events or latest-assi
 ### 4) Commit as a compaction entry
 
 The summary applies after the current turn and its tool results have been persisted, before the next provider call, or when the session is idle. If the snapshot is no longer on the active branch or a newer compaction or reset superseded it, the result is discarded.
+
+A prompt submitted while the summary generates starts its turn at once, and a follow-up submitted while the current tool loop is live may still queue immediately; the summary then applies at that turn's next compaction boundary, or once the session is idle again. Cards, IRC wakes and background-job deliveries wait until the background replacement commits or fails before reading history.
 
 The standard compaction commit:
 

@@ -108,6 +108,16 @@ describe("pi-native parseRequest", () => {
 		expect(parseOptions(options)).toEqual(options);
 	});
 
+	it("strips wire parent lineage without replacing the side session or explicit cache key", () => {
+		expect(
+			parseOptions({
+				sessionId: "parent-session:side:1",
+				parentSessionId: "parent-session",
+				promptCacheKey: "explicit-cache-key",
+			}),
+		).toEqual({ sessionId: "parent-session:side:1", promptCacheKey: "explicit-cache-key" });
+	});
+
 	it.each([
 		{ body: { context }, error: /modelId/ },
 		{ body: { modelId: "x" }, error: /context/ },
@@ -131,7 +141,16 @@ describe("pi-native gateway route", () => {
 		{ name: "statefulResponses false", options: { promptCacheKey: "bench-cache-pair", statefulResponses: false } },
 		// Dropping the flag would silently re-enable thinking on a gateway-routed side turn.
 		{ name: "a forced reasoning-off", options: { reasoning: Effort.Medium, forceReasoningOff: true } },
-	])("delivers $name to the provider stream", async ({ options }) => {
+		{
+			name: "a side request's own session and explicit cache key without its parent",
+			options: {
+				sessionId: "parent-session:side:1",
+				parentSessionId: "parent-session",
+				promptCacheKey: "explicit-cache-key",
+			},
+			expected: { sessionId: "parent-session:side:1", promptCacheKey: "explicit-cache-key" },
+		},
+	])("delivers $name to the provider stream", async ({ options, expected }) => {
 		await using gw = await startMockGateway({
 			provider: "openrouter",
 			id: "pi-native",
@@ -141,7 +160,8 @@ describe("pi-native gateway route", () => {
 		expect(response.status).toBe(200);
 		await response.json();
 		expect(gw.mock.calls).toHaveLength(1);
-		expect(gw.mock.calls[0]?.options).toMatchObject(options);
+		expect(gw.mock.calls[0]?.options).toMatchObject(expected ?? options);
+		expect(gw.mock.calls[0]?.options).not.toHaveProperty("parentSessionId");
 	});
 
 	it("serves model facts without the gateway's routing or account state", async () => {

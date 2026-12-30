@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import type { Api, AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -11,8 +12,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { Agent } from "../src/agent";
 import type { SessionMessageEntry } from "../src/compaction/entries";
+import { createCompactionSummaryMessage } from "../src/compaction/messages";
 import { applyShakeRegions, collectShakeRegions, RESCUE_SHAKE_CONFIG } from "../src/compaction/shake";
 import { Tokenizer, tokenizerEncodingForModel } from "../src/tokenizer";
 import type { AgentMessage } from "../src/types";
@@ -261,6 +264,65 @@ describe("countMessage", () => {
 		expect(tokenizer.countMessage(included)).toBeGreaterThan(0);
 		expect(tokenizer.countMessage(excluded)).toBe(0);
 	});
+});
+
+test("charges blocked images and archive frames as their image placeholder text", () => {
+	const image: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+	const notice = "Image reading is disabled.";
+	const tokenizer = new Tokenizer(undefined, { imagePlaceholder: notice });
+	const withImage: UserMessage = { role: "user", content: [{ type: "text", text: "see" }, image], timestamp: 0 };
+	const asSent: UserMessage = {
+		role: "user",
+		content: [
+			{ type: "text", text: "see" },
+			{ type: "text", text: notice },
+		],
+		timestamp: 0,
+	};
+	const archived = createCompactionSummaryMessage("summary", 1000, new Date(0).toISOString(), { images: [image] });
+	const summary = createCompactionSummaryMessage("summary", 1000, new Date(0).toISOString());
+	expect(tokenizer.countMessage(withImage)).toBe(tokenizer.countMessage(asSent));
+	expect(tokenizer.countMessage(archived)).toBe(tokenizer.countMessage(summary) + tokenizer.countTokens(notice));
+});
+
+test.each<{ detail: unknown; expected: ImageContent["detail"] }>([
+	{ detail: "low", expected: "low" },
+	{ detail: "high", expected: "high" },
+	{ detail: "original", expected: "original" },
+	{ detail: "auto", expected: "auto" },
+	{ detail: undefined, expected: undefined },
+	{ detail: "unsupported", expected: undefined },
+	{ detail: 1, expected: undefined },
+	{ detail: {}, expected: undefined },
+])("prices unchecked message and file-mention images with detail $detail", ({ detail, expected }) => {
+	const tokenizer = new Tokenizer();
+	const image = { type: "image", data: IMAGE.data, detail };
+	const user = { role: "user", content: [], timestamp: 0 };
+	const mention = { role: "fileMention", files: [{ path: "screenshot.png", content: "" }], timestamp: 0 };
+	const count = (message: unknown) => tokenizer.countMessage(message as AgentMessage);
+	const pixels = tokenizer.imageTokens(null, expected);
+	expect(count({ ...user, content: [image] }) - count(user)).toBe(pixels);
+	expect(count({ ...mention, files: [{ ...mention.files[0], image }] }) - count(mention)).toBe(pixels);
+
+	const notice = "Image reading is disabled.";
+	const blocked = new Tokenizer(undefined, { imagePlaceholder: notice });
+	const blockedCount = (message: unknown) => blocked.countMessage(message as AgentMessage);
+	const placeholder = blocked.countTokens(notice);
+	expect(blockedCount({ ...user, content: [image] }) - blockedCount(user)).toBe(placeholder);
+	expect(blockedCount({ ...mention, files: [{ ...mention.files[0], image }] }) - blockedCount(mention)).toBe(
+		placeholder,
+	);
+});
+
+test("keeps distinct low and high pixel charges for unchecked image blocks", () => {
+	const tokenizer = new Tokenizer();
+	const count = (detail: "low" | "high") =>
+		tokenizer.countMessage({
+			role: "user",
+			content: [{ type: "image", data: IMAGE.data, detail }],
+			timestamp: 0,
+		} as unknown as AgentMessage);
+	expect(count("high")).toBeGreaterThan(count("low"));
 });
 
 // The coding-agent's app roles count what its `convertToLlm` sends for them: a `$` cell or `@file`
@@ -638,6 +700,169 @@ describe("chat-completions history estimate", () => {
 	});
 });
 
+// Claude receives no other model's thinking. The estimate must leave out exactly
+// what the request leaves out, while still counting the reader's own thinking.
+describe("Claude history estimate", () => {
+	const THINKING = "Let me reason about the parser carefully. ".repeat(400);
+	const toolCall = { type: "toolCall", id: "toolu_1", name: "read", arguments: { path: "a.ts" } } as const;
+	const spec = {
+		id: "claude-opus-4-8",
+		name: "Claude Opus 4.8",
+		api: "anthropic-messages" as const,
+		reasoning: true,
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 32_000,
+	};
+	const firstParty = buildModel({ ...spec, provider: "anthropic", baseUrl: "https://api.anthropic.com" });
+	const customHost = buildModel({
+		...spec,
+		provider: "custom-anthropic",
+		baseUrl: "https://llm.example.com/anthropic",
+	});
+	const gatewayWithoutUnsigned = buildModel({
+		...spec,
+		provider: "model-gateway",
+		baseUrl: "https://gateway.example.com",
+		compat: { replayUnsignedThinking: false },
+	});
+	const sonnet = { api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-6" } as const;
+
+	test.each([
+		{
+			name: "its own signed turn",
+			reader: firstParty,
+			source: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			signature: "sig_own",
+			carried: true,
+		},
+		{
+			name: "another Claude model's signed turn on the same deployment",
+			reader: firstParty,
+			source: sonnet,
+			signature: "sig_sonnet",
+			carried: false,
+		},
+		{
+			name: "another Claude model's signed turn on the same custom host",
+			reader: customHost,
+			source: { api: "anthropic-messages", provider: "custom-anthropic", model: "claude-sonnet-4-6" },
+			signature: "sig_sonnet",
+			carried: false,
+		},
+		{
+			name: "another model's turn on another wire",
+			reader: firstParty,
+			source: { api: "openai-completions", provider: "vertex", model: "google/gemini-3.1-pro-preview" },
+			signature: "reasoning_content",
+			carried: false,
+		},
+		{
+			name: "another model's signed turn on another Anthropic Messages host",
+			reader: firstParty,
+			source: { api: "anthropic-messages", provider: "kimi-code", model: "k3" },
+			signature: "kimi-issued-signature",
+			carried: false,
+		},
+		{
+			name: "another model's turn on another wire of the same provider",
+			reader: gatewayWithoutUnsigned,
+			source: { api: "openai-completions", provider: "model-gateway", model: "google/gemini-3.1-pro-preview" },
+			signature: "reasoning_content",
+			carried: false,
+		},
+		{
+			name: "another Claude model's abandoned turn on the same deployment",
+			reader: firstParty,
+			source: sonnet,
+			signature: "sig_sonnet",
+			stop: "stop",
+			carried: false,
+		},
+		{
+			name: "another Claude model's aborted turn whose final block is its thinking",
+			reader: firstParty,
+			source: sonnet,
+			signature: "sig_sonnet",
+			stop: "aborted",
+			carried: false,
+		},
+	] as const)("counts thinking only when a request carries it: $name", row => {
+		const { reader, source, signature, carried } = row;
+		const stopReason: AssistantMessage["stopReason"] = ("stop" in row && row.stop) || "toolUse";
+		const thinking = { type: "thinking", thinking: THINKING, thinkingSignature: signature } as const;
+		const turn = turnFrom(
+			{ api: source.api, provider: source.provider, id: source.model },
+			stopReason === "aborted" ? [toolCall, thinking] : [thinking, toolCall],
+			{ output: 3_000, stopReason },
+		);
+		// A later turn of the reader's own makes this an older replay position.
+		const later = turnFrom(reader, [{ type: "text", text: "Next." }]);
+		const params = convertAnthropicMessages(
+			[
+				{ role: "user", content: "Fix the parser.", timestamp: 0 },
+				turn,
+				{
+					role: "toolResult",
+					toolCallId: "toolu_1",
+					toolName: "read",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: 2,
+				},
+				{ role: "user", content: "Continue.", timestamp: 3 },
+				later,
+			],
+			reader,
+			false,
+		);
+		const tokenizer = new Tokenizer(reader);
+		const toolCallOnly = tokenizer.countMessage({ ...turn, content: [toolCall] });
+		const sent = JSON.stringify(params).includes(THINKING.trim());
+		const counted = tokenizer.countMessage(turn, floored) > toolCallOnly;
+		expect({ sent, counted }).toEqual({ sent: carried, counted: carried });
+		if (!carried) expect(tokenizer.countMessage(turn)).toBe(toolCallOnly);
+	});
+
+	test("counts none of another Claude model's redacted thinking on the same deployment", () => {
+		const tokenizer = new Tokenizer(firstParty);
+		const turn = turnFrom(
+			{ api: sonnet.api, provider: sonnet.provider, id: sonnet.model },
+			[{ type: "redactedThinking", data: "r".repeat(8_000) }, toolCall],
+			{ output: 3_000, stopReason: "toolUse" },
+		);
+		const own: AssistantMessage = { ...turn, model: firstParty.id };
+		const toolCallOnly = tokenizer.countMessage({ ...turn, content: [toolCall] });
+
+		expect(tokenizer.countMessage(turn)).toBe(toolCallOnly);
+		expect(tokenizer.countMessage(own)).toBeGreaterThan(toolCallOnly);
+	});
+
+	test("counts none of another model's thinking for a model router, which may pick Claude", () => {
+		const router = buildModel({
+			...spec,
+			id: "adaptive",
+			name: "Adaptive",
+			api: "devin-agent",
+			provider: "devin",
+			baseUrl: "https://server.codeium.com",
+			compat: { modelRouter: true },
+		});
+		const tokenizer = new Tokenizer(router);
+		const gemini = turnFrom(
+			{ api: "openai-completions", provider: "vertex", id: "google/gemini-3.1-pro-preview" },
+			[{ type: "thinking", thinking: THINKING, thinkingSignature: "reasoning_content" }, toolCall],
+			{ output: 3_000, stopReason: "toolUse" },
+		);
+		const own: AssistantMessage = { ...gemini, api: "devin-agent", provider: "devin", model: "adaptive" };
+		const toolCallOnly = tokenizer.countMessage({ ...gemini, content: [toolCall] });
+
+		expect(tokenizer.countMessage(gemini)).toBe(toolCallOnly);
+		expect(tokenizer.countMessage(own, floored)).toBeGreaterThan(toolCallOnly + 1000);
+	});
+});
+
 // A replayed signed thinking block costs what the reading model bills: Claude rebuilds the full
 // reasoning from the signature and bills the turn's output size; other readers pay the signature bytes.
 describe("countMessage replayed thinking", () => {
@@ -670,14 +895,6 @@ describe("countMessage replayed thinking", () => {
 		["on Bedrock", bedrockOpus, bedrockOpus, VISIBLE, "toolUse"],
 		// Omitted display: no visible thinking, the same reasoning billed.
 		["with its thinking omitted", opus, opus, "", "toolUse"],
-		// The Claude API keeps another model's signature from the same deployment.
-		[
-			"from another Claude model on the same deployment",
-			opus,
-			bundled("anthropic", "claude-opus-5"),
-			VISIBLE,
-			"toolUse",
-		],
 		// The thinking finished, signed, before max_tokens or an abort cut the text short.
 		["that stopped on length", opus, opus, VISIBLE, "length"],
 		["aborted after its thinking", opus, opus, VISIBLE, "aborted"],
@@ -689,16 +906,23 @@ describe("countMessage replayed thinking", () => {
 	});
 
 	test.each([
-		// A signature is bound to the deployment that minted it.
+		// Claude receives neither another model's thinking nor its signature.
 		["a turn from another host", bedrockOpus, opus],
-		// Bedrock binds it to the model too: another model's turn replays as text.
+		["another Claude model's turn on the same deployment", opus, bundled("anthropic", "claude-opus-5")],
+		// Bedrock follows the same foreign-thinking rule.
 		[
 			"another Claude model's turn on Bedrock",
 			bedrockOpus,
 			bundled("amazon-bedrock", "global.anthropic.claude-opus-5"),
 		],
-	] as const)("charges only the visible blocks for %s, never the signature", (_case, model, from) => {
-		expect(new Tokenizer(model).countMessage(signedTurn(from, VISIBLE))).toBe(VISIBLE_TOKENS);
+	] as const)("charges only the answer for %s, neither its thinking nor its signature", (_case, model, from) => {
+		const tokenizer = new Tokenizer(model);
+		const answerOnly = tokenizer.countMessage({
+			...signedTurn(from, VISIBLE),
+			content: [{ type: "text", text: "Done." }],
+		});
+		expect(answerOnly).toBeGreaterThan(0);
+		expect(tokenizer.countMessage(signedTurn(from, VISIBLE))).toBe(answerOnly);
 	});
 
 	test("charges nothing for a filtered reader's own thinking, which its request never sends", () => {
@@ -1170,3 +1394,54 @@ function assistantWireText(input: readonly unknown[]): string[] {
 		return item.type === "message" && item.role === "assistant" ? texts(item.content, "output_text") : [];
 	});
 }
+
+// A tool call's arguments are any JSON and a transcript line holds them as deep as `JSON.parse` reads; the count
+// runs on the first prompt after a resume, at each turn's end and for every context-usage reading.
+describe("Tokenizer on a tool call nested past where JSON.stringify stops", () => {
+	const call = (args: Record<string, unknown>) =>
+		({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call-1", name: "inspect", arguments: args }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 1,
+		}) as AgentMessage;
+
+	test("counts the JSON text of arguments nested 50,000 levels", () => {
+		const deep = nestedChain({ leaf: "bottom" });
+		const tokenizer = new Tokenizer();
+		// `{"next":` is 8 bytes a level: 400,000 bytes of JSON text, far more tokens than the shallow call's.
+		expect(tokenizer.countMessage(call(deep))).toBeGreaterThan(50_000);
+		expect(tokenizer.countMessage(call({ leaf: "bottom" }))).toBeLessThan(100);
+	}, 20_000);
+
+	// Put the getter at depth 70, beyond the native counter's depth-64 limit. The depth probe skips getters,
+	// so only the iterative writer reads it. A JSON.stringify attempt would read it before overflowing on
+	// the deeper tree, and the fallback would read it again.
+	test("reads each argument getter once when counting arguments nested 50,000 levels", () => {
+		let reads = 0;
+		const argumentsValue = nestedChain(
+			{
+				get reads() {
+					return ++reads;
+				},
+				tree: nestedChain({ leaf: "bottom" }),
+			},
+			70,
+		);
+
+		new Tokenizer().countMessage(call(argumentsValue));
+
+		expect(reads).toBe(1);
+	}, 20_000);
+});

@@ -88,6 +88,7 @@ import type {
 	ModelRegistryMirrorInputs,
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
+	SelectorCooldown,
 } from "../../config/model-registry";
 import type {
 	AnthropicSlowModeAvailability,
@@ -117,10 +118,16 @@ export type InheritTable = Record<string, readonly [boolean, boolean]>;
 
 /**
  * One provider's answers to `keys.source` with the default `env` mode (absent = no auth),
- * `keys.keyless` and `credentials.hasOAuth`.
+ * `keys.currentSource`'s kind, `keys.keyless` and `credentials.hasOAuth`.
  */
 export interface ProviderAuthAvailability {
 	readonly source?: AuthSource;
+	/**
+	 * The kind `keys.currentSource` gives on the owner (absent = no auth). It differs from
+	 * `source` for an empty runtime override, which is no runtime key, so a worker that must know
+	 * which credential a request takes reads this and never classifies `source` itself.
+	 */
+	readonly currentSourceKind?: AuthSource["kind"];
 	readonly keyless: boolean;
 	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
 	readonly oauth: boolean;
@@ -247,6 +254,10 @@ export type AuthStorageProtocol = {
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
 	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
+	"sessions.permitsIdentity": RpcMethod<
+		[provider: string, sessionId: string, identityKey: string | undefined],
+		boolean
+	>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
@@ -424,6 +435,17 @@ export type ModelRegistryProtocol = {
 	/** Sync: subscribe `listener` to main's change batches (until the worker exits) and return the mirror's inputs. */
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
+	/**
+	 * Sync: a worker's cooldown write, with its kind (`walkOnly`, `rateLimited`). Main keeps the one record, the
+	 * cooldown of a route that stands, sends it to every mirror, and answers with it, which the worker's mirror
+	 * keeps at once.
+	 */
+	suppressSelector: RpcMethod<
+		[selector: string, untilMs: number, cause?: string, walkOnly?: true, rateLimited?: true],
+		SelectorCooldown
+	>;
+	clearSuppressedSelectors: RpcMethod<[], void>;
+	commandKeyRetryAfterMs: RpcMethod<[provider: string], number | undefined>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;
 	refreshProvider: RpcMethod<
 		[providerId: string, strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions],

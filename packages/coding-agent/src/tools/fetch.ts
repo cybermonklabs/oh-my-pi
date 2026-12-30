@@ -290,20 +290,34 @@ function isGitlabComUrl(url: string): boolean {
 }
 
 /**
+<<<<<<< HEAD
  * Settings and credentials the native reader's site handlers read: the GitHub token, the GitLab token for
  * gitlab.com URLs, the `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
+||||||| 571236a1085b
+ * Settings and credentials the native reader's site handlers read: the GitHub token, the
+ * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
+=======
+ * Settings and credentials the native reader's site handlers read: the GitHub and Discogs tokens, the
+ * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
+>>>>>>> 899836acd5f0
  * the resolved Grok request target.
  */
 async function siteReaderOptions(url: string, { session, signal, timeout }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+<<<<<<< HEAD
 	// The GitLab handler calls gitlab.com's API; without a token every read spends the per-IP unauthenticated budget
 	// (HTTP 429 `unauthenticated_traffic_per_ip`) and private projects read as missing.
 	if (isGitlabComUrl(url)) {
 		const gitlabToken = await resolveGitlabApiToken("gitlab.com", { signal, timeoutMs: timeout * 1000 });
 		if (gitlabToken) siteCredentials.push({ site: "gitlab", token: gitlabToken });
 	}
+||||||| 571236a1085b
+=======
+	const discogsToken = $env.DISCOGS_TOKEN;
+	if (discogsToken) siteCredentials.push({ site: "discogs", token: discogsToken });
+>>>>>>> 899836acd5f0
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];

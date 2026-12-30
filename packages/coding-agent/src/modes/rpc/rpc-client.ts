@@ -9,6 +9,12 @@ import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { isRecord, ptree, readJsonl, toError } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatch,
+	entryPatchesOf,
+	isEntryPatchRecord,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { TodoPhase } from "../../tools/details/todo";
@@ -17,8 +23,14 @@ import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
+<<<<<<< HEAD
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
+||||||| 571236a1085b
+import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+=======
+import type { FileEntry, SessionEntry, SessionMessageEntry, SessionTreeNode } from "../../session/session-entries";
+>>>>>>> 899836acd5f0
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -351,6 +363,99 @@ function isPageFallbackError(error: unknown): boolean {
 	return error.message === RPC_MESSAGES_PAGE_BUSY_ERROR || error.message === RPC_MESSAGES_PAGE_STALE_ERROR;
 }
 
+/**
+ * A `get_subagent_messages` reply as {@link RpcClient.getSubagentMessages}
+ * returns it: `entry_patch` records applied within the reply and not listed.
+ */
+export interface RpcSubagentMessagesRead extends RpcSubagentMessagesResult {
+	/**
+	 * The patches of this reply's records that name an entry not in this reply
+	 * (one an earlier call returned), in file order, as `entryPatchesOf` gives
+	 * them.
+	 */
+	entryPatches: EntryPatch[];
+}
+
+/**
+ * The entry that takes the place of `id` once the `entry_patch` records are
+ * left out: `id` itself, or the parent of the record it names. Each parent in
+ * `recordParents` is already past records, and null for a record at the root
+ * or one with no `parentId`.
+ */
+function pastRecords(id: string | null, recordParents: ReadonlyMap<string, string | null>): string | null {
+	if (id === null) return null;
+	const parent = recordParents.get(id);
+	return parent === undefined ? id : parent;
+}
+
+/**
+ * `entries`, in file order, without their `entry_patch` records; an entry
+ * whose parent is a record takes the record's parent (null for a record with
+ * no `parentId`). Adds each record to `recordParents`, which holds the
+ * records of earlier reads of the same transcript.
+ */
+function entriesPastRecords<E extends FileEntry>(
+	entries: readonly E[],
+	recordParents: Map<string, string | null>,
+): E[] {
+	const kept: E[] = [];
+	for (const entry of entries) {
+		if (entry.type !== "session") {
+			entry.parentId = pastRecords(entry.parentId, recordParents);
+			if (isEntryPatchRecord(entry)) {
+				recordParents.set(entry.id, entry.parentId ?? null);
+				continue;
+			}
+		}
+		kept.push(entry);
+	}
+	return kept;
+}
+
+/**
+ * `tree` without its `entry_patch` record nodes: the children of a record node
+ * take its place among its parent's children, and its parent (null for a
+ * record with no `parentId`) as their entries' parent; a `leafId` that names a
+ * record names that parent. Walks with a stack of its own, as a session tree
+ * nests one level for each entry of a chain.
+ */
+function treePastRecords(
+	tree: SessionTreeNode[],
+	leafId: string | null,
+): { tree: SessionTreeNode[]; leafId: string | null } {
+	const recordParents = new Map<string, string | null>();
+	const roots: SessionTreeNode[] = [];
+	/** Sibling nodes being read, and the list that receives the nodes kept of them. */
+	interface Level {
+		readonly nodes: readonly SessionTreeNode[];
+		index: number;
+		readonly into: SessionTreeNode[];
+		/** Parent of the nodes, set when they were the children of a record. */
+		readonly parentId?: string | null;
+	}
+	const stack: Level[] = [{ nodes: tree, index: 0, into: roots }];
+	while (stack.length > 0) {
+		const level = stack[stack.length - 1]!;
+		const node = level.nodes[level.index++];
+		if (!node) {
+			stack.pop();
+			continue;
+		}
+		const entry = node.entry;
+		if (level.parentId !== undefined) entry.parentId = level.parentId;
+		if (isEntryPatchRecord(entry)) {
+			const parentId = entry.parentId ?? null;
+			recordParents.set(entry.id, parentId);
+			stack.push({ nodes: node.children, index: 0, into: level.into, parentId });
+			continue;
+		}
+		level.into.push(node);
+		const children = node.children;
+		node.children = [];
+		stack.push({ nodes: children, index: 0, into: node.children });
+	}
+	return { tree: roots, leafId: pastRecords(leafId, recordParents) };
+}
 // ============================================================================
 // RPC Client
 // ============================================================================
@@ -384,6 +489,8 @@ export class RpcClient {
 	#supportsBashExcludeFromContext = false;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
 	#abortController = new AbortController();
+	readonly #entryRecordParents = new Map<string, string | null>();
+	readonly #subagentRecordParents = new Map<string, Map<string, string | null>>();
 
 	constructor(private options: RpcClientOptions = {}) {
 		this.#customTools = [...(options.customTools ?? [])];
@@ -948,8 +1055,9 @@ export class RpcClient {
 
 	/**
 	 * Start a GPT live voice session bound to this session; resolves once it is connected
-	 * and recording. `instructions` replaces the bundled live prompt (template:
-	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
+	 * and recording, with the voice in use (none with `live.provider: openai`). `instructions`
+	 * replaces the bundled live prompt (template: `{{username}}`, `{{firstName}}`). Frames
+	 * arrive through {@link onLive}.
 	 */
 	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
@@ -1035,14 +1143,36 @@ export class RpcClient {
 		subagentId?: string;
 		sessionFile?: string;
 		fromByte?: number;
-	}): Promise<RpcSubagentMessagesResult> {
+	}): Promise<RpcSubagentMessagesRead> {
 		const response = await this.#send({
 			type: "get_subagent_messages",
 			subagentId: selector.subagentId,
 			sessionFile: selector.sessionFile,
 			fromByte: selector.fromByte,
 		});
-		return this.#getData<RpcSubagentMessagesResult>(response);
+		const read = this.#getData<RpcSubagentMessagesResult>(response);
+		const ids = new Set<string>();
+		for (const entry of read.entries) if (entry.type !== "session") ids.add(entry.id);
+		const entryPatches: EntryPatch[] = [];
+		for (const entry of read.entries) {
+			if (!isEntryPatchRecord(entry)) continue;
+			for (const patch of entryPatchesOf(entry) ?? []) if (!ids.has(patch.entryId)) entryPatches.push(patch);
+		}
+		applyEntryPatches(read.entries);
+		let recordParents = this.#subagentRecordParents.get(read.sessionFile);
+		if (recordParents === undefined || read.fromByte === 0 || read.reset) {
+			recordParents = new Map();
+			this.#subagentRecordParents.set(read.sessionFile, recordParents);
+		}
+		const entries = entriesPastRecords(read.entries, recordParents);
+		return {
+			...read,
+			entries,
+			messages: entries
+				.filter((entry): entry is SessionMessageEntry => entry.type === "message")
+				.map(entry => entry.message),
+			entryPatches,
+		};
 	}
 
 	/**
@@ -1056,14 +1186,21 @@ export class RpcClient {
 	}
 
 	/**
-	 * Send a message to a running subagent as its user, the same way Agent Hub
-	 * chat does: a mid-turn subagent is steered at its next step boundary and one
-	 * between turns starts its next turn. Resolves once the message is queued or
-	 * the subagent's turn starts; rejects when the subagent is not running or the
-	 * message is dropped or refused before that.
+	 * Send a message to a running subagent as its user. A mid-turn subagent is
+	 * steered the same way Agent Hub chat does, at its next step boundary, and
+	 * the answer comes once the message is queued into that turn. One between
+	 * turns takes it as a next-run steer, which waits on the subagent's queue:
+	 * the answer comes when the subagent's next run takes the message, which can
+	 * be much later, or as an error once its run ends or the RPC session shuts
+	 * down first (the message is then taken back off the queue). Rejects when the
+	 * subagent is not running, or the message is refused or never delivered.
+	 *
+	 * No client-side timeout applies unless `options.timeoutMs` sets one; the
+	 * request still rejects once the RPC process exits or the client stops. A
+	 * timeout ends only this wait: a message held for the next run stays queued.
 	 */
-	async steerSubagent(subagentId: string, message: string): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }));
+	async steerSubagent(subagentId: string, message: string, options?: { timeoutMs?: number }): Promise<void> {
+		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }, options?.timeoutMs ?? null));
 	}
 
 	/**
@@ -1117,15 +1254,26 @@ export class RpcClient {
 	 */
 	async getEntries(since?: string): Promise<{ entries: SessionEntry[]; leafId: string | null }> {
 		const response = await this.#send({ type: "get_entries", since });
-		return this.#getData<{ entries: SessionEntry[]; leafId: string | null }>(response);
+		const read = this.#getData<{ entries: SessionEntry[]; leafId: string | null }>(response);
+		if (since === undefined) this.#entryRecordParents.clear();
+		const entries = entriesPastRecords(read.entries, this.#entryRecordParents);
+		return { entries, leafId: pastRecords(read.leafId, this.#entryRecordParents) };
 	}
 
 	/**
-	 * Pi-compatible raw session tree plus the current leaf id.
+	 * Pi-compatible session tree plus the current leaf id.
+	 *
+	 * The session's `entry_patch` records are not listed: the children of a
+	 * record node take its place among its parent's children, with the
+	 * record's parent as their entries' parent, and a `leafId` that names a
+	 * record names that parent. The client does not apply the records, and
+	 * must not: the tree's entries are the server's live entries
+	 * (`SessionManager.getTree`), which already carry each record's fields.
 	 */
 	async getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
 		const response = await this.#send({ type: "get_tree" });
-		return this.#getData<{ tree: SessionTreeNode[]; leafId: string | null }>(response);
+		const read = this.#getData<{ tree: SessionTreeNode[]; leafId: string | null }>(response);
+		return treePastRecords(read.tree, read.leafId);
 	}
 
 	/**
@@ -1770,21 +1918,35 @@ export class RpcClient {
 		}
 	}
 
-	#send(command: RpcCommandBody, timeoutMs = 30_000, id = `req_${++this.#requestId}`): Promise<RpcResponse> {
+	/**
+	 * Send `command` and resolve with its response. `timeoutMs` bounds the wait;
+	 * `null` sets no bound, and the request still rejects once the process exits
+	 * or the client stops.
+	 */
+	#send(
+		command: RpcCommandBody,
+		timeoutMs: number | null = 30_000,
+		id = `req_${++this.#requestId}`,
+	): Promise<RpcResponse> {
 		if (!this.#process?.stdin) {
 			throw new Error("Client not started");
 		}
 		const fullCommand = { ...command, id } as RpcCommand;
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
 		let settled = false;
-		const timeoutId = this.#startTimeout(timeoutMs, () => {
-			if (settled) return;
-			this.#pendingRequests.delete(id);
-			settled = true;
-			reject(
-				new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.#process?.peekStderr() ?? ""}`),
-			);
-		});
+		const timeoutId =
+			timeoutMs === null
+				? undefined
+				: this.#startTimeout(timeoutMs, () => {
+						if (settled) return;
+						this.#pendingRequests.delete(id);
+						settled = true;
+						reject(
+							new Error(
+								`Timeout waiting for response to ${command.type}. Stderr: ${this.#process?.peekStderr() ?? ""}`,
+							),
+						);
+					});
 
 		this.#pendingRequests.set(id, {
 			resolve: response => {

@@ -76,6 +76,8 @@ export function isolatedCliEnv(home: string, ...extraUnset: string[]): Record<st
 	for (const key of [
 		"PI_CODING_AGENT_DIR",
 		"PI_CONFIG_DIR",
+		"OMP_CONFIG_ROOT",
+		"OMP_DOWNLOAD_ROOT",
 		"OMP_PROFILE",
 		"PI_PROFILE",
 		...xdgPaths,
@@ -97,6 +99,8 @@ export function useStatsSandbox(close: () => void, ...extraUnset: string[]): voi
 			...xdgPaths.filter(key => key !== "XDG_CONFIG_HOME"),
 			"PI_CONFIG_DIR",
 			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"OMP_DOWNLOAD_ROOT",
 			...extraUnset,
 		];
 		previousEnv = keys.map(key => [key, process.env[key]]);

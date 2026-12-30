@@ -326,7 +326,7 @@ Core tools live in the same namespace as `read` and `bash`. Pin the active set w
 
 - `checkpoint` — mark conversation state for a later collapse-and-report.
 - `rewind` — prune exploratory context, keep a concise report.
-- `retain` — queue durable facts into the active memory bank.
+- `retain` — record what was said or done, by whom, when and why, in the active memory bank.
 - `recall` — search the memory bank for raw memories.
 - `reflect` — synthesize an answer over the bank.
 - `memory_edit` — update, forget, or invalidate stored memories by id.
@@ -574,6 +574,18 @@ $ omp --mode rpc --no-session
 
 The [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol) over JSON-RPC. When the editor advertises capabilities, tool I/O routes through it and writes are gated by `session/request_permission`.
 On SIGTERM or SIGHUP, `omp acp` records its active turn as interrupted. `omp --restore` can resume it.
+A line to the client is at most 4 MiB. Longer message text goes out as several chunks. A longer tool call is cut, and `_meta["omp/wireTruncated"]` names what was cut. A file write that is too long for a line goes to disk directly.
+
+When a turn fails, `session/prompt` answers with an error. Its `data` is the `error` that [RPC mode](docs/rpc.md) puts into a `prompt_result`: `{ message, provider?, model?, httpStatus?, retryable, code?, route?, retryAtMs? }`.
+
+- `retryable: true`: a new try can succeed later.
+- `code`: `model_cooldown` (every model the turn may use is held back; a prompt after `retryAtMs` can be served), `context_overflow`, `no_route` or `cost_cap` when omp asked no model, and `cyber_policy` when OpenAI refused the content.
+- `retryAtMs`: when to try again (epoch ms). It comes with `model_cooldown`, and with a provider's HTTP 429 that ended the turn because `retry.rateLimitMaxTotalDelayMs` left no room for the wait the provider named.
+- No `retryable`: omp does not know whether a new try helps.
+
+An answer without content is a failed turn too, once omp gave up asking again: the error has `retryable: true`. So is a `/compact` or `/handoff` that fails or that an extension does not allow, but not one that finds nothing to compact.
+
+When the model or its content filter refuses the request, the turn ends with the stop reason `refusal` instead. A failure with an HTTP status is always an error.
 
 | omp tool     | ACP route                           |
 | ------------ | ----------------------------------- |

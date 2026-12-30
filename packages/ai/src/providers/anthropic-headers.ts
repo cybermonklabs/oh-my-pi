@@ -1,10 +1,10 @@
 import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { isFoundryEnabled } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { getHeaderCaseInsensitive } from "../utils";
-import { isFoundryEnabled } from "../utils/foundry";
 import { THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { claudeCodeSdkVersion, getClaudeCodeUserAgent } from "./claude-code-fingerprint";
 import { type ClaudeCodeTurn, claudeCodeTurnHeaders } from "./claude-code-turn";

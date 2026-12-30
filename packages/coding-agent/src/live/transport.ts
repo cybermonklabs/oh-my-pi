@@ -42,6 +42,7 @@ const SIDEBAND_USAGE_TIMEOUT_MS = 1_000;
 /** Realtime-compatible endpoints may not implement GPT-Live graceful close. */
 const SIDEBAND_UNADVERTISED_USAGE_TIMEOUT_MS = 250;
 const LIVE_PROVIDER = "openai-codex";
+<<<<<<< HEAD
 /** Stencil Cloud's live socket: signaling, then the call's events, on one WebSocket. */
 const STENCIL_LIVE_PATH = "/v1/live/sessions";
 /** Cloud signals OpenAI before it answers `session.start`, so its answer takes longer than a bare socket. */
@@ -50,6 +51,12 @@ const STENCIL_START_TIMEOUT_MS = 30_000;
 const STENCIL_USAGE_TIMEOUT_MS = 2_000;
 /** How Bun's WebSocket reports an upgrade answered with another status. */
 export const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
+||||||| 571236a1085b
+=======
+
+/** The route this transport's call goes to (Codex realtime). */
+export const CODEX_LIVE_ROUTE = { provider: LIVE_PROVIDER, id: "live" } as const;
+>>>>>>> 899836acd5f0
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
 /** Proxy scope of a custom live endpoint: `PI_PROXY_LIVE`, else `PI_PROXY`, else the standard variables. */
@@ -400,6 +407,7 @@ export class LiveTransport implements LiveCall {
 		return this.#sdpAnswer;
 	}
 
+<<<<<<< HEAD
 	/** Voice id the call was opened with, once signaled; unset when the account's selected voice is used. */
 	get voice(): string | undefined {
 		return this.#voice;
@@ -408,6 +416,12 @@ export class LiveTransport implements LiveCall {
 	/** Latest provider snapshot; only a valid `session.closed` report confirms a final total. */
 	get usage(): { usage: LiveUsage; final: boolean } | undefined {
 		return this.#usage;
+||||||| 571236a1085b
+=======
+	/** Whether the call is up: signaled, its media channel open and its sideband attached. */
+	get connected(): boolean {
+		return this.#state === "connected";
+>>>>>>> 899836acd5f0
 	}
 
 	/** Establish the media peer, signal the call, and wait for the data channel or sideband. */
@@ -571,9 +585,14 @@ export class LiveTransport implements LiveCall {
 		});
 		const fetchImpl = wrapFetchForProxy(fetch, LIVE_PROVIDER);
 		this.#options.signal?.throwIfAborted();
+		const body = JSON.stringify({
+			sdp: offer,
+			session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
+		});
 		const response = await fetchImpl(SIGNALING_URL, {
 			method: "POST",
 			headers,
+<<<<<<< HEAD
 			body: JSON.stringify({
 				sdp: offer,
 				session: buildLiveSessionPayload(this.#options.instructions, {
@@ -581,6 +600,14 @@ export class LiveTransport implements LiveCall {
 					initialItems: this.#options.initialItems,
 				}),
 			}),
+||||||| 571236a1085b
+			body: JSON.stringify({
+				sdp: offer,
+				session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
+			}),
+=======
+			body,
+>>>>>>> 899836acd5f0
 			signal: this.#options.signal,
 		});
 		const responseBody = await response.text();
@@ -899,7 +926,9 @@ export class LiveTransport implements LiveCall {
 		} catch {}
 	}
 
-	/** Serialize one Frameless Bidi control message onto the call's sideband WebSocket. */
+	/**
+	 * Serialize one Frameless Bidi control message onto the call's sideband WebSocket.
+	 */
 	send(message: LiveClientMessage): Promise<void> {
 		const operation = this.#sendTail.then(() => {
 			if (this.#state !== "connected") throw new Error("Live transport is not connected");

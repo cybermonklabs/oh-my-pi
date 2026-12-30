@@ -41,15 +41,31 @@ import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
+<<<<<<< HEAD
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
+||||||| 571236a1085b
+import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
+import type { CompactMode } from "../session/compact-modes";
+=======
+import type { DroppedPrompt, InputOrigin, PromptFollowUp } from "../session/agent-session-types";
+import type { CompactMode } from "../session/compact-modes";
+>>>>>>> 899836acd5f0
 import type { ToolActivityMode } from "./settings";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
+import type { ModelFallbackOf } from "../session/session-entries";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
+<<<<<<< HEAD
+||||||| 571236a1085b
+import type { ShakeMode } from "../session/shake-types";
+=======
+import type { RefreshSkillsOptions } from "../session/session-tools";
+import type { ShakeMode } from "../session/shake-types";
+>>>>>>> 899836acd5f0
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -77,6 +93,7 @@ import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
+	BlockIndex,
 	BlockOptions,
 	InputInterceptor,
 	OverlayHandle,
@@ -149,6 +166,11 @@ export type SubmittedUserInput = {
 	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
+	/**
+	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
+	 * and other submissions the mode makes. The session's prompt carries it.
+	 */
+	origin?: InputOrigin;
 	cancelled: boolean;
 	started: boolean;
 };
@@ -304,6 +326,8 @@ export interface ExecRunPresentation {
 	 * from now on (before, a provisional one built from the run).
 	 */
 	record(message: BashExecutionMessage | PythonExecutionMessage): void;
+	/** Admission fixes which conversation owns a live command's presentation. */
+	admitted(isCurrentConversation: () => boolean): void;
 }
 
 /** Options of {@link InteractiveModeContext.presentAssistant}. */
@@ -384,6 +408,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** The caller asks the user something before any prompt runs, and lifts the composer's submit gate after it. */
+	holdSubmit?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
 	startupBackgroundWork?: () => void;
 }
@@ -421,6 +447,11 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/**
+	 * The entry the transcript starts at under `display.historyReplayMessages`: the replay reads no tool start
+	 * marker of the session before it.
+	 */
+	transcriptFromEntryId?: string;
 }
 
 export interface RenderInitialMessagesOptions {
@@ -432,6 +463,7 @@ export interface RenderInitialMessagesOptions {
 	 */
 	renew?: boolean;
 	/**
+<<<<<<< HEAD
 	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
 	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
 	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
@@ -442,8 +474,16 @@ export interface RenderInitialMessagesOptions {
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
+||||||| 571236a1085b
+	 * Called synchronously, once, with the session context the committed transcript was built from.
+	 * Not called when a newer replay supersedes this one.
+=======
+	 * Called synchronously, once, with the session context the committed transcript was built from
+	 * and how many of the session's entries it read. Not called when a newer replay supersedes
+	 * this one.
+>>>>>>> 899836acd5f0
 	 */
-	onCommit?: (context: SessionContext) => void;
+	onCommit?: (context: SessionContext, entriesRead: number) => void;
 }
 
 export interface AgentHubOpenOptions {
@@ -715,8 +755,8 @@ export interface InteractiveModeContext {
 	/** While a queued compaction runs, the conversation the input it held in `compactionQueuedMessages`
 	 *  belongs to; checked when that input is flushed. */
 	compactionQueueOrigin: ConversationPosition | undefined;
-	/** The block showing each rendered message (user, assistant, custom, summaries). Replaces `transcriptMessageComponents`. */
-	transcriptBlocks: WeakMap<AgentMessage, TranscriptBlock>;
+	/** The block showing each rendered message (user, assistant, custom, summaries), while it is mounted. */
+	transcriptBlocks: BlockIndex<AgentMessage>;
 	/** Live tool calls by tool call id (several read ids share one group handle). */
 	pendingTools: Map<string, PendingTool>;
 	/** The user `!` run in progress, if any (its block draws it). */
@@ -820,7 +860,20 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
+<<<<<<< HEAD
 	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
+||||||| 571236a1085b
+	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
+	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+=======
+	 * The stored messages above the transcript shown under `display.historyReplayMessages`, read from the session;
+	 * empty while the transcript shows the whole history.
+	 */
+	historyBeforeTranscript(): readonly AgentMessage[];
+	/**
+	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
+	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+>>>>>>> 899836acd5f0
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -854,11 +907,8 @@ export interface InteractiveModeContext {
 	flushPendingCommandOutput(): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
-	/**
-	 * Remove every transcript block (disposing their roots, so timers and subscriptions stop) and
-	 * forget the block maps. Used before a full rebuild.
-	 */
-	resetTranscript(): void;
+	/** Replays the reset conversation while retaining only its live command presentations. */
+	replaceResetDisplay(): void;
 	showStatus(message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
@@ -928,6 +978,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -1081,7 +1132,7 @@ export interface InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;
@@ -1106,8 +1157,8 @@ export interface InteractiveModeContext {
 	): Promise<CompactionOutcome>;
 	openInBrowser(urlOrPath: string): void;
 	refreshSlashCommandState(cwd?: string): Promise<void>;
-	/** Reload session skills and derived `/skill:<name>` commands. */
-	refreshSkillState(): Promise<void>;
+	/** Reload session skills and derived `/skill:<name>` commands; `rediscover` re-emits `resources_discover`. */
+	refreshSkillState(options?: RefreshSkillsOptions): Promise<void>;
 	applyCwdChange(newCwd: string, options: CwdChangeOptions): Promise<boolean>;
 
 	// Selector handling
@@ -1121,8 +1172,16 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
-	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
+	/**
+	 * Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts
+	 * first when over context. `fallbackOf` records the selector the model stands in for, whose chain served it.
+	 */
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(options?: RewindOpen): Promise<void>;
 	showCopySelector(): Promise<void>;
@@ -1280,7 +1339,11 @@ export interface InteractiveModeContext {
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
+	): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
 	readonly sessionModes: ExtensionSessionModes;

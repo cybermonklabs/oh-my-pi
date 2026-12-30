@@ -28,8 +28,16 @@ import { createRoot, isUiNode, resolveChildren, signal, type UiNode } from "@oh-
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+<<<<<<< HEAD
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
+||||||| 571236a1085b
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { NATIVE_DOCK } from "../src/ui/shell/dock";
+=======
+import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { NATIVE_DOCK } from "../src/ui/shell/dock";
+>>>>>>> 899836acd5f0
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { keyEvent } from "./helpers/input-harness";
@@ -105,6 +113,7 @@ const lifecycle = (
 
 describe("InteractiveMode tray", () => {
 	let tempDir: TempDir;
+	let originalProject: string;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
@@ -129,8 +138,18 @@ describe("InteractiveMode tray", () => {
 		resetSettingsForTest();
 		native.set(true);
 		trayFeature.set(true);
+<<<<<<< HEAD
 		jobsFeature.set(false);
 		tempDir = TempDir.createSync("pi-tray-");
+||||||| 571236a1085b
+		tempDir = TempDir.createSync("@pi-tray-");
+=======
+		tempDir = TempDir.createSync("@pi-tray-");
+		// The status line reads the project dir's repository: move it first, or the mode reads the checkout running the
+		// tests.
+		originalProject = getProjectDir();
+		setProjectDir(tempDir.path());
+>>>>>>> 899836acd5f0
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();
@@ -138,6 +157,7 @@ describe("InteractiveMode tray", () => {
 	});
 
 	afterEach(async () => {
+<<<<<<< HEAD
 		for (const release of pending.splice(0)) release();
 		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
 			AgentRegistry.global().unregister(id);
@@ -150,6 +170,37 @@ describe("InteractiveMode tray", () => {
 		await session.dispose();
 		authStorage.close();
 		tempDir.removeSync();
+||||||| 571236a1085b
+		for (const release of pending.splice(0)) release();
+		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext"]) AgentRegistry.global().unregister(id);
+		for (const child of sessions.splice(0)) await child.dispose();
+		vi.restoreAllMocks();
+		mode.stop();
+		await mode.shell.stop();
+		term.dispose();
+		await manager.dispose();
+		await session.dispose();
+		authStorage.close();
+		tempDir.removeSync();
+=======
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			for (const release of pending.splice(0)) release();
+			for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext"]) AgentRegistry.global().unregister(id);
+			for (const child of sessions.splice(0)) await child.dispose();
+			vi.restoreAllMocks();
+			mode.stop();
+			await mode.shell.stop();
+			term.dispose();
+			await manager.dispose();
+			await session.dispose();
+			authStorage.close();
+		} finally {
+			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			tempDir.removeSync();
+		}
+>>>>>>> 899836acd5f0
 	});
 
 	const model = (models: ModelRegistry, id = "claude-sonnet-4-5") => {

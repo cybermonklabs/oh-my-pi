@@ -169,6 +169,8 @@ describe("advisor classifier-refusal fallback", () => {
 	it("retries the refusing primary after the session compacts", async () => {
 		const { s, advisorRequests, review, controls } = await startSession("refusal");
 		const refusals = advisorRequests.filter(id => id === advisorPrimary.id).length;
+		// The refusal cooled the primary for a fixed time, which no compaction ends: only the pin is left past it.
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
 
 		await review("turn before compaction stays on the fallback");
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals);

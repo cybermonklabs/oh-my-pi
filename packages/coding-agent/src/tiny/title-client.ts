@@ -23,7 +23,13 @@ import {
 	type InferOpenSpec,
 	smokeTestInferWorker,
 } from "../daemon/modules/infer";
-import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
+import {
+	commandEnvFromParent,
+	inferenceWorkerEnv,
+	nativeLibraryPathOverlay,
+	resolveWorkerSpawnCmd,
+	SMOKE_TEST_TIMEOUT_MS,
+} from "../subprocess/worker-client";
 import { MLX_DEVICE, resolveTinyModelDevicePreference, tinyMlxSupported, tinyModelDeviceSettingToEnv } from "./device";
 import { tinyModelDtypeSettingToEnv } from "./dtype";
 import { formatTitleUserMessage } from "./message-preproc";
@@ -221,7 +227,8 @@ async function mlxOpenSpec(
 				getTinyMlxModelDir(spec.mlxRepo),
 			],
 			cwd: os.homedir(),
-			env: inferenceWorkerEnv({
+			env: commandEnvFromParent({
+				...nativeLibraryPathOverlay($env, process.platform),
 				PYTHONUNBUFFERED: "1",
 				PYTHONIOENCODING: "utf-8",
 				TRANSFORMERS_VERBOSITY: "error",

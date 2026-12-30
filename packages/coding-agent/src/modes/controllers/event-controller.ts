@@ -3,7 +3,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-p
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { batch, isSettled, jsx, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -39,8 +39,11 @@ import {
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
+	detailsNameJob,
 	followsViewportOnly,
 	isSettledJobFrame,
+	jobCardParks,
+	ownJobsState,
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
@@ -69,6 +72,7 @@ import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
+import { RunningJob } from "../../ui/transcript/messages/async-cards";
 import { toolEditMode } from "../../ui/tools/edit";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { type RunActivity, type RunFlowStatus, setRunActivity, setRunStatus } from "../../utils/run-status";
@@ -78,6 +82,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayStepSummaries,
 	cfgDisplaySmoothStreaming,
+	cfgDisplayReduceMotion,
 	cfgErrorNotify,
 	cfgTerminalShowImages,
 	cfgTerminalShowProgress,
@@ -355,6 +360,24 @@ function usageLimitSubject(provider?: string): string {
 	return `${subject} usage limit reached`;
 }
 
+/** Match the pinned raw error while retaining display text and retry-recovery annotations. */
+function retryFailureDisplayText(
+	message: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage">,
+	finalError: string | undefined,
+	attempt: number,
+): string | undefined {
+	let errorMessage = message.errorMessage;
+	if (!errorMessage || finalError === undefined) return undefined;
+	const budgetPrefix = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: `;
+	const stripBudgetPrefix = errorMessage.startsWith(budgetPrefix) && !finalError.startsWith(budgetPrefix);
+	if (stripBudgetPrefix) errorMessage = errorMessage.slice(budgetPrefix.length);
+	if (finalError !== errorMessage && !finalError.startsWith(`${errorMessage}\n\n`)) return undefined;
+
+	let shown = AIError.errorDisplayText(message)!;
+	if (stripBudgetPrefix && shown.startsWith(budgetPrefix)) shown = shown.slice(budgetPrefix.length);
+	return shown + finalError.slice(errorMessage.length);
+}
+
 export class EventController {
 	#lastReadGroup: PendingTool | undefined = undefined;
 	/** Read groups closed to new reads whose block settles once their last pending read lands. */
@@ -373,13 +396,25 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
+	/** The custom messages painted from their own `message_start` or IRC event, by object: two messages can share a signature. */
+	#paintedCustomMessages = new WeakSet<object>();
 	// Start order belongs to the call, not to its provisional ID.
 	#runningToolIntents = new Map<string, { label: string; order: number }>();
 	#nextToolIntentOrder = 0;
 	#workingIntentCallId: string | undefined;
 	#workingIntent: string | undefined;
-	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
-	#backgroundCallIds = new Set<string>();
+	/**
+	 * Returned calls parked for their background job's frames ({@link parksAsBackground}), each with the details that
+	 * named its job when it parked (its result or a frame): the card's job is known once its frames stop coming.
+	 */
+	readonly #backgroundCallIds = new Map<string, unknown>();
+	/** The strip's cards after the transcript, by call id: running jobs whose call it holds no card for ({@link mountRunningJobs}). */
+	readonly #stripCards = new Map<string, PendingTool>();
+	/** The strip's rows, by job id: running jobs no frame named at the rebuild ({@link mountRunningJobs}). */
+	readonly #stripRows = new Map<
+		string,
+		{ readonly job: { readonly id: string; readonly agentId?: string }; readonly block: TranscriptBlock }
+	>();
 	/**
 	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
 	 * call was still executing, keyed by call id: a fast job can settle before
@@ -445,10 +480,24 @@ export class EventController {
 	// #handleMessageEnd / #handleAgentStart).
 	#pinnedErrorComponent: AssistantView | undefined = undefined;
 	/**
+<<<<<<< HEAD
 	 * The pinned turn's message and the error text it ended with: giving up, the session may
 	 * rewrite the message's own errorMessage ("Retry budget exhausted after …").
 	 */
 	#pinnedError: { readonly message: AssistantMessage; readonly text: string } | undefined = undefined;
+||||||| 571236a1085b
+	#pinnedErrorMessage: AssistantMessage | undefined = undefined;
+=======
+	 * The pinned failure: the live message, and its text as it was when pinned.
+	 * Turn recovery later rewrites the live message. A retry-cap failure gets a
+	 * new text that `auto_retry_end` names; a spent retry budget gets a
+	 * "Retry budget exhausted" prefix while `auto_retry_end` names the text at
+	 * pin time. Either names the pinned failure.
+	 */
+	#pinnedErrorMessage:
+		| { live: AssistantMessage; atPin: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage"> }
+		| undefined = undefined;
+>>>>>>> 899836acd5f0
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
@@ -621,13 +670,15 @@ export class EventController {
 			// paces streamed `md` itself (Tern) gets the text as it arrives: pacing it here too is wasted work.
 			getSmoothStreaming: () =>
 				cfgDisplaySmoothStreaming.get(this.ctx.settings) &&
+				cfgDisplayReduceMotion.get(this.ctx.settings) === "off" &&
 				!this.ctx.shell.native() &&
 				!this.ctx.viewSession.extensionRunner?.getAssistantTextRenderers?.().length,
 			getHideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			getProseOnlyThinking: () => this.ctx.proseOnlyThinking,
 		});
 		this.#toolArgsReveal = new ToolArgsRevealController({
-			getSmoothStreaming: () => cfgDisplaySmoothStreaming.get(this.ctx.settings),
+			getSmoothStreaming: () =>
+				cfgDisplaySmoothStreaming.get(this.ctx.settings) && cfgDisplayReduceMotion.get(this.ctx.settings) === "off",
 		});
 		this.composerPrediction = new ComposerPredictionController(ctx);
 		this.#handlers = {
@@ -795,7 +846,7 @@ export class EventController {
 	 * whose execution started and has not ended: their `tool_execution_end` can still arrive (#11136).
 	 */
 	#sealAbandonedForegroundTools(keepExecuting = false): void {
-		const keptIds = new Set(this.#backgroundCallIds);
+		const keptIds = new Set(this.#backgroundCallIds.keys());
 		if (keepExecuting) for (const toolCallId of this.#executionStartedCallIds) keptIds.add(toolCallId);
 		const kept = new Set<PendingTool>();
 		for (const toolCallId of keptIds) {
@@ -812,9 +863,9 @@ export class EventController {
 			this.ctx.pendingTools.delete(toolCallId);
 			this.#resolvePreview(toolCallId);
 		}
-		this.#backgroundCallIds = new Set(
-			Array.from(this.#backgroundCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
-		);
+		for (const toolCallId of this.#backgroundCallIds.keys()) {
+			if (!this.ctx.pendingTools.has(toolCallId)) this.#backgroundCallIds.delete(toolCallId);
+		}
 		this.#closedReadGroups.clear();
 		this.#finalizeAbandonedPostToolSegments();
 	}
@@ -1817,9 +1868,12 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
+		this.#paintedCustomMessages = new WeakSet();
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
+		this.#stripCards.clear();
+		this.#stripRows.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -2040,6 +2094,7 @@ export class EventController {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
+			this.#paintedCustomMessages.add(event.message);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
@@ -2170,11 +2225,17 @@ export class EventController {
 		}
 	}
 
+	/** Whether the transcript shows `message` already, painted from its own `message_start` or IRC event. */
+	hasPaintedCustomMessage(message: object): boolean {
+		return this.#paintedCustomMessages.has(message);
+	}
+
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);
 		if (this.#renderedCustomMessages.has(signature)) return;
 		this.#renderedCustomMessages.add(signature);
+		this.#paintedCustomMessages.add(event.message);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);
@@ -2476,9 +2537,9 @@ export class EventController {
 	 * via {@link resetTranscriptAnchors} before the rebuild repopulates it.
 	 * Ids whose component did not survive into `pendingTools` are skipped.
 	 */
-	markBackgroundCalls(toolCallIds: Iterable<string>): void {
-		for (const toolCallId of toolCallIds) {
-			if (this.ctx.pendingTools.has(toolCallId)) this.#backgroundCallIds.add(toolCallId);
+	markBackgroundCalls(calls: ReadonlyMap<string, unknown>): void {
+		for (const [toolCallId, details] of calls) {
+			if (this.ctx.pendingTools.has(toolCallId)) this.#backgroundCallIds.set(toolCallId, details);
 		}
 	}
 
@@ -2960,7 +3021,19 @@ export class EventController {
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
 				lastAssistant.errorPinned.set(true);
 				this.#pinnedErrorComponent = lastAssistant;
+<<<<<<< HEAD
 				this.#pinnedError = { message: event.message, text: event.message.errorMessage };
+||||||| 571236a1085b
+				this.#pinnedErrorMessage = event.message;
+=======
+				this.#pinnedErrorMessage = {
+					live: event.message,
+					atPin: {
+						errorMessage: event.message.errorMessage,
+						errorDisplayMessage: event.message.errorDisplayMessage,
+					},
+				};
+>>>>>>> 899836acd5f0
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
 				if (!recoverableEmptyOutput) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
@@ -2972,8 +3045,14 @@ export class EventController {
 									event.message.provider,
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
+<<<<<<< HEAD
 							: event.message.errorMessage,
 						event.message,
+||||||| 571236a1085b
+							: event.message.errorMessage,
+=======
+							: AIError.errorDisplayText(event.message)!,
+>>>>>>> 899836acd5f0
 					);
 				}
 			}
@@ -3107,9 +3186,169 @@ export class EventController {
 			} else {
 				if (isFinalAsyncState) this.#settledBeforeReturn.set(event.toolCallId, event);
 				const isError = asyncJobState(event.partialResult.details) === "failed";
-				component.updateResult({ ...event.partialResult, isError }, !viewportOnly, event.toolCallId);
+				// A card marked cancelled stays partial: a running frame must not read as the call's final result.
+				const partial = !viewportOnly || component.call?.facts.sealed() === true;
+				component.updateResult({ ...event.partialResult, isError }, partial, event.toolCallId);
+			}
+		} else if (this.#stripRows.size > 0) {
+			// A job a row shows sent its first frame: its card takes the row's place, also from the job's last frame.
+			const rows = this.#takeStripRows(event.partialResult.details);
+			if (rows.length > 0) {
+				this.#mountStripCard(event, rows[0]);
+				for (const row of rows) this.ctx.shell.transcript.remove(row);
 			}
 		}
+	}
+
+	/**
+	 * Old calls may lie outside the capped or collapsed transcript. Their unsettled frames and the job list provide
+	 * cards without reading stored history; preserved cards must not acquire a second card or fallback row.
+	 */
+	mountRunningJobs(tail: { readonly preserved?: ReadonlySet<string>; readonly jobDetails: readonly unknown[] }): void {
+		const transcript = this.ctx.shell.transcript;
+		for (const [toolCallId, card] of this.#stripCards) {
+			if (tail.preserved?.has(toolCallId)) continue;
+			transcript.remove(card.block);
+			this.#stripCards.delete(toolCallId);
+		}
+		for (const { block } of this.#stripRows.values()) transcript.remove(block);
+		this.#stripRows.clear();
+		// Tern lists running jobs in its tray; a text terminal draws no live line for a job but this strip.
+		const native = this.ctx.shell.native();
+		if (native) return;
+		const session = this.ctx.viewSession;
+		const running = session.getAsyncJobSnapshot?.()?.running ?? [];
+		if (running.length === 0) return;
+		const frames = session.unsettledToolExecutionUpdates?.() ?? [];
+		for (const frame of frames) {
+			if (this.ctx.pendingTools.has(frame.toolCallId) || tail.preserved?.has(frame.toolCallId)) continue;
+			// A view of a session homed on a worker keeps the frames it was sent, and the worker sends none for a job
+			// that ended while its session was away from its agent (a compaction), so the job list decides.
+			if (running.some(job => detailsNameJob(frame.partialResult.details, job))) this.#mountStripCard(frame);
+		}
+		// A parked card shows its job, also one the rebuild kept live whose call returned: the return dropped its frame.
+		const named = [...frames.map(frame => frame.partialResult.details), ...tail.jobDetails];
+		for (const [toolCallId, details] of this.#backgroundCallIds) {
+			if (this.ctx.pendingTools.has(toolCallId) || tail.preserved?.has(toolCallId)) named.push(details);
+		}
+		for (const job of running) {
+			if (!jobCardParks(job.type, native) || named.some(details => detailsNameJob(details, job))) continue;
+			const block = this.ctx.present(() =>
+				jsx(RunningJob, { job, visible: () => this.ctx.toolActivity !== "hidden" }),
+			);
+			this.#stripRows.set(job.id, { job, block });
+		}
+	}
+
+	/**
+	 * Each parked card follows its own jobs: while none runs and one was cancelled but has not ended, the card is
+	 * marked cancelled and still takes the job's frames; once every one has ended or is gone, it is released. Another
+	 * job settling never releases it. The pass runs behind the events already sent ({@link runSerialized}): the last
+	 * frame a job sends before its run ends reaches the card first and settles it from that frame. The strip follows
+	 * the running list and leaves at once.
+	 */
+	settleRunningJobs(): void {
+		if (this.#stripRows.size === 0 && this.#stripCards.size === 0 && this.#backgroundCallIds.size === 0) return;
+		void this.runSerialized(async () => {
+			const session = this.ctx.viewSession;
+			// The default snapshot lists only the five newest settled jobs, so an older cancelled one would be missing.
+			// Every settled job stays listed until the job manager evicts it, within its retention window (5 min by
+			// default), which bounds the full list.
+			const snapshot = session.getAsyncJobSnapshot?.({ recentLimit: Number.POSITIVE_INFINITY });
+			const running = snapshot?.running ?? [];
+			const stateOf = (toolCallId: string): "running" | "cancelled" | undefined => {
+				const frame = session.toolExecutionUpdate?.(toolCallId)?.partialResult.details;
+				const parked = this.#backgroundCallIds.get(toolCallId);
+				return ownJobsState(snapshot, job => detailsNameJob(frame, job) || detailsNameJob(parked, job));
+			};
+			const transcript = this.ctx.shell.transcript;
+			for (const [jobId, { block }] of this.#stripRows) {
+				if (running.some(job => job.id === jobId)) continue;
+				transcript.remove(block);
+				this.#stripRows.delete(jobId);
+			}
+			for (const [toolCallId, card] of this.#stripCards) {
+				if (stateOf(toolCallId) === "running") continue;
+				transcript.remove(card.block);
+				if (this.ctx.pendingTools.get(toolCallId) === card) this.#releasePendingTool(toolCallId, card);
+				this.#backgroundCallIds.delete(toolCallId);
+				this.#stripCards.delete(toolCallId);
+			}
+			for (const toolCallId of this.#backgroundCallIds.keys()) {
+				const card = this.ctx.pendingTools.get(toolCallId);
+				if (card === undefined) {
+					this.#backgroundCallIds.delete(toolCallId);
+					continue;
+				}
+				const state = stateOf(toolCallId);
+				if (state === "running") continue;
+				// Rows already in scrollback are not rewritten: such a card is released as it stands, as a frame would.
+				if (state === "cancelled" && !transcript.contentInHistory(card.block)) {
+					if (card.call?.facts.sealed() === true) continue;
+					const result = card.call?.facts.result();
+					if (result !== undefined) card.updateResult(result, true, toolCallId);
+					card.seal();
+					continue;
+				}
+				this.#backgroundCallIds.delete(toolCallId);
+				card.seal();
+				this.#releasePendingTool(toolCallId, card);
+			}
+		});
+	}
+
+	/**
+	 * Takes out of the strip the rows of the jobs `details` name, and returns their blocks, still mounted: the caller
+	 * mounts a card before the first one, then removes them.
+	 */
+	#takeStripRows(details: unknown): TranscriptBlock[] {
+		const blocks: TranscriptBlock[] = [];
+		for (const [jobId, { job, block }] of this.#stripRows) {
+			if (!detailsNameJob(details, job)) continue;
+			blocks.push(block);
+			this.#stripRows.delete(jobId);
+		}
+		return blocks;
+	}
+
+	#mountStripCard(
+		frame: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
+		before?: TranscriptBlock,
+	): void {
+		const details = frame.partialResult.details;
+		const native = this.ctx.shell.native();
+		const running = parksAsBackground(frame.toolName, details, native);
+		if (!running && !(before !== undefined && isSettledJobFrame(details))) return;
+		const session = this.ctx.viewSession;
+		const tool = session.getToolByName(frame.toolName);
+		const card = this.ctx.presentToolCall(
+			{
+				name: toolRenderName(frame.toolName, tool),
+				args: frame.args,
+				tool,
+				id: frame.toolCallId,
+				cwd: session.sessionManager.getCwd(),
+			},
+			before !== undefined ? { before } : undefined,
+		);
+		card.setArgsComplete(frame.toolCallId);
+		this.#stripCards.set(frame.toolCallId, card);
+		if (!running) {
+			settleWithJobFrame(card, frame.partialResult, frame.toolCallId);
+			return;
+		}
+		// The viewport rule holds here too: a bash card draws each frame as a static result and stops taking them
+		// once its content reaches scrollback (`followsViewportOnly`).
+		const isError = asyncJobState(details) === "failed";
+		card.updateResult(
+			{ ...frame.partialResult, isError },
+			!followsViewportOnly(frame.toolName, native),
+			frame.toolCallId,
+		);
+		card.parkAsBackground();
+		this.ctx.shell.transcript.settle(card.block);
+		this.ctx.pendingTools.set(frame.toolCallId, card);
+		this.#backgroundCallIds.set(frame.toolCallId, details);
 	}
 
 	#settleHeldCompletionIfPresent(toolCallId: string, component: PendingTool): void {
@@ -3216,7 +3455,19 @@ export class EventController {
 		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
 		if (parks) {
 			component.parkAsBackground();
+<<<<<<< HEAD
 			this.#backgroundCallIds.add(event.toolCallId);
+||||||| 571236a1085b
+			// The call returned: its card is final for the transcript (a native terminal still
+			// repaints it with the job's frames; a plain one retires it as it stands).
+			this.ctx.shell.transcript.settle(component.block);
+			this.#backgroundCallIds.add(event.toolCallId);
+=======
+			// The call returned: its card is final for the transcript (a native terminal still
+			// repaints it with the job's frames; a plain one retires it as it stands).
+			this.ctx.shell.transcript.settle(component.block);
+			this.#backgroundCallIds.set(event.toolCallId, event.result.details);
+>>>>>>> 899836acd5f0
 		} else {
 			this.#releasePendingTool(event.toolCallId, component);
 			this.#backgroundCallIds.delete(event.toolCallId);
@@ -3502,8 +3753,16 @@ export class EventController {
 	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
 		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+<<<<<<< HEAD
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
 		if (!last || last.stopReason === "aborted" || this.ctx.session.activeVoiceCall) return { state: "idle" };
+||||||| 571236a1085b
+		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
+		if (!last || last.stopReason === "aborted") return { state: "idle" };
+=======
+		if (last?.stopReason === "error") return { state: "error", msg: AIError.errorDisplayText(last) };
+		if (!last || last.stopReason === "aborted") return { state: "idle" };
+>>>>>>> 899836acd5f0
 		return { state: "done" };
 	}
 
@@ -3741,7 +4000,13 @@ export class EventController {
 		// `auto_retry_end` marks the attempt recovered or superseded, or restores
 		// its error when the saga fails without accounting for it.
 		const model = this.ctx.viewSession.model;
+<<<<<<< HEAD
 		const provider = this.#pinnedError?.message.provider ?? model?.provider;
+||||||| 571236a1085b
+		const provider = this.#pinnedErrorMessage?.provider ?? model?.provider;
+=======
+		const provider = this.#pinnedErrorMessage?.live.provider ?? model?.provider;
+>>>>>>> 899836acd5f0
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -3782,15 +4047,25 @@ export class EventController {
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
 		this.#retryPending = false;
 		this.ctx.clearWorking("retry");
+<<<<<<< HEAD
 		const pinned = this.#pinnedError;
 		// The error as the turn ended it, or as the session rewrote it giving up: a spent retry
 		// budget reports the former as finalError, an empty-output cap the latter.
 		const pinnedError = pinned && (pinned.text === event.finalError ? pinned.text : pinned.message.errorMessage);
+||||||| 571236a1085b
+		const pinnedError = this.#pinnedErrorMessage?.errorMessage;
+=======
+		const pinned = this.#pinnedErrorMessage;
+		// Recovery can prefix the live text before pinning and append pool/context-fit
+		// diagnostics to finalError. Match raw text, then retain both kinds of detail.
+		const pinnedFailureText =
+			pinned === undefined
+				? undefined
+				: (retryFailureDisplayText(pinned.live, event.finalError, event.attempt) ??
+					retryFailureDisplayText(pinned.atPin, event.finalError, event.attempt));
+>>>>>>> 899836acd5f0
 		const terminalFailurePinned =
-			!event.success &&
-			this.#pinnedErrorComponent !== undefined &&
-			pinnedError !== undefined &&
-			pinnedError === event.finalError;
+			!event.success && this.#pinnedErrorComponent !== undefined && pinnedFailureText !== undefined;
 		let stalePinnedErrorCleared = false;
 		if (!event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
 			this.#pinnedErrorComponent.errorPinned.set(false);
@@ -3838,10 +4113,21 @@ export class EventController {
 		this.#clearRetrySupersededAssistantComponents();
 		if (!event.success) {
 			if (terminalFailurePinned) {
+				// Keep the request dump, provider explanation and terminal annotations.
 				const terminalError = this.#restorePinnedErrorInline
+<<<<<<< HEAD
 					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
 					: (pinnedError ?? event.finalError);
 				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
+||||||| 571236a1085b
+					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
+					: (pinnedError ?? event.finalError);
+				if (terminalError) this.ctx.showPinnedError(terminalError);
+=======
+					? `Retry failed after ${event.attempt} attempts: ${pinnedFailureText || "Unknown error"}`
+					: pinnedFailureText;
+				if (terminalError) this.ctx.showPinnedError(terminalError);
+>>>>>>> 899836acd5f0
 				this.#restorePinnedErrorInline = true;
 			} else {
 				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);

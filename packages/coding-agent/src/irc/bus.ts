@@ -12,7 +12,14 @@
 import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type PersistedJournalAliasMatch,
+	persistedJournalAliasMatcher,
+	samePersistedPeer,
+	suppressedTranscriptNote,
+} from "../registry/persisted-agents";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
@@ -20,7 +27,22 @@ import { parsePeerAddress } from "./mesh-protocol";
 interface IrcWaiter {
 	filter: IrcWaitFilter;
 	resolve: (msg: IrcMessage) => void;
+	/** End the wait with `null`, as a timeout does. */
 	cancel: () => void;
+}
+
+/**
+ * Why a message addressed to a name the registry resolves to another agent
+ * cannot be sent by that agent itself: a pane resumed on a subagent's
+ * transcript runs it as its own session, so the transcript's name and the
+ * sender are one agent.
+ */
+function ownTranscriptRefusal(to: string, agentId: string): IrcDeliveryReceipt {
+	return {
+		to,
+		outcome: "failed",
+		error: `"${to}" is this session's own transcript, running here as "${agentId}". Nothing to send it to.`,
+	};
 }
 
 /** Which messages a bus {@link IrcBusApi.wait} consumes. */
@@ -55,6 +77,14 @@ interface SendMark {
 	excerpt: string;
 }
 
+/** A send awaiting its delivery, and whether the bus forgot either end meanwhile (see {@link IrcBus.forgetAgent}). */
+interface InFlightSend {
+	from: string;
+	to: string;
+	fromForgotten: boolean;
+	toForgotten: boolean;
+}
+
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 /** Longest message excerpt the bus keeps per sender → recipient pair. */
@@ -78,19 +108,97 @@ export interface UnansweredSend {
 	ask: string;
 	/** Opening text of the agent's latest progress note since, when `promised`. */
 	promise?: string;
+	/** The agent asked has accepted an explicit message back that still awaits a receipt. */
+	pendingReply?: boolean;
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	localOnly?: boolean;
+	parkIfStarting?: boolean;
+	/** The local recipient found after the original address was reserved. */
+	resolvedTo?: string;
+	sequence?: number;
+};
+
+export interface QueuedSendOptions {
+	broadcast?: boolean;
+	/** A transcript of the session tree in which delivery looks up a name the registry lacks. */
+	sessionFileHint?: string | null;
+	/** Finds that tree's root in an indexed store. */
+	lookupRoot?: () => Promise<string | undefined>;
+	/** Delivery also resolves the target as {@link resolveLocalIrcRecipient} does. */
+	resolveLocalNames?: boolean;
+	/** The automatic answer of a wake turn, not an explicit message of the sender. */
+	wakeRelay?: boolean;
+}
+
+/** Whether an unregistered name is another name of one recipient's journal. */
+interface AliasProbe {
+	journal: string;
+	/** The delivery while the name may be this recipient's; ends at once when it is not. */
+	wait: Promise<void>;
+	missed: boolean;
+}
+
+interface QueuedRecipient {
+	id: string;
+	journal: string | null;
+	done: PromiseWithResolvers<void>;
+	matchAlias?: PersistedJournalAliasMatch;
+	/** Alias checks of this leg, by the recipient asked about. */
+	probes?: Map<string, AliasProbe>;
+}
+
+interface QueuedSend {
+	from: string;
+	at: number;
+	broadcast: boolean;
+	resolveLocalNames: boolean;
+	wakeRelay: boolean;
+	targets: Map<string, QueuedRecipient>;
+}
+
+/** Resolve an exact local address, the caller's parent, or one unique case-insensitive ID. */
+export function resolveLocalIrcRecipient(registry: AgentRegistryApi, from: string, named: string): string {
+	if (named === "all" || registry.get(named)) return named;
+	const lower = named.toLowerCase();
+	if (lower === "parent") {
+		const parentId = registry.get(from)?.parentId;
+		if (parentId) return parentId;
+	}
+	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
+	return match && others.length === 0 ? match.id : named;
+}
+
+function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {
+	const result = (tails.get(key) ?? Promise.resolve()).then(run);
+	const clear = () => {
+		if (tails.get(key) === tail) tails.delete(key);
+	};
+	const tail = result.then(clear, clear);
+	tails.set(key, tail);
+	return result;
+}
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
+	/** Reserve one sequence for all of an accepted send's legs, before any discovery or revival. */
+	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
+	/**
+	 * Explicit direct messages `from` sent `to`, or may have sent it under another name of its session, at or
+	 * after `sinceTs` that still await their receipt. Each settles with its delivery, or once the name proves
+	 * to be another agent's.
+	 */
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[];
+	/** Calls `listener` when a queued direct send to `to` settles, or proves to be for another agent. */
+	onQueuedSendSettled(to: string, listener: () => void): () => void;
 	/** When `from` last sent `to` a message that ends a wait of `to`'s (not broadcast, not progress); undefined if never. */
 	lastMessageAt(from: string, to: string): number | undefined;
 	/** Block until a message for `agentId` that `filter` accepts arrives; null on timeout. */
@@ -122,6 +230,19 @@ export interface IrcBusApi {
 	 * relay into the main transcript, no mesh. Rejects with the receiver's error, or when none is attached.
 	 */
 	handToReceiver(agentId: string, message: Pick<IrcMessage, "from" | "body">): Promise<void>;
+	/**
+	 * Drop the marks of what `agentId` sent, the direct marks of what was sent
+	 * to it, the other marks of what agents no longer live sent it, its
+	 * buffered messages and its pending waits, which end with `null`, unless it
+	 * is live; see {@link IrcBus.forgetAgent}.
+	 */
+	forgetAgent(agentId: string): void;
+	/**
+	 * Keep `agentId`'s sent and progress marks, which its wake turn's relay
+	 * asks once the turn ends, through a park, kill or removal until the
+	 * returned release runs; see {@link IrcBus.holdSentMarks}.
+	 */
+	holdSentMarks(agentId: string): () => void;
 }
 
 /** Takes messages for an agent with no local session; see {@link IrcBusApi.attachReceiver}. */
@@ -145,12 +266,22 @@ export class IrcBus implements IrcBusApi {
 
 	/** Install the process-global bus. Worker bootstrap only. */
 	static installGlobal(api: IrcBusApi): void {
-		IrcBus.#global = api;
+		IrcBus.#replaceGlobal(api);
 	}
 
 	/** Reset the global bus. Test-only. */
 	static resetGlobalForTests(): void {
-		IrcBus.#global = undefined;
+		IrcBus.#replaceGlobal(undefined);
+	}
+
+	/**
+	 * Make `next` the global bus. The bus it replaces stops following its
+	 * registry; a worker's proxy follows none.
+	 */
+	static #replaceGlobal(next: IrcBusApi | undefined): void {
+		const previous = IrcBus.#global;
+		if (previous instanceof IrcBus && previous !== next) previous.#unsubscribe();
+		IrcBus.#global = next;
 	}
 
 	/**
@@ -161,6 +292,18 @@ export class IrcBus implements IrcBusApi {
 	 */
 	static recordReply(from: string, to: string): void {
 		IrcBus.#global?.recordReply(from, to);
+	}
+
+	/**
+	 * Forget agent `agentId` once a job manager evicted the last job that ran
+	 * it: the marks of what it sent, and of what was sent to it, answer nothing
+	 * any more, and a later message to it (a revived agent) records fresh ones.
+	 * A live sender keeps its mark of what it sent the agent, which its wake
+	 * turn's relay still asks. An agent still live keeps everything until it is
+	 * parked, killed or unregistered. With no bus yet nothing was recorded.
+	 */
+	static forgetAgent(agentId: string): void {
+		IrcBus.#global?.forgetAgent(agentId);
 	}
 
 	readonly #registry: AgentRegistryApi;
@@ -180,12 +323,26 @@ export class IrcBus implements IrcBusApi {
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 	readonly #receivers = new Map<string, IrcReceiver>();
+	/** Sends awaiting their delivery; {@link forgetAgent} flags those from or to the agent it forgets. */
+	readonly #inFlight = new Set<InFlightSend>();
+	readonly #deliveryTails = new Map<string, Promise<void>>();
+	readonly #queuedSends = new Map<number, QueuedSend>();
+	readonly #queuedSendListeners = new Map<string, Set<() => void>>();
+	/** Open {@link holdSentMarks} holds, by agent. */
+	readonly #sentMarkHolds = new Map<string, number>();
+	readonly #unsubscribe: () => void;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
 		this.#registry = registry;
 		// Lazy: the lifecycle global self-constructs against the global registry,
 		// so only touch it when a parked recipient actually needs reviving.
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
+		// An agent that stops being live (parked, killed, unregistered) keeps no
+		// marks, so a parked agent keeps only its registry record. Every status
+		// change asks; forgetAgent skips an agent that is still live.
+		this.#unsubscribe = registry.onChange(event => {
+			if (event.type !== "metadata_changed") this.forgetAgent(event.ref.id);
+		});
 	}
 
 	/**
@@ -199,25 +356,58 @@ export class IrcBus implements IrcBusApi {
 	 * context, so buffering it too would double-deliver via a later
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
+	 *
+	 * A name the registry resolves to an agent registered under another id —
+	 * the transcript a pane is running, which peers know by its file name — is
+	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
+	 * all name the agent that received it.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
-		// Taken before delivery: a reply sent while this message is still being
-		// delivered must still order after it.
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
+	async send(
+		{ localOnly, parkIfStarting, resolvedTo, sequence, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+	): Promise<IrcDeliveryReceipt> {
+		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
+		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
+		if (sequence !== undefined && !leg) {
+			return { to: msg.to, outcome: "failed", error: "Message reservation has closed." };
+		}
+		try {
+			const target = resolvedTo ?? msg.to;
+			const resolved = this.#registry.get(target)?.id ?? target;
+			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
+			const message: IrcMessage = { ...msg, to: resolved, id: Snowflake.next(), ts: queued?.at ?? Date.now() };
+			const mark: SendMark = { ts: message.ts, seq: sequence ?? ++this.#sendSeq, excerpt: excerptOf(message.body) };
+			const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
+			this.#inFlight.add(flight);
+			let receipt: IrcDeliveryReceipt;
+			try {
+				if (leg) await this.#waitForEarlierSends(message, mark.seq, leg);
+				const routed = await this.#route(message, { localOnly, parkIfStarting, orderedSignal }, flight);
+				receipt = "delivery" in routed ? await routed.delivery : routed;
+			} finally {
+				this.#inFlight.delete(flight);
+			}
+			// An agent forgotten during delivery records nothing after it parks, unless its sent marks are held.
+			if (receipt.outcome === "failed" || (flight.fromForgotten && !this.#keepsSentMarks(message.from))) {
+				return receipt;
+			}
+			const recipientForgotten = flight.toForgotten && !isLive(this.#registry.get(flight.to));
+			if (recipientForgotten && !this.#keepsSentMarks(message.from)) return receipt;
+			// The receipt names who received it: the lifecycle can readdress the
+			// message after this call resolved the name.
 			if (message.progress) {
-				this.#record(this.#lastProgress, message.from, message.to, mark);
+				this.#record(this.#lastProgress, message.from, receipt.to, mark);
 			} else {
-				this.#record(this.#lastSent, message.from, message.to, mark);
-				if (!message.broadcast) {
-					this.#record(this.#lastReply, message.from, message.to, mark);
-					if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, message.to, mark);
+				this.#record(this.#lastSent, message.from, receipt.to, mark);
+				if (!recipientForgotten && !message.broadcast) {
+					this.#record(this.#lastReply, message.from, receipt.to, mark);
+					if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, receipt.to, mark);
 				}
 			}
+			return receipt;
+		} finally {
+			leg?.done.resolve();
 		}
-		return receipt;
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
@@ -269,12 +459,229 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/**
+	 * Instance half of {@link IrcBus.forgetAgent}: drops the agent's row from
+	 * each mark table; its entry in every other agent's direct and job-reply
+	 * rows, and in the sent and progress rows of every agent not live; each row
+	 * left empty; its mailbox; and its pending waits, which end with `null` as a
+	 * timeout does. A live agent (`running` or `idle`: it has a session) keeps
+	 * its marks, mail and waits, as a turn of it may still read them: the
+	 * wake-turn relay asks {@link sentSince} after the turn has gone idle. For
+	 * the same reason a live sender keeps its sent and progress marks for the
+	 * forgotten agent, so a waker that parked during the turn that answered it
+	 * is not sent that answer again, which would revive it; those go once the
+	 * sender itself is forgotten. An agent whose sent marks are held
+	 * ({@link holdSentMarks}: its wake turn's relay has yet to ask them) keeps
+	 * its sent and progress rows, and is a sender that keeps them for a
+	 * forgotten agent too, until the hold is released. The direct marks go on
+	 * both sides at once, so {@link unansweredSends} never meets a question
+	 * whose answer was dropped, and a question the agent asks once revived
+	 * orders after every mark kept for it ({@link SendMark.seq}). Nothing goes
+	 * until this bus's registry reports the agent parked, aborted or gone. A
+	 * send still delivering from it then records no mark unless its sent marks
+	 * are held; one still delivering to it records only a live or held sender's
+	 * sent or progress mark, no direct mark, and buffers nothing for it.
+	 */
+	forgetAgent(agentId: string): void {
+		if (isLive(this.#registry.get(agentId))) return;
+		const held = this.#sentMarkHolds.has(agentId);
+		for (const table of [this.#lastSent, this.#lastReply, this.#lastDirect, this.#lastProgress, this.#lastJobReply]) {
+			const sendersKeep = table === this.#lastSent || table === this.#lastProgress;
+			if (!(held && sendersKeep)) table.delete(agentId);
+			for (const [from, marks] of table) {
+				if (sendersKeep && this.#keepsSentMarks(from)) continue;
+				if (marks.delete(agentId) && marks.size === 0) table.delete(from);
+			}
+		}
+		this.#mailboxes.delete(agentId);
+		const waiters = this.#waiters.get(agentId);
+		this.#waiters.delete(agentId);
+		for (const waiter of waiters ?? []) waiter.cancel();
+		for (const flight of this.#inFlight) {
+			if (flight.from === agentId) flight.fromForgotten = true;
+			if (flight.to === agentId) flight.toForgotten = true;
+		}
+	}
+
+	/**
+	 * Keep `agentId`'s sent and progress marks until the returned release
+	 * runs, whether the agent stays live or not: the task executor holds them
+	 * through a wake turn, whose relay asks {@link sentSince} once the turn's
+	 * owned work has settled, and the idle TTL can park the agent before then.
+	 * Without the hold, forgetting the parked agent drops its mark of the
+	 * answer it sent its waker, and the relay sends that answer again, reviving
+	 * a parked waker. The last release forgets what a forgotten agent kept;
+	 * releasing twice does nothing.
+	 */
+	holdSentMarks(agentId: string): () => void {
+		this.#sentMarkHolds.set(agentId, (this.#sentMarkHolds.get(agentId) ?? 0) + 1);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const left = (this.#sentMarkHolds.get(agentId) ?? 1) - 1;
+			if (left > 0) {
+				this.#sentMarkHolds.set(agentId, left);
+				return;
+			}
+			this.#sentMarkHolds.delete(agentId);
+			this.forgetAgent(agentId);
+		};
+	}
+
+	/** Whether `agentId` keeps its sent and progress marks: it is live, or they are held ({@link holdSentMarks}). */
+	#keepsSentMarks(agentId: string): boolean {
+		return this.#sentMarkHolds.has(agentId) || isLive(this.#registry.get(agentId));
+	}
+
+	/**
 	 * Whether `from` successfully sent `to` anything, progress included, at or
 	 * after `sinceTs`. The wake-turn relay uses it to skip agents that already
 	 * answered their waker themselves, or promised it a later answer.
 	 */
 	sentSince(from: string, to: string, sinceTs: number): boolean {
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
+	}
+
+	trackQueuedSend(
+		from: string,
+		targets: string[],
+		settled: Promise<void>,
+		{
+			broadcast = false,
+			sessionFileHint,
+			lookupRoot,
+			resolveLocalNames = false,
+			wakeRelay = false,
+		}: QueuedSendOptions = {},
+	): number {
+		const legs = new Map<string, QueuedRecipient>();
+		for (const target of targets) {
+			const ref = this.#registry.get(target);
+			legs.set(target, {
+				id: ref?.id ?? target,
+				journal: ref?.sessionFile ?? null,
+				done: Promise.withResolvers<void>(),
+				matchAlias:
+					!ref && sessionFileHint ? persistedJournalAliasMatcher(sessionFileHint, target, lookupRoot) : undefined,
+			});
+		}
+		const seq = ++this.#sendSeq;
+		const send: QueuedSend = { from, at: Date.now(), broadcast, resolveLocalNames, wakeRelay, targets: legs };
+		this.#queuedSends.set(seq, send);
+		const finish = () => {
+			this.#queuedSends.delete(seq);
+			for (const [target, leg] of legs) {
+				leg.done.resolve();
+				if (broadcast) continue;
+				const recipients = new Set(leg.probes?.keys());
+				recipients.add(this.#queuedRecipient(send, target)?.id ?? target);
+				for (const recipient of recipients) this.#notifyQueuedSendChanged(from, recipient);
+			}
+		};
+		// A dead worker rejects its exported promise, which also ends the obligation.
+		void settled.then(finish, finish);
+		return seq;
+	}
+
+	#notifyQueuedSendChanged(from: string, to: string): void {
+		for (const listener of this.#queuedSendListeners.get(to) ?? []) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("IRC queued send listener failed", { from, to, error: String(error) });
+			}
+		}
+	}
+
+	/** The registered agent that `target` of `send` names now. */
+	#queuedRecipient(send: QueuedSend, target: string): AgentRef | undefined {
+		return this.#registry.get(
+			send.resolveLocalNames ? resolveLocalIrcRecipient(this.#registry, send.from, target) : target,
+		);
+	}
+
+	/**
+	 * The delivery of `leg` when it is, or may be, for agent `to` with this `journal`. While the registry lacks
+	 * the name, an attached recipient (`mayBeAlias`) is checked for it on disk, once per recipient and journal.
+	 */
+	#deliveryTo(
+		send: QueuedSend,
+		target: string,
+		leg: QueuedRecipient,
+		to: string,
+		journal: string | null,
+		mayBeAlias: boolean,
+	): Promise<void> | undefined {
+		const ref = this.#queuedRecipient(send, target);
+		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) return leg.done.promise;
+		const matchAlias = leg.matchAlias;
+		if (ref || !mayBeAlias || !journal || !matchAlias) return undefined;
+		const probes = (leg.probes ??= new Map());
+		const cached = probes.get(to);
+		if (cached?.journal === journal) return cached.missed ? undefined : cached.wait;
+		const probe: AliasProbe = {
+			journal,
+			missed: false,
+			wait: matchAlias(journal)
+				.catch(() => false)
+				.then(matches => {
+					const bound = this.#queuedRecipient(send, target);
+					if (bound ? samePersistedPeer(bound.id, to, bound.sessionFile, journal) : matches) {
+						return leg.done.promise;
+					}
+					probe.missed = true;
+					this.#notifyQueuedSendChanged(send.from, to);
+				}),
+		};
+		probes.set(to, probe);
+		return probe.wait;
+	}
+
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
+		return this.#replyDeliveries(from, to, sinceTs);
+	}
+
+	/** With `afterSequence`, every direct send reserved after it counts, a wake turn's automatic answer included. */
+	#replyDeliveries(from: string, to: string, sinceTs: number, afterSequence?: number): Promise<void>[] {
+		const deliveries: Promise<void>[] = [];
+		const ref = this.#registry.get(to);
+		for (const [seq, queued] of this.#queuedSends) {
+			if (queued.from !== from || queued.broadcast || queued.at < sinceTs) continue;
+			if (afterSequence === undefined ? queued.wakeRelay : seq <= afterSequence) continue;
+			for (const [target, leg] of queued.targets) {
+				const wait = this.#deliveryTo(queued, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
+				if (wait) deliveries.push(wait);
+			}
+		}
+		return deliveries;
+	}
+
+	async #waitForEarlierSends(message: IrcMessage, sequence: number, recipient: QueuedRecipient): Promise<void> {
+		const earlierDeliveries: Promise<void>[] = [];
+		const ref = this.#registry.get(message.to);
+		const journal = ref?.sessionFile ?? recipient.journal;
+		for (const [seq, earlier] of this.#queuedSends) {
+			if (seq >= sequence) break;
+			if (earlier.from !== message.from) continue;
+			for (const [target, leg] of earlier.targets) {
+				const wait =
+					leg.id === recipient.id
+						? leg.done.promise
+						: this.#deliveryTo(earlier, target, leg, message.to, journal, Boolean(ref?.session));
+				if (wait) earlierDeliveries.push(wait);
+			}
+		}
+		await Promise.all(earlierDeliveries);
+	}
+
+	onQueuedSendSettled(to: string, listener: () => void): () => void {
+		let listeners = this.#queuedSendListeners.get(to);
+		if (!listeners) this.#queuedSendListeners.set(to, (listeners = new Set()));
+		listeners.add(listener);
+		return () => {
+			listeners.delete(listener);
+			if (listeners.size === 0) this.#queuedSendListeners.delete(to);
+		};
 	}
 
 	/**
@@ -301,34 +708,52 @@ export class IrcBus implements IrcBusApi {
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
+			if (this.#replyDeliveries(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) row.pendingReply = true;
 			unanswered.push(row);
 		}
 		return unanswered;
 	}
 
-	/**
-	 * When `from` last sent `to` a message that ends a wait of `to`'s: a
-	 * non-broadcast message that is not progress (wake relays included). A
-	 * block `to` took before then is ending, however long its release takes.
-	 */
+	/** Last non-broadcast, non-progress message, including a wake relay, that ends the recipient's wait. */
 	lastMessageAt(from: string, to: string): number | undefined {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #route(
+		incoming: IrcMessage,
+		options: { localOnly?: boolean; parkIfStarting?: boolean; orderedSignal?: AbortSignal },
+		flight: InFlightSend,
+	): Promise<IrcDeliveryReceipt | { delivery: Promise<IrcDeliveryReceipt> }> {
+		const { orderedSignal } = options;
+		orderedSignal?.throwIfAborted();
+		let message = incoming;
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
+			return this.#dispatch(message, orderedSignal, () =>
+				mesh.send(peer, message.from, message.body, message.progress),
+			);
+		}
+		if (options.parkIfStarting && !ref?.session && (!ref || ref.status === "running")) {
+			return this.#dispatch(message, orderedSignal, async () => {
+				const current = this.#registry.get(message.to);
+				if (current?.session || (current && current.status !== "running")) {
+					return this.#handOff(message, flight, false);
+				}
+				this.#enqueue(message);
+				return { to: message.to, outcome: "queued" };
+			});
 		}
 		if (!ref) {
 			return {
 				to: message.to,
 				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
+				error:
+					suppressedTranscriptNote(message.to) ??
+					`Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
 			};
 		}
 		// Advisor refs are observability-only transcripts, never messageable peers.
@@ -367,14 +792,21 @@ export class IrcBus implements IrcBusApi {
 			ref.status === "aborted" ||
 			(lifecycleOwnsRegistry && (lifecycle.isParking(message.to) || lifecycle.has(message.to)));
 
-		const priorSession = ref.session;
 		let revived = false;
+		let live: AgentSessionHandle | undefined;
 		if (needsLifecycleGate) {
 			try {
-				const liveSession = await lifecycle.ensureLive(message.to);
-				// Revival = we did not keep the same live instance (parked start, or
-				// park completed and a fresh session was rebuilt).
-				revived = !priorSession || liveSession !== priorSession;
+				const target = await lifecycle.ensureLiveTarget(message.to);
+				revived = target.revived;
+				live = target.session;
+				// The lifecycle can answer under another id: a ref left on the
+				// journal of a session running here resolves to that session.
+				if (target.agentId !== message.to) {
+					if (target.agentId === message.from) return ownTranscriptRefusal(message.to, target.agentId);
+					message = { ...message, to: target.agentId };
+					// forgetAgent matches the agent the message now goes to.
+					flight.to = target.agentId;
+				}
 			} catch (error) {
 				// Not revivable / released / revive failed. Do not buffer: a permanent
 				// failure must not inflate unread counts or pretend delivery is pending.
@@ -386,6 +818,30 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
+		return this.#dispatch(message, orderedSignal, () => this.#handOff(message, flight, revived, live));
+	}
+
+	#dispatch(
+		message: IrcMessage,
+		signal: AbortSignal | undefined,
+		deliver: () => Promise<IrcDeliveryReceipt>,
+	): { delivery: Promise<IrcDeliveryReceipt> } {
+		// The receipt blocks only sends to this resolved recipient.
+		const delivery = signal
+			? inOrder(this.#deliveryTails, JSON.stringify([message.from, message.to]), () => {
+					signal.throwIfAborted();
+					return deliver();
+				})
+			: deliver();
+		return { delivery };
+	}
+
+	async #handOff(
+		message: IrcMessage,
+		flight: InFlightSend,
+		revived: boolean,
+		live?: AgentSessionHandle,
+	): Promise<IrcDeliveryReceipt> {
 		// A pending bus wait from the recipient consumes the message directly
 		// and never hits the inbox; the `wait` tool hands it to its own session,
 		// which injects it as a user turn.
@@ -396,7 +852,7 @@ export class IrcBus implements IrcBusApi {
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
-		const session = this.#registry.get(message.to)?.session;
+		const session = live ?? this.#registry.get(message.to)?.session;
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
 		}
@@ -409,8 +865,9 @@ export class IrcBus implements IrcBusApi {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			this.#enqueue(message);
+			// seen it. A recipient forgotten during this delivery and not live
+			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
+			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
@@ -469,7 +926,7 @@ export class IrcBus implements IrcBusApi {
 		const waiter: IrcWaiter = {
 			filter,
 			resolve: msg => settle({ kind: "message", msg }),
-			cancel: () => cleanup(),
+			cancel: () => settle({ kind: "timeout" }),
 		};
 
 		if (signal) {

@@ -1,4 +1,5 @@
-//! Unix only (`next_read`): the Windows readers stop at a cancel.
+//! A cancelled reader keeps what the pipe holds (`next_read`; on Windows,
+//! `PipeReader`).
 
 use std::io::Write as _;
 
@@ -142,30 +143,49 @@ async fn a_cancelled_reader_stops_at_what_the_pipe_held() {
 	assert!(read <= capacity, "read {read} bytes, more than the pipe holds ({capacity})");
 }
 
-/// A reader parked on a consumer that stopped taking chunks never sees the
-/// post-exit cancel; the run aborts it once `READER_SHUTDOWN_TIMEOUT` has
-/// passed instead of waiting for it for ever.
+/// How long a run whose reader is parked is left before its abort: longer
+/// than the post-exit wait (at most 2 s) and `DRAIN_STALL`, the longest
+/// stall bound a drain has, together, so a run that ended without the abort
+/// reads as not cancelled.
+const PARKED: Duration = DRAIN_STALL.saturating_add(Duration::from_secs(3));
+
+/// Without a run deadline, a reader parked on a consumer that stopped
+/// taking chunks holds the run, which waits at its consumer's pace, until an
+/// explicit abort; the abort ends it, and the run reports incomplete output.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_ends_when_its_consumer_stops_reading() {
+async fn a_run_whose_consumer_stopped_reading_lasts_until_its_abort() {
 	// Full, and never read: the reader's first send parks.
 	let (tx, _unread) = flume::bounded::<String>(1);
 	tx.send(String::new()).expect("fill the channel");
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
 	let options = ShellExecuteOptions { command: "echo parked".to_string(), ..Default::default() };
-	let run = execute_shell(options, Some(tx), CancelToken::default());
-	let result = time::timeout(Duration::from_secs(30), run)
-		.await
-		.expect("the run waited for a consumer that stopped reading")
+	let run = execute_shell(options, Some(tx), cancel);
+	let aborting = async {
+		time::sleep(PARKED).await;
+		abort.abort(AbortReason::Signal);
+	};
+	let (result, ()) = tokio::join!(time::timeout(PARKED + Duration::from_secs(30), run), aborting);
+	let result = result
+		.expect("the abort did not end a run parked on its consumer")
 		.expect("execute should succeed");
-	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(result.exit_code, None);
+	assert!(result.cancelled, "the run ended before its abort, while its consumer was parked");
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked reader must report missing output");
+	assert!(!result.output_dropped, "no run deadline passed");
 }
 
 /// The same for `execute_shell_streams`, whose byte reader must park on its
-/// full sink, not block the runtime thread under it. The run gets a runtime
-/// and thread of its own, and the deadline lives on this thread, as in
-/// `capture_on_runtime`: a blocked runtime thread would keep a timeout on
-/// that runtime, and the runtime's shutdown, from ever ending.
+/// full sink, not block the runtime thread under it, or the abort could not
+/// end the run. The run gets a runtime and thread of its own, and the abort
+/// and the bound live on this thread, as in `capture_on_runtime`: a blocked
+/// runtime thread would keep a timer on that runtime, and the runtime's
+/// shutdown, from ever ending.
 #[test]
-fn a_streams_run_ends_when_its_consumer_stops_reading() {
+fn a_streams_run_whose_consumer_stopped_reading_lasts_until_its_abort() {
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
 	let (done_tx, done) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -179,12 +199,65 @@ fn a_streams_run_ends_when_its_consumer_stops_reading() {
 		let options =
 			ShellExecuteOptions { command: "echo parked".to_string(), ..Default::default() };
 		let streams = StreamSinks { stdout: Some(tx), stderr: None };
-		let run = execute_shell_streams(options, streams, CancelToken::default());
-		let _ = done_tx.send(runtime.block_on(run).map(|result| result.exit_code));
+		let run = execute_shell_streams(options, streams, cancel);
+		let _ = done_tx.send(runtime.block_on(run));
 	});
-	let exit_code = done
+	std::thread::sleep(PARKED);
+	abort.abort(AbortReason::Signal);
+	let result = done
 		.recv_timeout(Duration::from_secs(30))
-		.expect("the run waited for a consumer that stopped reading")
+		.expect("the abort did not end a run parked on its consumer")
 		.expect("execute should succeed");
-	assert_eq!(exit_code, Some(0));
+	assert_eq!(result.exit_code, None);
+	assert!(result.cancelled, "the run ended before its abort, while its consumer was parked");
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
+	assert!(!result.output_dropped, "no run deadline passed");
+}
+
+/// A disconnected byte consumer loses output even when the reader ends
+/// normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_run_reports_a_dropped_output_sink() {
+	let (tx, rx) = flume::unbounded::<Bytes>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell_streams(
+		options,
+		StreamSinks { stdout: Some(tx), stderr: None },
+		CancelToken::default(),
+	)
+	.await
+	.expect("execute should succeed");
+	assert!(result.output_incomplete, "a dropped sink must report missing output");
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+}
+
+/// A descriptor that cannot supply pipe bytes reports failure rather than a
+/// clean EOF.
+#[tokio::test(flavor = "current_thread")]
+async fn output_readers_report_io_failure() {
+	let dir = tempfile::tempdir().unwrap();
+	let cancel = CancellationToken::new();
+	cancel.cancel();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	let reader = || fs::File::open(dir.path()).unwrap();
+	assert!(read_output_bytes(reader(), None, cancel.clone(), activity.clone()).await);
+	assert!(read_output(reader(), None, cancel.clone(), activity.clone()).await);
+	let output = read_output_buffered(reader(), None, cancel, activity, 1 << 20).await;
+	assert!(output.incomplete, "a buffered reader must report its I/O failure");
+}
+
+/// The text API also reports chunks rejected by a disconnected callback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_reports_a_dropped_output_callback() {
+	let (tx, rx) = flume::unbounded::<String>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.unwrap();
+	assert!(result.output_incomplete, "a dropped callback must report missing output");
+	assert_eq!(result.exit_code, Some(0));
 }

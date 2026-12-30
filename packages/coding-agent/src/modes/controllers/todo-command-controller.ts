@@ -372,9 +372,7 @@ export class TodoCommandController {
 		this.ctx.session.commitTodoPhases(nextPhases);
 		this.ctx.setTodos(nextPhases);
 
-		// 3. Inject system reminder so the agent learns about the change next turn.
-		//    Removals carry explicit intent so the agent does not rebuild the
-		//    cleared/removed items on its next turn (issue #5258).
+		// Removals carry explicit intent so the agent does not rebuild cleared items on its next turn.
 		const reminderText = buildSystemReminder(action, nextPhases, opts?.removed ?? false);
 		const message = {
 			role: "developer" as const,
@@ -382,7 +380,10 @@ export class TodoCommandController {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
-		this.ctx.agent.appendMessage(message);
-		this.ctx.sessionManager.appendMessage(message);
+		const { agent, sessionManager } = this.ctx;
+		this.ctx.session.recordIdle({
+			make: () => agent.appendMessage(message),
+			save: () => sessionManager.appendMessage(message),
+		});
 	}
 }

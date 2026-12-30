@@ -1,13 +1,34 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+<<<<<<< HEAD
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
+||||||| 571236a1085b
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+=======
+import { agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Context, FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+>>>>>>> 899836acd5f0
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+<<<<<<< HEAD
 import { logger } from "@oh-my-pi/pi-utils";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+||||||| 571236a1085b
+import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+=======
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
+import { assistantMessage, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
+import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
+import { testModel } from "./helpers/t-model-3";
+>>>>>>> 899836acd5f0
 
 /** A completed Responses stream that answers `text`. */
 function response(id: string, inputTransformations?: ProviderInputTransformation[], text = "Answer"): Response {
@@ -288,6 +309,36 @@ describe("one-shot side request state", () => {
 		harness.authStorage.keys.setRuntime("openai", "test-key");
 	});
 
+	// The gate is process-global and every loop parks on it: a failed
+	// assertion inside a pause would strand every test that follows.
+	afterEach(() => agentPauseGate.resume());
+
+	/** A gpt-5-mini session whose side requests stream a finished "Answer" after `onRequest` sees their options. */
+	function answeringSideSession(onRequest: (options: unknown) => void) {
+		const model = getBundledModel("openai", "gpt-5-mini");
+		const { session } = harness.create({
+			model,
+			messages: [userMessage("Main question")],
+			config: {
+				sideStreamFn: (_model, _context, options) => {
+					onRequest(options);
+					const stream = new AssistantMessageEventStream();
+					const message = assistantMessage("Answer", {
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+					});
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					});
+					return stream;
+				},
+			},
+		});
+		return session;
+	}
+
 	/** A session whose side requests and `main` turns share one recording Responses `fetch`. */
 	function rig(respond?: Respond, model = getBundledModel("openai", "gpt-5-mini"), statefulResponses = true) {
 		const responsesModel = model as Model<"openai-responses">;
@@ -481,5 +532,258 @@ describe("one-shot side request state", () => {
 		session.providerSessionState.set("retaining", { close() {}, releaseSession: id => retained.delete(id) });
 		await expect(session.runEphemeralTurn({ promptText: "Question" })).rejects.toThrow("Factory failed");
 		expect(retained.size).toBe(0);
+	});
+
+	// The gate check before the stream is this turn's last synchronous one: the
+	// stream itself still resolves the credential and can re-dispatch after a
+	// rotation, so the request carries a hold for its own dispatches.
+	it("carries a pause-gate hold the side request's own dispatch runs through", async () => {
+		let hold: (() => Promise<void> | void) | undefined;
+		const session = answeringSideSession(options => {
+			hold = (options as { beforeDispatch?: () => Promise<void> | void } | undefined)?.beforeDispatch;
+		});
+
+		const turn = await session.runEphemeralTurn({ promptText: "Side question" });
+		expect(turn.assistantMessage.content).toEqual([{ type: "text", text: "Answer" }]);
+		if (!hold) throw new Error("the side request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		let released = false;
+		const waiting = Promise.resolve(hold()).then(() => {
+			released = true;
+		});
+		await Bun.sleep(5);
+		expect(released).toBe(false);
+
+		agentPauseGate.resume();
+		await waiting;
+		expect(released).toBe(true);
+	});
+
+	it.each(["unpaused", "resumed", "model changed"] as const)(
+		"holds request-time side image descriptions before spending, then rejects a stale model (%s)",
+		async scenario => {
+			await using kit = new LeanSessionKit("@pi-side-image-pause-", { keys: ["test"] });
+			const textOnly = testModel({ id: "side-text" });
+			const vision = testModel({ id: "side-vision", input: ["text", "image"] });
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([textOnly, vision]);
+			const bodies = captureFetchBodies();
+			const session = await kit.start({
+				model: textOnly,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"images.describeForTextModels": true,
+					modelRoles: { vision: "test/side-vision" },
+				}),
+			});
+			const normalizing = Promise.withResolvers<void>();
+			const releaseNormalization = Promise.withResolvers<void>();
+			const normalize = imageLoading.normalizeModelContextImages;
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+				const normalized = await normalize(images, options);
+				normalizing.resolve();
+				await releaseNormalization.promise;
+				return normalized;
+			});
+			const held = Promise.withResolvers<void>();
+			const waitUntilResumed = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
+			vi.spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
+				held.resolve();
+				return waitUntilResumed(signal);
+			});
+			const outcome = session
+				.runEphemeralTurn({
+					promptText: "Describe this side image",
+					promptImages: [{ type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" }],
+				})
+				.then(
+					result => result.replyText,
+					(error: unknown) => error,
+				);
+			try {
+				await withTimeout(normalizing.promise, 2_000, "Side image normalization did not start");
+				if (scenario !== "unpaused") agentPauseGate.pause();
+				releaseNormalization.resolve();
+				if (scenario !== "unpaused") {
+					await withTimeout(held.promise, 2_000, "Side image preparation did not wait for resume");
+					expect(bodies).toEqual([]);
+					if (scenario === "model changed") await session.setModel(vision);
+					agentPauseGate.resume();
+				}
+
+				const result = await outcome;
+				const visionCalls = bodies.filter(body => body.includes('"model":"side-vision"'));
+				const sideCalls = bodies.filter(body => body.includes('"model":"side-text"'));
+				if (scenario === "model changed") {
+					expect(result).toBeInstanceOf(Error);
+					expect(result).toMatchObject({
+						message: expect.stringMatching(/(?:Active|Requested) model changed during ephemeral turn/),
+					});
+					expect(visionCalls).toHaveLength(0);
+					expect(sideCalls).toHaveLength(0);
+					expect(bodies).toEqual([]);
+				} else {
+					// These controls traverse the SDK's real provider-context transform and pay for one description.
+					expect(result).toBe("ok");
+					expect(visionCalls).toHaveLength(1);
+					expect(sideCalls).toHaveLength(1);
+					expect(sideCalls[0]).toContain("<image path=");
+					expect(sideCalls[0]).not.toContain(ONE_PIXEL_PNG);
+				}
+			} finally {
+				releaseNormalization.resolve();
+				agentPauseGate.resume();
+				await outcome;
+			}
+		},
+		30_000,
+	);
+
+	// `/pause` is released by a human, not by a signal the turn carries, so a
+	// side turn held at entry outlived the session that asked for it: disposal
+	// left it parked, and a resume afterwards still paid for its request.
+	it("cancels a side turn held at entry when the session is disposed", async () => {
+		let dispatches = 0;
+		const session = answeringSideSession(() => {
+			dispatches += 1;
+		});
+
+		agentPauseGate.pause();
+		const pending = session.runEphemeralTurn({ promptText: "Side question" });
+		await session.dispose();
+
+		const outcome = await Promise.race([
+			pending.then(
+				() => "answered",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			),
+			Bun.sleep(1_000).then(() => "still held"),
+		]);
+		expect(outcome).toBe("Session disposed during ephemeral turn.");
+		expect(dispatches).toBe(0);
+
+		// And the resume the human eventually gives pays for nothing.
+		agentPauseGate.resume();
+		await Bun.sleep(5);
+		expect(dispatches).toBe(0);
+	});
+
+	// A tool call's arguments are any JSON and a transcript line holds them as deep as `JSON.parse` reads: a side
+	// question's context holds the conversation, measured against `maxContextBytes`, and its history what the caller
+	// passes, which the turn copies.
+	it("measures and sends a side question whose conversation and history hold arguments nested 50,000 levels", async () => {
+		const model = getBundledModel("openai", "gpt-5-mini");
+		const deep = nestedChain({ leaf: "bottom" });
+		const usage = {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const call: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call-1", name: "inspect", arguments: deep }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			timestamp: 2,
+			stopReason: "toolUse",
+			usage,
+		};
+		let sent: Context | undefined;
+		const { session } = harness.create({
+			model,
+			messages: [userMessage("Main question")],
+			config: {
+				sideStreamFn: (_model, context) => {
+					sent = context;
+					const stream = new AssistantMessageEventStream();
+					const message: AssistantMessage = {
+						...call,
+						content: [{ type: "text", text: "Answer" }],
+						stopReason: "stop",
+					};
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					});
+					return stream;
+				},
+			},
+		});
+		session.agent.replaceMessages([
+			{ role: "user", content: "Main question", timestamp: 1 },
+			call,
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: 3,
+			},
+		]);
+
+		const turn = await session.runEphemeralTurn({
+			promptText: "Side question",
+			maxContextBytes: 1_000_000_000,
+			history: [{ role: "user", content: "Earlier side question", timestamp: 4 }, call],
+		});
+		expect(turn.assistantMessage.content).toEqual([{ type: "text", text: "Answer" }]);
+		expect(
+			sent?.messages.some(message => message.role === "user" && message.content === "Earlier side question"),
+		).toBe(true);
+	}, 30_000);
+
+	it("sends a side question's history with a Date and a Map as the caller passed them", async () => {
+		const model = getBundledModel("openai", "gpt-5-mini");
+		const call: AssistantMessage = {
+			...assistantMessage("", { api: model.api, provider: model.provider, model: model.id }),
+			content: [{ type: "toolCall", id: "call-1", name: "inspect", arguments: { since: new Date(0) } }],
+			stopReason: "toolUse",
+		};
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "inspect",
+			content: [{ type: "text", text: "ok" }],
+			details: { files: new Map([["a.ts", 1]]) },
+			isError: false,
+			timestamp: 3,
+		};
+		let sent: Context | undefined;
+		const { session } = harness.create({
+			model,
+			messages: [userMessage("Main question")],
+			config: {
+				sideStreamFn: (_model, context) => {
+					sent = context;
+					const stream = new AssistantMessageEventStream();
+					const message: AssistantMessage = {
+						...call,
+						content: [{ type: "text", text: "Answer" }],
+						stopReason: "stop",
+					};
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					});
+					return stream;
+				},
+			},
+		});
+
+		await session.runEphemeralTurn({ promptText: "Side question", history: [call, result] });
+
+		const sentCall = sent?.messages.find(message => message.role === "assistant");
+		const sentArguments = sentCall?.role === "assistant" ? sentCall.content[0] : undefined;
+		expect(sentArguments?.type === "toolCall" && sentArguments.arguments.since).toBeInstanceOf(Date);
+		const sentResult = sent?.messages.find(message => message.role === "toolResult");
+		const details = sentResult?.role === "toolResult" ? sentResult.details : undefined;
+		expect(typeof details === "object" && details !== null && "files" in details && details.files).toBeInstanceOf(
+			Map,
+		);
 	});
 });

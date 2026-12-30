@@ -12,7 +12,7 @@ function makeSessionStub(opts: StubOptions = {}) {
 	let listener: Listener | undefined;
 	const stub = {
 		sessionId: "provider-session",
-		sessionManager: { getSessionId: () => opts.sessionId ?? "session" },
+		sessionManager: { getSessionId: () => opts.sessionId ?? "session", getEntries: () => [], getLeafId: () => null },
 		isStreaming: opts.isStreaming ?? false,
 		runStartedAt: undefined as number | undefined,
 		agent: { state: { streamMessage: null } },

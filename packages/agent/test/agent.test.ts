@@ -607,6 +607,45 @@ describe("Agent", () => {
 		expect(JSON.stringify(replayedMessages)).not.toMatch(/Refusal \(bio\)|I can't assist/);
 	});
 
+	it.each([false, true])(
+		"replays local per-tool instructions without provider text with a custom converter: %s",
+		async customConverter => {
+			const upstream = "provider stopped the request";
+			const localReason = "Use smaller tool calls before trying again";
+			const call = toolCall("tool-1", "alpha", {});
+			const failed: AssistantMessage = {
+				...createAssistantMessage([call], "error"),
+				errorMessage: upstream,
+				toolCallAbortMessages: { "tool-1": localReason },
+			};
+			let firstRequest = true;
+			let replayedMessages: Message[] = [];
+			const agent = scriptedAgent(
+				(stream, _options, context) => {
+					if (firstRequest) {
+						firstRequest = false;
+						stream.push({ type: "start", partial: failed });
+						stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: failed });
+						stream.push({ type: "error", reason: "error", error: failed });
+					} else {
+						replayedMessages = context.messages;
+						finish(stream, createAssistantMessage([{ type: "text", text: "recovered" }]));
+					}
+				},
+				customConverter ? { convertToLlm: messages => messages as Message[] } : {},
+			);
+
+			await agent.prompt("trigger");
+			await agent.prompt("next request");
+
+			const replayed = replayedMessages.find(message => message.role === "toolResult");
+			expect(replayed?.toolCallId).toBe("tool-1");
+			expect(JSON.stringify(replayed?.content)).toContain(localReason);
+			expect(JSON.stringify(replayed?.content)).not.toContain(upstream);
+			expect(toolResults(agent)[0].details).toMatchObject({ upstreamError: upstream });
+		},
+	);
+
 	it.each<{
 		label: string;
 		run: () => Promise<{ agent: Agent; events: AgentEvent[] }>;
@@ -748,6 +787,9 @@ describe("Agent", () => {
 			});
 			const switchTool = emptyTool<Record<string, never>>("switch_model", async () => {
 				agent.setModel(codexModel);
+				// A run keeps the route it started on, so a switch made during it serves from the next run: this run ends
+				// after the tool turn, and the `continue` below starts the run whose request goes to Codex.
+				agent.endRunAfterTurn();
 				return { content: [{ type: "text", text: "switched" }], details: {} };
 			});
 			const agent: Agent = new Agent({
@@ -762,6 +804,7 @@ describe("Agent", () => {
 			});
 
 			await agent.prompt("switch and fail");
+			await agent.continue();
 
 			expect(lastAssistant(agent)).toMatchObject({
 				stopReason: "error",
@@ -832,35 +875,61 @@ describe("Agent", () => {
 		}
 	});
 
-	it("on a failed partial stream, pairs completed tool calls with synthetic results and drops incomplete ones", async () => {
-		const errorText = "connection reset during tool arguments";
-		const complete = toolCall("tool-1", "alpha", { value: "hello" });
-		const started = createAssistantMessage([complete, toolCall("tool-2", "alpha", {})]);
-		const agent = scriptedAgent(stream => {
-			stream.push({ type: "start", partial: started });
-			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: complete, partial: started });
-			stream.push({ type: "toolcall_start", contentIndex: 1, partial: started });
-			stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":', partial: started });
-			stream.fail(new Error(errorText));
-		});
-		const events = record(agent);
+	it.each([false, true])(
+		"on a failed partial stream, pairs completed calls safely with a custom converter: %s",
+		async customConverter => {
+			const errorText = "connection reset during tool arguments";
+			const complete = toolCall("tool-1", "alpha", { value: "hello" });
+			const started = createAssistantMessage([complete, toolCall("tool-2", "alpha", {})]);
+			let failed = false;
+			let replayedMessages: Message[] = [];
+			const agent = scriptedAgent(
+				(stream, _options, context) => {
+					if (failed) {
+						replayedMessages = context.messages;
+						finish(stream, createAssistantMessage([{ type: "text", text: "recovered" }]));
+						return;
+					}
+					failed = true;
+					stream.push({ type: "start", partial: started });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: complete, partial: started });
+					stream.push({ type: "toolcall_start", contentIndex: 1, partial: started });
+					stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":', partial: started });
+					stream.fail(new Error(errorText));
+				},
+				customConverter ? { convertToLlm: messages => messages as Message[] } : {},
+			);
+			const events = record(agent);
 
-		await agent.prompt("trigger");
+			await agent.prompt("trigger");
 
-		const assistant = agent.state.messages.find(message => message.role === "assistant");
-		expect(assistant?.content.filter(block => block.type === "toolCall")).toMatchObject([{ id: "tool-1" }]);
-		expect(toolResults(agent)).toMatchObject([
-			{
-				toolCallId: "tool-1",
-				toolName: "alpha",
-				isError: true,
-				details: { __synthetic: true, source: "assistant_stop_error", executed: false, upstreamError: errorText },
-			},
-		]);
-		expect(events.find(event => event.type === "turn_end")).toMatchObject({
-			toolResults: [{ role: "toolResult", toolCallId: "tool-1", isError: true }],
-		});
-	});
+			const assistant = agent.state.messages.find(message => message.role === "assistant");
+			expect(assistant?.content.filter(block => block.type === "toolCall")).toMatchObject([{ id: "tool-1" }]);
+			expect(toolResults(agent)).toMatchObject([
+				{
+					toolCallId: "tool-1",
+					toolName: "alpha",
+					isError: true,
+					details: {
+						__synthetic: true,
+						source: "assistant_stop_error",
+						executed: false,
+						upstreamError: errorText,
+					},
+				},
+			]);
+			expect(events.find(event => event.type === "turn_end")).toMatchObject({
+				toolResults: [{ role: "toolResult", toolCallId: "tool-1", isError: true }],
+			});
+			expect(JSON.stringify(toolResults(agent).map(message => message.content))).not.toContain(errorText);
+
+			await agent.prompt("next request");
+
+			const replayedResults = replayedMessages.filter(message => message.role === "toolResult");
+			expect(replayedResults.map(message => message.toolCallId)).toEqual(["tool-1"]);
+			expect(JSON.stringify(replayedResults.map(message => message.content))).not.toContain(errorText);
+		},
+	);
 
 	it.each<{
 		label: string;
@@ -1288,6 +1357,38 @@ describe("Agent", () => {
 		await agent.prompt("run");
 
 		expect(mock.calls[0]?.options).toMatchObject(expected);
+	});
+
+	it.each([
+		{ label: "an ordinary input sends the installed route's key", taggedKey: undefined, expected: "route-b" },
+		{ label: "a tagged input's committed key still wins", taggedKey: "tagged-input", expected: "tagged-input" },
+	])("after a route change, $label on every request of the run", async ({ taggedKey, expected }) => {
+		const { agent, mock } = mockAgent(
+			[callsTo("alpha", "hello"), { content: ["done"] }],
+			{ tools: [valueTool("alpha")] },
+			{ promptCacheKey: "route-a" },
+		);
+		const route: Model = { ...mock.model, id: "mock-route-b" };
+		agent.setRouteHook(
+			() => ({ model: route }),
+			async () => {
+				// The host follows the switch onto the new route's cache key.
+				agent.promptCacheKey = "route-b";
+			},
+		);
+		// Only the run's first request carries pending effort to commit, as a tagged input does.
+		let pendingKey = taggedKey;
+		agent.commitInputThinking = () => {
+			const promptCacheKey = pendingKey;
+			pendingKey = undefined;
+			return promptCacheKey === undefined
+				? undefined
+				: { reasoning: undefined, disableReasoning: false, promptCacheKey };
+		};
+
+		await agent.prompt("run");
+
+		expect(mock.calls.map(call => call.options?.promptCacheKey)).toEqual([expected, expected]);
 	});
 
 	it.each(["gpt-5.6", "gpt-6-sol", "gpt-6-luna"])("keeps explicit prompt caching opt-in for %s", async modelId => {

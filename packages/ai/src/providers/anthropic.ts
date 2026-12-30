@@ -20,16 +20,25 @@ import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
-	$flag,
+	ContainerPath,
+	cloneJsonTree,
+	isNonNullObject,
+	jsonDeepEquals,
 	logger,
+	type NestedWalk,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
 	readSseEvents,
+	runNested,
 	type ServerSentEvent,
+	stringifyDeepJson,
+	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
+import { decodeJwtPayload } from "../registry/engine/common";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
@@ -93,20 +102,24 @@ import {
 	isConversationalUser,
 	isDemotedThinking,
 	isPerCallContextMessage,
+	isReplyLeftOut,
 	isSyntheticUser,
 	kConversationalUser,
 	kStreamingBlockIndex,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	appendRawHttpRequestDumpForRefusal,
-	finalizeErrorMessage,
+	finalizeErrorDisplayMessage,
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -119,12 +132,11 @@ import {
 } from "./anthropic-slow-mode";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
-import { COMBINATOR_KEYS, NO_STRICT, toolWireSchema } from "../utils/schema";
-import { spillToDescription } from "../utils/schema/spill";
+import { toolWireSchema } from "../utils/schema";
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import { toolRedefinition } from "../utils/tool-carry";
-import { declaredToolDefinitions, planToolChanges, type ToolStep, type ToolTurn } from "../utils/tool-changes";
+import { planToolChanges, type ToolStep, type ToolTurn } from "../utils/tool-changes";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	AnthropicConnectionTimeoutError,
@@ -134,7 +146,6 @@ import {
 	calculateAnthropicRetryDelayMs,
 } from "./anthropic-client";
 import {
-	type ToolInputSchema as AnthropicToolInputSchema,
 	type Tool as AnthropicWireTool,
 	type Usage as AnthropicWireUsage,
 	COMPACTION_BETA,
@@ -178,9 +189,16 @@ import {
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
-import { applyInferenceHeaders } from "./inference-headers";
+import unsentReplyText from "./anthropic-unsent-reply.md" with { type: "text" };
+import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
 import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	hasAnthropicMessageControls,
+	isEmptyErrorTurn,
+	redactSensitiveCredentials,
+	shouldDropTruncatedThinkingOnlyAssistant,
+	transformMessages,
+} from "./transform-messages";
 import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -260,6 +278,23 @@ import {
 	isAnthropicFastModeFallbackDisabled,
 	normalizeAnthropicBaseUrl,
 } from "./anthropic-state";
+import { experimentalBetasDisabled, withoutDisabledExperimentalBetas } from "./anthropic-beta-kill-switch";
+import {
+	type AnthropicToolControls,
+	anthropicKeepsToolDeclaration,
+	declareAnthropicTools,
+} from "./anthropic-tool-declaration";
+import {
+	ANTHROPIC_BUFFERED_INPUT_TOOLS,
+	ANTHROPIC_STRICT_LIMITS,
+	ANTHROPIC_UNCAPPED_STRICT_LIMITS,
+	type AnthropicStrictLimits,
+	anthropicEagerInputStreaming,
+	anthropicToolsRequest,
+	anthropicWireToolFields,
+	foldAnthropicRootCombinators,
+} from "./anthropic-tool-schema";
+import { ANTHROPIC_FALLBACK_FLAGS, type AnthropicFallback, reportProviderFallback } from "./provider-fallbacks";
 
 export {
 	applyClaudeToolPrefix,
@@ -407,6 +442,7 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
 	 */
 	manyImageCapEngaged: boolean;
+	cachePrefixes: Map<string, AnthropicCachePrefix>;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -418,9 +454,11 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		rejectedBetas: new Set(),
 		keepaliveSessions: new Map(),
 		manyImageCapEngaged: false,
+		cachePrefixes: new Map(),
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			state.keepaliveSessions.delete(sessionId);
+			state.cachePrefixes.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
 		},
 		close: () => {
@@ -433,6 +471,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
 			state.keepaliveSessions.clear();
 			state.manyImageCapEngaged = false;
+			state.cachePrefixes.clear();
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -498,16 +537,30 @@ function getAnthropicProviderSessionState(
 		existing.rejectedBetas ??= new Set();
 		existing.keepaliveSessions ??= new Map();
 		existing.manyImageCapEngaged ??= false;
+		existing.cachePrefixes ??= new Map();
 	} else {
 		store.set(key, state);
 	}
-	// An opaque client's state is resolved only here, so a fast-mode re-arm the
-	// sweep cannot reach lands here: lower the sticky fallback and take the stamp.
+	// Opaque clients cannot be swept: apply the rearm generation when their state is next resolved.
 	if (anchor !== undefined && state.fastModeRearmGeneration !== anchor.fastModeRearmGeneration) {
 		state.fastModeRearmGeneration = anchor.fastModeRearmGeneration;
 		state.fastModeDisabled = false;
 	}
 	return state;
+}
+
+/** Restore the endpoint/model fallback recorded by an earlier process of this session. */
+export function restoreAnthropicFallback(
+	providerSessionState: Map<string, ProviderSessionState>,
+	fallback: AnthropicFallback,
+): void {
+	const state = getAnthropicProviderSessionState(providerSessionState, undefined, fallback.baseUrl, fallback.modelId);
+	if (!state) return;
+	if (fallback.off === "thinking-blocks") {
+		for (const key of fallback.blocks) state.prefixDroppedThinkingBlocks.add(key);
+	} else {
+		state[ANTHROPIC_FALLBACK_FLAGS[fallback.off]] = true;
+	}
 }
 
 function getCacheControl(
@@ -603,6 +656,25 @@ export function anthropicHostRunsTool(
 ): boolean {
 	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
 	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
+}
+
+/**
+ * Whether a request's final body (after `onPayload`) declares a tool the provider runs itself, which no client that
+ * declines its call can stop: the gateway's own web search (`useUmansGatewayWebSearch`), a typed tool such as
+ * Anthropic's server `web_search_*` (a typed tool the client runs counts too, which only keeps `none`), or an MCP
+ * server the API connects to.
+ */
+function declaresHostRunTool(params: MessageCreateParamsStreaming, useUmansGatewayWebSearch: boolean): boolean {
+	const body = params as MessageCreateParamsStreaming & { mcp_servers?: unknown };
+	if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+	const tools: unknown = params.tools;
+	if (!Array.isArray(tools)) return false;
+	return tools.some(
+		tool =>
+			isRecord(tool) &&
+			((typeof tool.type === "string" && tool.type !== "custom") ||
+				(typeof tool.name === "string" && shouldUseUmansGatewayWebSearch(tool.name, useUmansGatewayWebSearch))),
+	);
 }
 
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
@@ -764,16 +836,6 @@ export type AnthropicClientOptionsResult = {
 	fetchOptions?: AnthropicFetchOptions;
 };
 
-function resolveEagerToolInputStreamingSupport(
-	model: Model<"anthropic-messages">,
-	effectiveBaseUrl: string | undefined,
-): boolean {
-	if (!model.compat.supportsEagerToolInputStreaming) return false;
-	if (isOfficialAnthropicApiUrl(effectiveBaseUrl)) return true;
-	// Compat is never rebuilt for a baseUrl-only reroute, so it may be stale-true here.
-	return !model.compat.officialEndpoint;
-}
-
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"message_start",
 	"message_delta",
@@ -820,10 +882,56 @@ const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
 };
 
 /**
- * Turn an in-stream `error` frame into a structured error. Inside an open
- * envelope (`midMessage`) a retryable non-429 error reads as an envelope truncation.
+ * A streamed 429, or a 429/529 inside an open message, with the response's headers.
+ * A streamed rate limit belongs to caller recovery, not the provider's retry loop.
+ * An in-message overload stays a 529 until replay-unsafe content makes it a cut
+ * stream instead. Ignored blocks and fallback markers alone do not commit output.
  */
-function createAnthropicSseStreamError(data: string, midMessage: boolean): Error {
+class AnthropicStreamRefusalError extends AIError.ProviderHttpError {
+	readonly truncation: AIError.AnthropicStreamEnvelopeError | undefined;
+
+	constructor(
+		message: string,
+		status: number,
+		options: AIError.ProviderHttpErrorOptions,
+		truncation: AIError.AnthropicStreamEnvelopeError | undefined,
+	) {
+		super(message, status, options);
+		this.truncation = truncation;
+	}
+}
+
+/**
+ * In-stream `error` SSE frames carry an Anthropic error envelope:
+ * `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`.
+ * Surface the structured type, code and message instead of the raw JSON blob;
+ * the error type token (e.g. `overloaded_error`, `rate_limit_error`) is kept in
+ * the message so `isProviderRetryableError`'s classification keys off the
+ * structured type rather than incidental JSON substrings. A type in
+ * {@link ANTHROPIC_STREAM_ERROR_STATUS} becomes a {@link AIError.ProviderHttpError}
+ * with that status, the type as its code and the response's headers.
+ *
+ * `midMessage` marks a frame that lands inside an open message envelope — after
+ * `message_start`, before the terminal frame (`message_stop`, or a
+ * `message_delta` carrying `stop_reason`). Such a frame ends a message the wire
+ * can never complete, exactly as a connection dropped before `message_stop`
+ * does, so it is reported as a stream-envelope truncation
+ * ({@link AIError.AnthropicStreamEnvelopeError}) rather than as a completed-turn
+ * provider rejection: the envelope wording makes the turn retryable before
+ * replay-unsafe content streams and lets turn recovery continue a turn whose
+ * text is already committed instead of ending it. The provider's `type` and
+ * `code` stay in the diagnostic as `type=`/`code=` tokens, the same shape the
+ * Codex native-lane steer rejection uses, so a gateway-cut stream is
+ * identifiable after the `Error` instance is gone.
+ *
+ * A rate limit stays a 429 wherever it arrives. An in-message overload carries
+ * both its 529 refusal and a truncation: the provider uses the truncation only
+ * after replay-unsafe content, regardless of `x-should-retry`. Before that,
+ * slow mode and retry timing need the 529 and its headers. Errors with no mapped
+ * status become truncations only when `isProviderRetryableError` permits retry;
+ * deterministic rejections remain terminal.
+ */
+function createAnthropicSseStreamError(data: string, midMessage: boolean, headers: Headers): Error {
 	let parsed: { error?: { type?: unknown; code?: unknown; message?: unknown } } | undefined;
 	try {
 		parsed = JSON.parse(data) as typeof parsed;
@@ -844,17 +952,27 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
 			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
 			: undefined;
+	const options = { code: errorType, headers };
 	const rejection =
 		httpStatus === undefined
 			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
-			: new AIError.ProviderHttpError(text, httpStatus, { code: errorType });
-	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) return rejection;
-	const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
-		.filter(field => field !== undefined)
-		.join(" ");
-	return new AIError.AnthropicStreamEnvelopeError(
-		`error frame received before message_stop${fields ? ` (${fields})` : ""}: ${message ?? data}`,
-	);
+			: httpStatus === 429
+				? new AnthropicStreamRefusalError(text, httpStatus, options, undefined)
+				: new AIError.ProviderHttpError(text, httpStatus, options);
+	if (!midMessage) return rejection;
+	const truncates = httpStatus === undefined ? AIError.isProviderRetryableError(rejection) : httpStatus !== 429;
+	let truncation: AIError.AnthropicStreamEnvelopeError | undefined;
+	if (truncates) {
+		const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
+			.filter(field => field !== undefined)
+			.join(" ");
+		truncation = new AIError.AnthropicStreamEnvelopeError(
+			`error frame received before message_stop${fields ? ` (${fields})` : ""}: ${message ?? data}`,
+		);
+	}
+	return httpStatus === undefined
+		? (truncation ?? rejection)
+		: new AnthropicStreamRefusalError(text, httpStatus, options, truncation);
 }
 
 /** Anthropic SSE events of a raw Response, pings kept for liveness; malformed envelopes are logged and skipped. */
@@ -864,6 +982,7 @@ async function* iterateAnthropicEvents(
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 	capture?: AnthropicRefusalCapture,
+	onUnusableEnvelope?: () => void,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
@@ -887,17 +1006,25 @@ async function* iterateAnthropicEvents(
 		const row = capture?.receive(sse.event);
 		notifyRawSseEvent(onSseEvent, sse, requestId);
 		if (sse.event === "error") {
-			throw createAnthropicSseStreamError(sse.data, sawMessageStart && !sawMessageEnd && !sawTerminalDelta);
+			throw createAnthropicSseStreamError(
+				sse.data,
+				sawMessageStart && !sawMessageEnd && !sawTerminalDelta,
+				response.headers,
+			);
 		}
 		if (sse.event === "ping") {
 			yield ANTHROPIC_PING_EVENT;
 			continue;
 		}
-		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) continue;
+		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) {
+			if (sawMessageStart && sse.data.length > 0) onUnusableEnvelope?.();
+			continue;
+		}
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
 			if (row) capture?.decoded(row, event);
 			if (event.type !== sse.event) {
+				onUnusableEnvelope?.();
 				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
 			}
 			if (event.type === "message_start") sawMessageStart = true;
@@ -905,6 +1032,7 @@ async function* iterateAnthropicEvents(
 			else if (event.type === "message_delta" && event.delta?.stop_reason) sawTerminalDelta = true;
 			yield event;
 		} catch (error) {
+			onUnusableEnvelope?.();
 			const message = error instanceof Error ? error.message : String(error);
 			reportAnthropicEnvelopeAnomaly(
 				`could not parse SSE event ${sse.event}: ${message}; skipping frame; data=${sse.data}`,
@@ -991,6 +1119,7 @@ type AnthropicStreamResponse = {
 	events: AsyncIterable<AnthropicStreamEvent>;
 	response: Response;
 	requestId: string | null;
+	recordsRawSseEvents: boolean;
 	capture?: AnthropicRefusalCapture;
 };
 
@@ -1000,6 +1129,7 @@ async function getAnthropicStreamResponse(
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 	clientStart?: number,
 	fetchStarts?: WeakMap<Response, number>,
+	onUnusableEnvelope?: () => void,
 ): Promise<AnthropicStreamResponse> {
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
@@ -1009,9 +1139,10 @@ async function getAnthropicStreamResponse(
 				? undefined
 				: new AnthropicRefusalCapture("sse", clientStart, fetchStarts?.get(response));
 		return {
-			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture),
+			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture, onUnusableEnvelope),
 			response,
 			requestId,
+			recordsRawSseEvents: true,
 			capture,
 		};
 	}
@@ -1024,7 +1155,7 @@ async function getAnthropicStreamResponse(
 				: new AnthropicRefusalCapture("sdk", clientStart, fetchStarts?.get(response));
 		// Observe the decoded transport here, before resumption rewrites or drops protocol events.
 		const events = onSseEvent || capture ? observeDecodedAnthropicEvents(data, requestId, onSseEvent, capture) : data;
-		return { events, response, requestId, capture };
+		return { events, response, requestId, recordsRawSseEvents: false, capture };
 	}
 	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a stream response");
 }
@@ -1097,7 +1228,7 @@ function isDeclinedBeforeFallback(
 
 /** The refused response's content as the continuation prefix (no client tool calls, trailing text trimmed). */
 function refusalContinuationPrefix(content: AssistantMessage["content"]): AssistantMessage["content"] {
-	const prefix = structuredClone(content.filter(block => block.type !== "toolCall"));
+	const prefix = structuredCloneDeep(content.filter(block => block.type !== "toolCall"));
 	const last = prefix.at(-1);
 	if (last?.type === "text") last.text = last.text.trimEnd();
 	return prefix;
@@ -1123,7 +1254,7 @@ function fallbackCreditRequestBody(
 	targetModelId: string,
 	continuation: ContentBlockParam[] | undefined,
 ): MessageCreateParamsStreaming {
-	const body = structuredClone(redemption.params);
+	const body = structuredCloneDeep(redemption.params);
 	body.model = targetModelId;
 	body.fallback_credit_token = redemption.token;
 	delete body.fallbacks;
@@ -1305,6 +1436,13 @@ function applyCompactionIterationUsage(usage: Usage, source: AnthropicWireUsage)
 	return true;
 }
 
+function isAnthropicCacheExtentAmbiguous(usage: AnthropicWireUsage): boolean {
+	return (
+		!!usage.iterations?.length ||
+		Object.values(usage.server_tool_use ?? {}).some(count => typeof count === "number" && count > 0)
+	);
+}
+
 /** The served-by-fallback model: the last `fallback_message` iteration (fallback cookbook §4). */
 function fallbackServedModelFromUsage(source: AnthropicWireUsage): string | undefined {
 	return (
@@ -1453,6 +1591,56 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
 	return `path:${path}`;
 }
 
+function replayableCacheThinkingDrops(
+	params: MessageCreateParamsStreaming,
+	reports: readonly ProviderInputTransformation[],
+): ReadonlyMap<string, string> | undefined {
+	const thinking = params.thinking;
+	if (
+		!thinking ||
+		!("block_binding" in thinking) ||
+		thinking.block_binding?.prefix_mismatch_behavior !== "drop_block"
+	) {
+		return;
+	}
+	if (reports.length === 0) return;
+	// Only admit drops strictly before the earliest cached message boundary.
+	const first = anthropicCachePositions(params).markers[0];
+	if (!first) return;
+
+	const drops = new Map<string, string>();
+	for (const report of reports) {
+		if (
+			report.type !== "thinking_dropped" ||
+			report.reason !== "prefix_binding_mismatch" ||
+			typeof report.path !== "string" ||
+			Object.keys(report).length !== 3
+		) {
+			return;
+		}
+		const path = INPUT_TRANSFORMATION_PATH_PATTERN.exec(report.path);
+		if (!path) return;
+		const messageIndex = Number(path[1]);
+		const blockIndex = Number(path[2]);
+		if (
+			messageIndex > first.messageIndex ||
+			(messageIndex === first.messageIndex && blockIndex >= first.blockIndex)
+		) {
+			return;
+		}
+		const message = params.messages[messageIndex];
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+		const block = message.content[blockIndex];
+		if (!block || !thinkingReplayKey(block)) return;
+
+		// Check resolved coordinates for duplicates and keep the reported spelling for frame agreement.
+		const coordinate = `${messageIndex}:${blockIndex}`;
+		if (drops.has(coordinate)) return;
+		drops.set(coordinate, report.path);
+	}
+	return drops;
+}
+
 /** Warn once (count and first path) for thinking blocks the API dropped after a prefix change; paths at debug. */
 export function logDroppedThinking(provider: string, model: string, paths: Array<string | undefined>): void {
 	if (paths.length === 0) return;
@@ -1472,20 +1660,22 @@ function applyReportedInputTransformations(
 	params: MessageCreateParamsStreaming,
 	state: AnthropicProviderSessionState | undefined,
 	replace = false,
-): void {
+): ProviderInputTransformation[] | null | undefined {
 	if (value === undefined || value === null) return;
 	if (replace) {
 		seen.clear();
 		output.inputTransformations = [];
 	}
+	const reports = parseAnthropicInputTransformations(value);
+	const completeReports = Array.isArray(value) && reports.length === value.length ? reports : null;
 	const fresh: ProviderInputTransformation[] = [];
-	for (const transformation of parseAnthropicInputTransformations(value)) {
+	for (const transformation of reports) {
 		const key = JSON.stringify(transformation);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		fresh.push(transformation);
 	}
-	if (fresh.length === 0) return;
+	if (fresh.length === 0) return completeReports;
 	output.inputTransformations = [...(output.inputTransformations ?? []), ...fresh];
 	const dropped: Array<string | undefined> = [];
 	let repeated = 0;
@@ -1508,15 +1698,20 @@ function applyReportedInputTransformations(
 			count: repeated,
 		});
 	}
+	return completeReports;
 }
 
-/** Prepend a remediation to a signature rejection from an unmarked custom signing proxy (#4297). */
-export function maybeAddReplayUnsignedThinkingHint(model: Model<"anthropic-messages">, message: string): string {
-	if (!isInvalidThinkingSignatureError(message) || AIError.isThinkingPrefixBindingError(message)) return message;
-	if (model.compat.officialEndpoint) return message;
-	if (model.compatConfig?.replayUnsignedThinking !== undefined) return message;
+/** Prepend a display-only remediation to a signature rejection from an unmarked signing proxy (#4297). */
+export function maybeAddReplayUnsignedThinkingHint(
+	model: Model<"anthropic-messages">,
+	message: string,
+	display: string = message,
+): string {
+	if (!isInvalidThinkingSignatureError(message) || AIError.isThinkingPrefixBindingError(message)) return display;
+	if (model.compat.officialEndpoint) return display;
+	if (model.compatConfig?.replayUnsignedThinking !== undefined) return display;
 	const hint = `Provider "${model.provider}" looks like an Anthropic-compatible signing proxy: it rejected a replayed unsigned thinking block. Set \`compat.replayUnsignedThinking: false\` under \`providers.${model.provider}\` in your models.yml and retry. See https://github.com/can1357/oh-my-pi/issues/4297.`;
-	return `${hint}\n\n${message}`;
+	return `${hint}\n\n${display}`;
 }
 
 /** A non-Anthropic transport owning the body and HTTP exchange; output keeps the source model's identity. */
@@ -1572,6 +1767,8 @@ const streamAnthropicOnce = (
 		let pendingRefusal: { error: AIError.ProviderResponseError; timeline: RefusalTimeline } | undefined;
 		let transportPayload: unknown;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
+		/** The wait a slow-lane refusal stated, when the caller makes that wait (`AnthropicSlowModeRetry.handBack`). */
+		let slowStatedWaitMs: number | undefined;
 
 		const onSseEvent = options?.onSseEvent;
 		const rawSseObserver = onSseEvent ? (event: RawSseEvent) => onSseEvent(event, sourceModel) : undefined;
@@ -1631,8 +1828,7 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const vertexRawPredict = isVertexRawPredictUrl(baseUrl);
-			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
-			// A caller-owned client decides its endpoint itself; a transport exists only to compact.
+			// A caller-owned client decides its endpoint; a transport exists only to compact.
 			const compactionSupported =
 				transport !== undefined ||
 				(options?.client
@@ -1644,8 +1840,9 @@ const streamAnthropicOnce = (
 				baseUrl,
 				model.id,
 			);
-			let disableStrictTools =
-				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
+			const toolsRequest = anthropicToolsRequest(model, baseUrl, providerSessionState?.strictToolsDisabled ?? false);
+			const supportsEagerToolInputStreaming = toolsRequest.eagerInputStreaming === true;
+			let disableStrictTools = toolsRequest.disableStrictTools === true;
 			// A reroute to another endpoint keeps the model's compat: hold it to the same rule as `toolRedefinition`.
 			let disableInlineTools =
 				(providerSessionState?.inlineToolsUnsupported ?? false) || !isOfficialAnthropicApiUrl(baseUrl);
@@ -1684,7 +1881,8 @@ const streamAnthropicOnce = (
 					"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS was set after a refused turn that ran server tools; its fallback credit cannot be redeemed without the experimental fields the switch withholds.",
 				);
 			}
-			let controlRecords: AnthropicControlRecord[] | undefined;
+			// Collected once from the original history, before inserting wire controls.
+			let controlHistory: AnthropicControlHistory | undefined;
 			// Other models' reasoning the last build replayed as text, reported on a refusal.
 			let demotedReasoningBlocks = 0;
 			let prefixMismatchBehavior = transport
@@ -1740,6 +1938,20 @@ const streamAnthropicOnce = (
 			let sentClaudeCodeVersion = getClaudeCodeVersion();
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
+			let cacheClientHeaders: Record<string, string> | undefined;
+			const createStreamClient = (args: AnthropicClientOptionsArgs) => {
+				const created = createClient(model, args);
+				cacheClientHeaders = created.defaultHeaders;
+				if (created.isOAuthToken && args.claudeCodeTurn) {
+					// These provider-owned headers attribute a call, prompt, and accumulated tools,
+					// and rotate without a change of route or credential.
+					cacheClientHeaders = { ...cacheClientHeaders };
+					delete cacheClientHeaders["x-client-request-id"];
+					delete cacheClientHeaders["x-claude-code-prompt-id"];
+					delete cacheClientHeaders["x-claude-code-sandy-plover"];
+				}
+				return created;
+			};
 			// Claude Code attribution of this request; OAuth clients only.
 			let claudeCodeTurn: ClaudeCodeTurn | undefined;
 			// Betas the endpoint named as unexpected; the session keeps them withheld.
@@ -1880,7 +2092,7 @@ const streamAnthropicOnce = (
 					rejectedBetas,
 				};
 				sentClaudeCodeVersion = getClaudeCodeVersion();
-				const created = createClient(model, clientArgs);
+				const created = createStreamClient(clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
@@ -1919,6 +2131,31 @@ const streamAnthropicOnce = (
 				providerSessionState.manyImageCapEngaged = true;
 				if (preparedImages.tightCapResized) reportProviderLatch(options, model, "image-cap");
 			}
+			const cachePrefixes =
+				!transport && !threadTurn && !options?.client && !options?.prewarm && providerSessionState?.cachePrefixes;
+			const cacheSessionId = cachePrefixes ? options?.sessionId : undefined;
+			const routeCredential = cacheRouteCredential(apiKey);
+			const cacheRoute = (): string =>
+				Bun.SHA256.hash(
+					JSON.stringify([
+						model.provider,
+						routeCredential,
+						options?.credentialId,
+						clientArgs?.sessionId,
+						options?.userProfileId,
+						// The `Authorization` header repeats the key.
+						routeCredential === apiKey || !cacheClientHeaders
+							? cacheClientHeaders
+							: Object.entries(cacheClientHeaders).map(([name, value]) => [
+									name,
+									value.replaceAll(apiKey, () => routeCredential),
+								]),
+						hasCopilotVisionInput(preparedContext.messages),
+					]),
+					"hex",
+				);
+			let rememberCachePrefix = false;
+			let cacheBillingHeader: string | undefined;
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -1934,7 +2171,7 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
-					controlRecords: (controlRecords ??= collectAnthropicControlRecords(context.messages)),
+					controlHistory: (controlHistory ??= collectAnthropicControlRecords(preparedContext.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
@@ -1980,6 +2217,16 @@ const streamAnthropicOnce = (
 				if (killSwitchActive) withholdKillSwitchFields(nextParams);
 				if (nextParams.compaction) stripCompactionIncompatibleParams(nextParams);
 				if (!transport && model.compat.bedrockMessagesApi) fitBedrockAnthropicPayload(nextParams);
+				// A tool-free turn whose caller declines any tool call (`toolFreeTurn`) keeps `tool_choice: none` only
+				// while the request as sent, the hook's tools included, declares a tool the provider runs itself: else
+				// it sends none, the `tool_choice` the cached messages are keyed on.
+				if (
+					options?.toolFreeTurn &&
+					nextParams.tool_choice?.type === "none" &&
+					!declaresHostRunTool(nextParams, umansGatewayWebSearchHeader !== undefined)
+				) {
+					delete nextParams.tool_choice;
+				}
 				// Vertex rawPredict carries betas in the body: the binding token follows the
 				// final params; a token the hook itself put there is left as it is.
 				const bodyBetas = nextParams.anthropic_beta ?? [];
@@ -1996,6 +2243,22 @@ const streamAnthropicOnce = (
 					nextParams.anthropic_beta = [...bodyBetas, THINKING_BINDING_CONTROLS_BETA];
 				}
 				nextParams = toWellFormedDeep(nextParams) as typeof nextParams;
+				const cacheMarkers =
+					cacheSessionId && built.cacheMarkers && Array.isArray(nextParams.messages)
+						? retainedAnthropicCacheMarkers(nextParams, built.cacheMarkers)
+						: undefined;
+				rememberCachePrefix = !!cacheMarkers?.length;
+				cacheBillingHeader = isOfficialAnthropicApiUrl(baseUrl) ? built.generatedBillingHeader : undefined;
+				if (cachePrefixes && cacheSessionId && cacheMarkers?.length) {
+					nextParams =
+						restoreAnthropicCachePrefix(
+							nextParams,
+							cacheMarkers,
+							cachePrefixes.get(cacheSessionId),
+							cacheRoute(),
+							cacheBillingHeader,
+						) ?? nextParams;
+				}
 				if (transport) {
 					const preparedRequest = await transport.prepareRequest(nextParams, requestExtraBetas);
 					transportPayload = preparedRequest.payload;
@@ -2093,7 +2356,7 @@ const streamAnthropicOnce = (
 					const finalJson =
 						block[kStreamingPartialJson].length > 0
 							? block[kStreamingPartialJson]
-							: JSON.stringify(block.arguments ?? {});
+							: (stringifyDeepJson(block.arguments ?? {}, { probeDepth: true }) as string);
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
 					block.arguments = parseToolCallArguments(finalJson);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
@@ -2106,8 +2369,8 @@ const streamAnthropicOnce = (
 				}
 			};
 			stream.push({ type: "start", partial: output });
-			// Provider transport/rate-limit failures retry only before any content
-			// starts; malformed envelopes only before replay-unsafe content is visible.
+			// Transport/rate-limit failures retry only before content starts.
+			// Envelopes and in-message overloads retry only before replay-unsafe content.
 			const maxAttempts = options?.maxHttpAttempts ?? PROVIDER_MAX_RETRIES + 1;
 			let providerRetryAttempt = 0;
 			const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
@@ -2123,7 +2386,7 @@ const streamAnthropicOnce = (
 				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
-				output.errorMessage = undefined;
+				AIError.clearErrorText(output);
 				output.stopDetails = undefined;
 				pendingRefusal = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
@@ -2295,16 +2558,35 @@ const streamAnthropicOnce = (
 				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
 				// Per-request betas follow body fields; a refused one stays withheld regardless.
 				if (requestHeaders) requestHeaders = stripHeaderBetas(requestHeaders, rejectedBetas);
+				const requestGuard = armPreResponseTimeout(requestSignal, requestTimeoutMs, stream);
+				const guardedRequestSignal = requestGuard.signal ?? requestSignal;
+				const requestTracker = activeAbortTracker;
+				requestGuard.onAbort(() => {
+					if (!requestSignal.aborted) requestTracker.abortLocally(firstEventTimeoutAbortError);
+				});
 				const requestOptions = {
-					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
+					...createSdkStreamRequestOptions(guardedRequestSignal, requestTimeoutMs),
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 				};
-				const createMessage = (body: MessageCreateParams): unknown =>
-					isOAuthToken && client.beta
-						? client.beta.messages.create(body, requestOptions)
-						: client.messages.create(body, requestOptions);
+				const createMessage = (body: MessageCreateParams): unknown => {
+					try {
+						// Each pass of this loop sends again (after a provider retry's backoff, a slow-mode or
+						// fallback-credit wait, a cache-control or thread recovery): each send, a prompt-cache
+						// pre-warm included, reads the model-call guards before it goes out. A held send throws
+						// out of the loop and ends the call with the guard's error. The client's fetch holds the
+						// request again (the dispatch hold) and reads the guards once more in the same step as its
+						// send.
+						assertModelCallAllowed(model);
+						return isOAuthToken && client.beta
+							? client.beta.messages.create(body, requestOptions)
+							: client.messages.create(body, requestOptions);
+					} catch (error) {
+						requestGuard.clear();
+						throw error;
+					}
+				};
 				if (
 					!cacheKeepalive &&
 					options?.sessionId &&
@@ -2317,54 +2599,60 @@ const streamAnthropicOnce = (
 					// on the same cache key; only the output cap and streaming flag differ.
 					const refusal = anthropicPrewarmRejection(wireParams, transport !== undefined);
 					if (refusal) {
+						requestGuard.clear();
 						throw new AIError.ConfigurationError(
 							`Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with ${refusal}`,
 						);
 					}
 					const prewarmBody = { ...wireParams, max_tokens: 0, stream: false };
 					if (rawRequestDump) rawRequestDump.body = prewarmBody;
-					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody));
+					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody)).finally(
+						requestGuard.clear,
+					);
 					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
 					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
 					// Zero output tokens always stop at the cap.
 					output.stopReason = "length";
 					break;
 				}
-				const sendStream = (body: MessageCreateParams): Promise<AnthropicStreamResponse> => {
-					const clientStart = options?.dumpRefusals ? performance.now() : undefined;
-					return getAnthropicStreamResponse(
-						createMessage(body),
-						requestSignal,
-						rawSseObserver,
-						clientStart,
-						fetchStarts,
-					);
-				};
+				const cacheRequestStartedAt = cacheSessionId && rememberCachePrefix ? Date.now() : undefined;
+				const sentCacheRoute = cacheRequestStartedAt === undefined ? undefined : cacheRoute();
+				const clientStart = options?.dumpRefusals ? performance.now() : undefined;
+				const anthropicRequest = createMessage({ ...wireParams, stream: true });
 				let capture: AnthropicRefusalCapture | undefined;
 				let streamedReplayUnsafeContent = false;
 				// Settled however the attempt ends, so an errored or aborted stream cannot keep its record open.
 				let armedKeepalive: { sessionId: string; requestId: string } | undefined;
 
 				try {
-					let requestTimeout: NodeJS.Timeout | undefined;
-					if (requestTimeoutMs !== undefined) {
-						requestTimeout = setTimeout(
-							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
-							requestTimeoutMs,
-						);
-					}
+					let sawMessageStop = false;
+					let cacheEnvelopeIsCoherent = true;
+					const markUnusableEnvelope = () => {
+						if (!sawMessageStop) cacheEnvelopeIsCoherent = false;
+					};
+					const reportUnusableEnvelope = (detail: string) => {
+						markUnusableEnvelope();
+						reportAnthropicEnvelopeAnomaly(detail);
+					};
 					let streamResponse: AnthropicStreamResponse;
 					// Cleared per attempt: one that throws before its response must not keep the last id.
 					output.requestId = undefined;
 					try {
-						streamResponse = await sendStream({ ...wireParams, stream: true });
+						streamResponse = await getAnthropicStreamResponse(
+							anthropicRequest,
+							requestSignal,
+							rawSseObserver,
+							clientStart,
+							fetchStarts,
+							sentCacheRoute === undefined ? undefined : markUnusableEnvelope,
+						);
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
 						}
 						throw error;
 					} finally {
-						clearTimeout(requestTimeout);
+						requestGuard.clear();
 					}
 					const { response, requestId } = streamResponse;
 					capture = streamResponse.capture;
@@ -2391,6 +2679,8 @@ const streamAnthropicOnce = (
 						}
 					}
 					output.requestId = requestId ?? undefined;
+					// Headers do not renew the budget spent before the first event.
+					const firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
 					await notifyProviderResponse(options, response, sourceModel, requestId);
 					if (slowMode) {
 						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
@@ -2399,8 +2689,44 @@ const streamAnthropicOnce = (
 					let sawEvent = false;
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
-					let sawMessageStop = false;
+					let sawCompletedStopReason = false;
 					let messageStopAtMs: number | undefined;
+					let cacheExtentIsAmbiguous = false;
+					let cacheThinkingDrops: ReadonlyMap<string, string> | false | undefined;
+					const reportInputTransformations = (value: unknown, replace = false): void => {
+						const reports = applyReportedInputTransformations(
+							output,
+							value,
+							seenInputTransformations,
+							params,
+							providerSessionState,
+							replace,
+						);
+						if (!cachePrefixes || cacheThinkingDrops === false) return;
+						if (value === null) markUnusableEnvelope();
+						if (reports === undefined) return;
+						// Only the opening frame can carry an empty placeholder for a later drop report.
+						if (reports?.length === 0 && cacheThinkingDrops === undefined) {
+							if (replace) markUnusableEnvelope();
+							return;
+						}
+						// A replacement can change the visible list, but cannot erase earlier evidence.
+						const drops = reports && replayableCacheThinkingDrops(wireParams, reports);
+						const prior = cacheThinkingDrops;
+						if (!drops || (prior && prior.size !== drops.size)) {
+							cacheThinkingDrops = false;
+							return;
+						}
+						if (prior) {
+							for (const [coordinate, path] of drops) {
+								if (prior.get(coordinate) !== path) {
+									cacheThinkingDrops = false;
+									return;
+								}
+							}
+						}
+						cacheThinkingDrops = drops;
+					};
 					// After a duplicate message_start splices a second envelope onto the
 					// stream, closed indexes refuse to reopen so replayed content cannot duplicate.
 					let sawSplicedEnvelope = false;
@@ -2433,7 +2759,7 @@ const streamAnthropicOnce = (
 							: undefined;
 					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
 						idleTimeoutMs,
-						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemTimeoutMs: firstEventBudgetLeftMs,
 						errorMessage: idleTimeoutAbortError.message,
 						firstItemErrorMessage: firstEventTimeoutAbortError.message,
 						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),
@@ -2470,6 +2796,9 @@ const streamAnthropicOnce = (
 					});
 					for await (const event of drainedAnthropicStream) {
 						sawEvent = true;
+						if (sawTerminalEnvelope && event.type !== "ping" && event.type !== "message_stop") {
+							markUnusableEnvelope();
+						}
 
 						if (event.type === "message_start") {
 							if (sawMessageStart) {
@@ -2481,19 +2810,16 @@ const streamAnthropicOnce = (
 							}
 							sawMessageStart = true;
 							const startMessage = event.message;
+							// Opening content bypasses the block loop, including its cache evidence checks.
+							if (startMessage?.content?.length) markUnusableEnvelope();
 							if (startMessage?.id) output.responseId = startMessage.id;
-							applyReportedInputTransformations(
-								output,
-								startMessage?.input_transformations,
-								seenInputTransformations,
-								params,
-								providerSessionState,
-							);
+							reportInputTransformations(startMessage?.input_transformations);
 							if (startMessage?.usage) {
+								cacheExtentIsAmbiguous = isAnthropicCacheExtentAmbiguous(startMessage.usage);
 								setAnthropicUsageCounts(output.usage, startMessage.usage);
 								applyWireUsage(startMessage.usage);
 							} else {
-								reportAnthropicEnvelopeAnomaly("message_start missing usage");
+								reportUnusableEnvelope("message_start missing usage");
 							}
 							continue;
 						}
@@ -2522,7 +2848,7 @@ const streamAnthropicOnce = (
 
 						if (event.type === "content_block_start") {
 							if (openBlocks.has(event.index)) {
-								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								reportUnusableEnvelope(`duplicate content_block_start index ${event.index}`);
 								continue;
 							}
 							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
@@ -2532,9 +2858,10 @@ const streamAnthropicOnce = (
 								openBlock(event.index, "ignored");
 								continue;
 							}
+							if (closedBlockIndexes.has(event.index)) markUnusableEnvelope();
 							const contentBlock = event.content_block;
 							if (!contentBlock?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
+								reportUnusableEnvelope("content_block_start missing content_block payload");
 								continue;
 							}
 							if (!firstTokenTime) firstTokenTime = performance.now();
@@ -2544,7 +2871,7 @@ const streamAnthropicOnce = (
 								// client): replay needs it to tell the two models' reasoning apart.
 								const fallback = parseAnthropicFallbackWireBlock(contentBlock);
 								if (!fallback) {
-									reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
+									reportUnusableEnvelope("fallback content_block missing model refs");
 									openBlock(event.index, "ignored");
 									continue;
 								}
@@ -2581,6 +2908,7 @@ const streamAnthropicOnce = (
 										? contentBlock.name !== "web_search"
 										: contentBlock.type !== "web_search_tool_result"))
 							) {
+								cacheExtentIsAmbiguous = true;
 								openBlock(event.index, "anthropicServerTool", {
 									type: "anthropicServerTool",
 									block: { ...contentBlock },
@@ -2601,30 +2929,40 @@ const streamAnthropicOnce = (
 								});
 								pushToolCallEvent({ type: "toolcall_start", contentIndex, partial: output });
 							} else if (contentBlock.type === "compaction") {
+								markUnusableEnvelope();
 								compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
 								openBlock(event.index, "compaction");
 							} else {
+								markUnusableEnvelope();
+								// Even omitted server-tool blocks can represent work that a resend would repeat.
+								const blockType: string = contentBlock.type;
+								if (
+									blockType === "server_tool_use" ||
+									blockType === "mcp_tool_use" ||
+									blockType.endsWith("_tool_result")
+								) {
+									streamedReplayUnsafeContent = true;
+									cacheExtentIsAmbiguous = true;
+								}
 								openBlock(event.index, "ignored");
 							}
 						} else if (event.type === "content_block_delta") {
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportAnthropicEnvelopeAnomaly(
-									`received content_block_delta for unopened index ${event.index}`,
-								);
+								reportUnusableEnvelope(`received content_block_delta for unopened index ${event.index}`);
 								continue;
 							}
 							if (open.kind === "ignored") continue;
 							const delta = event.delta;
 							if (!delta?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
+								reportUnusableEnvelope("content_block_delta missing delta payload");
 								continue;
 							}
 							const block = blocks[open.contentIndex];
 							const contentIndex = open.contentIndex;
 							if (delta.type === "text_delta") {
 								if (block?.type !== "text") {
-									reportAnthropicEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received text_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2632,7 +2970,7 @@ const streamAnthropicOnce = (
 								stream.push({ type: "text_delta", contentIndex, delta: delta.text, partial: output });
 							} else if (delta.type === "thinking_delta") {
 								if (block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received thinking_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2644,7 +2982,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								if (block?.type !== "toolCall") {
-									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received input_json_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2665,7 +3003,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (delta.type === "signature_delta") {
 								if (block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received signature_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2675,18 +3013,20 @@ const streamAnthropicOnce = (
 									? `${block.thinkingSignature ?? ""}${delta.signature}`
 									: delta.signature;
 								open.signatureDeltaStarted = true;
+							} else {
+								markUnusableEnvelope();
 							}
 						} else if (event.type === "content_block_stop") {
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								reportUnusableEnvelope(`received content_block_stop for unopened index ${event.index}`);
 								continue;
 							}
 							openBlocks.delete(event.index);
 							if (open.kind === "ignored") continue;
 							const block = blocks[open.contentIndex];
 							if (open.kind !== "compaction" && (!block || block.type !== open.kind)) {
-								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								reportUnusableEnvelope(`content_block_stop kind mismatch for index ${event.index}`);
 								continue;
 							}
 							closedBlockIndexes.add(event.index);
@@ -2695,18 +3035,16 @@ const streamAnthropicOnce = (
 							// Copilot reports the per-request charge as a top-level `copilot_usage` field.
 							if (resolveCatalogPolicy(model).reportsAiu === true) applyCopilotUsageFrame(output.usage, event);
 							const delta = event.delta;
-							applyReportedInputTransformations(
-								output,
-								event.input_transformations,
-								seenInputTransformations,
-								params,
-								providerSessionState,
-								true,
-							);
+							reportInputTransformations(event.input_transformations, true);
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
+								sawCompletedStopReason =
+									rawStopReason === "end_turn" ||
+									rawStopReason === "tool_use" ||
+									rawStopReason === "stop_sequence" ||
+									rawStopReason === "max_tokens";
 								// On-demand compaction ends with no ordinary assistant content.
 								if (rawStopReason === "compaction") {
 									output.stopDetails = { type: "compaction" };
@@ -2725,11 +3063,11 @@ const streamAnthropicOnce = (
 										output.fallbackCreditHandle = {
 											token: stopDetails.fallback_credit_token,
 											prefillClaim: stopDetails.fallback_has_prefill_claim,
-											params: structuredClone(params),
+											params: structuredCloneDeep(params),
 											betas: Array.from(requestExtraBetas),
 											betaHeader: sentBetaHeader,
 											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
-											refusedContent: output.content ? structuredClone(output.content) : undefined,
+											refusedContent: output.content ? structuredCloneDeep(output.content) : undefined,
 											demotedReasoningBlocks,
 										};
 									}
@@ -2747,6 +3085,7 @@ const streamAnthropicOnce = (
 							}
 							const deltaUsage = event.usage;
 							if (deltaUsage) {
+								cacheExtentIsAmbiguous ||= isAnthropicCacheExtentAmbiguous(deltaUsage);
 								if (deltaUsage.input_tokens != null) output.usage.input = deltaUsage.input_tokens;
 								if (deltaUsage.output_tokens != null) output.usage.output = deltaUsage.output_tokens;
 								if (deltaUsage.cache_read_input_tokens != null) {
@@ -2772,6 +3111,8 @@ const streamAnthropicOnce = (
 					}
 					// A stop_reason arrived, only the trailing frame is missing: best-effort.
 					if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
+					const completeCacheResponse =
+						sawCompletedStopReason && sawMessageStop && !sawSplicedEnvelope && openBlocks.size === 0;
 					for (const [openIndex, open] of openBlocks) {
 						reportAnthropicEnvelopeAnomaly(
 							`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
@@ -2794,14 +3135,50 @@ const streamAnthropicOnce = (
 						throw error;
 					}
 					capture?.discard();
+					if (
+						cachePrefixes &&
+						cacheSessionId &&
+						sentCacheRoute &&
+						cacheRequestStartedAt !== undefined &&
+						!usingFallbackCredit &&
+						completeCacheResponse &&
+						(output.usage.cacheWrite > 0 || output.usage.cacheRead > 0) &&
+						output.model === sourceModel.id &&
+						(cacheThinkingDrops === undefined
+							? !output.inputTransformations?.length
+							: cacheThinkingDrops !== false &&
+								streamResponse.recordsRawSseEvents &&
+								cacheEnvelopeIsCoherent &&
+								output.usage.cacheWrite > 0 &&
+								Number.isSafeInteger(output.usage.cacheWrite) &&
+								!cacheExtentIsAmbiguous &&
+								!("cache_control" in wireParams && wireParams.cache_control != null)) &&
+						!output.content.some(block => block.type === "fallback")
+					) {
+						// Usage for a rewritten prefix cannot verify a later read of the original input.
+						rememberAnthropicCachePrefix(
+							cachePrefixes,
+							cacheSessionId,
+							sentCacheRoute,
+							wireParams,
+							output.usage,
+							cacheRequestStartedAt,
+							cacheExtentIsAmbiguous || cacheThinkingDrops !== undefined,
+							cacheBillingHeader,
+						);
+					}
 					break;
 				} catch (streamError) {
 					capture?.discard();
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
-					if (transport) {
-						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
-					}
-					const streamFailure = localAbortReason ?? streamError;
+					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
+					const caughtFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
+					// Only committed content turns an in-message overload into a cut stream.
+					const streamFailure =
+						streamedReplayUnsafeContent && caughtFailure instanceof AnthropicStreamRefusalError
+							? (caughtFailure.truncation ?? caughtFailure)
+							: caughtFailure;
+					if (transport) throw streamFailure;
 					const streamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
 					// Every rung below replays only a request that streamed no content yet
@@ -2837,10 +3214,11 @@ const streamAnthropicOnce = (
 						// Log-only: a retried turn carrying an errorMessage would read as failed.
 						logger.warn("anthropic: strict tools rejected, retrying without strict tools", {
 							model: model.id,
-							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
+							error: await finalizeErrorDisplayMessage(streamFailure, rawRequestDump),
 						});
 						if (providerSessionState && !providerSessionState.strictToolsDisabled) {
 							providerSessionState.strictToolsDisabled = true;
+							reportProviderFallback(options?.providerSessionState);
 							reportProviderLatch(options, model, "strict-tools");
 						}
 						disableStrictTools = true;
@@ -2909,7 +3287,7 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: sentClaudeCodeVersion,
 						});
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						client = createStreamClient({ ...clientArgs, disableStrictTools }).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						resetStreamOutputState("keepTransformations");
@@ -2927,6 +3305,7 @@ const streamAnthropicOnce = (
 						const droppedBefore = providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0;
 						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
 						if ((providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0) > droppedBefore) {
+							reportProviderFallback(options?.providerSessionState);
 							reportProviderLatch(options, model, "thinking-prefix-drop");
 						}
 						await replay("forfeit");
@@ -2949,6 +3328,7 @@ const streamAnthropicOnce = (
 							const droppedBefore = providerSessionState.prefixDroppedThinkingBlocks.size;
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
 							if (providerSessionState.prefixDroppedThinkingBlocks.size > droppedBefore) {
+								reportProviderFallback(options?.providerSessionState);
 								reportProviderLatch(options, model, "thinking-prefix-drop");
 							}
 						} else {
@@ -2971,14 +3351,15 @@ const streamAnthropicOnce = (
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
 							{ ...routeLog, error: streamFailureMessage },
 						);
+						if (providerSessionState) reportProviderFallback(options?.providerSessionState);
 						await replay("forfeit", "keepTransformations");
 						continue;
 					}
-					// Demotion only rewrites unsigned blocks: when every replayed signature is
-					// foreign (a failover proxy swapped upstreams), drop all replayed thinking.
+					// Demotion leaves foreign signed blocks untouched; refuse that replay once too.
 					if (signatureRejected && !dropAllThinking) {
 						if (providerSessionState && !providerSessionState.thinkingReplayDisabled) {
 							providerSessionState.thinkingReplayDisabled = true;
+							reportProviderFallback(options?.providerSessionState);
 							reportProviderLatch(options, model, "thinking-replay");
 						}
 						droppedAllThinkingForSignature = true;
@@ -3041,7 +3422,12 @@ const streamAnthropicOnce = (
 						await replay("fresh", "keepTransformations");
 						continue;
 					}
-					if (slowMode && beforeContent && !activeAbortTracker.wasCallerAbort()) {
+					if (
+						slowMode &&
+						(beforeContent || streamFailure instanceof AnthropicStreamRefusalError) &&
+						!streamedReplayUnsafeContent &&
+						!activeAbortTracker.wasCallerAbort()
+					) {
 						const failureStatus = (streamFailure as { status?: unknown } | null)?.status;
 						const httpStatus = typeof failureStatus === "number" ? failureStatus : undefined;
 						const slowRetry = await slowMode.onFailure({
@@ -3053,6 +3439,10 @@ const streamAnthropicOnce = (
 							waitedMs: slowWaitSinceMs === undefined ? 0 : Date.now() - slowWaitSinceMs,
 							attempts: slowWaitAttempts,
 						});
+						if (slowRetry?.handBack) {
+							slowStatedWaitMs = slowRetry.delayMs;
+							throw streamFailure;
+						}
 						if (slowRetry) {
 							if (slowRetry.capacityWait) {
 								slowWaitSinceMs ??= Date.now();
@@ -3106,9 +3496,20 @@ const streamAnthropicOnce = (
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout &&
 							!isSchemaMismatch &&
-							beforeContent &&
+							(beforeContent ||
+								(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status !== 429)) &&
+							!streamedReplayUnsafeContent &&
+							!(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status === 429) &&
 							AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt + 1 >= maxAttempts || !canRetry) {
+					// A caller that can send the request to another model gets a rate
+					// limit after one request: its fallback, not this loop, owns the wait.
+					const rateLimitForCaller = options?.retryRateLimits === false && AIError.status(streamFailure) === 429;
+					if (
+						activeAbortTracker.wasCallerAbort() ||
+						providerRetryAttempt + 1 >= maxAttempts ||
+						rateLimitForCaller ||
+						!canRetry
+					) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;
@@ -3178,10 +3579,16 @@ const streamAnthropicOnce = (
 				if (cacheControlRejectionReplayed) {
 					if (!providerSessionState.cacheControlUnsupported) {
 						providerSessionState.cacheControlUnsupported = true;
+						reportProviderFallback(options?.providerSessionState);
 						reportProviderLatch(options, model, "cache-control");
 					}
 				} else if (cacheControlOptionRejectionReplayed && !providerSessionState.cacheControlOptionsUnsupported) {
+					// The narrow latch, so the rest of the session keeps sending
+					// breakpoints. Exclusive with the one above: when both rungs ran,
+					// the field refusal is what carried the turn and what the next turn
+					// must start from.
 					providerSessionState.cacheControlOptionsUnsupported = true;
+					reportProviderFallback(options?.providerSessionState);
 					reportProviderLatch(options, model, "cache-control-options");
 				}
 			}
@@ -3198,13 +3605,22 @@ const streamAnthropicOnce = (
 				provider: sourceModel.provider,
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
+				statedRetryAfterMs: slowStatedWaitMs,
 			});
 			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
 				output.refusalTimeline = pendingRefusal.timeline;
-				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+				result.displayMessage = await appendRawHttpRequestDumpForRefusal(
+					result.displayMessage ?? result.message,
+					rawRequestDump,
+					output,
+				);
 			}
-			applyFinalizeResult(output, result);
-			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
+			const shown = result.displayMessage ?? result.message;
+			applyFinalizeResult(
+				output,
+				result,
+				transport ? shown : maybeAddReplayUnsignedThinkingHint(model, result.message, shown),
+			);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			markMissingCopilotUsageFrame(model, output);
@@ -3222,16 +3638,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, con
 		retryEmptyCompletion: true,
 	});
 
-/** Whether Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to this model's provider. */
-function experimentalBetasDisabled(model: Model<"anthropic-messages">): boolean {
-	return model.compat.honorsClaudeCodeBetaKillSwitch === true && $flag("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
-}
-
-/** Whether a body carries a field the kill switch withholds (defined via the sanitizer, so they cannot drift). */
+/**
+ * Whether a request body carries a field the kill switch withholds. A frozen
+ * fallback-credit body that does cannot be redeemed under the switch. Defined
+ * as "the sanitizer would change it" so detection and stripping cannot drift.
+ * Both sides of the comparison are copies: `cloneJsonTree` writes a value that
+ * is not JSON data (a `Date`, a `Map`) as JSON would, so only what the
+ * sanitizer removed can differ. The copies and the comparison keep their own
+ * stack: the body replays the conversation, whose tool calls' arguments are
+ * any JSON.
+ */
 function carriesKillSwitchField(params: MessageCreateParamsStreaming): boolean {
-	const sanitized = structuredClone(params);
+	const sanitized = cloneJsonTree(params);
 	withholdKillSwitchFields(sanitized);
-	return !Bun.deepEquals(sanitized, params);
+	return !jsonDeepEquals(sanitized, cloneJsonTree(params));
 }
 
 /** Remove every field the kill switch withholds from a final body; compaction blocks become their summary text. */
@@ -3267,25 +3687,6 @@ function withholdKillSwitchControls(holder: { thinking?: ThinkingConfigParam; ou
 	if (Object.keys(holder.output_config).length === 0) delete holder.output_config;
 }
 
-/** Honor `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` through compat, so every builder and rung agrees. */
-function withoutDisabledExperimentalBetas(model: Model<"anthropic-messages">): Model<"anthropic-messages"> {
-	if (!experimentalBetasDisabled(model)) return model;
-	return {
-		...model,
-		compat: {
-			...model.compat,
-			supportsContextManagement: false,
-			supportsThinkingBindingControls: false,
-			supportsServerCompaction: false,
-			supportsMessageThreads: false,
-			disableStrictTools: true,
-			supportsEagerToolInputStreaming: false,
-			supportsMidConversationToolChanges: false,
-			toolRedefinition: undefined,
-		},
-	};
-}
-
 export type AnthropicSystemBlock = {
 	type: "text";
 	text: string;
@@ -3308,6 +3709,13 @@ export function buildAnthropicSystemBlocks(
 	systemPrompt: readonly string[] | undefined,
 	options: SystemBlockOptions = {},
 ): AnthropicSystemBlock[] | undefined {
+	return buildSystemBlocks(systemPrompt, options).blocks;
+}
+
+function buildSystemBlocks(
+	systemPrompt: readonly string[] | undefined,
+	options: SystemBlockOptions,
+): { blocks: AnthropicSystemBlock[] | undefined; generatedBillingHeader: string | undefined } {
 	const {
 		includeClaudeCodeInstruction = false,
 		extraInstructions = [],
@@ -3318,13 +3726,12 @@ export function buildAnthropicSystemBlocks(
 	} = options;
 	const sanitizedPrompts = normalizeSystemPrompts(systemPrompt);
 	const blocks: AnthropicSystemBlock[] = [];
+	let generatedBillingHeader: string | undefined;
 	if (includeClaudeCodeInstruction && !sanitizedPrompts.some(prompt => prompt.startsWith(claudeBillingHeaderPrefix))) {
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
-		blocks.push(
-			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn) },
-			identityBlock,
-		);
+		generatedBillingHeader = createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn);
+		blocks.push({ type: "text", text: generatedBillingHeader }, identityBlock);
 	}
 	for (const text of [
 		...extraInstructions.map(instruction => instruction.trim()).filter(Boolean),
@@ -3332,7 +3739,7 @@ export function buildAnthropicSystemBlocks(
 	]) {
 		blocks.push({ type: "text", text });
 	}
-	return blocks.length > 0 ? blocks : undefined;
+	return { blocks: blocks.length > 0 ? blocks : undefined, generatedBillingHeader };
 }
 
 /** Inputs for {@link buildGitHubCopilotAnthropicHeaders}. */
@@ -3410,8 +3817,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const compat = model.compat;
 	const disableStrictTools = args.disableStrictTools ?? compat.disableStrictTools;
 	const baseUrl = resolveAnthropicBaseUrl(model, apiKey);
-	// Only non-official signing routes of adaptive models need the interleaved beta (#6717);
-	// Vertex rawPredict (#5614) and Copilot cannot take it as a header.
+	// Only non-official signing routes need the interleaved beta; Vertex and Copilot reject the header.
 	const needsInterleavedBeta =
 		interleavedThinking &&
 		(!model.thinking?.supportsDisplay ||
@@ -3420,12 +3826,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				!isVertexRawPredictUrl(baseUrl ?? "") &&
 				!hostMatchesUrl(baseUrl, "githubCopilot")));
 	const oauthToken = isOAuth ?? isAnthropicOAuthToken(apiKey);
+	const supportsEagerToolInputStreaming = anthropicEagerInputStreaming(model, baseUrl);
 	// The beta streams every tool eagerly, so it is skipped when a tool needs buffered input.
 	const needsFineGrainedToolStreamingBeta =
-		hasTools &&
-		!hasBufferedInputTools &&
-		isOfficialAnthropicApiUrl(baseUrl) &&
-		!resolveEagerToolInputStreamingSupport(model, baseUrl);
+		hasTools && !hasBufferedInputTools && isOfficialAnthropicApiUrl(baseUrl) && !supportsEagerToolInputStreaming;
 	// Disable Bun's native ~300s pre-response fetch timeout (#2422): the client arms its own.
 	const fetchOptions: AnthropicFetchOptions = { ...buildClaudeCodeTlsFetchOptions(model, baseUrl), timeout: false };
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed body.
@@ -3498,7 +3902,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			: cacheStrippedHeaders,
 		isCloudflareAiGateway: model.provider === "cloudflare-ai-gateway",
 		allowAnthropicHeaderOverrides: compat.allowAnthropicHeaderOverrides,
-		claudeCodeSessionId: sessionId,
+		claudeCodeSessionId: affinitySessionId ?? sessionId,
 		claudeCodeBetas: oauthToken
 			? buildClaudeCodeBetas({
 					agentRequest: hasTools || thinkingEnabled,
@@ -3561,12 +3965,12 @@ function createClient(
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 
-/** The compaction request is a standalone summary call, not a generation turn. */
+/** The compaction request is a standalone summary call, not a generation turn, and forces no tool. */
 function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming): void {
 	delete params.context_management;
 	delete params.stop_sequences;
 	if (params.tool_choice?.type === "any" || params.tool_choice?.type === "tool") {
-		params.tool_choice = { type: "auto" };
+		delete params.tool_choice;
 	}
 	if (params.output_config) {
 		delete params.output_config.format;
@@ -3633,39 +4037,303 @@ function isCacheableBlock(
 	);
 }
 
-/** Put a breakpoint on `message`'s last cacheable block. */
-function applyCacheControlToMessage(message: MessageParam, cacheControl: AnthropicCacheControl): boolean {
-	if (typeof message.content === "string") {
-		message.content = [{ type: "text", text: message.content, cache_control: { ...cacheControl } }];
-		return true;
-	}
-	const blocks = message.content;
-	for (let index = blocks.length - 1; index >= 0; index--) {
-		const block = blocks[index];
-		if (!isCacheableBlock(block)) continue;
-		if ("cache_control" in block && block.cache_control != null) return false;
-		blocks[index] = { ...block, cache_control: { ...cacheControl } };
-		return true;
-	}
-	return false;
+function lastAnthropicCacheableBlockIndex(blocks: readonly ContentBlockParam[]): number {
+	return blocks.findLastIndex(isCacheableBlock);
 }
 
 const ANTHROPIC_MAX_BREAKPOINTS = 4;
 const ANTHROPIC_DECIMATION_INTERVAL = 15;
 
+const ANTHROPIC_CACHE_LOOKBACK = 20;
+
+function countHeadBreakpoints(params: MessageCreateParamsStreaming): number {
+	let count = 0;
+	if (Array.isArray(params.system)) {
+		for (const block of params.system) {
+			if (typeof block !== "string" && block?.cache_control != null) count++;
+		}
+	}
+	if (Array.isArray(params.tools)) {
+		for (const tool of params.tools) {
+			if (tool?.cache_control != null) count++;
+		}
+	}
+	return count;
+}
+
+type AnthropicCacheBoundary = { messageIndex: number; blockIndex: number };
+type AnthropicCacheMarker = AnthropicCacheBoundary & { block: ContentBlockParam; wasString: boolean };
+type AnthropicCachePrefix = AnthropicCacheBoundary & {
+	digest: string;
+	route: string;
+	control: AnthropicCacheControl;
+	cachedTokens: number | undefined;
+	startedAt: number;
+	expiresAt: number;
+};
+
+/**
+ * What a request's key adds to its cache route. A JWT counts as the identity it names, so a token renewed within the
+ * cache's hour (a pod's gateway token) keeps the route. Any other key counts as itself.
+ */
+function cacheRouteCredential(apiKey: string): string {
+	const claims = decodeJwtPayload(apiKey);
+	return typeof claims?.sub === "string" ? JSON.stringify([claims.iss, claims.sub, claims.aud]) : apiKey;
+}
+
+function anthropicMessageBlocks(content: MessageParam["content"]): ContentBlockParam[] {
+	return typeof content === "string" ? [{ type: "text", text: content }] : content;
+}
+
+function applyCacheControlToMessage(
+	params: MessageCreateParamsStreaming,
+	messageIndex: number,
+	cacheControl: AnthropicCacheControl,
+): AnthropicCacheMarker | undefined {
+	const message = params.messages[messageIndex];
+	if (!message) return;
+	const wasString = typeof message.content === "string";
+	const blocks = anthropicMessageBlocks(message.content);
+	const blockIndex = lastAnthropicCacheableBlockIndex(blocks);
+	const original = blocks[blockIndex];
+	if (!original || ("cache_control" in original && original.cache_control != null)) return;
+	const block = { ...original, cache_control: { ...cacheControl } };
+	blocks[blockIndex] = block;
+	message.content = blocks;
+	return { messageIndex, blockIndex, block, wasString };
+}
+
+function retainedAnthropicCacheMarkers(
+	params: MessageCreateParamsStreaming,
+	selected: AnthropicCacheMarker[],
+): AnthropicCacheMarker[] {
+	return selected.flatMap(marker => {
+		const content = params.messages[marker.messageIndex]?.content;
+		const block = Array.isArray(content) ? content[marker.blockIndex] : undefined;
+		if (!block || !("cache_control" in block) || block.cache_control == null) return [];
+		if (block !== marker.block) {
+			// A payload hook may copy the message list or its blocks without changing the wire.
+			try {
+				const original = stringifyDeepJson(toWellFormedDeep(marker.block));
+				if (original === undefined || original !== stringifyDeepJson(block)) return [];
+			} catch {
+				return [];
+			}
+		}
+		return [{ ...marker, block }];
+	});
+}
+
+function anthropicCachePositions(params: MessageCreateParamsStreaming, boundary?: AnthropicCacheBoundary) {
+	const markers: (AnthropicCacheBoundary & { position: number; control: AnthropicCacheControl })[] = [];
+	let position = -1;
+	let boundaryPosition: number | undefined;
+	let previous: ContentBlockParam["type"] | undefined;
+	for (const [messageIndex, message] of params.messages.entries()) {
+		for (const [blockIndex, block] of anthropicMessageBlocks(message.content).entries()) {
+			if (previous !== block.type || (block.type !== "tool_use" && block.type !== "tool_result")) position++;
+			previous = block.type;
+			if (messageIndex === boundary?.messageIndex && blockIndex === boundary.blockIndex) boundaryPosition = position;
+			if ("cache_control" in block && block.cache_control) {
+				markers.push({ messageIndex, blockIndex, position, control: block.cache_control as AnthropicCacheControl });
+			}
+		}
+	}
+	return { markers, boundaryPosition };
+}
+
+function withoutAnthropicCacheControl(block: unknown): unknown {
+	if (!isRecord(block) || !("cache_control" in block)) return block;
+	const { cache_control: _control, ...content } = block;
+	return content;
+}
+
+function anthropicCachePrefixDigest(
+	params: MessageCreateParamsStreaming,
+	messageIndex: number,
+	generatedBillingHeader: string | undefined,
+): string | undefined {
+	// Adding a marker wraps plain text in a one-block array. Compare the text block
+	// in both forms while keeping message boundaries and nested tool inputs intact.
+	try {
+		let system = params.system;
+		// Anthropic reads its billing attribution separately from the fixed prompt.
+		// Only the unchanged leading block the encoder generated qualifies.
+		if (generatedBillingHeader !== undefined && Array.isArray(system)) {
+			const billing = system[0];
+			if (billing?.type === "text" && billing.text === generatedBillingHeader && Object.keys(billing).length === 2) {
+				system = system.slice(1);
+			}
+		}
+		const content = stringifyDeepJson([
+			params.model,
+			params.tools?.map(withoutAnthropicCacheControl),
+			Array.isArray(system) ? system.map(withoutAnthropicCacheControl) : system,
+			params.tool_choice,
+			params.thinking,
+			params.output_config?.effort,
+			params.context_management,
+			params.metadata,
+			params.messages.slice(0, messageIndex + 1).map(message => ({
+				...message,
+				content: anthropicMessageBlocks(message.content).map(withoutAnthropicCacheControl),
+			})),
+		]);
+		return content === undefined ? undefined : Bun.SHA256.hash(content, "hex");
+	} catch {
+		// Fingerprinting may see hook-owned objects with custom JSON serialization.
+		return undefined;
+	}
+}
+
+function rememberAnthropicCachePrefix(
+	prefixes: Map<string, AnthropicCachePrefix>,
+	sessionId: string,
+	route: string,
+	params: MessageCreateParamsStreaming,
+	usage: Pick<Usage, "cacheRead" | "cacheWrite">,
+	startedAt: number,
+	cacheExtentIsAmbiguous: boolean,
+	generatedBillingHeader: string | undefined,
+): void {
+	const prior = prefixes.get(sessionId);
+	if (prior && prior.startedAt > startedAt) return;
+	const tail = anthropicCachePositions(params).markers.at(-1);
+	if (!tail) return;
+	const { messageIndex, blockIndex, control } = tail;
+	// Automatic markers and multi-iteration usage can include cache activity outside the explicit prefix.
+	const tokenExtent = usage.cacheRead + usage.cacheWrite;
+	const cachedTokens =
+		!cacheExtentIsAmbiguous &&
+		!("cache_control" in params && params.cache_control != null) &&
+		usage.cacheRead >= 0 &&
+		Number.isSafeInteger(tokenExtent) &&
+		tokenExtent > 0
+			? tokenExtent
+			: undefined;
+	const wroteCache = usage.cacheWrite > 0;
+	if (
+		!wroteCache &&
+		(usage.cacheWrite !== 0 ||
+			!prior ||
+			prior.expiresAt <= startedAt ||
+			prior.route !== route ||
+			prior.messageIndex !== messageIndex ||
+			prior.blockIndex !== blockIndex ||
+			prior.control.ttl !== control.ttl ||
+			prior.control.scope !== control.scope ||
+			cachedTokens === undefined ||
+			prior.cachedTokens !== cachedTokens)
+	) {
+		return;
+	}
+	// The provider measures TTL from the beginning of the request, including streaming time.
+	const expiresAt = startedAt + (control.ttl === "1h" ? 3_600_000 : 300_000);
+	if (expiresAt <= Date.now()) return;
+	const digest = anthropicCachePrefixDigest(params, messageIndex, generatedBillingHeader);
+	if (!digest || (!wroteCache && digest !== prior?.digest)) return;
+	prefixes.set(sessionId, {
+		messageIndex,
+		blockIndex,
+		digest,
+		route,
+		control: { ...control },
+		cachedTokens,
+		startedAt,
+		expiresAt,
+	});
+}
+
+function restoreAnthropicCachePrefix(
+	params: MessageCreateParamsStreaming,
+	selected: AnthropicCacheMarker[],
+	prefix: AnthropicCachePrefix | undefined,
+	route: string,
+	generatedBillingHeader: string | undefined,
+): MessageCreateParamsStreaming | undefined {
+	if (!prefix || prefix.route !== route || prefix.expiresAt <= Date.now()) return;
+	const { markers, boundaryPosition } = anthropicCachePositions(params, prefix);
+	const tail = markers.at(-1);
+	if (!tail || boundaryPosition === undefined || boundaryPosition >= tail.position) return;
+	if (
+		markers.some(
+			marker => marker.position >= boundaryPosition && marker.position - boundaryPosition < ANTHROPIC_CACHE_LOOKBACK,
+		)
+	) {
+		return;
+	}
+	const { control } = tail;
+	if (prefix.control.ttl !== control.ttl || prefix.control.scope !== control.scope) return;
+	if (anthropicCachePrefixDigest(params, prefix.messageIndex, generatedBillingHeader) !== prefix.digest) return;
+
+	const count =
+		countHeadBreakpoints(params) + markers.length + ("cache_control" in params && params.cache_control ? 1 : 0);
+	if (count > ANTHROPIC_MAX_BREAKPOINTS) return;
+	const spare =
+		count === ANTHROPIC_MAX_BREAKPOINTS
+			? selected.findLast(marker => {
+					if (marker.messageIndex === tail.messageIndex && marker.blockIndex === tail.blockIndex) return false;
+					const content = params.messages[marker.messageIndex]?.content;
+					return (
+						Array.isArray(content) &&
+						content[marker.blockIndex] === marker.block &&
+						"cache_control" in marker.block &&
+						marker.block.cache_control != null
+					);
+				})
+			: undefined;
+	if (count === ANTHROPIC_MAX_BREAKPOINTS && !spare) return;
+	// A short breakpoint cannot precede a retained one-hour breakpoint.
+	if (
+		control.ttl !== "1h" &&
+		markers.some(
+			marker =>
+				marker.control.ttl === "1h" &&
+				(marker.messageIndex > prefix.messageIndex ||
+					(marker.messageIndex === prefix.messageIndex && marker.blockIndex > prefix.blockIndex)) &&
+				(marker.messageIndex !== spare?.messageIndex || marker.blockIndex !== spare.blockIndex),
+		)
+	) {
+		return;
+	}
+	const target = params.messages[prefix.messageIndex];
+	if (!target || lastAnthropicCacheableBlockIndex(anthropicMessageBlocks(target.content)) !== prefix.blockIndex)
+		return;
+
+	// Extension hooks can return shared or frozen wire objects.
+	const messages = params.messages.slice();
+	messages[prefix.messageIndex] = {
+		...target,
+		content: typeof target.content === "string" ? target.content : target.content.slice(),
+	};
+	const restored = { ...params, messages };
+	if (!applyCacheControlToMessage(restored, prefix.messageIndex, control)) return;
+	if (!spare) return restored;
+
+	const message = messages[spare.messageIndex]!;
+	const content = message.content;
+	if (!Array.isArray(content) || !("cache_control" in spare.block)) return;
+	const { cache_control: _control, ...block } = spare.block;
+	messages[spare.messageIndex] = {
+		...message,
+		content:
+			spare.wasString && content.length === 1 && spare.block.type === "text" && Object.keys(block).length === 2
+				? spare.block.text
+				: content.with(spare.blockIndex, block),
+	};
+	return restored;
+}
+
 /**
  * Spend the breakpoints the head left on the message tail: newest message, every
  * 15th conversational turn, the newest before a per-call/turn-scoped mark, then the second-newest.
  */
-function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
+function applyPromptCaching(
+	params: MessageCreateParamsStreaming,
+	cacheControl?: AnthropicCacheControl,
+): AnthropicCacheMarker[] | undefined {
 	if (!cacheControl) return;
-	let headBreakpoints = 0;
-	for (const block of Array.isArray(params.system) ? params.system : []) {
-		if (typeof block !== "string" && block?.cache_control != null) headBreakpoints++;
-	}
-	for (const tool of Array.isArray(params.tools) ? params.tools : []) {
-		if (tool?.cache_control != null) headBreakpoints++;
-	}
+	const headBreakpoints = countHeadBreakpoints(params);
 	const messageBudget = Math.max(0, ANTHROPIC_MAX_BREAKPOINTS - headBreakpoints);
 	if (messageBudget <= 0 || params.messages.length === 0) return;
 	// The `Continue.` pad after a trailing assistant is absent from the next
@@ -3702,18 +4370,17 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	const stableMessageEnd = markIndex === -1 ? messageEnd : markIndex - 1;
 
-	let appliedCount = 0;
+	const applied: AnthropicCacheMarker[] = [];
 	const decorate = (index: number): void => {
-		const message = params.messages[index];
-		if (appliedCount < messageBudget && message && applyCacheControlToMessage(message, cacheControl)) {
-			appliedCount++;
-		}
+		if (applied.length >= messageBudget) return;
+		const marker = applyCacheControlToMessage(params, index, cacheControl);
+		if (marker) applied.push(marker);
 	};
 	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
 	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
 	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
 		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
-		for (let index = stableMessageEnd; index >= 0 && appliedCount < messageBudget; index--) {
+		for (let index = stableMessageEnd; index >= 0 && applied.length < messageBudget; index--) {
 			const message = params.messages[index];
 			if (!message || !isConversationalUser(message)) continue;
 			if (turnsSinceCheckpoint > 0) {
@@ -3726,6 +4393,7 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
 	for (const index of trailingCandidates) decorate(index);
+	return applied;
 }
 
 /** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */
@@ -3820,13 +4488,17 @@ type AnthropicControlSpec = { toolChanges: AnthropicToolChange[]; effort?: Anthr
 
 type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControlSpec };
 
-/** An assistant message whose request declared controls; `live` while still at the index it was written at. */
+/**
+ * The controls an assistant message's request declared, even if it returned an empty error.
+ * `index` is its unfiltered slot; `live` compares its stored index with the count excluding empty error turns.
+ */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
+
+type AnthropicControlHistory = { records: AnthropicControlRecord[]; nextIndex: number };
 
 /** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
 
-type AnthropicToolControls = NonNullable<AnthropicRequestControls["tools"]>;
 type AnthropicEffortControls = NonNullable<AnthropicRequestControls["effort"]>;
 
 function anthropicControlOf(message: Message): AnthropicControlSpec | undefined {
@@ -3834,19 +4506,29 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
+/**
+ * Read controls from every assistant message, empty error turns included.
+ * Those turns do not advance the count, so a stored index holds whether a
+ * request carries such a turn or not (a session rebuild once left them out).
+ */
+function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
+	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls) {
-			records.push({
-				index,
-				live: message.requestControls.messageIndex === index,
-				controls: message.requestControls,
-			});
+		if (message.role === "assistant") {
+			if (message.requestControls) {
+				records.push({
+					index,
+					live: message.requestControls.messageIndex === nextIndex,
+					controls: message.requestControls,
+				});
+			}
+			if (isEmptyErrorTurn(message)) continue;
 		}
+		nextIndex++;
 	}
-	return records;
+	return { records, nextIndex };
 }
 
 /**
@@ -3909,9 +4591,18 @@ function compactedToolDefinitions(messages: readonly Message[], replay: Anthropi
 }
 
 /**
- * Keep top-level `tools` byte-stable: the latest declaration plus newly active
- * tools deferred; live records' active-set changes replay as controls. With
- * `redefines`, a tool whose definition moved keeps its declared one there
+ * Keep top-level `tools` byte-stable across a conversation. The declared list
+ * is the latest record's ({@link declareAnthropicTools}).
+ * Every recorded active-set change is replayed as a control before the
+ * response of the request that made it; the change this request makes goes
+ * at the tail. Records at a different index than they were written at are
+ * rewritten history: they keep the declaration but emit no controls, so the
+ * net change from the declared baseline lands at the first live position.
+ * Without `ownChange` (an on-demand compaction request, which ends inside the
+ * conversation) the tail control is left out: there it would sit between the
+ * summarized prefix and the retained turns, where live requests never sent
+ * it, and invalidate their signed thinking. The next live turn sends it.
+ * With `redefines`, a tool whose definition moved keeps its declared one there
  * (`context.supersededTools`) and the new one follows by value; without it the
  * declaration itself carries the current definitions.
  */
@@ -3924,41 +4615,22 @@ function planAnthropicToolControls(
 	definedInBlock: (name: string) => boolean,
 ): { tools: Tool[] | undefined; inserts: AnthropicControlInsert[]; record: AnthropicToolControls | undefined } {
 	if (!enabled || !context.tools) return { tools: context.tools, inserts: [], record: undefined };
+	const activeNames = context.tools.map(tool => tool.name);
 	const toolRecords = controlRecordsOf(records, "tools");
 	const latest = toolRecords.at(-1);
-	const definitions = declaredToolDefinitions(context, () => redefines);
-	const activeNames = context.tools.map(tool => tool.name);
+	const { declared, deferred, tools, definitions } = declareAnthropicTools(
+		context.tools,
+		context.inactiveTools,
+		latest?.value,
+		redefines ? context.supersededTools : undefined,
+	);
 	let inserts: AnthropicControlInsert[] = [];
-	let declared = activeNames;
 	let redefined: Tool[] | undefined;
-	const deferred = new Set<string>();
-	if (latest) {
-		// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
-		declared = latest.value.declared.filter(name => definitions.has(name));
-		const declaredSet = new Set(declared);
-		for (const name of latest.value.deferred) {
-			if (declaredSet.has(name)) deferred.add(name);
-		}
-		for (const name of activeNames) {
-			if (declaredSet.has(name)) continue;
-			declared.push(name);
-			declaredSet.add(name);
-			deferred.add(name);
-		}
-		// The API rejects a declaration whose tools are all deferred.
-		if (declared.every(name => deferred.has(name))) deferred.clear();
-	} else if (activeNames.length > 0) {
-		const known = new Set(activeNames);
-		for (const { name } of context.inactiveTools ?? []) {
-			if (known.has(name)) continue;
-			known.add(name);
-			deferred.add(name);
-		}
-		declared = [...known];
-	}
 	if (declared.length > 0) {
 		const plan = planToolChanges({
-			definitions: new Map(declared.map(name => [name, definitions.get(name)!])),
+			definitions,
+			// The chain starts from what the declaration makes active, so rewritten
+			// history converges on the current roster.
 			offered: declared.filter(name => !deferred.has(name)),
 			turns: toolRecords.flatMap(({ index, live, value }): ToolTurn[] =>
 				live ? [{ index, active: value.active, redefined: value.redefined }] : [],
@@ -3972,16 +4644,11 @@ function planAnthropicToolControls(
 		redefined = plan.redefined;
 	}
 
-	const tools: Tool[] = [];
-	for (const name of declared) {
-		const tool = definitions.get(name);
-		if (tool) tools.push(deferred.has(name) ? { ...tool, deferLoading: true } : tool);
-	}
 	return {
 		tools,
 		inserts,
 		record: {
-			declared: tools.map(tool => tool.name),
+			declared,
 			deferred: tools.filter(tool => tool.deferLoading === true).map(tool => tool.name),
 			active: activeNames,
 			...(redefined ? { redefined } : {}),
@@ -4040,7 +4707,7 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	const records = collectAnthropicControlRecords(messages);
+	const { records } = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
 	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
@@ -4115,6 +4782,8 @@ type AnthropicResponseReplay = (message: AssistantMessage) => MessageParam | und
 /** A built request body plus what its turn needs after the response. */
 type AnthropicBuiltParams = {
 	params: MessageCreateParamsStreaming;
+	cacheMarkers: AnthropicCacheMarker[] | undefined;
+	generatedBillingHeader: string | undefined;
 	requestControls: AnthropicRequestControls | undefined;
 	/** Other models' reasoning blocks the history replays as text, reported on a refusal. */
 	demotedReasoningBlocks: number;
@@ -4134,8 +4803,8 @@ type AnthropicParamBuildOptions = {
 	/** Keep every breakpoint but emit no `ttl`/`scope`: the endpoint refused an option, not the field. */
 	dropCacheControlOptions?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	/** Control records of `context.messages`, when the caller already collected them. */
-	controlRecords?: readonly AnthropicControlRecord[];
+	/** Controls and the next stored index, collected before inserting wire markers. */
+	controlHistory: AnthropicControlHistory;
 	/** Sanitized server-side fallback entries. */
 	fallbacks?: AnthropicOptions["fallbacks"];
 	/** Whether the reached endpoint accepts server-side compaction (see {@link supportsAnthropicCompaction}). */
@@ -4296,7 +4965,7 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
-		controlRecords,
+		controlHistory: { records, nextIndex },
 		fallbacks,
 		compactionSupported,
 		forceThinkingOff,
@@ -4323,7 +4992,7 @@ function buildParams(
 		dropCacheControlOptions && resolvedCacheControl ? { type: resolvedCacheControl.type } : resolvedCacheControl;
 
 	const shouldInjectClaudeCodeInstruction = isOAuthToken && model.compat.injectClaudeCodeInstruction !== false;
-	const systemBlocks = buildAnthropicSystemBlocks(context.systemPrompt, {
+	const { blocks: systemBlocks, generatedBillingHeader } = buildSystemBlocks(context.systemPrompt, {
 		includeClaudeCodeInstruction: shouldInjectClaudeCodeInstruction,
 		firstUserMessageText: shouldInjectClaudeCodeInstruction
 			? extractClaudeCodeFirstWireUserMessageText(context.messages)
@@ -4335,7 +5004,6 @@ function buildParams(
 
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
-	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
 	const signedReplay = compactionSupported && contextReplaysAnthropicCompaction(context.messages, model, "signed");
 	const compactionReplay: AnthropicCompactionReplay | undefined = compactionSupported
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
@@ -4343,15 +5011,16 @@ function buildParams(
 	const compactedDefinitions = compactionReplay
 		? compactedToolDefinitions(context.messages, compactionReplay)
 		: undefined;
-	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
-	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
-	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	// Auto-only endpoints ignore tool_choice:none. Without the caller's execution guard, omit both fields rather
+	// than expose callable tools; a logical tool-free turn declines those calls itself and keeps the cached inventory.
+	const suppressToolsForNone =
+		options?.toolChoice === "none" && !options.toolFreeTurn && model.compat.supportsNoneToolChoice === false;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
 		: planAnthropicToolControls(
 				context,
 				records,
-				model.compat.supportsMidConversationToolChanges === true,
+				anthropicKeepsToolDeclaration(model),
 				toolRedefinition(model) === "any" && !disableInlineTools,
 				!compactionRequest,
 				name =>
@@ -4385,7 +5054,7 @@ function buildParams(
 			isOAuthToken ? servingAccountId : undefined,
 		),
 		isOAuthToken,
-		options?.sessionId,
+		conversationSessionId(options),
 		readAnthropicMetadataAccountId(options?.metadata) ?? servingAccountId,
 	);
 
@@ -4473,7 +5142,7 @@ function buildParams(
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
 			? {
-					messageIndex: context.messages.length,
+					messageIndex: nextIndex,
 					...(toolPlan.record && { tools: toolPlan.record }),
 					...(effortPlan.record && { effort: effortPlan.record }),
 				}
@@ -4570,23 +5239,28 @@ function buildParams(
 				),
 			};
 		}
-		// Models that reject forced tool use (Fable/Mythos 5), and compaction
-		// requests, downgrade to auto; the tool stays available.
+		// Models that reject forced tool use outright ("tool_choice forces tool use is not compatible with this
+		// model"), and a compaction request, which forces no tool: such a request sends no `tool_choice`
+		// (Anthropic's default, `auto`), as every request that forces nothing does, so its cached messages stay
+		// those of the requests around it. The tool stays available and the caller's prompt steers the model
+		// toward it. Any other forced choice goes out as given, and turns thinking off for its request.
 		const choiceType = params.tool_choice?.type;
 		if (
 			(choiceType === "any" || choiceType === "tool") &&
 			(compactionRequest || !model.compat.supportsForcedToolChoice)
 		) {
-			params.tool_choice = { type: "auto" };
+			delete params.tool_choice;
 		}
 	}
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
-	applyPromptCaching(params, cacheControl);
+	const cacheMarkers = applyPromptCaching(params, cacheControl);
 
 	return {
 		params,
+		cacheMarkers,
+		generatedBillingHeader,
 		requestControls,
 		demotedReasoningBlocks,
 		replayResponse: message =>
@@ -4672,31 +5346,52 @@ function buildToolResultBlock(
 /** A single Anthropic conversation turn, including the mid-conversation `system` role. */
 export type AnthropicMessageParam = MessageParam;
 
-/** Recursively replace lone surrogates in strings; returns the input when nothing changed. */
+/**
+ * Replace lone surrogates in string leaves. Identity-preserving: returns the
+ * input object/array when nothing changed. The walk keeps its own stack
+ * ({@link runNested}): a tool call's arguments are any JSON, as deep as a
+ * transcript line holds.
+ */
 function toWellFormedDeep(value: unknown): unknown {
-	if (typeof value === "string") return value.toWellFormed();
+	return isNonNullObject(value) ? runNested(wellFormedNode(value, new ContainerPath())) : wellFormedLeaf(value);
+}
+
+/** {@link toWellFormedDeep} of a value it does not walk into: a string well-formed, any other as it is. */
+function wellFormedLeaf(value: unknown): unknown {
+	return typeof value === "string" ? value.toWellFormed() : value;
+}
+
+/** {@link toWellFormedDeep} of `value`, an array or object `path` is inside of; each child array or object is a nested step. */
+function* wellFormedNode(value: object, path: ContainerPath): NestedWalk {
+	path.enter(value);
 	if (Array.isArray(value)) {
-		let next: unknown[] | undefined;
-		for (let i = 0; i < value.length; i++) {
-			const entry = value[i];
-			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) (next ??= value.slice())[i] = sanitized;
+		let out: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const entry = value[index];
+			const sanitized = isNonNullObject(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
+			if (sanitized === entry) continue;
+			out ??= value.slice();
+			out[index] = sanitized;
 		}
-		return next ?? value;
+		path.leave(value);
+		return out ?? value;
 	}
-	if (isRecord(value)) {
-		let next: Record<string, unknown> | undefined;
-		for (const key in value) {
-			if (!Object.hasOwn(value, key)) continue;
-			// The compaction signature covers this opaque list; don't sanitize any nested values.
-			if (key === "tool_changes" && value.type === "compaction") continue;
-			const entry = value[key];
-			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) (next ??= { ...value })[key] = sanitized;
-		}
-		return next ?? value;
+	// A non-array object here, as `JSON.parse` makes one.
+	const record = value as Record<string, unknown>;
+	// The compaction signature covers this opaque list; don't sanitize any nested values.
+	const opaqueKey = record.type === "compaction" ? "tool_changes" : undefined;
+	let out: Record<string, unknown> | undefined;
+	for (const [key, entry] of Object.entries(record)) {
+		const sanitized =
+			key === opaqueKey ? entry : isNonNullObject(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
+		if (sanitized === entry) continue;
+		// The spread copies a `__proto__` key JSON.parse made as an own key, which this assignment then
+		// writes; assigned to a fresh object, that key would set the copy's prototype instead.
+		out ??= { ...record };
+		out[key] = sanitized;
 	}
-	return value;
+	path.leave(value);
+	return out ?? value;
 }
 
 /** Collapse a fallback turn without its marker: keep only the last reasoning segment. */
@@ -4738,6 +5433,31 @@ export type AnthropicConversionOptions = {
 	compactionRequest?: AnthropicCompactionRequest;
 };
 
+/** The assistant turn sent in place of a reply the request leaves out ({@link isReplyLeftOut}). */
+const UNSENT_REPLY_TEXT = unsentReplyText.trim();
+
+/**
+ * `messages` with each developer message whose reply `transformMessages` drops (an empty interrupted or failed turn
+ * right after it, past any request controls) marked {@link isReplyLeftOut} on a copy, as a conversion or a session
+ * rebuild that left such a reply out marks the message before it.
+ */
+function markDroppedReplies(messages: Message[]): Message[] {
+	let marked: Message[] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message.role !== "developer" || anthropicControlOf(message) || isReplyLeftOut(message)) continue;
+		let next = index + 1;
+		while (next < messages.length && anthropicControlOf(messages[next])) next++;
+		const reply = messages[next];
+		if (reply?.role !== "assistant" || !shouldDropTruncatedThinkingOnlyAssistant(reply)) continue;
+		const copy: DeveloperMessage & ReplyLeftOutCarrier = { ...message };
+		markReplyLeftOut(copy);
+		marked ??= messages.slice();
+		marked[index] = copy;
+	}
+	return marked ?? messages;
+}
+
 /** Serialize omp {@link Message}s to Anthropic wire messages. */
 export function convertAnthropicMessages(
 	messages: Message[],
@@ -4758,7 +5478,7 @@ function encodeAnthropicMessages(
 	let demotedReasoningBlocks = 0;
 	// Params emitted from agent-owned `developer` messages; those whose placement
 	// satisfies Anthropic's rules are upgraded to `system` after the main pass.
-	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload }> = [];
+	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload; replyLeftOut: boolean }> = [];
 	const params: AnthropicMessageParam[] = [];
 	// Controls rendered from request-control markers: the repairs below look through them.
 	const controlParams = new Set<AnthropicMessageParam>();
@@ -4796,9 +5516,12 @@ function encodeAnthropicMessages(
 					: msg,
 			)
 		: messages;
-	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
-		targetCredentialId: opts?.credentialId,
-	});
+	const transformedMessages = transformMessages(
+		markDroppedReplies(inputMessages),
+		model,
+		id => normalizeToolCallId(id),
+		{ targetCredentialId: opts?.credentialId },
+	);
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
 	// Every thinking-less turn is padded, not just that window: older turns accept the pad, and a
 	// position-dependent pad would vanish from already-sent bytes once a new user prompt arrives.
@@ -4889,7 +5612,7 @@ function encodeAnthropicMessages(
 			// User-attributed developer turns only borrow the slot: their content is the
 			// user's, so it stays `user`. Provider controls only exist on `system`.
 			if (msg.role === "developer" && (msg.attribution !== "user" || hasProviderControls)) {
-				developerParams.push({ index: params.length, payload });
+				developerParams.push({ index: params.length, payload, replyLeftOut: isReplyLeftOut(msg) });
 			}
 			const param: AnthropicMessageParam & ConversationalUserCarrier = { role: "user", content };
 			// Mark wire `user`s from real conversational turns for prompt-cache
@@ -5022,24 +5745,51 @@ function encodeAnthropicMessages(
 	}
 
 	// Upgrade developer params to `system` where placement allows: after `user`, last or before `assistant`.
+	// Anything that does not qualify stays a `user` message, except a message that ended a request whose reply
+	// this one leaves out (an interrupted or failed turn, `isReplyLeftOut`): that request sent it as `system`, so it
+	// keeps the role, and an assistant turn takes the reply's place before the next `user` turn.
 	const skipControls = (index: number, step: 1 | -1): number => {
 		let next = index + step;
 		while (next >= 0 && next < params.length && controlParams.has(params[next])) next += step;
 		return next;
 	};
 	if (developerParams.length > 0 && model.compat.supportsMidConversationSystem) {
+		const isSystemCompatible = (content: AnthropicMessageParam["content"]): boolean =>
+			typeof content === "string" ||
+			content.every(
+				block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
+			);
+		const isEffortOnly = (developer: (typeof developerParams)[number], content: AnthropicMessageParam["content"]) =>
+			developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+		// The assistant turns in left-out replies' places go in first, while every developer param still has its
+		// provisional `user` role: a hidden message that follows a left-out reply then follows that turn, and the
+		// upgrade below cannot make it the `system` message after the one whose reply was left out.
+		let standIns = 0;
+		for (const developer of developerParams) {
+			developer.index += standIns;
+			if (!developer.replyLeftOut) continue;
+			const idx = developer.index;
+			const nextIndex = skipControls(idx, 1);
+			const content = params[idx].content;
+			if (
+				params[skipControls(idx, -1)]?.role !== "user" ||
+				params[nextIndex]?.role !== "user" ||
+				!isSystemCompatible(content) ||
+				isEffortOnly(developer, content)
+			) {
+				continue;
+			}
+			params.splice(nextIndex, 0, { role: "assistant", content: [{ type: "text", text: UNSENT_REPLY_TEXT }] });
+			standIns++;
+		}
 		for (const developer of developerParams.toReversed()) {
 			const idx = developer.index;
 			const followsUser = params[skipControls(idx, -1)]?.role === "user";
 			const nextIndex = skipControls(idx, 1);
 			const lastOrBeforeAssistant = nextIndex >= params.length || params[nextIndex]?.role === "assistant";
 			const content = params[idx].content;
-			const systemCompatible =
-				typeof content === "string" ||
-				content.every(
-					block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
-				);
-			const effortOnly = developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+			const systemCompatible = isSystemCompatible(content);
+			const effortOnly = isEffortOnly(developer, content);
 			if (!((followsUser && lastOrBeforeAssistant && systemCompatible) || effortOnly)) continue;
 
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;
@@ -5121,386 +5871,6 @@ function encodeAnthropicMessages(
 	return { messages: params, demotedReasoningBlocks };
 }
 
-/** Keyword whitelist for tool `input_schema` nodes (the SDK's `transform_schema`); `Set` for arbitrary keys. */
-const ANTHROPIC_TOOL_SCHEMA_UNIVERSAL_KEEP = new Set([
-	"$ref",
-	"$defs",
-	"$schema",
-	"definitions",
-	"type",
-	"anyOf",
-	"allOf",
-	"enum",
-	"const",
-	"description",
-	"title",
-	"default",
-	"nullable",
-]);
-/** Extra keys kept per scalar type; `minItems` only when 0 or 1, `format` only when supported. */
-const ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP: Record<string, Set<string>> = {
-	object: new Set(["properties", "required", "additionalProperties"]),
-	array: new Set(["items", "prefixItems", "minItems"]),
-	string: new Set(["format"]),
-};
-/** String `format` values Anthropic accepts (`SupportedStringFormats` in the SDK). */
-const ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS = new Set([
-	"date-time",
-	"time",
-	"date",
-	"duration",
-	"email",
-	"hostname",
-	"uri",
-	"ipv4",
-	"ipv6",
-	"uuid",
-]);
-// Not `bash`: strict decoding fixes property order, dropping optional keys declared earlier.
-const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield"]);
-/** Per-request limits across all strict tool schemas. */
-type AnthropicStrictLimits = { tools: number; optionalParameters: number; unionParameters: number };
-/** Claude 5.5 and earlier. */
-const ANTHROPIC_STRICT_LIMITS: AnthropicStrictLimits = { tools: 20, optionalParameters: 24, unionParameters: 16 };
-/** Later models (`compat.uncappedStrictSchemas`) limit only the tool count. */
-const ANTHROPIC_UNCAPPED_STRICT_LIMITS: AnthropicStrictLimits = {
-	tools: 256,
-	optionalParameters: Number.POSITIVE_INFINITY,
-	unionParameters: Number.POSITIVE_INFINITY,
-};
-// Buffered input (`eager_input_streaming: false`): eager `yield` input arrived as invalid JSON.
-const ANTHROPIC_BUFFERED_INPUT_TOOLS = new Set(["yield"]);
-const SCHEMA_DEFS_KEYS = ["$defs", "definitions"] as const;
-
-/** Whether a schema node is an object node (not an array; arrays reject object-only keys and vice versa). */
-function isJsonSchemaObjectNode(schema: Record<string, unknown>): boolean {
-	const t = schema.type;
-	const isArray =
-		t === "array" ||
-		(Array.isArray(t) && t.includes("array") && !t.includes("object")) ||
-		schema.items !== undefined ||
-		Array.isArray(schema.prefixItems);
-	if (isArray) return false;
-	return t === "object" || (Array.isArray(t) && t.includes("object")) || isRecord(schema.properties);
-}
-
-/** The principal scalar type of a node: its `type` (first non-null), else inferred. */
-function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): string | undefined {
-	const type = schema.type;
-	const explicit = typeof type === "string" ? type : stringEntries(type).find(entry => entry !== "null");
-	if (explicit) return explicit;
-	if (isRecord(schema.properties)) return "object";
-	if (schema.items !== undefined || Array.isArray(schema.prefixItems)) return "array";
-	return undefined;
-}
-
-/** A copy of `record` with `fn` applied to every own value. */
-function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
-	const result: Record<string, unknown> = {};
-	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
-	}
-	return result;
-}
-
-/** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
-function normalizeAnthropicToolSchemaNode(
-	schema: unknown,
-	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>,
-	isRoot = false,
-): unknown {
-	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache));
-	if (!isRecord(schema)) return schema;
-	const existing = cache.get(schema);
-	if (existing !== undefined) return existing;
-	const result: Record<string, unknown> = {};
-	cache.set(schema, result);
-
-	const scalarType = pickAnthropicEffectiveScalarType(schema);
-	const perTypeKeep =
-		scalarType !== undefined && Object.hasOwn(ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP, scalarType)
-			? ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP[scalarType]
-			: undefined;
-	const spill: Array<[string, unknown]> = [];
-	for (const key in schema) {
-		if (!Object.hasOwn(schema, key)) continue;
-		const value = schema[key];
-		const isRootCombinator = isRoot && COMBINATOR_KEYS.includes(key as (typeof COMBINATOR_KEYS)[number]);
-		if (!isRootCombinator && (ANTHROPIC_TOOL_SCHEMA_UNIVERSAL_KEEP.has(key) || perTypeKeep?.has(key))) {
-			result[key] = value;
-		} else {
-			spill.push([key, value]);
-		}
-	}
-	if (scalarType === "string" && typeof result.format === "string") {
-		if (!ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS.has(result.format)) {
-			spill.push(["format", result.format]);
-			delete result.format;
-		}
-	}
-	if (scalarType === "array" && result.minItems !== undefined && result.minItems !== 0 && result.minItems !== 1) {
-		spill.push(["minItems", result.minItems]);
-		delete result.minItems;
-	}
-	if (scalarType === "object" && result.additionalProperties === undefined) result.additionalProperties = false;
-
-	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache);
-	if (isRecord(result.properties)) result.properties = mapSchemaRecord(result.properties, normalize);
-	if (isRecord(result.additionalProperties)) {
-		const normalized = normalize(result.additionalProperties);
-		result.additionalProperties = isRecord(normalized) && Object.keys(normalized).length === 0 ? true : normalized;
-	}
-	if (Array.isArray(result.items) || isRecord(result.items)) result.items = normalize(result.items);
-	if (Array.isArray(result.prefixItems)) result.prefixItems = normalize(result.prefixItems);
-	for (const key of COMBINATOR_KEYS) {
-		if (Array.isArray(result[key])) result[key] = normalize(result[key]);
-	}
-	for (const defsKey of SCHEMA_DEFS_KEYS) {
-		const definitions = result[defsKey];
-		if (isRecord(definitions)) result[defsKey] = mapSchemaRecord(definitions, normalize);
-	}
-	spillToDescription(result, spill);
-	return result;
-}
-
-function stringEntries(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
-
-/** Whether a root combinator variant can merge into the root object (`allOf` branches may be open). */
-function isFoldableAnthropicRootVariant(variant: unknown, conjunctive: boolean): variant is Record<string, unknown> {
-	if (!isRecord(variant)) return false;
-	const type = pickAnthropicEffectiveScalarType(variant);
-	if (type !== undefined && type !== "object") return false;
-	if (variant.$ref !== undefined || variant.not !== undefined || variant.if !== undefined) return false;
-	if (COMBINATOR_KEYS.some(key => variant[key] !== undefined)) return false;
-	return conjunctive || variant.additionalProperties === undefined || variant.additionalProperties === false;
-}
-
-/** Fold root combinator object variants into the root, so a root union does not become a closed `{}`. */
-function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<string, unknown> {
-	const rootType = pickAnthropicEffectiveScalarType(schema);
-	if (rootType !== undefined && rootType !== "object") return schema;
-	if (!COMBINATOR_KEYS.some(key => Array.isArray(schema[key]) && schema[key].length > 0)) return schema;
-
-	const properties: Record<string, unknown> = isRecord(schema.properties) ? { ...schema.properties } : {};
-	const required = new Set(stringEntries(schema.required));
-	let open = false;
-	for (const key of COMBINATOR_KEYS) {
-		const variants = schema[key];
-		if (!Array.isArray(variants) || variants.length === 0) continue;
-		const conjunctive = key === "allOf";
-		if (!variants.every(variant => isFoldableAnthropicRootVariant(variant, conjunctive))) {
-			open = true;
-			continue;
-		}
-		const declared = new Map<string, unknown[]>();
-		let shared: Set<string> | undefined;
-		for (const variant of variants) {
-			if (isRecord(variant.properties)) {
-				for (const name in variant.properties) {
-					if (!Object.hasOwn(variant.properties, name)) continue;
-					const propertySchema = variant.properties[name];
-					const declarations = declared.get(name) ?? [];
-					if (!declarations.some(entry => Bun.deepEquals(entry, propertySchema)))
-						declarations.push(propertySchema);
-					declared.set(name, declarations);
-				}
-			}
-			const variantRequired = stringEntries(variant.required);
-			if (conjunctive) {
-				for (const name of variantRequired) required.add(name);
-			} else {
-				shared = new Set(shared ? variantRequired.filter(name => shared?.has(name)) : variantRequired);
-			}
-			if (variant.additionalProperties !== undefined && variant.additionalProperties !== false) open = true;
-		}
-		for (const name of shared ?? []) required.add(name);
-		// A key the root (or an earlier combinator) already declares keeps that declaration.
-		for (const [name, declarations] of declared) {
-			if (Object.hasOwn(properties, name)) continue;
-			properties[name] =
-				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations };
-		}
-	}
-
-	const folded: Record<string, unknown> = { ...schema };
-	if (Object.keys(properties).length > 0 || isRecord(schema.properties)) folded.properties = properties;
-	if (required.size > 0) folded.required = [...required];
-	if (open && folded.additionalProperties === undefined && isRecord(folded.properties)) {
-		folded.additionalProperties = true;
-	}
-	return folded;
-}
-
-/** Normalize a tool parameter schema into an Anthropic `input_schema`. */
-export function normalizeAnthropicToolSchema(schema: unknown): unknown {
-	const root = isRecord(schema) ? foldAnthropicRootCombinators(schema) : schema;
-	return normalizeAnthropicToolSchemaNode(root, new WeakMap(), true);
-}
-
-type AnthropicStrictBudget = {
-	optionalRemaining: number;
-	unionRemaining: number;
-	optionalCount: number;
-	unionCount: number;
-};
-
-type AnthropicStrictSchemaResult = {
-	schema: Record<string, unknown>;
-	optionalCount: number;
-	unionCount: number;
-};
-
-const ANTHROPIC_SCHEMA_DEFINING_KEYWORDS = [
-	"type",
-	"properties",
-	"additionalProperties",
-	"items",
-	"prefixItems",
-	"enum",
-	"const",
-	"$ref",
-	...COMBINATOR_KEYS,
-	...SCHEMA_DEFS_KEYS,
-];
-
-/** Spend one strict union slot; false when the budget is exhausted. */
-function takeAnthropicStrictUnion(budget: AnthropicStrictBudget): boolean {
-	if (budget.unionRemaining <= 0) return false;
-	budget.unionRemaining--;
-	budget.unionCount++;
-	return true;
-}
-
-function makeAnthropicNullableSchema(schema: unknown, budget: AnthropicStrictBudget): unknown | undefined {
-	if (isRecord(schema)) {
-		const hasNull =
-			(Array.isArray(schema.type) && schema.type.includes("null")) ||
-			(Array.isArray(schema.anyOf) && schema.anyOf.some(variant => isRecord(variant) && variant.type === "null"));
-		if (hasNull) return schema;
-		if (Array.isArray(schema.anyOf)) return { ...schema, anyOf: [...schema.anyOf, { type: "null" }] };
-		if (Array.isArray(schema.type)) return { ...schema, type: [...schema.type, "null"] };
-	}
-	return takeAnthropicStrictUnion(budget) ? { anyOf: [schema, { type: "null" }] } : undefined;
-}
-
-/** Normalize a node for strict tool use within budget; undefined when strict cannot express it. */
-function normalizeAnthropicStrictSchemaNode(
-	schema: unknown,
-	budget: AnthropicStrictBudget,
-	cache: WeakMap<Record<string, unknown>, AnthropicStrictSchemaResult | null>,
-): unknown | undefined {
-	if (Array.isArray(schema)) {
-		const result: unknown[] = [];
-		for (const entry of schema) {
-			const normalized = normalizeAnthropicStrictSchemaNode(entry, budget, cache);
-			if (normalized === undefined) return undefined;
-			result.push(normalized);
-		}
-		return result;
-	}
-	if (!isRecord(schema)) return schema;
-
-	const cached = cache.get(schema);
-	if (cached === null) return undefined;
-	if (
-		cached !== undefined &&
-		cached.optionalCount <= budget.optionalRemaining &&
-		cached.unionCount <= budget.unionRemaining
-	) {
-		// JSON repeats shared nodes; Anthropic charges every serialized occurrence.
-		budget.optionalRemaining -= cached.optionalCount;
-		budget.optionalCount += cached.optionalCount;
-		budget.unionRemaining -= cached.unionCount;
-		budget.unionCount += cached.unionCount;
-		return cached.schema;
-	}
-	// Re-normalize an overflowing occurrence so optionals can become nullable-required.
-	if (!ANTHROPIC_SCHEMA_DEFINING_KEYWORDS.some(key => schema[key] !== undefined)) return undefined;
-	// Strict tool use only supports closed objects; open maps stay on the non-strict plan.
-	if (isJsonSchemaObjectNode(schema) && schema.additionalProperties !== false) return undefined;
-
-	const result: Record<string, unknown> = { ...schema };
-	const optionalCountBefore = budget.optionalCount;
-	const unionCountBefore = budget.unionCount;
-	// An unfinished entry denotes a cycle, not a reusable serialized subtree.
-	cache.set(schema, null);
-	if ((Array.isArray(result.type) || Array.isArray(result.anyOf)) && !takeAnthropicStrictUnion(budget)) {
-		return undefined;
-	}
-	const normalize = (value: unknown) => normalizeAnthropicStrictSchemaNode(value, budget, cache);
-
-	if (isRecord(result.properties)) {
-		const originalRequired = new Set(stringEntries(result.required));
-		const properties: Record<string, unknown> = {};
-		const required: string[] = [];
-		for (const propertyName in result.properties) {
-			if (!Object.hasOwn(result.properties, propertyName)) continue;
-			const normalizedProperty = normalize(result.properties[propertyName]);
-			if (normalizedProperty === undefined) return undefined;
-			if (originalRequired.has(propertyName)) {
-				properties[propertyName] = normalizedProperty;
-				required.push(propertyName);
-				continue;
-			}
-			if (budget.optionalRemaining > 0) {
-				budget.optionalRemaining--;
-				budget.optionalCount++;
-				properties[propertyName] = normalizedProperty;
-				continue;
-			}
-			const nullableProperty = makeAnthropicNullableSchema(normalizedProperty, budget);
-			if (nullableProperty === undefined) return undefined;
-			properties[propertyName] = nullableProperty;
-			required.push(propertyName);
-		}
-		result.properties = properties;
-		result.required = required;
-	}
-	const nestedKeys = [
-		...(Array.isArray(result.items) || isRecord(result.items) ? ["items"] : []),
-		...(Array.isArray(result.prefixItems) ? ["prefixItems"] : []),
-		...COMBINATOR_KEYS.filter(key => Array.isArray(result[key])),
-	];
-	for (const key of nestedKeys) {
-		const normalized = normalize(result[key]);
-		if (normalized === undefined) return undefined;
-		result[key] = normalized;
-	}
-	for (const defsKey of SCHEMA_DEFS_KEYS) {
-		const definitions = result[defsKey];
-		if (!isRecord(definitions)) continue;
-		const normalizedDefinitions: Record<string, unknown> = {};
-		for (const name in definitions) {
-			if (!Object.hasOwn(definitions, name)) continue;
-			const normalized = normalize(definitions[name]);
-			if (normalized === undefined) return undefined;
-			normalizedDefinitions[name] = normalized;
-		}
-		result[defsKey] = normalizedDefinitions;
-	}
-
-	cache.set(schema, {
-		schema: result,
-		optionalCount: budget.optionalCount - optionalCountBefore,
-		unionCount: budget.unionCount - unionCountBefore,
-	});
-	return result;
-}
-
-/** Keywords outside the strict grammar subset (checked on the raw schema: the normalizer spills them). */
-const ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS = ["oneOf", "allOf", "$ref", "patternProperties", "propertyNames"];
-
-function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<object>()): boolean {
-	if (!Array.isArray(schema) && !isRecord(schema)) return false;
-	if (seen.has(schema)) return false;
-	seen.add(schema);
-	if (Array.isArray(schema)) return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
-	if (ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS.some(keyword => schema[keyword] !== undefined)) return true;
-	return Object.values(schema).some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
-}
-
 function convertTools(
 	tools: Tool[],
 	isOAuthToken: boolean,
@@ -5510,53 +5880,21 @@ function convertTools(
 	useUmansGatewayWebSearch: boolean,
 	strictLimits: AnthropicStrictLimits,
 ): AnthropicWireTool[] {
-	const plans = tools.map(tool => {
-		const jsonSchema = toolWireSchema(tool);
-		const inputSchema = normalizeAnthropicToolSchema({
-			...jsonSchema,
-			type: "object",
-			properties: isRecord(jsonSchema.properties) ? jsonSchema.properties : {},
-			required: stringEntries(jsonSchema.required),
-		}) as Record<string, unknown>;
-		return { inputSchema, strict: false };
+	const fields = anthropicWireToolFields(
+		{ disableStrictTools, eagerInputStreaming: supportsEagerToolInputStreaming, strictLimits },
+		tools,
+	);
+	return tools.map((tool, index) => {
+		const { inputSchema, strict, eagerInputStreaming } = fields[index];
+		return {
+			name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
+			description: tool.description || "",
+			input_schema: inputSchema,
+			...(eagerInputStreaming !== undefined ? { eager_input_streaming: eagerInputStreaming } : {}),
+			...(strict ? { strict: true } : {}),
+			...(tool.deferLoading ? { defer_loading: true } : {}),
+		};
 	});
-	// Strict mode for allowlisted tools, within Anthropic's per-request strict budgets.
-	if (!NO_STRICT && !disableStrictTools) {
-		let strictToolCount = 0;
-		const budget = { optionalCount: 0, unionCount: 0 };
-		for (let index = 0; index < tools.length && strictToolCount < strictLimits.tools; index++) {
-			const tool = tools[index];
-			if (
-				!ANTHROPIC_STRICT_TOOL_ALLOWLIST.has(tool.name) ||
-				tool.strict === false ||
-				hasAnthropicStrictIncompatibleKeyword(toolWireSchema(tool))
-			) {
-				continue;
-			}
-			const toolBudget: AnthropicStrictBudget = {
-				optionalRemaining: strictLimits.optionalParameters - budget.optionalCount,
-				unionRemaining: strictLimits.unionParameters - budget.unionCount,
-				optionalCount: 0,
-				unionCount: 0,
-			};
-			const strictSchema = normalizeAnthropicStrictSchemaNode(plans[index].inputSchema, toolBudget, new WeakMap());
-			if (!isRecord(strictSchema)) continue;
-			plans[index] = { inputSchema: strictSchema, strict: true };
-			strictToolCount++;
-			budget.optionalCount += toolBudget.optionalCount;
-			budget.unionCount += toolBudget.unionCount;
-		}
-	}
-	return tools.map((tool, index) => ({
-		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
-		description: tool.description || "",
-		input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
-		...(supportsEagerToolInputStreaming
-			? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
-			: {}),
-		...(plans[index].strict ? { strict: true } : {}),
-		...(tool.deferLoading ? { defer_loading: true } : {}),
-	}));
 }
 
 const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {

@@ -263,6 +263,7 @@ describe("buildSpec", () => {
 			thinking: { kind: "string", options: ["low", "high"] },
 			"no-tools": { kind: "boolean" },
 			"session-dir": { kind: "string" },
+			"session-id": { kind: "string" },
 		} as const;
 		const { root } = buildSpec(config([["launch", { hidden: true, flags, args: {} }]]), "launch", new Map());
 		expect(Object.fromEntries(root.flags.map(f => [f.name, f.value.kind]))).toMatchObject({
@@ -270,6 +271,7 @@ describe("buildSpec", () => {
 			thinking: "enum",
 			"no-tools": "flag",
 			"session-dir": "dir",
+			"session-id": "value",
 		});
 	});
 });

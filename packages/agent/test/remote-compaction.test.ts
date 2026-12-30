@@ -29,12 +29,14 @@ import {
 import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import {
 	buildTransformedCodexRequestBody,
 	type OpenAICodexCompactionBody,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { extractOpenAIWireCacheRoot, freezeOpenAIWirePrefix } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
@@ -54,6 +56,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
+import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 const { isRecord } = piUtils;
 const TEST_INSTALLATION_ID = "00000000-0000-4000-8000-000000000001";
 const TEST_CODEX_COMPACTION: CodexCompactionContext = {
@@ -525,6 +528,18 @@ function callIdPairs(items: Array<Record<string, unknown>>): unknown[][] {
 }
 
 describe("buildOpenAiNativeHistory", () => {
+	test("writes tool arguments nested past JSON.stringify's reach whole", () => {
+		const items = buildOpenAiNativeHistory(
+			[
+				assistantMsg([
+					{ type: "toolCall", id: "call_read_1|fc_read_1", name: "read_file", arguments: nestedChain() },
+				]),
+			],
+			makeOpenAiModel(),
+		);
+		expect(items.find(item => item.type === "function_call")?.arguments).toBe(nestedChainJson());
+	});
+
 	test("serializes customWireName tool calls as custom_tool_call + custom_tool_call_output", () => {
 		const patch = "*** Begin Patch\n*** End Patch\n";
 		const id = "call_apply_1|ctc_apply_1";
@@ -940,6 +955,56 @@ describe("remote compaction input forwarding", () => {
 		type: "message",
 		role: "user",
 		content: [{ type: "input_image", detail, image_url: `data:image/png;base64,${"a".repeat(80_000)}` }],
+	});
+
+	test("V1 compaction compacts oversized stored function call arguments before sending", async () => {
+		const model = makeOpenAiModel({ contextWindow: 2_000_000 });
+		const args = `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`;
+		const call = Object.freeze({ type: "function_call", call_id: "call_read", name: "read", arguments: args });
+		const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+		const assistant = assistantMsg([], {
+			providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items: [call, result] },
+		});
+		const { fetch, requests } = recordFetch();
+
+		await requestOpenAiRemoteCompaction(
+			model,
+			"test-key",
+			buildOpenAiNativeHistory([assistant], model),
+			"compact",
+			undefined,
+			{ fetch },
+		);
+
+		expect(requests[0]?.url).toEndWith("/responses/compact");
+		const input = requests[0]?.body.input;
+		const replayedArgs = input?.find(item => item.type === "function_call")?.arguments;
+		expect(String(replayedArgs).length).toBeLessThanOrEqual(1_048_576);
+		expect(input).toEqual([{ ...call, arguments: '{"path":"notes.txt","limit":1.50}' }, result]);
+	});
+
+	// The context-window check must count the compacted arguments, not the padding the request no
+	// longer carries: the padded call alone estimates over this window, the compacted one fits.
+	test("V1 compaction budgets the compacted function call arguments", async () => {
+		const model = makeOpenAiModel({ contextWindow: 4_000 });
+		const args = `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`;
+		const call = { type: "function_call", call_id: "call_read", name: "read", arguments: args };
+		const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+		const assistant = assistantMsg([], {
+			providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items: [call, result] },
+		});
+		const { fetch, requests } = recordFetch();
+
+		await requestOpenAiRemoteCompaction(
+			model,
+			"test-key",
+			buildOpenAiNativeHistory([assistant], model),
+			"compact",
+			undefined,
+			{ fetch },
+		);
+
+		expect(requests[0]?.body.input).toEqual([{ ...call, arguments: '{"path":"notes.txt","limit":1.50}' }, result]);
 	});
 
 	test("V1 compaction rewrites an oversized trailing tool output without dropping native history", async () => {
@@ -3947,6 +4012,107 @@ describe("requestOpenAiRemoteCompaction", () => {
 	});
 });
 
+describe("requestOpenAiRemoteCompaction headers", () => {
+	for (const [api, makeApiModel] of [
+		["OpenAI", makeOpenAiModel],
+		[
+			"Azure",
+			() =>
+				makeModel("azure-openai-responses", {
+					provider: "azure-openai",
+					baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+				}),
+		],
+	] as const) {
+		test(`${api} native compaction resolves headers for each request without using stale headers`, async () => {
+			let reads = 0;
+			const model = {
+				...makeApiModel(),
+				headers: { "X-Request-Tag": "stale" },
+				resolveHeaders: async () => {
+					reads++;
+					return reads < 3 ? { "X-Request-Tag": `work:${reads}` } : undefined;
+				},
+			};
+			const tags: Array<string | null> = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				tags.push(new Headers(init?.headers).get("X-Request-Tag"));
+				return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+			};
+
+			for (let i = 0; i < 3; i++) {
+				await requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", undefined, { fetch: fetchMock });
+			}
+
+			expect(tags).toEqual(["work:1", "work:2", null]);
+		});
+	}
+
+	test("does not send a native compaction request when header resolution fails", async () => {
+		const model = {
+			...makeOpenAiModel(),
+			resolveHeaders: async () => {
+				throw new Error("header command unavailable");
+			},
+		};
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", undefined, { fetch: fetchMock }),
+		).rejects.toThrow("header command unavailable");
+		expect(sent).toBe(false);
+	});
+
+	test("cancels native compaction while its header resolver remains pending", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<Record<string, string>>();
+		const model = {
+			...makeOpenAiModel(),
+			resolveHeaders: async () => {
+				started.resolve();
+				return release.promise;
+			},
+		};
+		const controller = new AbortController();
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+		const pending = requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", controller.signal, {
+			fetch: fetchMock,
+		});
+		try {
+			await started.promise;
+			controller.abort();
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+			expect(sent).toBe(false);
+		} finally {
+			release.resolve({ "X-Request-Tag": "too late" });
+		}
+	});
+
+	test("does not send a native compaction request on an aborted signal without a header resolver", async () => {
+		const model = makeOpenAiModel({ headers: { "X-Request-Tag": "static" } });
+		const controller = new AbortController();
+		controller.abort();
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", controller.signal, { fetch: fetchMock }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(sent).toBe(false);
+	});
+});
+
 describe("requestRemoteCompaction wire formats", () => {
 	const request = { systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 16_384 };
 
@@ -3993,6 +4159,8 @@ describe("requestRemoteCompaction wire formats", () => {
 
 		const result = await requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
 			fetch,
+			// Every remote compaction is the session model's call (pi-ai's model-call checkpoint), whatever its wire format.
+			model: makeOpenAiModel(),
 			apiKey: "unused-for-generic",
 		});
 
@@ -4271,6 +4439,119 @@ describe("compact() remote compaction", () => {
 		const claimedV1 = warn.mock.calls.some(([message]) => message.includes("falling back to V1"));
 		expect(ranV1).toBe(fallsBackToV1);
 		expect(claimedV1).toBe(ranV1);
+	});
+
+	// OpenAI's `cyber_policy` refusal ends the request it answers: the same history is not sent again over the other
+	// protocol (V1), to a configured summary endpoint, or to a local summary. The refusal reaches the caller as the
+	// native failure's cause, so the caller's own walk decides where the compaction goes next.
+	test.each([
+		{ label: "with no summary endpoint", remoteEndpoint: undefined },
+		{ label: "with a configured summary endpoint", remoteEndpoint: "http://summary.test/v1/chat/completions" },
+	])("sends a cyber_policy refusal of the V2 request nowhere else ($label)", async ({ remoteEndpoint }) => {
+		const completeSpy = mockLocalSummary();
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteEndpoint, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			return Response.json(
+				{
+					error: {
+						type: "invalid_request_error",
+						code: "cyber_policy",
+						message: "This content was flagged for possible cybersecurity risk.",
+					},
+				},
+				{ status: 400, statusText: "Bad Request" },
+			);
+		};
+
+		const error = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock }).catch(
+			(caught: unknown) => caught,
+		);
+
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual(["/v1/responses"]);
+		expect(error).toBeInstanceOf(NativeCompactionError);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(true);
+		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
+	// The refusal can also arrive in the V2 stream itself, after an HTTP 200: a `response.failed` event, or an `error`
+	// event with a retryable status, whose code is `cyber_policy` and whose message is not OpenAI's sentence. The
+	// failure carries the code, so compact() ends there: no retry of V2, no V1. Another code falls back to V1 as before.
+	test.each([
+		{
+			label: "a response.failed event refusing with cyber_policy",
+			failure: {
+				type: "response.failed",
+				response: { error: { code: "cyber_policy", message: "Request rejected." } },
+			},
+			paths: ["/v1/responses"],
+			refusal: true,
+		},
+		{
+			label: "an error event at 503 refusing with cyber_policy",
+			failure: { type: "error", status: 503, code: "cyber_policy", message: "Request rejected." },
+			paths: ["/v1/responses"],
+			refusal: true,
+		},
+		{
+			label: "a response.failed event with another code (control)",
+			failure: {
+				type: "response.failed",
+				response: { error: { code: "other_error", message: "Request rejected." } },
+			},
+			paths: ["/v1/responses", "/v1/responses/compact"],
+			refusal: false,
+		},
+	])("ends compact() on $label only when it refuses", async ({ failure, paths, refusal }) => {
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			if (String(input).endsWith("/responses/compact")) {
+				return Response.json({ error: { code: "other_error", message: "V1 failed too" } }, { status: 400 });
+			}
+			return sseResponse([
+				{ type: "response.created", response: { id: "resp_v2", status: "in_progress" } },
+				failure,
+			]);
+		};
+
+		const error = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock }).catch(
+			(caught: unknown) => caught,
+		);
+
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual([...paths]);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(refusal);
+	});
+
+	// A call a model-call guard held sent nothing, whatever its reason names: compact() goes on as for any native
+	// failure (V1 after V2), and only a provider's own refusal ends it.
+	test("treats a held V2 call whose reason names cyber_policy as no refusal", async () => {
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		let held = 0;
+		const removeGuard = addModelCallGuard({
+			refuse: () => (held++ === 0 ? "held: cyber_policy" : undefined),
+		});
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "enc-v1" }] });
+		};
+		try {
+			await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
+		} finally {
+			removeGuard();
+		}
+
+		expect(held).toBeGreaterThan(0);
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual(["/v1/responses/compact"]);
 	});
 
 	test("streams V2 compaction before V1 when both settings and model opt in", async () => {

@@ -15,8 +15,9 @@ import { createSkillDescriptionCompressor } from "../../src/extensibility/skill-
 import { CostCapError, CostGate } from "../../src/session/cost-gate";
 import { SessionManager } from "../../src/session/session-manager";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { recordLaunchedDaemons } from "./daemon-harness";
 
-// Run as `bun <this-file> supplied|root|metered|queued`, not under `bun test`:
+// Run as `OMP_DAEMON_DIR=<a test's daemon dir> bun <this-file> supplied|root|metered|queued`, not under `bun test`:
 // the SDK intentionally disables its description store in Bun's test runtime.
 const mode = Bun.argv[2];
 if (mode !== "supplied" && mode !== "root" && mode !== "metered" && mode !== "queued")
@@ -121,6 +122,7 @@ try {
 		releaseFirst.resolve();
 		await first;
 		if (!(await compression)) throw new Error("Queued compression was not refused by its cost gate");
+		await recordLaunchedDaemons();
 		console.log(JSON.stringify({ calls, spent: gate.spent }));
 	} else {
 		const { session } = await createAgentSession({
@@ -156,13 +158,10 @@ try {
 				},
 			],
 		});
-		// Background compression finishes after startup returns; give it a bounded chance to be metered.
-		if (mode === "metered") {
-			const giveUp = setTimeout(() => recorded.resolve(), 5_000);
-			await recorded.promise;
-			clearTimeout(giveUp);
-		}
+		// Wait for the cost being tested; the parent test bounds a fixture that never records it.
+		if (mode === "metered") await recorded.promise;
 		await session.dispose();
+		await recordLaunchedDaemons();
 		console.log(JSON.stringify({ calls, spent: session.costGate.spent }));
 	}
 } finally {

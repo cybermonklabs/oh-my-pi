@@ -354,7 +354,13 @@
 			},
 			{
 				"name": "live_start",
+<<<<<<< HEAD
 				"doc": "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
+||||||| 571236a1085b
+				"doc": "Start a live voice session bound to this session; returns the voice in use.",
+=======
+				"doc": "Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`.",
+>>>>>>> 899836acd5f0
 				"params": "LiveStartParams",
 				"result": "LiveStartResult",
 				"nullable": false,
@@ -1415,7 +1421,16 @@
 					"type": "string"
 				},
 				"errorMessage": {
-					"type": "string"
+					"type": "string",
+					"description": "The failure's own text: what the provider sent, or omp's text for a failure it detected itself. Retry and classification decisions read this."
+				},
+				"errorDisplayMessage": {
+					"type": "string",
+					"description": "`errorMessage` as omp shows it, when that differs: with the rejected request's dump path, a provider-specific explanation or the response's retry hint added. Display only; it can name local paths."
+				},
+				"errorRetryAfterMs": {
+					"type": "number",
+					"description": "The delay, in milliseconds, the failed response's headers asked for before a retry. Retry decisions read this with `errorMessage`."
 				},
 				"errorStatus": {
 					"type": "integer"
@@ -4024,7 +4039,8 @@
 						"type": "object",
 						"properties": {},
 						"additionalProperties": {}
-					}
+					},
+					"x-deep-json": true
 				},
 				"leafId": {
 					"anyOf": [
@@ -4475,6 +4491,11 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"stop": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
 				}
 			},
 			"required": [
@@ -4803,6 +4824,14 @@
 				},
 				"finalError": {
 					"type": "string"
+				},
+				"kind": {
+					"type": "string",
+					"description": "Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality."
+				},
+				"resetAtMs": {
+					"type": "integer",
+					"description": "Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner."
 				},
 				"retryErrors": {
 					"type": "array",
@@ -5376,8 +5405,23 @@
 					"type": "integer"
 				},
 				"code": {
-					"const": "cost_cap",
-					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."
+					"enum": [
+						"cost_cap",
+						"session_busy",
+						"cyber_policy",
+						"model_cooldown",
+						"context_overflow",
+						"no_route"
+					],
+					"type": "string",
+					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, or after a rate limit past what is left of `retry.rateLimitMaxTotalDelayMs` when that is set, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for)."
+				},
+				"route": {
+					"type": "string"
+				},
+				"retryAtMs": {
+					"type": "integer",
+					"description": "When to try again (epoch ms). For `model_cooldown`: when that cooldown ends. For a provider's HTTP 429, when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one."
 				}
 			},
 			"required": [

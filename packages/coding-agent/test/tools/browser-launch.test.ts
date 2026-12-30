@@ -7,6 +7,7 @@ import { findFreeCdpPort, gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent
 import {
 	chromiumExecutableProbeForTest,
 	closeLaunchedBrowser,
+	createBrowserSession,
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
@@ -33,10 +34,24 @@ function probeEnv(): Record<string, string | undefined> {
 	for (const key in env) {
 		if (key.startsWith("XDG_") || key.startsWith("PUPPETEER_")) delete env[key];
 	}
+<<<<<<< HEAD
 	// PI_TEST_RUNTIME (set by the CI runner) would make the probe skip the cache updates these tests observe.
 	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_TEST_RUNTIME"]) {
 		delete env[key];
 	}
+||||||| 571236a1085b
+	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"]) delete env[key];
+=======
+	for (const key of [
+		"PI_CODING_AGENT_DIR",
+		"PI_CONFIG_DIR",
+		"OMP_PROFILE",
+		"PI_PROFILE",
+		"OMP_CONFIG_ROOT",
+		"OMP_DOWNLOAD_ROOT",
+	])
+		delete env[key];
+>>>>>>> 899836acd5f0
 	return env;
 }
 
@@ -157,6 +172,25 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 		}
 		expect(fs.existsSync(userDataDir!)).toBe(false);
 	}, 30_000);
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser-level CDP sessions", () => {
+	it("opens concurrent sessions on one connection without puppeteer losing the browser target", async () => {
+		// puppeteer#15750: an attach to the browser target that is still in flight when another one returns is taken for
+		// an auto-attach, and its detach then drops the browser target from the connection for good.
+		const { browser, userDataDir } = await launchHeadlessBrowser({ headless: true });
+		try {
+			const sessions = await Promise.all(Array.from({ length: 4 }, () => createBrowserSession(browser)));
+			for (const session of sessions) await session.send("Target.getTargets");
+			for (const session of sessions) await session.detach();
+			expect(browser.targets().some(target => target.type() === "browser")).toBe(true);
+			const after = await createBrowserSession(browser);
+			await after.detach();
+		} finally {
+			await closeLaunchedBrowser({ browser, userDataDir });
+			if (userDataDir) await removeUserDataDir(userDataDir);
+		}
+	}, 60_000);
 });
 
 const UNGOOGLED_CHROMIUM_FLATPAK_ID = "io.github.ungoogled_software.ungoogled_chromium";

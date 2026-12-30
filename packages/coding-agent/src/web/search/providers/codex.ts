@@ -5,6 +5,8 @@
  * the official ChatGPT backend for OAuth logins.
  */
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth, withOAuthAccess } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
 	applyCodexResidencyHeader,
@@ -323,7 +325,8 @@ function extractCodexSseError(rawEvent: Record<string, unknown>): { code: string
 		rawEvent.error,
 		(rawEvent.response as { error?: unknown } | undefined)?.error,
 	];
-	let code = "";
+	// The code through the shared body reader (every wrapping, `response.error`, OpenAI's refusal by its sentence).
+	let code = AIError.responseErrorCode(rawEvent) ?? "";
 	let message = "";
 	for (const candidate of candidates) {
 		if (!candidate || typeof candidate !== "object") continue;
@@ -571,16 +574,19 @@ export async function searchCodex(params: SearchParams): Promise<SearchResponse>
 		// Re-resolved per attempt so a retried or rotated credential sees the
 		// registry headers current at call time.
 		const requestTransport = await resolveCodexSearchTransport(params);
-		return callCodexSearch(auth, query, {
-			signal: params.signal,
-			timeoutMs: params.timeoutMs,
-			systemPrompt: params.systemPrompt,
-			searchContextSize: "high",
-			reasoningEffort: searchReasoningEffort(params.model, params.thinkingLevel),
-			modelId: params.model.id,
-			fetch: params.fetch,
-			transport: requestTransport,
-		});
+		// A held model sends nothing; a refusal reaches the tree's model-call checkpoint.
+		return guardModelRequest(params.model, () =>
+			callCodexSearch(auth, query, {
+				signal: params.signal,
+				timeoutMs: params.timeoutMs,
+				systemPrompt: params.systemPrompt,
+				searchContextSize: "high",
+				reasoningEffort: searchReasoningEffort(params.model, params.thinkingLevel),
+				modelId: params.model.id,
+				fetch: params.fetch,
+				transport: requestTransport,
+			}),
+		);
 	};
 
 	let result: CodexSearchResult;

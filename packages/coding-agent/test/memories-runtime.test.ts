@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories";
 import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -69,7 +70,9 @@ async function createFixture(overrides?: Record<string, unknown>) {
 			getSessionDir: () => sessionDir,
 			getSessionId: () => "current-thread",
 			getCwd: () => agentDir,
-			getBranch: () => [],
+			// Memories read past sessions through the session's storage; these are files.
+			getStorage: () => new FileSessionStorage(),
+			getBranchView: () => [],
 			appendCustomEntry: () => "",
 		},
 		settings,

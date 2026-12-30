@@ -232,6 +232,15 @@ export function shouldRenderAbortReason(message: Pick<AssistantMessage, "errorId
  *  reason (bare `abort()`). Renderers treat it as "no specific reason given". */
 export const GENERIC_ABORT_SENTINEL = "Request was aborted";
 
+/** Type-guard for an abort that carried no reason of its own: its record carries
+ *  `AIError.Flag.Abort` or {@link GENERIC_ABORT_SENTINEL}. The agent loop stamps both;
+ *  the flag comes without that text where turn recovery stamps it on a platform's own
+ *  abort text ("The operation was aborted"), and the text without the flag on a record
+ *  persisted before the flag existed. */
+export function isReasonlessAbort(message: Pick<AssistantMessage, "errorId" | "errorMessage">): boolean {
+	return AIError.is(message.errorId, AIError.Flag.Abort) || message.errorMessage === GENERIC_ABORT_SENTINEL;
+}
+
 /** Resolve the operator-facing label for an aborted assistant turn. A custom
  *  abort reason threaded onto `errorMessage` is returned verbatim; aborts with
  *  no threaded reason fall back to the retry-aware generic label. Call
@@ -241,11 +250,7 @@ export function resolveAbortLabel(
 	message: Pick<AssistantMessage, "errorId" | "errorMessage">,
 	retryAttempt = 0,
 ): string {
-	const genericAbort =
-		AIError.is(message.errorId, AIError.Flag.Abort) ||
-		!message.errorMessage ||
-		message.errorMessage === GENERIC_ABORT_SENTINEL ||
-		isSilentAbort(message);
+	const genericAbort = isReasonlessAbort(message) || !message.errorMessage || isSilentAbort(message);
 	if (!genericAbort) {
 		return message.errorMessage!;
 	}
@@ -357,6 +362,10 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
+	/** Durable evidence that a model turn actually took this custom message as input. */
+	startedTurn?: boolean;
 	timestamp: number;
 }
 
@@ -395,7 +404,7 @@ export interface FileMentionMessage {
 }
 
 /** True for a `/skill:<name>` prompt the user invoked directly (attribution `user`), as opposed to an agent/autoload injection. */
-export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
+export function isUserInvokedSkillPrompt(message: Pick<CustomMessage, "customType" | "attribution">): boolean {
 	return message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
 }
 
@@ -404,7 +413,7 @@ export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
  * invoked `/skill:` prompt or a writable-collab peer's prompt. Agent redirects,
  * reminders, and auto-continues are not turn starts.
  */
-export function isUserTurnInitiator(message: CustomMessage): boolean {
+export function isUserTurnInitiator(message: Pick<CustomMessage, "customType" | "attribution">): boolean {
 	return (
 		isUserInvokedSkillPrompt(message) ||
 		((message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&

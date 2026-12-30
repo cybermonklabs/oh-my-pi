@@ -9,7 +9,8 @@
  *   the parent's routing and config as an in-process alias does, but its client is main's
  *   client ({@link RemoteHindsightClient}) and its bank set is main's live set
  *   ({@link RemoteHindsightBankSet}), so tool retains/recalls/reflects and bank
- *   confirmations land on main.
+ *   confirmations land on main. It shares main's pause after a failed automatic recall
+ *   ({@link RemoteRecallWait}): main reads and records it on its own clock.
  * - `MnemopiSessionState` → {@link RemoteMnemopiSessionState}: an alias whose parent is
  *   remote holds no banks; it routes every scoped-bank read and write to the parent, so
  *   saves land in main's live SQLite banks.
@@ -51,6 +52,7 @@ const serveHindsightClient: RpcServe<HindsightApi, HindsightClientProtocol> = {
 	refreshMentalModel: (client, bankId, mentalModelId) => client.refreshMentalModel(bankId, mentalModelId),
 	deleteMentalModel: (client, bankId, mentalModelId) => client.deleteMentalModel(bankId, mentalModelId),
 	getMentalModelHistory: (client, bankId, mentalModelId) => client.getMentalModelHistory(bankId, mentalModelId),
+	getBankConfig: (client, bankId) => client.getBankConfig(bankId),
 };
 
 const serveHindsightState: RpcServe<HindsightSessionState, HindsightSessionStateProtocol> = {
@@ -69,6 +71,8 @@ const serveHindsightState: RpcServe<HindsightSessionState, HindsightSessionState
 	},
 	"banks.delete": (state, bankId) => state.banksSet.delete(bankId),
 	"banks.list": state => [...state.banksSet],
+	"recallWait.skip": state => state.recallWait.skip(),
+	"recallWait.record": (state, outcome) => state.recallWait.record(outcome),
 };
 
 const serveMnemopiState: RpcServe<MnemopiSessionState, MnemopiSessionStateProtocol> = {
@@ -81,6 +85,7 @@ const serveMnemopiState: RpcServe<MnemopiSessionState, MnemopiSessionStateProtoc
 	getScopedRecallTargets: state => state.getScopedRecallTargets().map(target => ({ bank: target.bank })),
 	getGlobalRetainTarget: state => ({ bank: state.getGlobalRetainTarget().bank }),
 	getScopedMemory: (state, id) => state.getScopedMemory(id),
+	hasScopedMemory: (state, id) => state.hasScopedMemory(id),
 	editScopedMemory: (state, op, id, options) => state.editScopedMemory(op, id, options),
 	collectScopedRecallResults: (state, query) => state.collectScopedRecallResults(query),
 	formatScopedRecallContext: (state, results, format) => state.formatScopedRecallContext(results, format),

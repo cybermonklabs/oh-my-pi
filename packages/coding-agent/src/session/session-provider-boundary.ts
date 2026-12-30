@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Agent, AgentMessage, InputMessageReplacements, PreparedInputSettlement } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -20,6 +20,7 @@ import { normalizeModelContextImages } from "../utils/image-loading";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
+import { cachedImageAttachment, isBlobRef } from "./blob-store";
 import { convertToLlm } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
@@ -27,7 +28,7 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
-import type { SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -50,7 +51,8 @@ export interface SessionProviderBoundaryHost {
 	/** Input-image descriptions for models that cannot see images; side requests carrying history as text use them. */
 	imageDescriptions: ImageDescriptions | undefined;
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
-	convertToLlm(messages: AgentMessage[], model: Model | undefined): Message[] | Promise<Message[]>;
+	/** The conversion for a request to `model` (by default the serving route): its images go out as `model` reads them. */
+	convertToLlm(messages: AgentMessage[], model?: Model): Message[] | Promise<Message[]>;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
@@ -88,6 +90,10 @@ export class SessionProviderBoundary {
 				// Payloads without a file materialize a blob copy instead.
 				const source = imageAttachmentSource(image)?.path;
 				try {
+					if (isBlobRef(image.data)) {
+						const sourcePath = cachedImageAttachment(image.data, image.mimeType);
+						return sourcePath ? [{ label, uri, image, sourcePath }] : [];
+					}
 					if (source) {
 						const router = InternalUrlRouter.instance();
 						if (!router.canHandle(source)) return [{ label, uri, image, sourcePath: source }];
@@ -116,14 +122,20 @@ export class SessionProviderBoundary {
 	/**
 	 * Builds the masked context for display and replay as `model` reads it: sized for its
 	 * frame budget, standing on the newest compaction it can replay (the active model unless a caller is about
-	 * to adopt another).
+	 * to adopt another). Pass `measureOnly` for a build that only measures and does not become the agent's
+	 * context.
 	 */
-	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
+	buildDisplaySessionContext(
+		model = this.#host.model(),
+		options?: Pick<SessionContextBuildOptions, "measureOnly" | "allowOpenAiNativeCompactionReplay">,
+	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			measureOnly: options?.measureOnly,
+			allowOpenAiNativeCompactionReplay: options?.allowOpenAiNativeCompactionReplay,
 		});
 	}
 
@@ -132,7 +144,7 @@ export class SessionProviderBoundary {
 	 * provider-native compaction the other can), so the context built for one does not serve the other.
 	 */
 	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchView();
 		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
 	}
 
@@ -170,6 +182,7 @@ export class SessionProviderBoundary {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
+			transcriptFromEntryId: options?.transcriptFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		});
@@ -313,35 +326,54 @@ export class SessionProviderBoundary {
 		return preparedOptions;
 	}
 
-	/**
-	 * Normalizes image payloads for the active model. `autoResize` is the inverse of `images.noAutoResize`; only
-	 * attached-file messages pass it, so every other caller keeps the default cap.
-	 */
-	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
+	/** Claim artifacts for an input without describing its images before request time. */
+	bindImageDescriptionFiles(message: AgentMessage): void {
+		this.#host.imageDescriptions?.bindInput(message);
 	}
 
-	/**
-	 * Normalizes every image embedded in an agent message. `autoResize` defaults to the cap; only
-	 * an attached-file message passes the inverse of `images.noAutoResize`.
-	 */
-	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
+	/** Accept a record-only input's complete artifacts without starting a description request. */
+	settleImageDescriptionFiles(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
+		return this.#host.imageDescriptions?.settleInputs(messages);
+	}
+
+	/** Publish files in the same synchronous boundary as provider-bound input acceptance. */
+	prepareImageDescriptionSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
+		return this.#host.imageDescriptions?.prepareInputSettlement(messages);
+	}
+
+	/** Discard only the withdrawn input's claim; shared accepted artifacts remain. */
+	discardImageDescriptionFiles(message: AgentMessage | undefined): void {
+		if (message) this.#host.imageDescriptions?.discardInput(message);
+	}
+
+	/** Normalizes image payloads for `model`, by default the serving route. */
+	normalizeImagesForModel(
+		images: ImageContent[] | undefined,
+		model = this.#host.model(),
+		autoResize = true,
+	): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model, autoResize });
+	}
+
+	/** Normalizes every image embedded in an agent message for `model`, by default the serving route. */
+	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, model?: Model, autoResize = true): Promise<T> {
 		if (!("content" in message)) return message;
 		const content = message.content;
 		if (typeof content !== "string" && !Array.isArray(content)) return message;
-		const normalized = await this.#normalizeMessageContentImages(content, autoResize);
+		const normalized = await this.#normalizeMessageContentImages(content, model, autoResize);
 		if (normalized === content) return message;
 		return Object.assign({}, message, { content: normalized });
 	}
 
 	async #normalizeMessageContentImages(
 		content: string | NormalizableContentBlock[],
+		model: Model | undefined,
 		autoResize: boolean,
 	): Promise<string | NormalizableContentBlock[]> {
 		if (typeof content === "string") return content;
 		const images = content.filter((part): part is ImageContent => part.type === "image");
 		if (images.length === 0) return content;
-		const normalizedImages = await this.normalizeImagesForModel(images, autoResize);
+		const normalizedImages = await this.normalizeImagesForModel(images, model, autoResize);
 		if (!normalizedImages) return content;
 		let imageIndex = 0;
 		return content.map(part => (part.type === "image" ? normalizedImages[imageIndex++]! : part));

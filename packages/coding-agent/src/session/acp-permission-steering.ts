@@ -46,11 +46,18 @@ export async function requestPermissionWithSteering<T>(
 		if (steering.signal.aborted) throw new ToolAbortError("Permission request superseded by user steering");
 		if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 		const requestSignal = signal ? AbortSignal.any([signal, steering.signal]) : steering.signal;
-		const raced = await Promise.race([
-			request(requestSignal).then(outcome => ({ kind: "permission" as const, outcome })),
-			abortPromise,
-			steerPromise,
-		]);
+		// The loop's execution clock excludes the time a person takes to decide.
+		const resumeDeadline = context?.toolCall?.holdDeadline?.();
+		let raced: PermissionRaceResult;
+		try {
+			raced = await Promise.race([
+				request(requestSignal).then(outcome => ({ kind: "permission" as const, outcome })),
+				abortPromise,
+				steerPromise,
+			]);
+		} finally {
+			resumeDeadline?.();
+		}
 		if (raced.kind === "steered") throw new ToolAbortError("Permission request superseded by user steering");
 		if (raced.kind === "aborted" || signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 		return raced.outcome;

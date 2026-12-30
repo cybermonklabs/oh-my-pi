@@ -2,15 +2,27 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+<<<<<<< HEAD
 import {
 	type CompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
+||||||| 571236a1085b
+import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
+=======
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
+import {
+	type CompactionSummaryMessage,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+>>>>>>> 899836acd5f0
 } from "../../src/session/messages";
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
+	CONTINUE_REMINDER_MESSAGE_TYPE,
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
@@ -363,5 +375,117 @@ describe("buildSessionContext failed replay tails", () => {
 
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
+	});
+
+	// The screen finds a reply's block by the stored message object (`/btw` note placement, the in-place `/tree`
+	// rewind), so a display transcript hands out each stored message itself, a failed, stopped or cut-off reply too.
+	it("hands out each stored message itself in transcript mode", () => {
+		const entries = chain(
+			user("go"),
+			assistant("error", text("rejected")),
+			user("again"),
+			assistant("aborted", text("partial")),
+			user("more"),
+			assistant("length", text("cut off")),
+		);
+		const messages = buildSessionContext(entries, undefined, undefined, { transcript: true }).messages;
+		expect(messages).toHaveLength(entries.length);
+		for (const [i, entry] of entries.entries()) {
+			expect(messages[i]).toBe((entry as Extract<SessionEntry, { type: "message" }>).message);
+		}
+	});
+
+	// Retry, bare Resume and drop find a failed, stopped or cut-off reply by its entry id even when a projection
+	// changes its text. The stored message itself is never written to.
+	it("hands out a failed, stopped or cut-off reply as a copy that knows its entry in model context", () => {
+		const failed = assistant("error", text("rejected"));
+		if (failed.role !== "assistant") throw new Error("Expected assistant");
+		failed.continued = true;
+		const entries = chain(
+			user("go"),
+			assistant("aborted", text("partial")),
+			continuity,
+			user("again"),
+			failed,
+			user("more"),
+			assistant("length", text("cut off")),
+			user("next"),
+			assistant("stop", text("done")),
+		);
+		const stored = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+		);
+
+		const replies = buildSessionContext(entries).messages.filter(
+			(message): message is PersistedAssistantMessage => message.role === "assistant",
+		);
+
+		expect(replies.map(reply => reply[kPersistedSessionEntryId])).toEqual(["e1", "e4", "e6", undefined]);
+		expect(replies.map((reply, i) => reply === stored[i])).toEqual([false, false, false, true]);
+		expect(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
+		for (const message of stored) expect(kPersistedSessionEntryId in message).toBe(false);
+	});
+});
+
+describe("buildSessionContext continue reminders", () => {
+	// Regression: after a native Anthropic compaction whose kept region starts
+	// at a kept turn, the context notes go right after that turn, in front of
+	// its continue reminder, and the rebuild then dropped the reminder as if it
+	// followed no kept turn: the model read the continuation without the
+	// reminder it read live.
+	it("keeps a kept turn's reminder when the context notes sit between them", () => {
+		const text = (t: string) => [{ type: "text" as const, text: t }];
+		// `continued` is the literal `true` (`AssistantMessage.continued?: true`); a widened boolean is no message.
+		const keptTurn = {
+			...(assistant("error", text("Here is the first part")) as AssistantMessage),
+			continued: true as const,
+		};
+		const entries = chain(
+			user("answer in two parts"),
+			{
+				entry: {
+					type: "custom",
+					customType: CONTEXT_NOTES_ENTRY_TYPE,
+					data: { version: 1, text: "Keep the rollback plan." },
+				},
+			},
+			keptTurn,
+			{
+				entry: {
+					type: "custom_message",
+					customType: CONTINUE_REMINDER_MESSAGE_TYPE,
+					content: "Continue exactly where it stopped.",
+					display: false,
+					attribution: "agent",
+				},
+			},
+			assistant("stop", text(", and here is the rest.")),
+			{
+				entry: {
+					type: "compaction",
+					summary: "Native summary",
+					// The kept turn, e2.
+					firstKeptEntryId: "e2",
+					tokensBefore: 100,
+					preserveData: {
+						anthropicCompaction: { provider: "anthropic", content: "Native summary", signature: "sig" },
+					},
+				},
+			},
+			user("and then?"),
+		);
+
+		const context = buildSessionContext(entries);
+
+		expect(
+			context.messages.map(message => (message.role === "custom" ? `custom:${message.customType}` : message.role)),
+		).toEqual([
+			"compactionSummary",
+			"assistant",
+			`custom:${CONTEXT_NOTES_ENTRY_TYPE}`,
+			`custom:${CONTINUE_REMINDER_MESSAGE_TYPE}`,
+			"assistant",
+			"user",
+		]);
 	});
 });

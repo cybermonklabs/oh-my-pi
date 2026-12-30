@@ -1,0 +1,21 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect, describe, it} from "bun:test";
+2 | let n = 0;
+3 | test("labels the row", () => {
+4 | 	n++;
+5 | 	expect(n === 1 ? "other" : "Skipping x").toBe("Skipping x");
+                                              ^
+error: expect(received).toBe(expected)
+
+Expected: "Skipping x"
+Received: "other"
+
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/retry-expected-skipping/case.test.ts:5:43)
+(pass) labels the row (attempt 2) [0.03ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [33.00ms]

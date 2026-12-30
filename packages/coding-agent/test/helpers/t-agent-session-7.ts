@@ -12,13 +12,21 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+<<<<<<< HEAD
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage, sonnet } from "./agent-session-setup";
 
 export { sonnet };
+||||||| 571236a1085b
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./agent-session-setup";
+=======
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./agent-session-setup";
+>>>>>>> 899836acd5f0
 
 let temp: TempDir | undefined;
-const cleanups: Array<() => unknown> = [];
+let cleanups = new AsyncDisposableStack();
 
 /** Lazily created temp dir shared by every harness until {@link disposeTestSessions}. */
 export function harnessDir(): TempDir {
@@ -27,15 +35,21 @@ export function harnessDir(): TempDir {
 }
 
 /** Run `fn` during the next {@link disposeTestSessions}, before the temp dir goes away. */
-export function onDispose(fn: () => unknown): void {
-	cleanups.push(fn);
+export function onDispose(fn: () => unknown, timeoutMs = 5_000): void {
+	cleanups.defer(async () => {
+		await withTimeout(Promise.resolve().then(fn), timeoutMs, "Timed out disposing a test session resource");
+	});
 }
 
 /** Dispose every harness session, close auth stores, and remove the shared temp dir. Call from `afterEach`. */
 export async function disposeTestSessions(): Promise<void> {
-	for (const fn of cleanups.splice(0).reverse()) await fn();
-	await temp?.remove();
+	const pending = cleanups;
+	const dir = temp;
+	cleanups = new AsyncDisposableStack();
 	temp = undefined;
+	await using acquired = new AsyncDisposableStack();
+	if (dir) acquired.defer(() => withTimeout(dir.remove(), 5_000, "Timed out removing the test directory"));
+	acquired.defer(() => pending.disposeAsync());
 }
 
 /** In-memory auth with a runtime key for `provider`, plus a registry reading a temp `models.yml`. */
@@ -91,13 +105,18 @@ export function createTestSession(options: TestSessionOptions = {}): TestSession
 			? options.settings
 			: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
 	const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, ...options.config });
-	onDispose(() => session.dispose());
+	onDispose(() => session.dispose(), 20_000);
 	return { session, agent, mock, sessionManager, authStorage, modelRegistry, settings };
 }
 
 function resolveSessionManager(manager: TestSessionOptions["sessionManager"]): SessionManager {
-	if (manager === "persisted") return SessionManager.create(harnessDir().path(), harnessDir().join("sessions"));
-	return manager ?? SessionManager.inMemory();
+	if (manager && manager !== "persisted") return manager;
+	const created =
+		manager === "persisted"
+			? SessionManager.create(harnessDir().path(), harnessDir().join("sessions"))
+			: SessionManager.inMemory();
+	onDispose(() => created.close());
+	return created;
 }
 
 /** {@link createTestSession} with a real ExtensionRunner over one inline extension. */

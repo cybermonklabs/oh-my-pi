@@ -54,6 +54,7 @@ async function zoneSession(init: MemoryTerminalInit) {
 	return {
 		term,
 		backend,
+		surface,
 		dock,
 		rebuilt,
 		output,
@@ -95,6 +96,7 @@ test("emits one OSC 133 zone per prompt in terminal history, and marks it again 
 		expect(zones(sinceClear())).toEqual(["first prompt"]);
 		session.rebuilt.set(true); // A transcript rebuild can also remount the same message.
 		reset();
+		for (const node of session.surface.main()) settle(node);
 		session.backend.flush();
 		const held = sinceClear();
 		expect(held).toContain("unmarked prompt");
@@ -116,6 +118,7 @@ test("never marks replayed prompts again in VS Code, which keeps the commands a 
 		expect(zones(sinceClear())).toEqual([]);
 		session.rebuilt.set(true);
 		reset();
+		for (const node of session.surface.main()) settle(node);
 		session.backend.flush();
 		expect(zones(sinceClear())).toEqual(["next prompt"]);
 		expect(zones(output())).toEqual(["first prompt", "next prompt"]);

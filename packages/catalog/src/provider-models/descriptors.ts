@@ -106,7 +106,12 @@ import {
 } from "./special";
 import { stencilModelManagerOptions } from "./stencil";
 
-type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<Api>;
+type ModelManagerFactory = ((config: ModelManagerConfig) => ModelManagerOptions<Api>) &
+	Pick<ProviderDescriptor, "usesStandardListCache">;
+
+function withoutStandardListCache(factory: ModelManagerFactory): ModelManagerFactory {
+	return Object.assign(factory, { usesStandardListCache: false as const });
+}
 
 const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFactory>>> = {
 	abliteration: config => abliterationModelManagerOptions(config),
@@ -124,7 +129,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	cerebras: config => cerebrasModelManagerOptions(config),
 	"charm-hyper": config => charmHyperModelManagerOptions(config),
 	"cloudflare-ai-gateway": config => cloudflareAiGatewayModelManagerOptions(config),
-	"cloudflare-workers-ai": () => cloudflareWorkersAiModelManagerOptions(),
+	"cloudflare-workers-ai": withoutStandardListCache(() => cloudflareWorkersAiModelManagerOptions()),
 	commandcode: config => commandCodeModelManagerOptions(config),
 	chutes: config => chutesModelManagerOptions(config),
 	coralbricks: config => coralbricksModelManagerOptions(config),
@@ -134,14 +139,14 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	deepseek: config => deepseekModelManagerOptions(config),
 	devin: config => devinModelManagerOptions(config),
 	"cline-pass": config => clinePassModelManagerOptions(config),
-	firepass: config => firepassModelManagerOptions(config),
+	firepass: withoutStandardListCache(config => firepassModelManagerOptions(config)),
 	fireworks: config => fireworksModelManagerOptions(config),
 	"fireworks-nexus": config => fireworksNexusModelManagerOptions(config),
 	"github-copilot": config => githubCopilotModelManagerOptions(config),
 	"gitlab-duo-agent": config => gitLabDuoWorkflowModelManagerOptions(config),
 	"gmi-cloud": config => gmiCloudModelManagerOptions(config),
 	google: config => googleModelManagerOptions(config),
-	"google-vertex": config => googleVertexModelManagerOptions(config),
+	"google-vertex": withoutStandardListCache(config => googleVertexModelManagerOptions(config)),
 	groq: config => groqModelManagerOptions(config),
 	helmcode: config => helmcodeModelManagerOptions(config),
 	huggingface: config => huggingfaceModelManagerOptions(config),
@@ -149,16 +154,16 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	kilo: config => kiloModelManagerOptions(config),
 	"kimi-code": config => kimiCodeModelManagerOptions(config),
 	"kimi-code-global": config => kimiCodeModelManagerOptions(config, "kimi-code-global"),
-	liquid: () => liquidModelManagerOptions(),
+	liquid: withoutStandardListCache(() => liquidModelManagerOptions()),
 	litellm: config => litellmModelManagerOptions(config),
-	local: () => localModelManagerOptions(),
+	local: withoutStandardListCache(() => localModelManagerOptions()),
 	"lm-studio": config => lmStudioModelManagerOptions(config),
 	mistral: config => mistralModelManagerOptions(config),
 	modal: config => modalModelManagerOptions(config),
 	"muse-code": config => museCodeModelManagerOptions(config),
 	meta: config => metaModelManagerOptions(config),
 	moonshot: config => moonshotModelManagerOptions(config),
-	nace: () => naceModelManagerOptions(),
+	nace: withoutStandardListCache(() => naceModelManagerOptions()),
 	nanogpt: config => nanoGptModelManagerOptions(config),
 	nvidia: config => nvidiaModelManagerOptions(config),
 	novita: config => novitaModelManagerOptions(config),
@@ -188,14 +193,14 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	subq: config => subqModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),
-	typesafe: config => typesafeModelManagerOptions(config),
+	typesafe: withoutStandardListCache(config => typesafeModelManagerOptions(config)),
 	umans: config => umansModelManagerOptions(config),
 	venice: config => veniceModelManagerOptions(config),
 	"vercel-ai-gateway": config => vercelAiGatewayModelManagerOptions(config),
 	verda: config => verdaModelManagerOptions(config),
 	vllm: config => vllmModelManagerOptions(config),
 	"wafer-serverless": config => waferServerlessModelManagerOptions(config),
-	web: () => webModelManagerOptions(),
+	web: withoutStandardListCache(() => webModelManagerOptions()),
 	coreweave: config => coreWeaveModelManagerOptions(config),
 	xai: config => xaiModelManagerOptions(config),
 	"xai-oauth": config => xaiOAuthModelManagerOptions(config),
@@ -225,6 +230,7 @@ export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values
 			providerId: entry.id,
 			defaultModel: entry.defaultModel,
 			createModelManagerOptions,
+			usesStandardListCache: createModelManagerOptions.usesStandardListCache,
 			allowUnauthenticated: entry.allowUnauthenticated,
 			dynamicModelsAuthoritative: entry.dynamicModelsAuthoritative,
 			skipCrossProviderReferenceFills: entry.skipCrossProviderReferenceFills,

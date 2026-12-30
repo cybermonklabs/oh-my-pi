@@ -42,7 +42,7 @@ use crate::bash::{
 	syntax::{NO_ALIASES, ParseError, Parser, Pos},
 	vm::{
 		ProcState, exec,
-		proc::{Ctty, Probe, ProbeResult, Vproc},
+		proc::{Ctty, Fork, Probe, ProbeResult, Vproc},
 		set_subshell_depth, state, subshell_depth,
 		zsh::params,
 	},
@@ -252,8 +252,8 @@ const fn probe(fd: i32, part: u32) -> Probe {
 
 /// Take the answer of the read `cmd` parked on: the byte becomes
 /// `cmd.read`, end of input `cmd.eof`. `Err` while it is not answered;
-/// but when the command ended meanwhile (its end wakes this shell), what it
-/// wrote is all there is: a byte if one is left, else end of input.
+/// but when the command ended meanwhile (its end wakes this shell), take
+/// a remaining byte or release the slave hold for the caller's next read.
 fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 	let Some(w) = cmd.wait else {
 		return Ok(());
@@ -269,7 +269,7 @@ fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 				Rd::Byte(c) => cmd.read = Some(c),
 				Rd::Again | Rd::Eof | Rd::Err => {
 					cmd.hold = Ctty(None);
-					cmd.eof = true;
+					// Let the resumed read see the master's EIO/EOF.
 				},
 			}
 			return Ok(());
@@ -380,7 +380,10 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			ctx.usage(format!("no such pty command: {name}"));
 			return done(1);
 		};
+		// The working copy must own the hold so dropping it closes the slave.
+		let hold = std::mem::take(&mut table_mut(ctx.vp).cmds[i].hold);
 		let mut cmd = table_mut(ctx.vp).cmds[i].clone();
+		cmd.hold = hold;
 		let r = if cmd.fin {
 			done(2)
 		} else if o(b'r') {
@@ -546,6 +549,27 @@ fn newptycmd(
 	} else {
 		None
 	};
+	// zsh forks the command's subshell once the pty is open; with no vpid
+	// left that fork fails (`exec::fork_failed`'s rule): `can't create pty
+	// command NAME: …`, status 1, and the shell goes on (zsh 5.9 under
+	// `ulimit -u 1`). While `evallineno` is on zsh's message names
+	// `(zpty)`, under which it parsed the text. Checked before the pty
+	// opens, so a host without one reports the same.
+	if ctx.k.vpids_left() == 0 {
+		let msg = format!("can't create pty command {name}: resource temporarily unavailable");
+		if evallineno && !ctx.k.zsh_shinstdin(ctx.cx, ctx.vp) {
+			let (_, line) = ctx.k.zsh_site(ctx.cx, ctx.vp, ctx.line);
+			let utf8 =
+				crate::bash::vm::zsh::params::mb_in(ctx.k, ctx.cx.store, ctx.vp).unwrap_or(false);
+			let diag = Diag::Usage { msg: msg.into() }.by(ctx.name);
+			let site = crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8 };
+			let bytes = crate::bash::diag::render_zsh(&diag, site);
+			ctx.out_fd(2, &bytes);
+		} else {
+			ctx.usage(msg);
+		}
+		return done(1);
+	}
 	let opened = match ctx.cx.host.terminal() {
 		Some(term) => term.open_pty(size),
 		None => Err(io::Error::from(io::ErrorKind::Unsupported)),
@@ -584,6 +608,13 @@ fn newptycmd(
 	let mut child = ctx.vp.child_text(ctx.k, ctx.cx.store, &src, ctx.line, fds);
 	// zsh's zpty child is not a subshell level of its own.
 	set_subshell_depth(&mut child, subshell_depth(ctx.vp));
+	// A fork: it keeps zsh's `loops` (a `break` there ends the command).
+	child.outer_loops = crate::bash::vm::exec::fork_loops(ctx.vp, true);
+	child.set_fork(if ctx.vp.fork().catches() {
+		Fork::SHELL
+	} else {
+		Fork::CHILD
+	});
 	{
 		let z = child.zsh.get_or_insert_with(Box::default);
 		z.ptys = PtyTable::default();
@@ -833,11 +864,32 @@ fn read_loop(
 					p.again = false;
 					None
 				},
-				// The command ended and its output is drained: end of input.
+				// Match the drained master's EIO on Linux even while a writer
+				// helper still holds the slave open. BSD/macOS instead use EOF.
 				Rd::Again if !alive(ctx, cmd.vpid) => {
-					cmd.hold = Ctty(None);
-					p.ret = 0;
-					None
+					if cmd.hold.0.is_some() {
+						cmd.hold = Ctty(None);
+					}
+					match read1(ctx, cmd.fd) {
+						Rd::Byte(c) => Some(c),
+						Rd::Err => {
+							p.ret = -1;
+							p.again = false;
+							None
+						},
+						Rd::Eof | Rd::Again => {
+							#[cfg(target_os = "linux")]
+							{
+								p.ret = -1;
+								p.again = false;
+							}
+							#[cfg(not(target_os = "linux"))]
+							{
+								p.ret = 0;
+							}
+							None
+						},
+					}
 				},
 				// A blocking pty waits; so does a non-blocking one read up to a
 				// pattern (zsh loops on `EAGAIN`) unless `-t` polls.

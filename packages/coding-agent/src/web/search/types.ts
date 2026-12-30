@@ -36,12 +36,14 @@ export const SNIPPET_CHARS = 240;
 /** Pure search engines represented by `web/*` catalog models. */
 export type SearchEngineId = Exclude<SearchProviderId, WebSearchGrounding>;
 
-/** Provider-specific error with optional HTTP status */
+/** Provider-specific error with optional HTTP status and the provider's machine error code */
 export class SearchProviderError extends Error {
 	constructor(
 		public readonly provider: SearchProviderId,
 		message: string,
 		public readonly status?: number,
+		/** The response body's code (`cyber_policy`, say), where the shared error classifiers read it. */
+		public readonly code?: string,
 	) {
 		super(message);
 		this.name = "SearchProviderError";

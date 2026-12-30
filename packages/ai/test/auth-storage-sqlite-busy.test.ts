@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { isSqliteBusyError, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { removeWithRetries } from "../../utils/src/temp";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 interface SqliteBusyShape extends Error {
 	code: string;
@@ -64,6 +65,7 @@ describe("SqliteAuthCredentialStore.open SQLITE_BUSY handling", () => {
 
 	test("open() installs the busy handler before any statement that can wait on a writer (#7298)", async () => {
 		const dbPath = path.join(tempDir, "ordering.db");
+<<<<<<< HEAD
 		// Read back from each connection rather than from the statement text: this is what decides whether SQLite
 		// waits out a contending writer or fails at once and burns open()'s retries.
 		const statements: { sql: string; busyTimeoutMs: number | undefined }[] = [];
@@ -79,6 +81,95 @@ describe("SqliteAuthCredentialStore.open SQLITE_BUSY handling", () => {
 			}
 			return realRun.apply(this, args);
 		});
+||||||| 571236a1085b
+		const sentinel = path.join(tempDir, "locked.sentinel");
+		// The child creates the (empty) database and holds an EXCLUSIVE lock for
+		// 750ms: longer than open()'s full retry budget (attempts at
+		// ~0/100/300/700ms), shorter than the headless 1000ms busy_timeout. The
+		// empty file forces open()'s leases DDL to take the write lock, so only
+		// a busy handler installed BEFORE that DDL lets the first attempt wait
+		// out the writer; the pre-fix code (busy_timeout=0 during the DDL)
+		// exhausted its retries and threw. Readiness is signaled via a sentinel
+		// file written after BEGIN EXCLUSIVE — not stdout — so the handshake
+		// cannot be affected by how the runner wires child stdio.
+		const locker = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { Database } from "bun:sqlite";
+import { writeFileSync } from "node:fs";
+const db = new Database(process.argv[1]);
+db.run("BEGIN EXCLUSIVE");
+writeFileSync(process.argv[2], "locked");
+await Bun.sleep(750);
+db.run("COMMIT");
+db.close();`,
+				dbPath,
+				sentinel,
+			],
+			{ env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" }, stdout: "ignore", stderr: "pipe" },
+		);
+		// Real-time waits are unavoidable here: the lock lives in a separate
+		// process, so fake timers cannot advance the child's sleep or the
+		// filesystem sentinel it writes.
+		const deadline = Date.now() + 5000;
+		let locked = false;
+		while (Date.now() < deadline) {
+			locked = await fs.access(sentinel).then(
+				() => true,
+				() => false,
+			);
+			if (locked || locker.exitCode !== null) break;
+			await Bun.sleep(10);
+		}
+		if (!locked) {
+			throw new Error(`locker never signaled readiness: ${await new Response(locker.stderr).text()}`);
+		}
+=======
+		const sentinel = path.join(tempDir, "locked.sentinel");
+		// The child creates the (empty) database and holds an EXCLUSIVE lock for
+		// 750ms: longer than open()'s full retry budget (attempts at
+		// ~0/100/300/700ms), shorter than the headless 1000ms busy_timeout. The
+		// empty file forces open()'s leases DDL to take the write lock, so only
+		// a busy handler installed BEFORE that DDL lets the first attempt wait
+		// out the writer; the pre-fix code (busy_timeout=0 during the DDL)
+		// exhausted its retries and threw. Readiness is signaled via a sentinel
+		// file written after BEGIN EXCLUSIVE — not stdout — so the handshake
+		// cannot be affected by how the runner wires child stdio.
+		const locker = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { Database } from "bun:sqlite";
+import { writeFileSync } from "node:fs";
+const db = new Database(process.argv[1]);
+db.run("BEGIN EXCLUSIVE");
+writeFileSync(process.argv[2], "locked");
+await Bun.sleep(750);
+db.run("COMMIT");
+db.close();`,
+				dbPath,
+				sentinel,
+			],
+			{ env: createProductionChildEnv({ PATH: process.env.PATH }), stdout: "ignore", stderr: "pipe" },
+		);
+		// Real-time waits are unavoidable here: the lock lives in a separate
+		// process, so fake timers cannot advance the child's sleep or the
+		// filesystem sentinel it writes.
+		const deadline = Date.now() + 5000;
+		let locked = false;
+		while (Date.now() < deadline) {
+			locked = await fs.access(sentinel).then(
+				() => true,
+				() => false,
+			);
+			if (locked || locker.exitCode !== null) break;
+			await Bun.sleep(10);
+		}
+		if (!locked) {
+			throw new Error(`locker never signaled readiness: ${await new Response(locker.stderr).text()}`);
+		}
+>>>>>>> 899836acd5f0
 
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {

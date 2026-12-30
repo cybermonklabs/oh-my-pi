@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import {
@@ -14,8 +14,10 @@ import {
 import {
 	dropsForeignReasoningPayload,
 	isSameModelTurn,
+	refusesForeignThinking,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import {
 	base64Length,
 	inlineMediaBudget,
@@ -26,10 +28,11 @@ import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { wrapFileMention } from "./compaction/messages";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
@@ -68,6 +71,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		reasoning?: boolean;
 		requestModelId?: string;
 		input?: Model["input"];
+		providerType?: string;
 	};
 
 function sendsAudio(model: TokenizerModel | null | undefined): boolean {
@@ -144,8 +148,11 @@ function reasoningReplayReader(model: TokenizerModel | null | undefined): ModelI
 	return filtersReasoningHistory(model) ? undefined : modelIdentity(model);
 }
 
+/** Whether a request replays opaque reasoning summaries; `optional` when its reasoning effort decides. */
+type OpaqueReplayPolicy = "none" | "optional" | "always";
+
 /** Unknown request effort reserves summary tokens if either compat view can replay them. */
-function opaqueReplayPolicy(model: TokenizerModel | null | undefined): "none" | "optional" | "always" {
+function opaqueReplayPolicy(model: TokenizerModel | null | undefined): OpaqueReplayPolicy {
 	const compat = (model?.compat ?? model?.compatConfig) as
 		| { reasoningOpaqueReplay?: boolean; whenThinking?: { reasoningOpaqueReplay?: boolean } }
 		| undefined;
@@ -172,10 +179,13 @@ function reasoningPayload(message: AgentMessage): "none" | "encrypted" | "opaque
 	return encrypted ? "encrypted" : "none";
 }
 
+function readerKey(reader: ModelIdentity | undefined): string {
+	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+}
+
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
 export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
-	const reader = reasoningReplayReader(model);
-	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+	return readerKey(reasoningReplayReader(model));
 }
 
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
@@ -187,6 +197,106 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
+	/**
+	 * Text sent instead of each image or archive frame; unset charges its pixels.
+	 * A request that collapses a run of adjacent images into one notice is
+	 * overcounted by the rest.
+	 */
+	imagePlaceholder?: string;
+}
+
+/**
+ * Everything a {@link Tokenizer} reads from its model and options, read once when it is built: it reads neither
+ * again, so a model changed in place later does not change what a built Tokenizer counts.
+ */
+interface CountingInputs {
+	readonly encoding: natives.Encoding | null;
+	readonly frameBilling: snapcompact.FrameBilling;
+	readonly reasoningReader: ModelIdentity | undefined;
+	readonly model: ModelIdentity | undefined;
+	readonly sendsAudio: boolean;
+	readonly videoBudget: number;
+	readonly filtersReasoningHistory: boolean;
+	readonly rebuiltThinkingTurns: RebuiltThinkingTurns | null;
+	readonly dropsOllamaThinking: boolean;
+	readonly dropsCompletionsThinking: boolean;
+	readonly opaqueReplayPolicy: OpaqueReplayPolicy;
+	readonly readsDeploymentSignatures: boolean;
+	readonly refusesForeignThinking: boolean;
+	readonly thinkingReplayTokens: ThinkingReplayTokens;
+	readonly nativeHistoryReplay: boolean;
+	readonly imagePlaceholder: string | undefined;
+}
+
+function countingInputs(model: TokenizerModel | null | undefined, options?: TokenizerOptions): CountingInputs {
+	const compat = model?.compat;
+	return {
+		encoding: tokenizerEncodingForModel(model),
+		frameBilling: snapcompact.frameBilling(model ?? undefined),
+		reasoningReader: reasoningReplayReader(model),
+		model: modelIdentity(model),
+		sendsAudio: sendsAudio(model),
+		videoBudget: videoBudget(model),
+		filtersReasoningHistory: filtersReasoningHistory(model),
+		rebuiltThinkingTurns: rebuiltThinkingTurns(model),
+		dropsOllamaThinking: ollamaChatDropsOwnThinking(model),
+		dropsCompletionsThinking: completionsDropsOwnThinking(model),
+		opaqueReplayPolicy: opaqueReplayPolicy(model),
+		readsDeploymentSignatures:
+			model?.api === "anthropic-messages" &&
+			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint === true) ||
+				model.thinking?.prefixBinding === true),
+		refusesForeignThinking: tokenizerRefusesForeignThinking(model),
+		thinkingReplayTokens: resolveThinkingReplayTokens(model ?? {}),
+		nativeHistoryReplay: options?.nativeHistoryReplay ?? true,
+		imagePlaceholder: options?.imagePlaceholder,
+	};
+}
+
+/** Whether a {@link Tokenizer} for `model` drops every other model's thinking (`dropsForeignThinking`). */
+export function tokenizerRefusesForeignThinking(model: TokenizerModel | null | undefined): boolean {
+	const identity = modelIdentity(model);
+	return (
+		identity !== undefined &&
+		refusesForeignThinking({
+			...identity,
+			reasoning: model?.reasoning === true,
+			requestModelId: model?.requestModelId,
+			thinking: model?.thinking,
+			providerType: model?.providerType,
+			compat: model?.compat,
+		})
+	);
+}
+
+function countingKey(inputs: CountingInputs): string {
+	const fields = (reader: ModelIdentity | undefined) => (reader ? [reader.api, reader.provider, reader.id] : null);
+	return JSON.stringify([
+		inputs.encoding,
+		snapcompact.frameBillingKey(inputs.frameBilling),
+		fields(inputs.reasoningReader),
+		fields(inputs.model),
+		inputs.sendsAudio,
+		inputs.videoBudget,
+		inputs.filtersReasoningHistory,
+		inputs.rebuiltThinkingTurns,
+		inputs.dropsOllamaThinking,
+		inputs.dropsCompletionsThinking,
+		inputs.opaqueReplayPolicy,
+		inputs.readsDeploymentSignatures,
+		inputs.refusesForeignThinking,
+		inputs.thinkingReplayTokens,
+		inputs.nativeHistoryReplay,
+		inputs.imagePlaceholder ?? null,
+	]);
+}
+
+/**
+ * Identity of what a {@link Tokenizer} built for `model` with `options` counts: Tokenizers with equal keys count
+ * every message alike ({@link Tokenizer.countingKey}).
+ */
+export function tokenizerCountingKey(model: TokenizerModel | null | undefined, options?: TokenizerOptions): string {
+	return countingKey(countingInputs(model, options));
 }
 
 /**
@@ -218,6 +328,12 @@ export interface MessageCountOptions {
 	excludeEncryptedReasoning?: boolean;
 }
 
+/** Read only the optional resolution hint; the shared image guard does not validate it. */
+function imageDetail(image: object): ImageDetail {
+	const detail = "detail" in image ? image.detail : undefined;
+	return detail === "low" || detail === "high" || detail === "original" || detail === "auto" ? detail : undefined;
+}
+
 function byteEstimate(text: string): number {
 	return (Buffer.byteLength(text, "utf-8") + 3) >> 2;
 }
@@ -228,11 +344,6 @@ function byteLength(text: string): number {
 
 function sumFragments(text: string | string[], perFragment: (t: string) => number): number {
 	return Array.isArray(text) ? text.reduce((sum, t) => sum + perFragment(t), 0) : perFragment(text);
-}
-
-/** Whether `value`, a field of an app role read as data, is an image block a request can carry. */
-function isImageBlock(value: unknown): value is ImageContent {
-	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
 /** What Gemini charges for a second of audio, and of video on top of its soundtrack. */
@@ -306,22 +417,28 @@ function messageCounterOptions(
 	encoding: natives.Encoding | null,
 	frameBilling: snapcompact.FrameBilling,
 	model: ModelIdentity | undefined,
+	imagePlaceholderTokens: number | undefined,
 ): natives.MessageCounterOptions {
 	return {
 		encoding: encoding ?? undefined,
 		estimate: testEnv,
-		// {@link Tokenizer.imageTokens} for an image block a request carries.
+		// Images blocked by the request's policy carry text instead of pixels.
 		image: image =>
-			isImageBlock(image) ? estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule) : 0,
+			isImageBlock(image)
+				? (imagePlaceholderTokens ??
+					estimateImageTokens(base64ImageSize(image.data), imageDetail(image), frameBilling.rule))
+				: 0,
 		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling.
 		frame: data => {
+			if (imagePlaceholderTokens !== undefined) return imagePlaceholderTokens;
 			const size = base64ImageSize(data);
 			return size ? snapcompact.frameTokens(frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
 		},
 		// The visible text a demoted thinking block is sent as; empty thinking is dropped.
 		demote: thinking => (model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined),
 		keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
-		json: value => stringifyJson(value) ?? "null",
+		// Arguments are any JSON, as deep as a transcript line holds; a bigint as its decimal string.
+		json: value => stringifyDeepJson(value, { bigintAsString: true, probeDepth: true }) ?? "null",
 	};
 }
 
@@ -382,7 +499,7 @@ interface MessageEstimate {
  * is fixed at construction, so a cached count can never straddle two
  * encodings. An `Agent` owns one for its active model (swapping the instance
  * when the model's encoding, image or thinking-replay pricing, replay
- * identity or native-history replay state changes); one-shot flows construct
+ * identity, native-history replay state or image placeholder changes); one-shot flows construct
  * their own for the model that will be billed. Gemini 4 Argon uses a
  * calibrated text estimate; models without a counter use o200k_base.
  */
@@ -402,14 +519,23 @@ export class Tokenizer {
 	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
-	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
-	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
+	readonly #opaqueReplayPolicy: OpaqueReplayPolicy;
+	/** Signature-binding hosts may preserve kept blocks from the same deployment. */
 	readonly #readsDeploymentSignatures: boolean;
 	readonly reasoningReplayKey: string;
+	/** The counted model, when it drops every other model's thinking (`dropsForeignThinking`). */
+	readonly #foreignThinkingRefuser: ModelIdentity | undefined;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
+	/** Whether the counted model drops every other model's thinking ({@link tokenizerRefusesForeignThinking}). */
+	readonly refusesForeignThinking: boolean;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
+	/** What the counted input carries in place of each image. */
+	readonly imagePlaceholder: string | undefined;
+	readonly #imagePlaceholderTokens: number | undefined;
+	/** What this Tokenizer counts ({@link tokenizerCountingKey}): another with an equal key counts every message alike. */
+	readonly countingKey: string;
 
 	/**
 	 * Prices one message off its JS object; the walk, the string reads and
@@ -424,10 +550,9 @@ export class Tokenizer {
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
 	 * symbol-tagged property: callers spread messages to derive throwaway
-	 * variants for counting (`estimateBranchSummaryTokens` does
-	 * `countMessage({ ...message, content: truncated })`), and a property-borne
-	 * cache would ride along the spread. Identity keying gives clones a fresh
-	 * count.
+	 * variants for counting (`countMessage({ ...message, content: kept })`),
+	 * and a property-borne cache would ride along the spread. Identity keying
+	 * gives clones a fresh count.
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 
@@ -439,27 +564,32 @@ export class Tokenizer {
 	 * that compat set.
 	 */
 	constructor(model?: TokenizerModel | null, options?: TokenizerOptions) {
-		this.#encoding = tokenizerEncodingForModel(model);
-		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
-		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
-		this.#reasoningReader = reasoningReplayReader(model);
-		this.#model = modelIdentity(model);
-		this.#sendsAudio = sendsAudio(model);
-		this.#videoBudget = videoBudget(model);
-		this.#filtersReasoningHistory = filtersReasoningHistory(model);
-		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
-		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
-		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
-		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
-		const compat = model?.compat;
-		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
-			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
-		this.reasoningReplayKey = reasoningReplayKey(model);
-		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
-		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
-		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
+		const inputs = countingInputs(model, options);
+		this.#encoding = inputs.encoding;
+		this.#frameBilling = inputs.frameBilling;
+		this.frameBillingKey = snapcompact.frameBillingKey(inputs.frameBilling);
+		this.#reasoningReader = inputs.reasoningReader;
+		this.#model = inputs.model;
+		this.#sendsAudio = inputs.sendsAudio;
+		this.#videoBudget = inputs.videoBudget;
+		this.#filtersReasoningHistory = inputs.filtersReasoningHistory;
+		this.#rebuiltThinkingTurns = inputs.rebuiltThinkingTurns;
+		this.#dropsOllamaThinking = inputs.dropsOllamaThinking;
+		this.#dropsCompletionsThinking = inputs.dropsCompletionsThinking;
+		this.#opaqueReplayPolicy = inputs.opaqueReplayPolicy;
+		this.#readsDeploymentSignatures = inputs.readsDeploymentSignatures;
+		this.#foreignThinkingRefuser = inputs.refusesForeignThinking ? inputs.model : undefined;
+		this.reasoningReplayKey = readerKey(inputs.reasoningReader);
+		this.thinkingReplayTokens = inputs.thinkingReplayTokens;
+		this.refusesForeignThinking = inputs.refusesForeignThinking;
+		this.nativeHistoryReplay = inputs.nativeHistoryReplay;
+		this.imagePlaceholder = inputs.imagePlaceholder;
+		this.countingKey = countingKey(inputs);
+		this.#imagePlaceholderTokens =
+			this.imagePlaceholder === undefined ? undefined : this.countTokens(this.imagePlaceholder);
+		this.#counter = createMessageCounter(
+			messageCounterOptions(this.#encoding, this.#frameBilling, this.#model, this.#imagePlaceholderTokens),
+		);
 	}
 
 	get encoding(): natives.Encoding | null {
@@ -500,7 +630,8 @@ export class Tokenizer {
 	 * (prune/shake/strip-images) calls `invalidateMessageCache`; streaming
 	 * assistants bypass the memo entirely (see the message-cache settle-gate
 	 * invariant). Image blocks charge {@link imageTokens}, the same estimate
-	 * the native remote-compaction probe applies.
+	 * the native remote-compaction probe applies, or the text of the
+	 * {@link imagePlaceholder} the counted input carries in their place.
 	 */
 	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;
@@ -520,6 +651,16 @@ export class Tokenizer {
 		if (floored || payload === "none") entry.floored = result;
 		if (!floored || payload === "none") entry.default = result;
 		return result;
+	}
+
+	/**
+	 * Drop the memoized estimates of `message`. A message a history drops can
+	 * outlive it: a session keeps the message of each entry before a compaction's
+	 * cut as its transcript, with the body moved to a store, and a memo keyed by
+	 * its identity would keep its counts for the session's life.
+	 */
+	forget(message: AgentMessage): void {
+		this.#estimates.delete(message);
 	}
 
 	/**
@@ -551,11 +692,9 @@ export class Tokenizer {
 	}
 
 	/**
-	 * Whether `message`'s signed reasoning reaches this reader natively: from
-	 * the same model, host and wire, or from another Claude model on the same
-	 * Anthropic deployment, which keeps the signature (`transformMessages`).
-	 * Claude bills that reasoning when the reader can read it and drops the
-	 * block otherwise, so such a turn counts high rather than low.
+	 * Whether `message`'s reasoning is bound to this reader's deployment.
+	 * The replay plan excludes other models' thinking when the target's
+	 * classifier disallows it before applying the native-reasoning price.
 	 */
 	#replaysReasoningNatively(message: AssistantMessage): boolean {
 		const reader = this.#reasoningReader;
@@ -578,6 +717,17 @@ export class Tokenizer {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
 		return !dropsForeignReasoningPayload(message, reader);
+	}
+
+	/** Only an Anthropic Messages reader on the originating provider receives native server-tool blocks. */
+	#receivesServerToolBlocks(message: AssistantMessage): boolean {
+		const reader = this.#model;
+		return (
+			reader === undefined ||
+			(reader.api === "anthropic-messages" &&
+				message.api === "anthropic-messages" &&
+				message.provider === reader.provider)
+		);
 	}
 
 	/**
@@ -626,6 +776,28 @@ export class Tokenizer {
 		// request, so it costs nothing however large it is; the native counter's own
 		// execution guard covers `!!`/`$$` only.
 		if (isExcludedFromContext(message)) return 0;
+		// The native app-role walk already counts executions and their exclusions. File mentions also carry wrappers.
+		const role: string = message.role;
+		if (role === "fileMention") {
+			let tokens = 0;
+			if (!("files" in message) || !Array.isArray(message.files)) return tokens;
+			const files: readonly unknown[] = message.files;
+			for (const file of files) {
+				if (!isRecord(file)) continue;
+				tokens += this.countTokens(
+					wrapFileMention(
+						typeof file.path === "string" ? file.path : "",
+						typeof file.content === "string" ? file.content : "",
+					),
+				);
+				if (isImageBlock(file.image)) {
+					tokens +=
+						this.#imagePlaceholderTokens ??
+						this.imageTokens(base64ImageSize(file.image.data), imageDetail(file.image));
+				}
+			}
+			return tokens;
+		}
 		if (message.role !== "assistant") return this.#counter.count(message) + this.#clipTokens(message);
 		const replayed = this.#replayedReasoningTokens(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
@@ -713,6 +885,10 @@ export class Tokenizer {
 		latestTurn: boolean,
 		replayed: number | null | undefined,
 	): natives.ReplayPlan {
+		// The request carries none of another model's thinking that this reader drops
+		// (`dropsForeignThinking`, the rule `transformMessages` applies).
+		const refuser = this.#foreignThinkingRefuser;
+		const dropsThinking = refuser !== undefined && !isSameModelTurn(message, refuser);
 		// Replayed native Responses reasoning is billed as input at the turn's
 		// reported reasoning tokens, not at its ~3x larger ciphertext size, so it
 		// is a token price and counts in both arms. Its thinking signature never
@@ -728,7 +904,8 @@ export class Tokenizer {
 		// below, not these bytes. The compaction floor excludes the payload, and
 		// native server-tool blocks with it: their local byte size diverges
 		// from provider billing.
-		const chargesPayload = !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
+		const chargesPayload =
+			!dropsThinking && !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
 		const signatures = chargesPayload && !replaysPayload;
 		const nativeResponsesThinking =
 			replayed === undefined || signatures
@@ -737,17 +914,19 @@ export class Tokenizer {
 					? natives.ThinkingReplay.Text
 					: natives.ThinkingReplay.Dropped;
 		return {
-			thinking: this.#thinkingReplay(message, nativeResponsesThinking),
+			thinking: dropsThinking
+				? natives.ThinkingReplay.Dropped
+				: this.#thinkingReplay(message, nativeResponsesThinking),
 			signatures,
 			redacted: chargesPayload,
-			serverTools: !excludeEncryptedReasoning,
+			serverTools: !excludeEncryptedReasoning && this.#receivesServerToolBlocks(message),
 			reasoningTokens: replaysPayload ? replayed : 0,
 			// The visible text undercounts a native replay: the provider rebuilds
 			// the full reasoning from its signature, billed at the turn's output
 			// size less the visible text shake has since elided from it. The
 			// floor keeps the visible count.
 			outputFloor:
-				!excludeEncryptedReasoning && !signaturesPriced && this.#replaysReasoningNatively(message)
+				!dropsThinking && !excludeEncryptedReasoning && !signaturesPriced && this.#replaysReasoningNatively(message)
 					? message.usage.output - (message.elidedOutputTokens ?? 0)
 					: undefined,
 			// On the Anthropic Messages API the latest assistant turn keeps an
@@ -832,19 +1011,6 @@ export class Tokenizer {
 
 	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
-		return (
-			tokenizerEncodingForModel(model) === this.#encoding &&
-			sendsAudio(model) === this.#sendsAudio &&
-			videoBudget(model) === this.#videoBudget &&
-			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			reasoningReplayKey(model) === this.reasoningReplayKey &&
-			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
-			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
-			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
-			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
-			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
-		);
+		return tokenizerCountingKey(model, options) === this.countingKey;
 	}
 }

@@ -17,6 +17,7 @@ import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
+import { withoutAmbientShellPrefix } from "../helpers/ambient-shell-prefix";
 
 // Without a global instance, a shell run loads the developer's own config, whose theme then stays for later files.
 beforeAll(async () => {
@@ -66,6 +67,10 @@ function stubClient(request: (operation: DaemonOp, signal?: AbortSignal) => Prom
 // Services really spawn the configured shell with POSIX command lines. Windows
 // has no `/bin/sh`, so use the product's own Git Bash discovery there.
 const SERVICE_SHELL = process.platform === "win32" ? procmgr.resolveWindowsShell() : "/bin/sh";
+
+// A service runs `<prefix> <command>` under that shell, and a bash-only prefix such as
+// `set +o pipefail;` stops `/bin/sh` before the service prints its readiness line.
+withoutAmbientShellPrefix();
 
 /**
  * Settles a daemon-backed call with a plain `await` and returns its rejection message.

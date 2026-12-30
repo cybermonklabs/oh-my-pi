@@ -34,6 +34,7 @@ export function bashSessionTag(sessionId: string): string {
 	return sessionId ? `${sessionId}@${process.pid}` : "";
 }
 
+<<<<<<< HEAD
 /**
  * `env` without {@link BASH_SESSION_ENV}, for the shared omp daemon and what it starts. A bash call's
  * environment reaches them, but they serve every session: tagged, they would be reported as leftovers
@@ -43,6 +44,72 @@ export function withoutBashSession(env: Record<string, string>): Record<string, 
 	if (!(BASH_SESSION_ENV in env)) return env;
 	const { [BASH_SESSION_ENV]: _tag, ...rest } = env;
 	return rest;
+||||||| 571236a1085b
+=======
+/** How many session runs started in this omp process ({@link beginSessionRun}), plus how many ended. */
+let sessionRunEdges = 0;
+/** Session runs started and not finished ({@link beginSessionRun}). */
+let sessionRunsInFlight = 0;
+
+/**
+ * Starts counting a run that can leave a process a session's shell holds or that carries a
+ * session's tag, from the moment that run's child is spawned: a command on a session shell (the
+ * bash tool's, the user's, the evaluator's) counts from the spawn of its child until that child
+ * settles, which outlasts the call that started it when a timeout or an abort leaves it running;
+ * a bash tool call counts for its whole length, because it spawns on paths of its own (its pty,
+ * its services). Returns the call that ends it. A listing of a session can be read as "nothing of
+ * it can exist" only while no run is in flight and none started or ended
+ * ({@link sessionRunEdgeCount}, {@link runsInFlight}): what a running command spawns after that
+ * appears with no event here, because the shell spawns it, not this process.
+ */
+export function beginSessionRun(): () => void {
+	sessionRunEdges++;
+	sessionRunsInFlight++;
+	let ended = false;
+	return () => {
+		if (ended) return;
+		ended = true;
+		sessionRunEdges++;
+		sessionRunsInFlight--;
+	};
+}
+
+/**
+ * Counts one moment at which processes of a session became visible to a listing again: a shell
+ * published in `retainedShells` after its release, which no scan sees while it is in neither map.
+ * A listing taken before it is not read as quiet afterwards.
+ */
+export function noteSessionProcessesVisible(): void {
+	sessionRunEdges++;
+}
+
+/** How many run starts and ends this process has counted ({@link beginSessionRun}). */
+export function sessionRunEdgeCount(): number {
+	return sessionRunEdges;
+}
+
+/** How many session runs are in flight ({@link beginSessionRun}). */
+export function runsInFlight(): number {
+	return sessionRunsInFlight;
+}
+
+/** {@link sessionRunEdgeCount} when this process minted each session id ({@link noteMintedSessionId}). */
+const mintedAtRun = new Map<string, number>();
+
+/**
+ * Records that this process minted `sessionId`, at the current run-edge count, and returns it. No
+ * earlier process ran a session this process minted, so nothing carries its tag or sits in its
+ * shells until a run starts.
+ */
+export function noteMintedSessionId(sessionId: string): string {
+	mintedAtRun.set(sessionId, sessionRunEdges);
+	return sessionId;
+}
+
+/** The run-edge count when this process minted `sessionId`; undefined for an id it did not mint. */
+export function sessionMintedAtRun(sessionId: string): number | undefined {
+	return mintedAtRun.get(sessionId);
+>>>>>>> 899836acd5f0
 }
 
 /** A leftover root: `nohup` when it ignores SIGHUP, else `&`. */
@@ -52,6 +119,16 @@ export interface LeftoverProcess {
 	/** ms since the epoch */
 	startedAt: number;
 	kind: "&" | "nohup";
+}
+
+/**
+ * What a listing of a session's leftovers saw: the leftover roots, and whether any process
+ * carried the session's tag (this omp process's or another's, a leftover or not) or was held by
+ * the session's shells. Without one, nothing becomes a leftover of the session until a run starts.
+ */
+export interface LeftoverListing {
+	roots: LeftoverProcess[];
+	sawSessionProcess: boolean;
 }
 
 /**
@@ -71,9 +148,11 @@ export function listLeftoverProcesses(
 	held: readonly HeldProcess[],
 	excludedPids: Iterable<number>,
 	excludedAfterScan: () => Iterable<number>,
-): LeftoverProcess[] {
-	if (!sessionId) return [];
-	const procs = ownedTagged(sessionId, listProcessesWithEnvPrefix(BASH_SESSION_ENV, `${sessionId}@`));
+): LeftoverListing {
+	if (!sessionId) return { roots: [], sawSessionProcess: false };
+	const tagged = listProcessesWithEnvPrefix(BASH_SESSION_ENV, `${sessionId}@`);
+	const sawSessionProcess = tagged.length > 0 || held.length > 0;
+	const procs = ownedTagged(sessionId, tagged);
 	const seen = new Set(procs.map(proc => proc.pid));
 	const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
 	if (unseen.length > 0) procs.push(...processInfo(unseen));
@@ -100,7 +179,7 @@ export function listLeftoverProcesses(
 			}
 		}
 	}
-	return leftoverRoots(procs, excluded, detached, realPpids);
+	return { roots: leftoverRoots(procs, excluded, detached, realPpids), sawSessionProcess };
 }
 
 /**

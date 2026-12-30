@@ -5,6 +5,7 @@ use super::*;
 #[cfg(unix)]
 use crate::sys::proc::{self, ProcInfo, ProcState};
 
+<<<<<<< HEAD
 /// The system awk passes the full value to exit. Both `&&` and `wait`
 /// must see only its low byte.
 #[cfg(target_os = "macos")]
@@ -37,12 +38,22 @@ async fn every_spawned_program_is_the_oom_killers_first_pick() {
 	assert_eq!(scores.len(), 50 * reports.len(), "{output}");
 	assert!(scores.iter().all(|score| *score == "1000"), "{output}");
 }
+||||||| 571236a1085b
+=======
+/// A `sh -c` script: a TERM trap that exits 42, the ready file `$1` written
+/// once the trap is set, then about 30 s of short sleeps before it ends by
+/// itself with status 0. A test waits for its end with no deadline: the
+/// status tells the trapped TERM (42) from no signal at all (0).
+#[cfg(unix)]
+const TRAPPED_TERM_EXITS_42: &str = "trap 'exit 42' TERM; : > \"$1\"; i=0; while [ \"$i\" -lt 600 \
+                                     ]; do sleep 0.05; i=$((i + 1)); done";
+>>>>>>> 899836acd5f0
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn pgrep_matches_name_and_pkills_signal_probe() {
 	let (_dir, command, name) = process_test_command("opg");
-	let mut child = process_test_child(&command, Duration::from_secs(30))
+	let mut child = process_test_child(&command)
 		.spawn()
 		.expect("matching process");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
@@ -71,24 +82,23 @@ async fn pkill_accepts_platform_signal_names() {
 	let signal = "WINCH";
 	let dir = tempfile::tempdir().expect("signal test directory");
 	let ready = dir.path().join("ready");
-	let script = format!("trap '' {signal}; : > \"$1\"; while :; do sleep 0.05; done");
+	// The child reads its stdin to end of file, whose write end only the test
+	// holds: it ends when the test lets it go, or with the test process,
+	// however that ends (a loop of sleeps would outlive a killed test).
+	let script = format!("trap '' {signal}; : > \"$1\"; while read -r _; do :; done");
 	let mut command = Command::new("sh");
 	command
 		.args(["-c", &script, "sh", ready.to_str().expect("utf8 ready path")])
+		.stdin(std::process::Stdio::piped())
 		.kill_on_drop(true);
 	let mut child = command.spawn().expect("signal test process");
+	let gate = child.stdin.take().expect("the child's stdin");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
-	time::timeout(Duration::from_secs(2), async {
-		while !ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("signal trap was not installed");
+	exists(&ready).await;
 
 	let (result, _) = execute_captured(format!("pkill -{signal} -p {pid}")).await;
 	let still_running = child.try_wait().expect("signal child status").is_none();
-	let _ = child.start_kill();
+	drop(gate);
 	let _ = child.wait().await;
 	assert_eq!(result.exit_code, Some(0));
 	assert!(still_running, "{signal} should be ignored by the test process");
@@ -98,8 +108,7 @@ async fn pkill_accepts_platform_signal_names() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pkill_queue_option_consumes_its_value() {
 	let (_dir, command, name) = process_test_command("opq");
-	let mut command = process_test_child(&command, Duration::from_secs(30));
-	command.kill_on_drop(true);
+	let mut command = process_test_child(&command);
 	let mut child = command.spawn().expect("queue test process");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
 	wait_for_process_name(pid, &name).await;
@@ -117,8 +126,7 @@ async fn pkill_queue_option_consumes_its_value() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pkill_interactive_prompt_honors_cancellation() {
 	let (_dir, command, name) = process_test_command("opi");
-	let mut command = process_test_child(&command, Duration::from_secs(30));
-	command.kill_on_drop(true);
+	let mut command = process_test_child(&command);
 	let mut child = command.spawn().expect("interactive target");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
 	wait_for_process_name(pid, &name).await;
@@ -127,7 +135,12 @@ async fn pkill_interactive_prompt_honors_cancellation() {
 	let abort = cancel.emplace_abort_token();
 	let execution = tokio::spawn(execute_shell(
 		ShellExecuteOptions {
-			command: format!("sleep 30 | pkill -I -x -p {pid} {name}"),
+			// The feeder outlives the runner's bound: only the cancel ends the
+			// run.
+			command: format!(
+				"sleep {} | pkill -I -x -p {pid} {name}",
+				crate::testkit::child::LIFETIME.as_secs()
+			),
 			..Default::default()
 		},
 		None,
@@ -135,9 +148,8 @@ async fn pkill_interactive_prompt_honors_cancellation() {
 	));
 	time::sleep(Duration::from_millis(100)).await;
 	abort.abort(crate::cancel::AbortReason::User);
-	let result = time::timeout(Duration::from_secs(2), execution)
+	let result = execution
 		.await
-		.expect("interactive pkill remained blocked after cancellation")
 		.expect("interactive execution task")
 		.expect("interactive shell execution");
 	let still_running = child
@@ -154,7 +166,7 @@ async fn pkill_interactive_prompt_honors_cancellation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pgrep_reads_pidfile_from_standard_input() {
 	let (_dir, command, name) = process_test_command("opf");
-	let mut child = process_test_child(&command, Duration::from_secs(30))
+	let mut child = process_test_child(&command)
 		.spawn()
 		.expect("pidfile process");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
@@ -178,7 +190,7 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	}
 
 	let (_dir, command, name) = process_test_command("opl");
-	let mut child = process_test_child(&command, Duration::from_secs(30))
+	let mut child = process_test_child(&command)
 		.spawn()
 		.expect("locked pidfile process");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
@@ -188,43 +200,37 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	let pidfile = files.path().join("service.pid");
 	let ready = files.path().join("locked");
 	let pid_arg = pid.to_string();
+	// The locker holds the lock until end of file on its stdin, whose write
+	// end only the test holds: closed after the locked `pgrep`, however long
+	// that takes, or by the kernel when the test process ends.
 	let mut locker = Command::new("python3")
 		.args([
 			"-c",
-			"import fcntl,pathlib,sys,time; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
+			"import fcntl,pathlib,sys; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
 			 f.flush(); fcntl.lockf(f,fcntl.LOCK_EX); pathlib.Path(sys.argv[3]).touch(); \
-			 time.sleep(30)",
+			 sys.stdin.buffer.read()",
 			pidfile.to_str().expect("utf8 pidfile"),
 			&pid_arg,
 			ready.to_str().expect("utf8 ready path"),
 		])
+		.stdin(std::process::Stdio::piped())
 		.spawn()
 		.expect("pidfile locker");
-	let ready_result = time::timeout(Duration::from_secs(2), async {
-		while !ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await;
-	if ready_result.is_err() {
-		let _ = locker.start_kill();
-		let _ = child.start_kill();
-		let _ = locker.wait().await;
-		let _ = child.wait().await;
-		panic!("pidfile locker did not become ready");
-	}
+	let gate = locker.stdin.take().expect("the locker's stdin");
+	exists(&ready).await;
 
 	let command =
 		format!("pgrep -L -F {} -x {name}", quote_arg(pidfile.to_str().expect("utf8 pidfile")));
 	let (locked_result, locked_output) = execute_captured(command.clone()).await;
-	let _ = locker.start_kill();
-	let _ = locker.wait().await;
+	drop(gate);
+	let locker_status = locker.wait().await.expect("the locker's exit");
 	let (unlocked_result, unlocked_output) = execute_captured(command).await;
 	let _ = child.start_kill();
 	let _ = child.wait().await;
 
-	assert_eq!(locked_result.exit_code, Some(0));
+	assert_eq!(locked_result.exit_code, Some(0), "{locked_output:?}");
 	assert_eq!(locked_output, format!("{pid}\n"));
+	assert!(locker_status.success(), "the locker ends at its stdin's end: {locker_status:?}");
 	assert_eq!(unlocked_result.exit_code, Some(3));
 	assert!(unlocked_output.contains("is not locked"), "{unlocked_output:?}");
 }
@@ -233,10 +239,10 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pkill_signals_every_matching_process() {
 	let (_dir, command, name) = process_test_command("opk");
-	let mut first = process_test_child(&command, Duration::from_secs(30))
+	let mut first = process_test_child(&command)
 		.spawn()
 		.expect("first matching process");
-	let mut second = process_test_child(&command, Duration::from_secs(30))
+	let mut second = process_test_child(&command)
 		.spawn()
 		.expect("second matching process");
 	let first_pid = i32::try_from(first.id().expect("first pid")).expect("pid fits i32");
@@ -245,26 +251,22 @@ async fn pkill_signals_every_matching_process() {
 	wait_for_process_name(second_pid, &name).await;
 
 	let (result, output) = execute_captured(format!("pkill -TERM -x {name}")).await;
-	let statuses =
-		time::timeout(Duration::from_secs(2), async { tokio::join!(first.wait(), second.wait()) })
-			.await;
-	if statuses.is_err() {
-		let _ = first.start_kill();
-		let _ = second.start_kill();
-		let _ = first.wait().await;
-		let _ = second.wait().await;
-	}
+	// Each ends only of pkill's TERM (it never ends by itself while the
+	// test runs): the wait is for that event, and the signal tells it.
+	let (first, second) = tokio::join!(first.wait(), second.wait());
 	assert_eq!(result.exit_code, Some(0));
 	assert_eq!(output, "");
-	assert!(statuses.is_ok(), "pkill did not signal every matching process");
+	for status in [first, second] {
+		let status = status.expect("matching process wait");
+		assert_eq!(status.signal(), Some(libc::SIGTERM), "pkill did not signal it: {status:?}");
+	}
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn pidwait_returns_after_the_matching_process_exits() {
 	let (_dir, command, name) = process_test_command("opw");
-	let mut command = process_test_child(&command, Duration::from_secs(30));
-	command.kill_on_drop(true);
+	let mut command = process_test_child(&command);
 	let mut child = command.spawn().expect("waited process");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
 	wait_for_process_name(pid, &name).await;
@@ -292,17 +294,13 @@ async fn pidwait_returns_after_the_matching_process_exits() {
 		.expect("pidwait execution")
 	});
 	let mut output = String::new();
-	time::timeout(Duration::from_secs(30), async {
-		while !output.contains(&waiting_for) {
-			output.push_str(
-				&rx.recv_async()
-					.await
-					.expect("pidwait output closed before it selected the child"),
-			);
-		}
-	})
-	.await
-	.expect("pidwait did not select the child");
+	while !output.contains(&waiting_for) {
+		output.push_str(
+			&rx.recv_async()
+				.await
+				.expect("pidwait output closed before it selected the child"),
+		);
+	}
 	tokio::task::yield_now().await;
 	assert!(!pidwait.is_finished(), "pidwait returned while its matching process was still running");
 	assert!(
@@ -311,10 +309,9 @@ async fn pidwait_returns_after_the_matching_process_exits() {
 	);
 
 	let _ = child.start_kill();
-	let result = time::timeout(Duration::from_secs(30), &mut pidwait)
-		.await
-		.expect("pidwait did not return after its matching process exited")
-		.expect("pidwait task");
+	// Waits as long as that takes: a pidwait that missed the exit hangs the
+	// test until the runner's timeout.
+	let result = (&mut pidwait).await.expect("pidwait task");
 	while let Ok(chunk) = rx.recv_async().await {
 		output.push_str(&chunk);
 	}
@@ -588,10 +585,9 @@ async fn top_builtin_stops_when_its_output_pipe_closes() {
 	let command = "top -d 0 | head -n 1";
 	// top observes head's closed pipe on its next write, after completing a
 	// full synchronous process snapshot. Under host load that scan takes
-	// seconds; this is only a bound against a broken pipe-close loop.
-	let execution = time::timeout(Duration::from_secs(30), execute_captured(command.to_string()))
-		.await
-		.expect("top kept sampling after its output pipe closed");
+	// seconds; a top that kept sampling hangs the test until the runner's
+	// bound.
+	let execution = execute_captured(command.to_string()).await;
 	assert_eq!(execution.0.exit_code, Some(0));
 	assert!(execution.1.contains("top - snapshot 1"), "{:?}", execution.1);
 }
@@ -655,14 +651,20 @@ async fn builtins_upstream_of_closed_pipe_are_silent_and_exit_141() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
-	let mut first = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("second sleep");
+	let mut first = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("first sleep");
+	let mut second = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("second sleep");
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
 	let (mut session, stdio) = kill_test_context().await;
@@ -680,17 +682,8 @@ async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 		assert_eq!(code, 0, "numeric multi-process kill should succeed");
 	}
 
-	let statuses =
-		time::timeout(Duration::from_secs(5), async { tokio::join!(first.wait(), second.wait()) })
-			.await;
-	if statuses.is_err() {
-		let _ = first.kill().await;
-		let _ = second.kill().await;
-		let _ = first.wait().await;
-		let _ = second.wait().await;
-		panic!("kill must signal every process operand");
-	}
-	let (first_status, second_status) = statuses.expect("checked timeout");
+	// The fixture outlives the runner; only the signal can end either wait.
+	let (first_status, second_status) = tokio::join!(first.wait(), second.wait());
 	assert_eq!(first_status.expect("first wait").signal(), Some(libc::SIGKILL));
 	assert_eq!(second_status.expect("second wait").signal(), Some(libc::SIGKILL));
 }
@@ -703,26 +696,11 @@ async fn kill_builtin_defaults_to_sigterm() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let ready = dir.path().join("ready");
 	let mut child = Command::new("sh")
-		.args([
-			"-c",
-			"trap 'exit 42' TERM; : > \"$1\"; while :; do :; done",
-			"sh",
-			ready.to_str().expect("utf8 path"),
-		])
+		.args(["-c", TRAPPED_TERM_EXITS_42, "sh", ready.to_str().expect("utf8 path")])
 		.spawn()
 		.expect("trapping child");
 	let pid = child.id().expect("child pid");
-	let ready_result = time::timeout(Duration::from_secs(5), async {
-		while !ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await;
-	if ready_result.is_err() {
-		let _ = child.kill().await;
-		let _ = child.wait().await;
-		panic!("child did not install its SIGTERM trap");
-	}
+	exists(&ready).await;
 
 	let (mut session, stdio) = kill_test_context().await;
 	let result = session
@@ -731,14 +709,10 @@ async fn kill_builtin_defaults_to_sigterm() {
 		.expect("kill command");
 	let code = exit_code(&result);
 
-	let status = time::timeout(Duration::from_secs(5), child.wait()).await;
-	if status.is_err() {
-		let _ = child.kill().await;
-		let _ = child.wait().await;
-		panic!("default kill signal did not terminate the child");
-	}
+	// It ends either by its TERM trap (42) or at its own end (0).
+	let status = child.wait().await.expect("child wait");
 	assert_eq!(code, 0, "default kill should succeed");
-	assert_eq!(status.expect("checked timeout").expect("child wait").code(), Some(42));
+	assert_eq!(status.code(), Some(42), "{status:?}");
 }
 
 /// A negative PID after `--` targets a process group per `kill(2)` instead
@@ -752,12 +726,7 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 	let plain_ready = dir.path().join("plain-ready");
 	let spawn_trapping = |ready: &std::path::Path, own_group: bool| {
 		let mut cmd = Command::new("sh");
-		cmd.args([
-			"-c",
-			"trap 'exit 42' TERM; : > \"$1\"; while :; do sleep 0.05; done",
-			"sh",
-			ready.to_str().expect("utf8 path"),
-		]);
+		cmd.args(["-c", TRAPPED_TERM_EXITS_42, "sh", ready.to_str().expect("utf8 path")]);
 		if own_group {
 			// pgid becomes this child's own pid, so `-pid` addresses the group.
 			cmd.process_group(0);
@@ -770,19 +739,8 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 	let group_pid = group_child.id().expect("group pid");
 	let plain_pid = plain_child.id().expect("plain pid");
 
-	let ready_result = time::timeout(Duration::from_secs(5), async {
-		while !group_ready.exists() || !plain_ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await;
-	if ready_result.is_err() {
-		let _ = group_child.start_kill();
-		let _ = plain_child.start_kill();
-		let _ = group_child.wait().await;
-		let _ = plain_child.wait().await;
-		panic!("children did not install their SIGTERM traps");
-	}
+	exists(&group_ready).await;
+	exists(&plain_ready).await;
 
 	let (mut session, stdio) = kill_test_context().await;
 	let result = session
@@ -791,18 +749,8 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 		.expect("kill command");
 	let code = exit_code(&result);
 
-	let statuses = time::timeout(Duration::from_secs(5), async {
-		tokio::join!(group_child.wait(), plain_child.wait())
-	})
-	.await;
-	if statuses.is_err() {
-		let _ = group_child.start_kill();
-		let _ = plain_child.start_kill();
-		let _ = group_child.wait().await;
-		let _ = plain_child.wait().await;
-		panic!("negative-PID kill must signal the process group and the plain PID");
-	}
-	let (group_status, plain_status) = statuses.expect("checked timeout");
+	// Each ends either by its TERM trap (42) or at its own end (0).
+	let (group_status, plain_status) = tokio::join!(group_child.wait(), plain_child.wait());
 	assert_eq!(code, 0, "negative-PID kill should succeed");
 	assert_eq!(group_status.expect("group wait").code(), Some(42));
 	assert_eq!(plain_status.expect("plain wait").code(), Some(42));
@@ -819,12 +767,7 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 	let named_ready = dir.path().join("named-ready");
 	let spawn_group_leader = |ready: &std::path::Path| {
 		Command::new("sh")
-			.args([
-				"-c",
-				"trap 'exit 42' TERM; : > \"$1\"; while :; do sleep 0.05; done",
-				"sh",
-				ready.to_str().expect("utf8 path"),
-			])
+			.args(["-c", TRAPPED_TERM_EXITS_42, "sh", ready.to_str().expect("utf8 path")])
 			.process_group(0)
 			.spawn()
 			.expect("group leader")
@@ -835,19 +778,8 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 	let default_pid = default_child.id().expect("default pid");
 	let named_pid = named_child.id().expect("named pid");
 
-	let ready_result = time::timeout(Duration::from_secs(5), async {
-		while !default_ready.exists() || !named_ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await;
-	if ready_result.is_err() {
-		let _ = default_child.start_kill();
-		let _ = named_child.start_kill();
-		let _ = default_child.wait().await;
-		let _ = named_child.wait().await;
-		panic!("group leaders did not install their SIGTERM traps");
-	}
+	exists(&default_ready).await;
+	exists(&named_ready).await;
 
 	let (mut session, stdio) = kill_test_context().await;
 	// Default signal (SIGTERM) after the marker.
@@ -861,18 +793,8 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 		.await
 		.expect("named kill command");
 
-	let statuses = time::timeout(Duration::from_secs(5), async {
-		tokio::join!(default_child.wait(), named_child.wait())
-	})
-	.await;
-	if statuses.is_err() {
-		let _ = default_child.start_kill();
-		let _ = named_child.start_kill();
-		let _ = default_child.wait().await;
-		let _ = named_child.wait().await;
-		panic!("marker-preceded negative PID must signal the process group");
-	}
-	let (default_status, named_status) = statuses.expect("checked timeout");
+	// Each ends either by its TERM trap (42) or at its own end (0).
+	let (default_status, named_status) = tokio::join!(default_child.wait(), named_child.wait());
 	assert_eq!(exit_code(&default_result), 0, "`kill -- -<pgid>` should succeed");
 	assert_eq!(exit_code(&named_result), 0, "`kill -s TERM -- -<pgid>` should succeed");
 	assert_eq!(default_status.expect("default wait").code(), Some(42));
@@ -919,13 +841,8 @@ async fn kill_builtin_signals_every_process_in_a_jobspec_pipeline() {
 		.await
 		.expect("background pipeline");
 	assert_eq!(exit_code(&started), 0, "starting the background pipeline");
-	time::timeout(Duration::from_secs(5), async {
-		while !first_ready.exists() || !second_ready.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("pipeline processes did not become ready");
+	exists(&first_ready).await;
+	exists(&second_ready).await;
 	let pids = [&first_pidfile, &second_pidfile].map(|pidfile| {
 		fs::read_to_string(pidfile)
 			.expect("pipeline pidfile")
@@ -933,8 +850,9 @@ async fn kill_builtin_signals_every_process_in_a_jobspec_pipeline() {
 			.parse::<i32>()
 			.expect("pipeline pid")
 	});
-	for pid in pids {
-		wait_until_stopped(&pinned_process(pid)).await;
+	let pinned = pids.map(pinned_process);
+	for process in &pinned {
+		wait_until_stopped(process).await;
 	}
 	assert_eq!(
 		session
@@ -955,8 +873,12 @@ async fn kill_builtin_signals_every_process_in_a_jobspec_pipeline() {
 		.run_test("wait %1", &stdio)
 		.await
 		.expect("reap jobspec");
-	for pid in pids {
-		assert!(proctree::Process::from_pid(pid).is_none(), "pipeline process {pid} survived");
+	// Gone: a read proves it (a failed read is no proof), or the pid now
+	// names a later process.
+	for process in &pinned {
+		let now = proc::read(process.pid).expect("the process table can be read");
+		let pid = process.pid;
+		assert!(now.is_none_or(|now| now.start != process.start), "pipeline process {pid} survived");
 	}
 }
 
@@ -994,13 +916,8 @@ async fn stopped_later_pipeline_stage_finishes_once_continued() {
 		// stage this test started.
 		assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0, "continue the stopped stage");
 	};
-	let (result, ()) = tokio::join!(
-		time::timeout(Duration::from_secs(20), session.run_test(command, &stdio)),
-		continue_stage,
-	);
-	let result = result
-		.expect("pipeline did not finish after its stopped stage continued")
-		.expect("pipeline run");
+	let (result, ()) = tokio::join!(session.run_test(command, &stdio), continue_stage);
+	let result = result.expect("pipeline run");
 	assert_eq!(exit_code(&result), 0);
 }
 
@@ -1067,7 +984,12 @@ async fn stopped_interactive_job_stops_every_pipeline_stage() {
 
 /// fg on a job whose stages were stopped and then continued from outside
 /// the shell waits for the pipeline to complete: no stop report of any
-/// selected stage is left to end the wait early.
+/// selected stage is left to end the wait early. A stage waits for the
+/// release file until its parent, this test process, is gone: a stage leads
+/// a session of its own, and one that waited for the file alone lived on
+/// after a killed test. A stage still stopped when the test is killed stays
+/// stopped: it runs nothing until continued, and the kernel continues no
+/// group of a session of its own.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn resumed_pipeline_drains_every_selected_stop_report() {
@@ -1082,8 +1004,26 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 		return;
 	}
 
+	/// Rings once a command of the run parks waiting for a job of the shell:
+	/// `fg` has taken the job and waits for it.
+	#[derive(Default)]
+	struct WaitsForJob(tokio::sync::Notify);
+	impl crate::bash::EventSink for WaitsForJob {
+		fn mask(&self) -> crate::bash::EventMask {
+			crate::bash::EventMask::of(crate::bash::EventKind::Blocked)
+		}
+
+		fn event(&self, ev: &crate::bash::Event<'_>) {
+			use crate::bash::{EventData::Blocked, WaitKey};
+			if let Blocked { key: WaitKey::Proc(_) | WaitKey::Job(_) } = ev.data {
+				self.0.notify_one();
+			}
+		}
+	}
+
 	let script = "echo $$ > \"$1\"; : > \"$2\"; if test \"$3\" -eq 1; then kill -STOP $$; fi; \
-	              while ! test -e \"$4\"; do sleep 0.01; done";
+	              while ! test -e \"$4\"; do kill -0 \"$PPID\" 2>/dev/null || exit 97; sleep 0.01; \
+	              done";
 	let (_pty_master, pty_slave) = pseudo_terminal_session();
 	for stage_count in [2_usize, 3] {
 		for stopped_subset in 1..(1_usize << stage_count) {
@@ -1116,13 +1056,9 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 				.await
 				.expect("background pipeline");
 			assert_eq!(exit_code(&started), 0, "subset {stopped_subset:#b}");
-			time::timeout(Duration::from_secs(20), async {
-				while !readyfiles.iter().all(|file| file.exists()) {
-					time::sleep(Duration::from_millis(10)).await;
-				}
-			})
-			.await
-			.expect("pipeline stages did not become ready");
+			for file in &readyfiles {
+				exists(file).await;
+			}
 			let pids: Vec<i32> = pidfiles
 				.iter()
 				.map(|file| {
@@ -1140,8 +1076,8 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 				}
 			}
 			// The stages finish only once released, which happens after
-			// every stage is running again and fg had time to start waiting:
-			// a job that ended before fg would be refused as terminated.
+			// every stage is running again and fg waits for the job: a job
+			// that ended before fg took it would be refused as terminated.
 			let resume = format!(
 				"kill -CONT {} || exit 97; fg %1",
 				pids
@@ -1150,6 +1086,8 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 					.collect::<Vec<_>>()
 					.join(" ")
 			);
+			let waits = Arc::new(WaitsForJob::default());
+			let options = RunOptions { events: Some(waits.clone()), ..RunOptions::new(resume) };
 			let release_stages = async {
 				time::timeout(Duration::from_secs(20), async {
 					while stages.iter().any(is_stopped) {
@@ -1158,13 +1096,28 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 				})
 				.await
 				.expect("stopped stages were not continued");
+				time::timeout(Duration::from_secs(20), waits.0.notified())
+					.await
+					.expect("fg never waited for the job");
+				// The park marks the start of the window, not its end: a
+				// selected stage's stop report may still arrive while fg waits,
+				// and nothing reports that every one has been drained. This
+				// time is the claim.
 				time::sleep(Duration::from_millis(200)).await;
 				fs::write(&release, "").expect("release stages");
 			};
-			let (resumed, ()) = tokio::join!(
-				time::timeout(Duration::from_secs(20), session.run_test(resume, &stdio)),
-				release_stages,
+			let run = time::timeout(
+				Duration::from_secs(20),
+				session
+					.session
+					.run_with(options, stdio.run_stdio(), CancellationToken::new()),
 			);
+			tokio::pin!(run);
+			// A fg that ends before it waits (a stale stop) needs no release.
+			let resumed = tokio::select! {
+				resumed = &mut run => resumed,
+				() = release_stages => run.await,
+			};
 			let resumed = resumed
 				.expect("resumed pipeline did not complete")
 				.expect("foreground resumed pipeline");
@@ -1202,7 +1155,10 @@ async fn wait_reports_a_stop_that_precedes_the_wait() {
 		.run_test(
 			format!(
 				"set -m; /bin/sh -c {} sh {} &",
-				quote_arg("echo $$ > \"$1\"; exec sleep 30"),
+				quote_arg(&format!(
+					"echo $$ > \"$1\"; exec sleep {}",
+					crate::testkit::child::LIFETIME.as_secs()
+				)),
 				quote_arg(pidfile.to_str().expect("utf8 pidfile")),
 			),
 			&stdio,
@@ -1218,9 +1174,11 @@ async fn wait_reports_a_stop_that_precedes_the_wait() {
 	assert_eq!(exit_code(&stopped), 0);
 	wait_until_stopped(&job).await;
 
-	let waited = time::timeout(Duration::from_secs(20), session.run_test("wait %1", &stdio))
+	// A wait that missed the stop would wait for the job's end, past the
+	// runner's bound.
+	let waited = session
+		.run_test("wait %1", &stdio)
 		.await
-		.expect("wait missed a stop that happened before it began")
 		.expect("wait for the stopped job");
 	assert_eq!(exit_code(&waited), 128 + libc::SIGSTOP);
 
@@ -1308,50 +1266,38 @@ fn is_stopped(process: &ProcInfo) -> bool {
 /// Waits until `process` is stopped.
 #[cfg(unix)]
 async fn wait_until_stopped(process: &ProcInfo) {
-	time::timeout(Duration::from_secs(20), async {
-		while !is_stopped(process) {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.unwrap_or_else(|_| panic!("process {} did not stop", process.pid));
+	while !is_stopped(process) {
+		time::sleep(Duration::from_millis(10)).await;
+	}
 }
 
 /// Waits until `pid` runs `program`, the program its `sh` execs, and pins
 /// it. Only then may a test stop it: gVisor's `execve` discards the stop
 /// signals still pending when it replaces the image (Linux keeps them, and
 /// the program stops on its way out of `execve`), so a job stopped during
-/// its exec would run on and never stop.
+/// the exec would run on, and the wait for its stop would never end.
 #[cfg(unix)]
 async fn wait_until_running(pid: i32, program: &str) -> ProcInfo {
-	time::timeout(Duration::from_secs(20), async {
-		loop {
-			if let Some(process) = proc::info(pid).filter(|process| process.name == program) {
-				return process;
-			}
-			time::sleep(Duration::from_millis(10)).await;
+	loop {
+		if let Some(process) = proc::info(pid).filter(|process| process.name == program) {
+			return process;
 		}
-	})
-	.await
-	.unwrap_or_else(|_| panic!("process {pid} did not run {program}"))
+		time::sleep(Duration::from_millis(10)).await;
+	}
 }
 
 /// The pid a test script wrote to `pidfile` (`echo $$ > pidfile`).
 #[cfg(unix)]
 async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {
-	time::timeout(Duration::from_secs(20), async {
-		loop {
-			if let Some(pid) = fs::read_to_string(pidfile)
-				.ok()
-				.and_then(|text| text.trim().parse::<i32>().ok())
-			{
-				return pid;
-			}
-			time::sleep(Duration::from_millis(10)).await;
+	loop {
+		if let Some(pid) = fs::read_to_string(pidfile)
+			.ok()
+			.and_then(|text| text.trim().parse::<i32>().ok())
+		{
+			return pid;
 		}
-	})
-	.await
-	.unwrap_or_else(|_| panic!("no pid in {}", pidfile.display()))
+		time::sleep(Duration::from_millis(10)).await;
+	}
 }
 
 /// A failed target makes `kill` return non-zero without preventing later
@@ -1359,14 +1305,20 @@ async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_continues_after_target_failure() {
-	let mut first = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("second sleep");
+	let mut first = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("first sleep");
+	let mut second = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("second sleep");
 	let mut stale = Command::new("true").spawn().expect("stale process");
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
@@ -1380,17 +1332,8 @@ async fn kill_builtin_continues_after_target_failure() {
 		.expect("kill command");
 	let code = exit_code(&result);
 
-	let statuses =
-		time::timeout(Duration::from_secs(5), async { tokio::join!(first.wait(), second.wait()) })
-			.await;
-	if statuses.is_err() {
-		let _ = first.start_kill();
-		let _ = second.start_kill();
-		let _ = first.wait().await;
-		let _ = second.wait().await;
-		panic!("kill must continue signaling after an intermediate target fails");
-	}
-	let (first_status, second_status) = statuses.expect("checked timeout");
+	// The fixture outlives the runner; only the signal can end either wait.
+	let (first_status, second_status) = tokio::join!(first.wait(), second.wait());
 	assert_ne!(code, 0, "a failed target should make kill return non-zero");
 	assert_eq!(first_status.expect("first wait").signal(), Some(libc::SIGKILL));
 	assert_eq!(second_status.expect("second wait").signal(), Some(libc::SIGKILL));
@@ -1492,6 +1435,77 @@ async fn kill_builtin_refuses_ancestors_but_not_unrelated_processes() {
 	// The same guard must leave a process outside our ancestry alone, or
 	// `kill` would be useless.
 	assert!(output.contains("child=0"), "an unrelated child must remain signallable: {output:?}");
+}
+
+/// A process of root's between the shell and the user's terminal, as `login`
+/// is in a macOS terminal window, hides neither what `kill` may signal nor
+/// what it must refuse. This test's shell runs below one, in a test process
+/// of its own.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+	not(target_os = "macos"),
+	ignore = "needs `sudo` without a password; macOS alone hides records of other users"
+)]
+async fn kill_builtin_below_root_reaches_others_but_no_ancestor() {
+	use std::process::Stdio;
+
+	use crate::testkit::child;
+	const NAME: &str =
+		"shell::tests::process_control::kill_builtin_below_root_reaches_others_but_no_ancestor";
+	async fn passes_below(root: &str, command: std::process::Command) {
+		let output = Command::from(command)
+			.arg(std::env::current_exe().expect("current test executable"))
+			.args(["--exact", NAME, "--include-ignored", "--nocapture", "--test-threads=1"])
+			.output()
+			.await
+			.expect("the run below root's process");
+		let (out, err) =
+			(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		// Not the exit status: `login` ends with 0 whatever its command did.
+		assert!(out.contains("test result: ok. 1 passed"), "below {root}:\n{out}\n{err}");
+	}
+	let Ok(above) = std::env::var(child::ABOVE_ROOT) else {
+		#[cfg(target_os = "macos")]
+		{
+			let (login, _terminal) = child::below_login();
+			passes_below("login", login).await;
+		}
+		match child::below_sudo() {
+			Ok(sudo) => passes_below("sudo", sudo).await,
+			Err(why) => eprintln!(
+				"kill_builtin_below_root_reaches_others_but_no_ancestor: skipped: below sudo: {why}"
+			),
+		}
+		return;
+	};
+	// SAFETY: getppid has no preconditions.
+	let parent = unsafe { libc::getppid() };
+	let owner = Command::new("ps")
+		.args(["-o", "uid=", "-p", &parent.to_string()])
+		.output()
+		.await
+		.expect("start ps");
+	assert_eq!(String::from_utf8_lossy(&owner.stdout).trim(), "0", "root's process is between");
+	// Not started by the shell, which signals its own jobs without the guard.
+	// It lives until this test closes its input.
+	let mut other = std::process::Command::new(test_executable("cat"))
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.spawn()
+		.expect("start cat");
+	// `CONT` harms nothing where the guard lets it through.
+	let (_, output) = execute_captured(format!(
+		"kill -CONT {}; echo other=$?; kill -CONT {above}; echo above=$?",
+		other.id()
+	))
+	.await;
+	let lived = other.try_wait().expect("the state of cat").is_none();
+	other.wait().expect("the end of cat");
+	assert!(lived, "cat ended before both signals were judged");
+	assert!(output.starts_with("other=0\n"), "a process that is no ancestor: {output:?}");
+	assert!(output.contains("refusing to signal the shell process"), "the ancestor: {output:?}");
+	assert!(output.ends_with("above=1\n"), "the ancestor: {output:?}");
 }
 
 /// `pkill` removes the shell PID from the candidate set before sending the

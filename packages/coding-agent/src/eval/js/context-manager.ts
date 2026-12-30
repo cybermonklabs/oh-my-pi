@@ -39,6 +39,7 @@ import {
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
+import { SupersededKernelReaper } from "../superseded-reclaim";
 import { touchHookDir } from "../touch-hook/stage";
 import type { CellTouchLog } from "../touch-log";
 import {
@@ -48,7 +49,7 @@ import {
 	parseEvalToolDescriptors,
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
-import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
+import { callSessionTool, describeBridgeCall, type JsStatusEvent, type ToolBridgeOptions } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -77,6 +78,10 @@ export interface VmRunState {
 	onMedia?: (path: string) => void;
 	/** Host-side collector, never serialized into the worker. */
 	touchLog?: CellTouchLog;
+	/** Receives the subagents whose results the run's bridged calls hand it. */
+	onAgentResults?: ToolBridgeOptions["onAgentResults"];
+	/** The `eval` call the run's cell runs under ({@link ToolBridgeOptions.spawnCallId}). */
+	spawnCallId?: string;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -171,6 +176,12 @@ interface JsSession {
 	pending: Map<string, PendingRun>;
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
+	/**
+	 * Callers currently holding this context: a cell from the moment it
+	 * acquires the session, and a borrower such as a subagent that can call the
+	 * context's kernel-defined tools.
+	 */
+	activeUses: number;
 }
 
 interface StartingJsSession extends SessionOwners {
@@ -179,6 +190,7 @@ interface StartingJsSession extends SessionOwners {
 }
 
 const sessions = new Map<string, JsSession>();
+const reaper = new SupersededKernelReaper<JsSession>();
 const startingSessions = new Map<string, StartingJsSession>();
 const resettingSessions = new Map<string, Promise<void>>();
 // Owners of session keys whose worker died outside reset/disposal; the next cell announces the loss.
@@ -255,19 +267,76 @@ export async function executeInVmContext(options: {
 		options.timeoutMs,
 		options.ownerId,
 	);
-	if (!options.reset && lostSessions.delete(sessionKey)) {
-		options.runState.onText?.(`${formatKernelRestartNotice("JS worker")}\n`);
+	try {
+		if (!options.reset && lostSessions.delete(sessionKey)) {
+			options.runState.onText?.(`${formatKernelRestartNotice("JS worker")}\n`);
+		}
+		reclaimSupersededJsSessions(sessionKey, options.ownerId);
+		const result = await runOnce(session, options);
+		if (session.state === "alive" && path.isAbsolute(options.filename)) {
+			updateEvalState(options.session, {
+				language: "js",
+				kernelId: session.kernelId,
+				alive: true,
+				loadedPath: options.filename,
+			});
+		}
+		return result;
+	} finally {
+		session.activeUses -= 1;
 	}
-	const result = await runOnce(session, options);
-	if (session.state === "alive" && path.isAbsolute(options.filename)) {
-		updateEvalState(options.session, {
-			language: "js",
-			kernelId: session.kernelId,
-			alive: true,
-			loadedPath: options.filename,
+}
+
+/**
+ * Reclaim this owner's older contexts after the grace, unless another owner,
+ * an acquiring cell, a borrower or an in-flight request still needs them.
+ */
+function reclaimSupersededJsSessions(sessionKey: string, ownerId: string | undefined): void {
+	// Without an explicit owner the registry records only the first caller and
+	// cannot tell two of them apart, so it reclaims nothing rather than guess.
+	if (ownerId === undefined) return;
+	for (const [key, session] of sessions) {
+		if (key === sessionKey) continue;
+		// Armed on ownership alone; the fire-time guard decides. See the Python
+		// registry's `reclaimSupersededSessions` for why a busy session is armed.
+		if (!ownedAloneBy(key, session, ownerId)) continue;
+		reaper.schedule(session, async () => {
+			if (!isJsSessionReclaimable(key, session, ownerId)) return;
+			await killSessionFor(session, new ToolError("JS context left behind by its session"), { force: false });
 		});
 	}
-	return result;
+}
+
+/** Whether `session` under `key` is still this owner's alone. */
+function ownedAloneBy(key: string, session: JsSession, ownerId: string): boolean {
+	if (sessions.get(key) !== session) return false;
+	return session.ownerIds.size === 1 && session.ownerIds.has(ownerId);
+}
+
+/** Whether this owner's superseded `session` may be shut down right now. */
+function isJsSessionReclaimable(key: string, session: JsSession, ownerId: string): boolean {
+	if (!ownedAloneBy(key, session, ownerId) || session.state !== "alive") return false;
+	if (session.activeUses > 0) return false;
+	return session.pending.size === 0;
+}
+
+/**
+ * Hold the live JavaScript context for `sessionKey` so a superseded-context
+ * reclaim leaves it alone, and return the release. Borrowers that can call its
+ * kernel-defined tools between cells — a background subagent given `tools=[…]`
+ * — hold one for as long as that is true.
+ */
+export function borrowVmContext(sessionKey: string): () => void {
+	const session = sessions.get(sessionKey);
+	if (!session) return () => {};
+	session.activeUses += 1;
+	reaper.cancel(session);
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		session.activeUses -= 1;
+	};
 }
 
 /** Describe or invoke tools defined in a retained JavaScript kernel. */
@@ -303,9 +372,10 @@ export async function invokeJsTool(
 		if (pending.settled) return;
 		pending.aborted = true;
 		pending.settled = true;
-		const error = abortReasonError(options.signal?.reason, "Tool invocation aborted");
-		for (const call of pending.toolCalls.values()) call.controller.abort(error);
-		reject(error);
+		// Keep the caller's stop/cut-off kind on delegated calls.
+		const reason = options.signal?.reason;
+		for (const call of pending.toolCalls.values()) call.controller.abort(reason);
+		reject(abortReasonError(reason, "Tool invocation aborted"));
 	};
 	if (options.signal?.aborted) onAbort();
 	else options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -347,11 +417,15 @@ export async function resetVmContext(sessionKey: string): Promise<void> {
 	lostSessions.delete(sessionKey);
 	const session = sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));
 	if (!session) return;
+	reaper.cancel(session);
 	sessions.delete(sessionKey);
 	await killSession(session, new ToolError("JS context reset"), { force: false });
 }
 
 export async function disposeAllVmContexts(): Promise<void> {
+	// A disposal never waits out a grace: the timers go, and the contexts they
+	// held are killed below like any other.
+	reaper.cancelAll();
 	const pending = [...startingSessions.values()].map(starting => starting.promise);
 	startingSessions.clear();
 	const started = await Promise.allSettled(pending);
@@ -364,6 +438,9 @@ export async function disposeAllVmContexts(): Promise<void> {
 	// After the await: a worker that died while startups settled marked its key lost.
 	lostSessions.clear();
 	await Promise.all(all.map(session => killSession(session, new ToolError("JS context disposed"), { force: false })));
+	// A reclaim that fired just before the cancel may still be terminating a
+	// worker; a dispose must not return while one is up.
+	await reaper.settle();
 }
 
 /**
@@ -374,6 +451,9 @@ export async function disposeAllVmContexts(): Promise<void> {
 export async function disposeVmContextsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
 	const keepSessionId = options?.keepSessionId;
 	const toKill: JsSession[] = [];
+	for (const session of sessions.values()) {
+		if (session.ownerIds.has(ownerId)) reaper.cancel(session);
+	}
 	for (const session of Array.from(sessions.values())) {
 		if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
 		if (session.ownerIds.size === 1) {
@@ -434,6 +514,7 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		pending: new Map(),
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
+		activeUses: 0,
 	};
 	try {
 		await initWorker(session, { cwd: process.cwd(), sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
@@ -591,18 +672,20 @@ async function runOnce(
 		const awaitingHost = pending.toolCalls.size > 0 || pending.heldResult !== undefined;
 		// Stop delegated work at once — this is what kills spawned subagents —
 		// and refuse further bridge calls so the drain below stays bounded to
-		// phases that had already started.
+		// phases that had already started. Delegated work aborts with the cell's
+		// own reason, not `abortError`: a sync subagent reads from it whether its
+		// parent's turn was stopped or cut off (the process exiting).
 		pending.aborted = true;
 		pending.unwound = Promise.withResolvers<void>();
 		// The worker already finished the run; only its host calls were left.
 		if (pending.heldResult) pending.unwound.resolve();
-		for (const call of pending.toolCalls.values()) call.controller.abort(abortError);
+		for (const call of pending.toolCalls.values()) call.controller.abort(reason);
 		// A critical host phase ignores its abort once started (isolation
 		// worktree setup, merge/cherry-pick). Settling the cell now would
 		// return it on top of a git operation still in progress, so wait
 		// for it first.
 		const drained = pending.deferDepth > 0 ? pending.deferDrained?.promise : undefined;
-		const stop = { error: abortError, during, awaitingHost };
+		const stop = { error: abortError, reason, during, awaitingHost };
 		if (drained) {
 			void drained.then(() => stopAbortedRun(session, pending, stop));
 			return;
@@ -656,6 +739,11 @@ async function acquireSession(
 		existing.packageRoot = snapshot.packageRoot;
 		existing.packageEnvironment = snapshot.packageEnvironment;
 		attachSessionOwner(existing, snapshot.sessionId, ownerId);
+		// Reacquired inside its grace: keep the context and its globals.
+		reaper.cancel(existing);
+		// Held before returning, so no reclaim can run between this lookup and
+		// the caller taking its hold. The caller releases it.
+		existing.activeUses += 1;
 		markJsSessionAlive(existing, toolSession, snapshot.packageEnvironment);
 		return existing;
 	}
@@ -663,6 +751,7 @@ async function acquireSession(
 	if (starting) {
 		attachSessionOwner(starting, snapshot.sessionId, ownerId);
 		const session = await starting.promise;
+		session.activeUses += 1;
 		markJsSessionAlive(session, toolSession, snapshot.packageEnvironment);
 		return session;
 	}
@@ -686,6 +775,10 @@ async function acquireSession(
 			pending: new Map(),
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
+			// Born held for the caller that started it, which releases it when
+			// its cell ends; publishing to `sessions` precedes that hold by a
+			// tick otherwise.
+			activeUses: 1,
 		};
 		// Init headroom is the fixed infrastructure floor; the caller's per-cell timeout
 		// dominates when larger so users can grant more by raising `timeout` on a cell.
@@ -876,6 +969,8 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			onFileChange: pending.runState.onFileChange,
 			onMedia: pending.runState.onMedia,
 			touchLog: pending.runState.touchLog,
+			onAgentResults: pending.runState.onAgentResults,
+			spawnCallId: pending.runState.spawnCallId,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });
@@ -947,7 +1042,7 @@ function describeRunningCalls(pending: PendingRun): string | undefined {
 async function stopAbortedRun(
 	session: JsSession,
 	pending: PendingRun,
-	stop: { error: Error; during: string | undefined; awaitingHost: boolean },
+	stop: { error: Error; reason: unknown; during: string | undefined; awaitingHost: boolean },
 ): Promise<void> {
 	if (pending.settled || session.state === "dead") return;
 	const { error, during } = stop;
@@ -968,10 +1063,20 @@ async function stopAbortedRun(
 			return;
 		}
 	}
-	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true });
+	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true, abortReason: stop.reason });
 }
 
-async function killSessionFor(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
+interface KillSessionOptions {
+	force: boolean;
+	/**
+	 * What the runs' bridged host calls abort with; `error` without one. A cell's abort
+	 * passes its signal's own reason, so a sync subagent of another run on the same
+	 * runtime stops or is cut off as the cell's turn was.
+	 */
+	abortReason?: unknown;
+}
+
+async function killSessionFor(session: JsSession, error: Error, options: KillSessionOptions): Promise<void> {
 	if (sessions.get(session.sessionKey) === session) {
 		sessions.delete(session.sessionKey);
 		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
@@ -979,7 +1084,7 @@ async function killSessionFor(session: JsSession, error: Error, options: { force
 	await killSession(session, error, options);
 }
 
-async function killSession(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
+async function killSession(session: JsSession, error: Error, options: KillSessionOptions): Promise<void> {
 	if (session.state === "dead") return;
 	session.state = "dead";
 	for (const toolSession of session.stateSessions) {
@@ -994,7 +1099,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
 	for (const pending of session.pending.values()) {
-		for (const call of pending.toolCalls.values()) call.controller.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(options.abortReason ?? error);
 	}
 	// Settle the runs only once the runtime is gone and everything it sent before has been handled:
 	// a cell's last output (often the only clue why it was killed) belongs to the cancelled run, and
@@ -1062,6 +1167,13 @@ function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+	// The Worker runs in this process, so what its cells start keeps this process's OOM adjustment and nice
+	// value. Its thread does not get the nice value of tool processes: Linux keeps a nice value per thread, and a thread starts with its
+	// creator's, so the niced thread passes its own to the shared pools it grows. With Bun 1.4.5, a Worker that set its
+	// thread to 19 and spawned one process left 7 threads of JSC's `HeapHelper` pool at 19 after it ended; the
+	// main thread's garbage collection uses that pool too. Setting each child after its spawn would need a
+	// wrapper around every spawn function of the Worker's realm, could not reach the synchronous ones, and would
+	// serve only this path, taken when this process cannot spawn its own binary.
 	return workerFactories.spawnWorker();
 }
 

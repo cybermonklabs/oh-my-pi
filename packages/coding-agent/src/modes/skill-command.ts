@@ -5,7 +5,7 @@ import { richTextToPlainCopy } from "../atoms/format";
 import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DroppedPrompt, InputOrigin } from "../session/agent-session-types";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -55,6 +55,8 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** Where the command came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -142,7 +144,8 @@ export async function buildSkillCommandPrompt(
 /**
  * Send a CLI prompt (positional or `-p`): a registered `/skill:<name>` in the positional text, which starts at
  * `commandStart`, runs that skill with the stdin/`@file` text before it as context. Only positional text selects a
- * skill; anything else is sent as a plain prompt.
+ * skill; anything else is sent as a plain prompt. With `throwOnDrop`, either one the session drops rejects with
+ * `PromptDroppedError`.
  */
 export async function submitCliPrompt(
 	ctx: Pick<SkillCommandHost, "skillCommands"> & {
@@ -151,9 +154,17 @@ export async function submitCliPrompt(
 	text: string,
 	options: {
 		images?: ImageContent[];
+<<<<<<< HEAD
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+||||||| 571236a1085b
+	options: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; commandStart?: number } = {},
+=======
+		streamingBehavior?: "steer" | "followUp";
+		commandStart?: number;
+		throwOnDrop?: boolean;
+>>>>>>> 899836acd5f0
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
@@ -164,8 +175,13 @@ export async function submitCliPrompt(
 		options.images,
 		text.slice(0, commandStart),
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	if (built) {
+		await ctx.session.promptCustomMessage(built.message, {
+			...built.options,
+			origin: "outside",
+			throwOnDrop: options.throwOnDrop,
+		});
+	} else await ctx.session.prompt(text, { ...promptOptions, origin: "outside" });
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */
@@ -191,8 +207,8 @@ export async function invokeSkillCommandFromText(
 			return false;
 		}
 		const promptOptions = options?.queueOnly
-			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued, origin: options.origin }
+			: { ...built.options, followUps: options?.followUps, origin: options?.origin };
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

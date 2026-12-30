@@ -37,8 +37,17 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+<<<<<<< HEAD
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+||||||| 571236a1085b
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { mockFetch } from "../helpers/fetch-mock";
+=======
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { mockFetch } from "../helpers/fetch-mock";
+import { onlySpillId } from "../helpers/spill";
+>>>>>>> 899836acd5f0
 
 const tmpDirs: string[] = [];
 
@@ -1595,8 +1604,23 @@ describe("spotlight shaping of any tool", () => {
 
 		const again = await agentCall(fakeTool("board", NEXT_BOARD), run, "t2");
 
+		const id = onlySpillId(resultText(again));
 		expect(resultText(again)).toBe(
+<<<<<<< HEAD
 			["board: 10 open, 2 done", "↺ :2-11", "- [done] add the edit gate setting", "[cut: local://0.log]"].join("\n"),
+||||||| 571236a1085b
+			[
+				"board: 10 open, 2 done",
+				"… [10 lines as shown before: read local://0.log:2-11]",
+				"- [done] add the edit gate setting",
+			].join("\n"),
+=======
+			[
+				"board: 10 open, 2 done",
+				`… [10 lines as shown before: read local://${id}.log:2-11]`,
+				"- [done] add the edit gate setting",
+			].join("\n"),
+>>>>>>> 899836acd5f0
 		);
 		const entry = entries(run.manager, SPOTLIGHT_ENTRY.shape)[1];
 		expect(entry).toMatchObject({ toolCallId: "t2", steps: ["seen"], stats: { short: 1, seenLines: 10 } });

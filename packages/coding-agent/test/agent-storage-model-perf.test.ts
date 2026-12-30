@@ -6,7 +6,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentStorageApi, ModelPerfSample } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
@@ -42,6 +42,8 @@ function isolatedProfile() {
 			PI_PROFILE: "",
 			PI_CODING_AGENT_DIR: agentDir,
 			PI_CONFIG_DIR: ".omp",
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 		},
 	};
 }
@@ -255,6 +257,8 @@ describe("AgentStorage model perf aggregates", () => {
 			...Bun.env,
 			HOME: harnessDir().path(),
 			USERPROFILE: harnessDir().path(),
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 		});
 		// A referenced batch timer would hold the process open for the whole window.
 		expect(Date.now() - startedAt).toBeLessThan(MODEL_PERF_FLUSH_DELAY_MS / 2);

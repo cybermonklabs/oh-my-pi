@@ -5,21 +5,14 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-const COOLDOWN_MS = 5 * 60 * 1000; // matches UNKNOWN reason cooldown in noteRetryFallbackCooldown
+const COOLDOWN_MS = 5 * 60 * 1000;
 const h = useSessionHarness({ anthropic: "k", openai: "k", google: "k" });
 afterEach(() => vi.restoreAllMocks());
 
-/**
- * Zombie retry loop repro: when every model in a fallback chain hits a persistent
- * transport error, `maybeRestoreRetryFallbackPrimary` used to revert to the primary
- * as soon as its cooldown expired mid-saga, repeating forever.
- */
-it("does not revert to the primary model while an automatic retry saga is in flight", async () => {
+it("goes back to the primary model once its cooldown ends during an automatic retry saga, and still ends the saga", async () => {
 	const fallbacks = [getBundledModel("openai", "gpt-4o-mini")!, getBundledModel("google", "gemini-2.0-flash")!];
 	const requestedModels: string[] = [];
 	const mock = createMockModel();
-	// Instant backoff sleeps that still advance the monotonic clock, plus a wall clock pushed past
-	// the primary's cooldown on every request so each hop sees the primary un-suppressed again.
 	const realDateNow = Date.now.bind(Date);
 	let wallClockOffset = 0;
 	vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + wallClockOffset);
@@ -49,6 +42,15 @@ it("does not revert to the primary model while an automatic retry saga is in fli
 	await session.waitForIdle();
 	await promptPromise;
 
-	expect(requestedModels.filter(m => m === "anthropic/claude-sonnet-4-5")).toHaveLength(1);
-	expect(retryEnds.find(e => e.success === false)?.finalError).toContain("Unable to connect");
+	const primary = "anthropic/claude-sonnet-4-5";
+	expect(requestedModels[0]).toBe(primary);
+	for (const model of fallbacks) {
+		const fallback = `${model.provider}/${model.id}`;
+		expect(requestedModels.filter(requested => requested === fallback)).toHaveLength(1);
+		expect(requestedModels[requestedModels.indexOf(fallback) + 1]).toBe(primary);
+	}
+	expect(requestedModels.length).toBeLessThanOrEqual(40);
+	const terminalEnd = retryEnds.find(event => event.success === false);
+	expect(terminalEnd).toBeDefined();
+	expect(terminalEnd?.finalError).toContain("Unable to connect");
 });

@@ -19,16 +19,16 @@ On Anthropic, the system cache breakpoint lands on the last block before the fir
 
 ## Inputs and precedence
 
-| Input                                   | Source                 | Effect                                                                                                                             |
-| --------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Input                                   | Source                 | Effect                                                                                                                           |
+| --------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `--system-prompt-template <path>`       | CLI                    | Strictly reads `<path>` as template source and replaces the bundled default instruction block. Highest custom-prompt precedence. |
-| `--system-prompt <text-or-file>`        | CLI                    | Existing plain-text custom route. Highest custom-prompt precedence. Mutually exclusive with the template flag.                     |
+| `--system-prompt <text-or-file>`        | CLI                    | Existing plain-text custom route. Highest custom-prompt precedence. Mutually exclusive with the template flag.                   |
 | `SYSTEM_TEMPLATE.md`                    | Discovered config file | Raw template source. Used only when no explicit override and no discovered `SYSTEM.md` is supplied.                              |
-| `SYSTEM.md`                             | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied.                                                 |
-| `--append-system-prompt <text-or-file>` | CLI                    | Adds plain text to the rendered prompt. Highest append precedence.                                                                 |
-| `APPEND_SYSTEM.md`                      | Discovered config file | Existing plain-text append route; used when the append flag is absent.                                                             |
-| `model-instructions/*.md`               | Discovered config dir  | Per-model plain text placed at a named section of the prompt. See [Per-model instructions](#per-model-instructions).               |
-| `systemPromptTemplates`                 | `config.yml` setting   | Per-model template file. Used only when no custom prompt above applies. See [Per-model templates](#per-model-templates). |
+| `SYSTEM.md` | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied. |
+| `--append-system-prompt <text-or-file>` | CLI | Adds plain text to the rendered prompt. Highest append precedence. |
+| `APPEND_SYSTEM.md` | Discovered config file | Existing plain-text append route; used when the append flag is absent. |
+| `model-instructions/*.md` | Discovered config dir | Per-model plain text placed at a named section of the prompt. See [Per-model instructions](#per-model-instructions). |
+| `systemPromptTemplates` | `config.yml` setting | Per-model template file. Used only when no custom prompt above applies. See [Per-model templates](#per-model-templates). |
 
 **CLI precedence:** An explicit `--system-prompt` or `--system-prompt-template` flag wins over discovered `SYSTEM_TEMPLATE.md` and `SYSTEM.md`; an explicit `--append-system-prompt` wins over discovered `APPEND_SYSTEM.md`. The two custom-prompt flags are mutually exclusive, and supplying both fails clearly. An explicitly supplied empty `--system-prompt` literal still counts as explicit and suppresses custom-prompt discovery.
 
@@ -91,10 +91,10 @@ generated block — the append text is emitted unchanged, without a heading.
 Which automatic inputs reach each kind of session. An input applies only when it exists or is enabled, and Personality means the default template's personality block. Advisors build a dedicated prompt that also carries memory instructions and the shared and per-advisor instructions; `@path` imports in `WATCHDOG.md` are expanded.
 
 | Session type     | `AGENTS.md`   | `CLAUDE.md` | `APPEND_SYSTEM.md` / `--append-system-prompt` | MCP tools | MCP server instructions | `WATCHDOG.md` | Personality |
-| ---------------- | ------------- | ------------------------- | --------------------------------------------- | --------- | ----------------------- | ------------- | ----------- |
-| Main session     | Discovered    | Discovered                | Yes                                           | Yes       | Yes                     | No            | Configured  |
-| Task subagent    | Not inherited | Inherited                 | No                                            | Inherited | Inherited               | No            | `none`      |
-| Advisor/watchdog | Inherited     | Inherited                 | No                                            | No        | No                      | Yes           | None        |
+| ---------------- | ------------- | ----------- | --------------------------------------------- | --------- | ----------------------- | ------------- | ----------- |
+| Main session     | Discovered    | Discovered  | Yes                                           | Yes       | Yes                     | No            | Configured  |
+| Task subagent    | Not inherited | Inherited   | No                                            | Inherited | Inherited               | No            | `none`      |
+| Advisor/watchdog | Inherited     | Inherited   | No                                            | No        | No                      | Yes           | None        |
 
 1. Task subagents drop every context file whose basename is `agents.md` (case-insensitive), whether inherited from the parent or discovered for an additional workspace root, including the user-level `~/.omp/agent/AGENTS.md`. Text pulled in through `@` imports is not filtered.
 2. Context discovery selects one user file and one project file per directory depth, and higher-priority providers win. Other tools' home-directory files are never read. A standalone `CLAUDE.md` is supported.
@@ -106,6 +106,10 @@ Which automatic inputs reach each kind of session. An input applies only when it
 
 Generated blocks that are outside block 0 remain normal: the `<project-context>` footer (including generated context, active nested-repository context, and append material), computer safety, and provider tool schemas are retained. Data-driven sections that normally live inside the bundled template are not appended by magic. `skills`, `rules`, `alwaysApplyRules`, `toolInventory`, `internalUrls` (one rendered line per internal URL scheme available in the session), `internalUrlReference` (the sub-path, query and limit grammar those lines leave out, one line per scheme; the bundled template inlines it only when `read` is absent, since `read help://read/urls` serves it on demand), `mountedCommands`, `toolCommandDocs`, and `hasDynamicToolCommands` are available to the template, but each is emitted only if the template references it. In particular, omitting `{{toolInventory}}` or `{{toolCommandDocs}}` omits that in-block catalog. The bundled template's `# Tool Commands` section is gated on `{% if mountedCommands %}`: it says each listed tool is also a command in `{{toolRefs.bash}}` with `--help` usage derived from its schema, then inserts `{{toolCommandDocs}}` for the catalog and inlined usage. A mounted tool's `{{toolRefs.<tool>}}` is its bare name, which is also the command to run; `hasDynamicToolCommands` is true when any mounted command carries a dynamic summary. A mount notice renders `tool-command-mount-notice.md`, and mounted MCP guidance renders `mcp-tool-command-guidance.md`. Mount-notice dedupe follows the rendered output: the rebuild claims the catalog names only when its rendered block 0 actually contains the `toolCommandDocs` text, so a template that references `{{toolCommandDocs}}` keeps dedupe while one that omits the section stays honest. The plain custom prompt route (`SYSTEM.md` / `--system-prompt`) never claims it.
 
+A prompt the session did not render itself follows the same rule from what it carries. A rebuild whose bytes the branch stores as a `system-prompt` record (the session's own, or the parent's in a `/tan` clone's copied transcript) lists exactly the tools, mounted tool commands and skills that record names, so a clone sending its parent's prompt announces no command that prompt lists and announces a skill it has that the prompt does not. Without such a record, a fixed SDK `systemPrompt`, or a function's result that drops the default prompt's block 0 (a revived subagent's stored prompt rendered before a command or skill change), claims the commands the caller hands over as mounted (`mountedToolNames`) when it contains the `# Tool Commands` section, and none otherwise.
+
+For a `systemPrompt` callback using a custom template that renders `{{toolCommandDocs}}` without a `# Tool Commands` section, catalog credit requires an unchanged copy of the rendered block 0; edits elsewhere in that block can therefore cause a redundant command notice.
+
 The generated project/footer route already renders `contextFiles` and `appendPrompt` once. A template SHOULD NOT render those fields in block 0 unless it intentionally wants duplicate copies.
 
 `/context` shows each context file and skill in its own category when a `{% for %}` iteration renders it on lines of its own. A template that lists skills inline keeps them in System Prompt. Instruction files come from the project block, so the template does not affect their attribution.
@@ -113,11 +117,11 @@ The generated project/footer route already renders `contextFiles` and `appendPro
 Use effective session settings and live tool data rather than copying today's rendered prose. `subagent` is true when rendering a task subagent's prompt; the bundled templates use it to replace verification duties with a hand-off to the main agent. `eagerTasks` and `eagerTasksAlways` reflect task settings captured when the session starts, while `toolCommandDocs`, `toolInventory`, and `toolRefs` reflect mounted tool commands and tool state whenever the prompt rebuilds. `toolCommandDocs` also reflects the `tools.commandDocs` / `tools.commandInline` settings used for that rebuild.
 
 The language uses a Jinja-style subset plus three extensions: loop separators, nullish coalescing, and slots. `{{ expr }}` outputs an expression; `{% if %}` / `{% elif %}` / `{% else %}` / `{% endif %}`, `{% for %}` / `{% else %}` / `{% endfor %}`, `{% set %}`, `{% raw %}`, and `{# comments #}` are available. Expressions support literals; property and index access; `not`, `and`, `or`; comparisons; `in`; `+`, `-`, and `~`; conditional expressions; and defined tests. Filters are `join`, `length`, `default`, `tojson`, `plural`, `wrap`, `trim`, `yield_schema`, `format`, and `indent(width)`.
- 
+
 - `{% for x in xs if predicate sep ", " %}{{ x }}{% else %}none{% endfor %}` inserts the string separator between filtered iterations, never before the first or after the last. The filter is optional, as is `sep`; the separator expression is evaluated in the enclosing scope once when needed and must yield a string. Tag-only boundary lines around a separator loop body are layout: multiline and inline bodies render alike. Use `sep "\n\n"` for exactly one blank line between iterations. The `else` branch still runs when no items pass the filter.
 - `{{ value ?? "fallback" }}` uses the fallback only for null or undefined, evaluates it lazily, and keeps values such as `false`, `0`, and `""`. `??` associates right-to-left, with precedence below `or` and above inline `if … else`. By contrast, `value | default("fallback")` also substitutes for falsey values.
 - `{% slot name %}` declares an empty named block without an end tag. It behaves like `{% block name %}{% endblock %}` for append, prepend, replacement, metadata, and typing.
- 
+
 Values inserted into a template are data, not a second template pass: template-looking text inside `toolCommandDocs`, context files, tool descriptions, or other values is not recursively rendered.
 
 Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI re-reads template files on every prompt rebuild; run `/reload` after editing one. Programmatic raw source (`systemPromptTemplate`) is already in memory: rebuilds re-render it with current live data and settings.
@@ -205,16 +209,16 @@ Old block syntax is rejected with an error that names the new syntax. Plain `{{v
 
 From a source checkout, run `bun scripts/migrate-prompt.ts path/to/SYSTEM_TEMPLATE.md` to preview conversion, or `bun scripts/migrate-prompt.ts --write path/to/SYSTEM_TEMPLATE.md` to update the file in place. The converter reports unsupported constructs instead of guessing.
 
-| Old | New |
-| --- | --- |
-| `{{#if a}}…{{else}}…{{/if}}` | `{% if a %}…{% else %}…{% endif %}` |
-| `{{#unless a}}…{{/unless}}` | `{% if not a %}…{% endif %}` |
-| `{{#each xs}}{{name}}{{/each}}` | `{% for x in xs %}{{ x.name }}{% endfor %}` |
-| `{{#has tools "lsp"}}…{{/has}}` | `{% if "lsp" in tools %}…{% endif %}` |
-| `{{#ifAny a b}}…{{/ifAny}}` | `{% if a or b %}…{% endif %}` |
-| `{{#when a "==" b}}…{{/when}}` | `{% if a == b %}…{% endif %}` |
-| `{{#list xs}}{{this}}{{/list}}`, `{{join xs ", "}}` | `{{ xs \| join(", ") }}` |
-| `{{{raw}}}` | `{{ raw }}` |
+| Old                                                 | New                                         |
+| --------------------------------------------------- | ------------------------------------------- |
+| `{{#if a}}…{{else}}…{{/if}}`                        | `{% if a %}…{% else %}…{% endif %}`         |
+| `{{#unless a}}…{{/unless}}`                         | `{% if not a %}…{% endif %}`                |
+| `{{#each xs}}{{name}}{{/each}}`                     | `{% for x in xs %}{{ x.name }}{% endfor %}` |
+| `{{#has tools "lsp"}}…{{/has}}`                     | `{% if "lsp" in tools %}…{% endif %}`       |
+| `{{#ifAny a b}}…{{/ifAny}}`                         | `{% if a or b %}…{% endif %}`               |
+| `{{#when a "==" b}}…{{/when}}`                      | `{% if a == b %}…{% endif %}`               |
+| `{{#list xs}}{{this}}{{/list}}`, `{{join xs ", "}}` | `{{ xs \| join(", ") }}`                    |
+| `{{{raw}}}`                                         | `{{ raw }}`                                 |
 
 ### Per-model templates
 
@@ -222,8 +226,8 @@ From a source checkout, run `bun scripts/migrate-prompt.ts path/to/SYSTEM_TEMPLA
 
 ```yaml
 systemPromptTemplates:
-  "openrouter/qwen": ~/.omp/agent/prompts/qwen-openrouter.md
-  "qwen": ~/.omp/agent/prompts/qwen.md
+   "openrouter/qwen": ~/.omp/agent/prompts/qwen-openrouter.md
+   "qwen": ~/.omp/agent/prompts/qwen.md
 ```
 
 #### Start from the bundled template
@@ -344,19 +348,19 @@ The CLI flags and files do **not** set `systemPrompt`: they select the plain/tem
 
 ## Quick reference
 
-| Goal                                                                       | Use                                                                                                                    |
-| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Add instructions while keeping the complete default prompt                 | `APPEND_SYSTEM.md` or `--append-system-prompt`                                                                         |
-| Add instructions for specific models at a chosen section                   | `model-instructions/*.md` files                                                                                        |
-| Replace the default instruction block with plain text                      | `SYSTEM.md` or `--system-prompt`                                                                                       |
-| Replace the default instruction block with a template                      | `SYSTEM_TEMPLATE.md` or `--system-prompt-template <path>`                                                              |
-| Replace the default instruction block for specific models                  | `systemPromptTemplates` setting, starting from a copy of [`system-prompt.md`](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) |
-| Supply raw template source through the programmatic API                    | `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })`                      |
-| Replace every provider-facing system block                                 | `CreateAgentSessionOptions.systemPrompt`                                                                               |
-| Customize automatic session titles                                         | `TITLE_SYSTEM.md`                                                                                                      |
-| Replace the personality block while keeping the rest of the default prompt | `PERSONALITY.md`                                                                                                       |
-| Use `{{cwd}}` or other internal variables in a plain user file             | Not supported; plain user content is inserted verbatim                                                                 |
-| Include live settings, tool inventory, or mounted tool command docs in a template          | Reference the corresponding fields, such as `{{eagerTasks}}`, `{{toolInventory}}`, and `{{toolCommandDocs}}`       |
-| Inherit selected default-template sections automatically                   | Not supported; a template must reference the data it needs                                                             |
-| Per-directory override                                                     | A supported project config base; native `.omp` and `.agent` / `.agents` custom prompts also support ancestor discovery |
-| Global override                                                            | The active native agent directory, or another supported user config base                                               |
+| Goal | Use |
+| --- | --- |
+| Add instructions while keeping the complete default prompt | `APPEND_SYSTEM.md` or `--append-system-prompt` |
+| Add instructions for specific models at a chosen section | `model-instructions/*.md` files |
+| Replace the default instruction block with plain text | `SYSTEM.md` or `--system-prompt` |
+| Replace the default instruction block with a template | `SYSTEM_TEMPLATE.md` or `--system-prompt-template <path>` |
+| Replace the default instruction block for specific models | `systemPromptTemplates` setting, starting from a copy of [`system-prompt.md`](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) |
+| Supply raw template source through the programmatic API | `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })` |
+| Replace every provider-facing system block | `CreateAgentSessionOptions.systemPrompt` |
+| Customize automatic session titles | `TITLE_SYSTEM.md` |
+| Replace the personality block while keeping the rest of the default prompt | `PERSONALITY.md` |
+| Use `{{cwd}}` or other internal variables in a plain user file | Not supported; plain user content is inserted verbatim |
+| Include live settings, tool inventory, or mounted tool command docs in a template | Reference the corresponding fields, such as `{{eagerTasks}}`, `{{toolInventory}}`, and `{{toolCommandDocs}}` |
+| Inherit selected default-template sections automatically | Not supported; a template must reference the data it needs |
+| Per-directory override | A supported project config base; native `.omp` and `.agent` / `.agents` custom prompts also support ancestor discovery |
+| Global override | The active native agent directory, or another supported user config base |

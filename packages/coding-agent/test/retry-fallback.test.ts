@@ -216,6 +216,15 @@ describe("retry fallback selector resolution", () => {
 		expect(expanded.web).toBeUndefined();
 	});
 
+	it("inherits the default chain for a role named __proto__ as an own chain", () => {
+		// If this regresses, a model role named `__proto__` gets no fallback chain, or the expanded chains take the
+		// default chain as their prototype.
+		const defaultChain = ["openai/gpt-4o-mini"];
+		const expanded = expandDefaultRetryFallbackChains({ default: defaultChain }, ["__proto__"]);
+		expect(Object.getOwnPropertyDescriptor(expanded, "__proto__")?.value).toBe(defaultChain);
+		expect(Object.getPrototypeOf(expanded)).toBe(Object.prototype);
+	});
+
 	const gemini = getBundledModel("google", "gemini-3.5-flash");
 	const base = "google/gemini-3.5-flash";
 	const low = `${base}:low`;
@@ -407,5 +416,27 @@ describe("retry fallback kind-role validation", () => {
 		);
 		expect(warnings).toEqual([]);
 		expect(fullCatalogReads).toBe(1);
+	});
+
+	it("accepts a retired selector key when every migration step resolves", () => {
+		expect(warningsFor({ "retired-provider/retired-model": ["openai/gpt-4o-mini"] })).toEqual([]);
+	});
+
+	it("warns about a present-provider key with valid targets because it is not a migration", () => {
+		expect(warningsFor({ "openai/gpt-4o-mini-typo": ["openai/gpt-4o-mini"] })).toContain(
+			"retry.fallbackChains key references unknown model: openai/gpt-4o-mini-typo",
+		);
+	});
+
+	it("warns when a retired selector key has no target or an unresolved target", () => {
+		const warnings = warningsFor({
+			"retired-provider/empty": [],
+			"retired-provider/mixed": ["openai/gpt-4o-mini", "openai/missing-model"],
+		});
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: retired-provider/empty");
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: retired-provider/mixed");
+		expect(warnings).toContain(
+			"Fallback chain for model 'retired-provider/mixed' references unknown model: openai/missing-model",
+		);
 	});
 });

@@ -15,6 +15,7 @@ import {
 	openSqliteDatabaseSync,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
+import { nextSlice, runToCompletion, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
 import type { Api, Model } from "./types";
@@ -47,8 +48,9 @@ const HEADER_RESTORE_VERSION = 1;
  * Explicit compatibility gate for materialized rows. Bump whenever buildModel
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
+ * Every writer and the composed startup catalog share this stamp.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+const MODEL_MATERIALIZATION_VERSION = 3;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
 const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;
@@ -166,55 +168,10 @@ export function getModelCacheWriteStats(): ModelCacheWriteStats {
 	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders] };
 }
 
-/** Main-thread time one event-loop turn may spend in sliced model-refresh work. */
-const REFRESH_SLICE_BUDGET_MS = 8;
-/**
- * When the current turn's budget opened; undefined until a sliced loop checks
- * it. It belongs to the turn, not to one loop: sequential loops of one refresh
- * and refreshes resuming together in one turn (providers awaiting one shared
- * catalog fetch) all spend it, along with the synchronous work between them.
- */
-let sliceWindowStart: number | undefined;
-
-function closeSliceWindow(): void {
-	sliceWindowStart = undefined;
-}
-
-/** Whether the current turn's budget is spent; the first check of a turn opens it. */
-function sliceSpent(): boolean {
-	const now = performance.now();
-	if (sliceWindowStart === undefined) {
-		sliceWindowStart = now;
-		// An immediate runs only once the event loop turns: the next turn opens a fresh budget.
-		setImmediate(closeSliceWindow);
-		return false;
-	}
-	return now - sliceWindowStart >= REFRESH_SLICE_BUDGET_MS;
-}
-
-/**
- * Yields the spent turn through the immediate queue. Not a timer: `Bun.sleep(0)` sits in the timer
- * heap, which fake timers freeze, and a refresh parked there would never resume under a caller that
- * only advances time at its own deadlines.
- */
-async function yieldSlice(): Promise<void> {
-	const spentWindow = sliceWindowStart;
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	await promise;
-	// The immediate normally closed it already (and another resumed loop may
-	// have opened the new turn's window); never resume into the spent one.
-	if (sliceWindowStart === spentWindow) sliceWindowStart = undefined;
-}
-
-/**
- * Visits `items` in order, yielding to the event loop (one immediate)
- * whenever the ~8 ms main-thread budget of the current turn is spent. The
- * budget is shared by every model-refresh loop running in that turn.
- */
+/** Visits models in order using the shared main-thread slice budget. */
 export async function forEachInSlices<T>(items: readonly T[], visit: (item: T, index: number) => void): Promise<void> {
 	for (let index = 0; index < items.length; index++) {
-		if (sliceSpent()) await yieldSlice();
+		while (sliceExpired()) await nextSlice();
 		visit(items[index], index);
 	}
 }
@@ -336,7 +293,11 @@ function withFreshness<TApi extends Api>(
 	return fresh === entry.fresh ? entry : { ...entry, fresh };
 }
 
+/** Own-connection writes do not advance SQLite's data_version. */
+let readRowGeneration = 0;
+
 function invalidateReadPath(resolvedPath: string): void {
+	readRowGeneration++;
 	for (const key of readRowCache.keys()) {
 		if (key.startsWith(`${resolvedPath} `)) readRowCache.delete(key);
 	}
@@ -454,6 +415,31 @@ export function retainModelCacheConnection(dbPath: string | undefined): Disposab
 	};
 }
 
+/** A provider row's read/merge/write turn, taken when that refresh's fetches finish. */
+export interface ModelCacheRowTurn extends Disposable {
+	readonly ready: Promise<void>;
+}
+
+const lastTurnByRow = new Map<string, Promise<void>>();
+
+/**
+ * Taking a turn when fetches finish preserves their completion order across
+ * sliced reads and merges, not only the final write. Await ready before reading
+ * the predecessor's row; dispose after writing or on error so successors cannot
+ * remain blocked. An early disposal stays chained behind earlier turns.
+ */
+export function takeModelCacheRowTurn(providerId: string, dbPath?: string): ModelCacheRowTurn {
+	const key = readCacheKey(path.resolve(resolveCacheDb(dbPath).resolvedPath), providerId);
+	const earlier = lastTurnByRow.get(key) ?? Promise.resolve();
+	const { promise: released, resolve: release } = Promise.withResolvers<void>();
+	const tail = earlier.then(() => released);
+	lastTurnByRow.set(key, tail);
+	void tail.then(() => {
+		if (lastTurnByRow.get(key) === tail) lastTurnByRow.delete(key);
+	});
+	return { ready: earlier, [Symbol.dispose]: release };
+}
+
 function runModelCacheDb<T>(
 	resolvedPath: string,
 	shared: boolean,
@@ -554,7 +540,16 @@ export function readComposedCatalogDescriptor(dbPath?: string): ComposedCatalogD
 	}
 }
 
-function payloadIdentity(row: CacheRowMeta): string | undefined {
+function payloadIdentity(
+	row: Pick<
+		CacheRowMeta,
+		| "models_hash"
+		| "static_fingerprint"
+		| "header_restore_version"
+		| "header_omitted_model_ids"
+		| "unrestorable_header_model_ids"
+	>,
+): string | undefined {
 	return row.models_hash
 		? JSON.stringify([
 				row.models_hash,
@@ -1058,24 +1053,49 @@ function readCache<TApi extends Api>(
 	dbPath: string | undefined,
 	use: CacheRead,
 ): CacheEntry<TApi> | null {
+	return runToCompletion(readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, use));
+}
+
+/** Reads the row and parses its payload as separate slice units. */
+export function* readModelCacheSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
+	return yield* readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, "shared");
+}
+
+/** Sliced cache read with private copies of rows whose headers the resolver restores. */
+export function* readCacheForHeaderRestoreSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+	snapshots?: ReadonlyMap<string, CacheEntry<TApi>>,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
+	if (snapshots) return forReader(withFreshness(snapshots.get(providerId) ?? null, ttlMs, now), "restoreHeaders");
+	return yield* readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, "restoreHeaders");
+}
+
+function* readCacheSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath: string | undefined,
+	use: CacheRead,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
 	try {
-		// Monotonic change signal: same-shaped WAL overwrites after checkpoint
-		// can leave every size:mtime pair identical, so file metadata alone
-		// cannot invalidate. PRAGMA data_version increments on each committed
-		// write transaction visible to a new reader. It is only comparable
-		// across calls on the same connection: per-call handles always query.
+		using _connection = retainModelCacheConnection(dbPath);
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
-		return runModelCacheDb(resolvedPath, shared, db => {
+		const read = runModelCacheDb(resolvedPath, shared, db => {
 			const generation = shared || pinnedDbs.has(resolvedPath) ? dbReadGeneration(db) : null;
 			const cached = readRowCache.get(key);
 			if (generation !== null && cached?.generation === generation) {
-				// Freshness is time-relative: recompute per call from the
-				// cached row's updatedAt so a long-lived process goes stale.
-				return forReader(withFreshness(cached.entry as CacheEntry<TApi> | null, ttlMs, now), use);
+				return { cached, generation, row: undefined };
 			}
-			// Any commit (to any provider) bumps data_version. Revalidate the
-			// scalars and fetch the payload only on a hash miss, in one snapshot.
+			// Revalidate scalars and fetch bytes only on a hash miss, in one snapshot.
 			const row = db
 				.query<CacheRow, [string, string | null, string | null, string, string]>(SELECT_CACHE_ROW)
 				.get(
@@ -1085,8 +1105,28 @@ function readCache<TApi extends Api>(
 					compactModelPolicy,
 					plainModelPolicy,
 				);
-			return rememberRow<TApi>(db, key, providerId, cached, row, generation, ttlMs, now, use);
+			return { cached, generation, row };
 		});
+		const row = read.row;
+		if (row === undefined) {
+			return forReader(withFreshness(read.cached?.entry as CacheEntry<TApi> | null, ttlMs, now), use);
+		}
+		const stamp = readRowGeneration;
+		yield;
+		return runModelCacheDb(resolvedPath, shared, db =>
+			rememberRow<TApi>(
+				db,
+				key,
+				providerId,
+				read.cached,
+				row,
+				read.generation,
+				ttlMs,
+				now,
+				use,
+				stamp === readRowGeneration,
+			),
+		);
 	} catch {
 		return null;
 	}
@@ -1102,6 +1142,7 @@ function rememberRow<TApi extends Api>(
 	ttlMs: number,
 	now: () => number,
 	use: CacheRead = "shared",
+	memoize = true,
 ): CacheEntry<TApi> | null {
 	const previous = row?.models === null ? (cached?.entry as CacheEntry<TApi> | null | undefined) : undefined;
 	const entry =
@@ -1109,7 +1150,9 @@ function rememberRow<TApi extends Api>(
 			? withFreshness(withRowState(previous, row), ttlMs, now)
 			: parseCacheRow(db, providerId, row, ttlMs, now, previous?.models);
 	if (row) row.models = null; // Never pin the serialized payload in the memo.
-	readRowCache.set(key, { generation, meta: entry ? row : null, entry: entry as CacheEntry<Api> | null });
+	if (memoize) {
+		readRowCache.set(key, { generation, meta: entry ? row : null, entry: entry as CacheEntry<Api> | null });
+	}
 	return forReader(entry, use);
 }
 
@@ -1242,11 +1285,22 @@ function parseCacheRow<TApi extends Api>(
 		// Fail closed on corrupt header provenance: treating malformed
 		// markers as empty could return a model with required credentials
 		// silently absent. Current-schema rows never persist headers, so the
-		// rejected payload needs no secure scrub.
-		db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
-			providerId,
-			row.materialization_policy,
-		]);
+		// rejected payload needs no secure scrub. Delete only the payload and
+		// provenance read before a possible slice pause.
+		db.run(
+			`DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?
+			AND updated_at = ? AND models_hash = ? AND header_omitted_model_ids = ?
+			AND unrestorable_header_model_ids = ? AND header_restore_version = ?`,
+			[
+				providerId,
+				row.materialization_policy,
+				row.updated_at,
+				row.models_hash,
+				row.header_omitted_model_ids,
+				row.unrestorable_header_model_ids,
+				row.header_restore_version,
+			],
+		);
 		return null;
 	}
 	const { updatedAt, authoritative } = rowState(row);
@@ -1334,6 +1388,29 @@ function pruneOtherPolicies(db: Database, providerId: string, policy: string): v
  */
 export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "aborted" | "failed";
 
+/** A model-cache payload row as a read's {@link CacheEntry} reports it. */
+export interface ModelCachePayload {
+	/** {@link CacheEntry.payloadIdentity}. */
+	identity: string;
+	/** {@link CacheEntry.payloadAuthoritative}. */
+	authoritative: boolean;
+	/** {@link CacheEntry.updatedAt}. */
+	updatedAt: number;
+}
+
+/** What {@link writeModelCacheAsync} did with a snapshot. */
+export interface ModelCacheWriteResult {
+	outcome: ModelCacheWriteOutcome;
+	/**
+	 * The provider's payload row as this write left it, or found it unchanged, at the moment the write landed. Set
+	 * when `outcome` is `written`, `refreshed` or `skipped` and every model the write was given became a row;
+	 * `authoritative` is the payload row's own flag, which only a `written` write replaces. A later write can
+	 * replace or refresh that row before the caller reads this result. It names the stored serialization, not a
+	 * lossless copy: the row keeps no request headers, and JSON keeps no `undefined` value.
+	 */
+	payload?: ModelCachePayload;
+}
+
 /** A provider snapshot serialized for storage as one payload row. */
 interface CacheRowWrite {
 	providerId: string;
@@ -1345,6 +1422,8 @@ interface CacheRowWrite {
 	unrestorableHeaderModelIds: string;
 	models: string;
 	modelsHash: string;
+	/** Whether every model the builder was given became a row; a rejected model is left out. */
+	complete: boolean;
 }
 
 /** Projects and serializes a snapshot one model at a time, so a refresh can do it in slices. */
@@ -1429,6 +1508,7 @@ class CacheRowBuilder<TApi extends Api> {
 			models,
 			// Length prefix: a collision would also need an equal payload size.
 			modelsHash: payloadHash(models),
+			complete: this.#rejectedModelIds.length === 0,
 		};
 	}
 }
@@ -1465,10 +1545,16 @@ function storedStateMatches(stored: StoredRowState, write: CacheRowWrite): boole
 	return state.updatedAt === write.updatedAt && state.authoritative === write.authoritative;
 }
 
-/** Whether the stored row already equals `write` exactly; read before taking the write lock. */
-function storedRowUnchanged(db: Database, write: CacheRowWrite): boolean {
+/** The stored row when it already equals `write` exactly, else null; read before taking the write lock. */
+function unchangedStoredRow(db: Database, write: CacheRowWrite): StoredRowState | null {
 	const stored = matchingStoredRow(db, write);
-	return stored !== null && storedStateMatches(stored, write);
+	return stored !== null && storedStateMatches(stored, write) ? stored : null;
+}
+
+/** How {@link applyCacheRowWrite} left the provider's payload row, with that row's own authoritative flag. */
+interface AppliedCacheRowWrite {
+	outcome: "skipped" | "refreshed" | "written";
+	payloadAuthoritative: boolean;
 }
 
 /**
@@ -1476,12 +1562,13 @@ function storedRowUnchanged(db: Database, write: CacheRowWrite): boolean {
  * only advances `model_cache_freshness`; a changed one replaces the row,
  * drops the stale side row and prunes the provider's other policies.
  */
-function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "refreshed" | "written" {
+function applyCacheRowWrite(db: Database, write: CacheRowWrite): AppliedCacheRowWrite {
 	const policy = compactModelPolicy;
 	const authoritativeFlag = write.authoritative ? 1 : 0;
 	const stored = matchingStoredRow(db, write);
 	if (stored) {
-		if (storedStateMatches(stored, write)) return "skipped";
+		const payloadAuthoritative = stored.authoritative === 1;
+		if (storedStateMatches(stored, write)) return { outcome: "skipped", payloadAuthoritative };
 		db.run(
 			`INSERT INTO model_cache_freshness (
 				provider_id, materialization_policy, payload_updated_at, updated_at, authoritative
@@ -1493,7 +1580,7 @@ function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "re
 				authoritative = excluded.authoritative`,
 			[write.providerId, policy, stored.updated_at, write.updatedAt, authoritativeFlag],
 		);
-		return "refreshed";
+		return { outcome: "refreshed", payloadAuthoritative };
 	}
 	db.run(
 		`INSERT OR REPLACE INTO model_cache (${MODEL_CACHE_COLUMNS})
@@ -1517,7 +1604,7 @@ function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "re
 		policy,
 	]);
 	pruneOtherPolicies(db, write.providerId, policy);
-	return "written";
+	return { outcome: "written", payloadAuthoritative: write.authoritative };
 }
 
 function recordWriteOutcome(write: CacheRowWrite, outcome: ModelCacheWriteOutcome): void {
@@ -1582,12 +1669,15 @@ export function writeModelCache<TApi extends Api>(
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
 		const claim = claimWrite();
+		readRowGeneration++;
 		readRowCache.delete(key);
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		for (const model of models) builder.add(model);
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
 		const outcome = runModelCacheDb(resolvedPath, shared, db =>
-			storedRowUnchanged(db, write) ? "skipped" : db.transaction(() => applyCacheRowWrite(db, write)).immediate(),
+			unchangedStoredRow(db, write)
+				? "skipped"
+				: db.transaction(() => applyCacheRowWrite(db, write).outcome).immediate(),
 		);
 		recordLandedClaim(key, claim);
 		recordWriteOutcome(write, outcome);
@@ -1610,7 +1700,13 @@ export function writeModelCache<TApi extends Api>(
  * aborted or fails leaves this one to land. Once `signal` aborts,
  * the row is never stored: a write still serializing resolves `aborted` when
  * serialization ends, and one queued behind another connection's write lock
- * resolves `aborted` at once.
+ * resolves `aborted` at once. `shouldWrite`, whether the snapshot's provider
+ * registration still owns the row, is asked in the step that compares it with
+ * the stored row and again in the step that stores it, since the owner can
+ * change in every wait before them: once it is false the write resolves
+ * `aborted` and stores nothing. A write that leaves the provider's payload row
+ * holding every given model, or finds it so, reports that row as it stood when
+ * the write landed; a later write can replace it before the caller reads the result.
  */
 export async function writeModelCacheAsync<TApi extends Api>(
 	providerId: string,
@@ -1622,13 +1718,14 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
-): Promise<ModelCacheWriteOutcome> {
-	if (signal?.aborted) return "aborted";
+	shouldWrite?: () => boolean,
+): Promise<ModelCacheWriteResult> {
+	if (signal?.aborted) return { outcome: "aborted" };
 	let target: { resolvedPath: string; shared: boolean };
 	try {
 		target = resolveCacheDb(dbPath);
 	} catch {
-		return "failed";
+		return { outcome: "failed" };
 	}
 	const { resolvedPath, shared } = target;
 	const key = readCacheKey(resolvedPath, providerId);
@@ -1638,19 +1735,23 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	try {
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		await forEachInSlices(models, model => builder.add(model));
-		if (signal?.aborted) return "aborted";
+		while (sliceExpired()) await nextSlice();
+		if (signal?.aborted) return { outcome: "aborted" };
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
-		if (isSuperseded(key, claim)) return "superseded";
-		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
+		while (sliceExpired()) await nextSlice();
+		if (signal?.aborted || shouldWrite?.() === false) return { outcome: "aborted" };
+		if (isSuperseded(key, claim)) return { outcome: "superseded" };
+		const unchanged = runModelCacheDb(resolvedPath, shared, db => unchangedStoredRow(db, write));
+		if (unchanged) {
 			recordLandedClaim(key, claim);
 			recordWriteOutcome(write, "skipped");
-			return "skipped";
+			return landedResult(write, { outcome: "skipped", payloadAuthoritative: unchanged.authoritative === 1 });
 		}
-		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteOutcome>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
+		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteResult>();
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, shouldWrite, settle: resolve });
 		return await promise;
 	} catch {
-		return "failed";
+		return { outcome: "failed" };
 	}
 }
 
@@ -1663,9 +1764,11 @@ interface QueuedCacheWrite {
 	write: CacheRowWrite;
 	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
 	signal?: AbortSignal;
+	/** Asked in the transaction that would store the row; once false, the row settles `aborted` and is not stored. */
+	shouldWrite?: () => boolean;
 	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
 	detachAbort?: () => void;
-	settle: (outcome: ModelCacheWriteOutcome) => void;
+	settle: (result: ModelCacheWriteResult) => void;
 }
 
 const writeQueue: QueuedCacheWrite[] = [];
@@ -1688,14 +1791,37 @@ function enqueueCacheWrite(job: QueuedCacheWrite): void {
 	queueMicrotask(drainCacheWrites);
 }
 
-function settleQueuedWrite(job: QueuedCacheWrite, outcome: ModelCacheWriteOutcome): void {
+function settleQueuedWrite(
+	job: QueuedCacheWrite,
+	landing: AppliedCacheRowWrite | "superseded" | "aborted" | "failed",
+): void {
+	const outcome = typeof landing === "string" ? landing : landing.outcome;
 	const index = writeQueue.indexOf(job);
 	if (index >= 0) writeQueue.splice(index, 1);
 	job.detachAbort?.();
 	if (outcome === "written" || outcome === "refreshed" || outcome === "skipped") recordLandedClaim(job.key, job.claim);
-	if (outcome === "written" || outcome === "refreshed") readRowCache.delete(job.key);
+	if (outcome === "written" || outcome === "refreshed") {
+		readRowGeneration++;
+		readRowCache.delete(job.key);
+	}
 	recordWriteOutcome(job.write, outcome);
-	job.settle(outcome);
+	job.settle(typeof landing === "string" ? { outcome } : landedResult(job.write, landing));
+}
+
+/** The result of a write that left the provider's payload row as `applied` reports. */
+function landedResult(write: CacheRowWrite, applied: AppliedCacheRowWrite): ModelCacheWriteResult {
+	const { outcome, payloadAuthoritative } = applied;
+	if (!write.complete) return { outcome };
+	const identity = payloadIdentity({
+		models_hash: write.modelsHash,
+		static_fingerprint: write.staticFingerprint,
+		header_restore_version: HEADER_RESTORE_VERSION,
+		header_omitted_model_ids: write.headerOmittedModelIds,
+		unrestorable_header_model_ids: write.unrestorableHeaderModelIds,
+	});
+	return identity === undefined
+		? { outcome }
+		: { outcome, payload: { identity, authoritative: payloadAuthoritative, updatedAt: write.updatedAt } };
 }
 
 function failQueuedWrites(resolvedPath: string): void {
@@ -1715,11 +1841,9 @@ async function drainCacheWrites(): Promise<void> {
 	let lockWaitStart: number | undefined;
 	try {
 		while (writeQueue.length > 0) {
-			if (sliceSpent()) {
-				await yieldSlice();
-				// Aborted rows leave the queue while the writer yields.
-				if (writeQueue.length === 0) break;
-			}
+			while (sliceExpired()) await nextSlice();
+			// Aborted rows leave the queue while the writer yields.
+			if (writeQueue.length === 0) break;
 			const { resolvedPath, shared } = writeQueue[0];
 			let landed: boolean;
 			try {
@@ -1754,7 +1878,7 @@ async function drainCacheWrites(): Promise<void> {
  */
 function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 	if (!beginImmediateWithoutWaiting(db)) return false;
-	const landed: { job: QueuedCacheWrite; outcome: ModelCacheWriteOutcome }[] = [];
+	const landed: { job: QueuedCacheWrite; applied: AppliedCacheRowWrite | "superseded" | "aborted" }[] = [];
 	// Rows stored in this transaction, which a row called before them and queued after them loses to.
 	const landedNow = new Map<string, number>();
 	let failing: QueuedCacheWrite | undefined;
@@ -1762,11 +1886,16 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const outcome = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
+			const applied =
+				job.shouldWrite?.() === false
+					? "aborted"
+					: isSuperseded(job.key, job.claim, landedNow)
+						? "superseded"
+						: applyCacheRowWrite(db, job.write);
 			failing = undefined;
-			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
-			landed.push({ job, outcome });
-			if (sliceSpent()) break;
+			if (typeof applied !== "string") recordLandedClaim(job.key, job.claim, landedNow);
+			landed.push({ job, applied });
+			if (sliceExpired()) break;
 		}
 		db.run("COMMIT");
 	} catch (error) {
@@ -1787,7 +1916,7 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		}
 		return true;
 	}
-	for (const { job, outcome } of landed) settleQueuedWrite(job, outcome);
+	for (const { job, applied } of landed) settleQueuedWrite(job, applied);
 	return true;
 }
 

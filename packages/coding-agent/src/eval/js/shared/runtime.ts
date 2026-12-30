@@ -16,6 +16,7 @@ import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
 import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
 import type { EvalPreludeSource } from "../worker-protocol";
+import { abandonedRunError, REALM_RUN, throwIfRunAbandoned } from "./abandoned-run";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
@@ -85,6 +86,8 @@ export interface RunContext {
 	finalExpressionValue: unknown;
 	/** False once the cell returns, even in async work that inherited its context. */
 	active: boolean;
+	/** Set when the runtime was disposed before this run's code settled. */
+	abandoned?: { reason: unknown };
 }
 
 export interface RuntimeOptions {
@@ -215,6 +218,8 @@ export class JsRuntime {
 	#installedPreludes = new Map<string, EvalPreludeSource>();
 	#disposed = false;
 	#guestConsole: OutputProperty = { value: undefined };
+	/** Runs whose code has not settled; disposal abandons them. */
+	#liveRuns = new Set<RunContext>();
 
 	#ownGlobal(key: string): void {
 		if (this.#ownedGlobalKeys.has(key)) return;
@@ -264,13 +269,15 @@ export class JsRuntime {
 		this.helpers = createHelpers({
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
-			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			localRoots: () => this.#activeRun()?.localRoots ?? this.#localRoots,
 			writeText: async (filePath, text) => {
 				const hooks = this.#activeHooks("write");
 				// Outside a run there is no host session to journal it under; write in place.
 				// `__write__`: host handler in `eval/write-bridge.ts`.
-				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
-				else await Bun.write(filePath, text);
+				if (hooks) {
+					await this.#hostCall(() => hooks.callTool("__write__", { path: filePath, content: text }));
+					throwIfRunAbandoned();
+				} else await Bun.write(filePath, text);
 			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
@@ -407,6 +414,8 @@ export class JsRuntime {
 		};
 		return this.#withRun("run code", context, async () => {
 			const wrapped = await wrapCode(code);
+			// Compiling can wait while disposal gives another runtime this realm.
+			if (context.abandoned) throw abandonedRunError(context.abandoned.reason);
 			let value: unknown;
 			hooks.onEvaluate?.();
 			try {
@@ -449,10 +458,12 @@ export class JsRuntime {
 		this.#activateGlobals(action);
 		const run = (activeGlobalRun ??= this.#captureOutput());
 		run.depth++;
+		this.#liveRuns.add(context);
 		try {
-			return await this.#als.run(context, callback);
+			return await REALM_RUN.run(context, () => this.#als.run(context, callback));
 		} finally {
 			context.active = false;
+			this.#liveRuns.delete(context);
 			try {
 				this.#recordGlobals();
 			} finally {
@@ -488,17 +499,32 @@ export class JsRuntime {
 		logConsoleArgs("log", [value], hooks);
 	}
 
+	/** This runtime's current run; abandoned code of any runtime is refused. */
+	#activeRun(): RunContext | undefined {
+		throwIfRunAbandoned();
+		return this.#als.getStore();
+	}
+
 	#activeCwd(): string {
-		return this.#als.getStore()?.cwd ?? this.#cwd;
+		return this.#activeRun()?.cwd ?? this.#cwd;
 	}
 
 	#activeFilename(): string | undefined {
-		const filename = this.#als.getStore()?.filename;
+		const filename = this.#activeRun()?.filename;
 		return filename && path.isAbsolute(filename) ? filename : undefined;
 	}
 
+	/**
+	 * Host tool calls and work they start must write to the real streams, even after the guest is abandoned.
+	 * Leave both run stores, but keep the browser runner's separate nesting context so a tool can start a run.
+	 * The bridge checks for abandonment again after returning to the guest's context.
+	 */
+	#hostCall<T>(call: () => T): T {
+		return REALM_RUN.exit(() => this.#als.exit(call));
+	}
+
 	#activeHooks(action: string): RuntimeHooks | undefined {
-		const hooks = this.#als.getStore()?.hooks;
+		const hooks = this.#activeRun()?.hooks;
 		if (!hooks) {
 			logger.warn("js runtime helper called outside an active run", { action });
 		}
@@ -554,13 +580,17 @@ export class JsRuntime {
 				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
 				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
 				signal?.throwIfAborted();
-				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), hooks);
+				const result = await this.#hostCall(() => hooks.callTool(name, args, signal));
+				throwIfRunAbandoned();
+				return surfaceBridgedToolImages(result, hooks);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
 				if (!hooks) return undefined;
 				const payload = { name, parameters };
-				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
+				const result = await this.#hostCall(() => hooks.callTool("__prelude__", payload));
+				throwIfRunAbandoned();
+				return surfaceBridgedToolImages(result, hooks);
 			},
 			__omp_import__: async (source: string, options?: ImportCallOptions) => {
 				const filename = this.#activeFilename();
@@ -612,7 +642,7 @@ export class JsRuntime {
 				if (table) hooks.onDisplay({ type: "view", text: buffer, view: table });
 			},
 			__omp_set_final_expr__: (value: unknown) => {
-				const context = this.#als.getStore();
+				const context = this.#activeRun();
 				if (!context) {
 					logger.warn("js runtime final expression set outside an active run");
 					return;
@@ -657,6 +687,13 @@ export class JsRuntime {
 		this.#disposed = true;
 		// Disposal releases realm run ownership, so a run abandoned by timeout cannot hold it forever.
 		if (activeGlobalRun?.owner === this.#globalOwner) closeGlobalRun(activeGlobalRun);
+		// In-process code cannot be stopped; fence it from every runtime if it resumes later.
+		if (this.#liveRuns.size > 0) {
+			const reason = new Error("The JS runtime was disposed during this run");
+			for (const context of this.#liveRuns) context.abandoned = { reason };
+			this.#liveRuns.clear();
+			fenceAbandonedOutput();
+		}
 		for (const key of this.#ownedGlobalKeys) releaseGlobalKey(key, this.#globalOwner);
 		this.#ownedGlobalKeys.clear();
 		this.#reservedGlobalKeys.clear();
@@ -770,12 +807,12 @@ interface OutputProperty {
 	value: unknown;
 }
 
-/** Present the guest binding only in an active cell; unrelated host tasks still see their original binding. */
+/** Present the guest binding only in an active cell (or, for the fence, to abandoned code); unrelated host tasks still see their original binding. */
 function scopeOutputProperty(
 	target: object,
 	key: string,
 	guest: OutputProperty,
-	activeHooks: () => RuntimeHooks | undefined,
+	inGuest: () => unknown,
 ): () => void {
 	let host = Object.getOwnPropertyDescriptor(target, key);
 	const inherited = host ? undefined : Reflect.get(target, key);
@@ -783,12 +820,12 @@ function scopeOutputProperty(
 		configurable: true,
 		enumerable: host?.enumerable ?? false,
 		get() {
-			if (activeHooks()) return guest.value;
+			if (inGuest()) return guest.value;
 			if (!host) return inherited;
 			return "value" in host ? host.value : host.get?.call(target);
 		},
 		set(value: unknown) {
-			if (activeHooks()) guest.value = value;
+			if (inGuest()) guest.value = value;
 			else if (host && !("value" in host)) host.set?.call(target, value);
 			else {
 				host ??= { configurable: true, enumerable: true, writable: true };
@@ -806,6 +843,7 @@ function scopeOutputProperty(
 function captureStream(stream: NodeJS.WriteStream, activeHooks: () => RuntimeHooks | undefined): () => void {
 	const original = stream.write;
 	const write = function (chunk: unknown, encoding?: unknown, callback?: unknown): boolean {
+		if (codeIsAbandoned()) return dropWrite(chunk, encoding, callback);
 		// A module may retain this function across cells and runtime owners.
 		const hooks = activeGlobalRun?.activeHooks();
 		if (!hooks) return Reflect.apply(original, stream, arguments);
@@ -816,6 +854,57 @@ function captureStream(stream: NodeJS.WriteStream, activeHooks: () => RuntimeHoo
 		return true;
 	};
 	return scopeOutputProperty(stream, "write", { value: write }, activeHooks);
+}
+
+/** Whether the calling code belongs to a run whose runtime was disposed before it settled. */
+function codeIsAbandoned(): boolean {
+	return REALM_RUN.getStore()?.abandoned !== undefined;
+}
+
+/** Do not throw: host code reached through a facade can treat a throwing write as fatal. */
+function dropWrite(_chunk: unknown, encoding?: unknown, callback?: unknown): boolean {
+	const cb = typeof encoding === "function" ? encoding : callback;
+	if (typeof cb === "function") (cb as (error?: Error | null) => void)();
+	return true;
+}
+
+let outputFenced = false;
+
+/**
+ * Drop what abandoned code still writes. A run's own output scope ends with its runtime, so without this
+ * its guest's late writes would reach the real console and streams. Installed once, under every later run's
+ * scope. Tool calls leave the run stores in `#hostCall`, so their host writes are never dropped.
+ */
+function fenceAbandonedOutput(): void {
+	if (outputFenced) return;
+	outputFenced = true;
+	const sink = new Writable({
+		write(_chunk, _encoding, done) {
+			done();
+		},
+	});
+	scopeOutputProperty(globalThis, "console", { value: new Console({ stdout: sink }) }, codeIsAbandoned);
+	scopeOutputProperty(process.stdout, "write", { value: dropWrite }, codeIsAbandoned);
+	scopeOutputProperty(process.stderr, "write", { value: dropWrite }, codeIsAbandoned);
+}
+
+/** How much of the realm's shared global table live runtimes hold. */
+export interface GlobalTableSize {
+	/** Owner entries over every reserved global's stack. */
+	entries: number;
+	/** Runtimes that own any of them. */
+	runtimes: number;
+}
+
+/** Test hook: a runtime that ends without disposal leaves its entries here. */
+export function globalTableSizeForTest(): GlobalTableSize {
+	let entries = 0;
+	const owners = new Set<symbol>();
+	for (const stack of GLOBAL_STACKS.values()) {
+		entries += stack.entries.length;
+		for (const entry of stack.entries) owners.add(entry.owner);
+	}
+	return { entries, runtimes: owners.size };
 }
 
 /** Coerce a `write()` chunk to text, honoring an explicit encoding for byte chunks. */

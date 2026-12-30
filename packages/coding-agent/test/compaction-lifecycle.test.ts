@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, type CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -26,6 +26,7 @@ describe("executeCompaction UI lifecycle", () => {
 			}),
 			viewInterruptKey: () => "escape",
 			present: vi.fn(),
+<<<<<<< HEAD
 			session,
 			viewSession: session,
 			eventController: {
@@ -33,6 +34,13 @@ describe("executeCompaction UI lifecycle", () => {
 				setManualCompactionSpec() {},
 				clearManualCompactionSpec() {},
 			},
+||||||| 571236a1085b
+			session: { compact },
+=======
+			session: { compact },
+			// handleCompactCommand compacts only a session with at least two messages.
+			sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
+>>>>>>> 0937feb22ad2
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),
@@ -83,6 +91,51 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(working()).toBeUndefined();
 		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
 		expect(workingAtRebuild()).toBeUndefined();
+	});
+
+	// A compaction takes its origin from its caller and never forces one.
+	describe("the origin a compaction carries", () => {
+		const done = async (): Promise<CompactionResult<unknown>> => ({
+			summary: "",
+			firstKeptEntryId: "",
+			tokensBefore: 0,
+		});
+		const originOf = (compact: { mock: { calls: unknown[][] } }) =>
+			(compact.mock.calls[0]?.[1] as { origin?: string } | undefined)?.origin;
+
+		it("a /loop compaction (`loop.mode: compact`, `handleCompactCommand()` with no arguments) carries none", async () => {
+			const compact = vi.fn(done);
+			await new CommandController(buildCtx(compact).ctx as unknown as InteractiveModeContext).handleCompactCommand();
+			expect(compact).toHaveBeenCalledTimes(1);
+			expect(originOf(compact)).toBeUndefined();
+		});
+
+		it("a person's /compact carries outside", async () => {
+			const compact = vi.fn(done);
+			await new CommandController(buildCtx(compact).ctx as unknown as InteractiveModeContext).handleCompactCommand(
+				"focus",
+				undefined,
+				undefined,
+				{ origin: "outside" },
+			);
+			expect(originOf(compact)).toBe("outside");
+		});
+
+		it("an extension's ctx.compact() keeps its own origin, none included", async () => {
+			const inside = vi.fn(done);
+			await new CommandController(buildCtx(inside).ctx as unknown as InteractiveModeContext).executeCompaction(
+				{ origin: "inside" },
+				false,
+			);
+			expect(originOf(inside)).toBe("inside");
+
+			const none = vi.fn(done);
+			await new CommandController(buildCtx(none).ctx as unknown as InteractiveModeContext).executeCompaction(
+				{},
+				false,
+			);
+			expect(originOf(none)).toBeUndefined();
+		});
 	});
 });
 
@@ -184,7 +237,8 @@ describe("compaction queued for the next yield", () => {
 	it("runs the queued compaction once the session is idle", async () => {
 		const { ctx, controller, handleCompactCommand } = buildYieldCtx();
 		await controller.runYieldCompaction();
-		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function));
+
+		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function), { origin: "outside" });
 		expect(ctx.yieldCompaction).toBeUndefined();
 	});
 
@@ -203,10 +257,12 @@ describe("compaction queued for the next yield", () => {
 	});
 
 	it("waits for a session switch to settle before compacting", async () => {
-		const { state, controller, stateAtCompact } = buildYieldCtx();
+		const { state, controller, stateAtCompact, handleCompactCommand } = buildYieldCtx();
 		state.transitioning = true;
 		await controller.runYieldCompaction();
 		expect(stateAtCompact.map(s => s.transitioning)).toEqual([false]);
+
+		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function), { origin: "outside" });
 	});
 
 	it("releases held follow-ups when there is nothing to compact", async () => {

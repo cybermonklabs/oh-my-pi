@@ -131,7 +131,9 @@ export class LocalMcpHost implements McpHostAccess {
 
 	async resolve(spec: McpServerSpec, signal?: AbortSignal): Promise<McpResolveResult> {
 		if (this.#disposed) throw new Error("MCP host is disposed");
-		return { era: await this.#resolver.resolve(spec, signal) };
+		signal?.throwIfAborted();
+		const seed = this.#resolver.catalog(spec);
+		return seed === undefined ? { era: await this.#resolver.resolve(spec, signal) } : { seed };
 	}
 
 	async attach(request: McpAttachRequest, signal?: AbortSignal): Promise<McpAttachment> {

@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type ApiKey,
 	type AssistantMessage,
@@ -17,15 +18,24 @@ import {
 	getAgentDbPath,
 	getMemoriesDir,
 	isEnoent,
+	isRecord,
 	logger,
 	parseJsonlLenient,
-	peekFile,
 	prompt,
+	readFileRange,
+	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatchRecord,
+	entryPatchMarkerAt,
+	entryPatchRecordsIn,
+	isEntryPatchRecord,
+} from "@oh-my-pi/pi-utils/entry-patches";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
+import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
@@ -36,11 +46,24 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
+import { resolveTypedModelSelector } from "../session/retry-fallback-chains";
+import { transcriptByteChunks } from "../session/session-loader";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	readStoredSlices,
+	readStoredText,
+	retryRacedRead,
+	SessionReadConflictError,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	findThreadIdentitiesByRolloutPath,
 	heartbeatGlobalJob,
 	listRecentThreads,
 	listStage1OutputsForGlobal,
@@ -55,6 +78,7 @@ import {
 	openMemoryDb,
 	type Stage1Claim,
 	type Stage1OutputRow,
+	type ThreadIdentity,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "./storage";
@@ -172,11 +196,55 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
+<<<<<<< HEAD
 	sessionManager: Pick<
 		AgentSession["sessionManager"],
 		"getSessionFile" | "getBranch" | "appendCustomEntry" | "getSessionId"
 	>;
+||||||| 571236a1085b
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+=======
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "appendCustomEntry" | "getBranchView">;
+>>>>>>> 0937feb22ad2
 	agent?: { state: { messages: readonly unknown[] } };
+}
+
+/**
+ * A host whose base prompt rebuild publishes a startup summary in the rebuild's own commit. It states so with
+ * `basePromptCommitHook`: a rebuild from before the hook would ignore it, and the summary would never be written.
+ */
+interface MemoryStartupCommitSession extends MemoryInstructionSession {
+	/** `refreshBaseSystemPrompt` runs `onCommit` in its commit, just before the prompt changes. */
+	readonly basePromptCommitHook: true;
+	readonly isStreaming: boolean;
+	/** Whether nothing binds the prompt yet: the transcript holds no reply, and no primary model call captured it. */
+	readonly promptUnanswered: boolean;
+	/** Whether the base withholds a change from the model: a held settings rebuild, or a kept restored prompt. */
+	readonly withholdsPromptChange: boolean;
+	runToolRegistryMutation<T>(mutation: () => Promise<T>): Promise<T>;
+	refreshBaseSystemPrompt(
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	): Promise<void>;
+}
+
+/** Any other host gets the summary in its cache and record at once, and rebuilds its prompt itself. */
+interface MemoryStartupWriteSession extends MemoryInstructionSession {
+	readonly basePromptCommitHook?: undefined;
+}
+
+type MemoryStartupSession = MemoryStartupCommitSession | MemoryStartupWriteSession;
+
+/**
+ * Custom session entry holding a {@link MemorySnapshot}: the consolidated memory the session's prompt was built from,
+ * so a resumed process reuses it instead of rereading files another session may have changed. An entry without one
+ * (`/memory clear`) ends the recorded snapshot.
+ */
+const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
+
+/** With the memory root it was read under: a session moved to another project must not reuse it. */
+interface MemorySnapshot extends MemoryToolDeveloperInstructionsSnapshot {
+	root: string;
 }
 
 interface MemoryToolDeveloperInstructionsSnapshot {
@@ -190,7 +258,14 @@ function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
+<<<<<<< HEAD
 interface MemoryCacheKey {
+||||||| 571236a1085b
+interface CachedMemoryToolDeveloperInstructions {
+=======
+/** A session's consolidated memory, read once per session file ({@link buildMemoryToolDeveloperInstructions}). */
+interface CachedMemoryToolDeveloperInstructions {
+>>>>>>> 0937feb22ad2
 	sessionFile: string | undefined;
 	root: string;
 	sessionId: string;
@@ -199,7 +274,6 @@ interface MemoryCacheKey {
 interface CachedMemoryToolDeveloperInstructions {
 	key: MemoryCacheKey;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
-	value: string | undefined;
 }
 
 const memoryToolDeveloperInstructionsBySession = new WeakMap<
@@ -207,6 +281,13 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 	CachedMemoryToolDeveloperInstructions
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/** The startup's not yet published entry, visible only to the prompt rebuild that may publish it. */
+const startupCandidate = new AsyncLocalStorage<{
+	session: MemoryInstructionSession;
+	entry: CachedMemoryToolDeveloperInstructions;
+}>();
+/** Clears of each session's memory: an adoption read before a clear must not publish after it. */
+const memoryClears = new WeakMap<MemoryInstructionSession, number>();
 
 function getMemoryCacheKey(session: MemoryInstructionSession, root: string): MemoryCacheKey {
 	return {
@@ -220,37 +301,30 @@ function sameMemoryCacheKey(a: MemoryCacheKey, b: MemoryCacheKey): boolean {
 	return a.sessionFile === b.sessionFile && a.root === b.root && a.sessionId === b.sessionId;
 }
 
-// The session's branch records the snapshot its prompt was built from, so a resumed
-// process reuses it instead of rereading files another session may have changed.
-const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
-
-// The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
-interface PersistedMemoryToolDeveloperInstructionsSnapshot extends MemoryToolDeveloperInstructionsSnapshot {
-	root: string;
+function isMemorySnapshot(value: unknown): value is MemorySnapshot {
+	return (
+		isRecord(value) &&
+		typeof value.root === "string" &&
+		typeof value.summary === "string" &&
+		typeof value.learned === "string"
+	);
 }
 
-function isPersistedMemoryToolDeveloperInstructionsSnapshot(
-	value: unknown,
-): value is PersistedMemoryToolDeveloperInstructionsSnapshot {
-	if (typeof value !== "object" || value === null) return false;
-	const { root, summary, learned } = value as { root?: unknown; summary?: unknown; learned?: unknown };
-	return typeof root === "string" && typeof summary === "string" && typeof learned === "string";
-}
-
-/** The latest recorded snapshot on the branch for `root`; an empty record (after `clear`) yields undefined. */
-function readPersistedMemoryToolDeveloperInstructionsSnapshot(
-	session: MemoryInstructionSession,
+/**
+ * The snapshot the branch's newest record holds for `root`. An empty record, which `clear` writes, and one of another
+ * root hold none.
+ */
+export function recordedMemorySnapshot(
+	sessionManager: Pick<AgentSession["sessionManager"], "getBranchView">,
 	root: string,
 ): MemoryToolDeveloperInstructionsSnapshot | undefined {
-	const branch = session.sessionManager.getBranch();
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "custom" && entry.customType === MEMORY_SNAPSHOT_ENTRY_TYPE) {
-			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
-				return undefined;
-			}
-			return { summary: entry.data.summary, learned: entry.data.learned };
-		}
+	const branch = sessionManager.getBranchView();
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "custom" || entry.customType !== MEMORY_SNAPSHOT_ENTRY_TYPE) continue;
+		const data = entry.data;
+		if (!isMemorySnapshot(data) || data.root !== root) return undefined;
+		return { summary: data.summary, learned: data.learned };
 	}
 	return undefined;
 }
@@ -259,8 +333,7 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 	memoryRoot: string,
 	settings: Settings,
 ): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
-	const cfg = loadMemoryConfig(settings);
-	if (!cfg.enabled) return undefined;
+	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
 
 	let summary = "";
 	try {
@@ -276,22 +349,21 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 function renderMemoryToolDeveloperInstructionsSnapshot(
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
+	toolRefs: Readonly<Record<string, string>>,
 ): string | undefined {
 	if (!snapshot) return undefined;
-	const cfg = loadMemoryConfig(settings);
-	if (!cfg.enabled) return undefined;
+	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
 	if (!snapshot.summary && !snapshot.learned) return undefined;
 
-	const summaryOut = snapshot.summary
-		? truncateByApproxTokens(snapshot.summary, cfg.summaryInjectionTokenLimit).trim()
-		: "";
+	const limit = cfgMemoriesSummaryInjectionTokenLimit.get(settings);
+	const summaryOut = snapshot.summary ? truncateByApproxTokens(snapshot.summary, limit).trim() : "";
 	// Lessons share ONE injection budget with the summary so the combined block
 	// stays within `summaryInjectionTokenLimit` (~4 chars/token, matching
 	// truncateByApproxTokens). With no summary, lessons get the whole budget.
 	// Clamp to 0: truncateByApproxTokens appends a marker, so a truncated summary
 	// can exceed `limit * 4` chars and drive the remainder negative — when the
 	// summary already fills the budget, lessons are simply dropped.
-	const learnedBudget = Math.max(0, cfg.summaryInjectionTokenLimit - Math.ceil(summaryOut.length / 4));
+	const learnedBudget = Math.max(0, limit - Math.ceil(summaryOut.length / 4));
 	const learnedOut =
 		snapshot.learned && learnedBudget > 0 ? truncateByApproxTokens(snapshot.learned, learnedBudget).trim() : "";
 	if (!summaryOut && !learnedOut) return undefined;
@@ -299,9 +371,11 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 	return prompt.render(readPathTemplate, {
 		memory_summary: summaryOut,
 		learned: learnedOut,
+		toolRefs,
 	});
 }
 
+<<<<<<< HEAD
 function cacheMemoryToolDeveloperInstructions(
 	session: MemoryInstructionSession,
 	key: MemoryCacheKey,
@@ -313,6 +387,20 @@ function cacheMemoryToolDeveloperInstructions(
 	return value;
 }
 
+||||||| 571236a1085b
+function cacheMemoryToolDeveloperInstructions(
+	session: MemoryInstructionSession,
+	sessionFile: string | undefined,
+	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
+	settings: Settings,
+): string | undefined {
+	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot, value });
+	return value;
+}
+
+=======
+>>>>>>> 0937feb22ad2
 /**
  * Drop the per-session memory instruction snapshot after explicit memory state
  * changes that must affect the active conversation immediately, such as
@@ -321,15 +409,38 @@ function cacheMemoryToolDeveloperInstructions(
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
 	if (!session) return;
 	memoryToolDeveloperInstructionsBySession.delete(session);
+	memoryClears.set(session, (memoryClears.get(session) ?? 0) + 1);
 	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
 	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
+}
+
+/** The snapshot a startup adopts, and the same snapshot again when it differs from the session's record. */
+function startupSnapshot(
+	session: MemoryInstructionSession,
+	root: string,
+	sessionFile: string | undefined,
+	cached: CachedMemoryToolDeveloperInstructions | undefined,
+	current: MemoryToolDeveloperInstructionsSnapshot | undefined,
+): {
+	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
+	record: MemoryToolDeveloperInstructionsSnapshot | undefined;
+} {
+	// This session's own record comes first: the per-root baseline is shared, and another session under
+	// the same root may have replaced it since this session's first build. An empty record (after `clear`) holds none.
+	const recorded = recordedMemorySnapshot(session.sessionManager, root);
+	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
+	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
+	const snapshot = current ? { summary: current.summary, learned } : undefined;
+	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
+	const changed = recorded?.summary !== snapshot?.summary || recorded?.learned !== snapshot?.learned;
+	return { snapshot, record: changed ? snapshot : undefined };
 }
 
 /**
  * Refresh the active session's consolidated-memory snapshot after startup maintenance.
  *
  * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
+ * The session adopts that summary only while its prompt is unbound: once a
  * request went out, signed thinking is bound to the prompt it carried, so the
  * new summary waits for the next session, whose cache key (session file, root
  * and session id) differs.
@@ -337,16 +448,22 @@ export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstruc
  * belongs to the next session's memory prompt, not the active prompt-cache prefix.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-	session: MemoryInstructionSession,
+	session: MemoryStartupSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	isActive: () => boolean = () => true,
 ): Promise<void> {
+	if (session.basePromptCommitHook) {
+		await adoptStartupSummaryInPromptCommit(session, agentDir, cwd, settings, isActive);
+		return;
+	}
 	if (memoryConversationStarted(session)) return;
 	const root = getMemoryRoot(agentDir, cwd);
 	const key = getMemoryCacheKey(session, root);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+<<<<<<< HEAD
 	if (memoryConversationStarted(session) || !sameMemoryCacheKey(key, getMemoryCacheKey(session, root))) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
@@ -359,6 +476,71 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
 	cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
+||||||| 571236a1085b
+	if (memoryConversationStarted(session)) return;
+	// This session's own record comes first: the per-root baseline is shared, and another session under
+	// the same root may have replaced it since this session's first build.
+	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
+	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
+	const snapshot = current ? { summary: current.summary, learned } : undefined;
+	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
+	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	}
+	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+=======
+	if (memoryConversationStarted(session)) return;
+	const { snapshot, record } = startupSnapshot(session, root, sessionFile, cached, current);
+	if (record) session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...record });
+	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+}
+
+/**
+ * Adopts the summary only while no request has bound the prompt and the session's memory was not cleared since the
+ * summary was read. Only the prompt rebuild's render reads it; the cache entry, the `memory-snapshot` record, the
+ * advisors' memory block and the prompt change together in that rebuild's commit, and a summary that does not commit
+ * changes none of them.
+ */
+async function adoptStartupSummaryInPromptCommit(
+	session: MemoryStartupCommitSession,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	isActive: () => boolean,
+): Promise<void> {
+	const root = getMemoryRoot(agentDir, cwd);
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const clears = memoryClears.get(session) ?? 0;
+	// A prompt still being prepared may carry a per-turn override built on the current prompt before its request
+	// captures the prompt, and a direct prompt reads the prompt before it marks the capture.
+	const adoptable = () =>
+		isActive() &&
+		session.promptUnanswered &&
+		!session.isStreaming &&
+		(memoryClears.get(session) ?? 0) === clears &&
+		getMemoryInstructionSessionFile(session) === sessionFile;
+	if (!adoptable()) return;
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const cached = memoryToolDeveloperInstructionsBySession.get(session);
+		const { snapshot, record } = startupSnapshot(session, root, sessionFile, cached, current);
+		const entry = { sessionFile, snapshot };
+		// The record goes first: its append can throw, and a throw must leave everything as it was.
+		const onCommit = () => {
+			if (record) session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...record });
+			memoryToolDeveloperInstructionsBySession.set(session, entry);
+		};
+		// A held settings change goes in through a nested rebuild with a commit of its own, which in the candidate's
+		// scope would carry the summary without its record: the adoption keeps the change held, and a rebuild outside
+		// that scope takes it in once the summary is committed.
+		await startupCandidate.run({ session, entry }, () =>
+			session.refreshBaseSystemPrompt(adoptable, { onCommit, preserveHeldSettings: true }),
+		);
+		if (session.withholdsPromptChange) await session.refreshBaseSystemPrompt(adoptable);
+	});
+>>>>>>> 0937feb22ad2
 }
 
 /**
@@ -367,25 +549,73 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
  * `cwd` is the session's project directory, the same scope consolidation and
  * `learn` write to; never `settings.getCwd()`, which an embedding host may pin
  * to one directory for sessions spanning several projects.
+ *
+ * A session reads its consolidated memory once per session file, so the prompt
+ * keeps its bytes; each build renders it under the live
+ * `memories.summaryInjectionTokenLimit`, whose change a bound prompt holds as it
+ * holds any setting its build reads.
+ *
+ * `toolRefs` holds the tools the session can call, as `promptToolRefs` names
+ * them; the instructions name a tool only when it holds it.
  */
 export async function buildMemoryToolDeveloperInstructions(
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
 	session?: MemoryInstructionSession,
+	toolRefs: Readonly<Record<string, string>> = {},
 ): Promise<string | undefined> {
-	const root = getMemoryRoot(agentDir, cwd);
+	return (await readMemoryToolDeveloperInstructions(agentDir, cwd, settings, session))(toolRefs);
+}
+
+/**
+ * {@link buildMemoryToolDeveloperInstructions} as one read of the memory: renders of it for different tools (a
+ * session's, its advisors') all show what that read found.
+ */
+export async function readMemoryToolDeveloperInstructions(
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	session?: MemoryInstructionSession,
+): Promise<(toolRefs: Readonly<Record<string, string>>) => string | undefined> {
+	const snapshot = await memoryToolDeveloperInstructionsSnapshot(getMemoryRoot(agentDir, cwd), settings, session);
+	return toolRefs => renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings, toolRefs);
+}
+
+async function memoryToolDeveloperInstructionsSnapshot(
+	root: string,
+	settings: Settings,
+	session: MemoryInstructionSession | undefined,
+): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
 	if (!session) {
 		const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 		memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+		return snapshot;
 	}
 
+<<<<<<< HEAD
 	const key = getMemoryCacheKey(session, root);
+||||||| 571236a1085b
+	const sessionFile = getMemoryInstructionSessionFile(session);
+=======
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const candidate = startupCandidate.getStore();
+	if (candidate?.session === session && candidate.entry.sessionFile === sessionFile) {
+		return candidate.entry.snapshot;
+	}
+>>>>>>> 0937feb22ad2
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
+<<<<<<< HEAD
 	if (cached && sameMemoryCacheKey(cached.key, key)) return cached.value;
+||||||| 571236a1085b
+	if (cached && cached.sessionFile === sessionFile) return cached.value;
+=======
+	if (cached && cached.sessionFile === sessionFile) {
+		return cached.snapshot;
+	}
+>>>>>>> 0937feb22ad2
 
-	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	const persisted = recordedMemorySnapshot(session.sessionManager, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
 	if (!persisted) {
 		// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
@@ -398,7 +628,20 @@ export async function buildMemoryToolDeveloperInstructions(
 			session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 		}
 	}
+<<<<<<< HEAD
 	return cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
+||||||| 571236a1085b
+	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
+	// session's recorded snapshot.
+	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
+	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+=======
+	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
+	// session's recorded snapshot.
+	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
+	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	return snapshot;
+>>>>>>> 0937feb22ad2
 }
 
 /**
@@ -441,6 +684,10 @@ function isMemoryStartupActive(options: MemoryStartupOptions): boolean {
 
 async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	if (!isMemoryStartupActive(options)) return;
+	// A transcript that held messages when the startup began (a resumed one, or one whose memory backend was switched
+	// to local) may hold a request an earlier process sent, which nothing records: the startup leaves the prompt of
+	// such a session alone while its transcript still holds messages.
+	const startedWithMessages = memoryConversationStarted(options.session);
 	await runPhase1(options);
 	if (!isMemoryStartupActive(options)) return;
 	await runPhase2(options);
@@ -450,8 +697,10 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => !(startedWithMessages && memoryConversationStarted(options.session)) && isMemoryStartupActive(options),
 	);
-	if (!isMemoryStartupActive(options)) return;
+	// A host without the commit hook got the summary written at once and rebuilds its prompt now.
+	if (options.session.basePromptCommitHook || !isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
 	await options.session.proposeHeadRefresh?.();
 }
@@ -466,7 +715,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	const currentThreadId = session.sessionManager.getSessionId();
 
 	try {
-		const threads = await collectThreads(session, currentThreadId);
+		const threads = await collectThreads(session, currentThreadId, db);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
 		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
@@ -482,7 +731,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 			logger.debug("Phase1 skipped: no model available");
 			return;
 		}
-		const phase1ApiKey = await modelRegistry.getApiKey(phase1Model, session.sessionId);
+		const phase1ApiKey = await probeModelApiKey(modelRegistry, phase1Model, session.sessionId);
 		if (!phase1ApiKey) {
 			logger.debug("Phase1 skipped: no API key for phase1 model", {
 				provider: phase1Model.provider,
@@ -534,7 +783,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 				sessionId: session.sessionId,
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
 				config,
+				storage: session.sessionManager.getStorage(),
 				metadata: session.agent?.metadataForProvider(phase1Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 
@@ -657,7 +908,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			});
 			return;
 		}
-		const phase2ApiKey = await modelRegistry.getApiKey(phase2Model, session.sessionId);
+		const phase2ApiKey = await probeModelApiKey(modelRegistry, phase2Model, session.sessionId);
 		if (!phase2ApiKey) {
 			markPhase2FailureWithFallback(db, {
 				claim,
@@ -701,6 +952,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
 				sessionId: session.sessionId,
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 			await applyConsolidation(memoryRoot, consolidated);
@@ -773,60 +1025,57 @@ function markPhase2FailureWithFallback(
 	}
 }
 
-/** @internal Exported for unit-testing. */
-export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
+/**
+ * The coarsest timestamp step of a filesystem a session may live on (FAT
+ * records modification times in 2 s steps); it also covers a kernel's coarse
+ * file clock running behind the wall clock.
+ */
+const FILE_TIMESTAMP_STEP_MS = 2_000;
+
+/**
+ * Past sessions in the current session's directory. They are read through the
+ * current session's storage, where its sibling sessions live and which keeps
+ * them as rows rather than files under `session.storage: sql`; stage 1 later
+ * reads each claimed `rolloutPath` through the same storage. Each session's id
+ * and cwd come from its stored bytes ({@link readStoredSlices},
+ * {@link readStoredText}), never from the title slot SQL and Redis storage lay
+ * over the first 256 of them for display.
+ *
+ * A session's header changes only with its file (a move rewrites it in place),
+ * so with the memory store `db` a session whose thread row records the file's
+ * current modification time, at full precision, and size takes its id and cwd
+ * from that row (its cwd in normalized scope form); any other session has its
+ * header read. A stamp taken within {@link FILE_TIMESTAMP_STEP_MS} of the
+ * file's modification time is racy, as git calls an index entry racily clean:
+ * a same-size rewrite in that step leaves both as they were. Such a stamp is
+ * not recorded, so the next start reads that header again.
+ *
+ * @internal Exported for unit-testing.
+ */
+export async function collectThreads(
+	session: AgentSession,
+	currentThreadId?: string,
+	db?: Database,
+): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
-	const files = await fs.readdir(sessionDir);
+	const storage = session.sessionManager.getStorage();
+	await storage.refresh?.({ dirs: [sessionDir] });
+	const rolloutPaths = storage.listFilesSync(sessionDir, "*.jsonl");
+	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
-	for (const name of files) {
-		if (!name.endsWith(".jsonl")) continue;
-		const fullPath = path.join(sessionDir, name);
-		let stat: fsNode.Stats;
+	const stampTakenAtMs = Date.now();
+	for (const fullPath of rolloutPaths) {
+		let stat: SessionStorageStat;
 		try {
-			stat = await fs.stat(fullPath);
+			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
-		let cwd = "";
-		let id = name.slice(0, -6);
-		try {
-			// Bounded head read: session files can grow to hundreds of MBs, but the
-			// session header line always lives at line 1 (or line 2 after a title
-			// slot). Reading a small head slice avoids full-file read and line-split
-			// allocations on startup for every past session. If the candidate line
-			// falls on the slice boundary, fall back to a full read.
-			const HEAD_CAP = 64 * 1024;
-			let isLarge = stat.size > HEAD_CAP;
-			let fileText = isLarge
-				? await peekFile(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
-				: await Bun.file(fullPath).text();
-			let lines = fileText.split(/\r?\n/);
-			let sawTitleSlot = false;
-			for (let i = 0; i < lines.length; i++) {
-				// If the slice was cut before this line terminated, fall back to full read
-				if (isLarge && i === lines.length - 1) {
-					fileText = await Bun.file(fullPath).text();
-					lines = fileText.split(/\r?\n/);
-					isLarge = false;
-				}
-				const line = lines[i].trim();
-				if (!line) continue;
-				const parsed = parseJsonlLenient<Record<string, unknown>>(line);
-				const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
-				if (!sawTitleSlot && header?.type === "title") {
-					sawTitleSlot = true;
-					continue;
-				}
-				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
-					if (typeof header.id === "string") id = header.id;
-				}
-				break;
-			}
-		} catch {
-			// ignore malformed session files
-		}
-
+		const stored = known?.get(fullPath);
+		const { id, cwd } =
+			stored?.rolloutMtimeMs === stat.mtimeMs && stored.rolloutSize === stat.size
+				? stored
+				: await readSessionIdentity(storage, fullPath, stat);
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
@@ -834,11 +1083,14 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
+			rolloutMtimeMs: stat.mtimeMs < stampTakenAtMs - FILE_TIMESTAMP_STEP_MS ? stat.mtimeMs : undefined,
+			rolloutSize: stat.size,
 		});
 	}
 	return threads;
 }
 
+<<<<<<< HEAD
 /**
  * Threads whose session file's mtime differs from their row, carrying the new mtime.
  *
@@ -858,6 +1110,56 @@ async function restatThreads(threads: MemoryThread[]): Promise<MemoryThread[]> {
 		}),
 	);
 	return restated.filter(thread => thread !== undefined);
+||||||| 571236a1085b
+=======
+async function readSessionIdentity(
+	storage: SessionStorage,
+	fullPath: string,
+	stat: SessionStorageStat,
+): Promise<ThreadIdentity> {
+	let cwd = "";
+	let id = path.basename(fullPath, ".jsonl");
+	try {
+		// Bounded head read: session files can grow to hundreds of MBs, but the
+		// session header line always lives at line 1 (or line 2 after a title
+		// slot). Reading a small head slice avoids full-file read and line-split
+		// allocations on startup for every past session. If the candidate line
+		// falls on the slice boundary, fall back to a full read. Both read the
+		// stored bytes: the title slot a store lays over their head for display
+		// can cover the stored header and show a later line's header instead.
+		const HEAD_CAP = 64 * 1024;
+		let isLarge = stat.size > HEAD_CAP;
+		let fileText = isLarge
+			? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
+			: (await readStoredText(storage, fullPath)).text;
+		let lines = fileText.split(/\r?\n/);
+		let sawTitleSlot = false;
+		for (let i = 0; i < lines.length; i++) {
+			// If the slice was cut before this line terminated, fall back to full read
+			if (isLarge && i === lines.length - 1) {
+				fileText = (await readStoredText(storage, fullPath)).text;
+				lines = fileText.split(/\r?\n/);
+				isLarge = false;
+			}
+			const line = lines[i].trim();
+			if (!line) continue;
+			const parsed = parseJsonlLenient<Record<string, unknown>>(line);
+			const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
+			if (!sawTitleSlot && header?.type === "title") {
+				sawTitleSlot = true;
+				continue;
+			}
+			if (header?.type === "session") {
+				if (typeof header.cwd === "string") cwd = header.cwd;
+				if (typeof header.id === "string") id = header.id;
+			}
+			break;
+		}
+	} catch {
+		// ignore malformed session files
+	}
+	return { id, cwd };
+>>>>>>> 0937feb22ad2
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
@@ -874,13 +1176,14 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-function extractPersistableMessages(payload: string): AgentMessage[] {
+function extractPersistableMessages(payload: string, records: readonly EntryPatchRecord[]): AgentMessage[] {
 	const rows = parseJsonlLenient(payload);
 	if (!Array.isArray(rows)) return [];
+	const entries: Record<string, unknown>[] = [];
+	for (const row of rows) if (isRecord(row) && !isEntryPatchRecord(row)) entries.push(row);
+	if (records.length > 0) applyEntryPatches<object>([...entries, ...records]);
 	const messages: AgentMessage[] = [];
-	for (const row of rows) {
-		if (!row || typeof row !== "object") continue;
-		const entry = row as Record<string, unknown>;
+	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
@@ -913,30 +1216,36 @@ const MEMORY_CACHE_RETENTION: CacheRetention = "none";
 /** Byte window used when streaming rollout head/tail for stage-1 input. */
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
-/** Persistable messages from the start of the rollout, in file order, read window by window. */
-async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
-	const decoder = new TextDecoder();
-	let carry: Uint8Array | undefined;
-	let offset = 0;
-	while (offset < size) {
-		const end = Math.min(size, offset + STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(offset, end).bytes();
-		offset = end;
-		const bytes = carry ? Buffer.concat([carry, window]) : window;
-		const cut = offset >= size ? bytes.length : bytes.lastIndexOf(0x0a) + 1;
-		carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
-		if (cut > 0) yield* extractPersistableMessages(decoder.decode(bytes.subarray(0, cut)));
+/** A rollout's UTF-8 bytes, read by range. */
+interface RolloutBytes {
+	size: number;
+	read(start: number, end: number): Promise<Uint8Array>;
+}
+
+/** Read every window through one held descriptor, including across an atomic path replacement. */
+async function heldRolloutFile(handle: fs.FileHandle): Promise<RolloutBytes> {
+	const { size } = await handle.stat();
+	return { size, read: (start, end) => readFileRange(handle, start, end) };
+}
+
+/** The rollout's bytes from its start, read a window of {@link STAGE1_ROLLOUT_WINDOW_BYTES} at a time. */
+async function* frontWindows(rollout: RolloutBytes): AsyncGenerator<Uint8Array> {
+	for (let offset = 0; offset < rollout.size; offset += STAGE1_ROLLOUT_WINDOW_BYTES) {
+		yield await rollout.read(offset, Math.min(rollout.size, offset + STAGE1_ROLLOUT_WINDOW_BYTES));
 	}
 }
 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
-async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromBack(
+	rollout: RolloutBytes,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
-	let end = size;
+	let end = rollout.size;
 	while (end > 0) {
 		const start = Math.max(0, end - STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(start, end).bytes();
+		const window = await rollout.read(start, end);
 		end = start;
 		const bytes = carry ? Buffer.concat([window, carry]) : window;
 		// Bytes before the first newline belong to a line that starts in an earlier window.
@@ -946,54 +1255,209 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
 			continue;
 		}
 		carry = cut > 0 ? bytes.subarray(0, cut) : undefined;
-		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)));
+		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)), records);
 		for (let i = messages.length - 1; i >= 0; i--) yield messages[i];
 	}
 }
 
 /**
- * Build the stage-1 `response_items_json` payload for a rollout file.
- *
- * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)`, but
- * streams the rollout in byte windows and serializes messages from the front and back only until
- * the head/tail budgets fill. Peak memory is bounded by the window size plus the largest single
- * JSONL record (a record spanning windows is carried until its newline), not by rollout size.
+ * The complete lines of a rollout read as `chunks`, in file order, a window of
+ * at most {@link STAGE1_ROLLOUT_WINDOW_BYTES} at a time; a record spanning
+ * windows is carried until its newline, and a last line without one ends the
+ * rollout.
  */
-export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: number): Promise<string> {
-	const file = Bun.file(rolloutPath);
-	// stat() throws for a missing rollout, matching the previous Bun.file().text() failure.
-	const { size } = await file.stat();
-	if (tokenLimit <= 0) return "";
+async function* rolloutLineWindows(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+	let carry: Uint8Array | undefined;
+	for await (const chunk of chunks) {
+		for (let start = 0; start < chunk.byteLength; start += STAGE1_ROLLOUT_WINDOW_BYTES) {
+			const window = chunk.subarray(start, start + STAGE1_ROLLOUT_WINDOW_BYTES);
+			const bytes = carry ? Buffer.concat([carry, window]) : window;
+			const cut = bytes.lastIndexOf(0x0a) + 1;
+			carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
+			if (cut > 0) yield bytes.subarray(0, cut);
+		}
+	}
+	if (carry) yield carry;
+}
+
+/** Persistable messages of a rollout read as `chunks`, in file order, with `records` applied. */
+async function* persistableMessagesFromChunks(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
+	const decoder = new TextDecoder();
+	for await (const lines of rolloutLineWindows(chunks))
+		yield* extractPersistableMessages(decoder.decode(lines), records);
+}
+
+/**
+ * The `entry_patch` records of a rollout read as `chunks`, in file order. A
+ * record sets fields on messages before it, so the messages are read after
+ * every record is known. Only windows and lines that hold the record's custom
+ * type are decoded and parsed: the scan reads the rollout but parses none of
+ * its messages.
+ */
+async function rolloutPatchRecords(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): Promise<EntryPatchRecord[]> {
+	const decoder = new TextDecoder();
+	const records: EntryPatchRecord[] = [];
+	for await (const lines of rolloutLineWindows(chunks)) {
+		if (entryPatchMarkerAt(lines) !== -1) records.push(...entryPatchRecordsIn(decoder.decode(lines)));
+	}
+	return records;
+}
+
+/**
+ * A read of the rollout at `rolloutPath` from its start, each chunk hashed
+ * into `read` (SHA-256) as it passes. With `sameAs`, the hex digest of an
+ * earlier read of it, a read of another body (a full write that landed
+ * between the two reads) throws {@link SessionReadConflictError} once its
+ * chunks run out, so the caller reads the rollout again from its start.
+ */
+async function* hashedRolloutRead(
+	rolloutPath: string,
+	storage: SessionStorage,
+	read: Bun.CryptoHasher,
+	sameAs?: string,
+): AsyncGenerator<Uint8Array> {
+	for await (const chunk of transcriptByteChunks(rolloutPath, storage)) {
+		read.update(chunk);
+		yield chunk;
+	}
+	if (sameAs !== undefined && read.digest("hex") !== sameAs) throw new SessionReadConflictError(rolloutPath);
+}
+
+/** Each stage-1 run writes the rollout's messages again: a deep one skips the `JSON.stringify` that would fail on it. */
+const STAGE1_MESSAGE_JSON = { probeDepth: true } as const;
+
+/**
+ * The stage-1 payload of the rollout whose persistable messages `messages`
+ * gives in file order: the head, and when the whole does not fit, the tail,
+ * read from the back windows of `rollout` (a file), or, with no file, kept
+ * from `messages` as they pass: the newest, the fewest whose text reaches the
+ * tail budget, as the back windows would give them.
+ */
+async function stage1Items(
+	messages: AsyncIterable<AgentMessage>,
+	tokenLimit: number,
+	rollout?: { bytes: RolloutBytes; records: readonly EntryPatchRecord[] },
+): Promise<string> {
 	const maxChars = tokenLimit * 4;
 	const headChars = Math.floor(maxChars * 0.6);
 	const tailChars = maxChars - headChars;
-
 	let head = "[";
 	let truncated = false;
-	for await (const message of persistableMessagesFromFront(file, size)) {
-		head += head.length === 1 ? JSON.stringify(message) : `,${JSON.stringify(message)}`;
-		if (head.length > maxChars) {
-			truncated = true;
-			break;
+	// The kept newest messages are `newest` from index `oldest` on; `tailLength` is the
+	// length of their text as the tail joins them: a `,` before each, and the closing `]`.
+	const newest: string[] = [];
+	let oldest = 0;
+	let tailLength = 1;
+	for await (const message of messages) {
+		const json = stringifyDeepJson(message, STAGE1_MESSAGE_JSON)!;
+		if (!truncated) {
+			head += head.length === 1 ? json : `,${json}`;
+			truncated = head.length > maxChars;
+			// A file's tail is read from its end.
+			if (truncated && rollout) break;
+		}
+		if (rollout) continue;
+		newest.push(json);
+		tailLength += json.length + 1;
+		while (newest.length - oldest > 1 && tailLength - (newest[oldest].length + 1) >= tailChars) {
+			tailLength -= newest[oldest].length + 1;
+			oldest++;
+		}
+		// Let go of the dropped messages once they are most of the array.
+		if (oldest > 64 && oldest * 2 > newest.length) {
+			newest.splice(0, oldest);
+			oldest = 0;
 		}
 	}
 	if (!truncated) {
 		const full = `${head}]`;
 		if (full.length <= maxChars) return full;
 	}
-
-	let tail = "]";
-	let exhausted = true;
-	for await (const message of persistableMessagesFromBack(file, size)) {
-		tail = `,${JSON.stringify(message)}${tail}`;
-		if (tail.length >= tailChars) {
-			exhausted = false;
-			break;
+	let tail: string;
+	if (rollout) {
+		tail = "]";
+		let exhausted = true;
+		for await (const message of persistableMessagesFromBack(rollout.bytes, rollout.records)) {
+			tail = `,${stringifyDeepJson(message, STAGE1_MESSAGE_JSON)}${tail}`;
+			if (tail.length >= tailChars) {
+				exhausted = false;
+				break;
+			}
 		}
+		// Every message consumed: the leading separator is really the array opener.
+		if (exhausted) tail = `[${tail.slice(1)}`;
+	} else {
+		// A tail short of its budget holds every message: its leading separator is really the array opener.
+		tail = `${tailLength < tailChars ? "[" : ","}${newest.slice(oldest).join(",")}]`;
 	}
-	// Every message consumed: the leading separator is really the array opener.
-	if (exhausted) tail = `[${tail.slice(1)}`;
 	return `${head.slice(0, headChars)}\n\n...[truncated]...\n\n${tail.slice(-tailChars)}`;
+}
+
+/**
+ * Build the stage-1 `response_items_json` payload for a rollout file.
+ *
+ * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)` over the
+ * rollout's messages with its `entry_patch` records applied. A first pass finds the records
+ * (a record sets fields on messages before it, and an elide pass's
+ * placeholder must reach the model in place of what it replaced). A file backend then reads byte
+ * windows from the front and back only until the head and tail budgets fill, all through the one
+ * descriptor it opened, so the records and the messages come from one file even when another is
+ * renamed over its path between the passes. Any other storage
+ * (`session.storage: sql`, Redis, an SDK backend) is read in one more pass from its start, through
+ * `readChunks` where it has it, keeping the head and the newest messages that fill the tail:
+ * separate window reads could join the head of one body to the tail of another that a rewrite put
+ * in its place. A full rewrite between two chunks of one pass fails it, and one between the two
+ * passes fails the second, which reads the whole rollout and compares its SHA-256 with the
+ * first's; the passes then read the rollout again from its start. Peak memory includes the head
+ * and tail budgets, a window, the largest single JSONL record (carried until its newline), and
+ * all parsed patch records. The records term grows with the number and payload size of the
+ * rollout's `entry_patch` records. A storage without chunked reads also holds the rollout's text
+ * once, for both passes. The rollout is read through `storage`, where {@link collectThreads}
+ * found it (the current session's).
+ */
+export async function buildStage1RolloutItems(
+	rolloutPath: string,
+	tokenLimit: number,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<string> {
+	// Opening throws for a missing rollout, matching the previous whole-file read failure.
+	if (!(storage instanceof FileSessionStorage)) {
+		await storage.load?.({ paths: [rolloutPath] });
+		storage.statSync(rolloutPath);
+		if (tokenLimit <= 0) return "";
+		return retryRacedRead(async () => {
+			// Without chunked reads the text is read whole either way: once, for both passes.
+			if (!storage.readChunks) {
+				const whole = [new TextEncoder().encode(await storage.readText(rolloutPath))];
+				return stage1Items(persistableMessagesFromChunks(whole, await rolloutPatchRecords(whole)), tokenLimit);
+			}
+			const first = new Bun.CryptoHasher("sha256");
+			const records = await rolloutPatchRecords(hashedRolloutRead(rolloutPath, storage, first));
+			// The message pass reads every chunk (no file tail ends it early), so its digest covers the whole body.
+			const messages = hashedRolloutRead(rolloutPath, storage, new Bun.CryptoHasher("sha256"), first.digest("hex"));
+			return stage1Items(persistableMessagesFromChunks(messages, records), tokenLimit);
+		});
+	}
+	const handle = await fs.open(rolloutPath, "r");
+	try {
+		if (tokenLimit <= 0) return "";
+		// The records and the messages are read through one descriptor: both come from the file it opened.
+		const rollout = await heldRolloutFile(handle);
+		const records = await rolloutPatchRecords(frontWindows(rollout));
+		return await stage1Items(persistableMessagesFromChunks(frontWindows(rollout), records), tokenLimit, {
+			bytes: rollout,
+			records,
+		});
+	} finally {
+		await handle.close();
+	}
 }
 
 async function runStage1Job(options: {
@@ -1005,6 +1469,10 @@ async function runStage1Job(options: {
 	modelMaxTokens: number;
 	config: MemoryRuntimeConfig;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
+	/** Storage the claimed rollout is read from: the session's. */
+	storage: SessionStorage;
 }): Promise<
 	| {
 			kind: "output";
@@ -1014,13 +1482,13 @@ async function runStage1Job(options: {
 	| { kind: "no_output" }
 	| { kind: "failed"; reason: string }
 > {
-	const { claim, modelMaxTokens, config } = options;
+	const { claim, modelMaxTokens, config, storage } = options;
 	try {
 		const budgetTokens = Math.min(
 			config.phase1InputTokenLimit,
 			Math.floor(modelMaxTokens * config.rolloutPayloadPercent),
 		);
-		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens);
+		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens, storage);
 		const inputPrompt = prompt.render(stageOneInputTemplate, {
 			thread_id: claim.threadId,
 			response_items_json: truncatedItems,
@@ -1036,7 +1504,7 @@ async function runStage1Job(options: {
 		});
 
 		if (response.stopReason === "error") {
-			return { kind: "failed", reason: response.errorMessage || "stage1 model error" };
+			return { kind: "failed", reason: errorDisplayText(response) || "stage1 model error" };
 		}
 		const parsed = parseResponseJsonObject(response);
 		if (!parsed) {
@@ -1149,6 +1617,8 @@ async function runConsolidationModel(options: {
 	apiKey: ApiKey;
 	sessionId: string;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
 }): Promise<{
 	memoryMd: string;
 	memorySummary: string;
@@ -1175,7 +1645,7 @@ async function runConsolidationModel(options: {
 		effort: Effort.Medium,
 	});
 	if (response.stopReason === "error") {
-		throw new Error(response.errorMessage || "phase2 model error");
+		throw new Error(errorDisplayText(response) || "phase2 model error");
 	}
 	const parsed = parseResponseJsonObject(response);
 	if (!parsed) throw new Error("phase2 JSON parse failure");
@@ -1322,6 +1792,7 @@ async function completeMemoryPrompt(
 		apiKey: ApiKey;
 		sessionId: string;
 		metadata?: Record<string, unknown>;
+		signal: AbortSignal;
 	},
 	request: { purpose: string; systemPrompt: string; input: string; maxTokens: number; effort: Effort },
 ): Promise<AssistantMessage> {
@@ -1340,6 +1811,8 @@ async function completeMemoryPrompt(
 				},
 				{
 					apiKey,
+					signal: options.signal,
+					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					sessionId: options.sessionId,
 					metadata: options.metadata,
 					maxTokens: request.maxTokens,
@@ -1354,6 +1827,7 @@ async function completeMemoryPrompt(
 		},
 		{
 			provider: model.provider,
+			signal: options.signal,
 			maxAttempts: model.api === "openai-completions" ? 1 : undefined,
 			onAttempt: message => journal?.(message, request.input),
 		},
@@ -1537,9 +2011,15 @@ function computeModelTokenBudget(model: Model, config: MemoryRuntimeConfig): num
 	return Math.max(2048, Math.floor(maxTokens));
 }
 
-async function resolveMemoryModel(options: {
+/**
+ * The model a memory stage runs on: the model of `fallbackRole`, else of `default`, resolved as a typed `@role`
+ * selector is (`resolveTypedModelSelector`): a role whose only match is another provider's copy without credentials
+ * never starts on it, and its `retry.fallbackChains` entry with credentials serves instead. With no role, or none
+ * that serves, the session's model.
+ */
+export async function resolveMemoryModel(options: {
 	modelRegistry: ModelRegistry;
-	session: AgentSession;
+	session: Pick<AgentSession, "settings" | "model">;
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
@@ -1549,13 +2029,20 @@ async function resolveMemoryModel(options: {
 	const models = offline
 		? modelRegistry.getProviderModels(provider!, "chat").filter(model => model.provider === provider)
 		: modelRegistry.getAll();
-	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
-	if (requestedModel) {
-		const resolved = resolveModelRoleValue(requestedModel, models, {
+	const role = session.settings.getModelRole(fallbackRole)
+		? fallbackRole
+		: session.settings.getModelRole("default")
+			? "default"
+			: undefined;
+	if (role) {
+		const resolved = resolveTypedModelSelector({
+			selector: formatModelRoleAlias(role),
 			settings: session.settings,
-			matchPreferences: getModelMatchPreferences(session.settings),
+			modelRegistry,
 		});
-		if (resolved.model) return resolved.model;
+		if (resolved.model && (!cfgOffline.get(session.settings) || resolved.model.provider === provider)) {
+			return resolved.model;
+		}
 	}
 	return session.model ?? models[0];
 }

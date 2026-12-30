@@ -1,8 +1,9 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
@@ -26,6 +27,13 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 		"mnemopi.llmMode": "none",
 		...overrides,
 	});
+	const sessionManager = {
+		getEntries: (): unknown[] => [],
+		getEntriesView: (): unknown[] => sessionManager.getEntries(),
+		getCwd: () => dir.path(),
+		getBranchView: (): unknown[] => sessionManager.getEntries(),
+		appendCustomEntry: () => "",
+	};
 	const state = new MnemopiSessionState({
 		sessionId: SESSION_ID,
 		config: loadMnemopiConfig(settings, dir.path()),
@@ -36,9 +44,10 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 				getApiKeyForProvider: async () => undefined,
 				resolver: () => async () => undefined,
 			} as never,
-			sessionManager: { getEntries: () => [], getCwd: () => dir.path() } as never,
+			sessionManager: sessionManager as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
+			getToolByName: () => undefined,
 			subscribe: () => () => {},
 		} as never,
 	});
@@ -68,6 +77,7 @@ async function recallText(tools: ToolSession, query: string): Promise<string> {
 }
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const state of states.splice(0)) await state.dispose();
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
@@ -95,4 +105,103 @@ it.each([false, true])("only enhanced recall uses the per-instance query cache (
 		counts.push(Number(hit?.recall_count));
 	}
 	expect(counts).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
+});
+
+it("reloads the retained-turn cursor after restoring a conversation instead of duplicating retained turns", async () => {
+	const { state } = startSession({ "mnemopi.autoRetain": true, "mnemopi.retainEveryNTurns": 1 });
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	vi.spyOn(state.session.sessionManager, "getEntries").mockImplementation(() => manager.getEntries());
+	vi.spyOn(state.memory, "retentionCursorRows")
+		.mockResolvedValue([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 3 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 1 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 10 }]);
+	const writes = vi.spyOn(state, "retainMessages").mockResolvedValue(undefined);
+
+	await state.maybeRetainOnAgentEnd([]);
+	const tracking = state.conversationTracking();
+	state.resetConversationTracking();
+	// The failed switch's target has its own cursor, which must not survive rollback.
+	await state.maybeRetainOnAgentEnd([]);
+	state.restoreConversationTracking(tracking);
+
+	// Another process retained this turn while the switch was in progress.
+	manager.appendMessage({ role: "user", content: "third", timestamp: 3 });
+	await state.maybeRetainOnAgentEnd([]);
+	manager.appendMessage({ role: "user", content: "fourth", timestamp: 4 });
+	await state.maybeRetainOnAgentEnd([]);
+
+	expect(
+		writes.mock.calls.map(([messages]) =>
+			messages.filter(message => message.role === "user").map(message => message.content),
+		),
+	).toEqual([["second"], ["fourth"]]);
+	expect(state.lastRetainedTurn).toBe(4);
+});
+
+function retainedTexts(writes: { mock: { calls: Parameters<MnemopiSessionState["retainMessages"]>[] } }): string[][] {
+	return writes.mock.calls.map(([messages]) => messages.map(message => message.content));
+}
+
+it("a retain that cannot read the session leaves its turns owed, and the retain queued behind it sends them", async () => {
+	const { state } = startSession({ "mnemopi.autoRetain": true, "mnemopi.retainEveryNTurns": 1 });
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	vi.spyOn(state.session.sessionManager, "getEntries")
+		.mockImplementation(() => manager.getEntries())
+		.mockImplementationOnce(() => {
+			throw new Error("older body unreadable");
+		});
+	vi.spyOn(state.memory, "retentionCursorRows").mockResolvedValue([]);
+	const writes = vi.spyOn(state, "retainMessages").mockResolvedValue(undefined);
+
+	const failed = state.maybeRetainOnAgentEnd([]);
+	const queued = state.maybeRetainOnAgentEnd([]);
+	await expect(failed).rejects.toThrow("older body unreadable");
+	await queued;
+	expect(retainedTexts(writes)).toEqual([["first", "second"]]);
+	expect(state.lastRetainedTurn).toBe(2);
+});
+
+it("retains nothing for turn ends of a session the state has left, and the next turn end retains the session it holds", async () => {
+	const { state } = startSession({ "mnemopi.autoRetain": true, "mnemopi.retainEveryNTurns": 1 });
+	const left = SessionManager.inMemory();
+	left.appendMessage({ role: "user", content: "turn of the session left", timestamp: 1 });
+	const held = SessionManager.inMemory();
+	held.appendMessage({ role: "user", content: "turn of the session held", timestamp: 2 });
+	vi.spyOn(state.session.sessionManager, "getEntries").mockImplementation(() => left.getEntries());
+	const cursorRows = Promise.withResolvers<never[]>();
+	vi.spyOn(state.memory, "retentionCursorRows").mockResolvedValue([]).mockReturnValueOnce(cursorRows.promise);
+	const writes = vi.spyOn(state, "retainMessages").mockResolvedValue(undefined);
+
+	const running = state.maybeRetainOnAgentEnd([]);
+	const queued = state.maybeRetainOnAgentEnd([]);
+	Object.defineProperty(state.session, "sessionManager", { value: held });
+	state.setSessionId(held.getSessionId());
+	cursorRows.resolve([]);
+	await Promise.all([running, queued]);
+	expect(writes).not.toHaveBeenCalled();
+
+	await state.maybeRetainOnAgentEnd([]);
+	expect(retainedTexts(writes)).toEqual([["turn of the session held"]]);
+	expect(writes.mock.calls[0]![1]).toStartWith(held.getSessionId());
+});
+
+it("an agent-start recall asks about the turns the session held as the run began", async () => {
+	const { state } = startSession({ "mnemopi.autoRecall": true, "mnemopi.recallContextTurns": 2 });
+	const manager = SessionManager.inMemory();
+	for (const content of ["first question", "second question", "third question"]) {
+		manager.appendMessage({ role: "user", content, timestamp: 1 });
+	}
+	vi.spyOn(state.session.sessionManager, "getEntries").mockImplementation(() => manager.getEntries());
+	const recalls = vi.spyOn(state, "collectScopedRecallResults").mockResolvedValue([]);
+
+	const recall = state.maybeRecallOnAgentStart();
+	manager.appendMessage({ role: "user", content: "question while it recalls", timestamp: 2 });
+	await recall;
+	expect(recalls.mock.calls.map(([query]) => query)).toEqual([
+		"Prior context:\n\nuser: second question\n\nthird question",
+	]);
 });

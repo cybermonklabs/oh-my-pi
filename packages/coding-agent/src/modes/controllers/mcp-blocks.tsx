@@ -1,9 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
-import { type Accessor, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
+import type { Accessor, JSXNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+<<<<<<< HEAD
 import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+||||||| 571236a1085b
+=======
+import "../../ui/styles/messages/mcp-connecting";
+>>>>>>> 899836acd5f0
 import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
 
@@ -48,11 +53,9 @@ export function mcpNoteBlock(color: string, text: string): JSXNode {
 	);
 }
 
-/**
- * "Connecting to …" with a spinner until `status` holds the outcome line (already styled). The
- * spinner's timer lives as long as the block's root.
- */
+/** "Connecting to …" with a spinner until `status` holds the outcome line (already styled). */
 export function mcpConnectingBlock(name: string, status: Accessor<string | undefined>): JSXNode {
+<<<<<<< HEAD
 	const frame = signal(0);
 	const timer = setInterval(() => {
 		if (status() === undefined) frame.set(frame() + 1);
@@ -67,10 +70,35 @@ export function mcpConnectingBlock(name: string, status: Accessor<string | undef
 		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
 		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`);
 	};
+||||||| 571236a1085b
+	const frame = signal(0);
+	const timer = setInterval(() => {
+		if (status() === undefined) frame.set(frame() + 1);
+		else clearInterval(timer);
+	}, 80);
+	onCleanup(() => clearInterval(timer));
+	const text = (): string => {
+		const done = status();
+		if (done !== undefined) return done;
+		const frames = currentTheme().symbols.spinnerFrames;
+		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${name}"...`);
+	};
+=======
+	const label = `Connecting to "${name}"...`;
+>>>>>>> 899836acd5f0
 	return (
 		<col>
 			<spacer />
-			{() => <AnsiText text={text()} padX={1} />}
+			{() => {
+				const done = status();
+				if (done !== undefined) return <AnsiText text={done} padX={1} />;
+				return (
+					<row role="omp.mcp.connecting" gap="xs" align="center" term={{ label }}>
+						<spinner tone="muted" />
+						<text tone="muted" text={label} wrap="word" />
+					</row>
+				);
+			}}
 		</col>
 	);
 }

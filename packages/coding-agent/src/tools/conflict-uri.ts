@@ -6,7 +6,7 @@
 import * as fs from "node:fs/promises";
 import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
-import { ToolError } from "./tool-errors";
+import { ToolError, throwIfAborted } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
 import type { InternalWriteResult } from "../internal-urls/types";
 import { writethroughNoop } from "../lsp/writethrough";
@@ -104,12 +104,17 @@ export async function readConflictUri(session: ToolSession, raw: string): Promis
  * model payload: hashline prefixes are stripped here (per-id `conflict://*`
  * directives are parsed before stripping, which would eat their `<id>:` heads).
  * Scoped URIs (`/ours`, `/theirs`, `/base`) are read-only.
+ *
+ * An aborted `signal` stops the write before each file changes. `onWriteBegin` is
+ * called right before the first file changes: from then the caller waits for this
+ * write and reports it.
  */
 export async function writeConflictUri(
 	session: ToolSession,
 	raw: string,
 	content: string,
 	signal: AbortSignal | undefined,
+	onWriteBegin?: () => void,
 ): Promise<InternalWriteResult> {
 	const target = parseTarget(raw);
 	if (target.scope) {
@@ -118,8 +123,17 @@ export async function writeConflictUri(
 		);
 	}
 	const { text: cleanContent, stripped } = stripWriteContent(session, content);
-	if (target.id === "*") return resolveAllConflicts(session, cleanContent, stripped, signal, content);
-	return resolveConflict(session, await requireEntry(session, target.id), cleanContent, stripped, signal);
+	if (target.id === "*") {
+		return resolveAllConflicts(session, cleanContent, stripped, signal, content, onWriteBegin);
+	}
+	return resolveConflict(
+		session,
+		await requireEntry(session, target.id),
+		cleanContent,
+		stripped,
+		signal,
+		onWriteBegin,
+	);
 }
 
 /**
@@ -140,6 +154,7 @@ async function resolveConflict(
 	replacementContent: string,
 	stripped: boolean,
 	signal: AbortSignal | undefined,
+	onWriteBegin?: () => void,
 ): Promise<InternalWriteResult> {
 	const absolutePath = entry.absolutePath;
 	if (!(await fs.exists(absolutePath))) {
@@ -152,7 +167,7 @@ async function resolveConflict(
 	const splice = spliceConflict(originalText, entry, expanded);
 	const newContent = splice.text;
 
-	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, signal);
+	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, signal, onWriteBegin);
 	if (failure) throw new ToolError(`Conflict #${entry.id} was not resolved: ${failure}`);
 	session.bumpFileMutationVersion?.(absolutePath);
 	session.recordFileChange?.({
@@ -194,10 +209,13 @@ async function commitResolution(
 	before: string,
 	after: string,
 	signal: AbortSignal | undefined,
+	onWriteBegin?: () => void,
 ): Promise<string | undefined> {
 	if (after === before) {
 		return "the content reproduces the marker block, so the file would be left unchanged. Write the resolved text (or a token like @ours) without the conflict markers.";
 	}
+	throwIfAborted(signal);
+	onWriteBegin?.();
 	await writethroughNoop(absolutePath, after, signal);
 	if ((await fs.readFile(absolutePath, "utf8")) !== after) {
 		return "the file on disk does not hold the resolution after the write; another write replaced it. Re-read the file to re-register its conflicts.";
@@ -335,7 +353,9 @@ function resolveBulkDirectives(
  * fails (stale anchors, missing base for `@base`, etc.), that file is
  * left untouched and the error is surfaced. Files that succeed are
  * still written. The result text reports per-file counts so the agent
- * can re-read the failed files and retry.
+ * can re-read the failed files and retry. An abort before any file write
+ * begins ends the call as aborted; after a write begins, each file not yet
+ * written is left untouched and reported as not written.
  */
 async function resolveAllConflicts(
 	session: ToolSession,
@@ -343,6 +363,7 @@ async function resolveAllConflicts(
 	stripped: boolean,
 	signal: AbortSignal | undefined,
 	rawContent: string,
+	onWriteBegin?: () => void,
 ): Promise<InternalWriteResult> {
 	const history = getConflictHistory(session);
 	await reconcileRegisteredConflicts(history);
@@ -383,6 +404,11 @@ async function resolveAllConflicts(
 	const failedFiles: { displayPath: string; count: number; error: string }[] = [];
 	let totalResolvedIds = 0;
 	let totalEchoTrimmed = 0;
+	let writeBegan = false;
+	const beginWrite = () => {
+		writeBegan = true;
+		onWriteBegin?.();
+	};
 
 	for (const [absolutePath, fileEntries] of byFile) {
 		const sample = fileEntries[0]!;
@@ -439,7 +465,17 @@ async function resolveAllConflicts(
 			continue;
 		}
 
-		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal);
+		// Before any write begins, abort the call; afterwards, report each file left unwritten.
+		if (signal?.aborted) {
+			if (!writeBegan) throwIfAborted(signal);
+			failedFiles.push({
+				displayPath: sample.displayPath,
+				count: fileEntries.length,
+				error: "not written: the call was aborted",
+			});
+			continue;
+		}
+		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal, beginWrite);
 		if (commitFailure) {
 			failedFiles.push({ displayPath: sample.displayPath, count: fileEntries.length, error: commitFailure });
 			continue;

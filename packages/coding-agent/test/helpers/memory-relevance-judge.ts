@@ -7,15 +7,26 @@ import {
 	type Questions,
 	tokenUsage,
 } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ChainJudge, JudgeKind } from "@oh-my-pi/pi-coding-agent/judgment";
 
 /** Present `judge` as the judge-role chain's only candidate, of `kind`. */
-export function judgeChain(judge: Judge, kind: JudgeKind = "native"): Pick<ChainJudge, "withCandidate"> {
-	return { withCandidate: (run, _options) => run(judge, kind) };
+export function judgeChain(
+	judge: Judge,
+	kind: JudgeKind = "native",
+): Pick<ChainJudge, "withCandidate" | "primaryModel"> {
+	const model =
+		kind === "native"
+			? getBundledModel("typesafe", "jev-latest")
+			: kind === "local"
+				? getBundledModel("local", "qwen2.5-1.5b")
+				: getBundledModel("anthropic", "claude-sonnet-4-6");
+	if (!model) throw new Error(`memory-relevance fixture: no bundled ${kind} judge`);
+	return { primaryModel: () => model, withCandidate: (run, _options) => run(judge, kind) };
 }
 
 /** A memory-relevance judge that records how many memories each request asked about. */
-export interface MemoryRelevanceJudgeFixture extends Judge, Pick<ChainJudge, "withCandidate"> {
+export interface MemoryRelevanceJudgeFixture extends Judge, Pick<ChainJudge, "withCandidate" | "primaryModel"> {
 	readonly requests: number[];
 }
 

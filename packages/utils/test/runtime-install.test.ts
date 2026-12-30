@@ -16,6 +16,7 @@ import {
 	writeRuntimeManifest,
 } from "../src/runtime-install";
 import { waitForReadyFile } from "./helpers/Uutils2";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const tempDirs: string[] = [];
 const resolverUninstalls: Array<() => void> = [];
@@ -389,7 +390,7 @@ describe("ensureRuntimeInstalled install lock", () => {
 			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				env: createProductionChildEnv({ PATH: process.env.PATH }),
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "pipe",

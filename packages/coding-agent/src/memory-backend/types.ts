@@ -13,6 +13,7 @@ import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
+import type { RecallChangesReport } from "./recall-entry";
 
 export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
 
@@ -97,14 +98,57 @@ export interface MemoryBackendStartOptions {
 export interface MemoryPromptPreparation {
 	context?: string;
 	/**
+	 * `context` is the recall this transcript already delivered, read back from the session
+	 * rather than recalled again: the transcript's requests carried it.
+	 */
+	reused?: boolean;
+	/** Deliver `context` as a hidden recall message, never by changing the system prompt. */
+	hidden?: true;
+	/**
 	 * Model-facing note delivered with this turn's user message, e.g. what changed in the
 	 * memories a reused recall holds. Persisted in the transcript as a hidden custom message
 	 * whose `details` carry the backend's bookkeeping, so both land only once delivered.
 	 */
-	notice?: { content: string; details: unknown };
+	notice?: RecallChangesReport;
+	/** Whether this recall could still be committed, without changing backend state. */
+	canCommit?(): boolean;
 	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
 	commit(): boolean;
 }
+
+/** Options of {@link MemoryBackend.buildDeveloperInstructions}. */
+export interface MemoryInstructionsOptions {
+	/**
+	 * The session's task recursion depth (0 or absent for a top-level session). The first prompt build runs before
+	 * `start`, so a backend whose instructions differ for a subagent reads it here, not from its own session state.
+	 */
+	taskDepth?: number;
+	/** Startup builds run before AgentSession exists; restore per-session state from this manager. */
+	sessionManager?: SessionManager;
+}
+
+/** Who a render of the memory instructions is for. */
+export interface MemoryInstructionsAudience {
+	/**
+	 * The tools the audience can call, each by the name a prompt refers to it by (`promptToolRefs`): its top-level
+	 * tools and its tools mounted as commands. Instructions tell the model to use only these tools; an advisor's block
+	 * names none (`{}`).
+	 */
+	toolRefs: Readonly<Record<string, string>>;
+	/**
+	 * The conversation carries the recall itself (`AgentSession.memoryRecall`), as a hidden message or as the system
+	 * prompt's own last block: leave out the recall the backend adopted, which the prompt would otherwise send a
+	 * second time.
+	 */
+	recallDelivered?: boolean;
+}
+
+/**
+ * The memory instructions as one read of a backend's memory found them: text that reads the same for every audience,
+ * or a render of that one read for each audience. A prompt build reads once and renders its session's instructions
+ * and its advisors' block from that read, so both carry the same memory.
+ */
+export type MemoryInstructions = string | ((audience: MemoryInstructionsAudience) => string | undefined);
 
 export interface MemoryBackend {
 	readonly id: MemoryBackendId;
@@ -119,23 +163,19 @@ export interface MemoryBackend {
 	start(options: MemoryBackendStartOptions): void | Promise<void>;
 
 	/**
-	 * Markdown injected as the system-prompt append section.
+	 * Markdown injected as the system-prompt append section: one read of the backend's memory, which the caller
+	 * renders for each audience (`renderMemoryInstructions`). A render reads nothing more: it holds what this read found.
 	 * Returned on every prompt rebuild via `proposeHeadRefresh()`.
 	 * `cwd` is the session's project directory and selects project-scoped memory.
-	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
-	 * session). The first rebuild runs before `start`, so a backend whose instructions
-	 * differ for a subagent reads it here, not from its own session state.
-	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
-	 * backend that records per-session state can resume it from the session file.
+	 * Task depth and the startup manager are supplied in `options`.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
 		cwd: string,
 		settings: Settings,
 		session?: AgentSession,
-		taskDepth?: number,
-		sessionManager?: SessionManager,
-	): Promise<string | undefined>;
+		options?: MemoryInstructionsOptions,
+	): Promise<MemoryInstructions | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;
@@ -177,6 +217,8 @@ export interface MemoryBackend {
 		session: AgentSession,
 		promptText: string,
 		signal?: AbortSignal,
+		/** A withdrawable input must not supersede another recall until it is accepted. */
+		staged?: boolean,
 	): Promise<MemoryPromptPreparation | undefined>;
 
 	/**

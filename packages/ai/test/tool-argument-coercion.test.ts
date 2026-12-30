@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "./helpers/deep-nesting";
 
 type Props = Record<string, unknown>;
 type Case = [title: string, schema: unknown, args: unknown, expected: unknown];
@@ -655,6 +656,86 @@ describe("null and empty-string handling", () => {
 	});
 });
 
+/** {@link run} for a tool marked `lenientArgValidation`. */
+function runLenient(schema: unknown, args: unknown): unknown {
+	return validateToolArguments(
+		{ name: "t", description: "", parameters: schema as never, lenientArgValidation: true },
+		{ type: "toolCall", id: "call", name: "t", arguments: args as ToolCall["arguments"] },
+	);
+}
+
+describe("lenient tools keep the keys the model wrote (#12871)", () => {
+	it("drops an unrecognized key for an ordinary tool, but restores it for a lenient one", () => {
+		// An ordinary tool gets the LLM-quirk repair: the unknown key is dropped and the call proceeds. A tool with
+		// lenientArgValidation owns its own refusal, so it must still see the key the model wrote.
+		const schema = closed({ op: str });
+		const args = { op: "done", extra: "typo" };
+		expect(run(schema, args)).toEqual({ op: "done" });
+		expect(runLenient(schema, args)).toEqual({ op: "done", extra: "typo" });
+	});
+
+	it("keeps every other repair when it restores a lenient tool's unknown keys", () => {
+		// Restoring the key must not cost the rest of the call's repairs: the numeric string is still coerced, a
+		// nested unknown key is restored at its own path, and the caller's arguments object is never mutated.
+		const schema = closed({ timeout: num, opts: closed({ mode: str }, []) }, ["timeout"]);
+		const args = { timeout: "300", extra: 1, opts: { mode: "fast", stray: true } };
+		expect(runLenient(schema, args)).toEqual({ timeout: 300, extra: 1, opts: { mode: "fast", stray: true } });
+		expect(args).toEqual({ timeout: "300", extra: 1, opts: { mode: "fast", stray: true } });
+	});
+
+	it("restores a lenient tool's keys newest-first, so a deleted parent keeps its deleted child", () => {
+		// The validator reports /opts/extra and then /opts: the parent's recorded value already lacks the child, so
+		// undoing oldest-first loses it.
+		const schema = { allOf: [closed({ opts: closed({ mode: str }, []) }, []), closed({}, [])] };
+		const args = { opts: { mode: "fast", extra: 1 } };
+		expect(runLenient(schema, args)).toEqual({ opts: { mode: "fast", extra: 1 } });
+	});
+
+	it("restores the value the model wrote when a later repair reintroduced the same key", () => {
+		// The spill heal pulls a second `extra` out of `op`'s in-band syntax after the first pass already deleted the
+		// written one; the tool must see the written value, not the spill artifact.
+		const schema = closed({ op: { enum: ["done"] } });
+		const args = { op: "done</arg_key>\n<arg_key>extra</arg_key>\n<arg_value>spilled", extra: "original" };
+		expect(runLenient(schema, args)).toEqual({ op: "done", extra: "original" });
+	});
+
+	it("restores a key deleted by a nested union-branch repair at its own path", () => {
+		// A union branch repaired during normalization deletes the unknown key relative to the nested value; it must
+		// come back at /v/extra, not /extra. The `kind` tag selects the first branch as authoritative; only an
+		// authoritative branch's unknown keys are deleted (speculative ones never).
+		const schema = closed(
+			{
+				v: {
+					anyOf: [closed({ kind: { const: "a" }, a: num }, []), closed({ kind: { const: "b" }, b: str }, [])],
+				},
+			},
+			[],
+		);
+		const args = { v: { kind: "a", a: "1", extra: true } };
+		expect(run(schema, args)).toEqual({ v: { kind: "a", a: 1 } });
+		expect(runLenient(schema, args)).toEqual({ v: { kind: "a", a: 1, extra: true } });
+	});
+
+	it("never restores a key a rejected union candidate deleted over the adopted branch's repair", () => {
+		// The tag-selected (authoritative) first candidate treats `x` as unknown and deletes it, then still fails on
+		// `a`; the second declares `x` a number, coerces "1" to 1, and is adopted. Restoring the rejected candidate's
+		// record would put the raw "1" back over that repair.
+		const schema = closed(
+			{
+				v: {
+					anyOf: [
+						closed({ kind: { const: "a" }, k: str, a: num }, []),
+						closed({ kind: str, k: str, a: str, x: num }, []),
+					],
+				},
+			},
+			[],
+		);
+		const args = { v: { kind: "a", k: null, a: "s", x: "1" } };
+		expect(runLenient(schema, args)).toEqual({ v: { kind: "a", a: "s", x: 1 } });
+	});
+});
+
 describe("string|array union (regression: #1788)", () => {
 	// `search`/`gh` declare `paths` as union(string, array<string>). Some providers (Z.AI / GLM)
 	// double-serialize arrays into JSON strings, which the union would accept as a literal path.
@@ -866,6 +947,7 @@ describe("In-band arg spill healing", () => {
 	});
 });
 
+<<<<<<< HEAD
 describe("invalid schema regexes", () => {
 	it("blames the schema, not the value", () => {
 		expect(errorOf(() => run(open({ q: { type: "string", pattern: "[" } }), { q: "x" }))).toContain(
@@ -905,5 +987,52 @@ describe("property names shadowing Object.prototype", () => {
 	it("rejects a present key whose dependency is an absent inherited name", () => {
 		const schema = { ...open({ to: str }, []), dependentRequired: { to: ["toString"] } };
 		expect(errorOf(() => run(schema, { to: "now" }))).toContain('toString: is required when "to" is present');
+||||||| 571236a1085b
+=======
+describe("deep and structured tool arguments", () => {
+	it("stringifies an object nested past the native JSON writer's stack for a string field", () => {
+		const result = run(type({ payload: type("string") }), { payload: nestedChain() }) as { payload: string };
+		expect(result.payload).toBe(nestedChainJson());
+	});
+
+	it("keeps a Date beside a coerced field", () => {
+		const result = run(type({ flag: "boolean", when: "unknown" }), { flag: "true", when: new Date(0) }) as {
+			flag: unknown;
+			when: unknown;
+		};
+		expect(result.flag).toBe(true);
+		expect(result.when).toBeInstanceOf(Date);
+		expect((result.when as Date).getTime()).toBe(0);
+	});
+
+	const uniqueSchema = { type: "object", properties: { items: { type: "array", uniqueItems: true } } };
+
+	it("rejects deeply nested equal items under uniqueItems and accepts distinct leaves", () => {
+		expect(() => run(uniqueSchema, { items: [nestedChain(), nestedChain()] })).toThrow("items/1: must be unique");
+		const accepted = run(uniqueSchema, { items: [nestedChain({ leaf: "a" }), nestedChain({ leaf: "b" })] }) as {
+			items: unknown[];
+		};
+		expect(accepted.items.map(item => nestingOf(item))).toEqual([
+			{ levels: DEEP_LEVELS, bottom: { leaf: "a" } },
+			{ levels: DEEP_LEVELS, bottom: { leaf: "b" } },
+		]);
+	}, 30_000);
+
+	it("accepts different Dates under uniqueItems and rejects equal Dates", () => {
+		const accepted = run(uniqueSchema, { items: [new Date(0), new Date(1)] }) as { items: unknown[] };
+		expect(accepted.items.map(item => (item instanceof Date ? item.getTime() : item))).toEqual([0, 1]);
+		expect(() => run(uniqueSchema, { items: [new Date(0), new Date(0)] })).toThrow("items/1: must be unique");
+	});
+
+	it("compares an own __proto__ key as a key under uniqueItems", () => {
+		const items: unknown[] = JSON.parse('[{"__proto__":{}},{"b":1}]');
+		const accepted = run(uniqueSchema, { items }) as { items: object[] };
+		expect(accepted.items.map(item => Object.keys(item))).toEqual([["__proto__"], ["b"]]);
+	});
+
+	it("compares an own __proto__ key as a key under const", () => {
+		const schema = { type: "object", properties: { value: { const: { mode: "a" } } } };
+		expect(() => run(schema, JSON.parse('{"value":{"__proto__":{}}}'))).toThrow("value: must equal const value");
+>>>>>>> 899836acd5f0
 	});
 });

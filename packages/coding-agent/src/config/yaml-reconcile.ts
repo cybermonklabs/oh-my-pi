@@ -55,8 +55,9 @@ function reconcileMap(
 	target: Record<string, unknown>,
 ): void {
 	for (const key of new Set([...Object.keys(base), ...Object.keys(target)])) {
-		const before = base[key];
-		const value = target[key];
+		// Own keys only: a `__proto__` key one side lacks would read that side's prototype.
+		const before = Object.hasOwn(base, key) ? base[key] : undefined;
+		const value = Object.hasOwn(target, key) ? target[key] : undefined;
 		if (Bun.deepEquals(before, value)) continue;
 		const childPath = [...path, key];
 		if (Object.hasOwn(base, key) && !doc.hasIn(childPath)) {

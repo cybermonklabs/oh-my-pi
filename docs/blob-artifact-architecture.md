@@ -47,7 +47,7 @@ Artifact types live in this directory:
 
 The spill root is `resolveLocalRoot()`: `<session-dir>/local`, except that Windows paths of 180+ characters fall back to `$TMPDIR/omp-local/<sessionId>`. A session without a session file (`--no-session`) spills to `$TMPDIR/omp-local/<sessionId>` on disk; there are no in-memory artifacts.
 
-Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one `local://` root and one numeric spill ID space.
+Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one `local://` root. Spill IDs come from one source per process; subagents in worker threads claim theirs on main (`allocatePath` over RPC).
 
 ## ID and name allocation schemes
 
@@ -62,18 +62,19 @@ Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one
 
 No session-local counter is used.
 
-### Artifact IDs: session-local monotonic integer
+### Artifact IDs: clock-based integers, unique without a scan
 
-`ArtifactManager` creates the `local://` root lazily and scans existing `<N>.log` files on first allocation to find the maximum numeric ID, setting `nextId = max + 1`. Concurrent first allocations share the same initialization promise so they cannot reseed the counter and hand out duplicates.
+`ArtifactManager` creates the `local://` root lazily. It reads no transcript to pick an ID: each process has one ID source (`spillIdSource`). The first ID is `Date.now() * 1000` (the clock in microseconds) plus a random 0-999 drawn once per process; each later ID is the larger of the previous ID plus one and the clock plus that same random part. Each manager also has its own floor: one past the largest `<N>.log` at the root, read once at the manager's first spill (after a move's copy into the root settles; concurrent first spills share that one read). A manager whose floor is ahead of the clock's run gets IDs at or above its floor, off the run, so other sessions' IDs stay with the clock; the run passes over those IDs when it reaches them, so no ID repeats in the process. IDs stop below `SPILL_ID_CEILING` (2^53 - 2^32): a root name at or above it sets no floor, and a spill that would need a higher ID fails.
 
 Allocation behavior:
 
 - file format: `{id}.log` (no tool type in the name; the tool type passed to `allocateOutputArtifact()` is ignored)
-- IDs are sequential strings (`"0"`, `"1"`, ...)
-- each id's file is claimed exclusively (`wx`) before content lands, so a model-written `7.log` at the `local://` root is skipped, never overwritten; the spill root is shared with the agent's own `local://` writes
-- resume does not overwrite existing spills because the scan happens before allocation
+- IDs are plain decimal strings (`"1798414502811456"`): 16 digits until about the year 2255, below 2^53. IDs an older omp gave count from `"0"`, so they never equal a new one and still resolve.
+- each id's file is claimed exclusively (`wx`) before content lands, so a model-written file at an ID's name is passed over for the next ID, never overwritten; the spill root is shared with the agent's own `local://` writes
+- a session whose root lacks spills its transcript names (moved, branched or forked without them) gives none of their IDs to new output: new IDs are past the clock, and so past every ID an earlier process of this clock gave
+- known limit: a new ID can repeat an ID X another process gave only when X's file is gone from the root, X is above every spill ID the root held at the manager's first spill, and this process's clock, in microseconds, has not passed X: the clock went back past X (an NTP step, a VM restore, a move to a machine whose clock is behind), this process takes IDs within about a millisecond of the one that gave X (the same millisecond, or the next after a run of IDs that counted past that millisecond's end) with a random part that reaches X, or X was given above the clock because its root held a spill name ahead of the clock (a file written under a clock that was ahead, or named by hand). The exclusive create catches a repeat whose file exists.
 
-If the root is missing, initialization creates it and allocation starts from `0`.
+If the root is missing, the first spill creates it.
 
 `ArtifactManager.save()` uses `writeArtifact()`: writes to a temporary sibling, verifies byte count, file size, and readability, then publishes atomically. Failure removes the temporary file and preserves an existing destination.
 
@@ -81,7 +82,11 @@ Spills are ordinary `local://` files: writable, listed, and completed like any o
 
 ### Agent output IDs (`agent://`)
 
-`AgentOutputManager` allocates IDs from the requested name, cleaned to `A-Za-z0-9_-` (a name that cleans to nothing gets a generated one), used as is the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`). The advisor transcript stem and pinned-HUD toggle sentinel are reserved, and for an ID without a parent prefix so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
+`AgentOutputManager` cleans requested names to `A-Za-z0-9_-`; a missing name, or one that cleans to nothing, gets a generated one. With cross-instance messaging enabled, digit-only names get an `Agent` prefix to distinguish them from PIDs. Repeated names get a suffix (`-2`, `-3`, …), without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`).
+
+Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`).
+
+The advisor transcript stem is reserved. For an ID without a parent prefix, each fixed entry of the session folder is reserved (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
 
 ## Persistence dataflow
 
@@ -106,12 +111,20 @@ This keeps session JSONL compact while preserving recoverability.
 
 When opening a session (`setSessionFile`), after migrations, `SessionManager` runs `resolveBlobRefsInEntries()`.
 
-For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`:
+For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`, the loader first restores missing mirrored blobs to the local content-addressed cache.
+A tier that implements optional `SessionBlobTier.readToFile` downloads to a staging file; the local store verifies the content hash before publishing that file.
+Normal and read-only display loads retain those image references instead of allocating base64 for the whole history.
+Tiers without `readToFile` retain the buffered behavior: image bytes become base64, and provider URL bytes become the original data URL in the loaded entries.
 
-- reads blob bytes from blob store,
-- converts image-block bytes back to base64,
-- converts provider `image_url` blobs back to the original string,
-- mutates in-memory entry fields for runtime consumers.
+Byte-consuming boundaries materialize detached copies, leaving retained history unchanged:
+
+- `SessionManager.resolveRequestImages<T>` resolves cached file-tier images for provider requests and native compaction.
+- `SessionManager.resolveReadOnlyImages<T>` also restores missing tier bytes without writing blobs or references back to the tier; HTML/share exports and RPC entry/tree retrieval use this boundary.
+- Image descriptions read verified cached bytes when their bounded worker prepares an image.
+
+Both manager methods preserve the array's element type.
+They verify each image or provider data URL buffer against its reference before conversion; a mismatch rejects the detached read without changing retained entries or repairing the cache.
+Read-only transcript display stays file-backed; it does not call the detached byte resolver for the whole transcript.
 
 Snapcompact preserved frames remain blob references on eager load. Context rebuilding checks stored byte sizes and resolves only frames retained by the frame budget; missing frames are dropped rather than sent to a provider as storage references.
 
@@ -150,7 +163,9 @@ Transcript rebuilds also read capture errors from historical per-job fields. A h
 
 ### `blob:` references
 
-`blob:sha256:<hash>` is a persistence reference inside session entry payloads, not an internal URL scheme handled by the router. `SessionManager` resolves it during load. Malformed suffixes are rejected by `parseBlobRef()` before any path join, logged, and left unchanged rather than being read from the blob directory.
+`blob:sha256:<hash>` is a persistence reference inside session entry payloads, not an internal URL scheme handled by the router.
+Buffered loads resolve it during load; file-capable tiers retain image references for display and resolve detached copies at byte-consuming boundaries.
+Malformed suffixes are rejected by `parseBlobRef()` before any path join, logged, and left unchanged rather than being read from the blob directory.
 
 ### `local://<id>.log` (spills)
 
@@ -196,9 +211,9 @@ Read tool integration:
 
 ### Resume
 
-- `ArtifactManager` scans existing `{id}.log` files at the `local://` root once on first allocation and continues numbering.
+- `ArtifactManager` reads the `local://` root's `{id}.log` names once at the first spill: new spill IDs come from the process's ID source, above that floor, and the exclusive create passes over an existing file.
 - `AgentOutputManager` scans existing `.md` and child `.jsonl` IDs and continues name suffixing.
-- `SessionManager` rehydrates blob refs to base64/data URLs on load.
+- `SessionManager` restores blob bytes to its cache; buffered tiers hydrate base64/data URLs on load, while file-capable tiers retain image references until a byte-consuming boundary.
 
 ### Fork
 
@@ -211,8 +226,7 @@ Read tool integration:
 
 ID implications after fork:
 
-- if copy succeeded, artifact counters in the new session continue after max copied ID when the new `ArtifactManager` first scans,
-- if copy failed/skipped, new session artifact IDs start from `0`.
+- new spill IDs in the new session come from the process's ID source whether the copy succeeded or not, so they take neither a copied spill's ID nor a missing one's (within the known limit above).
 
 Blob implications after fork:
 
@@ -231,7 +245,7 @@ When the destination artifact directory already exists — for example, a sessio
 | Blob file missing during image-block rehydration          | Warn and keep `blob:sha256:` ref string in memory                                                        |
 | Blob file missing during provider `image_url` rehydration | Warn and keep `blob:sha256:` ref string in memory                                                        |
 | Blob read ENOENT via `BlobStore.get`                      | Returns `null`                                                                                           |
-| `local://` root missing (`ArtifactManager.listFiles`)     | Returns empty list (allocation can start fresh)                                                          |
+| `local://` root missing (`ArtifactManager.allocatePath`)  | Created on the first spill; the floor is 0                                                               |
 | No session for `local://`                                 | Throws `No session - local:// unavailable`                                                               |
 | No registered artifact dirs (`agent://`)                  | Throws `No session - agent outputs unavailable`                                                          |
 | Registered artifact dirs missing on disk                  | Throws explicit `No artifacts directory found`                                                           |

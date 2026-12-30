@@ -28,6 +28,7 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
+<<<<<<< HEAD
 import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
@@ -52,6 +53,21 @@ import {
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 import { VoiceTransport, type VoiceTransportOptions } from "./voice-transport";
+||||||| 571236a1085b
+import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
+import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
+import { DEFAULT_LIVE_VOICE } from "./voices";
+import { rmsLevel } from "../stt/wav";
+=======
+import { OPENAI_LIVE_ROUTE, OpenAILiveTransport } from "./openai-transport";
+import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
+import { cfgLiveProvider } from "./settings";
+import { CODEX_LIVE_ROUTE, type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
+import { DEFAULT_LIVE_VOICE } from "./voices";
+import { rmsLevel } from "../stt/wav";
+>>>>>>> 899836acd5f0
 
 /** Why a call on a voice model refuses audio elsewhere: only the WebRTC models reach a viewer's devices. */
 const HOST_AUDIO_ONLY =
@@ -102,6 +118,9 @@ function isCallActivity(event: LiveServerEvent): boolean {
 			return false;
 	}
 }
+
+/** Why a start ends when a stop is asked for before the call is up. */
+const STOPPED_WHILE_CONNECTING = "The live call was stopped while it connected";
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -235,11 +254,32 @@ export class LiveSessionController {
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
 
+<<<<<<< HEAD
 	#transport: LiveCall | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #voiceModel}. */
+||||||| 571236a1085b
+	#transport: LiveTransport | undefined;
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+=======
+	#transport: LiveTransport | OpenAILiveTransport | undefined;
+	/** Whether the call runs on GPT-Live's API (`live.provider: openai`), read at start. */
+	#openai = false;
+	/**
+	 * The custom server set by `live.endpoint`, resolved at start; unset uses Codex. GPT-Live's route takes the
+	 * `openai` provider's base URL instead, so the endpoint is not resolved for it.
+	 */
+>>>>>>> 899836acd5f0
 	#endpoint: LiveEndpoint | undefined;
+<<<<<<< HEAD
 	/** The voice model of a call without a custom endpoint, resolved at start and moved by {@link switchModel}. */
 	#voiceModel: LiveVoiceModel | undefined;
+||||||| 571236a1085b
+=======
+	/**
+	 * Passed to the transport as its `signal`. A stop before the call is up aborts it, which ends the request that
+	 * opens the call and the sideband's attempts at once; a stop aborts it before closing the transport in any case.
+	 */
+>>>>>>> 899836acd5f0
 	readonly #transportAbort = new AbortController();
 	/**
 	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
@@ -307,6 +347,7 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+<<<<<<< HEAD
 	/** `live.idleStopMinutes` for this call; 0 until it connects, and for a caller-owned peer. */
 	#idleMinutes = 0;
 	/** `performance.now()` of the last sign of use; the call idles out one period after it. */
@@ -321,6 +362,15 @@ export class LiveSessionController {
 	#endedIdleAfterMinutes: number | undefined;
 	/** The microphone hearing sound, so an idle deadline does not cut off words not transcribed yet. */
 	readonly #inputActivity = new OutputActivity(() => {});
+||||||| 571236a1085b
+=======
+	/**
+	 * Whether the route can repeat a line it has finished (Codex), so the same text right after it is
+	 * dropped. GPT-Live's transport delivers each event once and finishes a line only when the other
+	 * speaker starts, so there the same text again is a new line, such as a second "yes".
+	 */
+	#finishedLinesRepeat = true;
+>>>>>>> 899836acd5f0
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -389,11 +439,21 @@ export class LiveSessionController {
 		}
 
 		try {
+<<<<<<< HEAD
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
 			if (!this.#endpoint) this.#voiceModel = await this.#resolveVoiceModel();
 			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
 				throw new Error(HOST_AUDIO_ONLY);
 			}
+||||||| 571236a1085b
+			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+=======
+			const openai = cfgLiveProvider.get(this.#session.settings) === "openai";
+			this.#openai = openai;
+			this.#finishedLinesRepeat = !openai;
+			// `live.endpoint` replaces Codex; GPT-Live's route takes the `openai` provider's base URL instead.
+			this.#endpoint = openai ? undefined : await resolveLiveEndpoint(this.#session.settings);
+>>>>>>> 899836acd5f0
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -402,6 +462,7 @@ export class LiveSessionController {
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
+<<<<<<< HEAD
 			this.#instructions = prompt.render(this.#instructionsTemplate, currentUser());
 			this.#priorHistory = this.#sessionHistory();
 			const route =
@@ -429,11 +490,99 @@ export class LiveSessionController {
 				callId: this.#callRecordId,
 				voice: this.#voiceInUse,
 				model: this.#model(),
+||||||| 571236a1085b
+			const user = currentUser();
+			const instructions = prompt.render(this.#instructionsTemplate, user);
+			const transport = new LiveTransport({
+				authStorage: this.#session.modelRegistry.authStorage,
+				endpoint: this.#endpoint,
+				sessionId: this.#session.sessionId,
+				instructions,
+				voice: this.#voice,
+				sdpOffer: this.#sdpOffer,
+				signal: this.#transportAbort.signal,
+				callbacks: {
+					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
+					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
+				},
+			});
+			this.#transport = transport;
+			await transport.connect();
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped while connecting.");
+			}
+			this.#assertProviderAllowed();
+			if (this.#muted) await transport.setMuted(true);
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped before recording began.");
+			}
+			if (this.#sdpOffer !== undefined) {
+				this.#refreshAudioPhase();
+				return;
+			}
+			const recorder = new AudioCapture(16_000, (error, samples) => {
+				if (error) {
+					this.#reportFailure(error);
+					return;
+				}
+				this.#handleMicrophoneAudio(samples);
+=======
+			const user = currentUser();
+			const instructions = prompt.render(this.#instructionsTemplate, user);
+			const callbacks = {
+				onEvent: (event: LiveServerEvent) => this.#guardEvent(() => this.#handleLiveEvent(event)),
+				onOutputLevel: (level: number) => this.#guardEvent(() => this.#handleOutputLevel(level)),
+			};
+			const transport = openai
+				? new OpenAILiveTransport({
+						registry: this.#session.modelRegistry,
+						sessionId: this.#session.sessionId,
+						instructions,
+						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
+						callbacks,
+					})
+				: new LiveTransport({
+						authStorage: this.#session.modelRegistry.authStorage,
+						endpoint: this.#endpoint,
+						sessionId: this.#session.sessionId,
+						instructions,
+						voice: this.#voice,
+						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
+						callbacks,
+					});
+			this.#transport = transport;
+			await transport.connect();
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped while connecting.");
+			}
+			this.#assertProviderAllowed();
+			if (this.#muted) await transport.setMuted(true);
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped before recording began.");
+			}
+			if (this.#sdpOffer !== undefined) {
+				this.#refreshAudioPhase();
+				return;
+			}
+			const recorder = new AudioCapture(16_000, (error, samples) => {
+				if (error) {
+					this.#reportFailure(error);
+					return;
+				}
+				this.#handleMicrophoneAudio(samples);
+>>>>>>> 899836acd5f0
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
 			this.#startIdleStop();
 		} catch (cause) {
+			// A stop asked for during the start is not a failure: the stop ends the call, clean, and the start says why.
+			if (this.#stopped) {
+				await this.stop();
+				throw this.#failure ?? new Error(STOPPED_WHILE_CONNECTING);
+			}
 			const error = toError(cause);
 			// A stop during startup owns the terminal callback; it is not a failure of the start.
 			if (!this.#stopped) this.#reportFailure(error);
@@ -740,9 +889,23 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
+<<<<<<< HEAD
 		if (this.#phase === "connecting" || this.#reconnecting || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
+||||||| 571236a1085b
+		if (
+			this.#phase === "connecting" ||
+			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
+		) {
+			this.#transportAbort.abort();
+		}
+=======
+		// A stop before the call is up cancels its connect at once; an open call is told to close below, unless
+		// offline mode no longer allows its provider.
+		if (!this.#transport?.connected) this.#transportAbort.abort(new Error(STOPPED_WHILE_CONNECTING));
+		else if (this.#offlineForbidsRoute()) this.#transportAbort.abort();
+>>>>>>> 899836acd5f0
 		this.#outputActivity.dispose();
 		this.#inputActivity.dispose();
 		this.#clearIdleTimer();
@@ -761,6 +924,7 @@ export class LiveSessionController {
 		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
+<<<<<<< HEAD
 				this.#persist(LIVE_CALL_ENTRY_TYPE, {
 					event: "end",
 					callId: this.#callRecordId,
@@ -769,6 +933,53 @@ export class LiveSessionController {
 					...(error ? { error: error.message } : {}),
 					...(reason === "idle" ? { reason } : {}),
 				});
+||||||| 571236a1085b
+				recorder.stop();
+			} catch (cause) {
+				cleanupError = toError(cause);
+			}
+		}
+
+		await this.#sendChain;
+		const transport = this.#transport;
+		this.#transport = undefined;
+		if (transport) {
+			try {
+				if (
+					!this.#transportAbort.signal.aborted &&
+					(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex")
+				) {
+					await transport.send(buildSessionClose());
+				}
+			} catch (cause) {
+				cleanupError ??= toError(cause);
+			}
+			try {
+				this.#transportAbort.abort();
+				await transport.close();
+=======
+				recorder.stop();
+			} catch (cause) {
+				cleanupError = toError(cause);
+			}
+		}
+
+		await this.#sendChain;
+		const transport = this.#transport;
+		this.#transport = undefined;
+		if (transport) {
+			// Only a call that is up can be told to close; a stop before then ends clean, as an open call's stop does.
+			if (transport.connected && !this.#transportAbort.signal.aborted && !this.#offlineForbidsRoute()) {
+				try {
+					await transport.send(buildSessionClose());
+				} catch (cause) {
+					cleanupError ??= toError(cause);
+				}
+			}
+			try {
+				this.#transportAbort.abort();
+				await transport.close();
+>>>>>>> 899836acd5f0
 			} catch (cause) {
 				cleanupError ??= toError(cause);
 			}
@@ -1055,6 +1266,7 @@ export class LiveSessionController {
 	}
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+<<<<<<< HEAD
 	#providerAllowed(model = this.#voiceModel): boolean {
 		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
 		return model !== undefined && liveProviderOf(this.#session.model?.provider) === LIVE_VOICE_MODELS[model].provider;
@@ -1066,6 +1278,32 @@ export class LiveSessionController {
 				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
 			);
 		}
+||||||| 571236a1085b
+	#assertProviderAllowed(): void {
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
+		if (this.#session.model?.provider !== "openai-codex") {
+			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
+		}
+=======
+	#assertProviderAllowed(): void {
+		if (this.#endpoint || !this.#offlineForbidsRoute()) return;
+		throw new Error(
+			this.#openai
+				? "Live audio on GPT-Live (live.provider openai) requires the openai session provider in offline mode."
+				: "Live audio requires the openai-codex session provider or live.endpoint in offline mode.",
+		);
+	}
+
+	/**
+	 * Whether offline mode (`models.offline`) forbids the call's provider now: offline, a call reaches only the
+	 * session's own provider, `openai` for GPT-Live and `openai-codex` for Codex. {@link #assertProviderAllowed}
+	 * exempts a `live.endpoint` server.
+	 */
+	#offlineForbidsRoute(): boolean {
+		if (!cfgOffline.get(this.#session.settings)) return false;
+		const provider = this.#openai ? OPENAI_LIVE_ROUTE.provider : CODEX_LIVE_ROUTE.provider;
+		return this.#session.model?.provider !== provider;
+>>>>>>> 899836acd5f0
 	}
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
@@ -1222,7 +1460,7 @@ export class LiveSessionController {
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (wasFinal) {
-			if (text === current || current.endsWith(text)) return;
+			if (this.#finishedLinesRepeat && (text === current || current.endsWith(text))) return;
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (text.startsWith(current)) {
@@ -1242,7 +1480,7 @@ export class LiveSessionController {
 		if (!current) {
 			this.#startTranscriptTurn(role);
 		} else if (wasFinal) {
-			if (text === current) return;
+			if (this.#finishedLinesRepeat && text === current) return;
 			this.#startTranscriptTurn(role);
 		}
 		const next = !wasFinal && current.startsWith(text) && current.length > text.length ? current : text;

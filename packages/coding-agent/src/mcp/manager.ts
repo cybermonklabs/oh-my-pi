@@ -5,7 +5,7 @@
  * Handles tool loading and lifecycle.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getProjectDir, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { Settings } from "../config/settings";
@@ -40,10 +40,17 @@ import {
 	validateServerConfig,
 } from "./config";
 import { validateServerName } from "./config-writer";
-import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
+import {
+	MCP_CACHE_MISS,
+	type McpHostAccess,
+	type McpUpstreamStatus,
+	mcpCatalogKey,
+	mcpIdentity,
+} from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
 import { MCPOAuthLoginRequiredError } from "./errors";
+import { readLegacyMcpTools } from "./host/store";
 import {
 	isMcpOAuthLoginRefreshRejected,
 	lookupMcpOAuthCredential,
@@ -54,6 +61,7 @@ import {
 import type { MCPStoredOAuthCredential } from "./oauth-flow";
 import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
+import { MCPTransportError } from "./errors";
 
 import type { MCPToolDetails } from "../tools/details/mcp";
 import { type MCPReconnect, type MCPReconnectOptions, MCPTool, type MCPToolCallObserver } from "./tool-bridge";
@@ -277,6 +285,35 @@ function isAbortedHandshake(signal: AbortSignal, error: unknown): boolean {
 }
 
 /**
+ * How {@link MCPManager} retries a remote server whose startup failed after
+ * that attempt left out a header because its `!command` returned no value. A
+ * credential helper that waits for a sign-in or an approval fails until the
+ * user acts, and in an idle session nothing else would connect the server
+ * again. One quiet attempt follows after `retryBaseMs`. Every reconnect of
+ * the server that ends without a connection, the retry's own or another such
+ * as `/mcp reconnect`, sets the next attempt at double the wait, counted from
+ * its end, up to `retryMaxMs`, until the server connects or is disconnected
+ * or reconfigured. Each attempt is a full connect that runs the header
+ * commands again; a reconnect requested meanwhile shares it, and an attempt
+ * that falls due during another reconnect joins that one.
+ */
+export interface MCPStartupRetryPolicy {
+	readonly retryBaseMs: number;
+	readonly retryMaxMs: number;
+	/** Run `fire` after `delayMs`; the returned function cancels it. Tests fire attempts themselves. */
+	readonly setTimer?: (fire: () => void, delayMs: number) => () => void;
+}
+
+const DEFAULT_STARTUP_RETRY_POLICY: MCPStartupRetryPolicy = { retryBaseMs: 15_000, retryMaxMs: 5 * 60_000 };
+
+/** A pending retry must not keep the process alive. */
+function setUnrefTimer(fire: () => void, delayMs: number): () => void {
+	const timer = setTimeout(fire, delayMs);
+	timer.unref();
+	return () => clearTimeout(timer);
+}
+
+/**
  * Surface of an {@link MCPManager} that sessions reusing a manager (subagents, `mcp://` and
  * `skill://` handlers) use. Subagent worker threads receive a remote implementation whose calls
  * run on the main thread's manager, so connections and server processes stay single-owner.
@@ -432,6 +469,14 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
+	 * The instance installed in this thread, ignoring a worker's routed global ({@link installGlobal}): what a
+	 * holder of the process state saved before it installed its own and puts back when it ends.
+	 */
+	static installedInstance(): MCPManager | undefined {
+		return MCPManager.#instance;
+	}
+
+	/**
 	 * Install or clear a loader that creates the process-global instance on first {@link load}, so a
 	 * one-shot host (`omp read`) starts MCP servers only when a request actually reaches them.
 	 */
@@ -544,6 +589,7 @@ export class MCPManager implements MCPManagerApi {
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
+	#startupRetries = new Map<string, { cancel: () => void; delayMs: number }>();
 	/**
 	 * Views open now, each with the number of its open; each leaves at {@link closeToolScope},
 	 * when its session is disposed. A call grants its view only while the open it started in
@@ -580,6 +626,8 @@ export class MCPManager implements MCPManagerApi {
 		private idleMs: number = MCP_DEFAULT_IDLE_MS,
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
+		/** Pacing and timer of the retry of a remote startup that left out a header command's value. Tests set them. */
+		private startupRetry: MCPStartupRetryPolicy = DEFAULT_STARTUP_RETRY_POLICY,
 	) {}
 
 	/**
@@ -747,10 +795,9 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Set a callback to fire when any server's tools change.
 	 *
-	 * May return a Promise; if so, {@link refreshServerTools} awaits it so that
-	 * downstream consumers (e.g. `mcp_notification` listeners for
-	 * `notifications/tools/list_changed`) observe not just the manager's
-	 * refreshed tool set but also any session-level rebind driven by the
+	 * May return a Promise; {@link refreshServerTools} and an owner tool call
+	 * that grants tools await it. Notification listeners and the model's next
+	 * request then observe both the manager's refreshed set and the session-level rebind driven by the
 	 * handler (`session.refreshMCPTools`). Other callsites (initial connect,
 	 * disconnect, reconnect) do not await it — their downstream chains don't
 	 * need to serialize on the rebind.
@@ -1126,8 +1173,22 @@ export class MCPManager implements MCPManagerApi {
 
 		// Prepare connection tasks
 		const connectionTasks: ConnectionTask[] = [];
+		const dormantLoads: Promise<unknown>[] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
+			// Replace a changed dormant config even before its cache-only link has attached.
+			const previousConfig = this.#serverConfigs.get(name);
+			const dormant = this.#connections.get(name);
+			const pendingLazy =
+				previousConfig?.lazy &&
+				!this.#pendingReconnections.has(name) &&
+				(this.#pendingConnections.has(name) || this.#pendingToolLoads.has(name));
+			if (
+				(dormant?.transport.cacheOnly || pendingLazy) &&
+				!(config.lazy && Bun.deepEquals(previousConfig, config))
+			) {
+				await this.#teardownServer(name);
+			}
 			this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
@@ -1139,9 +1200,11 @@ export class MCPManager implements MCPManagerApi {
 				}
 			}
 
-			// Skip if already connected
-			if (this.#connections.has(name)) {
-				connectedServers.add(name);
+			// Skip if already connected; a dormant link stays out of the startup barrier.
+			const existing = this.#connections.get(name);
+			if (existing) {
+				if (existing.transport.cacheOnly) this.#startupServers.delete(name);
+				else connectedServers.add(name);
 				continue;
 			}
 
@@ -1150,10 +1213,15 @@ export class MCPManager implements MCPManagerApi {
 				this.#pendingToolLoads.has(name) ||
 				this.#pendingReconnections.has(name)
 			) {
+				if (config.lazy && this.#serverConfigs.get(name)?.lazy) this.#startupServers.delete(name);
+				if (config.lazy) {
+					const pending = this.#startupUpdates.get(name) ?? this.#pendingToolLoads.get(name);
+					if (pending) dormantLoads.push(pending);
+				}
 				continue;
 			}
 
-			statusServerNames.push(name);
+			if (!config.lazy) statusServerNames.push(name);
 
 			// Validate config
 			const validationErrors = validateServerConfig(name, config);
@@ -1164,17 +1232,26 @@ export class MCPManager implements MCPManagerApi {
 				reportedErrors.add(name);
 				continue;
 			}
+			if (config.lazy) this.#startupServers.delete(name);
 
 			// Save config early so reconnection works even if the initial connect times out.
+			// A new config supersedes a startup retry still trying the old one.
+			this.#forgetStartupRetry(name);
 			this.#serverConfigs.set(name, config);
 			const connectionEpoch = this.#epoch;
 			const scope = this.#beginConnect(name);
 			const connectSignal = scope.signal;
+			let headerCommandFailed = false;
 
-			// Resolve auth config before connecting, but do so per-server in parallel.
+			// Dormant startup may read stored credentials, but must not run helpers or refresh OAuth.
 			const connectionPromise = (async () => {
-				const resolvedConfig = await this.#resolveConnectConfig(name, config, connectSignal);
-				return this.#connect(name, config, resolvedConfig, scope);
+				const resolvedConfig = await this.#resolveConnectConfig(name, config, connectSignal, {
+					cacheOnly: config.lazy === true,
+					onHeaderCommandFailure: () => {
+						headerCommandFailed = true;
+					},
+				});
+				return this.#connect(name, config, resolvedConfig, scope, config.lazy === true);
 			})().then(
 				async connection => {
 					// Store original config (without resolved tokens) to keep
@@ -1201,6 +1278,15 @@ export class MCPManager implements MCPManagerApi {
 				error => {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
+						// disconnectAll aborts this connect before it forgets the config: a teardown is not a failure.
+						if (
+							headerCommandFailed &&
+							connectionEpoch === this.#epoch &&
+							!connectSignal.aborted &&
+							this.#serverConfigs.get(name) === config
+						) {
+							this.#scheduleStartupRetry(name, this.startupRetry.retryBaseMs);
+						}
 					}
 					throw error;
 				},
@@ -1247,12 +1333,14 @@ export class MCPManager implements MCPManagerApi {
 					} catch (error) {
 						logger.warn("MCP owner tools-changed notification failed", { path: `mcp:${name}`, error });
 					}
-					try {
-						notify({ type: "connected", serverName: name });
-					} catch (error) {
-						logger.warn("MCP connection status listener failed", { path: `mcp:${name}`, error });
+					if (!connection.transport.cacheOnly) {
+						try {
+							notify({ type: "connected", serverName: name });
+						} catch (error) {
+							logger.warn("MCP connection status listener failed", { path: `mcp:${name}`, error });
+						}
+						void this.#loadServerResourcesAndPrompts(name, connection);
 					}
-					void this.#loadServerResourcesAndPrompts(name, connection);
 				})
 				.catch(error => {
 					if (published) return;
@@ -1265,12 +1353,15 @@ export class MCPManager implements MCPManagerApi {
 						return;
 					}
 					this.#pendingToolLoads.delete(name);
+					// A lazy server the store knows nothing about stays dormant and tool-less until seeded.
+					if (config.lazy && error instanceof MCPTransportError && error.code === MCP_CACHE_MISS) return;
 					const message = error instanceof Error ? error.message : String(error);
 					notify(createMcpStartupFailure(name, message, sources[name]));
 					if (allowBackgroundLogging && !reportedErrors.has(name)) {
 						logger.error("MCP tool load failed", { path: `mcp:${name}`, error: message });
 					}
-					if (error instanceof MCPConnectionTimeoutError) {
+					// A lazy server's timed-out store read stays dormant instead of connecting for real.
+					if (error instanceof MCPConnectionTimeoutError && !config.lazy) {
 						notify({ type: "reconnecting", serverName: name });
 						const stopForwarding = onStatus
 							? this.addConnectionStatusListener(event => {
@@ -1302,15 +1393,19 @@ export class MCPManager implements MCPManagerApi {
 					if (!retrying) release();
 				});
 			this.#startupUpdates.set(name, startupUpdate);
+			if (config.lazy) dormantLoads.push(startupUpdate);
 		}
 
 		// Notify about servers we're connecting to, including configs that fail fast.
 		if (statusServerNames.length > 0) {
 			notify({ type: "connecting", serverNames: statusServerNames });
-			for (const { name, message } of validationFailures) {
-				notify(createMcpStartupFailure(name, message, sources[name]));
-			}
 		}
+		for (const { name, message } of validationFailures) {
+			notify(createMcpStartupFailure(name, message, sources[name]));
+		}
+
+		// Cached lazy tools belong to the initial snapshot, not the eager startup race.
+		if (dormantLoads.length > 0) await Promise.allSettled(dormantLoads);
 
 		if (connectionTasks.length > 0) {
 			const initialLoads = Promise.allSettled(connectionTasks.map(task => task.tracked.promise));
@@ -1330,10 +1425,17 @@ export class MCPManager implements MCPManagerApi {
 					const value = task.tracked.value;
 					if (!value) continue;
 					const { connection, serverTools } = value;
-					connectedServers.add(name);
+					if (!connection.transport.cacheOnly) connectedServers.add(name);
 					// The startup update publishes them too; a disconnect in between already dropped the server.
 					if (this.#connections.get(name) === connection) this.#publishServerTools(name, connection, serverTools);
 				} else if (task.tracked.status === "rejected") {
+					if (
+						task.config.lazy &&
+						task.tracked.reason instanceof MCPTransportError &&
+						task.tracked.reason.code === MCP_CACHE_MISS
+					) {
+						continue;
+					}
 					// disconnectAll aborted this handshake inside the startup window: torn down, not failed.
 					if (isAbortedHandshake(task.connectSignal, task.tracked.reason)) continue;
 					const message =
@@ -1379,22 +1481,26 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves,
-	 * if the open of its view the call started in still lasts.
+	 * Observer for `name`'s tools. A call completes after the tool refresh
+	 * it provoked and the session's rebind complete, while the call's view remains open.
+	 * Abort ends only the wait: the refresh and grant still land.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
 			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
-			return async () => {
+			return signal => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
 				if (remaining > 0) this.#inFlightToolCalls.set(name, remaining);
 				else this.#inFlightToolCalls.delete(name);
-				// A `list_changed` sent during the call already started this refresh.
-				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
-				this.#grantServerTools(name, scope, open);
+				const granted = (async () => {
+					// A `list_changed` sent during the call already started this refresh.
+					await this.#toolRefreshes.get(name)?.promise.catch(() => {});
+					await this.#grantServerTools(name, scope, open);
+				})();
+				// Never throw into the call's own abort path.
+				return untilAborted(signal, granted).catch(() => {});
 			};
 		};
 	}
@@ -1402,9 +1508,10 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Let `scope` see every tool `name` serves; notify it when that changed its view. A call
 	 * grants the owner's view, or its own view while `open`, the open the call started in, lasts:
-	 * a view closed since, even one opened again under the same id, gets nothing.
+	 * a view closed since, even one opened again under the same id, gets nothing. The owner's grant
+	 * waits for its session's rebind; another view's proxy waits for its own follower's rebind.
 	 */
-	#grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): void {
+	async #grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): Promise<void> {
 		const scoped = this.#scopedTools.get(name);
 		if (!scoped) return;
 		if (scope !== OWNER_TOOL_SCOPE && (open === undefined || this.#toolScopes.get(scope) !== open)) return;
@@ -1417,7 +1524,9 @@ export class MCPManager implements MCPManagerApi {
 		if (!granted) return;
 		this.#toolViewsRevision++;
 		if (scope === OWNER_TOOL_SCOPE) {
-			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			await this.#notifyOwnerToolsChanged().catch(error =>
+				logger.debug("MCP tools-changed handler failed", { error }),
+			);
 		} else {
 			this.#emitToolsChanged();
 		}
@@ -1655,6 +1764,7 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	getConnectionStatus(name: string): "connected" | "connecting" | "disconnected" {
 		const link = this.#connections.get(name)?.transport;
+		if (link?.cacheOnly) return "disconnected";
 		if (link?.connected && this.#ready.has(name)) return "connected";
 		if (
 			link?.reattaching ||
@@ -1701,7 +1811,7 @@ export class MCPManager implements MCPManagerApi {
 	 *
 	 * Updates both the stored definition and any live connection's `config`
 	 * ({@link reconnectServer} prefers the live connection's copy over the
-	 * stored map).
+	 * stored map), and ends a startup retry still trying the old definition.
 	 *
 	 * Returns the in-flight reconnection for the server, if one was pending:
 	 * it captured the old definition and aborts on its next identity check.
@@ -1713,6 +1823,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#serverConfigs.set(name, config);
 		const connection = this.#connections.get(name);
 		if (connection) connection.config = config;
+		this.#forgetStartupRetry(name);
 		return this.#pendingReconnections.get(name);
 	}
 
@@ -1781,7 +1892,11 @@ export class MCPManager implements MCPManagerApi {
 	 * Get all connected server names.
 	 */
 	getConnectedServers(): string[] {
-		return Array.from(this.#connections.keys());
+		const names: string[] = [];
+		for (const [name, connection] of this.#connections) {
+			if (!connection.transport.cacheOnly) names.push(name);
+		}
+		return names;
 	}
 
 	/**
@@ -2033,6 +2148,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		this.#pendingReconnections.delete(name);
+		this.#forgetStartupRetry(name);
 		this.#sources.delete(name);
 		this.#serverConfigs.delete(name);
 		this.#pendingResourceRefresh.delete(name);
@@ -2083,6 +2199,10 @@ export class MCPManager implements MCPManagerApi {
 		this.#connectAbort = new AbortController();
 		const pendingConnections = new Map(this.#pendingConnections);
 		const pendingToolLoads = new Map(this.#pendingToolLoads);
+		// End every startup retry first: one that fired during the teardown
+		// below would start in the new epoch and outlive it.
+		for (const retry of this.#startupRetries.values()) retry.cancel();
+		this.#startupRetries.clear();
 		const promises = Array.from(this.#connections, ([name, connection]) => this.#discardConnection(name, connection));
 		await Promise.allSettled(promises);
 		for (const [name, promise] of pendingConnections) {
@@ -2142,20 +2262,37 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		options?: MCPReconnectOptions & { manual?: boolean },
 	): Promise<MCPServerConnection | null> {
+		return this.#reconnect(name, options ?? {});
+	}
+
+	async #reconnect(
+		name: string,
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
+	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) return pending;
-		const attempt = this.#doReconnect(name, options ?? {});
+		// This attempt settles the startup retry armed now, whoever started it; a retry that a newer
+		// startup arms meanwhile is not this attempt's to settle.
+		const retry = this.#startupRetries.get(name);
+		const attempt = this.#doReconnect(name, options);
 		this.#pendingReconnections.set(name, attempt);
+		let connection: MCPServerConnection | null = null;
 		try {
-			return await attempt;
+			connection = await attempt;
+			return connection;
 		} finally {
 			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
+			if (connection) {
+				this.#forgetStartupRetry(name);
+			} else if (retry && this.#startupRetries.get(name) === retry) {
+				this.#scheduleStartupRetry(name, Math.min(retry.delayMs * 2, this.startupRetry.retryMaxMs));
+			}
 		}
 	}
 
 	async #doReconnect(
 		name: string,
-		options: MCPReconnectOptions & { manual?: boolean },
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
 	): Promise<MCPServerConnection | null> {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
@@ -2229,7 +2366,7 @@ export class MCPManager implements MCPManagerApi {
 				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
 			}
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
-			this.#emitConnectionStatus({ type: "connected", serverName: name });
+			if (!live.transport.cacheOnly) this.#emitConnectionStatus({ type: "connected", serverName: name });
 			return live;
 		} catch (error) {
 			if (this.#epoch !== reconnectEpoch || this.#serverConfigs.get(name) !== config) {
@@ -2241,13 +2378,32 @@ export class MCPManager implements MCPManagerApi {
 				this.#emitDisconnectedIfIdle(name);
 				return null;
 			}
+			const msg = error instanceof Error ? error.message : String(error);
+			if (options.scheduled) {
+				// The startup reported this failure already; a report per attempt would repaint the
+				// server's status and log an error every few minutes for as long as it stays down.
+				logger.debug("MCP startup retry failed", { path: `mcp:${name}`, error: msg });
+				return null;
+			}
 			// Stale tools stay registered so they remain selected: a later call
 			// retries the reconnect, or the user runs /mcp reconnect <name>.
-			const msg = error instanceof Error ? error.message : String(error);
 			logger.error("MCP reconnect failed", { path: `mcp:${name}`, error: msg });
 			this.#emitConnectionStatus({ type: "failed", serverName: name, error: msg });
 			return null;
 		}
+	}
+
+	#scheduleStartupRetry(name: string, delayMs: number): void {
+		this.#startupRetries.get(name)?.cancel();
+		const setTimer = this.startupRetry.setTimer ?? setUnrefTimer;
+		const cancel = setTimer(() => void this.#reconnect(name, { scheduled: true }), delayMs);
+		this.#startupRetries.set(name, { cancel, delayMs });
+		logger.debug("MCP startup retry scheduled", { path: `mcp:${name}`, delayMs });
+	}
+
+	#forgetStartupRetry(name: string): void {
+		this.#startupRetries.get(name)?.cancel();
+		this.#startupRetries.delete(name);
 	}
 
 	/** Bring a connected server's link back in line with its config and the current host, then reload what the server offers. */
@@ -2260,11 +2416,14 @@ export class MCPManager implements MCPManagerApi {
 		this.#ready.delete(name);
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		const link = connection.transport;
-		const resolvedConfig = await this.#resolveConnectConfig(name, config, signal);
+		// Only an explicit reconnect wakes a dormant link; a lost tunnel re-attaches it dormant.
+		if (options.manual) link.cacheOnly = false;
+		if (link.cacheOnly && connection.catalogState === "seed") return;
+		const resolvedConfig = await this.#resolveConnectConfig(name, config, signal, { cacheOnly: link.cacheOnly });
 		// The config may have gained or lost refreshable credentials since the link was wired (`/mcp reauth`, or a
 		// login another process stored, which only the poll in the resolution above makes visible).
 		link.onAuthError = this.#authRefreshHook(name, config);
-		const spec = buildServerSpec(resolvedConfig, this.cwd);
+		const spec = { ...buildServerSpec(resolvedConfig, this.cwd), catalogKey: await this.#catalogKey(config, signal) };
 		const elsewhere =
 			!link.connected ||
 			mcpIdentity(spec) !== mcpIdentity(link.spec) ||
@@ -2327,32 +2486,43 @@ export class MCPManager implements MCPManagerApi {
 	 * failure is kept for the `connected` warning. A server that refuses the credential-less connect reaches the
 	 * auth-error hook, whose forced refresh reports the login as needing renewal.
 	 */
-	async #resolveConnectConfig(name: string, config: MCPServerConfig, signal: AbortSignal): Promise<MCPServerConfig> {
+	async #resolveConnectConfig(
+		name: string,
+		config: MCPServerConfig,
+		signal: AbortSignal | undefined,
+		opts?: { cacheOnly?: boolean; onHeaderCommandFailure?: () => void },
+	): Promise<MCPServerConfig> {
 		try {
-			const resolved = await this.#resolveAuthConfig(config, { signal });
+			const resolved = await this.#resolveAuthConfig(config, { ...opts, signal });
 			this.#unusableLogins.delete(name);
 			return resolved;
 		} catch (error) {
 			if (!(error instanceof MCPOAuthLoginRequiredError)) throw error;
 			logger.warn("MCP OAuth login unusable; connecting without credentials", { path: `mcp:${name}`, error });
 			this.#unusableLogins.set(name, error);
-			return this.#resolveAuthConfig(config, { signal, oauth: false });
+			return this.#resolveAuthConfig(config, { ...opts, signal, oauth: false });
 		}
 	}
 
 	/** Connect `name` through the host as this manager: its instance, its roots, its notification handling. */
-	#connect(
+	async #connect(
 		name: string,
 		config: MCPServerConfig,
 		resolvedConfig: MCPServerConfig,
 		scope: ServerScope,
+		cacheOnly = false,
 	): Promise<HostedMCPConnection> {
+		const catalogKey = await this.#catalogKey(config, scope.signal);
 		return connectToServer(name, resolvedConfig, {
 			signal: scope.signal,
 			cwd: this.cwd,
 			instance: this.#owner,
 			idleMs: this.idleMs,
 			access: this.hostAccess,
+			cacheOnly,
+			catalogKey,
+			unresolvedCredentials: cacheOnly && commandValues(config).length > 0,
+			onCatalogMiss: cacheOnly ? () => readLegacyMcpTools(name, config) : undefined,
 			roots: () => projectRoots(this.cwd),
 			onNotification: (method, params) => {
 				this.#handleServerNotification(name, method, params);
@@ -2394,20 +2564,23 @@ export class MCPManager implements MCPManagerApi {
 			.then(
 				loaded => {
 					catalog = loaded.catalog;
-					if (this.#ready.has(name)) this.#emitConnectionStatus({ type: "connected", serverName: name });
+					if (this.#ready.has(name) && !connection.transport.cacheOnly) {
+						this.#emitConnectionStatus({ type: "connected", serverName: name });
+					}
 				},
 				error => {
 					if (signal.aborted || this.#connections.get(name) !== connection) return;
 					const message = error instanceof Error ? error.message : String(error);
 					logger.debug("Failed to reload MCP server after re-attach", { path: `mcp:${name}`, error: message });
 					this.#emitConnectionStatus({ type: "failed", serverName: name, error: message });
+					if (change.seeded) throw error;
 				},
 			)
 			.finally(() => {
 				if (this.#pendingReloads.get(name) === reload) this.#pendingReloads.delete(name);
 			});
 		this.#pendingReloads.set(name, reload);
-		return reload.then(() => catalog);
+		return change.seeded ? reload : reload.then(() => catalog);
 	}
 
 	/** Wire a stored connection's link: one reconnect when the link cannot re-attach by itself. */
@@ -2418,6 +2591,33 @@ export class MCPManager implements MCPManagerApi {
 			logger.debug("MCP host link lost, triggering reconnect", { path: `mcp:${name}` });
 			this.#emitConnectionStatus({ type: "reconnecting", serverName: name });
 			void this.reconnectServer(name);
+		};
+		// Resolve live credentials only when a request actually needs the dormant server.
+		connection.transport.onActivate = async () => {
+			if (this.#connections.get(name) !== connection) {
+				throw new Error(`Server "${name}" was disconnected during activation`);
+			}
+			const signal = this.#serverScopes.get(name)?.signal;
+			invalidateCommandValues(connection.config);
+			const resolvedConfig = await this.#resolveConnectConfig(name, connection.config, signal);
+			if (this.#connections.get(name) !== connection) {
+				throw new Error(`Server "${name}" was disconnected during activation`);
+			}
+			connection.transport.onAuthError = this.#authRefreshHook(name, connection.config);
+			const spec = {
+				...buildServerSpec(resolvedConfig, this.cwd),
+				catalogKey: await this.#catalogKey(connection.config, signal),
+			};
+			if (
+				connection.transport.catalogSeed !== undefined ||
+				mcpIdentity(spec) !== mcpIdentity(connection.transport.spec)
+			) {
+				await connection.transport.retarget(spec, signal);
+				// Re-attachment publishes the new catalog before reporting connected.
+				return;
+			}
+			this.#emitConnectionStatus({ type: "connected", serverName: name });
+			void this.#loadServerResourcesAndPrompts(name, connection);
 		};
 	}
 
@@ -2468,6 +2668,7 @@ export class MCPManager implements MCPManagerApi {
 	 * of blanking the catalog for a second listing.
 	 */
 	async #loadServerResourcesAndPrompts(name: string, connection: MCPServerConnection): Promise<void> {
+		if (connection.transport.cacheOnly) return;
 		if (serverSupportsResources(connection.capabilities)) {
 			try {
 				await this.ensureServerResources(name);
@@ -2794,18 +2995,43 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
+	/** Only lazy servers and command credentials need a configuration-to-catalog reference. */
+	async #catalogKey(config: MCPServerConfig, signal?: AbortSignal): Promise<string | undefined> {
+		if (!config.lazy && commandValues(config).length === 0) return undefined;
+		const unresolved = await this.#resolveAuthConfig(config, { signal, cacheOnly: true, oauth: false });
+		return mcpCatalogKey(
+			buildServerSpec(unresolved, this.cwd),
+			getProjectDir(),
+			process.env,
+			getAgentDbPath(),
+			config,
+		);
+	}
+
 	/**
 	 * Resolve OAuth credentials and shell commands in config.
 	 * `oauth: false` skips credential injection (reauth's unauthenticated probe);
 	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook).
+	 * `cacheOnly` keeps command references unresolved and uses stored OAuth without refreshing.
+	 * `onHeaderCommandFailure` runs for each header `!command` that returned no value, so its header is left out.
 	 * @throws {MCPOAuthLoginRequiredError} when the server's stored login can no longer authorize a request.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal },
+		opts?: {
+			forceRefresh?: boolean;
+			oauth?: boolean;
+			signal?: AbortSignal;
+			cacheOnly?: boolean;
+			onHeaderCommandFailure?: () => void;
+		},
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
+		const resolveValue = async (value: string): Promise<string | undefined> => {
+			if (opts?.cacheOnly && isCommandConfigValue(value)) return value;
+			return untilAborted(signal, () => resolveConfigValue(value));
+		};
 
 		const auth = config.auth;
 		const mayHoldOAuthLogin = config.type === "http" || config.type === "sse" || auth?.type === "oauth";
@@ -2821,31 +3047,36 @@ export class MCPManager implements MCPManagerApi {
 		let credential: MCPStoredOAuthCredential | undefined;
 		if (lookup && authStorage) {
 			const { credentialId } = lookup;
-			// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
-			const refreshResult = await untilAborted(signal, () =>
-				refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
-					serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
-					auth,
-					forceRefresh: opts?.forceRefresh,
-					keepCredentialOnRefreshFailure: true,
-					onRefreshFailure: refreshError => {
-						logger.warn("MCP OAuth refresh failed, using existing token", {
-							credentialId,
-							error: refreshError,
-						});
-					},
-				}),
-			);
-			if (refreshResult.removed) {
-				logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
-				throw new MCPOAuthLoginRequiredError({ reason: "refresh_rejected" });
+			if (opts?.cacheOnly) {
+				credential = lookup.credential;
+			} else {
+				// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
+				const refreshResult = await untilAborted(signal, () =>
+					refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
+						serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
+						auth,
+						forceRefresh: opts?.forceRefresh,
+						keepCredentialOnRefreshFailure: true,
+						onRefreshFailure: refreshError => {
+							logger.warn("MCP OAuth refresh failed, using existing token", {
+								credentialId,
+								error: refreshError,
+							});
+						},
+					}),
+				);
+				if (refreshResult.removed) {
+					logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
+					throw new MCPOAuthLoginRequiredError({ reason: "refresh_rejected" });
+				}
+				credential = refreshResult.credential;
 			}
-			credential = refreshResult.credential;
 		}
 		if (credential) {
 			// Only a lifetime the token endpoint named is authoritative; a guessed or unrecorded one keeps the token sent.
+			// A dormant link sends no request, so its stored token only names the server.
 			const blocker =
-				credential.expires <= Date.now() && credential.expiresInferred === false
+				!opts?.cacheOnly && credential.expires <= Date.now() && credential.expiresInferred === false
 					? mcpOAuthRefreshBlocker(credential, auth)
 					: undefined;
 			if (blocker) {
@@ -2872,6 +3103,7 @@ export class MCPManager implements MCPManagerApi {
 			}
 		} else if (
 			opts?.oauth !== false &&
+			!opts?.cacheOnly &&
 			authStorage &&
 			(await untilAborted(signal, () => isMcpOAuthLoginRefreshRejected(authStorage, config, signal)))
 		) {
@@ -2896,8 +3128,7 @@ export class MCPManager implements MCPManagerApi {
 						nextEnv[key] = value;
 						continue;
 					}
-					// A `!command` keeps running (shared, capped at 10 s); only this connect stops waiting.
-					const resolvedValue = await untilAborted(signal, () => resolveConfigValue(value));
+					const resolvedValue = await resolveValue(value);
 					if (resolvedValue) nextEnv[key] = resolvedValue;
 				}
 				resolved = { ...resolved, env: nextEnv };
@@ -2908,8 +3139,9 @@ export class MCPManager implements MCPManagerApi {
 			if (resolved.headers && resolved.headerPolicy !== "origin-locked") {
 				const nextHeaders: Record<string, string> = {};
 				for (const [key, value] of Object.entries(resolved.headers)) {
-					const resolvedValue = await untilAborted(signal, () => resolveConfigValue(value));
+					const resolvedValue = await resolveValue(value);
 					if (resolvedValue) nextHeaders[key] = resolvedValue;
+					else if (isCommandConfigValue(value)) opts?.onHeaderCommandFailure?.();
 				}
 				resolved = { ...resolved, headers: nextHeaders };
 			}

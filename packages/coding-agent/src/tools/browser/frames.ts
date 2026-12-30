@@ -78,11 +78,18 @@ export interface BrowserFrameApi {
 	screenshot(selector?: string): Promise<string>;
 }
 
+/**
+ * What a guarded operation runs. One that must not renew the page's user activation calls `endLooks` once it has its
+ * element: that ends its zero-match watchdog and resolves once no look for matches, its own or an earlier operation's, is
+ * left on the page.
+ */
+export type OperationBody<T> = (signal: AbortSignal, endLooks: () => Promise<void>) => Promise<T>;
+
 /** Per-operation guard supplied by the tab worker. */
 export type FrameOperation = <T>(
 	label: string,
 	deadlineMs: number,
-	operation: (signal: AbortSignal) => Promise<T>,
+	operation: OperationBody<T>,
 	selectorOptions?: { selector?: string; zeroMatchAfterMs?: number },
 ) => Promise<T>;
 
@@ -304,7 +311,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		hooks.act(
 			label,
 			hooks.actionOpMs,
-			async signal => await withHandle(await resolve(signal), handle => run(handle, signal)),
+			async (signal, endLooks) =>
+				await withHandle(await resolve(signal), async handle => {
+					await endLooks();
+					return await run(handle, signal);
+				}),
 			matchOptions(selector),
 		);
 	/**

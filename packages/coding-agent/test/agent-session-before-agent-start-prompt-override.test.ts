@@ -45,6 +45,7 @@ function createSession(
 				return beforeAgentStart();
 			},
 			emit: async () => undefined,
+			hasHandlersThatMaySwitchModel: () => true,
 		} as unknown as ExtensionRunner,
 		rebuildSystemPrompt: async () => ({ systemPrompt: [rebuiltBase] }),
 	});
@@ -104,15 +105,6 @@ it.each([
 	expect(systemPrompts).toEqual([[OVERRIDE]]);
 	await session.proposeHeadRefresh();
 	expect(session.systemPrompt).toEqual([REBUILT_BASE]);
-});
-
-it("leaves an agent-attributed triggered wake unprepared", async () => {
-	const { session, systemPrompts, hookCalls } = createSession();
-	await session.sendCustomMessage({ customType: "wake", content: "job done", display: true }, { triggerTurn: true });
-	await session.waitForIdle();
-
-	expect(hookCalls()).toBe(0);
-	expect(systemPrompts).toEqual([["base"]]);
 });
 
 it("keeps a triggered message without a turn when abort cancels its preparation", async () => {

@@ -150,7 +150,13 @@ async function runSteered(
 			agent: AGENT,
 			message: "continue",
 			artifactsDir,
+<<<<<<< HEAD
 			outputSchema: followUpSchema,
+||||||| 571236a1085b
+		const result = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "continue", artifactsDir });
+=======
+			storeMaskCwd: path.join(root, "home", "work"),
+>>>>>>> 899836acd5f0
 		});
 		unsubscribe();
 

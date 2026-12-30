@@ -198,6 +198,7 @@ describe("openai-codex reasoning effort", () => {
 		expect(transformed.reasoning?.effort).toBe(reasoningEffort);
 	});
 
+<<<<<<< HEAD
 	it("maps persistent to disabled while keeping reasoning summaries enabled", async () => {
 		const model = createCodexModel("gpt-6.3-astra", {
 			thinking: {
@@ -208,6 +209,18 @@ describe("openai-codex reasoning effort", () => {
 		});
 		const body = await transformRequestBody({ model: model.id }, model, { reasoningEffort: "persistent" });
 		expect(body.reasoning).toMatchObject({ effort: "disabled", summary: "auto" });
+||||||| 571236a1085b
+=======
+	it("sends a pro alias's reasoning mode only while its row reasons", async () => {
+		const pro = { ...createCodexModel("gpt-5.6-sol"), reasoningMode: "pro" as const };
+		const reasons = await transformRequestBody({ model: pro.id }, pro, {});
+		const silent = await transformRequestBody(
+			{ model: pro.id },
+			{ ...pro, reasoning: false, thinking: undefined },
+			{},
+		);
+		expect([reasons.reasoning, silent.reasoning]).toEqual([{ mode: "pro" }, undefined]);
+>>>>>>> 899836acd5f0
 	});
 });
 
@@ -264,6 +277,8 @@ describe("openai-codex error parsing", () => {
 			provider: "openai-codex",
 			model: "gpt-5.6-sol",
 		});
-		expect(extractProviderRetryHint("openai-codex", result.message)).toBe(expectedHintMs);
+		expect(extractProviderRetryHint("openai-codex", result.message, undefined, result.retryAfterMs)).toBe(
+			expectedHintMs,
+		);
 	});
 });

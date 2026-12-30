@@ -75,6 +75,12 @@ export type MCPRequestIdFormat = "string" | "number";
 interface MCPServerConfigBase {
 	/** Whether this server is enabled (default: true) */
 	enabled?: boolean;
+	/**
+	 * Connect on first use instead of at startup (default: false). Startup
+	 * registers the tool definitions cached from the last successful connect;
+	 * the first tool invocation (or `/mcp reconnect`) connects for real.
+	 */
+	lazy?: boolean;
 	/** MCP request timeout in milliseconds (default: 30000, 0 to disable) */
 	timeout?: number;
 	/**
@@ -310,6 +316,15 @@ export interface MCPRequestOptions {
 	onRequestId?: (id: string | number) => void;
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
+	/**
+	 * For the MCP host's handshake-era HTTP upstream, which alone resumes a
+	 * response stream; every other transport ignores it. Resolves with request
+	 * headers that carry fresh credentials of the session the request is for,
+	 * or undefined for none. Asked at most once, when the server refuses with
+	 * 401 or 403 to resume the stream it accepted the request on, and sent on
+	 * that stream's resume GETs only, never on the request itself.
+	 */
+	resumeCredentials?: (signal: AbortSignal) => Promise<Record<string, string> | undefined>;
 }
 
 /**
@@ -334,6 +349,8 @@ export interface MCPInputRequestOptions extends MCPRequestOptions {
 
 /** Transport interface - abstracts stdio/http */
 export interface MCPTransport {
+	/** Host-link catalogs may only read the store until an explicit request activates the server. */
+	cacheOnly?: boolean;
 	/** Send a request and wait for response */
 	request<T = unknown>(method: string, params?: Record<string, unknown>, options?: MCPRequestOptions): Promise<T>;
 
@@ -387,6 +404,8 @@ export interface MCPServerConnection {
 	serverInfo: MCPImplementation;
 	/** Server capabilities */
 	capabilities: MCPServerCapabilities;
+	/** A tool-only seed makes no claim about server capabilities or protocol discovery. */
+	catalogState?: "seed" | "discovered";
 	/** Cached tools (populated on demand) */
 	tools?: MCPToolDefinition[];
 	/** Source metadata (for display) */

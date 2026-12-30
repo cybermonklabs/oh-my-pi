@@ -192,14 +192,32 @@ crate.from_cargo(
     ],
 )
 
+# --- build-script cmake and ninja (owned by bazel/toolchains:cmake.bzl) --------
+# wasmtime-c-api-impl spawns `cmake` (and `ninja`) by name from the build-script
+# PATH, which --incompatible_strict_action_env leaves to these
+# annotations. @cmake_ninja is the exec host's copy of the CMake and Ninja
+# releases the omp-ci template pins: its bin/ goes first on that PATH and its
+# files are the build script's tools, so the scripts run the same cmake and
+# ninja from the same exec-root path on every machine, wherever (or whether) the
+# host installed its own. The system dirs after it stay for the other tools the
+# scripts and cmake look up (binutils, and a compiler no cc toolchain names).
+# The PATH entry and the tools label name the canonical repo
+# (`+<repo rule>+<name>`, as for @msvc_cc below): keep them in sync if the rule
+# or the repo is ever renamed.
+cmake_ninja = use_repo_rule("//bazel/toolchains:cmake.bzl", "cmake_ninja_repository")
+
+cmake_ninja(name = "cmake_ninja")
+
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install
-# the C API headers tree-sitter compiles against, using cmake from the host PATH.
+# the C API headers tree-sitter compiles against, using the pinned cmake above.
 crate.annotation(
     build_script_env = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
+        "PATH": "$${pwd}/external/+cmake_ninja_repository+cmake_ninja/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
     },
+    build_script_tools = ["@@+cmake_ninja_repository+cmake_ninja//:all"],
     crate = "wasmtime-c-api-impl",
 )
+# --- end build-script cmake and ninja -----------------------------------------
 
 # The bundled Wasmtime C API is static. wasm.h otherwise declares Windows
 # imports, which is incompatible with the static archive tree-sitter links.

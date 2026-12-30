@@ -215,6 +215,7 @@ export async function startInspectorProfile(
 	}
 
 	return {
+<<<<<<< HEAD
 		async stop(): Promise<Profiler.Profile> {
 			try {
 				const { profile } = await session.post("Profiler.stop");
@@ -229,6 +230,35 @@ export async function startInspectorProfile(
 				session.disconnect();
 				release();
 			}
+||||||| 571236a1085b
+		async stop(): Promise<CpuProfile> {
+			const result = await session.post("Profiler.stop");
+			await session.post("Profiler.disable");
+			session.disconnect();
+			release();
+
+			markIdleGaps(result.profile);
+			const data = JSON.stringify(result.profile, null, 2);
+			const markdown = formatProfileAsMarkdown(data);
+
+			return { data, markdown };
+=======
+		async stop(): Promise<CpuProfile> {
+			let profile: Profiler.Profile;
+			try {
+				profile = (await session.post("Profiler.stop")).profile;
+				await session.post("Profiler.disable");
+			} finally {
+				session.disconnect();
+				release();
+			}
+
+			markIdleGaps(profile);
+			const data = JSON.stringify(profile, null, 2);
+			const markdown = formatProfileAsMarkdown(data);
+
+			return { data, markdown };
+>>>>>>> 899836acd5f0
 		},
 	};
 }

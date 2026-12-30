@@ -9,6 +9,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { describeAuthBrokerStartupError } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { setInteractiveHost } from "@oh-my-pi/pi-utils";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 
 class ProcessExitSignal extends Error {
 	constructor(readonly code: number) {
@@ -52,6 +53,9 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 			exitCodes.push(code ?? 0);
 			throw new ProcessExitSignal(code ?? 0);
 		}) as typeof process.exit);
+		// Stop before postmortem's process-wide exit pass, which would close every database a later test opens;
+		// process.exit still reaches the sentinel above.
+		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => process.exit(code));
 		vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
 			stderr += String(chunk);
 			return true;

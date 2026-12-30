@@ -38,6 +38,46 @@ export interface OpenAIAnthropicShimConfig {
 }
 
 /**
+ * The model a request on `model` goes out as in `format` (`config.defaultFormat` when undefined): on the
+ * Anthropic-compatible endpoint, a messages model of the same id and limits, under `config.anthropicThinkingMode`
+ * when the config names one; on the OpenAI-compatible endpoint, `model` rebuilt for `config.openaiBaseUrl`, or `model`
+ * itself without one. `headers` ride the model a stream sends.
+ */
+export function openAIAnthropicShimModel(
+	model: Model<"openai-completions">,
+	format: OpenAIAnthropicApiFormat | undefined,
+	config: OpenAIAnthropicShimConfig,
+	headers?: Record<string, string>,
+): Model<"anthropic-messages"> | Model<"openai-completions"> {
+	if ((format ?? config.defaultFormat) === "anthropic") {
+		return buildModel({
+			id: model.id,
+			name: model.name,
+			api: "anthropic-messages",
+			provider: model.provider,
+			baseUrl: config.anthropicBaseUrl,
+			headers,
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+			reasoning: model.reasoning,
+			...(config.anthropicThinkingMode && model.thinking
+				? { thinking: { ...model.thinking, mode: config.anthropicThinkingMode } }
+				: {}),
+			input: model.input,
+			cost: model.cost,
+		} as ModelSpec<"anthropic-messages">);
+	}
+	return config.openaiBaseUrl
+		? buildModel({
+				...model,
+				baseUrl: config.openaiBaseUrl,
+				headers,
+				compat: model.compatConfig,
+			} as ModelSpec<"openai-completions">)
+		: model;
+}
+
+/**
  * Stream from an OpenAI-or-Anthropic compatible provider. Returns synchronously;
  * async header fetching and stream piping happen internally.
  */
@@ -48,7 +88,6 @@ export function streamOpenAIAnthropicShim(
 	config: OpenAIAnthropicShimConfig,
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
-	const format = options?.format ?? config.defaultFormat;
 	// The resolver form of `apiKey` is resolved upstream in `streamSimple`;
 	// this shim only ever receives a static bearer string.
 	const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
@@ -60,6 +99,7 @@ export function streamOpenAIAnthropicShim(
 				...options?.headers,
 			};
 
+<<<<<<< HEAD
 			if (format === "anthropic") {
 				const anthropicModel = buildModel({
 					id: model.id,
@@ -79,12 +119,40 @@ export function streamOpenAIAnthropicShim(
 				} as ModelSpec<"anthropic-messages">);
 
 				const reasoningEffort = standardEffort(options?.reasoning);
+||||||| 571236a1085b
+			if (format === "anthropic") {
+				const anthropicModel = buildModel({
+					id: model.id,
+					name: model.name,
+					api: "anthropic-messages",
+					provider: model.provider,
+					baseUrl: config.anthropicBaseUrl,
+					headers: mergedHeaders,
+					contextWindow: model.contextWindow,
+					maxTokens: model.maxTokens,
+					reasoning: model.reasoning,
+					...(config.anthropicThinkingMode && model.thinking
+						? { thinking: { ...model.thinking, mode: config.anthropicThinkingMode } }
+						: {}),
+					input: model.input,
+					cost: model.cost,
+				} as ModelSpec<"anthropic-messages">);
+
+				const reasoningEffort = options?.reasoning;
+=======
+			const requestModel = openAIAnthropicShimModel(model, options?.format, config, mergedHeaders);
+			if (requestModel.api === "anthropic-messages") {
+				const reasoningEffort = options?.reasoning;
+>>>>>>> 899836acd5f0
 				const thinkingEnabled = !!reasoningEffort && model.reasoning && !options?.disableReasoning;
 				const thinkingBudget = reasoningEffort
 					? (options?.thinkingBudgets?.[reasoningEffort] ?? ANTHROPIC_THINKING[reasoningEffort])
 					: undefined;
 
-				const innerStream = streamAnthropic(anthropicModel, context, {
+				// As in the OpenAI transports, the setting only shortens the client's own limit of a minute: a longer
+				// wait goes to the caller's retry at once. 0 and below leave that minute.
+				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 0;
+				const innerStream = streamAnthropic(requestModel, context, {
 					apiKey,
 					temperature: options?.temperature,
 					topP: options?.topP,
@@ -95,10 +163,13 @@ export function streamOpenAIAnthropicShim(
 					stopSequences: options?.stopSequences,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					signal: options?.signal,
+					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: maxRetryDelayMs > 0 ? Math.min(maxRetryDelayMs, 60_000) : undefined,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
 					sessionId: options?.sessionId,
+					parentSessionId: options?.parentSessionId,
 					promptCacheKey: options?.promptCacheKey,
 					omitDemotedReasoning: options?.omitDemotedReasoning,
 					onPayload: options?.onPayload,
@@ -111,6 +182,7 @@ export function streamOpenAIAnthropicShim(
 					thinkingBudgetTokens: thinkingBudget,
 					reasoning: config.anthropicThinkingMode ? reasoningEffort : undefined,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+					toolFreeTurn: options?.toolFreeTurn,
 					serviceTier: options?.serviceTier,
 					waitForTerminalDrain: options?.waitForTerminalDrain,
 				});
@@ -119,6 +191,7 @@ export function streamOpenAIAnthropicShim(
 					stream.push(event);
 				}
 			} else {
+<<<<<<< HEAD
 				const openaiModel: Model<"openai-completions"> = config.openaiBaseUrl
 					? buildModel({
 							...model,
@@ -130,6 +203,22 @@ export function streamOpenAIAnthropicShim(
 
 				const reasoningEffort = standardEffort(options?.reasoning);
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
+||||||| 571236a1085b
+				const openaiModel: Model<"openai-completions"> = config.openaiBaseUrl
+					? buildModel({
+							...model,
+							baseUrl: config.openaiBaseUrl,
+							headers: mergedHeaders,
+							compat: model.compatConfig,
+						} as ModelSpec<"openai-completions">)
+					: model;
+
+				const reasoningEffort = options?.reasoning;
+				const innerStream = streamOpenAICompletions(openaiModel, context, {
+=======
+				const reasoningEffort = options?.reasoning;
+				const innerStream = streamOpenAICompletions(requestModel, context, {
+>>>>>>> 899836acd5f0
 					apiKey,
 					textToolCalls: options?.textToolCalls,
 					textCallLacksIntent: options?.textCallLacksIntent,
@@ -145,10 +234,13 @@ export function streamOpenAIAnthropicShim(
 					maxHttpAttempts: options?.maxHttpAttempts,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
+					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
 					sessionId: options?.sessionId,
+					parentSessionId: options?.parentSessionId,
 					promptCacheKey: options?.promptCacheKey,
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,

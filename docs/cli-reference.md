@@ -82,23 +82,45 @@ Argument handling:
 
 #### Session history
 
-| Flag                                    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore).                                                                                                                                                                                                           |
-| `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                                                                                                                                                                                                                             |
-| `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
-| `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Flag | Description |
+| --- | --- |
+| `--continue`, `-c` | Continue the previous session. |
+| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A whole session ID opens only a matching header, without following continuations (see below); shorter prefixes prefer an exact ID before a prefix match. |
+| `--restore [id]` | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
+| `--resume-in-cwd` | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it. |
+| `--fork <session>` | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md). |
+| `--session-id <uuid>` | Resume the session with this lowercase UUID, or start a new session under it. A stored session held by another running omp process is refused before any model call, after the explicit-resume lease wait. With `--session-dir`, lookup stays there. `--fork` and `--no-session` instead name a new session, whose ID must be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is taken outside the selected scope. The provider session ID follows it unless `--provider-session-id` is set. |
+| `--from-claude` | Import a Claude Code session into OMP. |
+| `--from-codex` | Import a Codex session into OMP. |
+| `--from-agy` | Import an Antigravity CLI (`agy`) session into OMP. |
+| `--export <session>` | Export a session file to HTML and exit. |
+| `--no-title` | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)). |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
 persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
 `--from-agy` are mutually exclusive and cannot be combined with `--continue`, `--resume`,
-or `--fork`.
+or `--fork`. `--session-id` cannot be combined with `--continue`, `--resume`,
+`--restore`, foreign-session imports, or `--mode acp`; it can name a new `--fork`
+or `--no-session` session.
+
+A whole session ID (`8-4-4-4-12` hex digits, either case) given to `--resume`
+or `--fork` opens only a session whose header holds that ID. The lookup checks
+the launch directory's session directory first, then, without `--session-dir`,
+each project directory under the sessions root. In each scope it reads files
+named `<time>_<id>.jsonl` for that ID before files whose names hold no ID
+(`current.jsonl`). On a session store with an id table (SQL storage, Redis
+storage) it also reads each file the table names for the ID, whatever its name
+says (a generated file named for another ID whose header holds this one), and
+the other project directories' files are only those the table names for the
+ID, so a file there that the table does not name is not found, and no walk of
+the sessions root is made. It reads no other file named for another ID.
+`--session-id` uses the same lookup. If no file holds the ID and a file named
+for it holds another session or no longer parses, `--resume <id>` fails with
+`Session "<id>" not found.`; `--session-id <id>` opens the copy that continues
+the named session, when one exists in the launch directory's session directory
+(a replaced file in another project's directory is not followed). On file
+storage, without `--session-dir`,
+sessions moved out by `omp gc --archive` follow the same rule. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 
@@ -118,6 +140,8 @@ or `--fork`.
 | `--no-judge`                 | Run judge-role calls only on the active model's provider; with no active model, nothing is judged.                                                                                                                                                                                                                                                                                                                                                                                               |
 | `--no-spotlight`             | Send no Spotlight requests, unless the active model's provider is `stencil` and `spotlight.url` is the default.                                                                                                                                                                                                                                                                                                                                                                                  |
 | `--offline`                  | Both of the above, and keep memories, titles, commit messages, subagents, fallback models, web search, X reads, speech, image generation and descriptions, image questions, skill and MCP hints, job widgets and eval `completion()` on the active model's provider; a feature with no model there is skipped or fails. Not a network firewall: MCP servers and web fetches still go out. X URLs go to Grok only when the active model runs on xAI; otherwise they are read like any other page. |
+
+If `--model provider/id:level` misses the startup cache, Oh My Pi checks the provider's list before reporting `not found`. A literal ID that includes the colon and level wins. Otherwise, the exact ID without the suffix is selected and the suffix sets the thinking level just as `--thinking level` would.
 
 See [providers](./providers.md) and [models](./models.md) for model resolution.
 
@@ -143,25 +167,25 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 #### Tools, approvals, and runtime
 
-| Flag                           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--tools <a,b,c>`              | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off).                                                                                                                                                                                                                                                                                                                                    |
-| `--no-tools`                   | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. With `--output-schema`, `yield` is also kept. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
-| `--no-lsp`                     | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `--no-pty`                     | Disable PTY-based interactive bash execution.                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `--approval-mode <mode>`       | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                                                                                                                                                                                                                                                                        |
-| `--auto-approve`, `--yolo`     | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                                                                                                                                                                                                                                                                           |
-| `--advisor`                    | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                                                                                                                                                                                                                                                                            |
-| `--wait-async`                 | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode).                                                                                                                                                                                                                                                                             |
-| `--max-time <duration>`        | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                                                                                                                                                                                                                                                                         |
-| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema).                                                                                                                                                                                                                            |
-| `--output-schema-mode <mode>`  | With `--output-schema`: `strict` (default) fails a result that violates the schema; `permissive` accepts data the `yield` tool let through after its retries, with a warning on stderr.                                                                                                                                                                                                                                                                 |
-| `--motion <mode>`              | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                                                                                                                                                                                                                    |
-| `--spinner-interval <ms>`      | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                                                                                                                                                                                                |
-| `--max-fps <n>`                | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                                                                                                                                                                                                                             |
-| `--prepaint <mode>`            | Draw the composer before startup finishes, so typing lands at once: `on` (default) skips it when another flag or a `--config`/`PI_CONFIG_FILES` overlay would change that frame, `off` never draws it early, `force` always does.                                                                                                                                                                                                                       |
-| `--warn-cost <usd>`            | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                                                                                                                                                                                                                                                                            |
-| `--max-cost <usd>`             | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                                                                                                                                                                                                                                                                           |
+| Flag | Description |
+| --- | --- |
+| `--tools <a,b,c>` | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off). |
+| `--no-tools` | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. With `--output-schema`, `yield` is also kept. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
+| `--no-lsp` | Disable LSP tools, formatting, and diagnostics. |
+| `--no-pty` | Disable PTY-based interactive bash execution. |
+| `--approval-mode <mode>` | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md). |
+| `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply. |
+| `--advisor` | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md). |
+| `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
+| `--max-time <duration>` | Stop the session after this duration (e.g. `600`, `10m`, `1h`). |
+| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema). |
+| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails a result that violates the schema; `permissive` accepts data the `yield` tool let through after its retries, with a warning on stderr. |
+| `--motion <mode>` | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run. |
+| `--spinner-interval <ms>` | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run. |
+| `--max-fps <n>` | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run. |
+| `--prepaint <mode>` | Draw the composer before startup finishes, so typing lands at once: `on` (default) skips it when another flag or a `--config`/`PI_CONFIG_FILES` overlay would change that frame, `off` never draws it early, `force` always does. |
+| `--warn-cost <usd>` | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`. |
+| `--max-cost <usd>` | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`. |
 
 #### Extensions, hooks, skills, and rules
 
@@ -264,8 +288,14 @@ omp -p --max-time 2h "Run the integration suite and fix what fails"
 Incremental `message_update` events omit full partial-message snapshots; completed
 messages arrive in `message_end`, and opaque provider replay payloads are omitted.
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
-A run stopped by `--max-cost` exits with status `3`: the cap message goes to
-stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+When the model router blocks a prompt before any request (every candidate cooling
+past `retry.maxDelayMs`, or the chosen model cannot hold the context), text mode
+prints no answer, writes the stop reason to stderr, and both text and JSON modes
+exit with status `1` (JSON mode emits the `stop` on `agent_end`). With several
+inputs the last run decides: an input after the blocked prompt that starts no
+run (a local extension command) leaves the stop as the outcome. A run stopped
+by `--max-cost` exits with status `3`: the cap message goes to stderr (a
+`cost-gate` notice in JSON mode) and no answer is printed.
 In JSON mode a transient provider error retries the turn even after text
 streamed: an assistant `message_end` with `stopReason: "error"` followed by
 `auto_retry_start`, on an attempt without tool calls, is discarded and replayed.
@@ -294,13 +324,13 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
-| Status | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`    | A valid result was printed (in `permissive` mode it may still violate the schema; stderr says so).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `1`    | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed.                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `2`    | Usage error, including an unreadable or invalid schema.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `3`    | `--max-cost` stopped the run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `4`    | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, an import with no sessions to import, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
+| Status | Meaning |
+| --- | --- |
+| `0` | A valid result was printed (in `permissive` mode it may still violate the schema; stderr says so). |
+| `1` | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
+| `2` | Usage error, including an unreadable or invalid schema. |
+| `3` | `--max-cost` stopped the run. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, an import with no sessions to import, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
@@ -447,16 +477,78 @@ CMake build trees in the new worktree so their absolute paths name the new
 checkout. Tracked files inside excluded directories are restored from Git;
 when keeping changes, their live source contents and staged state are preserved.
 
+A clone carries only what the source tracks or ignores. A path the source
+neither tracks nor ignores is uncommitted work, carried only when keeping the
+source's changes. A directory below the root that holds a `.git` entry is
+another checkout (a submodule, a linked worktree, a cloned dependency) and is
+never carried, even inside an ignored directory: a submodule's directory is
+left empty, as `git worktree add` leaves it. A destination inside the source is
+not copied into itself. When keeping changes, the untracked files git reports
+below a directory holding a `.git` it treats as ordinary content (a tracked
+directory someone ran `git init` in, or a `.git` naming nothing) are carried;
+the `.git` itself is not.
+
 Clean clones also discard carried files that are untracked under the target
-commit's own ignore rules, after its tree and index have been written. Caches
-ignored by the target remain, even if the source did not ignore them. Nested
-repositories are preserved and symlinks are not followed. This target-ignore
+commit's own ignore rules, after its tree and index have been written; caches
+the target ignores remain. Symlinks are not followed. This target-ignore
 cleanup is skipped when keeping the source's uncommitted changes.
 
-Apart from those, every ignored file is carried, not only build caches: `.env` files,
-local credentials, signing configs such as `key.properties`, and editor or tool
-state arrive in the new worktree as independent copies. Those copies do not
-follow later changes in the source checkout, and a `post-checkout` hook that
-links a shared file will find a regular file already in place. There is no
-per-path exclude list; set `worktree.clone: false` to create worktrees with a
-plain checkout instead.
+Apart from those exclusions and untracked `.env`/`.env.*` files, ignored files
+are carried, not only build caches: local credentials, signing configs such as
+`key.properties`, and editor or tool state arrive as independent copies. Those
+copies do not follow later changes in the source checkout, and a `post-checkout`
+hook that links a shared file will find a regular file already in place. There
+is no user-configurable per-path exclude list; set `worktree.clone: false` to
+create worktrees with a plain checkout instead.
+
+`omp worktree add --lock [--reason <reason>]` locks the new worktree as
+`git worktree add --lock` does, so `git worktree prune` keeps its registration
+while the tree is out of reach. `worktree.lockReason` locks every worktree a
+`git worktree add` in bash creates through the clone rewrite with that reason,
+for setups whose `git` wrapper locks every add, since the rewrite runs omp in
+place of `git`; a command's own `--lock` keeps its own reason.
+
+A worktree add that fails removes its tree and its registration, as
+`git worktree add` does. While an add runs, its registration is locked
+(`locked initializing`, the lock git's own add holds), so `git worktree prune`
+and `omp worktree clear` leave it alone. An add killed or terminated midway
+leaves that locked registration and its partial tree. On Linux, where the
+filesystem keeps user extended attributes, another add of the same path then
+empties that tree (the directory stays) and removes the registration first, and
+says so, when it can tell both are still the stopped add's: nobody changed or
+removed its lock; its `HEAD` is still what the add wrote (or the add died before
+writing it) and has no reflog; the registration holds no refs of the worktree's
+own (`refs/worktree/*`, `refs/bisect/*`); the directory is the one the add made
+(same device and inode, and the random token the add set on it as an extended
+attribute); the tree holds no repository (no `.git` but the add's own gitfile at
+its root, and no bare repository, a directory holding `HEAD`, `objects` and
+`refs`, the root included, unless the commit the add checked out tracks that
+`HEAD`, as with a test fixture); and nothing is mounted in it (no entry in it is
+the root of a mount or on another mount than the tree's root, and no directory
+in it is on another device; a filesystem that gives its subvolumes devices of
+their own, such as btrfs, counts a subvolume as mounted). The mount ids come
+from `statx` (Linux 5.8 and later) or `/proc/self/fdinfo`; on a system that
+gives neither, or where reading them fails, that add refuses and names the
+cause. Before Linux 5.8, where `statx` gives no mount id, each entry's is read
+from `/proc/self/fdinfo`, a file's through an `O_PATH` descriptor, so a mounted
+file is refused too. A mount made while the tree is being emptied, or an entry
+the system will not remove (an NFS client's `.nfs…` name for a deleted file
+still open, an `EBUSY` from a FUSE daemon or an SMB server), stops the emptying
+there: the message names the entry and the error and says what the emptying did
+there (nothing, or a directory emptied and not removed, or one still holding
+entries it did not remove, or one a filesystem was mounted on after it was
+opened), what the emptying reached before it is gone, and the registration
+stays. Symlinks in the tree are removed, never followed. A tree more than 256
+directories deep is refused. Everything else the registration and the tree hold
+goes with them: any file written into the tree after the add stopped, anything
+staged there, and a merge or cherry-pick begun there. With
+`core.logAllRefUpdates=false`, a commit made there and left by a checkout back
+to the add's commit leaves no trace in `HEAD` and goes too. The token stays on
+the emptied directory. A directory made again in its place with `mkdir` never
+carries the token, even with the same inode; a copy that keeps extended
+attributes (`cp -a`, `tar --xattrs`) does. Otherwise that add refuses and names
+the registration, as git refuses a registered path; adds of other paths never
+touch it. Without user extended attributes (off Linux, or on a filesystem
+without them) the stopped add's tree is never emptied by a later add. On a
+filesystem that cannot lock files, an add goes on without its add-in-progress
+marker, and a killed one is never emptied by a later add.

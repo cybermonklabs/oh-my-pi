@@ -218,6 +218,7 @@ describe("auth-gateway scoped clients", () => {
 		expect(scoped.frames).toEqual(unscoped.frames);
 	});
 
+<<<<<<< HEAD
 	it.each([
 		{ caller: "scoped", token: CI_TOKEN, textVerbosity: "low" },
 		{ caller: "ordinary", token: GATEWAY_TOKEN, textVerbosity: "high" },
@@ -234,6 +235,11 @@ describe("auth-gateway scoped clients", () => {
 	});
 
 	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {
+||||||| 571236a1085b
+	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {
+=======
+	it("keeps pi-native client options, strips parent lineage, and restricts attribution and billing to unscoped callers", async () => {
+>>>>>>> 899836acd5f0
 		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
 		await boot([granted], [CI_CLIENT]);
 		const callerOptions = {
@@ -241,15 +247,27 @@ describe("auth-gateway scoped clients", () => {
 			initiatorOverride: "agent",
 			serviceTier: "priority",
 			temperature: 0.5,
+			retryRateLimits: false,
 		} satisfies SimpleStreamOptions;
 		for (const token of [CI_TOKEN, GATEWAY_TOKEN]) {
 			const response = await send(token, "/v1/pi/stream", {
 				modelId: "mock/granted",
 				context: { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-				options: callerOptions,
+				options: {
+					...callerOptions,
+					sessionId: "parent-session:side:1",
+					parentSessionId: "parent-session",
+					promptCacheKey: "explicit-cache-key",
+				},
 				stream: false,
 			});
 			expect(response.status).toBe(200);
+			await response.json();
+			expect(granted.calls.at(-1)?.options).toMatchObject({
+				sessionId: "parent-session:side:1",
+				promptCacheKey: "explicit-cache-key",
+			});
+			expect(granted.calls.at(-1)?.options).not.toHaveProperty("parentSessionId");
 		}
 		expect(
 			granted.calls.map(({ options }) => ({
@@ -257,9 +275,16 @@ describe("auth-gateway scoped clients", () => {
 				initiatorOverride: options?.initiatorOverride,
 				serviceTier: options?.serviceTier,
 				temperature: options?.temperature,
+				retryRateLimits: options?.retryRateLimits,
 			})),
 		).toEqual([
-			{ userProfileId: undefined, initiatorOverride: undefined, serviceTier: undefined, temperature: 0.5 },
+			{
+				userProfileId: undefined,
+				initiatorOverride: undefined,
+				serviceTier: undefined,
+				temperature: 0.5,
+				retryRateLimits: false,
+			},
 			callerOptions,
 		]);
 	});

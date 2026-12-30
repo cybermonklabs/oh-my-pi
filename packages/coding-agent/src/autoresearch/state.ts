@@ -151,7 +151,8 @@ export function buildExperimentState(session: SessionRow, loggedRuns: RunRow[]):
 	return state;
 }
 
-export function reconstructControlState(entries: SessionEntry[]): ReconstructedControlState {
+/** The control flags and goal the branch's `entries` leave in effect. */
+export function reconstructControlState(entries: readonly SessionEntry[]): ReconstructedControlState {
 	let autoresearchMode = false;
 	let goal: string | null = null;
 	let lastMode: ReconstructedControlState["lastMode"] = null;
@@ -161,10 +162,7 @@ export function reconstructControlState(entries: SessionEntry[]): ReconstructedC
 		if (!data) continue;
 		lastMode = data.mode;
 		autoresearchMode = data.mode === "on";
-		goal = data.goal ?? goal;
-		if (data.mode === "clear") {
-			goal = null;
-		}
+		goal = data.mode === "clear" ? null : (data.goal ?? goal);
 	}
 	return { autoresearchMode, goal, lastMode };
 }

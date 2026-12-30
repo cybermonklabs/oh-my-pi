@@ -273,6 +273,7 @@ import {
 	createFrameApi,
 	devtoolsFrameId,
 	listFrames,
+	type OperationBody,
 	resolveFrame,
 } from "./frames";
 import {
@@ -453,6 +454,53 @@ export async function dispatchScroll(
 		await Promise.race([dispatch(), deadline.promise]);
 	} finally {
 		clearTimeout(timer);
+	}
+}
+
+/** What {@link closeOwnedPage} uses of a page. Every pending `close()` settles once the page is gone, as puppeteer's do. */
+export interface ClosablePage {
+	close(): Promise<void>;
+}
+
+/** How long {@link closeOwnedPage} waits for a close before it sends the close again, and for how long it sends it. */
+const CLOSE_RESEND = { everyMs: 100, forMs: 2_000 };
+
+/**
+ * Close a page omp owns. Chrome drops a close that lands while the page commits a navigation, or just after the
+ * commit, and the close then never completes. A cancelled open's response can land as its tab is rolled back, also
+ * while the worker's teardown runs before the close. So send the close again each `everyMs` until the page is gone,
+ * for at most `forMs`, and stop when `signal` (the worker's termination) aborts.
+ *
+ * @returns "closed"; "failed" when Chrome refused the first close; "terminated"; "unconfirmed" after `forMs`.
+ */
+export async function closeOwnedPage(
+	page: ClosablePage,
+	resend = CLOSE_RESEND,
+	signal?: AbortSignal,
+): Promise<"closed" | "failed" | "terminated" | "unconfirmed"> {
+	// The worker can be terminated while its close awaits the teardown before this call: send nothing then.
+	if (signal?.aborted) return "terminated";
+	const closed = page.close().then(
+		() => "closed" as const,
+		() => "failed" as const,
+	);
+	for (const until = performance.now() + resend.forMs; ;) {
+		const wait = Promise.withResolvers<"terminated" | undefined>();
+		const timer = setTimeout(() => wait.resolve(undefined), resend.everyMs);
+		const onAbort = () => wait.resolve("terminated");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			const outcome = await Promise.race([closed, wait.promise]);
+			if (outcome) return outcome;
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (performance.now() >= until) return "unconfirmed";
+		// A termination can land after the timer fired and before this resumes.
+		if (signal?.aborted) return "terminated";
+		// A close that lands settles `closed` as well.
+		void page.close().catch(() => undefined);
 	}
 }
 
@@ -664,11 +712,12 @@ export type ActionableHandle = InteractionHandle &
  * hanging on puppeteer's protocol timeout. `dialog` says how the action meets a
  * confirm or prompt (`OpOptions.dialog`): a click or key press that opens one is
  * done (`"answers"`); any other action fails (`"blocks"`, the default). `waitUnobscured` is a click's wait for a
- * cover to clear, which the deadline grows by ({@link clickOpTimeout}).
+ * cover to clear, which the deadline grows by ({@link clickOpTimeout}). A guard whose tab runs looks beside its
+ * actions passes `endLooks` ({@link OperationBody}).
  */
 export type HandleOpGuard = <T>(
 	label: string,
-	fn: (signal: AbortSignal) => Promise<T>,
+	fn: (signal: AbortSignal, endLooks?: () => Promise<void>) => Promise<T>,
 	dialog?: "blocks" | "answers",
 	waitUnobscured?: number,
 ) => Promise<T>;
@@ -1215,13 +1264,22 @@ export function toActionableHandle(
 		);
 	enriched.fill = async value =>
 		report(
-			await guard<string | undefined>("handle.fill()", signal =>
+			await guard<string | undefined>("handle.fill()", (signal, endLooks) =>
 				runGuardedHandleAction(
 					handle,
 					originals,
 					"handle.fill()",
 					signal,
+<<<<<<< HEAD
 					() => fillViaHandle(handle, value, "handle.fill()", signal, notice),
+||||||| 571236a1085b
+					() => fillViaHandle(handle, value, "handle.fill()", signal),
+=======
+					async () => {
+						await endLooks?.();
+						return await fillViaHandle(handle, value, "handle.fill()", signal);
+					},
+>>>>>>> 899836acd5f0
 					invalidate,
 				),
 			),
@@ -1673,26 +1731,14 @@ async function createTrackedPage(
 	attach: { nearTargetId?: string } | undefined,
 	reportTarget: (targetId: string) => void,
 ): Promise<Page> {
-	let targetId: string;
-	if (attach) {
-		// Attached browsers may have no page or browser target yet. Create through
-		// the root CDP connection; the relay also uses nearTargetId to choose Chrome.
-		const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = {
-			url: "about:blank",
-			background: true,
-			nearTargetId: attach.nearTargetId,
-		};
-		({ targetId } = await browserConnection(browser).send("Target.createTarget", params));
-		reportTarget(targetId);
-	} else {
-		const session = await browser.target().createCDPSession();
-		try {
-			({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
-			reportTarget(targetId);
-		} finally {
-			await session.detach().catch(() => undefined);
-		}
-	}
+	// Create through the root CDP connection: an attached browser may have no page or browser target yet, and
+	// `Browser#target()` can name another client's browser target (see createBrowserSession). The relay also uses
+	// nearTargetId to choose Chrome.
+	const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = attach
+		? { url: "about:blank", background: true, nearTargetId: attach.nearTargetId }
+		: { url: "about:blank" };
+	const { targetId } = await browserConnection(browser).send("Target.createTarget", params);
+	reportTarget(targetId);
 	const existing = browser.targets().find(target => privateTargetId(target) === targetId);
 	const target =
 		existing ??
@@ -2056,6 +2102,14 @@ interface PageInfoRead {
 	done: Promise<void>;
 }
 
+/** Test hook: awaited in an inline run just before its runtime is built. */
+let beforeRunRuntimeForTest: ((core: WorkerCore) => Promise<void>) | undefined;
+
+/** Test-only: stop an inline core between starting a run and building its runtime. */
+export function setBeforeRunRuntimeForTest(hook: ((core: WorkerCore) => Promise<void>) | undefined): void {
+	beforeRunRuntimeForTest = hook;
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -2077,6 +2131,8 @@ export class WorkerCore {
 	/** The upload route this worker's browser connection takes, and the tab's staging folder. */
 	#uploads?: UploadStaging;
 	#dialogs?: RuntimeDialogController;
+	/** Queries for a selector's matches that run beside or after an op. Puppeteer sends each with a user gesture. */
+	readonly #looks = new Set<Promise<unknown>>();
 	/** Reports in-page dialogs the page shows while a run is in flight. */
 	#pageDialogs?: PageDialogWatcher;
 	/** The active run's `tab.onDialog()` listeners. */
@@ -2105,6 +2161,8 @@ export class WorkerCore {
 	readonly #recording = new RecordingController();
 	/** Set once the core stops for good: by {@link terminate}, or by a close. */
 	#stopped = false;
+	/** Aborted by {@link terminate}: stops the page close {@link closeOwnedPage} still resends after an inline core ends. */
+	readonly #terminated = new AbortController();
 	/**
 	 * The page asked to navigate its main frame (a link, a submit button, a script setting `location`) and the new
 	 * document has neither committed nor been abandoned. Chromium reports the request before the click that caused it
@@ -2575,7 +2633,9 @@ export class WorkerCore {
 
 	async #browserHasTarget(browser: Browser, targetId: string): Promise<unknown> {
 		try {
-			return await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			const reply = await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			// The omp relay answers an id it does not have with its own browser target.
+			return reply.targetInfo.targetId === targetId ? reply : undefined;
 		} catch {
 			return undefined;
 		}
@@ -2732,7 +2792,18 @@ export class WorkerCore {
 			);
 	}
 
+<<<<<<< HEAD
 	async #postReadyInfo(replyBy: number): Promise<void> {
+||||||| 571236a1085b
+	async #postReadyInfo(): Promise<void> {
+=======
+	/**
+	 * Report the tab's URL, title and viewport. The title read waits for an execution context from puppeteer's world
+	 * acquisition, whose Page.createIsolatedWorld Chromium holds on a page whose navigation it never finished; an
+	 * open's default 30 s deadline fires first (docs/tools/browser.md, "Known limits").
+	 */
+	async #postReadyInfo(): Promise<void> {
+>>>>>>> 899836acd5f0
 		try {
 			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(replyBy) });
 		} catch (error) {
@@ -2742,19 +2813,24 @@ export class WorkerCore {
 		}
 	}
 
-	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+	/** Answer a run the page cannot take: its renderer crashed, or Chrome detached omp from it, before the run. */
+	#refusedBeforeRun(id: string): boolean {
+		let error: ToolError;
 		if (this.#crashed) {
-			const error = new RendererCrashedError(
+			error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
+		} else if (this.#debuggerDetached !== undefined) {
+			error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
+		} else {
+			return false;
 		}
-		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
+		this.#sendResult({ id, ok: false, error: errorPayload(error) });
+		return true;
+	}
+
+	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+		if (this.#refusedBeforeRun(msg.id)) return;
 		const lostBefore = this.#active ? undefined : this.#lostPageReason();
 		if (lostBefore !== undefined) {
 			this.#sendResult({
@@ -2797,6 +2873,28 @@ export class WorkerCore {
 			codeStarted: false,
 		};
 		this.#active = active;
+		// Chromium's report of a renderer crash (or the relay's of a detach) that came before this run can still sit
+		// unread on the page's connection behind it: a busy worker thread reads the run first. A run started on it
+		// would drive the dead page, and a navigation sent while Chromium is still handling the crash can end the
+		// browser process. Chromium answers `Inspector.enable` itself, after every report it sent before, so once its
+		// reply is read the check below sees each one. A failed send is read the same way; an abort is reported below.
+		await untilAborted(signal, () => this.#requirePage().mainFrame().client.send("Inspector.enable")).catch(
+			() => undefined,
+		);
+		if (this.#refusedBeforeRun(msg.id)) {
+			this.#active = null;
+			return;
+		}
+		// A browser that answers nothing spends the whole budget here: the run times out as one whose code stalled
+		// on the page, and the supervisor reattaches the tab.
+		if (timeoutSignal.aborted) {
+			this.#active = null;
+			const error = new ToolError(
+				`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms (stalled on Inspector.enable, before the code started)`,
+			);
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
 		this.#unanswered = active;
 		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
@@ -2807,6 +2905,9 @@ export class WorkerCore {
 		let failure: { error: unknown } | undefined;
 		let recoverTab = false;
 		let runPage: RunPageScope | undefined;
+		// Code still running past cancellation or timeout must release this realm.
+		let runStarted = false;
+		let runSettled = false;
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
@@ -2823,6 +2924,7 @@ export class WorkerCore {
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
+			if (beforeRunRuntimeForTest) await beforeRunRuntimeForTest(this);
 			const runtime = this.#ensureRuntime(msg.session);
 			runtime.setCwd(msg.session.cwd);
 			const onFloatingRejection = (reason: unknown): void => this.#recordFloatingRejection(active, reason);
@@ -2872,7 +2974,7 @@ export class WorkerCore {
 						pageErrorCount > 0 ? `; ${pageErrorCount} page error(s) since run start — see tab.errors()` : "";
 					rejectCancel(
 						new ToolError(
-							`Browser code execution timed out after ${msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
+							`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
 						),
 					);
 				} else {
@@ -2895,15 +2997,18 @@ export class WorkerCore {
 				returnValue = await withBrowserPromiseCombinatorTracking(
 					active.rejectionOwner,
 					onFloatingRejection,
-					async () =>
-						await Promise.race([
-							runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, {
-								runId: msg.id,
-								cwd: msg.session.cwd,
-							}),
-							cancelRejection,
-							floatingFailure.promise,
-						]),
+					async () => {
+						const running = runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, {
+							runId: msg.id,
+							cwd: msg.session.cwd,
+						});
+						runStarted = true;
+						const settled = (): void => {
+							runSettled = true;
+						};
+						running.then(settled, settled);
+						return await Promise.race([running, cancelRejection, floatingFailure.promise]);
+					},
 				);
 				completed = true;
 			} finally {
@@ -2912,6 +3017,11 @@ export class WorkerCore {
 		} catch (error) {
 			failure = { error };
 		} finally {
+			// An inline worker shares the process's realm; abandon pending code before another run starts.
+			if (runStarted && !runSettled) {
+				this.#runtime?.dispose();
+				this.#runtime = null;
+			}
 			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser run ended")));
 			await Bun.sleep(0);
 			// Detach first: the stop below fails the cancelled requests, and run handlers that see
@@ -3084,6 +3194,8 @@ export class WorkerCore {
 	}
 
 	#ensureRuntime(session: SessionSnapshot): JsRuntime {
+		// A stopped core could never dispose a runtime built after its stop.
+		if (this.#stopped) throw new ToolAbortError("Tab worker stopped");
 		if (this.#runtime) return this.#runtime;
 		this.#runtime = new JsRuntime({
 			initialCwd: session.cwd,
@@ -3154,7 +3266,7 @@ export class WorkerCore {
 		label: string,
 		cellSignal: AbortSignal,
 		perOpTimeoutMs: number,
-		fn: (signal: AbortSignal) => Promise<T>,
+		fn: OperationBody<T>,
 		opts?: OpOptions,
 	): Promise<T> {
 		const opId = active.opCounter++;
@@ -3185,12 +3297,26 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
+<<<<<<< HEAD
 			if (!watchdog && !dialogs) {
 				return opts?.handlesAbort ? await fn(opSignal) : await untilAborted(opSignal, () => fn(opSignal));
 			}
+||||||| 571236a1085b
+			if (!watchdog && !dialogs) return await fn(opSignal);
+=======
+>>>>>>> 899836acd5f0
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
-			const racers = [fn(racedSignal)];
-			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
+			const watchdogAc = new AbortController();
+			const endLooks = async (): Promise<void> => {
+				watchdogAc.abort();
+				await untilAborted(racedSignal, async () => await Promise.allSettled(this.#looks));
+			};
+			if (!watchdog && !dialogs) return await fn(opSignal, endLooks);
+			const racers = [fn(racedSignal, endLooks)];
+			if (watchdog) {
+				const watched = AbortSignal.any([racedSignal, watchdogAc.signal]);
+				racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, watched));
+			}
 			if (dialogs) {
 				racers.push(
 					// The finally tears the call down once this settles the race.
@@ -3243,7 +3369,7 @@ export class WorkerCore {
 	 * nothing for the whole `afterMs` window, so a wrong selector or wrong page (consent
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
-	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
+	 * matches or `signal` aborts; an inconclusive probe (mid-navigation, detached frame) never counts
 	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
 	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
@@ -3259,13 +3385,15 @@ export class WorkerCore {
 			let count: number | null = null;
 			try {
 				if (parseOnly) {
-					await page
-						.mainFrame()
-						.isolatedRealm()
-						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					await this.#look(
+						page
+							.mainFrame()
+							.isolatedRealm()
+							.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved),
+					);
 					break;
 				}
-				const handles = await page.$$(resolved);
+				const handles = await this.#look(page.$$(resolved));
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch (error) {
@@ -3279,7 +3407,7 @@ export class WorkerCore {
 				}
 				// Otherwise inconclusive (mid-navigation, detached frame) — keep polling without advancing toward failure.
 			}
-			if (count !== null && count > 0) break;
+			if (signal.aborted || (count !== null && count > 0)) break;
 			if (count === 0 && Date.now() >= deadline) {
 				throw new ToolError(`${label} failed fast after ${afterMs}ms${formatSelectorMatchHint(0)}`);
 			}
@@ -3292,6 +3420,16 @@ export class WorkerCore {
 		return await new Promise<never>(() => {});
 	}
 
+	/** Runs a query for a selector's matches, which an op's `endLooks` waits for. */
+	async #look<T>(query: Promise<T>): Promise<T> {
+		this.#looks.add(query);
+		try {
+			return await query;
+		} finally {
+			this.#looks.delete(query);
+		}
+	}
+
 	/**
 	 * Best-effort match count for a timed-out selector op. Never throws: a probe
 	 * that fails or stalls reports why, since that same probe failing is what keeps
@@ -3301,7 +3439,7 @@ export class WorkerCore {
 		if (parseAriaRefSelector(selector) !== null) return undefined;
 		try {
 			const handles = await Promise.race([
-				this.#requirePage().$$(normalizeSelector(selector)),
+				this.#look(this.#requirePage().$$(normalizeSelector(selector))),
 				Bun.sleep(MATCH_COUNT_PROBE_TIMEOUT_MS).then(() => null),
 			]);
 			if (!handles) return { failure: `no answer within ${MATCH_COUNT_PROBE_TIMEOUT_MS}ms` };
@@ -3362,12 +3500,8 @@ export class WorkerCore {
 		const bodyWaitMs = (): number => resolveOpTimeouts(active.deadline - Date.now()).quickOpMs;
 		const INF = Number.POSITIVE_INFINITY;
 		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
-		const op = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> => markHandled(this.#runOp(active, label, signal, perOpMs, fn, selectorOpts));
+		const op = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
+			markHandled(this.#runOp(active, label, signal, perOpMs, fn, selectorOpts));
 		// Calls on the document (reads, actions, waits for its content) reach the page a navigation the page requested
 		// brings, not the one it leaves; `read` also reruns once when a navigation takes its context mid-call. Waits for
 		// events (navigation, response, download), dialogs and network setup run at once: they may be what the
@@ -3390,33 +3524,24 @@ export class WorkerCore {
 			});
 		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
 		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
-		const input = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> =>
+		const input = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
 			op(
 				label,
 				perOpMs,
-				sig => {
+				(sig, endLooks) => {
 					this.#actionRequestSeq ??= this.#requireNetwork().nextRequestSeq;
 					this.#actionGeneration++;
-					return fn(sig);
+					return fn(sig, endLooks);
 				},
 				{ handlesAbort: true, ...selectorOpts },
 			);
-		const act = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> => input(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
+		const act = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
+			input(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
 		// Reads and waits that shared the navigation barrier with actions keep it without marking an action.
 		const documentOp = <T>(
 			label: string,
 			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
+			fn: OperationBody<T>,
 			selectorOpts?: OpOptions,
 		): Promise<T> => op(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
 		// Hand user-facing handles the fail-fast per-op guard so their interactive
@@ -3584,11 +3709,23 @@ export class WorkerCore {
 				act(
 					`tab.fill(${JSON.stringify(selector)})`,
 					actionOpMs,
-					async sig => {
+					async (sig, endLooks) => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
+<<<<<<< HEAD
 							const label = `tab.fill(${JSON.stringify(selector)})`;
 							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
+||||||| 571236a1085b
+							return reportFill(
+								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
+							);
+=======
+							// A look requests user activation, which the page may spend on the fill's input.
+							await endLooks();
+							return reportFill(
+								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
+							);
+>>>>>>> 899836acd5f0
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}
@@ -4780,6 +4917,7 @@ export class WorkerCore {
 	 */
 	terminate(): void {
 		this.#stop();
+		this.#terminated.abort();
 		this.#active?.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Tab worker terminated")));
 		if (this.#browser?.connected) void this.#browser.disconnect();
 	}
@@ -4790,6 +4928,9 @@ export class WorkerCore {
 		this.#stopped = true;
 		this.#unsub();
 		this.#uninstallRejectionGuard();
+		// Inline cores share the process's global table; the runtime must end with its tab.
+		this.#runtime?.dispose();
+		this.#runtime = null;
 		return true;
 	}
 
@@ -4816,7 +4957,10 @@ export class WorkerCore {
 		await this.#certificateOverride?.detach().catch(() => undefined);
 		this.#certificateOverride = undefined;
 		this.#emulation?.dispose();
-		if (this.#ownsPage && !keepPage && page && !page.isClosed()) await page.close().catch(() => undefined);
+		if (this.#ownsPage && !keepPage && page && !page.isClosed()) {
+			const outcome = await closeOwnedPage(page, undefined, this.#terminated.signal);
+			if (outcome !== "closed") this.#log("debug", "The tab's page did not confirm its close", { outcome });
+		}
 		if (this.#browser?.connected) this.#browser.disconnect();
 		this.#transport.send({ type: "closed" });
 		this.#transport.close();

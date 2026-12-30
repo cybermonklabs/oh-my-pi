@@ -10,7 +10,7 @@
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
 import type { FileChange } from "../../tools/file-changes";
-import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
+import { callSessionTool, type JsStatusEvent, type ToolBridgeOptions } from "../js/tool-bridge";
 import type { CellTouchLog } from "../touch-log";
 
 export interface PyToolBridgeEntry {
@@ -32,6 +32,10 @@ export interface PyToolBridgeEntry {
 	 */
 	shieldedSignal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Receives the subagents whose results bridged calls hand the cell. */
+	onAgentResults?: ToolBridgeOptions["onAgentResults"];
+	/** The `eval` call the cell runs under ({@link ToolBridgeOptions.spawnCallId}). */
+	spawnCallId?: string;
 	/** Appends to the cell's output while a bridged call runs (`ToolBridgeOptions.onText`). */
 	onText?: (chunk: string) => void;
 	/** Each file bridged `sh()` and `write()` calls change (`ToolBridgeOptions.onFileChange`). */
@@ -98,6 +102,8 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 		onFileChange: entry.onFileChange,
 		onMedia: entry.onMedia,
 		touchLog: entry.touchLog,
+		onAgentResults: entry.onAgentResults,
+		spawnCallId: entry.spawnCallId,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;
 	if (!signal) return await call;

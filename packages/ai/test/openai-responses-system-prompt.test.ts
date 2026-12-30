@@ -20,6 +20,26 @@ const DEVELOPER = [
 	{ role: "developer", content: "Second." },
 ];
 
+function gatewayModel(
+	provider: string,
+	id: string,
+	compat?: ModelSpec<"openai-responses">["compat"],
+): Model<"openai-responses"> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-responses",
+		provider,
+		baseUrl: "https://gw.example/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 400_000,
+		maxTokens: 128_000,
+		compat,
+	});
+}
+
 it.each([
 	[
 		"non-reasoning joins prompts into instructions",
@@ -55,6 +75,7 @@ it.each([
 	],
 	[
 		"GPT-6.3 Astra on a proxy uses cacheable developer messages",
+<<<<<<< HEAD
 		onProxy(bundled("gpt-6.3-astra")),
 		["First.", "Second."],
 		undefined,
@@ -72,6 +93,40 @@ it.each([
 	[
 		"a proxy opts GPT-6.3 Astra out with uncachedInstructions: false",
 		onProxy(bundled("gpt-6.3-astra"), { uncachedInstructions: false }),
+||||||| 571236a1085b
+=======
+		gatewayModel("openai", "gpt-6.3-astra"),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+	// Discovery seeds `supportsDeveloperRole: false` on proxies it cannot vouch for (LiteLLM);
+	// that default must not send the uncached field.
+	[
+		"GPT-6.2 keeps developer messages when discovery defaults the developer role off",
+		gatewayModel("openai", "gpt-6.2-sol", { supportsDeveloperRole: false }),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+	[
+		"a proxy opts GPT-6.3 Astra out with uncachedInstructions: false",
+		gatewayModel("openai", "gpt-6.3-astra", { uncachedInstructions: false }),
+		["First.", "Second."],
+		"First.\n\nSecond.",
+		[],
+	],
+	[
+		"a collapsed gpt-52-codex ID does not opt into the GPT-6.2 cache rule",
+		gatewayModel("openai", "gpt-52-codex"),
+		["First.", "Second."],
+		"First.\n\nSecond.",
+		[],
+	],
+	[
+		"a non-OpenAI model on the same proxy keeps instructions",
+		gatewayModel("vllm-openai", "glm-5.2"),
+>>>>>>> 899836acd5f0
 		["First.", "Second."],
 		"First.\n\nSecond.",
 		[],

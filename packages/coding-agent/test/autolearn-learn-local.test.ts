@@ -8,6 +8,7 @@ import {
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import { renderMemoryInstructions } from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
@@ -43,12 +44,18 @@ function save(content: string, context?: string) {
 
 function sessionWithFile(sessionFile: string) {
 	return {
+<<<<<<< HEAD
 		sessionManager: {
 			getSessionFile: () => sessionFile,
 			getSessionId: () => "test-session",
 			getBranch: () => [],
 			appendCustomEntry: () => "",
 		},
+||||||| 571236a1085b
+	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
+=======
+		sessionManager: { getSessionFile: () => sessionFile, getBranchView: () => [], appendCustomEntry: () => "" },
+>>>>>>> 0937feb22ad2
 	};
 }
 
@@ -140,6 +147,16 @@ describe("learned-lesson read-back", () => {
 		expect(out).toContain("- File-backed lesson");
 	});
 
+	it("names the `learn` tool beside the lessons only when the prompt's session can call it", async () => {
+		await save("File-backed lesson");
+		const build = async (toolRefs: Record<string, string>) =>
+			renderMemoryInstructions(await localBackend.buildDeveloperInstructions(agentDir, cwd, settings), { toolRefs });
+		const [without, offered] = [await build({ read: "read" }), await build({ read: "read", learn: "learn" })];
+		expect([without?.includes("`learn`"), offered?.includes("`learn`")]).toEqual([false, true]);
+		// Both keep the lesson itself.
+		expect([without, offered].map(block => block?.includes("- File-backed lesson"))).toEqual([true, true]);
+	});
+
 	it("keeps a session's memory prompt stable after a learned lesson is written", async () => {
 		const session = sessionWithFile("session-1.jsonl");
 
@@ -189,8 +206,14 @@ describe("learned-lesson read-back", () => {
 		const session = {
 			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
+<<<<<<< HEAD
 				getSessionId: () => "test-session",
 				getBranch: () => [],
+||||||| 571236a1085b
+				getBranch: () => [],
+=======
+				getBranchView: () => [],
+>>>>>>> 0937feb22ad2
 				appendCustomEntry: () => "",
 			},
 			agent: { state: { messages: [{ role: "user" }] } },

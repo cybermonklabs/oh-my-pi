@@ -5,12 +5,17 @@
  * speaks it.
  */
 import { isRecord, logger, postmortem, readSseEvents } from "@oh-my-pi/pi-utils";
-import { MCPTransportError, nonRetryableMCPTransportError, normalizeMCPTransportError } from "../errors";
+import {
+	isMCPPreDispatchFetchError,
+	MCPTransportError,
+	nonRetryableMCPTransportError,
+	normalizeMCPTransportError,
+} from "../errors";
 import { routeProgressNotification, withProgressToken } from "../progress";
 import { RequestIdAllocator } from "../request-id";
 import type { MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
-import { mcpFetch } from "./header-policy";
+import { learnedMCPEndpoint, mcpFetch } from "./header-policy";
 import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
 
 interface PendingRequest {
@@ -36,6 +41,7 @@ function notConnected(): MCPTransportError {
 		failure: "closed",
 		message: "Transport not connected",
 		retryable: true,
+		requestSent: false,
 	});
 }
 
@@ -226,7 +232,8 @@ export class SseUpstream implements MCPTransport {
 		params?: Record<string, unknown>,
 		options?: MCPRequestOptions,
 	): Promise<T> {
-		if (!this.#connected || !this.#endpointUrl) throw notConnected();
+		const endpoint = this.#endpointUrl;
+		if (!this.#connected || !endpoint) throw notConnected();
 		options?.signal?.throwIfAborted();
 
 		const id = this.#requestIds.next(this.#spec.requestIdFormat);
@@ -245,6 +252,7 @@ export class SseUpstream implements MCPTransport {
 		signal.addEventListener("abort", onAbort, { once: true });
 
 		let posted = false;
+		const toolCall = method === "tools/call";
 		try {
 			const response = await this.#post(
 				{
@@ -254,6 +262,7 @@ export class SseUpstream implements MCPTransport {
 					params: options?.onProgress ? withProgressToken(params, id) : (params ?? {}),
 				},
 				signal,
+				toolCall,
 			);
 			if (!response.ok) {
 				const status = response.status;
@@ -267,17 +276,22 @@ export class SseUpstream implements MCPTransport {
 				});
 			}
 			posted = true;
+			if (!toolCall && this.#endpointUrl === endpoint) {
+				this.#endpointUrl = await learnedMCPEndpoint(endpoint, response, method);
+			}
 			await response.body?.cancel();
 			return (await deferred.promise) as T;
 		} catch (error) {
 			this.#pending.delete(id);
 			if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+			const requestSent = !toolCall || posted || !isMCPPreDispatchFetchError(error);
 			const normalized = normalizeMCPTransportError(error, {
 				transport: "http",
 				stage: posted ? "receive" : "send",
+				requestSent,
 			});
 			// A reset or EOF can follow the server reading the POST; only a
-			// connection-establishment failure or a refusing status proves it was not processed.
+			// connection-establishment failure proves it was not processed.
 			const lost = normalized.failure === "reset" || normalized.failure === "eof";
 			throw posted || lost ? nonRetryableMCPTransportError(normalized) : normalized;
 		} finally {
@@ -312,12 +326,12 @@ export class SseUpstream implements MCPTransport {
 		}
 	}
 
-	#post(body: Record<string, unknown>, signal: AbortSignal): Promise<Response> {
+	#post(body: Record<string, unknown>, signal: AbortSignal, toolCall = false): Promise<Response> {
 		const endpointUrl = this.#endpointUrl;
 		if (!endpointUrl) return Promise.reject(notConnected());
 		return mcpFetch(
 			endpointUrl,
-			{ method: "POST", body: JSON.stringify(body), signal },
+			{ method: "POST", body: JSON.stringify(body), signal, redirect: toolCall ? "manual" : undefined },
 			{
 				generated: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
 				configured: this.#spec.headers,

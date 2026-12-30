@@ -36,15 +36,7 @@
 
 import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
-import type {
-	AnthropicServerToolContent,
-	AssistantMessage,
-	ImageContent,
-	StopReason,
-	TextContent,
-	ThinkingContent,
-	ToolCall,
-} from "../types";
+import type { AssistantMessage, ImageContent, StopReason, TextContent, ThinkingContent, ToolCall } from "../types";
 import {
 	clearStreamingPartialJson,
 	type StreamingPartialJsonCarrier,
@@ -299,7 +291,14 @@ class LeakedThinkingProjector {
 			return;
 		}
 		this.#appendThinkingTail(index, source);
+<<<<<<< HEAD
 		syncThinking(this.#partial.content[index] as ThinkingContent, source);
+||||||| 571236a1085b
+		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+=======
+		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+		this.#copyThinkingDuration(index, srcIndex, source);
+>>>>>>> 899836acd5f0
 		if (!this.#pendingThinkingEnds.delete(index)) return;
 		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
@@ -321,6 +320,7 @@ class LeakedThinkingProjector {
 		this.#thinkingBlocks.set(srcIndex, index);
 		this.#out.push({ type: "thinking_start", contentIndex: index, partial: this.#partial });
 		this.#appendThinkingTail(index, source);
+		this.#copyThinkingDuration(index, srcIndex, source);
 		this.#emitThinkingEnd(index);
 	}
 
@@ -332,6 +332,17 @@ class LeakedThinkingProjector {
 		const delta = source.thinking.slice(block.thinking.length);
 		block.thinking += delta;
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
+	}
+
+	#copyThinkingDuration(index: number, srcIndex: number, source: ThinkingContent | undefined): void {
+		const block = this.#partial.content[index] as ThinkingContent;
+		if (
+			source?.duration !== undefined &&
+			this.#sourceAnchors.get(block) === srcIndex &&
+			block.thinking === source.thinking
+		) {
+			block.duration = source.duration;
+		}
 	}
 
 	/** Forward a completed native image after releasing held text. */
@@ -439,7 +450,19 @@ class LeakedThinkingProjector {
 		for (const call of this.#scanner.refused(madeCall)) {
 			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
 		}
+<<<<<<< HEAD
 		return this.#mergeServerToolHistory(message);
+||||||| 571236a1085b
+		this.#flushHealer();
+		this.#closeText();
+		this.#closeThinking();
+		return this.#mergeServerToolHistory(message);
+=======
+		this.#flushHealer();
+		this.#closeText();
+		this.#closeThinking();
+		return this.#mergeEventlessBlocks(message);
+>>>>>>> 899836acd5f0
 	}
 
 	#apply(events: readonly InbandScanEvent[], signature: string | undefined, srcIndex: number): void {
@@ -546,7 +569,16 @@ class LeakedThinkingProjector {
 		if (block) this.#sourceAnchors.set(block, srcIndex);
 	}
 
-	#mergeServerToolHistory(message: AssistantMessage): AssistantMessage["content"] {
+	/**
+	 * Blocks the projector never re-projects because the provider streams no
+	 * per-block event for them — a server-side `fallback` handoff marker,
+	 * `redactedThinking`, and complete `anthropicServerTool` call/result pairs —
+	 * only exist in the terminal message. Merge them back at their source
+	 * positions; dropping any of them rewrites the persisted turn, and Anthropic
+	 * rejects the replay of a rewritten latest assistant turn ("`thinking` …
+	 * blocks in the latest assistant message cannot be modified").
+	 */
+	#mergeEventlessBlocks(message: AssistantMessage): AssistantMessage["content"] {
 		const pendingCalls = new Map<string, number>();
 		const pairedIndexes = new Set<number>();
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
@@ -568,14 +600,24 @@ class LeakedThinkingProjector {
 			sourceIndex: this.#sourceAnchors.get(block) ?? message.content.length + order,
 			order,
 		}));
-		for (const srcIndex of pairedIndexes) {
+		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const content = message.content[srcIndex];
-			if (content?.type !== "anthropicServerTool") continue;
-			const cloned: AnthropicServerToolContent = {
-				type: "anthropicServerTool",
-				block: structuredClone(content.block),
-			};
-			anchored.push({ block: cloned, sourceIndex: srcIndex, order: srcIndex });
+			if (!content) continue;
+			if (content.type === "fallback") {
+				anchored.push({
+					block: { type: "fallback", from: { ...content.from }, to: { ...content.to } },
+					sourceIndex: srcIndex,
+					order: srcIndex,
+				});
+			} else if (content.type === "redactedThinking") {
+				anchored.push({ block: { ...content }, sourceIndex: srcIndex, order: srcIndex });
+			} else if (content.type === "anthropicServerTool" && pairedIndexes.has(srcIndex)) {
+				anchored.push({
+					block: { type: "anthropicServerTool", block: structuredClone(content.block) },
+					sourceIndex: srcIndex,
+					order: srcIndex,
+				});
+			}
 		}
 		anchored.sort((left, right) => left.sourceIndex - right.sourceIndex || left.order - right.order);
 		return anchored.map(({ block }) => block);

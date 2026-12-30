@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { ProviderHttpError } from "./classes";
 import {
 	classify,
@@ -7,6 +8,7 @@ import {
 	isAccountPolicyError,
 	isClinePassSurfaceGateMessage,
 	isClientAccessDisabledMessage,
+	isCyberPolicyRefusal,
 	isOAuthExpiry,
 	isOpenCodeFreeTierGateMessage,
 	isUsageLimit,
@@ -70,8 +72,7 @@ const INVALIDATED_OAUTH_TOKEN_PATTERN = /\binvalidated oauth token\b/i;
 /** Whether an upstream response explicitly says the supplied OAuth bearer was invalidated. */
 export function isInvalidatedOAuthTokenError(error: unknown): boolean {
 	if (typeof error === "object" && error !== null && "errorMessage" in error) {
-		const errorMessage =
-			"errorClassificationMessage" in error ? error.errorClassificationMessage : error.errorMessage;
+		const errorMessage = error.errorMessage;
 		if (typeof errorMessage === "string" && INVALIDATED_OAUTH_TOKEN_PATTERN.test(errorMessage)) return true;
 	}
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
@@ -95,13 +96,16 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  * Whether an upstream failure should retry through the credential resolver: a
  * typed token-refresh request, a hard `401`, a `403` (token valid but access
  * denied — plan, model policy, or org restriction a sibling account may not
- * share), an account-scoped policy denial such as Codex `cyber_policy`, a
- * body-classified usage limit (Codex `usage_limit_reached`, Anthropic account
- * rate-limit, Google `resource_exhausted`, OpenAI `insufficient_quota`, …), or
- * a bare `429` whose payload did not preserve a richer quota code. Transient
- * 429s (`Too many requests`, per-minute caps) stay in the upstream-backoff lane.
+ * share), an account-scoped policy denial such as the Codex ChatGPT-account model
+ * denial, a body-classified usage limit (Codex `usage_limit_reached`, Anthropic
+ * account rate-limit, Google `resource_exhausted`, OpenAI `insufficient_quota`,
+ * …), or a bare `429` whose payload did not preserve a richer quota code.
+ * Transient 429s (`Too many requests`, per-minute caps) stay in the
+ * upstream-backoff lane. A `cyber_policy` refusal never retries, whatever its
+ * status: it judges the content, which a sibling credential would receive too.
  */
 export function isAuthRetryableError(error: unknown): boolean {
+	if (isCyberPolicyRefusal(error)) return false;
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	const { status, message } = upstreamFailure(error);
 	// The provider switched off omp's own client: every account and every fresh
@@ -110,12 +114,21 @@ export function isAuthRetryableError(error: unknown): boolean {
 	if (isUsageLimit(error)) return true;
 	if (isAccountPolicyError(error)) return true;
 	if (isInvalidatedOAuthTokenError(error)) return true;
-	if (isConcurrencyCapExclusion(status, message)) return false;
+	let headerRetryAfterMs = getRetryAfterMsFromHeaders(getHeadersFromError(error));
+	if (
+		typeof error === "object" &&
+		error !== null &&
+		"errorRetryAfterMs" in error &&
+		typeof error.errorRetryAfterMs === "number"
+	) {
+		headerRetryAfterMs = error.errorRetryAfterMs;
+	}
+	if (isConcurrencyCapExclusion(status, message, headerRetryAfterMs)) return false;
 	// A Cline surface-gate 403 is per-model client policy, not a credential
 	// problem: sibling keys fail identically, so rotation only burns them.
 	if (isClinePassSurfaceGateMessage(message)) return false;
 	// Zen's free tier is likewise reserved to the OpenCode app (#12306).
 	if (isOpenCodeFreeTierGateMessage(message)) return false;
 	if (status === 401 || status === 403) return true;
-	return isUsageLimitOutcome(status, message);
+	return isUsageLimitOutcome(status, message, headerRetryAfterMs);
 }

@@ -218,17 +218,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		return { entered: entered.promise, release: () => release.resolve() };
 	};
 
-	/** The first presentation apply never settles until aborted; later ones run normally. */
-	const stallFirstPresentation = (session: AgentSession, afterApply?: (toolNames: string[]) => void): void => {
+	/** The first presentation apply never settles until aborted; later ones run normally. Holds that apply's signal. */
+	const stallFirstPresentation = (
+		session: AgentSession,
+		afterApply?: (toolNames: string[]) => void,
+	): { signal?: AbortSignal } => {
+		const stalled: { signal?: AbortSignal } = {};
 		const original = session.setActiveToolPresentation.bind(session);
 		vi.spyOn(session, "setActiveToolPresentation")
+<<<<<<< HEAD
 			.mockImplementationOnce((_toolNames, _mounted, signal) =>
 				untilAborted(signal, Promise.withResolvers<void>().promise),
 			)
+||||||| 571236a1085b
+			.mockImplementationOnce((_toolNames, _mounted, _force, signal) =>
+				untilAborted(signal, Promise.withResolvers<void>().promise),
+			)
+=======
+			.mockImplementationOnce((_toolNames, _mounted, _force, signal) => {
+				stalled.signal = signal;
+				return untilAborted(signal, Promise.withResolvers<void>().promise);
+			})
+>>>>>>> 899836acd5f0
 			.mockImplementation(async (...args) => {
 				await original(...args);
 				afterApply?.(args[0]);
 			});
+		return stalled;
 	};
 
 	/** Drives one turn whose single tool call is `name(args)`, returning that call's result message. */
@@ -863,6 +879,66 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(session)).toContain("drained_registration_tool");
 	});
 
+	// Aborting the turn stops waiting for the handler, but only the handler's own budget cancels its tool activation.
+	it("still cancels a handler's tool activation when the handler's budget runs out after an abort", async () => {
+		const budgetMs = 400;
+		const toolName = "turn_start_tool";
+		let registered = false;
+		grantAuth("openai");
+		const session = await open({
+			extensions: [
+				pi => {
+					pi.on("before_agent_start", () => {
+						if (registered) return;
+						registered = true;
+						pi.registerTool(def(toolName));
+					});
+				},
+			],
+		});
+		const releaseActivation = Promise.withResolvers<void>();
+		cleanups.push(() => releaseActivation.resolve());
+		vi.spyOn(session.agent, "streamFn").mockImplementation(
+			createMockModel({ handler: { content: [{ type: "text", text: "done" }] } }).stream,
+		);
+		const activationEntered = Promise.withResolvers<AbortSignal | undefined>();
+		const originalSetPresentation = session.setActiveToolPresentation.bind(session);
+		vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
+			if (args[0].includes(toolName)) {
+				activationEntered.resolve(args[3]);
+				await releaseActivation.promise;
+			}
+			return originalSetPresentation(...args);
+		});
+		const errors = collectErrors(session);
+		testSetExtensionHandlerTimeoutMs(budgetMs);
+		vi.useFakeTimers();
+		let cancelledByAbort: boolean | undefined;
+		let budgetRanOut: boolean | undefined;
+		try {
+			const prompted = session.prompt("hi");
+			const signal = await activationEntered.promise;
+			if (!signal) throw new Error("Expected the activation to run under a signal");
+			await session.abort();
+			await prompted;
+			cancelledByAbort = signal.aborted;
+			vi.advanceTimersByTime(budgetMs);
+			budgetRanOut = signal.aborted;
+			vi.useRealTimers();
+			releaseActivation.resolve();
+			await session.runToolRegistryMutation(async () => {});
+		} finally {
+			vi.useRealTimers();
+			releaseActivation.resolve();
+		}
+		expect({ cancelledByAbort, budgetRanOut, errors }).toEqual({
+			cancelledByAbort: false,
+			budgetRanOut: true,
+			errors: [],
+		});
+		expect(session.getToolByName(toolName)).toBeUndefined();
+	});
+
 	it("releases a timed-out activation so later lifecycle registrations can proceed", async () => {
 		const session = await open({
 			extensions: [
@@ -876,13 +952,16 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				},
 			],
 		});
-		stallFirstPresentation(session);
+		const stalled = stallFirstPresentation(session);
 		const errors: string[] = [];
 		cleanups.push(runnerOf(session).onError(error => errors.push(error.error)));
 		// The runner reads the budget once per emission, so only the stalled emission runs under 10ms;
 		// the recovering registration is a later emission under the default budget.
 		testSetExtensionHandlerTimeoutMs(10);
 		await emitStart(session);
+		// The stalled activation is released by the handler timeout itself, not
+		// later by some other budget.
+		expect(stalled.signal?.aborted).toBe(true);
 		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 		await emitStart(session);
 
@@ -1461,11 +1540,46 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(selected)).toContain("security://");
 	});
 
+<<<<<<< HEAD
 	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
+||||||| 571236a1085b
+	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
+		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
+		const session = await open({ settings });
+		expect(mountedNames(session)).toContain("tts");
+		expect(promptText(session)).toContain("`tts`");
+
+		cfgSpeechgenEnabled.override(settings, false);
+		await session.reconcileBuiltinTools();
+		expect(mountedNames(session)).not.toContain("tts");
+		expect(promptText(session)).not.toContain("`tts`");
+	});
+
+	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
+=======
+	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
+		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
+		const session = await open({ settings });
+		expect(mountedNames(session)).toContain("tts");
+		expect(promptText(session)).toContain("`tts`");
+
+		cfgSpeechgenEnabled.override(settings, false);
+		await session.reconcileBuiltinTools();
+		expect(mountedNames(session)).not.toContain("tts");
+		expect(promptText(session)).not.toContain("`tts`");
+	});
+
+	it("rebuilds auto-learn prompt guidance when autolearn.enabled removes the built-in tools", async () => {
+>>>>>>> 899836acd5f0
 		const settings = Settings.isolated({ "tools.commands": false, "autolearn.enabled": true });
 		const session = await open({ settings });
+		// The guidance names a built-in only while the request offers it: an inactive one gets none.
 		await session.setActiveToolsByName(["read"]);
-		expect(promptText(session)).toContain("manage_skill");
+		expect(promptText(session)).not.toContain("manage_skill");
+		await session.setActiveToolsByName(["read", "manage_skill"]);
+		const guidance =
+			/^## Auto-Learn \(experimental\)\n[\s\S]*?(?=\n#|$(?![\s\S]))/m.exec(promptText(session))?.[0] ?? "";
+		expect(guidance).toContain("`manage_skill`");
 
 		cfgAutolearnEnabled.override(settings, false);
 		await session.reconcileBuiltinTools();

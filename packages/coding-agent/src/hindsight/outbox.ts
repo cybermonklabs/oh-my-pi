@@ -5,7 +5,7 @@ import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { type HindsightClientApi, HindsightError, type RetainResponse } from "./client";
+import { type HindsightClientApi, HindsightError, REJECTED_PAYLOAD_STATUSES, type RetainResponse } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
 /** Undelivered events older than this are quarantined, so a destination no session drains anymore cannot keep them forever. */
@@ -18,8 +18,6 @@ const BATCH_SIZE = 16;
 const EVENT_FILE = /^omp-retain-[a-f0-9]{32}\.json$/;
 /** The destination's next publication sequence, written under the queue lock before the events it numbers. */
 const SEQUENCE_FILE = "sequence";
-/** Statuses that refuse the request body itself; every other failure is retried. */
-const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
 /**
  * Per destination directory, this process's delivery in flight (a drain's, or a direct send's that

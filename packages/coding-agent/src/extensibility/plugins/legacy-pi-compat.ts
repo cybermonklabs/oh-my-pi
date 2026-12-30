@@ -10,11 +10,11 @@ import * as url from "node:url";
 import type { ParseResult, ParserPlugin } from "@babel/parser";
 import type * as BabelParser from "@babel/parser";
 import {
-	getDbBusyTimeoutMs,
 	getLegacyPiExtensionCacheDbPath,
 	isCompiledBinary,
 	isRecord,
 	logger,
+	openSqliteDatabaseSync,
 	relativePathWithinNormalizedRoot,
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
@@ -633,25 +633,28 @@ function getExtensionParseCacheDb(): Database | null {
 			// A missing or unreadable cache is a cold cache.
 		}
 		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-		const db = new Database(cachePath, { create: true });
-		// Install the busy handler BEFORE any lock-taking statement (incl.
-		// `PRAGMA journal_mode=WAL`, which takes an exclusive lock during WAL
-		// recovery). See #2421. WAL + synchronous=NORMAL avoids the per-entry
-		// journal create/delete + fsync churn that serialized this cache behind
-		// concurrent omp startups and blocked the event loop for ~20s (#9549).
-		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-		db.run("PRAGMA journal_mode=WAL");
-		db.run("PRAGMA synchronous=NORMAL");
-		const schemaVersion = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-		if (schemaVersion === EXTENSION_PARSE_CACHE_SCHEMA_VERSION) {
-			db.run(CREATE_EXTENSION_PARSE_CACHE_TABLE);
-		} else {
-			db.transaction(() => {
-				db.run("DROP TABLE IF EXISTS extension_parse_cache");
+		// `openSqliteDatabaseSync` installs the lock shim before the open (#15586), so a process that
+		// loads legacy extensions without the CLI entry (an SDK host, a test child) locks this cache as
+		// the other omp processes sharing it do, and it sets the busy handler before any lock-taking
+		// statement (incl. `PRAGMA journal_mode=WAL`, which takes an exclusive lock during WAL
+		// recovery; #2421). WAL + synchronous=NORMAL avoids the per-entry journal create/delete + fsync
+		// churn that serialized this cache behind concurrent omp startups and blocked the event loop
+		// for ~20s (#9549).
+		const db = openSqliteDatabaseSync(cachePath, db => {
+			db.run("PRAGMA journal_mode=WAL");
+			db.run("PRAGMA synchronous=NORMAL");
+			const schemaVersion = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+			if (schemaVersion === EXTENSION_PARSE_CACHE_SCHEMA_VERSION) {
 				db.run(CREATE_EXTENSION_PARSE_CACHE_TABLE);
-				db.run(`PRAGMA user_version = ${EXTENSION_PARSE_CACHE_SCHEMA_VERSION}`);
-			})();
-		}
+			} else {
+				db.transaction(() => {
+					db.run("DROP TABLE IF EXISTS extension_parse_cache");
+					db.run(CREATE_EXTENSION_PARSE_CACHE_TABLE);
+					db.run(`PRAGMA user_version = ${EXTENSION_PARSE_CACHE_SCHEMA_VERSION}`);
+				})();
+			}
+			return db;
+		});
 		extensionParseCacheDb = db;
 		return db;
 	} catch (error) {
@@ -2245,6 +2248,12 @@ async function moduleRequiresNativeAddonUncached(sources: ExtensionGraphSources,
 // reloads install supplemental hooks only for modules added to the graph since
 // the previous load.
 const extensionGraphHookModules = new Map<string, Set<string>>();
+// What a reload's graph walk read, keyed by the tagged path that reload imports
+// each module by (`<path>?mtime=<tag>`). The async hook serves a module from
+// here once, so a reload evaluates the bytes its walk read (the bytes the
+// entry's module hash names) instead of reading each file again, whichever
+// earlier load installed the hook. The load drops what its import did not reach.
+const reloadWalkSources = new Map<string, string>();
 const extensionGraphCacheBustResolvedImportModules = new Map<string, Set<string>>();
 const commonJsFallbackModulePaths = new Map<string, string>();
 const extensionSynchronousSpecifierTargets = new Map<string, Map<string, string>>();
@@ -2762,11 +2771,16 @@ function installExtensionGraphHook(
 				return { contents: synchronousSource, loader: getLoader(sourcePath) };
 			}
 			const cached = asyncModules.get(sourcePath);
+			const reloadKey = mtimeTag === null ? undefined : `${sourcePath}?mtime=${mtimeTag}`;
+			const walked = reloadKey === undefined ? undefined : reloadWalkSources.get(reloadKey);
 			const sources = cached === undefined ? undefined : initialSources;
 			const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
 			return (async () => {
 				let raw: string;
-				if (cached !== undefined) {
+				if (walked !== undefined && reloadKey !== undefined) {
+					reloadWalkSources.delete(reloadKey);
+					raw = walked;
+				} else if (cached !== undefined) {
 					// consume-once: preserves ?mtime edit-pickup for re-imports
 					asyncModules.delete(sourcePath);
 					raw = cached;
@@ -2821,14 +2835,16 @@ function installExtensionGraphHook(
  * Ensure every currently reachable extension source module has a load-time
  * rewrite hook. The entry graph can grow across reloads, so each call collects
  * the current graph and registers hooks for paths not covered by earlier loads.
+ * With a `loadTag` (a reload), the walk's sources are offered to whichever hook
+ * serves each module under that tag, so the import evaluates what the walk read.
  *
- * Returns a clearable handle to drop cached sources that weren't consumed
- * during the initial load; `undefined` when no new modules were discovered.
+ * Returns a clearable handle to drop the sources the initial load did not consume.
  */
 async function ensureExtensionGraphHook(
 	entryRealPath: string,
 	reload: boolean,
-): Promise<{ clear(): void } | undefined> {
+	loadTag: string | null,
+): Promise<{ clear(): void }> {
 	// The CommonJS bridge still needs its definitions even when there are no edges.
 	const plainEntry = reload || /\.(?:cjs|cts)$/i.test(entryRealPath) ? undefined : entryRealPath;
 	const sources = new ExtensionGraphSources(plainEntry);
@@ -2880,10 +2896,6 @@ async function ensureExtensionGraphHook(
 			}
 		}
 	}
-	if (pendingModules.size === 0 && commonJsPaths.size === 0) {
-		return undefined;
-	}
-
 	let clearInitialSources: (() => void) | undefined;
 	if (pendingModules.size > 0) {
 		clearInitialSources = installExtensionGraphHook(
@@ -2898,8 +2910,19 @@ async function ensureExtensionGraphHook(
 			hookedModules.add(modulePath);
 		}
 	}
+	const reloadKeys: string[] = [];
+	if (loadTag !== null) {
+		for (const [modulePath, source] of currentModules) {
+			if (commonJsPaths.has(modulePath) || synchronousSourcePaths.has(modulePath)) continue;
+			const reloadKey = `${modulePath}?mtime=${loadTag}`;
+			reloadWalkSources.set(reloadKey, source);
+			reloadKeys.push(reloadKey);
+		}
+	}
+
 	return {
 		clear() {
+			for (const reloadKey of reloadKeys) reloadWalkSources.delete(reloadKey);
 			clearInitialSources?.();
 			for (const modulePath of commonJsPaths) {
 				commonJsModuleDefinitions.delete(modulePath);
@@ -2952,11 +2975,13 @@ export async function shareLegacyPiModule(resolvedPath: string, module: unknown)
 }
 
 async function importLegacyPiModule(entryRealPath: string, reload: boolean): Promise<unknown> {
+	// A reload's tag is minted before the walk, which offers what it read to the import under that tag.
+	const loadTag = reload ? nextLegacyPiLoadTag(entryRealPath) : null;
 	const pendingSources = await logger.time("prepareModule", async () => {
 		// The entry is imported by its real path, so that is the one Bun must read.
 		if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
 		await ensureLegacyPiOverridesReady();
-		return ensureExtensionGraphHook(entryRealPath, reload);
+		return ensureExtensionGraphHook(entryRealPath, reload, loadTag);
 	});
 	try {
 		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
@@ -2966,13 +2991,13 @@ async function importLegacyPiModule(entryRealPath: string, reload: boolean): Pro
 		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
 			? toImportSpecifier(entryRealPath)
 			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		const specifier = reload ? `${entrySpecifier}?mtime=${nextLegacyPiLoadTag(entryRealPath)}` : entrySpecifier;
+		const specifier = loadTag === null ? entrySpecifier : `${entrySpecifier}?mtime=${loadTag}`;
 		return await logger.time("importModule", () => import(specifier));
 	} finally {
 		// Drop whatever the initial import didn't consume: graph modules only
 		// reached by lazy dynamic imports must be read from disk at their actual
 		// import time, not served from this load-time snapshot.
-		pendingSources?.clear();
+		pendingSources.clear();
 	}
 }
 

@@ -59,6 +59,7 @@ import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
 import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
+import { isOpenAIVendorUrl } from "./vendor-base-url";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -291,11 +292,7 @@ export function resolveReasoningDisableMode(
 function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	if (provider !== "openai") return false;
 	if (!baseUrl) return true;
-	try {
-		return new URL(baseUrl).hostname === "api.openai.com";
-	} catch {
-		return false;
-	}
+	return isOpenAIVendorUrl(baseUrl);
 }
 
 /** Endpoint facts shared by a provider's catalog rows; model identity stays row-specific. */
@@ -337,6 +334,39 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
 	return endpoint;
 }
 
+/** Hostname of `baseUrl` without a trailing root dot, and whether it is HTTPS; `undefined` when it does not parse. */
+function parseHost(baseUrl: string | undefined): { hostname: string; https: boolean } | undefined {
+	if (!baseUrl) return undefined;
+	try {
+		const url = new URL(baseUrl);
+		return { hostname: url.hostname.replace(/\.$/, ""), https: url.protocol === "https:" };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Azure's own domain. A resource name under it can carry another host class's URL marker (`copilot-api.`, `dashscope`). */
+function isAzureHostname(hostname: string | undefined): boolean {
+	return hostname === "azure.com" || hostname?.endsWith(".azure.com") === true;
+}
+
+/**
+ * Whether `baseUrl` is Moonshot's or Kimi Code's own API, the only host that takes Kimi's
+ * tool-turn placeholders: `"."` content and `"."` `reasoning_content` on a tool-call turn that
+ * has neither. It is a URL that names one of their hosts (a proxy that names such a host in its
+ * URL counts as that host, as everywhere in `hosts.ts`), or an HTTPS host the provider lists in
+ * `endpoint-hosts`, never an Azure address. A Moonshot provider at any other address, such as a
+ * gateway, sends both fields `""`: Kimi there copies a `"."` it is given into its next reply.
+ */
+function kimiTakesToolTurnPlaceholders(endpoint: OpenAIEndpoint, baseUrl: string, axes: ResolvedAxes): boolean {
+	const parsed = parseHost(baseUrl);
+	if (isAzureHostname(parsed?.hostname)) return false;
+	if (endpoint.hosts.url.moonshotNative) return true;
+	// The rule compiler validates `endpoint-hosts` as an array of strings.
+	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
+	return parsed?.https === true && declared?.includes(parsed.hostname) === true;
+}
+
 interface OpenAIDetection {
 	facts: IdentityFacts;
 	endpoint: OpenAIEndpoint;
@@ -354,11 +384,14 @@ interface OpenAIDetection {
 	isLocalOpenAICompatBackend: boolean;
 	isLocalServingBackend: boolean;
 	isOpenRouter: boolean;
+	/** A Kimi model at Moonshot's own API ({@link kimiTakesToolTurnPlaceholders}). */
+	isKimiPlaceholderHost: boolean;
 }
 
 function detectOpenAI(
 	spec: ModelSpec<"openai-completions" | "openrouter">,
 	facts: IdentityFacts,
+	axes: ResolvedAxes,
 	reasoningCapable: boolean,
 ): OpenAIDetection {
 	const provider = spec.provider;
@@ -391,6 +424,8 @@ function detectOpenAI(
 		isLocalOpenAICompatBackend,
 		isLocalServingBackend: isLocalOpenAICompatBackend || endpoint.loopback,
 		isOpenRouter: endpoint.hosts.model.openrouter,
+		isKimiPlaceholderHost:
+			isMoonshotNative && facts.is("kimi") && kimiTakesToolTurnPlaceholders(endpoint, spec.baseUrl, axes),
 	};
 }
 
@@ -518,7 +553,8 @@ function detectOpenAICompat(
 					? "qwen-chat-template"
 					: isQwen && (isFireworks || endpoint.hosts.url.venice)
 						? "openai"
-						: endpoint.hosts.url.alibabaDashscope || isQwen
+						: (endpoint.hosts.url.alibabaDashscope && !isAzureHostname(parseHost(spec.baseUrl)?.hostname)) ||
+							  isQwen
 							? "qwen"
 							: "openai";
 
@@ -565,21 +601,22 @@ function detectOpenAICompat(
 		// thinking, so they only get real reasoning (`replayReasoningContent`).
 		requiresReasoningContentForToolCalls:
 			isMoonshotKimi ||
-			(isDeepseekFamily && reasoningCapable) ||
+			(isDeepseekFamily && reasoningCapable && !facts.is("kimi")) ||
 			d.isXiaomiMimo ||
 			(d.isOpenRouter && reasoningCapable && !facts.is("kimi")),
 		requiresReasoningContentForAllAssistantTurns:
-			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
+			((isDeepseekFamily && reasoningCapable && !facts.is("kimi")) || d.isXiaomiMimo) && !d.isOpenRouter,
+		allowsSyntheticReasoningContentForToolCalls:
+			facts.is("kimi") || ((!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo),
 		// Present as a key so models.yml `compat` can set it; unset unless configured.
-		syntheticReasoningContentFallback: undefined,
+		syntheticReasoningContentFallback: isMoonshotKimi && !d.isKimiPlaceholderHost ? "" : undefined,
 		// OpenCode rejects the field outside its own `when-thinking` rule.
 		replayReasoningContent: d.isLocalOpenAICompatBackend || (facts.is("kimi") && !d.isOpenCodeProvider),
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
-		requiresAssistantContentForToolCalls: isMoonshotKimi || d.isDirectDeepseekReasoning,
+		requiresAssistantContentForToolCalls: d.isKimiPlaceholderHost || d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
@@ -709,7 +746,7 @@ function resolveOpenAICompletionsPolicy(
 	axes: ResolvedAxes,
 ): ResolvedOpenAICompat {
 	const reasoningCapable = compatReasoning(spec, axes);
-	const d = detectOpenAI(spec, facts, reasoningCapable);
+	const d = detectOpenAI(spec, facts, axes, reasoningCapable);
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);
@@ -820,7 +857,10 @@ function resolveOpenAIResponsesPolicy(
 		clampOutputToModelMax:
 			PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
 			(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback),
-		supportsObfuscationOptOut: isOpenAIUrl || provider === "openai",
+		// Only OpenAI's own Responses endpoint accepts `stream_options.include_obfuscation`. A proxy declared
+		// under the `openai` provider may translate the call to chat completions, keep `stream_options` and
+		// drop `stream`, and the upstream then rejects the request.
+		supportsObfuscationOptOut: isOfficialOpenAIEndpoint(provider, baseUrl),
 		storeResponses: false,
 		connectionBoundNativeHistory: false,
 		// The Codex backend is official at the URL its requests default to when `baseUrl` is unset, and at paths
@@ -1272,7 +1312,12 @@ function resolveThinkingPolicy<TApi extends Api>(
 		const filled = fillExplicitThinking(spec, facts, compat, explicitThinking, rule);
 		return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, filled));
 	}
-	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
+	// Discovery's no-listed-effort verdict (`effortsUnlisted`) and a configured or catalog
+	// `trustExplicitThinkingOnly` both leave a row without explicit thinking with no dial.
+	if (
+		spec.effortsUnlisted === true ||
+		(compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true)
+	) {
 		return undefined;
 	}
 	if (rule.efforts?.length === 0) return undefined;

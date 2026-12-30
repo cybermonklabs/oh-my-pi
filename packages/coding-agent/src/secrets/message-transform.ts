@@ -9,8 +9,16 @@ import type {
 	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
+<<<<<<< HEAD
 import { dropReasoningDetailsEnvelopes, isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
+||||||| 571236a1085b
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { isRecord } from "@oh-my-pi/pi-utils";
+=======
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+>>>>>>> 899836acd5f0
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
@@ -199,7 +207,8 @@ function mapNativeReplayItem(value: unknown, transform: (text: string) => string
 			return transform(value);
 		}
 		const next = mapJsonStrings(parsed, transform);
-		return next === parsed ? value : JSON.stringify(next);
+		// The text parsed holds as many levels as JSON.parse reads, past where JSON.stringify runs out of stack.
+		return next === parsed ? value : stringifyDeepJson(next, { probeDepth: true });
 	};
 	switch (value.type) {
 		case undefined:

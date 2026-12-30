@@ -15,15 +15,16 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	extractExplicitThinkingSelector,
@@ -55,6 +56,7 @@ import type { JsStatusEvent } from "./js/shared/types";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { journalCompletion } from "../session/model-usage-journal";
 import { cfgRetry } from "../session/settings";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 
 /** Synthetic bridge name reserved for the `completion()` helper across both runtimes. */
 export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
@@ -483,73 +485,83 @@ async function executeCompletion(
 	let retriesUsed = 0;
 	let completed = false;
 	let attempt: CompletionAttempt | undefined;
-	for (const [index, candidate] of candidates.entries()) {
-		if (index > 0 && retriesUsed >= maxRetries) break;
-		model = candidate.model;
-		// The session's cost cap covers completions a cell makes, attempt by attempt.
-		const refusal = session.costGate?.check();
-		if (refusal) throw new ToolError(refusal.message);
-		attempt = {
-			model: formatModelStringWithRouting(model),
-			effort: candidate.disableReasoning ? "off" : (candidate.reasoning ?? null),
-			outcome: "running",
-		};
-		attempts.push(attempt);
-		try {
-			// Forward the session id so session-sticky OAuth credentials
-			// resolve (see #5325); without it a usable fallback looks keyless.
-			const apiKey = await registry.getApiKey(model, session.getSessionId?.() ?? undefined, { signal });
-			if (!apiKey) {
-				attempt.outcome = "no-credentials";
-				lastError = new ToolError(
-					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
+	// After OpenAI refuses the completion with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`); with none of another family left, the refusal is the result.
+	const walk = new RefusalWalk();
+	{
+		for (const [index, candidate] of walk.candidates(candidates.entries(), ([, entry]) => entry.model)) {
+			if (index > 0 && retriesUsed >= maxRetries) break;
+			model = candidate.model;
+			// The session's cost cap covers completions a cell makes, attempt by attempt.
+			const refusal = session.costGate?.check();
+			if (refusal) throw new ToolError(refusal.message);
+			attempt = {
+				model: formatModelStringWithRouting(model),
+				effort: candidate.disableReasoning ? "off" : (candidate.reasoning ?? null),
+				outcome: "running",
+			};
+			attempts.push(attempt);
+			try {
+				// Forward the session id so session-sticky OAuth credentials
+				// resolve (see #5325); without it a usable fallback looks keyless.
+				const apiKey = await probeModelApiKey(registry, model, session.getSessionId?.() ?? undefined, { signal });
+				if (!apiKey) {
+					attempt.outcome = "no-credentials";
+					lastError = new ToolError(
+						`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
+					);
+					continue;
+				}
+				if (index > 0) retriesUsed += 1;
+				response = await instrumentedCompleteSimple(
+					model,
+					{
+						systemPrompt,
+						messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+						tools,
+					},
+					{
+						apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
+						signal,
+						reasoning: candidate.reasoning,
+						disableReasoning: candidate.disableReasoning,
+						toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+						// Capture this request's raw provider frames (SSE / synthesized WS
+						// frames): the local buffer backs the on-error dump; the session
+						// buffer surfaces the same frames in `/debug`.
+						onSseEvent: (event, model) => {
+							rawBuffer.recordEvent(event, model);
+							session.rawSseDebugBuffer?.recordEvent(event, model);
+						},
+						// An eval cell already running when `/pause` lands still runs,
+						// but its `completion()` call is a new request: hold it here.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+					},
+					{ telemetry, oneshotKind: "eval_completion" },
 				);
+				session.costGate?.record(response.usage.cost.total);
+				journal?.(response, prompt);
+			} catch (error) {
+				walk.note(candidate.model, error);
+				failAttempt(attempt, error, signal);
+				lastError = error;
+				if (signal.aborted || index === candidates.length - 1) throw error;
 				continue;
 			}
-			if (index > 0) retriesUsed += 1;
-			response = await instrumentedCompleteSimple(
-				model,
-				{
-					systemPrompt,
-					messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
-					tools,
-				},
-				{
-					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
-					signal,
-					reasoning: candidate.reasoning,
-					disableReasoning: candidate.disableReasoning,
-					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
-					// Capture this request's raw provider frames (SSE / synthesized WS
-					// frames): the local buffer backs the on-error dump; the session
-					// buffer surfaces the same frames in `/debug`.
-					onSseEvent: (event, model) => {
-						rawBuffer.recordEvent(event, model);
-						session.rawSseDebugBuffer?.recordEvent(event, model);
-					},
-				},
-				{ telemetry, oneshotKind: "eval_completion" },
-			);
-			session.costGate?.record(response.usage.cost.total);
-			journal?.(response, prompt);
-		} catch (error) {
-			failAttempt(attempt, error, signal);
-			lastError = error;
-			if (signal.aborted || index === candidates.length - 1) throw error;
-			continue;
+			if (response.stopReason === "aborted") {
+				attempt.outcome = "cancelled";
+				throw new ToolError("completion() request aborted.");
+			}
+			if (response.stopReason === "error") {
+				walk.note(candidate.model, response);
+				lastError = new ToolError(errorDisplayText(response) ?? "completion() request failed.");
+				failAttempt(attempt, lastError, signal);
+				if (!signal.aborted && index < candidates.length - 1) continue;
+				throw lastError;
+			}
+			completed = true;
+			break;
 		}
-		if (response.stopReason === "aborted") {
-			attempt.outcome = "cancelled";
-			throw new ToolError("completion() request aborted.");
-		}
-		if (response.stopReason === "error") {
-			lastError = new ToolError(response.errorMessage ?? "completion() request failed.");
-			failAttempt(attempt, lastError, signal);
-			if (!signal.aborted && index < candidates.length - 1) continue;
-			throw lastError;
-		}
-		completed = true;
-		break;
 	}
 	if (!completed || !response || !model || !attempt) {
 		if (lastError instanceof Error) throw lastError;

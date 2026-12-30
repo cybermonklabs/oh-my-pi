@@ -13,6 +13,7 @@
  * pending state with it, so the published end state is unchanged.
  */
 
+import { EntryPatchReplay } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	AgentSnapshot,
 	AssistantMessage,
@@ -34,7 +35,12 @@ import {
 	isIdleCompactionMarkerInfo,
 } from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
+<<<<<<< HEAD
 import { compactionNotice } from "./compaction";
+||||||| 571236a1085b
+=======
+import { isShownEntry, repaintPatchedRows, type TranscriptLine } from "./entry-patch-rows";
+>>>>>>> 899836acd5f0
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
@@ -94,11 +100,17 @@ const SNAPSHOT_PROGRESS_TIMEOUT_MS = 30_000;
 /** Commit delay when `requestAnimationFrame` is unavailable (tests, non-DOM hosts). */
 const FRAME_FALLBACK_MS = 16;
 
+interface AnimationFrameHost {
+	requestAnimationFrame?: (callback: () => void) => number;
+	cancelAnimationFrame?: (handle: number) => void;
+}
+
 /** Runs `callback` on the next animation frame; returns its cancel function. */
 function scheduleFrame(callback: () => void): () => void {
-	if (typeof requestAnimationFrame === "function") {
-		const id = requestAnimationFrame(callback);
-		return () => cancelAnimationFrame(id);
+	const host = globalThis as AnimationFrameHost;
+	if (typeof host.requestAnimationFrame === "function") {
+		const id = host.requestAnimationFrame(callback);
+		return () => host.cancelAnimationFrame?.(id);
 	}
 	const timer = setTimeout(callback, FRAME_FALLBACK_MS);
 	return () => clearTimeout(timer);
@@ -148,7 +160,8 @@ export class GuestClient {
 	 * Snapshot in flight since `welcome`: chunk entries, plus live `entry`
 	 * frames that arrived meanwhile (published after the snapshot, at the tail).
 	 */
-	#pendingSnapshot: { entries: SessionEntry[]; live: SessionEntry[]; total: number } | null = null;
+	#pendingSnapshot: { entries: SessionEntry[]; live: TranscriptLine[]; total: number } | null = null;
+	readonly #patches = new EntryPatchReplay<TranscriptLine>();
 	#state: SessionState | null = null;
 	#agents: readonly AgentSnapshot[] = [];
 	#progress: ReadonlyMap<string, SubagentProgressPayload> = new Map();
@@ -419,6 +432,7 @@ export class GuestClient {
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
+					this.#patches.clear();
 					this.#pendingSnapshot = null;
 				} else {
 					this.#pendingSnapshot = { entries: [], live: [], total: frame.entryCount };
@@ -460,14 +474,18 @@ export class GuestClient {
 					this.#armSnapshotProgressTimer();
 					break;
 				}
+				this.#patches.clear();
+				this.#patches.add(pending.entries);
+				this.#patches.add(pending.live);
 				this.#entries = pending.entries;
-				this.#entries.push(...pending.live);
+				for (const line of pending.live) if (isShownEntry(line)) this.#entries.push(line);
 				this.#publishedEntries = [...this.#entries];
 				this.#pendingSnapshot = null;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
 				break;
 			}
+<<<<<<< HEAD
 			case "entry":
 				if (this.#compactionRecord !== undefined) {
 					const entry = frame.entry;
@@ -481,6 +499,11 @@ export class GuestClient {
 						this.#compactionRecord = entry.details;
 					}
 				}
+||||||| 571236a1085b
+			case "entry":
+=======
+			case "entry": {
+>>>>>>> 899836acd5f0
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.
 				if (this.#streamDone && frame.entry.type === "message" && frame.entry.message.role === "assistant") {
@@ -491,9 +514,16 @@ export class GuestClient {
 					this.#pendingSnapshot.live.push(frame.entry);
 					break;
 				}
-				this.#entries.push(frame.entry);
+				const changed = this.#patches.add([frame.entry]);
+				if (isShownEntry(frame.entry)) {
+					this.#entries.push(frame.entry);
+				} else {
+					if (changed.length === 0) break;
+					this.#entries = repaintPatchedRows(this.#entries, changed);
+				}
 				this.#publishedEntries = [...this.#entries];
 				break;
+			}
 			case "event":
 				this.#applyEvent(frame.event);
 				break;

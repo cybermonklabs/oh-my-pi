@@ -10,9 +10,11 @@ import {
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sameActiveTools } from "@oh-my-pi/pi-agent-core/wire-tools";
 import {
 	isRecord,
+	isStringList,
 	logger,
 	prompt,
 	stringProperty,
@@ -25,11 +27,20 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import {
+	type AnySetting,
+	lookup as lookupSetting,
+	type SettingChange,
+	settingValuesEqual,
+} from "../config/registry";
 import type { Settings } from "../config/settings";
+import { realpathIfExists } from "../discovery/contained-path";
+import { compareSkillOrder } from "../discovery/helpers";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
+	Extension,
 	ExtensionRunner,
 	SourceInfo,
 	ToolApprovalRequestedEvent,
@@ -40,28 +51,43 @@ import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
-	getActiveSkills,
 	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
+	loadSkillsFromDir,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import {
+	appendRecallBlock,
+	type ConversationRecall,
+	findDeliveredRecall,
+	findDeliveredRecallChanges,
+	type RecallChangesReport,
+} from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import { publishedAgentDiscovery } from "../task/discovery-snapshots";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
+import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
+import { resolveSpawnPolicy, spawnableAgents } from "../task/spawn-policy";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
+import instructionSectionNoticePrompt from "../prompts/system/instruction-section-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
+import perCallModelNoticePrompt from "../prompts/system/per-call-model-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
+import heldToolRefusalPrompt from "../prompts/system/settings-held-tool-refusal.md" with { type: "text" };
+import settingsNoticePrompt from "../prompts/system/settings-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
+import systemPromptChangePrompt from "../prompts/system/system-prompt-change.md" with { type: "text" };
+import taskAgentNoticePrompt from "../prompts/system/task-agent-notice.md" with { type: "text" };
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
@@ -77,7 +103,7 @@ import {
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
-import { isFilesystemSourcePath } from "../tools/path-utils";
+import { expandTilde, isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { supportsVideoRead } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
@@ -105,9 +131,21 @@ import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
-import type { CustomMessage } from "./messages";
+import { type CustomMessage, SYSTEM_PROMPT_NOTICE_MESSAGE_TYPE } from "./messages";
+import type { ProcessSnapshotHold } from "./process-snapshots";
+import {
+	changedSections,
+	HEADING_PATH_SEPARATOR,
+	isPromptSectionKind,
+	type PromptSectionChange,
+	type PromptSectionRef,
+	type PromptSectionSpan,
+	promptSectionKey,
+	promptSections,
+} from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
+import { type HeldSettingRecord, isHeldSettingRecords } from "./stored-system-prompt";
 import { carriesToolChanges, redefinableTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -146,6 +184,45 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 	return goal ? [goal] : [];
 }
 
+/** Snapshot of the active turn-prompt override state for rolling back a withdrawn queued batch. */
+export interface TurnSystemPromptSnapshot {
+	readonly override: string[] | undefined;
+	readonly lastOverride: { prompt: string[]; base: string[] } | undefined;
+	readonly prepared: boolean;
+	/** The prompt the turn asked for, which a prefix-bound model's sent head stands in for. */
+	readonly turnPrompt: string[];
+	/** The current model's head: a prefix-bound model's takes the override as its own bytes until it is sent. */
+	readonly head: CommittedHead | undefined;
+}
+
+/** What a rolled-back session switch puts back beside the heads ({@link SessionTools.basePromptState}). */
+export interface SessionToolsSnapshot {
+	readonly systemPrompt: string[];
+	readonly sources: SystemPromptSources | undefined;
+	readonly turnPrompt: string[];
+	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
+	readonly surface: PromptSurface;
+	readonly signature: string | undefined;
+	readonly toolCommandNames: ReadonlySet<string>;
+	readonly routedToolCommandNames: ReadonlySet<string>;
+	readonly promptSkills: readonly Skill[];
+	readonly hiddenSkillNames: ReadonlySet<string>;
+	readonly restoredPromptHiddenSkillNames: ReadonlySet<string> | undefined;
+	readonly evalBoundNames: ReadonlySet<string>;
+	readonly transportDemotedNames: ReadonlySet<string>;
+	readonly runtimeSelectedToolNames: ReadonlySet<string> | undefined;
+	readonly rosterAdvertised: ToolRosterNoticeDetails;
+	readonly mountDelta: { added: ReadonlySet<string>; removed: ReadonlySet<string> } | undefined;
+	readonly stepNoticesDue: boolean;
+	readonly toolSet: {
+		readonly toolCommands: ToolCommandState | undefined;
+		readonly enabled: ReadonlySet<string>;
+		readonly mounted: readonly string[] | undefined;
+		readonly registry: ReadonlyMap<string, AgentTool>;
+		readonly builtIn: ReadonlySet<string>;
+	};
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
@@ -157,6 +234,11 @@ export interface SessionToolsHost {
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
 	agentKind(): "main" | "sub";
+	/**
+	 * The session's hold on the process-wide `skill://` snapshot, which its later skill lists go to; absent when it
+	 * publishes none (a subagent, a helper session).
+	 */
+	readonly processSnapshots?: ProcessSnapshotHold;
 	isDisposed(): boolean;
 	/** Whether `toolName` belongs to an MCP server still in its startup connect (its mount is no mid-session change). */
 	mcpStartupMount(toolName: string): boolean;
@@ -170,6 +252,8 @@ export interface SessionToolsHost {
 	steeringArrivalPromote(): boolean;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;
+	/** The session's spawn policy (`spawns`): which agents it may spawn. */
+	sessionSpawns(): string;
 	model(): Model | undefined;
 	memoryBackendSession(): MemoryBackendStartOptions["session"];
 	/** Monotonic count of forced events (security, explicit rebuilds, mode changes, compaction); see {@link CommittedHead.foldedAtSeq}. */
@@ -180,12 +264,34 @@ export interface SessionToolsHost {
 	 * happened since that fold.
 	 */
 	headFoldAllowed(modelKey: string, foldedAtSeq: number): boolean;
+	/**
+	 * The branch's current context epoch: the id of its latest compaction or reset entry, empty before the first.
+	 * A prefix-bound model's head folds only in another epoch than its own ({@link CommittedHead.epoch}).
+	 */
+	contextEpoch(): string;
 	/** Called after every fold; persists the head and clears an inherited cache key when its bytes changed. */
 	onHeadFolded(fold: HeadFold): void;
 	/** The newest head the branch persisted for `model` (see {@link PersistedHead}), if any. */
 	persistedHead(model: Model): PersistedHead | undefined;
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(prompt: string[]): void;
+	/** Installs the memory block advisor prompts carry; hosts without advisors omit it. */
+	setAdvisorMemoryPrompt?(memoryPrompt: string | undefined): void;
+	/**
+	 * Records what the recall the memory backend adopted leaves the conversation carrying: `recall`, as a hidden
+	 * `memory-recall` message or as the system prompt's own last block (undefined when the backend adopted none), and
+	 * `changes`, the reports of what changed in a reused recall's memories it carries as hidden `memory-recall-changes`
+	 * messages, oldest first (none for a fresh recall). Each request sends a hidden one again where its context lacks
+	 * it, and each prompt build appends the block.
+	 */
+	adoptMemoryRecall(recall: ConversationRecall | undefined, changes: readonly RecallChangesReport[]): void;
+	/** The recall the conversation carries ({@link adoptMemoryRecall}): the one it adopted from the transcript at start. */
+	memoryRecall(): ConversationRecall | undefined;
+	/**
+	 * The scope the live memory backend's first-turn recall reads, as its records name it: a recall the branch records,
+	 * or delivers hidden, under another scope is not the conversation's.
+	 */
+	memoryRecallScope(): string | undefined;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	notifyCommandMetadataChanged(): void;
 	localProtocolOptions(): LocalProtocolOptions;
@@ -205,6 +311,32 @@ export interface SettingsGatedToolDelta {
 	readonly removed: readonly string[];
 	/** Tool command state after following `tools.commands`; undefined while mounting is off. */
 	readonly toolCommands: ToolCommandState | undefined;
+	/** Settings read by each moved tool's gate, with the values that decided its reconcile. */
+	readonly gates?: ReadonlyMap<string, ReadonlyMap<AnySetting, unknown>>;
+}
+
+/** Options of a tool reconcile a settings change may start. */
+export interface SettingsChangeOptions {
+	/** The changed settings that started it: the held-tool refusal names them with their earlier values. */
+	settingsChange?: readonly SettingChange[];
+}
+
+/** Options for {@link SessionTools.refreshSkills}. */
+export interface RefreshSkillsOptions {
+	/**
+	 * Re-emit `resources_discover` (reason `"reload"`) so extensions can contribute
+	 * changed directories: `/reload-plugins`, a plugin enable/disable, and every
+	 * `refreshSkillsAndCommands` (cwd change, extension-source edit).
+	 */
+	rediscover?: boolean;
+}
+
+/** A base prompt render: the prompt, and what goes with it when it commits. */
+export interface SystemPromptBuild extends BuildSystemPromptResult {
+	/** Each setting the render read from the session's own settings, with the value it read (`trackSettingsReads`). */
+	readonly settingsRead?: ReadonlyMap<AnySetting, unknown>;
+	/** Memory block for advisor prompts, published with this render's commit; absent leaves the advisors' block. */
+	readonly advisorMemory?: { readonly prompt: string | undefined };
 }
 
 /**
@@ -218,7 +350,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
-) => Promise<BuildSystemPromptResult>;
+) => Promise<SystemPromptBuild>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
 export interface SkillVisibilitySnapshot {
@@ -275,25 +407,42 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Each setting the build of {@link baseSystemPrompt} read, with the value it read ({@link SystemPromptBuild}). */
+	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
-	skills?: Skill[];
-	/**
-	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
-	 * state, which never publishes it. Default: true.
-	 */
-	publishesSkills?: boolean;
+	skills?: readonly Skill[];
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	/**
+	 * Fixed `skills` came from a parent forwarding its own discovery to a
+	 * subagent (perf only): `discoverStartupSkillPaths` still merges the
+	 * subagent's own `resources_discover` directories into the inherited
+	 * snapshot instead of dropping them.
+	 */
+	mergeDiscoveredSkillPaths?: boolean;
+	/** Skills a parent hid from its listing: a fresh subagent starts with them hidden too. */
+	inheritedHiddenSkillNames?: readonly string[];
 }
 
-interface SystemPromptPreparation {
+export interface PreparedMemoryRecall {
+	hiddenRecall: string | undefined;
+	recallChanges: readonly RecallChangesReport[];
+}
+
+export interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/** A deferred recall's view for the request that owns it, including a successful empty recall. */
+	recall?: PreparedMemoryRecall;
+	canCommit?(): boolean;
+	/** A tagged recall can be rendered against a new base without querying the backend again. */
+	sourceBase?: string[];
+	rerender?(): SystemPromptPreparation | undefined;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
 }
@@ -374,6 +523,28 @@ const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
+const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
+const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
+const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
+/**
+ * Hidden notice of an instruction section (a section of the appended text, a context file, a rules block) whose live
+ * text differs from what the committed head and the newest notice of that section in the context give: one message per
+ * section, at the request's tail ({@link SessionTools.missingContextNotices}).
+ */
+const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
+
+/**
+ * Longest a change the committed head holds back waits, unless the model is told of it in full: the first request made
+ * this long after the change folds it, however warm the cache stays. Prefix-bound models are the exception
+ * ({@link SessionTools.#foldAllowed}).
+ */
+const WITHHELD_CHANGE_MAX_AGE_MS = 5 * 60_000;
+
+/** No settings: {@link CommittedHead.settingsRead} of a prompt whose build reported none. */
+const NO_SETTINGS: ReadonlyMap<AnySetting, unknown> = new Map();
+
+/** The heading `sdk.ts` renders MCP server instructions under: {@link SessionTools.takeMcpInstructionsNotice} tells them. */
+const MCP_INSTRUCTIONS_HEADING = "MCP Server Instructions";
 
 /**
  * Least time between two rediscoveries started by `skill://` names no loaded skill owns, so a typo
@@ -381,6 +552,333 @@ const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
  * rather than one per read, while a skill installed after a miss is found once it has passed.
  */
 const UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS = 2_000;
+
+/**
+ * Removes a `<repo-rules>` block left with no `<file>` section after {@link sectionFrame} dropped context files the
+ * compared prompt lacks, along with the auto-loaded context-file line that follows it directly (not when `<dir-context>`
+ * keeps that line after itself). The prompt template renderer collapses the blank lines around an optional block to
+ * one, so the sibling blocks that remain keep one blank line between them.
+ */
+function stripEmptyRepoRules(block: string): string {
+	const lines = block.split("\n");
+	const contextEnd = lines.indexOf("</project-context>");
+	if (contextEnd < 0) return block;
+	const open = lines.indexOf("<repo-rules>");
+	if (open < 0 || open >= contextEnd) return block;
+	const close = lines.lastIndexOf("</repo-rules>", contextEnd - 1);
+	if (close <= open) return block;
+	for (let i = open + 1; i < close; i++) {
+		if (lines[i].includes("\u0000")) return block;
+	}
+	let after = close + 1;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	if (after < contextEnd && lines[after].startsWith("Context files above auto-loaded.")) {
+		after++;
+	} else {
+		after = close + 1;
+	}
+	let start = open;
+	while (start > 0 && lines[start - 1].trim().length === 0) start--;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	return [...lines.slice(0, start), ...(after < contextEnd ? [""] : []), ...lines.slice(after)].join("\n");
+}
+
+/**
+ * Removes a `# Skills & Rules` heading left with no section directly under it after {@link sectionFrame} dropped a
+ * `<generic-rules>` block the compared prompt lacks, along with the blank lines that parted it from its neighbours.
+ */
+function stripEmptySkillsAndRules(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const heading = lines.indexOf("# Skills & Rules", runtime + 1);
+	if (heading < 0) return block;
+	let next = heading + 1;
+	while (next < lines.length && lines[next].trim().length === 0) next++;
+	if (next < lines.length && !lines[next].startsWith("# ")) return block;
+	let start = heading;
+	while (start > runtime + 1 && lines[start - 1].trim().length === 0) start--;
+	return [...lines.slice(0, start), ...lines.slice(next)].join("\n");
+}
+
+/**
+ * Collapses blank-line differences immediately before or after a `<generic-rules>` block that {@link sectionFrame}
+ * dropped: `prompt.format` removes runs of two or more blank lines, so adding or removing `<generic-rules>` can
+ * turn a single blank line between `<skills>` or `# Skills & Rules` and `<domain-rules>` or `# Internal URLs` into
+ * zero blank lines (or back). Normalising blank lines between the lines inside the `# Skills & Rules` … `# Internal URLs`
+ * span lets both frames compare equal without touching the rest of the block.
+ */
+function normalizeSkillsAndRulesSpacing(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const end = lines.indexOf("# Internal URLs", runtime + 1);
+	if (end < 0) return block;
+	const middle = lines.slice(runtime + 1, end).filter(line => line.trim().length > 0);
+	return [...lines.slice(0, runtime + 1), ...middle, ...lines.slice(end)].join("\n");
+}
+
+/**
+ * `blocks`, a system prompt's, with each instruction section's text (`sections`, its {@link promptSections} with
+ * spans) replaced in place by a mark that names the section, but for a context file or `<generic-rules>` block
+ * `others` (the section keys of the prompt it is compared with) lacks: a dropped context file leaves out the line
+ * breaks before it and any emptied `<repo-rules>` wrapper with its auto-loaded line; a dropped `<generic-rules>`
+ * block leaves out its span, any emptied `# Skills & Rules` heading, and blank-line shifts inside the runtime
+ * skills/rules span, so the frame is the one the prompt without that section has.
+ */
+function sectionFrame(
+	blocks: readonly string[],
+	sections: readonly PromptSectionSpan[],
+	others: ReadonlySet<string>,
+	normalizeGenericRules: boolean,
+): string[] {
+	const frame = [...blocks];
+	const droppedFileBlocks = new Set<number>();
+	const droppedGenericRulesBlocks = new Set<number>();
+	// Work backwards so that replacing a span does not move any span we have yet to replace.
+	for (let i = sections.length - 1; i >= 0; i--) {
+		const section = sections[i];
+		const { blockIndex, start, end } = section;
+		const block = frame[blockIndex];
+		const key = promptSectionKey(section);
+		if (section.kind === "file" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedFileBlocks.add(blockIndex);
+			continue;
+		}
+		if (section.kind === "tag" && section.name === "<generic-rules>" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedGenericRulesBlocks.add(blockIndex);
+			continue;
+		}
+		const mark = `\u0000${key}\u0000`;
+		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
+	}
+	for (const blockIndex of droppedFileBlocks) {
+		frame[blockIndex] = stripEmptyRepoRules(frame[blockIndex]);
+	}
+	for (const blockIndex of droppedGenericRulesBlocks) {
+		frame[blockIndex] = stripEmptySkillsAndRules(frame[blockIndex]);
+	}
+	if (normalizeGenericRules && frame.length > 0) {
+		frame[0] = normalizeSkillsAndRulesSpacing(frame[0]);
+	}
+	return frame;
+}
+
+/**
+ * Whether `built` differs from `base` in the texts of instruction sections alone ({@link changedSections}): putting
+ * the text each changed section has in `built` in its place in `base` gives `built`. A context file is a whole
+ * `<file>` element, so a build that adds or removes one under `<repo-rules>` (including the first or the last context
+ * file, whose `<repo-rules>` wrapper and auto-loaded note carry no other state) differs in it alone, and its notice
+ * gives it whole: a file a slow preparation step read after its deadline, which an earlier build went out without
+ * (`buildSystemPrompt`'s fallback), is such a change. So is adding or removing the whole `<generic-rules>` block (the
+ * first `RULES.md` added or the last removed, whose `# Skills & Rules` heading carries no other state). A build
+ * that adds or removes any other section, or changes anything outside the sections, differs elsewhere: a section's
+ * text holds its own lines alone, so the change gives no place, separator or surrounding text to apply it with. A
+ * first skill is such a build: it adds the `<skills>` section with the template's `# Skills & Rules` heading, the line
+ * before the list and the `Read relevant skills first` bullet around it.
+ */
+function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
+	const baseSections = promptSections(base, { withSpans: true });
+	const builtSections = promptSections(built, { withSpans: true });
+	const baseKeys = new Set(baseSections.map(section => promptSectionKey(section)));
+	const builtKeys = new Set(builtSections.map(section => promptSectionKey(section)));
+	const genericRulesKey = promptSectionKey({ kind: "tag", name: "<generic-rules>", ordinal: 1 });
+	const normalizeGenericRules = baseKeys.has(genericRulesKey) !== builtKeys.has(genericRulesKey);
+	return sameItems(
+		sectionFrame(base, baseSections, builtKeys, normalizeGenericRules),
+		sectionFrame(built, builtSections, baseKeys, normalizeGenericRules),
+	);
+}
+
+/** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */
+function blockRunIndex(blocks: readonly string[], run: readonly string[], from = 0): number {
+	if (run.length === 0) return -1;
+	for (let start = from; start + run.length <= blocks.length; start++) {
+		let index = 0;
+		while (index < run.length && blocks[start + index] === run[index]) index++;
+		if (index === run.length) return start;
+	}
+	return -1;
+}
+
+/** `blocks` with their only contiguous `run` replaced by `next`; undefined where they hold it never or more than once. */
+function replaceBlockRun(
+	blocks: readonly string[],
+	run: readonly string[],
+	next: readonly string[],
+): string[] | undefined {
+	const start = blockRunIndex(blocks, run);
+	if (start < 0 || blockRunIndex(blocks, run, start + 1) >= 0) return undefined;
+	return [...blocks.slice(0, start), ...next, ...blocks.slice(start + run.length)];
+}
+
+/** A context's custom messages by `customType`, each list in context order ({@link customMessagesByType}). */
+export type CustomMessagesByType = ReadonlyMap<string, readonly CustomMessage[]>;
+
+const NO_CUSTOM_MESSAGES: readonly CustomMessage[] = [];
+
+/** Reads `messages` once into its custom messages by `customType`, each list in the order `messages` holds them. */
+export function customMessagesByType(messages: readonly AgentMessage[]): Map<string, readonly CustomMessage[]> {
+	const byType = new Map<string, CustomMessage[]>();
+	for (const message of messages) {
+		if (message.role !== "custom") continue;
+		const list = byType.get(message.customType);
+		if (list) list.push(message);
+		else byType.set(message.customType, [message]);
+	}
+	return byType;
+}
+
+/** The custom messages of `customType` in `byType`, in context order. */
+export function customMessagesOf(byType: CustomMessagesByType, customType: string): readonly CustomMessage[] {
+	return byType.get(customType) ?? NO_CUSTOM_MESSAGES;
+}
+
+/** Equal elements by identity, in order. */
+export function sameItems<T>(left: readonly T[], right: readonly T[]): boolean {
+	return left.length === right.length && left.every((item, index) => Object.is(item, right[index]));
+}
+
+/** `setting` with `value`, as a {@link HeldSettingRecord} gives it: a credential by its id alone. */
+function heldSettingRecord(setting: AnySetting, value: unknown): HeldSettingRecord {
+	return setting.isCredential || value === undefined ? { id: setting.id } : { id: setting.id, value };
+}
+
+/** A changed setting as the settings notice and the held-tool refusal print it; a credential's values are withheld. */
+interface SettingChangeView {
+	id: string;
+	secret: boolean;
+	previous?: string;
+	next?: string;
+}
+
+function settingChangeView(setting: AnySetting, previous: unknown, next: unknown): SettingChangeView {
+	if (setting.isCredential) return { id: setting.id, secret: true };
+	return {
+		id: setting.id,
+		secret: false,
+		previous: previous === undefined ? "unset" : JSON.stringify(previous),
+		next: next === undefined ? "unset" : JSON.stringify(next),
+	};
+}
+
+/** Data of a {@link SETTINGS_NOTICE_MESSAGE_TYPE} message: never a credential's value. */
+interface SettingsNoticeDetails {
+	/** {@link CommittedHead.promptHash} of the head whose settings the notice puts right. */
+	head: string;
+	/** The ids it names. */
+	settings: string[];
+	/** Each setting it names but a credential, with the value it gives. */
+	values: HeldSettingRecord[];
+}
+
+/** A settings notice's details, or undefined for a malformed one (another release's among them). */
+function settingsNoticeDetails(message: CustomMessage): SettingsNoticeDetails | undefined {
+	const { details } = message;
+	if (!isRecord(details) || typeof details.head !== "string") return undefined;
+	if (!isStringList(details.settings) || !isHeldSettingRecords(details.values)) return undefined;
+	return { head: details.head, settings: details.settings, values: details.values };
+}
+
+/**
+ * Data of an {@link INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE} message: the section of the base prompt it puts right, and
+ * what it tells of it.
+ */
+interface InstructionSectionNoticeDetails extends PromptSectionRef {
+	/** {@link CommittedHead.promptHash} of the head whose section the notice puts right. */
+	head: string;
+	/**
+	 * What the notice tells: the section's live text is new (`added`) or replaces the prompt's (`changed`), the section
+	 * no longer applies (`removed`), or the prompt's text applies again in place of what an earlier notice gave
+	 * (`reverted`: the live text is the prompt's own once more).
+	 */
+	change: PromptSectionChange["change"] | "reverted";
+	/** The section's text the notice gives; absent for a removed or reverted section. */
+	text?: string;
+}
+
+/** An instruction-section notice's details, or undefined for a malformed one (another release's among them). */
+function instructionSectionNoticeDetails(message: CustomMessage): InstructionSectionNoticeDetails | undefined {
+	const { details } = message;
+	if (!isRecord(details)) return undefined;
+	const { head, kind, name, ordinal, change, text } = details;
+	if (typeof head !== "string" || !isPromptSectionKind(kind) || typeof name !== "string") return undefined;
+	if (typeof ordinal !== "number" || (text !== undefined && typeof text !== "string")) return undefined;
+	if (change !== "added" && change !== "changed" && change !== "removed" && change !== "reverted") return undefined;
+	return text === undefined ? { head, kind, name, ordinal, change } : { head, kind, name, ordinal, change, text };
+}
+
+/** The newest notice of each section among `messages` that puts right the committed head `head`, by section. */
+function toldSections(messages: readonly AgentMessage[], head: string): Map<string, InstructionSectionNoticeDetails> {
+	const told = new Map<string, InstructionSectionNoticeDetails>();
+	for (const message of messages) {
+		if (message.role !== "custom" || message.customType !== INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE) continue;
+		const details = instructionSectionNoticeDetails(message);
+		if (details?.head === head) told.set(promptSectionKey(details), details);
+	}
+	return told;
+}
+
+/**
+ * Whether `told`, the newest notice of a section, gives the model the section's live text: `change`'s, or, with no
+ * change (the live text is the prompt's own), the prompt's text (a reverted notice).
+ */
+function tellsSectionAsDue(told: InstructionSectionNoticeDetails, change: PromptSectionChange | undefined): boolean {
+	return change ? told.change === change.change && told.text === change.text : told.change === "reverted";
+}
+
+/** The hidden notice telling `change` of `section` of the committed head `head`, with the section's `text`. */
+function instructionSectionNotice(
+	head: string,
+	section: PromptSectionRef,
+	change: InstructionSectionNoticeDetails["change"],
+	text: string | undefined,
+): CustomMessage<InstructionSectionNoticeDetails> {
+	const { kind, name, ordinal } = section;
+	const details: InstructionSectionNoticeDetails = { head, kind, name, ordinal, change };
+	if (text !== undefined) details.text = text;
+	return {
+		role: "custom",
+		customType: INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE,
+		content: prompt.render(instructionSectionNoticePrompt, {
+			heading: kind === "heading" ? name : undefined,
+			ordinal: ordinal > 1 ? ordinal : undefined,
+			file: kind === "file" ? name : undefined,
+			tag: kind === "tag" ? name : undefined,
+			added: change === "added",
+			removed: change === "removed",
+			reverted: change === "reverted",
+			text,
+		}),
+		details,
+		attribution: "agent",
+		display: false,
+		timestamp: Date.now(),
+	};
+}
+
+/** Data of a {@link SYSTEM_PROMPT_NOTICE_MESSAGE_TYPE} message: which prompt it carries, and for whom. */
+interface PromptChangeDetails {
+	modelKey: string;
+	/** {@link CommittedHead.promptHash} of the head it follows. */
+	head: string;
+	/** {@link CommittedHead.epoch} of that head. */
+	epoch: string;
+	/** Hash of the whole prompt it gives, as the session store keeps its text. */
+	promptHash: string;
+}
+
+/** A prompt-change message's details, or undefined for a malformed one (another release's among them). */
+function promptChangeDetails(message: CustomMessage): PromptChangeDetails | undefined {
+	const { details } = message;
+	if (!isRecord(details)) return undefined;
+	const { modelKey, head, epoch, promptHash } = details;
+	if (typeof modelKey !== "string" || typeof head !== "string") return undefined;
+	if (typeof epoch !== "string" || typeof promptHash !== "string") return undefined;
+	return { modelKey, head, epoch, promptHash };
+}
 
 /** Folds `addedNames`/`removedNames` into a pending delta: a removal cancels a pending addition and vice versa. */
 function coalesceNameDelta(
@@ -444,6 +942,47 @@ interface ToolCommandMountNoticeDetails {
 	removed: string[];
 }
 
+/** A device a legacy mount notice's text lists as mounted (`added`) or no longer mounted (`removed`). */
+type LegacyMountNoticeLine = readonly ["added" | "removed", string];
+
+/** Each legacy mount notice's {@link legacyMountNoticeLines}, parsed once: a saved message is never edited. */
+const legacyMountNoticeParses = new WeakMap<CustomMessage, readonly LegacyMountNoticeLine[]>();
+
+/**
+ * The devices a mount notice saved without structured details lists in the two stable inventory sections of its
+ * rendered text, in order. Releases before structured notice details persisted only the rendered prompt; replaying
+ * these keeps the first resume after upgrading from announcing every dynamic device once.
+ */
+function legacyMountNoticeLines(message: CustomMessage): readonly LegacyMountNoticeLine[] {
+	const { content } = message;
+	if (typeof content !== "string") return [];
+	const parsed = legacyMountNoticeParses.get(message);
+	if (parsed) return parsed;
+	const lines: LegacyMountNoticeLine[] = [];
+	let section: "added" | "removed" | undefined;
+	for (const line of content.split("\n")) {
+		if (line === "These tools became available:") {
+			section = "added";
+			continue;
+		}
+		if (line.startsWith("No longer mounted")) {
+			section = "removed";
+			continue;
+		}
+		if (line === "Configured inline device docs:" || line === "</system-notice>") break;
+		if (line.startsWith("Read `xd://<tool>`")) {
+			section = undefined;
+			continue;
+		}
+		if (!section) continue;
+		const match = /^- xd:\/\/(\S+?)(?:\s+—|$)/.exec(line);
+		const name = match?.[1];
+		if (name) lines.push([section, name]);
+	}
+	legacyMountNoticeParses.set(message, lines);
+	return lines;
+}
+
 /** Prelude names added/removed by one hidden {@link EVAL_PRELUDE_NOTICE_MESSAGE_TYPE} message. */
 interface EvalPreludeNoticeDetails {
 	added: string[];
@@ -474,10 +1013,45 @@ interface SkillNoticeDetails {
 	removed: string[];
 }
 
-/** Agent pseudonyms added/removed by one hidden {@link SESSION_AGENT_NOTICE_TYPE} message. */
-interface SessionAgentNoticeDetails {
+/**
+ * Agents one hidden {@link SESSION_AGENT_NOTICE_TYPE} or {@link TASK_AGENT_NOTICE_MESSAGE_TYPE} message listed as
+ * available, new or with an edited description, and the ones it withdrew.
+ */
+interface AgentNoticeDetails {
 	added: string[];
 	removed: string[];
+	/** The description the notice gave each `added` agent; notices written before edits were announced lack it. */
+	descriptions: Record<string, string>;
+}
+
+/**
+ * What `live` changes in a list the model knows, `known`: each name it was given with the description it read,
+ * undefined when that is not known. Returns the entries new to it, the ones whose description changed, and the
+ * names `live` no longer has.
+ */
+function listingDelta<T extends { name: string; description: string }>(
+	known: ReadonlyMap<string, string | undefined>,
+	live: readonly T[],
+): { added: T[]; updated: T[]; removed: string[] } {
+	const liveNames = new Set(live.map(entry => entry.name));
+	const added = live.filter(entry => !known.has(entry.name));
+	const updated = live.filter(entry => {
+		const description = known.get(entry.name);
+		return description !== undefined && description !== entry.description;
+	});
+	const removed = [...known.keys()].filter(name => !liveNames.has(name));
+	return { added, updated, removed };
+}
+
+/** Whether `value` is the approvals a {@link PER_CALL_MODEL_NOTICE_MESSAGE_TYPE} message restated. */
+function isPerCallModelAdvertisement(value: unknown): value is PerCallModelAdvertisement {
+	return (
+		isRecord(value) &&
+		Array.isArray(value.roles) &&
+		value.roles.every(entry => isRecord(entry) && typeof entry.role === "string" && isStringList(entry.patterns)) &&
+		isStringList(value.allowlist) &&
+		typeof value.parentModelWithheld === "boolean"
+	);
 }
 
 /**
@@ -513,6 +1087,23 @@ interface PromptSurface {
 	 * model's head reuses the rendered prompt.
 	 */
 	modelPrompt: string | undefined;
+	/**
+	 * Discovered agents listed in the task description: the latest discovery scan for the session's cwd and
+	 * extension roots, or the list committed before while no scan was published for the current ones (an
+	 * `extensions` edit or a cwd move); undefined when no task tool scanned them.
+	 */
+	discoveredAgents: readonly AgentDefinition[] | undefined;
+	/** Per-call models the task and eval descriptions approve; undefined while per-call models are off. */
+	perCallModels: PerCallModelAdvertisement | undefined;
+}
+
+/**
+ * Where a replaced system prompt ends the reasoning a prefix-bound model's later requests may replay: that of messages
+ * up to `through` stays out, and `epoch` names what follows ({@link SessionTools.setTurnSystemPromptOverride}).
+ */
+export interface ReasoningBoundary {
+	readonly through: number;
+	readonly epoch: string;
 }
 
 /**
@@ -522,11 +1113,23 @@ interface PromptSurface {
  */
 interface CommittedHead {
 	readonly modelKey: string;
+	/** The bytes requests send. */
 	readonly systemPrompt: string[];
+	/**
+	 * The render {@link systemPrompt} was built from. The two differ only on a prefix-bound model, whose head takes a
+	 * turn's `before_agent_start` override as its own bytes.
+	 */
+	readonly base: string[];
+	/** Each setting the render read, with the value it read: what the settings notice compares the live values with. */
+	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
+	/** On a prefix-bound model, {@link SessionToolsHost.contextEpoch} when this head was folded. */
+	readonly epoch: string | undefined;
+	/** On a prefix-bound model, where the newest prompt replacement ended the reasoning it may replay. */
+	readonly reasoningBoundary: ReasoningBoundary | undefined;
 	readonly sources: SystemPromptSources | undefined;
 	readonly wire: WireTools | undefined;
 	readonly surface: PromptSurface;
-	readonly promptSkills: Skill[];
+	readonly promptSkills: readonly Skill[];
 	readonly signature: string | undefined;
 	readonly toolCommandNames: ReadonlySet<string>;
 	readonly routedToolCommandNames: ReadonlySet<string>;
@@ -550,9 +1153,22 @@ export function headHashes(
 	return { promptHash: systemPromptHash(systemPrompt), toolsHash: wire ? wireToolsHash(wire) : "" };
 }
 
+/** What `head`'s persisted form carries besides its bytes ({@link PersistedHeadData}); empty parts are left out. */
+function headExtrasOf(head: CommittedHead): Pick<PersistedHeadData, "base" | "settings" | "epoch" | "reasoningBoundary"> {
+	const settings = Array.from(head.settingsRead, ([setting, value]) => heldSettingRecord(setting, value));
+	return {
+		...(samePromptBlocks(head.base, head.systemPrompt) ? {} : { base: head.base }),
+		...(settings.length > 0 ? { settings } : {}),
+		...(head.epoch ? { epoch: head.epoch } : {}),
+		...(head.reasoningBoundary ? { reasoningBoundary: head.reasoningBoundary } : {}),
+	};
+}
+
 /** A base prompt rendered for a candidate surface, not yet committed. */
 interface RenderedHead {
-	readonly built: BuildSystemPromptResult;
+	/** {@link wireModelKey} of the model it was rendered for: a switch meanwhile leaves it to that model. */
+	readonly modelKey: string | undefined;
+	readonly built: SystemPromptBuild;
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
@@ -570,12 +1186,38 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** {@link CommittedHead.base}, where it is not `systemPrompt`. */
+	readonly base?: string[];
+	/** {@link CommittedHead.settingsRead}: a credential by its id alone. Absent in older entries. */
+	readonly settings?: readonly HeldSettingRecord[];
+	/** {@link CommittedHead.epoch}. */
+	readonly epoch?: string;
+	/** {@link CommittedHead.reasoningBoundary}. */
+	readonly reasoningBoundary?: ReasoningBoundary;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
 export interface PersistedHead extends PersistedHeadData {
 	readonly promptHash: string;
 	readonly toolsHash: string;
+}
+
+/** The fields of a persisted head this module added to upstream's, each left out when absent or malformed. */
+function persistedHeadExtras(
+	data: Record<string, unknown>,
+): Pick<PersistedHeadData, "base" | "settings" | "epoch" | "reasoningBoundary"> {
+	const { base, settings, epoch, reasoningBoundary: boundary } = data;
+	return {
+		...(isStringList(base) ? { base } : {}),
+		...(isHeldSettingRecords(settings) ? { settings } : {}),
+		...(typeof epoch === "string" ? { epoch } : {}),
+		...(isRecord(boundary) &&
+		typeof boundary.through === "number" &&
+		Number.isFinite(boundary.through) &&
+		typeof boundary.epoch === "string"
+			? { reasoningBoundary: { through: boundary.through, epoch: boundary.epoch } }
+			: {}),
+	};
 }
 
 /** The head a `committed-head` session entry carries, or undefined when its data is malformed. */
@@ -592,6 +1234,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const extras = persistedHeadExtras(data);
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -600,6 +1243,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			...extras,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -621,6 +1265,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		...extras,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -641,6 +1286,14 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.base}. */
+	readonly base?: string[];
+	/** See {@link PersistedHeadData.settings}. */
+	readonly settings?: readonly HeldSettingRecord[];
+	/** See {@link PersistedHeadData.epoch}. */
+	readonly epoch?: string;
+	/** See {@link PersistedHeadData.reasoningBoundary}. */
+	readonly reasoningBoundary?: ReasoningBoundary;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -668,8 +1321,15 @@ interface ToolCommandMountNoticeProjection {
  * The request head (base system prompt + pinned tool specs) only changes at a **fold**. Any live
  * change (settings, roster, MCP, skills, memory, workspace roots) proposes one: it folds when the
  * host allows (`headFoldAllowed`: empty transcript, cold cache, or a forced event since this head
- * was folded) and is otherwise held, riding hidden notices until the next allowed fold. Each model
+ * was folded) and is otherwise held, riding hidden notices until the next allowed fold, at the latest
+ * {@link WITHHELD_CHANGE_MAX_AGE_MS} after a change the notices do not tell in full. Each model
  * keeps its own head, so switching back to a model whose cache is still warm reuses it unchanged.
+ *
+ * A prefix-bound model ({@link isAppendOnlyModel}) loses its reasoning when an earlier input item changes, so its sent
+ * head folds only in a new context epoch (a compaction or a reset), whatever the cache does. A change reaches it as
+ * one message at the tail with the whole current prompt ({@link SessionTools.missingContextNotices}). The one
+ * exception is a `before_agent_start` result that asks to replace the prefix
+ * ({@link SessionTools.setTurnSystemPromptOverride}).
  */
 export class SessionTools {
 	readonly #host: SessionToolsHost;
@@ -694,6 +1354,24 @@ export class SessionTools {
 	#headModelKey: string | undefined;
 	/** Live state changed since the current head was folded, and the change is held. */
 	#headDrift = false;
+	/**
+	 * The latest render of the live state, while its prompt differs from the held head's {@link CommittedHead.base}: what
+	 * the section notices and the prompt-change notice tell.
+	 */
+	#heldRender: RenderedHead | undefined;
+	/** The held change also moves tool specs. */
+	#heldWireMoved = false;
+	/** The held change was not rendered since it last moved: the next request does so before its notices. */
+	#heldUnmeasured = false;
+	/**
+	 * When each head's held change was first found to hold something its notices do not tell in full, by model key
+	 * ({@link WITHHELD_CHANGE_MAX_AGE_MS}).
+	 */
+	readonly #heldSince = new Map<string, number>();
+	/** Tools a settings change took away, each with the earlier value of every setting its gate read and it moved. */
+	readonly #gatedOff = new Map<string, ReadonlyMap<AnySetting, unknown>>();
+	/** Every tool a settings gate enabled or disabled in this process. */
+	readonly #movedGates = new Set<string>();
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
 	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
@@ -729,6 +1407,8 @@ export class SessionTools {
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
+	/** Each setting the render of {@link #baseSystemPrompt} read, with the value it read. */
+	#promptSettingsRead: ReadonlyMap<AnySetting, unknown>;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
 	 * ("replace the system prompt for this turn"). While set, base-prompt
@@ -740,6 +1420,21 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * The prompt the turn asks for: the override or the base. The agent's own is another one while a prefix-bound
+	 * model's sent head stands in for it ({@link #applyTurnPrompt}).
+	 */
+	#turnPrompt: string[];
+	/** A run preparation committed the system prompt of the turn in progress ({@link turnPromptPrepared}). */
+	#turnPromptPrepared = false;
+	/** The boundary {@link prefixReplacement} gave last, so a preview and its commit get the same one. */
+	#pendingBoundary: { prompt: string[]; promptHash: string; boundary: ReasoningBoundary } | undefined;
+	/** {@link #headId} of each head it was asked for. */
+	readonly #headIds = new WeakMap<CommittedHead, string>();
+	/** The section changes last read ({@link #heldSectionChanges}) and what they were read from. */
+	#heldSections:
+		| { base: string[]; render: RenderedHead; changes: ReadonlyMap<string, PromptSectionChange> }
+		| undefined;
 	#headSignature: string | undefined;
 	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
@@ -797,9 +1492,8 @@ export class SessionTools {
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
-	#skills: Skill[];
-	readonly #publishesSkills: boolean;
-	#promptSkills: Skill[];
+	#skills: readonly Skill[];
+	#promptSkills: readonly Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
@@ -823,6 +1517,16 @@ export class SessionTools {
 	 * tool prefix without a fold. Only a fold updates it.
 	 */
 	#promptSurface: PromptSurface;
+	#mergeDiscoveredSkillPaths: boolean;
+	/**
+	 * Pristine inherited skill snapshot for merge-marked subagent sessions,
+	 * captured on the first discovery merge. Every merge rebuilds from this
+	 * base so contributions that disappear (deleted file, handler no longer
+	 * returning the directory) drop back out on reload.
+	 */
+	#inheritedSkillsBase: Skill[] | undefined;
+	/** Skill directories the last `resources_discover` round returned; reused by ordinary rescans. */
+	#extensionSkillDirectories: string[] | undefined;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
 
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
@@ -860,16 +1564,19 @@ export class SessionTools {
 		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
+		this.#turnPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#promptSettingsRead = options.baseSettingsRead ?? NO_SETTINGS;
 		this.#skills = options.skills ?? [];
-		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
-		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
+		this.#hiddenSkillNames =
+			options.initialSkillVisibility?.hiddenNames ?? new Set(options.inheritedHiddenSkillNames);
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
 		this.#explicitSkills = options.explicitSkills ?? [];
+		this.#mergeDiscoveredSkillPaths = options.mergeDiscoveredSkillPaths === true;
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -950,6 +1657,76 @@ export class SessionTools {
 		if (options?.apply) this.#applyAgentSystemPrompt(prompt);
 	}
 
+	/** The base prompt with what its commit recorded, and the tool set, for a session switch that may roll back. */
+	get basePromptState(): SessionToolsSnapshot {
+		const delta = this.#pendingToolCommandMountDelta;
+		return {
+			systemPrompt: this.#baseSystemPrompt,
+			sources: this.#systemPromptSources,
+			turnPrompt: this.#turnPrompt,
+			settingsRead: this.#promptSettingsRead,
+			surface: this.#promptSurface,
+			signature: this.#headSignature,
+			toolCommandNames: this.#basePromptToolCommandNames,
+			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
+			promptSkills: this.#promptSkills,
+			hiddenSkillNames: this.#hiddenSkillNames,
+			restoredPromptHiddenSkillNames: this.#restoredPromptHiddenSkillNames,
+			evalBoundNames: this.#evalBoundNames,
+			transportDemotedNames: this.#transportDemotedNames,
+			runtimeSelectedToolNames: this.#runtimeSelectedToolNames,
+			rosterAdvertised: this.#rosterAdvertised,
+			mountDelta: delta && { added: new Set(delta.added), removed: new Set(delta.removed) },
+			stepNoticesDue: this.#stepNoticesDue,
+			toolSet: {
+				toolCommands: this.#toolCommands,
+				enabled: new Set(this.#enabledToolNames),
+				mounted: this.#toolCommands ? [...this.#toolCommands.mountedNames] : undefined,
+				registry: new Map(this.#toolRegistry),
+				builtIn: new Set(this.#builtInToolNames),
+			},
+		};
+	}
+
+	/**
+	 * Puts back {@link basePromptState} without applying the prompt to the agent. Call after {@link restoreHeads}: the
+	 * roster and mount notices then compare with what the outgoing transcript was told and with the tools it had, not
+	 * with what the abandoned switch rendered.
+	 */
+	restoreBasePromptState(state: SessionToolsSnapshot): void {
+		this.#baseSystemPrompt = state.systemPrompt;
+		this.#systemPromptSources = state.sources;
+		this.#turnPrompt = state.turnPrompt;
+		this.#promptSettingsRead = state.settingsRead;
+		this.#promptSurface = state.surface;
+		this.#headSignature = state.signature;
+		this.#basePromptToolCommandNames = state.toolCommandNames;
+		this.#basePromptRoutedToolCommandNames = state.routedToolCommandNames;
+		this.#promptSkills = state.promptSkills;
+		this.#hiddenSkillNames = state.hiddenSkillNames;
+		this.#restoredPromptHiddenSkillNames = state.restoredPromptHiddenSkillNames;
+		this.#evalBoundNames = new Set(state.evalBoundNames);
+		this.#transportDemotedNames = new Set(state.transportDemotedNames);
+		this.#runtimeSelectedToolNames = state.runtimeSelectedToolNames;
+		this.#rosterAdvertised = state.rosterAdvertised;
+		this.#pendingToolCommandMountDelta = state.mountDelta && {
+			added: new Set(state.mountDelta.added),
+			removed: new Set(state.mountDelta.removed),
+		};
+		this.#stepNoticesDue = state.stepNoticesDue;
+		const { toolSet } = state;
+		this.#toolCommands = toolSet.toolCommands;
+		this.#enabledToolNames = new Set(toolSet.enabled);
+		if (toolSet.mounted) this.#setMountedNames(toolSet.mounted);
+		// The command state shares the canonical registry, which is refilled in place.
+		this.#toolRegistry.clear();
+		for (const [name, tool] of toolSet.registry) this.#toolRegistry.set(name, tool);
+		this.#builtInToolNames = new Set(toolSet.builtIn);
+		this.#presentedMounts = this.#collectPresentedMounts();
+		// The caller gave the agent its previous tools back.
+		this.#setActiveToolNames?.(this.getActiveToolNames());
+	}
+
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#systemPromptSources;
@@ -962,26 +1739,150 @@ export class SessionTools {
 	 * override.
 	 */
 	#applyAgentSystemPrompt(base: string[]): void {
-		this.#host.agent.setSystemPrompt(this.#turnSystemPromptOverride ?? base);
+		this.#applyTurnPrompt(this.#turnSystemPromptOverride ?? base);
+	}
+
+	/**
+	 * Makes `prompt` the turn's system prompt. A prefix-bound model's requests keep the bytes of its sent head, and
+	 * {@link missingContextNotices} tells it `prompt`; a head no request has sent takes `prompt` as its own bytes.
+	 */
+	#applyTurnPrompt(prompt: string[]): void {
+		this.#turnPrompt = prompt;
+		const model = this.#host.model();
+		const head = this.#currentHead();
+		if (!model || !isAppendOnlyModel(model) || head?.modelKey !== wireModelKey(model)) {
+			this.#host.agent.setSystemPrompt(prompt);
+			return;
+		}
+		if (this.#headSent(head)) {
+			this.#host.agent.setSystemPrompt(head.systemPrompt);
+			return;
+		}
+		if (!samePromptBlocks(head.systemPrompt, prompt)) {
+			const next: CommittedHead = { ...head, systemPrompt: prompt, ...headHashes(prompt, head.wire) };
+			this.#heads.set(next.modelKey, next);
+			this.#host.onHeadFolded({ ...this.#foldOf(next), changed: false, cause: "turn" });
+		}
+		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/** The prompt the turn asks for: its override or the base, also while a prefix-bound model keeps other bytes. */
+	get turnSystemPrompt(): string[] {
+		return this.#turnPrompt;
 	}
 
 	/**
 	 * Registers the per-turn `before_agent_start` system-prompt override and
 	 * applies it to the agent. Base rebuilds during the turn preserve it until
 	 * {@link clearTurnSystemPromptOverride}.
+	 *
+	 * `replacePrefix` is the hook's `replaceSystemPromptPrefix`: on a prefix-bound model whose sent head has other
+	 * bytes, the override replaces them once, at the price of the reasoning produced so far
+	 * ({@link prefixReplacement}). Every other model folds the override in anyway.
 	 */
-	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
+	setTurnSystemPromptOverride(prompt: string[], base: string[], options?: { replacePrefix?: boolean }): void {
+		const boundary = options?.replacePrefix ? this.prefixReplacement(prompt) : undefined;
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
-		this.#host.agent.setSystemPrompt(prompt);
+		this.#turnPromptPrepared = true;
+		if (boundary) this.#replaceHeadPrefix(boundary);
+		this.#applyTurnPrompt(prompt);
+	}
+
+	/**
+	 * Where the reasoning of the current prefix-bound model ends when `systemPrompt` replaces its sent head
+	 * ({@link setTurnSystemPromptOverride}); undefined where nothing would be replaced. Commits nothing.
+	 */
+	prefixReplacement(systemPrompt: string[]): ReasoningBoundary | undefined {
+		const model = this.#host.model();
+		const head = this.#currentHead();
+		if (!model || !isAppendOnlyModel(model) || head?.modelKey !== wireModelKey(model)) return undefined;
+		if (!this.#headSent(head) || this.#samePrompt(systemPrompt, head.systemPrompt)) return undefined;
+		const pending = this.#pendingBoundary;
+		if (pending?.prompt === systemPrompt && pending.promptHash === head.promptHash) return pending.boundary;
+		let through = head.reasoningBoundary?.through ?? 0;
+		for (const message of this.#host.agent.state.messages) through = Math.max(through, message.timestamp);
+		const boundary: ReasoningBoundary = { through, epoch: crypto.randomUUID() };
+		this.#pendingBoundary = { prompt: systemPrompt, promptHash: head.promptHash, boundary };
+		return boundary;
+	}
+
+	/** Folds the current model's head for the override just set; what was held stays held against the same base. */
+	#replaceHeadPrefix(boundary: ReasoningBoundary): void {
+		const drift = this.#headDrift;
+		const heldRender = this.#heldRender;
+		const heldWireMoved = this.#heldWireMoved;
+		const heldUnmeasured = this.#heldUnmeasured;
+		const wire = this.#host.agent.commitWireTools();
+		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
+		const head = this.#recordCommittedHead(wire, this.getActiveToolNames(), false, { reasoningBoundary: boundary });
+		this.#headDrift = drift;
+		this.#heldRender = heldRender;
+		this.#heldWireMoved = heldWireMoved;
+		this.#heldUnmeasured = heldUnmeasured;
+		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: true, cause: "extension" });
+	}
+
+	/**
+	 * Where the newest prompt replacement ended the reasoning a request to the prefix-bound `model` may replay
+	 * ({@link CommittedHead.reasoningBoundary}); undefined on every other model.
+	 */
+	reasoningBoundary(model: Model): ReasoningBoundary | undefined {
+		if (!isAppendOnlyModel(model)) return undefined;
+		const head = this.#heads.get(wireModelKey(model));
+		return head ? head.reasoningBoundary : this.#host.persistedHead(model)?.reasoningBoundary;
+	}
+
+	/** The system prompt a request that asks for `prompt` sends: a prefix-bound model's sent head, else `prompt`. */
+	requestSystemPrompt(prompt: string[]): string[] {
+		const model = this.#host.model();
+		const head = model && isAppendOnlyModel(model) ? this.#heads.get(wireModelKey(model)) : undefined;
+		return head && this.#headSent(head) ? head.systemPrompt : prompt;
+	}
+
+	/**
+	 * Commits the base prompt as the turn's system prompt, for a preparation whose hooks returned none: base rebuilds
+	 * during the turn apply theirs.
+	 */
+	setTurnBasePrompt(): void {
+		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = true;
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+	}
+
+	/** Whether a run preparation committed the system prompt of the turn in progress ({@link #turnPromptPrepared}). */
+	get turnPromptPrepared(): boolean {
+		return this.#turnPromptPrepared;
+	}
+
+	/**
+	 * Rebases the active per-turn override onto the base a fold just rendered: the fold lands after the run's
+	 * preparation built the override, and the request must carry the new base. Where the override holds the base its
+	 * hook was given as exactly one contiguous run of blocks (a hook that adds blocks before or after the base), that
+	 * run gives way to the new base's blocks. An override that rewrote, dropped, or duplicated the base goes out as the
+	 * extension returned it until the next run's preparation: the handlers are not run again here, which would
+	 * change their contract.
+	 */
+	#rebaseTurnOverride(): void {
+		const override = this.#turnSystemPromptOverride;
+		const last = this.#lastTurnSystemPromptOverride;
+		const base = this.#baseSystemPrompt;
+		if (!override || last?.prompt !== override || samePromptBlocks(last.base, base)) return;
+		const rebased = replaceBlockRun(override, last.base, base);
+		if (!rebased) return;
+		this.#turnSystemPromptOverride = rebased;
+		this.#lastTurnSystemPromptOverride = { prompt: rebased, base };
 	}
 
 	/**
 	 * The base prompt a system prompt the agent sent was built from: the hook's input when it is a
-	 * per-turn override, else the prompt itself, since every other prompt applied to the agent is a base.
+	 * per-turn override, what the committed head was built from when it is that head's, else the prompt
+	 * itself, since every other prompt applied to the agent is a base.
 	 */
 	baseOfSystemPrompt(prompt: string[]): string[] {
-		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
+		if (prompt === this.#lastTurnSystemPromptOverride?.prompt) return this.#lastTurnSystemPromptOverride.base;
+		const head = this.#currentHead();
+		return prompt === head?.systemPrompt ? head.base : prompt;
 	}
 
 	/**
@@ -991,11 +1892,51 @@ export class SessionTools {
 	 */
 	clearTurnSystemPromptOverride(options?: { applyBase?: boolean }): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = false;
 		if (options?.applyBase) this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
+	/** Captures the active turn-prompt state so a withdrawn queued-batch commit can roll it back cleanly. */
+	snapshotTurnSystemPrompt(): TurnSystemPromptSnapshot {
+		return {
+			override: this.#turnSystemPromptOverride,
+			lastOverride: this.#lastTurnSystemPromptOverride,
+			prepared: this.#turnPromptPrepared,
+			turnPrompt: this.#turnPrompt,
+			head: this.#currentHead(),
+		};
+	}
+
+	/** Restores turn-prompt state captured by {@link snapshotTurnSystemPrompt}. */
+	restoreTurnSystemPrompt(snapshot: TurnSystemPromptSnapshot): void {
+		this.#turnSystemPromptOverride = snapshot.override;
+		this.#lastTurnSystemPromptOverride = snapshot.lastOverride;
+		this.#turnPromptPrepared = snapshot.prepared;
+		const { head } = snapshot;
+		const current = this.#currentHead();
+		// The withdrawn commit folded the base (a memory promotion): the earlier base is no head's any more.
+		const baseMoved = head !== undefined && current !== undefined && current.base !== head.base;
+		const model = this.#host.model();
+		if (
+			model &&
+			isAppendOnlyModel(model) &&
+			head &&
+			current &&
+			!baseMoved &&
+			current !== head &&
+			current.modelKey === head.modelKey &&
+			!this.#headSent(current)
+		) {
+			// No request sent the bytes the withdrawn override gave the head.
+			this.#heads.set(head.modelKey, head);
+			this.#host.agent.setWireTools(head.wire);
+			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "turn" });
+		}
+		this.#applyTurnPrompt(snapshot.override ?? (baseMoved ? this.#baseSystemPrompt : snapshot.turnPrompt));
+	}
+
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
-	get skills(): Skill[] {
+	get skills(): readonly Skill[] {
 		return this.#skills;
 	}
 
@@ -1044,20 +1985,36 @@ export class SessionTools {
 
 	/**
 	 * Stores a re-pointed fixed skill list (see `rediscoverSkills`): lookups follow at once, the
-	 * prompt's skill list at the next allowed fold.
+	 * prompt's skill list at the next allowed fold. Runs in the registry-mutation queue, so it cannot
+	 * land between a reload merge's read of the inherited base and its write of the list.
 	 */
-	async replaceSkills(skills: readonly Skill[]): Promise<void> {
-		this.adoptSkills(skills);
-		await this.proposeHeadRefresh();
-		this.#host.notifyCommandMetadataChanged();
+	replaceSkills(skills: readonly Skill[]): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			this.adoptSkills(skills);
+			await this.proposeHeadRefresh();
+			this.#host.notifyCommandMetadataChanged();
+		});
 	}
 
-	/** Stores a fixed skill list for a caller that refreshes the head and notifies itself. */
+	/**
+	 * Stores a fixed skill list for a caller that refreshes the head and notifies itself. The inherited
+	 * base a discovery merge rebuilds from follows the same re-pointing, so a later `/reload-plugins`
+	 * does not bring back an entry whose file is gone.
+	 */
 	adoptSkills(skills: readonly Skill[]): void {
-		this.#skills = [...skills];
-		if (this.#publishesSkills && this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
+		const base = this.#inheritedSkillsBase;
+		if (base) {
+			const previousByName = new Map(this.#skills.map(skill => [skill.name, skill]));
+			const nextByName = new Map(skills.map(skill => [skill.name, skill]));
+			this.#inheritedSkillsBase = base.flatMap(skill => {
+				// An inherited entry an extension's skill replaced was not in the list: keep it as inherited.
+				if (previousByName.get(skill.name)?.filePath !== skill.filePath) return [skill];
+				const next = nextByName.get(skill.name);
+				return next ? [next] : [];
+			});
 		}
+		this.#skills = [...skills];
+		this.#host.processSnapshots?.setSkills(this.#skills);
 	}
 
 	/** Runs `rediscover`, or joins the rediscovery already in flight, so concurrent misses share one pass. */
@@ -1087,8 +2044,8 @@ export class SessionTools {
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
 	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
 	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
-	 * The process snapshot follows only while it is this session's list, so another session's stays
-	 * published, and never for a session that does not publish its skills.
+	 * The new list goes to the session's process-snapshot hold, published only while that hold is the
+	 * newest, so another session's stays.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -1102,14 +2059,25 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = this.#publishesSkills && getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			this.#host.processSnapshots?.setSkills(this.#skills);
+			this.#noteSkillListMoved();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
+	}
+
+	/**
+	 * The skill registry moved without a head proposal. A prefix-bound model gets no skill notice: its prompt-change
+	 * message carries the list, so the next request renders it.
+	 */
+	#noteSkillListMoved(): void {
+		const model = this.#host.model();
+		if (!model || !isAppendOnlyModel(model)) return;
+		this.#headDrift = true;
+		this.#heldUnmeasured = true;
 	}
 
 	/** A fresh discovery of this session's skills, with the skills settings it ran under. */
@@ -1120,6 +2088,7 @@ export class SessionTools {
 			cwd: this.#host.sessionManager.getCwd(),
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
+			extensionDirectories: this.#extensionSkillDirectories,
 		});
 		return {
 			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
@@ -1192,11 +2161,32 @@ export class SessionTools {
 		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).evalToolNames;
 	}
 
-	/** Derives the candidate surface without publishing it. */
+	/**
+	 * Discovered agents the task description advertises (see {@link #promptSurface});
+	 * the candidate inside a rebuild frame. A rescan since rides {@link takeTaskAgentNotice}.
+	 */
+	get advertisedDiscoveredAgents(): readonly AgentDefinition[] | undefined {
+		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).discoveredAgents;
+	}
+
+	/**
+	 * Per-call models the task and eval descriptions approve (see {@link #promptSurface});
+	 * the candidate inside a rebuild frame. A change since rides {@link takePerCallModelNotice}.
+	 */
+	get advertisedPerCallModels(): PerCallModelAdvertisement | undefined {
+		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).perCallModels;
+	}
+
+	/**
+	 * Derives the candidate surface without publishing it. Discovered agents fall back to the committed list while no
+	 * scan is published under the current cwd and extension roots, so a scan a subagent publishes there later reaches
+	 * the model by {@link takeTaskAgentNotice} instead of the task description. The skill hint follows the skills a
+	 * render lists.
+	 */
 	#derivePromptSurface(): PromptSurface {
 		return {
 			hiddenSkillNames: this.#restoredPromptHiddenSkillNames ?? this.#hiddenSkillNames,
-			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
+			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#skills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
 			evalPreludes: this.#host.evalPreludes(),
 			sessionAgents: this.#host.sessionAgents(),
@@ -1212,7 +2202,20 @@ export class SessionTools {
 			mcpRoutes: this.#mountedMCPRouteSignature(),
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 			modelPrompt: this.#modelPromptKey(),
+			discoveredAgents:
+				publishedAgentDiscovery(this.#host.sessionManager.getCwd(), this.#host.effectiveExtensionRoots()) ??
+				this.#promptSurface?.discoveredAgents,
+			perCallModels: this.#perCallModelsAdvertised()
+				? getPerCallModelAdvertisement(this.#host.settings, this.#host.model(), this.#host.modelRegistry)
+				: undefined,
 		};
+	}
+
+	/** Whether one of the enabled task/eval descriptions lists per-call model approvals. */
+	#perCallModelsAdvertised(tools?: readonly string[]): boolean {
+		return (["task", "eval"] as const).some(
+			tool => (!tools || tools.includes(tool)) && perCallModelEnabled(this.#host.settings, tool),
+		);
 	}
 
 	#modelPromptKey(): string | undefined {
@@ -1972,10 +2975,12 @@ export class SessionTools {
 		);
 		const changed = signature !== this.#headSignature;
 		// `context.applyToolChangesImmediately` trades the cached prefix for tools that apply at once,
-		// where the provider cannot carry the change after the prefix for free.
+		// where the provider cannot carry the change after the prefix for free. A prefix-bound model would also
+		// lose its reasoning.
 		const model = this.#host.model();
 		const immediate =
-			cfgApplyToolChangesImmediately.get(this.#host.settings) === true && !(model && this.#carries(model));
+			cfgApplyToolChangesImmediately.get(this.#host.settings) === true &&
+			!(model && (isAppendOnlyModel(model) || this.#carries(model)));
 		const fold = (force || changed) && (this.#headFoldAllowed(force) || immediate);
 		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
 		const reusePrompt =
@@ -2010,7 +3015,11 @@ export class SessionTools {
 			currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index]);
 		if (replaced) this.#host.agent.setTools(tools);
 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
-		if (rendered) {
+		// The model changed during the render: its head is that other model's to fold ({@link reconcileHead}).
+		const outrun = rendered !== undefined && rendered.modelKey !== this.#modelKey();
+		if (outrun) {
+			this.#headDrift = true;
+		} else if (rendered) {
 			this.#commitHead(rendered, foldCause ?? "roster");
 		} else if (fold) {
 			// No prompt renderer, or a model switch that renders the same prompt: only the tool half moves.
@@ -2018,9 +3027,19 @@ export class SessionTools {
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
 		} else if (changed || replaced) {
+			const head = this.#currentHead();
 			if (changed) this.#headDrift = true;
+			// The roster notice tells a roster change. A change of the same tools' texts, and every change on a
+			// prefix-bound model, is told from a render of it.
+			if (
+				changed &&
+				((model && isAppendOnlyModel(model)) || (head && samePromptBlocks(head.activeToolNames, validToolNames)))
+			) {
+				this.#heldUnmeasured = true;
+			}
 			// A replaced tool may differ only in its schema, which the signature leaves out.
 			this.#commitHead(undefined, "tool-change", true);
+			if (head && this.#settingsMoved(head)) this.#startHeldClock(head);
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -2089,10 +3108,41 @@ export class SessionTools {
 		);
 	}
 
+	/** {@link wireModelKey} of the session's current model. */
+	#modelKey(): string | undefined {
+		const model = this.#host.model();
+		return model && wireModelKey(model);
+	}
+
+	/** The committed head of the model it was last reconciled for. */
+	#currentHead(): CommittedHead | undefined {
+		return this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+	}
+
+	/**
+	 * Whether a head of `model` some request sent, folded at `foldedAtSeq` in context epoch `epoch`, may be replaced:
+	 * the host decides from the transcript, the model's cache state and the forced-event sequence. A prefix-bound
+	 * model's reasoning is lost with its prefix, so its head stays for the whole context epoch, also with a cold cache.
+	 */
+	#foldAllowed(model: Model, foldedAtSeq: number, epoch: string | undefined): boolean {
+		if (isAppendOnlyModel(model)) return (epoch ?? "") !== this.#host.contextEpoch();
+		return this.#host.headFoldAllowed(wireModelKey(model), foldedAtSeq);
+	}
+
+	/** Whether the current head's held change has waited its longest ({@link WITHHELD_CHANGE_MAX_AGE_MS}). */
+	#heldChangeDue(head: CommittedHead): boolean {
+		const since = this.#headDrift ? this.#heldSince.get(head.modelKey) : undefined;
+		if (since === undefined) return false;
+		const now = Date.now();
+		// The clock was set back: the wait starts over rather than last as long as the clock moved.
+		if (since > now) this.#heldSince.set(head.modelKey, now);
+		return now - since >= WITHHELD_CHANGE_MAX_AGE_MS;
+	}
+
 	/**
 	 * Whether the current head may be replaced now. `force` folds regardless (explicit user
-	 * rebuilds and forced events); otherwise the host decides from the transcript, the model's
-	 * cache state and the forced-event sequence.
+	 * rebuilds and forced events); otherwise {@link #foldAllowed} decides, or the time a change
+	 * was held for.
 	 */
 	#headFoldAllowed(force: boolean): boolean {
 		if (force) return true;
@@ -2103,12 +3153,14 @@ export class SessionTools {
 		if (key !== this.#headModelKey) {
 			// A model change not yet reconciled (a model-dependent tool reconciling first): the incoming
 			// model's kept head decides, so a still-warm one is not overwritten.
-			if (head) return this.#host.headFoldAllowed(key, head.foldedAtSeq);
+			if (head) return this.#foldAllowed(model, head.foldedAtSeq, head.epoch);
 			const persisted = this.#host.persistedHead(model);
-			return !persisted || this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted));
+			return !persisted || this.#foldAllowed(model, this.#persistedFoldedAtSeq(persisted), persisted.epoch);
 		}
 		// A head no request has sent can be replaced for free.
-		return !head || !this.#headSent(head) || this.#host.headFoldAllowed(key, head.foldedAtSeq);
+		if (!head || !this.#headSent(head)) return true;
+		if (this.#foldAllowed(model, head.foldedAtSeq, head.epoch)) return true;
+		return !isAppendOnlyModel(model) && this.#heldChangeDue(head);
 	}
 
 	/** Whether a request sent `head`, or captured it and is about to. */
@@ -2130,10 +3182,11 @@ export class SessionTools {
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
+		const modelKey = this.#modelKey();
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
-		return { built, candidate, signature, activeToolNames };
+		return { modelKey, built, candidate, signature, activeToolNames };
 	}
 
 	/**
@@ -2182,19 +3235,23 @@ export class SessionTools {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
+			this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
 			this.#host.clearMemoryPromotionSnapshot();
+			if (built.advisorMemory) this.#host.setAdvisorMemoryPrompt?.(built.advisorMemory.prompt);
+			this.#rebaseTurnOverride();
 		}
 		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
 		if (rendered || !this.#rebuildSystemPrompt) {
 			this.#promptSkills = this.#skills;
 		}
-		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 		const wire = this.#host.agent.commitWireTools();
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
+		// Applied once the head is recorded: a prefix-bound model sends the head's bytes.
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 		if (!head) return;
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
@@ -2219,24 +3276,37 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			...headExtrasOf(head),
 		};
 	}
 
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 * wire. `restored` is a head the branch persisted earlier: its bytes, fold sequence, epoch and declared
+	 * schemas. A prefix-bound model's new head takes the turn's override as its bytes, and keeps the last
+	 * `reasoningBoundary` unless it is given one: replies from before it stay in the transcript.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		{ restored, reasoningBoundary }: { restored?: PersistedHead; reasoningBoundary?: ReasoningBoundary } = {},
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
+		const prefixBound = isAppendOnlyModel(model);
+		const systemPrompt =
+			restored?.systemPrompt ??
+			(prefixBound ? (this.#turnSystemPromptOverride ?? this.#baseSystemPrompt) : this.#baseSystemPrompt);
 		const head: CommittedHead = {
 			modelKey: wireModelKey(model),
-			systemPrompt: this.#baseSystemPrompt,
+			systemPrompt,
+			base: this.#baseSystemPrompt,
+			settingsRead: this.#promptSettingsRead,
+			epoch: prefixBound ? (restored ? restored.epoch : this.#host.contextEpoch()) : undefined,
+			reasoningBoundary: prefixBound
+				? (reasoningBoundary ?? restored?.reasoningBoundary ?? this.reasoningBoundary(model))
+				: undefined,
 			sources: this.#systemPromptSources,
 			wire,
 			surface: this.#promptSurface,
@@ -2249,13 +3319,15 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
-			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
+			foldedAtSeq: restored ? this.#persistedFoldedAtSeq(restored) : this.#host.forcedSeq(),
 			sent,
-			...headHashes(this.#baseSystemPrompt, wire),
+			...headHashes(systemPrompt, wire),
 		};
 		this.#heads.set(head.modelKey, head);
 		this.#headModelKey = head.modelKey;
 		this.#headDrift = false;
+		this.#forgetHeldRender();
+		if (!restored) this.#heldSince.delete(head.modelKey);
 		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
 		return head;
 	}
@@ -2265,16 +3337,32 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
-		this.#baseSystemPrompt = restored.systemPrompt;
-		this.#applyAgentSystemPrompt(restored.systemPrompt);
+		const base = restored.base ?? restored.systemPrompt;
+		this.#baseSystemPrompt = base;
+		this.#promptSettingsRead = new Map(
+			(restored.settings ?? []).flatMap(({ id, value }): [AnySetting, unknown][] => {
+				const setting = lookupSetting(id);
+				// A credential's earlier value was never stored, so nothing can tell whether it moved.
+				return setting && !setting.isCredential ? [[setting, value]] : [];
+			}),
+		);
 		this.#host.agent.setWireTools(restored.wire);
 		this.#recordCommittedHead(
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{ restored },
 		);
+		this.#applyAgentSystemPrompt(base);
 		this.#headDrift = true;
+		this.#heldUnmeasured = true;
+	}
+
+	/** Forgets what {@link #liveHeadDiffers} found: the head it compared with is no longer the current one. */
+	#forgetHeldRender(): void {
+		this.#heldRender = undefined;
+		this.#heldWireMoved = false;
+		this.#heldUnmeasured = false;
 	}
 
 	/**
@@ -2289,7 +3377,8 @@ export class SessionTools {
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
 	#restoreCommittedHead(head: CommittedHead): void {
-		this.#baseSystemPrompt = head.systemPrompt;
+		this.#baseSystemPrompt = head.base;
+		this.#promptSettingsRead = head.settingsRead;
 		this.#systemPromptSources = head.sources;
 		this.#promptSurface = head.surface;
 		this.#promptSkills = head.promptSkills;
@@ -2297,36 +3386,115 @@ export class SessionTools {
 		this.#basePromptToolCommandNames = head.toolCommandNames;
 		this.#basePromptRoutedToolCommandNames = head.routedToolCommandNames;
 		this.#headModelKey = head.modelKey;
-		this.#applyAgentSystemPrompt(head.systemPrompt);
+		this.#applyAgentSystemPrompt(head.base);
 		this.#host.agent.setWireTools(head.wire);
 		this.#headDrift = true;
+		this.#forgetHeldRender();
+		this.#heldUnmeasured = true;
 		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
 	}
 
 	/**
 	 * Folds held drift when that has become allowed: called before each model call, after a model
-	 * change and after a forced event. A no-op while the head is current or the change must stay held.
+	 * change and after a forced event. A no-op while the head is current; a change that must stay held
+	 * is rendered where that was not done yet, so the request's notices can tell it.
 	 */
 	reconcileHead(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			if (this.#host.isDisposed()) return;
-			const model = this.#host.model();
-			// Hosts without an explicit capture still fold the startup head against its own tools.
-			this.seedHeadSignature();
-			const switched = model !== undefined && wireModelKey(model) !== this.#headModelKey;
-			// Drift held on the head being left must be rendered, not reused, for the new model.
-			const reusable = switched && !this.#headDrift;
-			if (switched) this.#switchHead(model);
-			// A head no request has sent re-pins the live tool specs for free (the startup head is
-			// pinned before session wiring finishes).
-			const current = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-			if (!this.#headDrift && current && !this.#headSent(current)) {
-				this.#commitHead(undefined, "start");
-				return;
-			}
-			if (!this.#headDrift || !this.#headFoldAllowed(false)) return;
-			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
+			let key: string | undefined;
+			do {
+				key = this.#modelKey();
+				await this.#reconcileHead();
+				// A model switch during the render leaves the new model without a head of its own.
+			} while (!this.#host.isDisposed() && this.#modelKey() !== key);
 		});
+	}
+
+	async #reconcileHead(): Promise<void> {
+		if (this.#host.isDisposed()) return;
+		const model = this.#host.model();
+		// Hosts without an explicit capture still fold the startup head against its own tools.
+		this.seedHeadSignature();
+		const switched = model !== undefined && wireModelKey(model) !== this.#headModelKey;
+		// Drift held on the head being left must be rendered, not reused, for the new model.
+		const reusable = switched && !this.#headDrift;
+		if (switched) this.#switchHead(model);
+		// A head no request has sent re-pins the live tool specs for free (the startup head is
+		// pinned before session wiring finishes).
+		const current = this.#currentHead();
+		if (!this.#headDrift && current && !this.#headSent(current)) {
+			this.#commitHead(undefined, "start");
+			return;
+		}
+		// A prefix-bound model's head lives for one context epoch: the first request after a compaction
+		// or a reset folds it with or without a change, so that no later one in that epoch has to.
+		if (model && current && isAppendOnlyModel(model) && this.#foldAllowed(model, current.foldedAtSeq, current.epoch)) {
+			this.#headDrift = true;
+		}
+		if (!this.#headDrift) return;
+		if (this.#headFoldAllowed(false)) {
+			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
+			return;
+		}
+		if (!this.#heldUnmeasured) return;
+		try {
+			await this.#measureHeldChange();
+		} catch (error) {
+			// The request goes out with the head as it is; the next one renders again.
+			logger.warn("Held prompt change could not be rendered", { error: String(error) });
+		}
+	}
+
+	/** Renders the live state against the held head: whether a change is held at all, what it is, and since when. */
+	async #measureHeldChange(): Promise<void> {
+		this.#headDrift = await this.#liveHeadDiffers();
+		this.#heldUnmeasured = false;
+		const head = this.#currentHead();
+		if (!head) return;
+		const told = this.#headDrift ? this.#heldChangeTold(head) : true;
+		if (told === false) this.#startHeldClock(head);
+		else if (told) this.#heldSince.delete(head.modelKey);
+	}
+
+	/** The longest wait of `head`'s held change begins, unless it has already. A prefix-bound model's has no end. */
+	#startHeldClock(head: CommittedHead): void {
+		const model = this.#host.model();
+		if (!model || isAppendOnlyModel(model) || this.#heldSince.has(head.modelKey)) return;
+		this.#heldSince.set(head.modelKey, Date.now());
+	}
+
+	/** Whether a setting `head`'s render read has another value now, or a settings gate moved a tool it declares. */
+	#settingsMoved(head: CommittedHead): boolean {
+		const settings = this.#host.settings;
+		for (const [setting, value] of head.settingsRead) {
+			if (!settingValuesEqual(setting.get(settings), value)) return true;
+		}
+		if (this.#movedGates.size === 0) return false;
+		const enabled = new Set(this.getEnabledToolNames());
+		const declared = new Set([...head.activeToolNames, ...head.toolCommandNames]);
+		for (const name of this.#movedGates) if (declared.has(name) !== enabled.has(name)) return true;
+		return false;
+	}
+
+	/**
+	 * Whether the notices give the model the held change of `head` in full, as the last render has it. A settings
+	 * change never counts as told: its notice names it, but the tools and the prompt follow at the fold. Undefined
+	 * where the tool roster moved too, which its own notice tells: what else moved cannot be told apart from it.
+	 */
+	#heldChangeTold(head: CommittedHead): boolean | undefined {
+		if (this.#settingsMoved(head)) return false;
+		const render = this.#heldRender?.built;
+		const catalog = render ? new Set(render.toolCommandCatalogNames) : head.toolCommandNames;
+		if (
+			!samePromptBlocks(head.activeToolNames, this.getActiveToolNames()) ||
+			catalog.size !== head.toolCommandNames.size ||
+			!Array.from(catalog).every(name => head.toolCommandNames.has(name)) ||
+			head.surface.mcpRoutes !== this.#mountedMCPRouteSignature()
+		) {
+			return undefined;
+		}
+		if (this.#heldWireMoved) return false;
+		return !render || differsInSectionsAlone(head.base, render.systemPrompt);
 	}
 
 	/**
@@ -2358,11 +3526,12 @@ export class SessionTools {
 		if (head) this.#restoreCommittedHead(head);
 		this.#headModelKey = snapshot.headModelKey;
 		this.#headDrift = snapshot.drift;
+		this.#heldUnmeasured = snapshot.drift;
 	}
 
 	/** The current model's committed head, as persisted. */
 	get committedHead(): PersistedHead | undefined {
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		const head = this.#currentHead();
 		if (!head) return undefined;
 		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
 		return {
@@ -2372,6 +3541,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			...headExtrasOf(head),
 		};
 	}
 
@@ -2412,6 +3582,8 @@ export class SessionTools {
 	 */
 	restartHeads(restored: PersistedHead | undefined): void {
 		this.#heads.clear();
+		this.#heldSince.clear();
+		this.#forgetHeldRender();
 		this.#headDrift = true;
 		this.#restartSeq = this.#host.forcedSeq();
 		const model = this.#host.model();
@@ -2432,18 +3604,19 @@ export class SessionTools {
 		const key = wireModelKey(model);
 		const kept = this.#heads.get(key);
 		if (kept) {
-			if (!this.#host.headFoldAllowed(key, kept.foldedAtSeq)) {
+			if (!this.#foldAllowed(model, kept.foldedAtSeq, kept.epoch)) {
 				this.#restoreCommittedHead(kept);
 				return;
 			}
 		} else {
 			const persisted = this.#host.persistedHead(model);
-			if (persisted && !this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))) {
+			if (persisted && !this.#foldAllowed(model, this.#persistedFoldedAtSeq(persisted), persisted.epoch)) {
 				this.#adoptPersistedHead(persisted);
 				return;
 			}
 		}
 		this.#headModelKey = undefined;
+		this.#forgetHeldRender();
 		this.#headDrift = true;
 	}
 
@@ -2526,6 +3699,11 @@ export class SessionTools {
 			) {
 				for (const name of details.added) this.#announcedMounts.add(name);
 				for (const name of details.removed) this.#announcedMounts.delete(name);
+				continue;
+			}
+			for (const [change, name] of legacyMountNoticeLines(message)) {
+				if (change === "added") this.#announcedMounts.add(name);
+				else this.#announcedMounts.delete(name);
 			}
 		}
 	}
@@ -2538,7 +3716,7 @@ export class SessionTools {
 	 * difference.
 	 */
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		const head = this.#currentHead();
 		if (!head) return undefined;
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
 		// request's model call: it declares the live roster itself, so there is nothing to tell.
@@ -2594,20 +3772,320 @@ export class SessionTools {
 	}
 
 	/**
+	 * The notices a request's context lacks, given its custom messages `byType` and its enabled tool names, each built
+	 * from the messages of its own kind: what changed since the committed head in the eval preludes, the MCP server
+	 * instructions, the session's and discovered agents and the per-call models, and
+	 * - on a prefix-bound model, the whole current system prompt where the model holds an earlier one
+	 *   ({@link #promptChangeNotice}); `preview` is the prompt a staged input asks for, and the base it was built from;
+	 * - on every other model, the skills ({@link takeSkillNotice}), the settings a held change withholds
+	 *   ({@link takeSettingsNotice}) and each instruction section whose live text differs.
+	 * The prompt carries most of them before its message; a request whose context lost one since (a compaction between
+	 * tool calls), or that a change since leaves untold, gets it here.
+	 */
+	missingContextNotices(
+		byType: CustomMessagesByType = customMessagesByType(this.#host.agent.state.messages),
+		enabledToolNames: readonly string[] = this.getEnabledToolNames(),
+		preview?: { readonly systemPrompt: string[]; readonly baseSystemPrompt: string[] },
+	): CustomMessage[] {
+		const model = this.#host.model();
+		const prefixBound = model !== undefined && isAppendOnlyModel(model);
+		const notices: (CustomMessage | undefined)[] = [
+			prefixBound
+				? this.#promptChangeNotice(customMessagesOf(byType, SYSTEM_PROMPT_NOTICE_MESSAGE_TYPE), preview)
+				: undefined,
+			this.takeEvalPreludeNotice(customMessagesOf(byType, EVAL_PRELUDE_NOTICE_MESSAGE_TYPE)),
+			this.takeMcpInstructionsNotice(customMessagesOf(byType, MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE)),
+			this.takeSessionAgentNotice(customMessagesOf(byType, SESSION_AGENT_NOTICE_TYPE)),
+			this.takeTaskAgentNotice(customMessagesOf(byType, TASK_AGENT_NOTICE_MESSAGE_TYPE), enabledToolNames),
+			this.takePerCallModelNotice(customMessagesOf(byType, PER_CALL_MODEL_NOTICE_MESSAGE_TYPE), enabledToolNames),
+		];
+		if (!prefixBound) {
+			notices.push(
+				this.takeSkillNotice(customMessagesOf(byType, SKILL_NOTICE_MESSAGE_TYPE)),
+				this.takeSettingsNotice(customMessagesOf(byType, SETTINGS_NOTICE_MESSAGE_TYPE)),
+				...this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE)),
+			);
+		}
+		return notices.filter(notice => notice !== undefined);
+	}
+
+	/** `blocks` as the session store keeps them: a head read back from it holds this text. */
+	#stored(blocks: readonly string[]): readonly string[] {
+		const mask = this.#host.sessionManager.storeMask();
+		return mask ? blocks.map(block => mask.maskText(block)) : blocks;
+	}
+
+	/** Whether two prompts are the same but for what the session store masks. */
+	#samePrompt(left: readonly string[], right: readonly string[]): boolean {
+		return samePromptBlocks(left, right) || samePromptBlocks(this.#stored(left), this.#stored(right));
+	}
+
+	/** What a notice names `head` by: the hash of its prompt as stored, which a resumed process reads back. */
+	#headId(head: CommittedHead): string {
+		const known = this.#headIds.get(head);
+		if (known !== undefined) return known;
+		const id = systemPromptHash(this.#stored(head.systemPrompt));
+		this.#headIds.set(head, id);
+		return id;
+	}
+
+	/** Whether the next request's fold declares the live state itself, so a notice of it would have nothing to tell. */
+	#foldPending(): boolean {
+		return this.#headDrift && this.#headFoldAllowed(false);
+	}
+
+	/**
+	 * The message giving a prefix-bound model the whole current system prompt, where the one it was last given is
+	 * another: the newest such message after its head, else the head's own. The head's bytes stay, so the reasoning
+	 * after them does. The current prompt is the turn's, or `preview`'s, on the live build of the base where that
+	 * differs from the committed one.
+	 */
+	#promptChangeNotice(
+		told: readonly CustomMessage[],
+		preview: { readonly systemPrompt: string[]; readonly baseSystemPrompt: string[] } | undefined,
+	): CustomMessage<PromptChangeDetails> | undefined {
+		const head = this.#currentHead();
+		if (!head || head.modelKey !== this.#modelKey() || !this.#headSent(head) || this.#foldPending()) return undefined;
+		const turnPrompt = preview?.systemPrompt ?? this.#turnPrompt;
+		const base = preview?.baseSystemPrompt ?? this.baseOfSystemPrompt(turnPrompt);
+		const live = this.#heldRender?.built.systemPrompt;
+		const current = (live && replaceBlockRun(turnPrompt, base, live)) ?? turnPrompt;
+		const id = this.#headId(head);
+		const epoch = head.epoch ?? "";
+		let known = id;
+		for (const message of told) {
+			const details = promptChangeDetails(message);
+			if (details?.modelKey === head.modelKey && details.head === id && details.epoch === epoch) {
+				known = details.promptHash;
+			}
+		}
+		const promptHash = systemPromptHash(this.#stored(current));
+		if (promptHash === known) return undefined;
+		return {
+			role: "custom",
+			customType: SYSTEM_PROMPT_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(systemPromptChangePrompt, { text: current.join("\n\n") }),
+			details: { modelKey: head.modelKey, head: id, epoch, promptHash },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * What the live build differs in from `head`'s base in its instruction sections ({@link changedSections}), by
+	 * section, but for the skills and the MCP server instructions, which have notices of their own, and for what
+	 * differs only in what the session store masks.
+	 */
+	#heldSectionChanges(head: CommittedHead): ReadonlyMap<string, PromptSectionChange> {
+		const render = this.#heldRender;
+		if (!render) return new Map();
+		const read = this.#heldSections;
+		if (read?.base === head.base && read.render === render) return read.changes;
+		const live = render.built.systemPrompt;
+		const byKey = (changes: PromptSectionChange[]) =>
+			new Map(changes.map(change => [promptSectionKey(change), change] as const));
+		const changes = byKey(changedSections(head.base, live));
+		const base = this.#stored(head.base);
+		const stored = base === head.base ? changes : byKey(changedSections(base, this.#stored(live)));
+		for (const [key, change] of changes) {
+			const told =
+				change.kind === "skills" ||
+				(change.kind === "heading" && change.name.split(HEADING_PATH_SEPARATOR).includes(MCP_INSTRUCTIONS_HEADING));
+			if (told || !stored.has(key)) changes.delete(key);
+		}
+		this.#heldSections = { base: head.base, render, changes };
+		return changes;
+	}
+
+	/**
+	 * The instruction-section notices a request lacks, given those its context holds (`told`). For each section (a
+	 * section of the appended text, a context file, a rules block), the model was last told its text in the committed
+	 * head, overlaid by the newest notice of that section in the context that puts that head right. Where that differs
+	 * from the section's live text, one notice gives the live text (`changed`, `added`, `removed`), or tells the section
+	 * `reverted` where the live text is the head's own again; where it is the same, none.
+	 */
+	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
+		const head = this.#currentHead();
+		if (!head || (!this.#heldRender && told.length === 0) || this.#foldPending()) return [];
+		const id = this.#headId(head);
+		const changes = this.#heldSectionChanges(head);
+		const given = toldSections(told, id);
+		const notices: CustomMessage<InstructionSectionNoticeDetails>[] = [];
+		for (const [key, change] of changes) {
+			const newest = given.get(key);
+			if (newest && tellsSectionAsDue(newest, change)) continue;
+			notices.push(instructionSectionNotice(id, change, change.change, change.text));
+		}
+		for (const [key, newest] of given) {
+			if (changes.has(key) || tellsSectionAsDue(newest, undefined)) continue;
+			notices.push(instructionSectionNotice(id, newest, "reverted", undefined));
+		}
+		return notices;
+	}
+
+	/**
+	 * The instruction-section notices a side request (`/btw`, handoff, remote compaction) lacks, given the messages in
+	 * its snapshot: the same live texts {@link #instructionSectionNotices} tells the main loop. Empty on prefix-bound
+	 * models, which are told of a change by the whole prompt ({@link #promptChangeNotice}).
+	 */
+	missingInstructionSectionNotices(messages: readonly AgentMessage[]): CustomMessage[] {
+		const model = this.#host.model();
+		if (model && isAppendOnlyModel(model)) return [];
+		return this.#instructionSectionNotices(
+			messages.filter(
+				message => message.role === "custom" && message.customType === INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE,
+			),
+		);
+	}
+
+	/**
+	 * Plain-text instruction-section notices a compaction request lacks, given the messages it summarizes: rendered
+	 * from {@link missingInstructionSectionNotices} for requests that carry extra instructions outside the message
+	 * prefix (Anthropic on-demand compaction, which must keep the summarized prefix byte-identical to what live
+	 * requests sent).
+	 */
+	missingInstructionSectionNoticeTexts(messages: readonly AgentMessage[]): string[] {
+		return this.missingInstructionSectionNotices(messages)
+			.map(notice => (typeof notice.content === "string" ? notice.content : ""))
+			.filter(text => text.length > 0);
+	}
+
+	/**
+	 * `messages`, a request's context, without the notices that put right another head than the one it sends: of a
+	 * head a fold replaced since, or of another model or context epoch. The request's head carries the current texts,
+	 * and the fold wrote the whole prompt anyway, so leaving them out costs no cache write. The transcript keeps them;
+	 * `messages` itself is not changed, and is returned as it is when it holds no such notice.
+	 */
+	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
+		const head = this.#currentHead();
+		const released = (message: AgentMessage): boolean => {
+			if (message.role !== "custom") return false;
+			switch (message.customType) {
+				case INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE:
+					return !head || instructionSectionNoticeDetails(message)?.head !== this.#headId(head);
+				case SETTINGS_NOTICE_MESSAGE_TYPE:
+					return !head || settingsNoticeDetails(message)?.head !== this.#headId(head);
+				case SYSTEM_PROMPT_NOTICE_MESSAGE_TYPE: {
+					const details = promptChangeDetails(message);
+					return (
+						!head ||
+						details?.modelKey !== head.modelKey ||
+						details.epoch !== (head.epoch ?? "") ||
+						details.head !== this.#headId(head)
+					);
+				}
+				default:
+					return false;
+			}
+		};
+		return messages.some(released) ? messages.filter(message => !released(message)) : messages;
+	}
+
+	/**
+	 * The hidden notice of the settings the committed head was rendered with that have another value now: each with
+	 * the value the model was told of it (a credential's values withheld), and when the head follows at the latest.
+	 * Gives only what changed since the last such notice of that head in `messages`, also once a setting is set back
+	 * and nothing is held any more. The tools the change takes away or brings are the roster notice's
+	 * ({@link takePendingToolRosterNotice}). None on a prefix-bound model, which gets the whole prompt instead.
+	 */
+	takeSettingsNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+	): CustomMessage<SettingsNoticeDetails> | undefined {
+		const model = this.#host.model();
+		const head = this.#currentHead();
+		if (!model || isAppendOnlyModel(model) || !head || head.settingsRead.size === 0 || this.#foldPending()) {
+			return undefined;
+		}
+		const id = this.#headId(head);
+		const named = new Set<string>();
+		const told = new Map<string, unknown>();
+		for (const message of messages) {
+			if (message.role !== "custom" || message.customType !== SETTINGS_NOTICE_MESSAGE_TYPE) continue;
+			const details = settingsNoticeDetails(message);
+			if (details?.head !== id) continue;
+			for (const setting of details.settings) named.add(setting);
+			for (const { id: setting, value } of details.values) told.set(setting, value);
+		}
+		const changes: SettingChangeView[] = [];
+		const values: HeldSettingRecord[] = [];
+		for (const [setting, built] of head.settingsRead) {
+			const isNamed = named.has(setting.id);
+			// Nothing held: the head renders the same under the value now, so only a notice can be wrong about it.
+			if (!isNamed && !this.#headDrift) continue;
+			// No notice records a credential's value, so a second change of one cannot be seen.
+			if (isNamed && setting.isCredential) continue;
+			const value = setting.get(this.#host.settings);
+			const known = told.has(setting.id) ? told.get(setting.id) : built;
+			if (settingValuesEqual(value, known)) continue;
+			changes.push(settingChangeView(setting, known, value));
+			if (!setting.isCredential) values.push(heldSettingRecord(setting, value));
+		}
+		if (changes.length === 0) return undefined;
+		return {
+			role: "custom",
+			customType: SETTINGS_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(settingsNoticePrompt, {
+				changes,
+				released: !this.#headDrift,
+				rebuildBy: this.#rebuildBy(head),
+			}),
+			details: { head: id, settings: changes.map(change => change.id), values },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/** When `head`'s held change folds at the latest; undefined while it has no such time. */
+	#rebuildBy(head: CommittedHead): string | undefined {
+		const since = this.#heldSince.get(head.modelKey);
+		return since === undefined ? undefined : new Date(since + WITHHELD_CHANGE_MAX_AGE_MS).toISOString();
+	}
+
+	/**
+	 * Why a call to `name` is refused: a settings change took the tool away, and the committed head still lists it. It
+	 * names each setting its gate read that has another value now, from the value before the change; with more than one,
+	 * each moved a gate the tool needs, so it says the tool is disabled by one of them. Undefined for every other tool.
+	 */
+	heldToolRefusal(name: string): string | undefined {
+		const bareName = resolveToolWireName(this.#toolRegistry, name)?.name ?? name;
+		const gates = this.#gatedOff.get(bareName);
+		const head = this.#currentHead();
+		if (!gates || !head || this.getEnabledToolNames().includes(bareName)) return undefined;
+		const inToolList =
+			head.activeToolNames.includes(bareName) || head.wire?.tools.some(tool => tool.name === bareName) === true;
+		if (!inToolList && !head.toolCommandNames.has(bareName)) return undefined;
+		const changes: SettingChangeView[] = [];
+		for (const [setting, previous] of gates) {
+			const value = setting.get(this.#host.settings);
+			if (!settingValuesEqual(value, previous)) changes.push(settingChangeView(setting, previous, value));
+		}
+		return prompt.render(heldToolRefusalPrompt, {
+			tool: bareName,
+			changes,
+			inToolList,
+			rebuildBy: this.#rebuildBy(head),
+		});
+	}
+
+	/**
 	 * Builds the hidden notice reconciling the eval preludes the model knows with
 	 * the live set. Delivered with the next user prompt instead of rebuilding the
 	 * system prompt, so toggling `/computer` mid-session keeps the provider
 	 * cache prefix intact.
 	 *
 	 * Known preludes are the committed base snapshot, then every prelude notice
-	 * still in context, applied in order. Deriving this from the transcript
+	 * still in context (`messages`, the agent's own unless given), applied in order. Deriving this from the transcript
 	 * rather than tracked state stays truthful across base rebuilds (which absorb
 	 * the live set), compaction (which drops old notices), and resume.
 	 */
-	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
+	takeEvalPreludeNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+	): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
 		const known = new Map(this.#promptSurface.evalPreludes.map(definition => [definition.name, base]));
-		for (const message of this.#host.agent.state.messages) {
+		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
 			if (!isRecord(details) || !Array.isArray(details.added) || !Array.isArray(details.removed)) continue;
@@ -2660,9 +4138,11 @@ export class SessionTools {
 	 * then every such notice still in context, applied in order, as in
 	 * {@link takeEvalPreludeNotice}.
 	 */
-	takeMcpInstructionsNotice(): CustomMessage<McpInstructionsNoticeDetails> | undefined {
+	takeMcpInstructionsNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+	): CustomMessage<McpInstructionsNoticeDetails> | undefined {
 		const known = new Map(this.#promptSurface.mcpInstructions);
-		for (const message of this.#host.agent.state.messages) {
+		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
 			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
@@ -2796,38 +4276,139 @@ export class SessionTools {
 	 * mid-session keeps the provider cache prefix intact.
 	 *
 	 * Known agents are the committed base snapshot, then every agent notice still
-	 * in context, then every notice in `ahead` (messages queued to reach the model
-	 * before this one), applied in order — mirroring {@link takeEvalPreludeNotice}.
-	 * `only` limits the notice to announcing those agents, leaving every other
-	 * change to the message that carries it.
+	 * in context, applied in order ({@link #agentRosterNotice}) — mirroring {@link takeEvalPreludeNotice}.
 	 */
 	takeSessionAgentNotice(
-		ahead: Iterable<AgentMessage> = [],
+		messages: Iterable<AgentMessage> = this.#host.agent.state.messages,
 		only?: ReadonlySet<string>,
-	): CustomMessage<SessionAgentNoticeDetails> | undefined {
-		const known = new Set(this.#promptSurface.sessionAgents.map(agent => agent.name));
-		for (const messages of [this.#host.agent.state.messages, ahead]) {
-			for (const message of messages) {
-				if (message.role !== "custom" || message.customType !== SESSION_AGENT_NOTICE_TYPE) continue;
-				const details = message.details;
-				if (!isRecord(details) || !Array.isArray(details.added) || !Array.isArray(details.removed)) continue;
-				for (const name of details.added) if (typeof name === "string") known.add(name);
-				for (const name of details.removed) if (typeof name === "string") known.delete(name);
+	): CustomMessage<AgentNoticeDetails> | undefined {
+		// Queued-mention callers pass messages queued ahead of their prompt plus an `only` filter;
+		// context-derived callers pass the context slice alone with no `only` filter.
+		const history = only ? [...this.#host.agent.state.messages, ...messages] : messages;
+		return this.#agentRosterNotice(
+			SESSION_AGENT_NOTICE_TYPE,
+			sessionAgentNoticePrompt,
+			this.#promptSurface.sessionAgents,
+			this.#host.sessionAgents(),
+			history,
+			only,
+		);
+	}
+
+	/** A withdrawable input carries only the new aliases it can authorize. */
+	previewSessionAgentNotice(agents: readonly AgentDefinition[]): CustomMessage<AgentNoticeDetails> | undefined {
+		if (agents.length === 0) return undefined;
+		return this.#agentRosterNotice(SESSION_AGENT_NOTICE_TYPE, sessionAgentNoticePrompt, [], agents, []);
+	}
+
+	/**
+	 * Builds the hidden notice reconciling the discovered agents the task
+	 * description advertises with the latest discovery scan. Delivered with the
+	 * next user prompt instead of rewriting the task description, so a rescan
+	 * mid-session (an agent file added through the agents hub, a plugin reload)
+	 * keeps the provider cache prefix intact. Spawning reads its own fresh scan,
+	 * so a new agent works before and after the notice. Only the task
+	 * description lists them, so a session without the task tool gets none.
+	 *
+	 * Known agents are the committed base snapshot, then every such notice still
+	 * in context, applied in order ({@link #agentRosterNotice}).
+	 */
+	takeTaskAgentNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+		enabledToolNames: readonly string[] = this.getEnabledToolNames(),
+	): CustomMessage<AgentNoticeDetails> | undefined {
+		if (!enabledToolNames.includes("task") || this.#foldPending()) return undefined;
+		const committed = this.#promptSurface.discoveredAgents;
+		const live = publishedAgentDiscovery(this.#host.sessionManager.getCwd(), this.#host.effectiveExtensionRoots());
+		// Without a committed scan the description lists the latest one itself.
+		if (!committed || !live) return undefined;
+		return this.#agentRosterNotice(TASK_AGENT_NOTICE_MESSAGE_TYPE, taskAgentNoticePrompt, committed, live, messages);
+	}
+
+	/**
+	 * The hidden `customType` notice of what `live` changes in the agents the model knows: `committed`, then what
+	 * every `customType` notice in `messages` listed and withdrew, in order. Both sides keep only the agents the
+	 * session may spawn now ({@link spawnableAgents}), as the task description lists them, so an agent the settings
+	 * disable is never announced. An agent whose description
+	 * changed is listed again with the new one, since the model picks agents by it. `template` renders the notice.
+	 */
+	#agentRosterNotice(
+		customType: string,
+		template: string,
+		committed: readonly AgentDefinition[],
+		live: readonly AgentDefinition[],
+		messages: Iterable<AgentMessage>,
+		only?: ReadonlySet<string>,
+	): CustomMessage<AgentNoticeDetails> | undefined {
+		const disabledAgents = cfgTaskDisabledAgents.get(this.#host.settings);
+		const policy = resolveSpawnPolicy(this.#host.sessionSpawns());
+		// Each agent the model knows, with the description it was given: undefined when an older notice listed it.
+		const known = new Map<string, string | undefined>(
+			spawnableAgents(committed, disabledAgents, policy).map(agent => [agent.name, agent.description]),
+		);
+		for (const message of messages) {
+			if (message.role !== "custom" || message.customType !== customType) continue;
+			const details = message.details;
+			if (!isRecord(details) || !Array.isArray(details.added) || !Array.isArray(details.removed)) continue;
+			const descriptions: Record<string, unknown> = isRecord(details.descriptions) ? details.descriptions : {};
+			for (const name of details.added) {
+				if (typeof name !== "string") continue;
+				const description = descriptions[name];
+				known.set(name, typeof description === "string" ? description : known.get(name));
 			}
+			for (const name of details.removed) if (typeof name === "string") known.delete(name);
 		}
-		const live = this.#host.sessionAgents();
-		const liveNames = new Set(live.map(agent => agent.name));
-		const added = live.filter(agent => !known.has(agent.name) && (!only || only.has(agent.name)));
-		const removed = only ? [] : [...known].filter(name => !liveNames.has(name));
-		if (added.length === 0 && removed.length === 0) return undefined;
+		const delta = listingDelta(known, spawnableAgents(live, disabledAgents, policy));
+		const added = only ? delta.added.filter(agent => only.has(agent.name)) : delta.added;
+		const updated = only ? delta.updated.filter(agent => only.has(agent.name)) : delta.updated;
+		const removed = only ? [] : delta.removed;
+		if (added.length === 0 && updated.length === 0 && removed.length === 0) return undefined;
+		const entry = (agent: AgentDefinition) => ({ name: agent.name, description: agent.description });
+		const announced = [...added, ...updated];
 		return {
 			role: "custom",
-			customType: SESSION_AGENT_NOTICE_TYPE,
-			content: prompt.render(sessionAgentNoticePrompt, {
-				added: added.map(agent => ({ name: agent.name, description: agent.description })),
+			customType,
+			content: prompt.render(template, { added: added.map(entry), updated: updated.map(entry), removed }),
+			details: {
+				added: announced.map(agent => agent.name),
 				removed,
-			}),
-			details: { added: added.map(agent => agent.name), removed },
+				descriptions: Object.fromEntries(announced.map(agent => [agent.name, agent.description])),
+			},
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Builds the hidden notice restating the per-call models the task and eval
+	 * descriptions approve, when the live approvals differ from the ones the
+	 * model last read: the committed base snapshot, or the newest such notice
+	 * still in context. Delivered with the next user prompt instead of rewriting
+	 * the descriptions, so an operator's role or allowlist edit mid-session keeps
+	 * the provider cache prefix intact. The list is restated whole because roles,
+	 * allowlist and the own-model clause change together; a notice that a later
+	 * rebuild outdated costs at most one restatement of what the descriptions list.
+	 * A session with no task or eval tool that lists them gets none.
+	 */
+	takePerCallModelNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+		enabledToolNames: readonly string[] = this.getEnabledToolNames(),
+	): CustomMessage<PerCallModelAdvertisement> | undefined {
+		let known = this.#promptSurface.perCallModels;
+		// Without a committed snapshot the descriptions list the live approvals themselves.
+		if (!known || !this.#perCallModelsAdvertised(enabledToolNames) || this.#foldPending()) return undefined;
+		for (const message of messages) {
+			if (message.role !== "custom" || message.customType !== PER_CALL_MODEL_NOTICE_MESSAGE_TYPE) continue;
+			if (isPerCallModelAdvertisement(message.details)) known = message.details;
+		}
+		const live = getPerCallModelAdvertisement(this.#host.settings, this.#host.model(), this.#host.modelRegistry);
+		if (Bun.deepEquals(live, known)) return undefined;
+		return {
+			role: "custom",
+			customType: PER_CALL_MODEL_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(perCallModelNoticePrompt, { ...live }),
+			details: live,
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -2838,9 +4419,14 @@ export class SessionTools {
 	 * Builds the hidden notice of skills the live registry has gained, changed or lost since the system
 	 * prompt and the notices still in context listed them. A changed description is announced again
 	 * because the model routes on it. Gated like the prompt's skill list: `skillful` on and an enabled
-	 * tool, top-level or mounted as a command, that reads `skill://`.
+	 * tool, top-level or mounted as a command, that reads `skill://`. None on a prefix-bound model, whose
+	 * prompt-change message carries the list.
 	 */
-	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
+	takeSkillNotice(
+		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
+	): CustomMessage<SkillNoticeDetails> | undefined {
+		const model = this.#host.model();
+		if (model && isAppendOnlyModel(model)) return undefined;
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
 		const promptHidden = this.#promptSurface.hiddenSkillNames;
@@ -2849,7 +4435,7 @@ export class SessionTools {
 				.filter(skill => isSkillListed(skill, promptHidden))
 				.map(skill => [skill.name, skill.description]),
 		);
-		for (const message of this.#host.agent.state.messages) {
+		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
 			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
@@ -3043,23 +4629,242 @@ export class SessionTools {
 		};
 	}
 
+	/** Applies discovery with the cached extension directories and explicit `--skill` entries. */
+	async #applyDiscoveredSkills(): Promise<void> {
+		const { discovered, skillsSettings } = await this.#discoverSkills();
+		// Equal rediscoveries must keep the list whose frozen copy spawned and parked subagents share.
+		const skills = discovered.skills;
+		if (
+			skills.length !== this.#skills.length ||
+			!skills.every((skill, index) => Bun.deepEquals(skill, this.#skills[index], true))
+		) {
+			this.#skills = skills;
+		}
+		this.#skillWarnings = discovered.warnings;
+		this.#skillsSettings = skillsSettings;
+
+		this.#host.processSnapshots?.setSkills(this.#skills);
+	}
+
+	/**
+	 * Merges extension directories into a fixed inherited snapshot. User-configured
+	 * entries keep precedence; the child's contributions can replace provider and
+	 * parent-extension entries. Honors the same disablement gates as a full rescan
+	 * ({@link SessionTools.#applyDiscoveredSkills} → `loadSkills`): the
+	 * master `skills.enabled` flag and `disabledExtensions` entries of the
+	 * form `skill:<name>`, so a skill the user disabled cannot re-enter
+	 * through this merge. Returns whether any skill was actually added.
+	 */
+	async #mergeDiscoveredSkillDirectories(extensionDirectories: string[]): Promise<boolean> {
+		const skillsSettings = this.#skillsSettings ?? cfgSkills.get(this.#host.settings);
+		if (skillsSettings.enabled === false) return false;
+		const ignoredSkills = skillsSettings.ignoredSkills ?? [];
+		const includeSkills = skillsSettings.includeSkills ?? [];
+		const disabledSkillNames = new Set(
+			cfgDisabledExtensions
+				.get(this.#host.settings)
+				.filter(id => id.startsWith("skill:"))
+				.map(id => id.slice(6)),
+		);
+		const matchesIncludePatterns = (name: string): boolean =>
+			includeSkills.length === 0 || includeSkills.some(pattern => new Bun.Glob(pattern).match(name));
+		const matchesIgnorePatterns = (name: string): boolean =>
+			ignoredSkills.some(pattern => new Bun.Glob(pattern).match(name));
+
+		// Rebuild from the pristine inherited snapshot every time rather than
+		// merging into the live array: a directory that stops contributing (or
+		// a deleted SKILL.md) must drop back out on `/reload-plugins`, exactly
+		// as a reloadable session rebuilds from the current discovery result.
+		// Captured lazily on the first merge — `#skills` is still the pristine
+		// inherited snapshot then, whether that happens at startup or on the
+		// first contributing reload.
+		this.#inheritedSkillsBase ??= [...this.#skills];
+		const base = this.#inheritedSkillsBase;
+		const indexByName = new Map<string, number>();
+		for (const [index, skill] of base.entries()) indexByName.set(skill.name, index);
+		const rebuilt = [...base];
+		// First contribution wins among discovered directories (mirrors
+		// `loadSkills`'s first-configured-source policy) — for replacements of
+		// inherited entries exactly as for newly added names.
+		const claimed = new Set<string>();
+		// Two discovered directories that are symlinks to the same underlying
+		// `SKILL.md`, lacking `name` frontmatter, derive different names from
+		// their own directory basenames — `claimed` (by name) would not catch
+		// that. Dedup by the resolved real file path too. An inherited entry's
+		// real path only blocks a discovered alias under a DIFFERENT name; the
+		// same name at the same path is that skill's fresh parse and replaces the
+		// inherited copy below, so reloaded metadata is not left stale
+		// (PR #9379 review).
+		const inheritedNameByRealPath = new Map<string, string>();
+		for (const skill of base) {
+			const real = await realpathIfExists(skill.filePath);
+			if (real !== null) inheritedNameByRealPath.set(real, skill.name);
+		}
+		const claimedRealPaths = new Set<string>();
+		const added: Skill[] = [];
+		for (const dir of extensionDirectories) {
+			const { skills } = await loadSkillsFromDir({ dir: expandTilde(dir), source: "extension:user" });
+			for (const skill of skills) {
+				if (disabledSkillNames.has(skill.name)) continue;
+				if (matchesIgnorePatterns(skill.name)) continue;
+				if (!matchesIncludePatterns(skill.name)) continue;
+				if (claimed.has(skill.name)) continue;
+				const realFilePath = await realpathIfExists(skill.filePath);
+				if (realFilePath !== null) {
+					if (claimedRealPaths.has(realFilePath)) continue;
+					const inheritedName = inheritedNameByRealPath.get(realFilePath);
+					if (inheritedName !== undefined && inheritedName !== skill.name) continue;
+					claimedRealPaths.add(realFilePath);
+				}
+				const existingIndex = indexByName.get(skill.name);
+				if (existingIndex !== undefined) {
+					// Mirror a full child `loadSkills` pass (extensibility/skills.ts):
+					// an inherited `custom:` entry stays (first configured source
+					// wins), but an inherited `extension:` entry came from the
+					// *parent's* discovery pass — the child's own rescan would only
+					// ever see the child's extension directories, so the child's
+					// contribution replaces it. Default provider entries are
+					// replaced as before.
+					if (base[existingIndex].source.startsWith("custom:")) continue;
+					rebuilt[existingIndex] = skill;
+					claimed.add(skill.name);
+					continue;
+				}
+				claimed.add(skill.name);
+				added.push(skill);
+			}
+		}
+		// Match `loadSkills`'s deterministic ordering (extensibility/skills.ts):
+		// an appended directory can sort before an inherited entry (e.g. `alpha`
+		// appended after inherited `zeta`), so re-sort the merged array rather
+		// than leaving the inherited snapshot's order followed by append order.
+		const next = [...rebuilt, ...added].sort((a, b) => compareSkillOrder(a.name, a.filePath, b.name, b.filePath));
+		// `Skill` carries no body content (loaded on demand via filePath), so
+		// identity + description + the frontmatter flags that change the
+		// rendered/reachable surface (`hide`, folded from `disable-model-invocation`
+		// too — extensibility/skills.ts) are the observable prompt surface to
+		// compare. A frontmatter-only edit (PR #9379 review) must still count as
+		// a change even when name/filePath/description are untouched.
+		const unchanged =
+			next.length === this.#skills.length &&
+			next.every(
+				(skill, index) =>
+					skill.name === this.#skills[index].name &&
+					skill.filePath === this.#skills[index].filePath &&
+					skill.description === this.#skills[index].description &&
+					(skill.hide ?? false) === (this.#skills[index].hide ?? false),
+			);
+		if (unchanged) return false;
+		this.#skills = next;
+		return true;
+	}
+
 	/**
 	 * Rediscovers reloadable skills and proposes the new list for the head: the registry follows at
 	 * once, the system prompt's skill list at the next allowed fold, and {@link takeSkillNotice}
 	 * tells the model meanwhile.
+	 *
+	 * With `rediscover`, `resources_discover` (reason `"reload"`) always fires when a runner exists,
+	 * even for a fixed skill snapshot, so non-skill side effects still run on reload; only the skill
+	 * rescan is skipped for those sessions. A plain rescan (`manage_skill`, `/skills install`/`update`)
+	 * reuses the directories the last discovery round returned instead of re-running every extension's
+	 * reload handler (PR #9379 review).
 	 */
-	refreshSkills(): Promise<void> {
+	refreshSkills(options?: RefreshSkillsOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			await this.#rediscoverSkills();
-			await this.proposeHeadRefresh();
-			this.#host.notifyCommandMetadataChanged();
+			const runner = this.#host.extensionRunner();
+			if (!options?.rediscover || !runner) {
+				await this.#rediscoverSkills();
+				await this.proposeHeadRefresh();
+				this.#host.notifyCommandMetadataChanged();
+				return;
+			}
+			resetCapabilities();
+			// A `resources_discover` handler can call sendMessage/sendUserMessage (e.g.
+			// to announce a directory it just found); a triggered turn would read the
+			// pre-reload skill snapshot (PR #9379 review). The runner holds those sends
+			// until the rediscovered skills and prompt are applied, then starts them.
+			// The reload does not wait for that turn: it runs like any other turn, and
+			// the command that asked for the reload returns once the reload is applied.
+			await runner.sends.withHeld(async () => {
+				const discoveredResources = await runner.emitResourcesDiscover(
+					this.#host.sessionManager.getCwd(),
+					"reload",
+				);
+				const extensionDirectories = discoveredResources.skillPaths.map(entry => entry.path);
+				this.#extensionSkillDirectories = extensionDirectories;
+				if (this.#skillsReloadable) {
+					await this.#applyDiscoveredSkills();
+				} else if (this.#mergeDiscoveredSkillPaths) {
+					// A subagent's inherited snapshot is fixed for perf, not frozen:
+					// mirror `discoverStartupSkillPaths` so `/reload-plugins` in a task,
+					// eval, or vibe child still folds new or changed extension skill
+					// directories into the snapshot instead of silently discarding them.
+					// An EMPTY result reconciles too — previously contributed skills
+					// whose directory is no longer returned must drop back out.
+					await this.#mergeDiscoveredSkillDirectories(extensionDirectories);
+				}
+				await this.proposeHeadRefresh();
+				this.#host.notifyCommandMetadataChanged();
+			});
 		});
+	}
+
+	/**
+	 * One-time post-`session_start` `resources_discover` emission (reason
+	 * `"startup"`), called by every mode's extension-lifecycle init
+	 * (`initializeExtensions`, ACP, interactive, task/eval/vibe subagents)
+	 * right after `session_start` fires — matching the event's public
+	 * contract (fires after `session_start`, when runtime actions and the
+	 * error listener are wired). The event always fires when a runner
+	 * exists, so non-skill side effects always run. What happens to
+	 * discovered `skillPaths` then depends on why the snapshot is fixed:
+	 * - Reloadable (no fixed snapshot): full rescan via
+	 *   {@link SessionTools.#applyDiscoveredSkills}.
+	 * - Fixed because a subagent inherited its parent's snapshot for perf
+	 *   (`mergeDiscoveredSkillPaths`): merge the newly discovered
+	 *   directories into the inherited snapshot — the subagent's own
+	 *   extensions (possibly seeing a different `cwd`, e.g. a worktree)
+	 *   must still be able to contribute skills.
+	 * - Fixed because an SDK caller explicitly supplied `options.skills` to
+	 *   opt out of discovery: stays untouched, matching that caller's
+	 *   request.
+	 * Otherwise this stays a cheap no-op (no capability reset, no rescan, no
+	 * prompt rebuild) unless a handler actually contributed a directory.
+	 */
+	async discoverStartupSkillPaths(extensions?: readonly Extension[]): Promise<void> {
+		const runner = this.#host.extensionRunner();
+		if (!runner) return;
+		// Deferred sources loaded before startup join its full pass instead.
+		if (extensions && (extensions.length === 0 || this.#extensionSkillDirectories === undefined)) return;
+		const discoveredResources = await runner.emitResourcesDiscover(
+			this.#host.sessionManager.getCwd(),
+			"startup",
+			extensions,
+		);
+		const discoveredDirectories = discoveredResources.skillPaths.map(entry => entry.path);
+		const extensionDirectories = extensions
+			? [...(this.#extensionSkillDirectories ?? []), ...discoveredDirectories]
+			: discoveredDirectories;
+		this.#extensionSkillDirectories = extensionDirectories;
+		if (extensionDirectories.length === 0) return;
+		if (this.#skillsReloadable) {
+			resetCapabilities();
+			await this.#applyDiscoveredSkills();
+		} else {
+			if (!this.#mergeDiscoveredSkillPaths) return;
+			if (!(await this.#mergeDiscoveredSkillDirectories(extensionDirectories))) return;
+		}
+		await this.proposeHeadRefresh();
+		this.#host.notifyCommandMetadataChanged();
 	}
 
 	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */
 	rediscoverSkills(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			const listed = this.#skills;
 			await this.#rediscoverSkills();
+			if (this.#skills !== listed) this.#noteSkillListMoved();
 			this.#host.notifyCommandMetadataChanged();
 		});
 	}
@@ -3067,13 +4872,7 @@ export class SessionTools {
 	async #rediscoverSkills(): Promise<void> {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
-		const { discovered, skillsSettings } = await this.#discoverSkills();
-		this.#skills = discovered.skills;
-		this.#skillWarnings = discovered.warnings;
-		this.#skillsSettings = skillsSettings;
-		if (this.#publishesSkills && this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		await this.#applyDiscoveredSkills();
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */
@@ -3201,11 +5000,12 @@ export class SessionTools {
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileThinkTool(): Promise<boolean> {
+	reconcileThinkTool(isCurrent?: () => boolean): Promise<boolean> {
 		return this.#setGatedToolActive(
 			"think",
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
 			this.#createThinkTool,
+			isCurrent,
 		);
 	}
 
@@ -3215,17 +5015,27 @@ export class SessionTools {
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileVideoReadTool(): Promise<boolean> {
-		return this.#setGatedToolActive("video_read", supportsVideoRead(this.#host.model()), this.#createVideoReadTool);
+	reconcileVideoReadTool(isCurrent?: () => boolean): Promise<boolean> {
+		return this.#setGatedToolActive(
+			"video_read",
+			supportsVideoRead(this.#host.model()),
+			this.#createVideoReadTool,
+			isCurrent,
+		);
 	}
 
-	/** Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled. */
+	/**
+	 * Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled.
+	 * A caller whose decision was superseded meanwhile (`isCurrent`) changes nothing.
+	 */
 	#setGatedToolActive(
 		name: string,
 		enabled: boolean,
 		create: (() => Promise<AgentTool | null>) | undefined,
+		isCurrent?: () => boolean,
 	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (isCurrent?.() === false) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes(name)) {
@@ -3235,6 +5045,7 @@ export class SessionTools {
 			}
 			if (!this.#toolRegistry.has(name)) {
 				const tool = await create?.();
+				if (isCurrent?.() === false) return true;
 				if (tool?.name !== name) return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
@@ -3258,9 +5069,14 @@ export class SessionTools {
 	 * rebuilding on true no-ops. With `refreshPrompt: false` (judge rejections,
 	 * role edits) the change is applied as an implicit one: a no-op delta returns
 	 * early, and a warm head stays held while the roster change rides its notices.
-	 * Unrelated selections and MCP/extension tools are preserved.
+	 * Unrelated selections and MCP/extension tools are preserved. A call to a tool a settings gate
+	 * takes away is refused with the settings that moved ({@link heldToolRefusal}), from the values
+	 * `settingsChange` gives them, else from those the committed head was rendered with.
 	 */
-	reconcileBuiltinTools({ refreshPrompt = true }: { refreshPrompt?: boolean } = {}): Promise<void> {
+	reconcileBuiltinTools({
+		refreshPrompt = true,
+		settingsChange,
+	}: { refreshPrompt?: boolean } & SettingsChangeOptions = {}): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const reconcile = this.#reconcileSettingsGatedTools;
 			if (!reconcile || this.#host.isDisposed()) return;
@@ -3268,13 +5084,26 @@ export class SessionTools {
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
+			const before = new Map(this.#currentHead()?.settingsRead);
+			for (const { setting, previous } of settingsChange ?? []) before.set(setting, previous);
 			for (const name of delta.removed) {
+				const gates = enabled.has(name) ? delta.gates?.get(name) : undefined;
+				if (gates) {
+					this.#movedGates.add(name);
+					const moved = Array.from(gates.keys())
+						.filter(setting => before.has(setting))
+						.map(setting => [setting, before.get(setting)] as const);
+					if (settingsChange || moved.length > 0) this.#gatedOff.set(name, new Map(moved));
+				}
 				enabled.delete(name);
 				this.#builtInToolNames.delete(name);
 			}
 			for (const { name, builtIn, activate } of delta.added) {
 				this.setToolBuiltIn(name, builtIn);
-				if (activate) enabled.add(name);
+				this.#gatedOff.delete(name);
+				if (!activate) continue;
+				if (!enabled.has(name) && delta.gates?.has(name)) this.#movedGates.add(name);
+				enabled.add(name);
 			}
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;
 			if (toolCommandChanged) {
@@ -3291,25 +5120,30 @@ export class SessionTools {
 	 * Proposes a head re-render after prompt inputs changed (settings, skills, memory, workspace
 	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
 	 * change is held for the next allowed fold. `commitIf` lets an asynchronous producer discard
-	 * a stale render after its inputs were superseded.
+	 * a stale render after its inputs were superseded. `onCommit` publishes the producer's own state as the
+	 * render becomes the head, after every other step that can throw; a throw from it leaves the head as it
+	 * was. While the change is held it runs only if the head already renders the same.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
+	proposeHeadRefresh(commitIf?: () => boolean, options?: { onCommit?: () => void }): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
 				this.#commitHead(undefined, "tool-change", true);
 				// Held only when it would change what the head sends: a theme or keybinding change
 				// renders the same bytes, and reverting a setting clears what it held.
-				this.#headDrift = await this.#liveHeadDiffers();
+				await this.#measureHeldChange();
 				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
 				if (this.#headDrift) this.#stepNoticesDue = true;
+				else if (!this.#host.isDisposed() && (!commitIf || commitIf())) options?.onCommit?.();
 				return;
 			}
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
 			if (!this.#rebuildSystemPrompt) {
-				if (!this.#host.isDisposed() && (!commitIf || commitIf())) this.#commitHead(undefined, "refresh");
+				if (this.#host.isDisposed() || (commitIf && !commitIf())) return;
+				options?.onCommit?.();
+				this.#commitHead(undefined, "refresh");
 				return;
 			}
-			const prepared = await this.#prepareBaseSystemPrompt();
+			const prepared = await this.#prepareBaseSystemPrompt(undefined, options?.onCommit);
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
 		});
@@ -3320,8 +5154,9 @@ export class SessionTools {
 		if (!carriesToolChanges(model) || this.#carryRefused.has(`${model.provider}\0${model.id}`)) return false;
 		const wire = this.#heads.get(wireModelKey(model))?.wire;
 		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it. Pruned
-		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed.
-		return wire?.dialect === undefined && wire?.pruned !== true;
+		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed, except on a
+		// prefix-bound model, whose prompt-change message brings the catalogue.
+		return wire?.dialect === undefined && (wire?.pruned !== true || isAppendOnlyModel(model));
 	}
 
 	/**
@@ -3365,7 +5200,12 @@ export class SessionTools {
 		const model = this.#host.model();
 		const head = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (!head || head.modelKey !== this.#headModelKey) return true;
-		const prepared = await this.#prepareBaseSystemPrompt();
+		const rendered = await this.#renderLiveHead();
+		// The model changed during the render: the comparison would be with another model's head.
+		if (rendered && rendered.modelKey !== head.modelKey) return true;
+		const promptMoved = rendered !== undefined && !this.#samePrompt(rendered.built.systemPrompt, head.base);
+		this.#heldRender = promptMoved ? rendered : undefined;
+		this.#heldWireMoved = true;
 		let wire: WireTools | undefined;
 		try {
 			wire = this.#host.agent.liveWireTools();
@@ -3373,18 +5213,18 @@ export class SessionTools {
 			// An unserializable schema cannot be compared; a fold reports it.
 			return true;
 		}
-		const live = headHashes(prepared?.systemPrompt ?? this.#baseSystemPrompt, wire);
-		if (live.promptHash !== head.promptHash) return true;
-		if (model && wire && head.wire && this.#carries(model)) return !sameActiveTools(head.wire, wire);
-		return live.toolsHash !== head.toolsHash;
+		this.#heldWireMoved =
+			model && wire && head.wire && this.#carries(model)
+				? !sameActiveTools(head.wire, wire)
+				: headHashes(head.systemPrompt, wire).toolsHash !== head.toolsHash;
+		return promptMoved || this.#heldWireMoved;
 	}
 
-	/** Renders the base prompt for the live tools; committing it folds the head. */
-	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
-		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
+	/** Renders the base prompt for the live tools, without publishing it. */
+	async #renderLiveHead(): Promise<RenderedHead | undefined> {
+		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt) return undefined;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
-		const previousBaseSystemPrompt = this.#baseSystemPrompt;
 		const candidate = this.#derivePromptSurface();
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -3396,7 +5236,17 @@ export class SessionTools {
 		const signature = this.#promptSurfaceScope.run(candidate, () =>
 			this.#computeAppliedToolSignature(activeToolNames, promptTools, mountedTools),
 		);
-		const rendered = await this.#renderHead(activeToolNames, candidate, signature);
+		return this.#renderHead(activeToolNames, candidate, signature);
+	}
+
+	/** Renders the base prompt for the live tools; committing it folds the head. */
+	async #prepareBaseSystemPrompt(
+		isCurrent?: () => boolean,
+		onCommit?: () => void,
+	): Promise<SystemPromptPreparation | undefined> {
+		if (isCurrent?.() === false) return;
+		const previousBaseSystemPrompt = this.#baseSystemPrompt;
+		const rendered = await this.#renderLiveHead();
 		if (!rendered) return;
 		return {
 			systemPrompt: rendered.built.systemPrompt,
@@ -3405,10 +5255,31 @@ export class SessionTools {
 				// handler may have folded while this preparation awaited its commit.
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
+				// The model changed meanwhile: the render is for the earlier one, and the next reconcile renders again.
+				if (rendered.modelKey !== this.#modelKey()) {
+					this.#headDrift = true;
+					return true;
+				}
+				onCommit?.();
 				this.#commitHead(rendered, "refresh");
 				return true;
 			},
 		};
+	}
+
+	/** Whether a request sent the current head and it may not fold now: a block added to it would wait. */
+	get #promptBound(): boolean {
+		return !this.#headFoldAllowed(false);
+	}
+
+	/**
+	 * Whether the branch carries the backend's recall as a hidden message, which a reused one stays, even on resume.
+	 */
+	#recallDeliveredHidden(): boolean {
+		return (
+			findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
+			undefined
+		);
 	}
 
 	/** Stages memory prompt injection; the owning turn commits it together with extension policy. */
@@ -3416,21 +5287,53 @@ export class SessionTools {
 		promptText: string,
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<SystemPromptPreparation> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 
 		try {
-			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
-			if (!isCurrent() || !memory) return { systemPrompt: this.#baseSystemPrompt };
-			const injected = memory.context;
-			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
-			// first turn); a warm resumed transcript keeps its head and gets the notice alone.
-			if (!injected || !this.#headFoldAllowed(false)) {
+			const memory = await backend.beforeAgentStartPrompt(
+				this.#host.memoryBackendSession(),
+				promptText,
+				signal,
+				staged,
+			);
+			if (!isCurrent()) return { systemPrompt: this.#baseSystemPrompt };
+			const injected = memory?.context;
+			if (staged && memory) return this.#stageMemoryRecall(memory, isCurrent);
+			// No recall this turn, or one that found nothing: the base prompt stays as it is. A recall the conversation
+			// carries as a hidden message stays its recall unless the backend adopted an empty one in its place.
+			if (!memory || !injected) {
+				return {
+					systemPrompt: this.#baseSystemPrompt,
+					memoryNotice: memory?.notice,
+					commit: () => {
+						if (!isCurrent()) return false;
+						if (!memory) return true;
+						if (!memory.commit()) return false;
+						this.#adoptMemoryRecall(memory, undefined);
+						return true;
+					},
+				};
+			}
+			// A recall a system block would carry only by rewriting the cached prompt rides the conversation as a hidden
+			// message (`adoptMemoryRecall`): an explicit late recovery, a reused one the branch delivered that way, and a
+			// fresh one while the head may not fold, where a new block would rewrite the whole conversation's cache and
+			// drop its replayed thinking. Each request sends it where its context lacks it, and a prompt render leaves it
+			// out of the memory instructions (`recallDelivered`). A reused recall the branch delivered as a system block is
+			// in the bound head already: every render appends it from now on, as that head's did.
+			const bound = this.#promptBound;
+			const hidden = memory.hidden === true || (memory.reused ? this.#recallDeliveredHidden() : bound);
+			if (hidden || bound) {
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
-					commit: () => isCurrent() && memory.commit(),
+					commit: () => {
+						if (!isCurrent() || !memory.commit()) return false;
+						this.#adoptBoundRecall(memory, injected, hidden);
+						return true;
+					},
 				};
 			}
 
@@ -3445,20 +5348,23 @@ export class SessionTools {
 			}
 			if (!isCurrent()) return { systemPrompt: this.#baseSystemPrompt };
 
+			// The recall goes out as the prompt's own last block, which every render appends once it is adopted: a render
+			// made after the session adopted it (a reused recall the transcript carries) ends with it already.
 			const preparedBase = refreshed?.systemPrompt ?? this.#baseSystemPrompt;
-			const stablePrompt = [...preparedBase, injected];
+			const stablePrompt = appendRecallBlock(preparedBase, injected);
 			return {
 				systemPrompt: stablePrompt,
 				memoryNotice: memory.notice,
 				commit: () => {
 					if (!isCurrent() || !memory.commit()) return false;
+					this.#adoptMemoryRecall(memory, { text: injected, hidden: false });
 					refreshed?.commit?.();
 					// A handler may have refreshed tools or policy. Promote the recall onto
 					// that winning base, never replace it with the preparation's snapshot.
 					const currentBase = this.#baseSystemPrompt;
-					this.#host.captureMemoryPromotionSnapshot(currentBase);
-					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
-					this.#commitHead(undefined, "memory");
+					this.#promoteRecall(
+						currentBase === preparedBase ? stablePrompt : appendRecallBlock(currentBase, injected),
+					);
 					return true;
 				},
 			};
@@ -3469,6 +5375,74 @@ export class SessionTools {
 			});
 			return { systemPrompt: this.#baseSystemPrompt };
 		}
+	}
+
+	/** Folds `base`, the committed base with a recall as its last block. */
+	#promoteRecall(base: string[]): void {
+		this.#host.captureMemoryPromotionSnapshot(this.#baseSystemPrompt);
+		this.#baseSystemPrompt = base;
+		this.#commitHead(undefined, "memory");
+	}
+
+	/**
+	 * Adopts a recall on a head it leaves as it is: as a hidden message, or as the block the head carries already.
+	 * Renders append that block from now on, so what the head withholds is rendered again.
+	 */
+	#adoptBoundRecall(memory: MemoryPromptPreparation, text: string, hidden: boolean): void {
+		const carried = this.#host.memoryRecall();
+		this.#adoptMemoryRecall(memory, { text, hidden });
+		if (hidden || (carried?.hidden === false && carried.text === text)) return;
+		this.#headDrift = true;
+		this.#heldUnmeasured = true;
+	}
+
+	/** A speculative recall renders and folds nothing until its input commits, and can be rendered on a new base. */
+	#stageMemoryRecall(memory: MemoryPromptPreparation, isCurrent: () => boolean): SystemPromptPreparation {
+		const base = this.#baseSystemPrompt;
+		const wasBound = this.#promptBound;
+		const injected = memory.context;
+		const hidden = !!injected && (memory.reused ? this.#recallDeliveredHidden() : wasBound);
+		const systemPrompt = injected && !hidden && !wasBound ? appendRecallBlock(base, injected) : base;
+		const changes = this.#memoryRecallChanges(memory);
+		const ownsRecall = () => isCurrent() && memory.canCommit?.() !== false;
+		const canCommit = () => ownsRecall() && (!injected || memory.reused === true || wasBound === this.#promptBound);
+		return {
+			systemPrompt,
+			sourceBase: base,
+			memoryNotice: memory.notice,
+			recall: { hiddenRecall: hidden ? injected : undefined, recallChanges: changes },
+			rerender: () => (ownsRecall() ? this.#stageMemoryRecall(memory, isCurrent) : undefined),
+			canCommit,
+			commit: () => {
+				if (!canCommit() || !memory.commit()) return false;
+				if (injected && systemPrompt === base) {
+					this.#adoptBoundRecall(memory, injected, hidden);
+					return true;
+				}
+				this.#adoptMemoryRecall(memory, injected ? { text: injected, hidden } : undefined);
+				if (systemPrompt !== base) this.#promoteRecall(systemPrompt);
+				return true;
+			},
+		};
+	}
+
+	/**
+	 * Records what the recall the backend just adopted leaves the conversation carrying: `recall`, as a hidden message
+	 * or as the system prompt's own last block (undefined when it found nothing), and a reused recall's change
+	 * reports, the branch's and the one this turn delivers. A fresh recall carries none.
+	 */
+	#adoptMemoryRecall(memory: MemoryPromptPreparation, recall: ConversationRecall | undefined): void {
+		this.#host.adoptMemoryRecall(recall, this.#memoryRecallChanges(memory));
+	}
+
+	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
+		if (!memory.reused) return [];
+		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
+			this.#host.memoryRecallScope(),
+		);
+		const notice = memory.notice;
+		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
+		return changes;
 	}
 
 	/**

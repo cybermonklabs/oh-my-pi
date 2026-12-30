@@ -1,5 +1,9 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../../../config/settings";
 import { cfgProvidersOpenaiExternalWebAccess } from "../../../session/settings";
@@ -68,8 +72,21 @@ function responsesEndpoint(baseUrl: string): string {
 }
 
 /**
- * Structured fields from an OpenAI error body. The free-form `message` is
- * dropped because OpenAI echoes (masked) API keys in 401 messages.
+ * The `type`, `code` and `param` values of an OpenAI error body that an HTTP error's message names: the ones this
+ * provider knows. Any other value, whatever its shape (a credential or a private id can look like a machine
+ * token), stays out of the message; the body's code stays on the error's `code` field.
+ */
+const KNOWN_ERROR_VALUES: Readonly<Record<string, true>> = {
+	invalid_request_error: true,
+	invalid_api_key: true,
+	cyber_policy: true,
+};
+
+/**
+ * Structured fields from an OpenAI error body, each named only when its value is one this provider knows
+ * ({@link KNOWN_ERROR_VALUES}). The free-form `message` is dropped because OpenAI echoes (masked) API keys in 401
+ * messages; the body is the provider's text, not omp's, so nothing else of it reaches a line a person or a model
+ * reads.
  */
 function errorDetail(bodyText: string): string {
 	let parsed: unknown;
@@ -82,10 +99,19 @@ function errorDetail(bodyText: string): string {
 	if (!error) return "";
 	const fields = (["type", "code", "param"] as const).flatMap(field => {
 		const value = error[field];
-		return typeof value === "string" && value.trim() ? [`${field}=${value.trim()}`] : [];
+		return typeof value === "string" && Object.hasOwn(KNOWN_ERROR_VALUES, value) ? [`${field}=${value}`] : [];
 	});
 	return fields.length > 0 ? `: ${fields.join(", ")}` : "";
 }
+
+/**
+ * The codes of a failed reply this provider knows, each with the label its message shows. A code not listed here
+ * (whatever its shape: a credential or a private id can look like a machine token) stays on the error's `code`
+ * field, where the shared classifiers read it, and the message gets fixed text.
+ */
+const FAILED_RESPONSE_LABELS: Readonly<Record<string, string>> = {
+	cyber_policy: "refused under OpenAI's cybersecurity policy (cyber_policy)",
+};
 
 function httpError(status: number, bodyText: string): SearchProviderError {
 	const messages: Record<number, string> = {
@@ -96,10 +122,32 @@ function httpError(status: number, bodyText: string): SearchProviderError {
 		429: "OpenAI API rate limit reached (429)",
 	};
 	const base = messages[status] ?? `OpenAI Responses API request failed (${status})`;
-	return new SearchProviderError("openai", `${base}${errorDetail(bodyText)}`, status);
+	return new SearchProviderError(
+		"openai",
+		`${base}${errorDetail(bodyText)}`,
+		status,
+		AIError.responseErrorCode(bodyText),
+	);
 }
 
 function readResponse(payload: unknown, modelId: string, resultLimit: number): SearchResponse {
+	// A reply can fail at HTTP 200 (`status: "failed"`, or an `error` object), with or without a code: the one
+	// shared reader decides, so the code (`cyber_policy`, say) reaches the shared classifiers on the error.
+	const failure = AIError.responseFailure(payload);
+	if (failure) {
+		const label =
+			failure.code && Object.hasOwn(FAILED_RESPONSE_LABELS, failure.code)
+				? FAILED_RESPONSE_LABELS[failure.code]
+				: undefined;
+		const named = label ? `: ${label}` : "";
+		throw new SearchProviderError(
+			"openai",
+			`OpenAI Responses API returned a failed response${named}`,
+			502,
+			failure.code,
+		);
+	}
+
 	const response = asRecord(payload);
 	if (!response) {
 		throw new SearchProviderError("openai", "OpenAI Responses API returned an invalid response", 502);
@@ -227,6 +275,7 @@ function readResponse(payload: unknown, modelId: string, resultLimit: number): S
 
 /** Execute API-billed web search through the selected OpenAI Responses model. */
 export async function searchOpenAIResponses(params: SearchParams): Promise<SearchResponse> {
+	params = { ...params, model: withOpenAIVendorBaseUrl(params.model) };
 	if (params.modelRegistry.authStorage.keys.source(params.model.provider)?.kind === "oauth") {
 		throw new SearchProviderError(
 			"openai",
@@ -239,27 +288,31 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	return withAuth(
 		keyOrResolver,
-		async apiKey => {
-			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-			const headers = new Headers(configuredHeaders);
-			headers.set("Authorization", `Bearer ${apiKey}`);
-			headers.set("Content-Type", "application/json");
-			applySessionHeader(headers, params.model.compat, params.sessionId);
-			const response = await (params.fetch ?? fetch)(responsesEndpoint(params.model.baseUrl), {
-				method: "POST",
-				headers,
-				body: JSON.stringify(body),
-				signal: withHardTimeout(params.signal, params.timeoutMs),
-			});
-			if (!response.ok) throw httpError(response.status, await response.text().catch(() => ""));
-			let payload: unknown;
-			try {
-				payload = await response.json();
-			} catch {
-				throw new SearchProviderError("openai", "OpenAI Responses API returned invalid JSON", 502);
-			}
-			return readResponse(payload, params.model.id, resultLimit);
-		},
+		// A model call like any other: each attempt passes the model-call checkpoint, which holds it while a
+		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation).
+		apiKey =>
+			guardModelRequest(params.model, async () => {
+				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+				const headers = new Headers(configuredHeaders);
+				headers.set("Authorization", `Bearer ${apiKey}`);
+				headers.set("Content-Type", "application/json");
+				applySessionHeader(headers, params.model.compat, params.sessionId);
+				const fetchImpl = vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model));
+				const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
+					method: "POST",
+					headers,
+					body: JSON.stringify(body),
+					signal: withHardTimeout(params.signal, params.timeoutMs),
+				});
+				if (!response.ok) throw httpError(response.status, await response.text().catch(() => ""));
+				let payload: unknown;
+				try {
+					payload = await response.json();
+				} catch {
+					throw new SearchProviderError("openai", "OpenAI Responses API returned invalid JSON", 502);
+				}
+				return readResponse(payload, params.model.id, resultLimit);
+			}),
 		{
 			signal: params.signal,
 			missingKeyMessage: `OpenAI API credentials not found for selected provider "${params.model.provider}".`,

@@ -1664,13 +1664,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
-	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
+	/** Rendered when an input changes, so the hashline guidance follows a live `edit.mode` change. */
 	get description(): string {
 		const displayMode = resolveFileDisplayMode(this.session);
-		return prompt.render(readDescription, {
-			IS_HL_MODE: displayMode.hashLines,
-			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-		});
+		const key = (displayMode.hashLines ? 1 : 0) | (displayMode.lineNumbers ? 2 : 0);
+		if (key !== this.#descriptionKey) {
+			this.#description = prompt.render(readDescription, {
+				IS_HL_MODE: displayMode.hashLines,
+				HAS_LINE_NUMBERS: displayMode.lineNumbers,
+			});
+			this.#descriptionKey = key;
+		}
+		return this.#description;
 	}
 	/**
 	 * `help://read/sources`: selector reference for the sources the description only names.
@@ -1679,6 +1684,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	docTopics(): Record<string, string> {
 		return getReadDocTopics(this.session.settings, InternalUrlRouter.instance().reference());
 	}
+	#descriptionKey = -1;
+	#description = "";
 	readonly parameters = readSchema;
 	readonly strict = true;
 

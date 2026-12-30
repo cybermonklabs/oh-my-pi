@@ -2,6 +2,7 @@ import { spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, agentPauseGate, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -54,11 +55,19 @@ const agent = new Agent({
 	streamFn: (m, c, o) => mock.stream(m, c, o),
 });
 const settings = Settings.isolated({ "compaction.enabled": false, "power.sleepPrevention": "idle" });
+<<<<<<< HEAD
 using tempDir = TempDir.createSync("omp-power-pause-");
+||||||| 571236a1085b
+using tempDir = TempDir.createSync("@omp-power-pause-");
+=======
+using tempDir = TempDir.createSync("@omp-power-pause-");
+const modelCacheDb = ":memory:";
+using _modelCache = retainModelCacheConnection(modelCacheDb);
+>>>>>>> 899836acd5f0
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(),
-	modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml")),
+	modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml"), { cacheDbPath: modelCacheDb }),
 	settings,
 	toolRegistry: new Map([[tool.name, tool]]),
 });

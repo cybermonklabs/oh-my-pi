@@ -208,6 +208,64 @@ describe("pages", () => {
 		expect(h.tern.errors).toEqual([]);
 	});
 
+	it("ends the wait for a session frame that has no credit yet when a page covers the session", async () => {
+		const body = signal("one");
+		const paused = signal(true);
+		const page = signal(false);
+		const h = await mount(
+			() => ({
+				main: <text key="body" text={body} />,
+				layer: () => [
+					...(paused()
+						? [
+								<overlay key="paused" size="full">
+									<text text="Paused" />
+								</overlay>,
+							]
+						: []),
+					...(page()
+						? [
+								<overlay key="page" size="full" page={{ role: "app.other" }}>
+									<text text="Other" />
+								</overlay>,
+							]
+						: []),
+				],
+			}),
+			{ credits: 1, autoAck: false },
+		);
+		h.tern.ackAll();
+		h.settle();
+		// This frame takes the one credit, so the frame without the sheet has to wait.
+		body.set("two");
+		h.settle();
+		const inline = h.open("inline")[0]!;
+		const frames = () => h.tern.frames.filter(frame => frame.sf === inline.id).length;
+		const sent = frames();
+		paused.set(false);
+		let ended = false;
+		const wait = h.surfaces.accepted().then(() => {
+			ended = true;
+		});
+		h.settle();
+		await Promise.resolve();
+		expect({ ended, sent: frames() }).toEqual({ ended: false, sent });
+
+		// The clock stands still from here on, so the wait cannot end by its five-second limit.
+		page.set(true);
+		h.settle();
+		for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+		expect({ ended, sent: frames() }).toEqual({ ended: true, sent });
+
+		// The frame itself still goes out when the page closes.
+		page.set(false);
+		h.tern.ackAll();
+		h.settle();
+		await wait;
+		expect(h.tern.doc(inline.id).shape("layer")).toEqual([]);
+		expect(h.tern.errors).toEqual([]);
+	});
+
 	it("gives the page's handlers the keys and events of what it holds", async () => {
 		const seen: string[] = [];
 		let field: UiNode | undefined;

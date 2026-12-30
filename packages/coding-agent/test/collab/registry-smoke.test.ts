@@ -130,7 +130,15 @@ describe("collab host registry (two-process smoke)", () => {
 			OMP_SMOKE_MARKER: marker,
 			OMP_SMOKE_INSTANCE_ID: instanceId,
 		};
-		for (const key of ["PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_CODING_AGENT_DIR"]) delete env[key];
+		for (const key of [
+			"PI_CONFIG_DIR",
+			"PI_PROFILE",
+			"OMP_PROFILE",
+			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"OMP_DOWNLOAD_ROOT",
+		])
+			delete env[key];
 
 		const { child, stderr } = spawnHelper([], env);
 		const ready = await readUntil(child.stdout, "READY", READY_TIMEOUT_MS);

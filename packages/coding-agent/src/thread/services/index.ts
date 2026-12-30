@@ -7,6 +7,7 @@ import type { ThreadService } from "../services";
 import { agentsThreadService } from "./agents";
 import { asyncJobsThreadService } from "./async-jobs";
 import { authService } from "./auth";
+import { biomeThreadService } from "./biome";
 import { executorThreadService } from "./executor";
 import { identityThreadService } from "./identity";
 import { integrationsThreadService } from "./integrations";
@@ -17,8 +18,11 @@ import { runtimeThreadService } from "./runtime";
 import { runtimeIdentityThreadService } from "./runtime-identity";
 import { settingsThreadService } from "./settings";
 import { telemetryThreadService } from "./telemetry";
+import { textFormatThreadService } from "./text-format";
 
 export const THREAD_SERVICES: readonly ThreadService[] = [
+	// First, so a worker's YAML, TOML, JSONC, JSON5 and XML parses go to main from the first service hook on.
+	textFormatThreadService,
 	identityThreadService,
 	// Early, so a worker's `logger.flush()` waits for main from the first service boot on.
 	loggerThreadService,
@@ -27,6 +31,7 @@ export const THREAD_SERVICES: readonly ThreadService[] = [
 	authService,
 	agentsThreadService,
 	lspThreadService,
+	biomeThreadService,
 	telemetryThreadService,
 	memoryThreadService,
 	integrationsThreadService,

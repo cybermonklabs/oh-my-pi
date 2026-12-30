@@ -49,7 +49,12 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
+||||||| 571236a1085b
+=======
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
+>>>>>>> 899836acd5f0
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -308,7 +313,9 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
 				: SessionManager.inMemory(tempDir.path())),
 		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
-		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+		modelRegistry: mock
+			? ({ getApiKey, find: () => undefined, getAvailable: () => [], selectorSuppression: () => undefined } as never)
+			: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
@@ -1228,6 +1235,21 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 
 	expect(bridge.requests).toHaveLength(expectedRequests);
 	expect(tool.executeCalls).toBe(1);
+});
+
+it.each([
+	["arguments nested past JSON.stringify's reach", () => ({ note: nestedChain() })],
+	["arguments holding a Date", () => ({ since: new Date(0) })],
+] as const)("an ACP grant covers %s", async (_case, extra) => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_once"));
+	const settings = { "tools.approvalMode": "always-ask", "tools.approval": { bash: "prompt" } };
+	await gate([wrapWithoutUi(bashTool)], bridge, settings);
+
+	await run("bash", { command: "echo hi", ...extra() }, { ctx: { settings: Settings.isolated(settings) } as never });
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(bashTool.executeCalls).toBe(1);
 });
 
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
@@ -2227,9 +2249,14 @@ it("parks a steer that lands mid-dispatch until the owning prompt goes live, the
 	await promptDone;
 	await session!.waitForIdle();
 
+	// The run went live and the parked steer was answered. The run's route choice reads the key before the run's
+	// first steering poll (the route is chosen before the run dequeues anything), so that poll takes the parked steer
+	// into the run's first request, or a later boundary poll takes it: either way a reply follows it.
 	const steerIndex = messageIndex("user", "steer the dispatching turn");
 	expect(steerIndex).toBeGreaterThanOrEqual(0);
-	expect(messageIndex("assistant", "steer answer")).toBeGreaterThan(steerIndex);
+	expect(session!.agent.state.messages.findLastIndex(message => message.role === "assistant")).toBeGreaterThan(
+		steerIndex,
+	);
 });
 
 it("refuses a steer into an agent-initiated turn whose output has no client forwarder", async () => {

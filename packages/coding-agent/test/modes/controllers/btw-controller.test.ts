@@ -1,10 +1,18 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
+<<<<<<< HEAD
 import { type AssistantMessage, Effort, type ImageContent, type Message } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+||||||| 571236a1085b
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+=======
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+>>>>>>> 899836acd5f0
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -25,6 +33,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
+<<<<<<< HEAD
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
@@ -34,6 +43,13 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { DEFAULT_FIGURE_CELL, figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { KITTY } from "../../ui/transcript/messages/harness";
+||||||| 571236a1085b
+import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+=======
+import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+>>>>>>> 899836acd5f0
 import {
 	btwShellMembers,
 	historySheet,
@@ -47,17 +63,25 @@ import {
 import { useSessionHarness } from "../../helpers/agent-session-8";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
+import { createTestSession, disposeTestSessions } from "../../helpers/t-agent-session-7";
 
 interface TurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
+	topicId?: string;
+	notices?: SideConversationNotices;
 	onTextDelta?: (delta: string) => void;
 	signal?: AbortSignal;
 }
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+<<<<<<< HEAD
 	messages: Message[];
+||||||| 571236a1085b
+=======
+	notices?: SideConversationNotices;
+>>>>>>> 899836acd5f0
 }
 type Turn = Mock<(args: TurnArgs) => Promise<TurnResult>>;
 type Session = InteractiveModeContext["session"];
@@ -159,6 +183,7 @@ function focusedSession(turn: Turn, artifacts?: string): Session {
 			getSessionId: () => "worker-session",
 			getArtifactsDir: () => artifacts,
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 	});
 }
@@ -190,6 +215,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 			getArtifactsDir: () => undefined,
 			getCwd: () => os.tmpdir(),
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 		showStatus: vi.fn(),
 		showError: vi.fn(),
@@ -263,6 +289,7 @@ function track(controller: BtwController): BtwController {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const controller of controllers.splice(0)) await controller.dispose();
+	await disposeTestSessions();
 });
 
 describe("BtwController under Tern", () => {
@@ -298,7 +325,101 @@ describe("BtwController under Tern", () => {
 	});
 });
 
+const SIDE_USAGE = {
+	input: 7,
+	output: 3,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 10,
+	cost: { input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.2 },
+};
+
+/** A persisted session whose default /btw call is billed once, asked and completed through a real controller. */
+async function paidSideAnswer() {
+	const side = createMockModel({ responses: [{ content: ["Paid side answer."], usage: SIDE_USAGE }] });
+	const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: side.stream } });
+	const manager = session.sessionManager;
+	const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+	session.agent.replaceMessages(manager.buildSessionContext().messages);
+	const ctx = makeCtx(session);
+	ctx.sessionManager = manager;
+	const branch = vi.fn(
+		async (question: string, message: AssistantMessage, leaf: string, sessionId: string, images?: ImageContent[]) => {
+			await session.branchFromBtw(question, message, leaf, sessionId, images);
+		},
+	);
+	ctx.handleBtwBranch = branch;
+	const completed = Promise.withResolvers<void>();
+	const upsert = BtwHistoryStore.prototype.upsert;
+	vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementation(async function (this: BtwHistoryStore, record) {
+		await upsert.call(this, record);
+		if (record.status === "complete") completed.resolve();
+	});
+	const controller = track(new BtwController(ctx));
+	await controller.start("A paid side question.");
+	await withTimeout(completed.promise, 1_000, "Expected the TUI side answer");
+	const billed = manager.getEntries().filter(entry => entry.type === "model_usage");
+	expect(billed).toMatchObject([{ purpose: "btw", usage: SIDE_USAGE, parentId: leafId, activeLeafId: leafId }]);
+	expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+	expect(manager.getLeafId()).toBe(leafId);
+	return { session, manager, leafId, ctx, controller, branch, usage: billed[0]! };
+}
+
+/** The branch holds one promoted assistant, bound to the billed call, which the journal counts once. */
+function expectPromotedOnce(manager: SessionManager, usage: { id: string; timestamp: string }): void {
+	const promoted = manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+	expect(promoted).toHaveLength(1);
+	expect(promoted[0]?.copyOf).toBe(usage.id);
+	expect(promoted[0]?.timestamp).toBe(usage.timestamp);
+	expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+}
+
 describe("BtwController", () => {
+	it("promotes a real default side answer after billing it, carrying that call's origin through the TUI copy", async () => {
+		const { manager, ctx, controller, usage } = await paidSideAnswer();
+		expect(controller.canBranch()).toBe(true);
+
+		expect(await controller.handleBranch()).toBe(true);
+
+		expectPromotedOnce(manager, usage);
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("keeps a paid answer bound to its billed call when the same journal is reloaded before promotion", async () => {
+		const { session, manager, leafId, ctx, controller, usage } = await paidSideAnswer();
+		await manager.flush();
+		// An extension's `ctx.reload()` reopens the file without settling side requests: entries are read anew.
+		await session.reload();
+		expect(manager.getEntry(usage.id)).not.toBe(usage);
+		expect(manager.getEntry(usage.id)).toMatchObject({ type: "model_usage", timestamp: usage.timestamp });
+		// The off-path usage row's recorded leaf keeps the captured branch point after the reload.
+		expect(manager.getLeafId()).toBe(leafId);
+		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+		expect(controller.canBranch()).toBe(true);
+
+		expect(await controller.handleBranch()).toBe(true);
+
+		expectPromotedOnce(manager, usage);
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("offers no promotion of a paid answer restored from saved history after a restart", async () => {
+		const { manager, ctx, controller, branch } = await paidSideAnswer();
+		await controller.dispose();
+		const entries = manager.getEntries().map(entry => entry.id);
+		const restored = track(new BtwController(ctx));
+		await restored.start("");
+		const records = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
+		expect(records).toMatchObject([{ status: "complete", answer: "Paid side answer." }]);
+
+		expect(restored.canBranch()).toBe(false);
+		expect(await restored.handleBranch()).toBe(false);
+
+		expect(branch).not.toHaveBeenCalled();
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entries);
+		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+	});
+
 	it("opens history without a model request, returning focus to whichever prompt holds it when it closes", async () => {
 		const turn = answering();
 		const ctx = makeCtx(fakeSession(turn));
@@ -781,7 +902,7 @@ describe("BtwController", () => {
 			await drain();
 			await controller.flush();
 			const questions = async (scope?: string) =>
-				(await BtwHistoryStore.open(artifacts, scope)).getRecords().map(record => record.question);
+				(await BtwHistoryStore.open(artifacts, { scope })).getRecords().map(record => record.question);
 			expect(await questions()).toEqual(["Main question?"]);
 			expect(await questions("worker-session")).toEqual(["Worker question?"]);
 		});
@@ -972,6 +1093,154 @@ describe("BtwController", () => {
 			expect(copy).toHaveBeenCalledWith("Saved side answer");
 			expect(panel.text(120)).toContain("Copied");
 		});
+	});
+
+	it("saves the notices a turn sent beside its topic and hands them to the topic's next turn after a restart", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-notices-controller-"));
+		const manager = SessionManager.create(directory, directory);
+		const sent: SideConversationNotices = {
+			promptDigest: "prompt-digest",
+			baseLength: 1,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: "<system-notice>Build with ninja.</system-notice>",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+		const calls: TurnArgs[] = [];
+		const ctx = makeCtx(
+			fakeSession(
+				vi.fn(async (args: TurnArgs) => {
+					calls.push(args);
+					return { replyText: "Side answer", assistantMessage: assistantMessage("Side answer"), notices: sent };
+				}),
+			),
+		);
+		ctx.sessionManager = manager;
+		const controller = new BtwController(ctx);
+		const restored = new BtwController(ctx);
+		try {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await controller.start("Side question");
+			await drain();
+			await controller.flush();
+			const artifacts = manager.getArtifactsDir()!;
+			const [topic] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			if (!topic) throw new Error("Expected the saved topic");
+			expect(topic.status).toBe("complete");
+			const noticesPath = path.join(artifacts, "btw-history", `entry-${topic.id}.notices`);
+			expect(await Bun.file(noticesPath).json()).toEqual(sent);
+			await controller.dispose();
+
+			// A new controller reads the topic from disk, as after a restart, and hands its next turn the saved notices.
+			expect(await restored.startFollowUp(topic.id, "Follow-up question")).toBe(true);
+			await drain();
+			await restored.flush();
+			expect(calls.map(call => [call.topicId, call.notices])).toEqual([
+				[topic.id, undefined],
+				[topic.id, sent],
+			]);
+		} finally {
+			await restored.dispose();
+			await controller.dispose();
+			await manager.flush();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("retries a failed terminal checkpoint with the notices its turn sent, which the topic's next turn gets after a restart", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-notices-retry-"));
+		const manager = SessionManager.create(directory, directory);
+		const sent: SideConversationNotices = {
+			promptDigest: "prompt-digest",
+			baseLength: 1,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: "<system-notice>Build with ninja.</system-notice>",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+		const calls: TurnArgs[] = [];
+		const answered = Promise.withResolvers<TurnResult>();
+		const ctx = makeCtx(
+			fakeSession(
+				vi.fn(async (args: TurnArgs) => {
+					calls.push(args);
+					if (calls.length === 1) return answered.promise;
+					return { replyText: "Follow-up answer", assistantMessage: assistantMessage("Follow-up answer") };
+				}),
+			),
+		);
+		ctx.sessionManager = manager;
+		const controller = new BtwController(ctx);
+		const restored = new BtwController(ctx);
+		const writeFileAtomically = atomicFile.writeFileAtomically;
+		let unavailable = false;
+		try {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			const artifacts = manager.getArtifactsDir()!;
+			const historyDir = path.join(artifacts, "btw-history");
+			vi.spyOn(atomicFile, "writeFileAtomically").mockImplementation(async (file, content, mode) => {
+				if (unavailable && file.startsWith(historyDir)) throw new Error("EACCES: btw history unavailable");
+				return writeFileAtomically(file, content, mode);
+			});
+			await controller.start("Side question");
+			// The question's running checkpoint is on disk; the storage fails before its answer's checkpoint.
+			unavailable = true;
+			answered.resolve({
+				replyText: "Side answer",
+				assistantMessage: assistantMessage("Side answer"),
+				notices: sent,
+			});
+			await drain();
+			await expect(controller.flush()).rejects.toThrow("EACCES");
+			const [topic] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			if (!topic) throw new Error("Expected the running topic");
+			const noticesPath = path.join(historyDir, `entry-${topic.id}.notices`);
+			// Precondition: the failed checkpoint saved neither the answer (the record on disk is still the running one,
+			// which a reader shows as interrupted) nor its notices.
+			expect([topic.status, topic.answer]).toEqual(["interrupted", ""]);
+			expect(await Bun.file(noticesPath).exists()).toBe(false);
+
+			// The storage recovers: the next flush retries the checkpoint, with the notices the turn sent.
+			unavailable = false;
+			await controller.flush();
+			expect(await Bun.file(noticesPath).json()).toEqual(sent);
+			await controller.dispose();
+
+			// A new controller reads the topic from disk, as after a restart, and hands its next turn the saved notices.
+			expect(await restored.startFollowUp(topic.id, "Follow-up question")).toBe(true);
+			await drain();
+			await restored.flush();
+			expect(calls.map(call => [call.topicId, call.notices])).toEqual([
+				[topic.id, undefined],
+				[topic.id, sent],
+			]);
+		} finally {
+			unavailable = false;
+			await restored.dispose();
+			await controller.dispose();
+			await manager.flush();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
 	});
 
 	it("persists cancellation and ignores late output after switching sessions", async () => {
@@ -2506,11 +2775,18 @@ describe("BtwController inject", () => {
 		expect(shown(ctx)).not.toContain("<inject>");
 
 		expect(controller.handleInject()).toBe(true);
-		// A leading slash stays text: no slash-command or template expansion.
+		// A leading slash stays text: no slash-command or template expansion. A person sends it with the inject
+		// key, so it is input from outside the session.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
+<<<<<<< HEAD
 			// No side-answer block shows it: main's transcript does, as `btw → main`.
 			expect.objectContaining({ customType: BTW_INJECT_MESSAGE_TYPE, display: true }),
+||||||| 571236a1085b
+			expect.objectContaining({ expandPromptTemplates: false }),
+=======
+			expect.objectContaining({ expandPromptTemplates: false, origin: "outside" }),
+>>>>>>> 899836acd5f0
 		);
 		expect(shown(ctx)).toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(false);

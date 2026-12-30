@@ -41,13 +41,26 @@ function createRunner(asyncJobs?: ExtensionAsyncJobAccess): ExtensionRunner {
 	);
 }
 
+<<<<<<< HEAD
 describe("ExtensionContext async job access", () => {
 	it("defaults to null and no-op cancel outside a session", () => {
+||||||| 571236a1085b
+describe("ExtensionRunner async job context", () => {
+	it("defaults to null and no-op cancel outside a session", () => {
+=======
+describe("ExtensionRunner async job context", () => {
+	it("has no async job access outside a session", () => {
+>>>>>>> 899836acd5f0
 		const ctx = createRunner().createContext();
 		expect(ctx.getAsyncJobSnapshot()).toBeNull();
 		expect(ctx.cancelAsyncJob("job-1")).toBe(false);
+<<<<<<< HEAD
 		expect(ctx.startAsyncJob).toBeUndefined();
 		expect(ctx.startAgent).toBeUndefined();
+||||||| 571236a1085b
+=======
+		expect(ctx.backgroundToolCall("call-1")).toBeUndefined();
+>>>>>>> 899836acd5f0
 	});
 
 	it("cancels through the owning session", () => {

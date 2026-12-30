@@ -242,9 +242,17 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: {
 				getApiKey: async () => "test-key",
+<<<<<<< HEAD
 				find: (provider: string, id: string) =>
 					provider === model.provider && id === model.id ? model : undefined,
 				isUsingOAuth: () => false,
+||||||| 571236a1085b
+			modelRegistry: { getApiKey: async () => "test-key" } as never,
+=======
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+				getAvailable: () => [],
+>>>>>>> 899836acd5f0
 			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,
@@ -260,6 +268,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
 						},
 						emit: async () => undefined,
+						hasHandlers: () => false,
+						hasHandlersThatMaySwitchModel: () => false,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {
@@ -285,7 +295,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
 				return {
-					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+					systemPrompt: [`${base}\n# Tool Commands\n${catalog.join(",")}`, ...append],
 					toolCommandCatalogNames: catalog,
 				};
 			},
@@ -841,7 +851,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	});
 
 	it("never notices catalog tools the rebuild exposes, nor ones unmounted before delivery (#7139)", async () => {
-		const { session, contexts } = newSession({ toolCommands: true, responses: 3, exposeToolCommandCatalog: true });
+		const { session, contexts } = newSession({ toolCommands: true, responses: 4, exposeToolCommandCatalog: true });
 		// The pending add is only marked announced at delivery, so an unmount coalesces it away.
 		await session.refreshMCPTools([FETCH]);
 		await session.refreshMCPTools([]);
@@ -855,6 +865,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.proposeHeadRefresh();
 		await session.prompt("third");
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
+		// An unmount whose rebuild renders the catalog without the command needs no notice either.
+		await session.refreshMCPTools([SEARCH]);
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("fourth");
+		expect(session.systemPrompt.join("\n")).not.toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
 		expect(noticeMessages(session)).toHaveLength(0);
 	});
@@ -1005,14 +1020,50 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
 	});
 
-	it.each([false, true])(
-		"delivers a pending mount despite a maintenance rebuild (before_agent_start override: %p)",
-		async override => {
+	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a %s override", async origin => {
+		const override = ["private absolute override"];
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: override,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
+		if (origin === "direct") {
+			await session.prompt("use the mounted device", { tag: "opening-mount" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the mounted device",
+				tag: "staged-mount",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([override]);
+		expectOneNotice(contexts[0], [SEARCH.name]);
+		const wire = JSON.stringify(contexts[0]);
+		const notice = wire.indexOf(SEARCH.name);
+		const input = wire.indexOf("use the mounted device");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
+	});
+
+	it.each([
+		{ override: false, prefixBound: false },
+		{ override: true, prefixBound: false },
+		{ override: false, prefixBound: true },
+	])(
+		"delivers a pending mount despite maintenance (override: $override, bound prefix: $prefixBound)",
+		async ({ override, prefixBound }) => {
 			const replacementPrompt = ["extension replacement"];
 			const { session, contexts, systemPrompts } = newSession({
 				toolCommands: true,
 				responses: 2,
 				exposeToolCommandCatalog: true,
+				prefixBound,
 				beforeAgentStartSystemPrompt: override ? replacementPrompt : undefined,
 			});
 			await session.refreshMCPTools([SEARCH]);
@@ -1055,6 +1106,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			toolCommands: true,
 			responses: 1,
 			exposeToolCommandCatalog: true,
+			appendBlock: "<project-context>other instructions</project-context>",
 			beforeAgentStartSystemPrompt: base => [base[0], ...base.slice(1).map(() => "rewritten"), "extension policy"],
 		});
 		await session.refreshMCPTools([SEARCH]);
@@ -1065,14 +1117,15 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 
 	it.each([
 		["keeps", (base: string[]) => [...base, "extension policy"], 0],
+		["keeps only", (base: string[]) => ["replacement header", ...base.slice(1)], 0],
 		["rewrites", (base: string[]) => [base[0]!, ...base.slice(1).map(() => "rewritten")], 1],
 	])(
-		"announces a routed command only when a before_agent_start override %s the route block",
+		"reconciles routed-command notices when a before_agent_start override %s the route block",
 		async (_shape, override, notices) => {
 			const { session, contexts } = newSession({
 				toolCommands: true,
 				responses: 1,
-				appendBlock: "mcp routes",
+				appendBlock: "<project-context>mcp routes</project-context>",
 				beforeAgentStartSystemPrompt: override,
 			});
 			await session.refreshMCPTools([SEARCH]);

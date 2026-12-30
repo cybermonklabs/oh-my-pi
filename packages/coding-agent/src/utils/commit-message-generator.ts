@@ -2,7 +2,7 @@
  * Generate commit messages from diffs using a smol, fast model.
  * Follows the same pattern as title-generator.ts.
  */
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -14,6 +14,7 @@ import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model
 import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 
 const COMMIT_SYSTEM_PROMPT = prompt.render(commitSystemPrompt);
@@ -107,8 +108,11 @@ export async function generateCommitMessage(
 		return null;
 	}
 	const userMessage = `<diff>\n${truncatedDiff}\n</diff>`;
+	// After OpenAI refuses the diff with `cyber_policy`, this request's walk skips its other OpenAI and unknown-family
+	// candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const candidate of candidates) {
+	for (const candidate of walk.candidates(candidates, entry => entry.model)) {
 		const apiKey = await registry.getApiKey(candidate.model, sessionId);
 		if (!apiKey) continue;
 
@@ -128,7 +132,14 @@ export async function generateCommitMessage(
 							sessionId,
 							maxTokens,
 							reasoning: toReasoningEffort(candidate.thinkingLevel),
+<<<<<<< HEAD
 							oneOff: true,
+||||||| 571236a1085b
+=======
+							// An isolated task commits from beside the agent loop, so
+							// `/pause` holds the request here.
+							beforeDispatch: agentPauseGate.dispatchHold(),
+>>>>>>> 899836acd5f0
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.
@@ -139,6 +150,7 @@ export async function generateCommitMessage(
 			);
 
 			if (response.stopReason === "error") {
+				walk.note(candidate.model, response);
 				logger.debug("commit-msg-generator: error", { model: candidate.model.id, error: response.errorMessage });
 				continue;
 			}
@@ -156,6 +168,7 @@ export async function generateCommitMessage(
 			logger.debug("commit-msg-generator: generated", { model: candidate.model.id, msg });
 			return msg;
 		} catch (err) {
+			walk.note(candidate.model, err);
 			logger.debug("commit-msg-generator: error", {
 				model: candidate.model.id,
 				error: err instanceof Error ? err.message : String(err),

@@ -32,6 +32,7 @@ import { isSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
+	SlashCommandHost,
 	SlashCommandResult,
 	SlashCommandRuntime,
 	SlashCommandSpec,
@@ -190,6 +191,17 @@ export function buildTuiBuiltinSlashCommands(
  */
 export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = BUILTIN_SLASH_COMMAND_REGISTRY;
 
+/** Host hooks shared by typed built-ins and extension `sendUserInput`. */
+export function tuiSlashCommandHost(ctx: InteractiveModeContext): SlashCommandHost {
+	return {
+		output: text => ctx.showStatus(text),
+		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: () => reloadTuiPluginState(ctx),
+		notifySessionPinChanged: (sessionId, pinned) => ctx.applySessionPin(sessionId, pinned),
+	};
+}
+
 /**
  * Execute a builtin slash command in the interactive TUI.
  *
@@ -273,9 +285,30 @@ async function dispatchBuiltinSlashCommand(
  * status line (or a titled report panel via `runtime.report`) and the runtime
  * resolves the session facts from `session`.
  */
+<<<<<<< HEAD
 function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: AgentSession): SlashCommandRuntime {
 	const { sessionManager, settings } = session;
+||||||| 571236a1085b
+function buildTuiSlashCommandRuntime(
+	ctx: InteractiveModeContext,
+	facts: Pick<SlashCommandRuntime, "session" | "sessionManager" | "settings" | "cwd">,
+	command: SlashCommandSpec,
+	multilineReport = false,
+): SlashCommandRuntime {
+	const showReport = (title: string, text: string) => {
+		ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
+	};
+=======
+function buildTuiSlashCommandRuntime(
+	ctx: InteractiveModeContext,
+	facts: Pick<SlashCommandRuntime, "session" | "sessionManager" | "settings" | "cwd">,
+	command: SlashCommandSpec,
+	multilineReport = false,
+): SlashCommandRuntime {
+	const host = tuiSlashCommandHost(ctx);
+>>>>>>> 899836acd5f0
 	return {
+<<<<<<< HEAD
 		session,
 		sessionManager,
 		settings,
@@ -286,6 +319,24 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 		reloadPlugins: restartExtensions => reloadTuiPluginState(ctx, restartExtensions),
 		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
+||||||| 571236a1085b
+		...facts,
+		output: (text: string) => {
+			if (multilineReport && text.includes("\n")) showReport(command.description, text);
+			else ctx.showStatus(text);
+		},
+		report: (title: string, text: string) => showReport(title, text),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: () => reloadTuiPluginState(ctx),
+		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
+=======
+		...facts,
+		...host,
+		output: text => {
+			if (multilineReport && text.includes("\n")) host.report?.(command.description, text);
+			else host.output(text);
+		},
+>>>>>>> 899836acd5f0
 	};
 }
 

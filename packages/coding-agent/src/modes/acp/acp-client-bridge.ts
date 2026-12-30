@@ -24,6 +24,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "../../session/client-bridge";
+import { fitsAcpLine } from "./acp-line-limit";
 
 /** Longest wait for the client to read the probe file back. */
 const PROBE_TIMEOUT_MS = 5000;
@@ -109,6 +110,7 @@ export function createAcpClientBridge(
 	}
 
 	if (capabilities.writeTextFile) {
+		bridge.canWriteTextFile = params => fitsAcpLine({ sessionId, path: params.path, content: params.content });
 		bridge.writeTextFile = async params => {
 			await connection.writeTextFile({
 				sessionId,

@@ -352,6 +352,52 @@ describe("log_experiment", () => {
 		expect((await vcs.requireGit(dir).statusPorcelain({})).trim()).toBe("");
 		expect(await git(dir, ["log", "-1", "--pretty=%B"])).toContain("improvement");
 	});
+
+	it("on an autoresearch branch, keep from a subdirectory session commits the subdirectory's edit", async () => {
+		const dir = await repo("branch");
+		const sub = path.join(dir, "pkg");
+		await write(sub, "src/store.ts", "export const v = 1;\n");
+		await write(sub, "autoresearch.sh", "#!/usr/bin/env bash\necho METRIC m=1\n");
+		await $`git add -A && git commit -m seed`.cwd(dir).quiet();
+		const previousCwd = process.cwd();
+		process.chdir(sub);
+		try {
+			const t = tools(sub);
+			await t.init({ name: "x", primary_metric: "m", scope_paths: ["src"] });
+			await write(sub, "src/store.ts", "export const v = 2;\n");
+			await t.seedRun();
+			await t.log({ metric: 42, status: "keep", description: "improvement" });
+			expect(await git(dir, ["log", "-1", "--pretty=%s"])).toBe("improvement");
+			expect(await git(dir, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])).toBe("pkg/src/store.ts");
+			expect((await vcs.requireGit(dir).statusPorcelain({})).trim()).toBe("");
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
+
+	it("on a non-autoresearch branch, discard from a subdirectory session reverts only the subdirectory's edit", async () => {
+		const dir = await repo("main");
+		const sub = path.join(dir, "pkg");
+		await write(dir, "src/edit-me.ts", "export const root = 1;\n");
+		await write(sub, "src/edit-me.ts", "export const v = 1;\n");
+		await $`git add -A && git commit -m seed`.cwd(dir).quiet();
+		await write(sub, "autoresearch.sh", "#!/usr/bin/env bash\necho METRIC m=1\n");
+		// The user's own edit at the repository root, outside the session directory.
+		await write(dir, "src/edit-me.ts", "export const root = 2;\n");
+		const previousCwd = process.cwd();
+		process.chdir(sub);
+		try {
+			const t = tools(sub);
+			await t.init({ name: "x", primary_metric: "m", scope_paths: ["src"] });
+			await t.seedRun(["autoresearch.sh"]);
+			await write(sub, "src/edit-me.ts", "export const v = 2;\n");
+			await t.log({ metric: 12, status: "discard", description: "regress" });
+			expect(fs.readFileSync(path.join(sub, "src", "edit-me.ts"), "utf8")).toBe("export const v = 1;\n");
+			expect(fs.readFileSync(path.join(dir, "src", "edit-me.ts"), "utf8")).toBe("export const root = 2;\n");
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
 });
 
 describe("update_notes", () => {

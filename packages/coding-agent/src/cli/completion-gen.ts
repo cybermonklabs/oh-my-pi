@@ -70,7 +70,12 @@ const NAMED_SOURCES: Record<string, ValueSource> = {
 	tools: { kind: "list", values: BUILTIN_TOOL_NAMES },
 	"session-dir": DIR,
 	"plugin-dir": DIR,
+<<<<<<< HEAD
 	"trusted-extension": ABSOLUTE_FILE,
+||||||| 571236a1085b
+=======
+	"session-id": { kind: "value" },
+>>>>>>> 899836acd5f0
 };
 
 function optionsValue(desc: FlagDescriptor | ArgDescriptor): ValueSource | undefined {

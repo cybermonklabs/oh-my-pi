@@ -161,6 +161,9 @@ fn errno_of(err: &io::Error, text: &[u8]) -> i32 {
 			K::TooManyLinks => libc::EMLINK,
 			K::OutOfMemory => libc::ENOMEM,
 			K::BrokenPipe => libc::EPIPE,
+			// A typed `NotSeekable` (a provider file, `vfs.rs`) has the text
+			// "Illegal seek" (`diag::posix_text`), which no fallback below reads.
+			K::NotSeekable => libc::ESPIPE,
 			_ if text == b"Input/output error" => libc::EIO,
 			_ if text == b"Too many levels of symbolic links" => libc::ELOOP,
 			_ if text == b"Bad file descriptor" => libc::EBADF,
@@ -552,6 +555,7 @@ fn start(fs: &mut dyn Fs, req: &FsReq) -> FsPoll<FsAns> {
 				file: None,
 				data: data.clone(),
 				done: 0,
+				mark: None,
 			}))
 		},
 		FsReq::UserDb(q) => map(fs.user_db(q), FsAns::Users),
@@ -672,16 +676,28 @@ struct WriteAll {
 	data: BString,
 	/// Bytes written so far.
 	done: usize,
+	/// The chunk a writer thread took last, settled before the next write
+	/// or the flush.
+	mark: Option<crate::bash::Mark>,
 }
 
 impl FsPending<FsAns> for WriteAll {
 	fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<FsAns>> {
 		loop {
 			if let Some(file) = &mut self.file {
+				if let Some(mark) = &self.mark {
+					std::task::ready!(file.poll_settle_marked(cx, std::slice::from_ref(mark)))?;
+					self.mark = None;
+				}
 				if self.done < self.data.len() {
-					match file.poll_write(cx, &self.data[self.done..]) {
-						Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-						Poll::Ready(Ok(n)) => self.done += n,
+					match file.poll_write_marked(cx, &self.data[self.done..]) {
+						Poll::Ready(Ok((0, _))) => {
+							return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+						},
+						Poll::Ready(Ok((n, mark))) => {
+							self.done += n;
+							self.mark = mark;
+						},
 						Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
 						Poll::Pending => return Poll::Pending,
 					}
@@ -710,11 +726,33 @@ impl FsPending<FsAns> for WriteAll {
 	}
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+	/// A seek a provider file cannot take fails with the typed
+	/// `NotSeekable` (`vfs.rs`), not a raw OS error: it is `ESPIPE` on every
+	/// platform, since errno 0 would make `syserror` print `Success`.
+	#[test]
+	fn a_typed_unseekable_error_is_espipe() {
+		#[cfg(unix)]
+		let espipe = libc::ESPIPE;
+		#[cfg(not(unix))]
+		let espipe = super::posix::ESPIPE;
+		let err = super::FsErr::of(&std::io::Error::from(std::io::ErrorKind::NotSeekable));
+		assert_eq!((err.errno, err.text.to_string().as_str()), (espipe, "Illegal seek"));
+	}
+
+	#[cfg(windows)]
 	#[test]
 	fn unmapped_host_errors_are_eio() {
 		let sharing_violation = std::io::Error::from_raw_os_error(32);
 		assert_eq!(super::errno_of(&sharing_violation, b""), super::posix::EIO);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_pipe_that_cannot_seek_is_espipe() {
+		let not_seekable = std::io::Error::from(std::io::ErrorKind::NotSeekable);
+		assert_eq!(super::errno_of(&not_seekable, b"Illegal seek"), super::posix::ESPIPE);
+		assert_eq!(super::posix::text(super::posix::ESPIPE), "Illegal seek");
 	}
 }

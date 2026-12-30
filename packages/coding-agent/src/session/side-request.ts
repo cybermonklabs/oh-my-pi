@@ -131,6 +131,7 @@ export async function completeSideRequest(
 		const streamOptions: SimpleStreamOptions = {
 			apiKey: modelRegistry.resolver(model, sessionId),
 			signal,
+			beforeDispatch: agentPauseGate.dispatchHold(signal),
 			sessionId: request.routingSessionId,
 			// Side requests are formatting work; a forced tool call also rules out thinking on some providers.
 			disableReasoning: true,
@@ -147,11 +148,11 @@ export async function completeSideRequest(
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);
 		if (response.stopReason === "aborted" || signal.aborted) {
-			throw new Error(response.errorMessage ?? `${request.oneshotKind} request aborted`);
+			throw new Error(errorDisplayText(response) ?? `${request.oneshotKind} request aborted`);
 		}
 		if (response.stopReason !== "error") return response;
 		failure = response;
 	}
-	if (failure) throw new Error(failure.errorMessage ?? `${request.oneshotKind} request failed`);
+	if (failure) throw new Error(errorDisplayText(failure) ?? `${request.oneshotKind} request failed`);
 	return undefined;
 }

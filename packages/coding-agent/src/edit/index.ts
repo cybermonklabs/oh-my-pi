@@ -42,7 +42,7 @@ import {
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { isRemoteTextWritable, remoteMirrorPath, remoteMirrorUrl, writeRemoteMirror } from "./remote-mirror";
 import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import { type FileDiagnosticsResult, hasUnverifiedDiagnostics } from "../tools/details/lsp";
 import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -59,10 +59,20 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+<<<<<<< HEAD
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
+||||||| 571236a1085b
+import { ToolError } from "../tools/tool-errors";
+import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
+import { type EditMode } from "../tools/details/edit";
+=======
+import { cfgGrepMaxColumns } from "../tools/settings";
+import { ToolAbortError, ToolError } from "../tools/tool-errors";
+import { type EditMode } from "../tools/details/edit";
+>>>>>>> 899836acd5f0
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -222,6 +232,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
 				sourcePolicy: cfgOperatorLspSources.get(session.settings),
+				lspSession: session.lspSession,
 			})
 		: writethroughNoop;
 }
@@ -232,11 +243,17 @@ function operationFromNative(op: string): Operation | undefined {
 
 /**
  * Narrowest per-line cap, in UTF-8 bytes, at which any tool may have cut a line it displayed: grep's
- * fixed byte cap or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes).
+ * `grep.maxColumns` or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes),
+ * where 0 sets none. It never rises above grep's default of 512: whatever the column caps say, a
+ * read's byte budget can show only the head of a line longer than it.
  */
 function displayMaxColumns(settings: ToolSession["settings"]): number {
-	const readMaxColumns = resolveOutputMaxColumns(settings);
-	return readMaxColumns > 0 ? Math.min(readMaxColumns, DEFAULT_MAX_COLUMN) : DEFAULT_MAX_COLUMN;
+	let narrowest = cfgGrepMaxColumns.default;
+	const readMaxColumns = Math.floor(resolveOutputMaxColumns(settings));
+	const grepMaxColumns = Math.floor(cfgGrepMaxColumns.get(settings));
+	if (readMaxColumns > 0) narrowest = Math.min(narrowest, readMaxColumns);
+	if (grepMaxColumns > 0) narrowest = Math.min(narrowest, grepMaxColumns);
+	return narrowest;
 }
 
 function parseDiagnostics(json: string | undefined): FileDiagnosticsResult | undefined {
@@ -265,6 +282,8 @@ function mergeDiagnosticsWithWarnings(
 	return {
 		...diagnostics,
 		messages: [...warningMessages, ...diagnostics.messages],
+		// The warnings have no reporting server: drop the per-message servers, which would no longer line up.
+		messageServers: undefined,
 		summary: `${diagnostics.summary}; Patch warnings: ${warnings.length}`,
 	};
 }
@@ -289,7 +308,11 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		...(file.rejection ? { rejected: file.rejection } : {}),
 		meta: outputMeta()
-			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
+			.diagnostics(
+				diagnostics?.summary ?? "",
+				diagnostics?.messages ?? [],
+				hasUnverifiedDiagnostics(diagnostics ?? {}),
+			)
 			.get(),
 	};
 }
@@ -580,6 +603,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
+	#description: { mode: EditMode; variant: Model["editPromptVariant"] | undefined; value: string } | undefined;
+	#customFormat: { mode: EditMode; value: { syntax: "lark"; definition: string } | undefined } | undefined;
 
 	constructor(
 		private readonly session: ToolSession,
@@ -587,10 +612,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
-		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
-		// else, and an open native session roots the resolver that captures this tool and its session.
-		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
-		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		// A call that streamed its arguments but never executed (blocked, denied) and that the loop did not
+		// settle is closed by nothing else, and an open native session roots the resolver that captures this
+		// tool and its session. Over the map alone: the session keeps this callback until it ends, and must
+		// not keep a tool the registry retired (an `edit.mode` change builds a new one) alive with it.
 		const sessions = this.#sessions;
 		session.registerDisposeCallback?.(() => {
 			for (const open of sessions.values()) open.native.close();
@@ -612,7 +637,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
-		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+		const mode = this.mode;
+		const model = this.session.getActiveModel?.();
+		const variant = model?.editPromptVariant;
+		const cached = this.#description;
+		if (cached && Object.is(cached.mode, mode) && Object.is(cached.variant, variant)) return cached.value;
+		const value = resolveEditToolDescription(mode, model);
+		this.#description = { mode, variant, value };
+		return value;
 	}
 
 	get parameters(): TInput {
@@ -639,8 +671,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get customFormat(): { syntax: "lark"; definition: string } | undefined {
 		if (this.#magic) return MAGIC_EDIT_GRAMMAR;
-		const definition = editGrammar(this.mode);
-		return definition === null ? undefined : { syntax: "lark", definition };
+		const mode = this.mode;
+		const cached = this.#customFormat;
+		if (cached && Object.is(cached.mode, mode)) return cached.value;
+		const definition = editGrammar(mode);
+		this.#customFormat = { mode, value: definition === null ? undefined : { syntax: "lark", definition } };
+		return this.#customFormat.value;
 	}
 
 	get customWireName(): string | undefined {
@@ -767,6 +803,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			this.#sessions.get(oldestId)?.native.close();
 			this.#sessions.delete(oldestId);
 		}
+		// Releases the session while this call still owns it: `execute` takes it out of the map when the
+		// edit begins, and a reopen or an eviction already closed it.
+		const release = (): void => {
+			if (this.#sessions.get(init.toolCallId) !== open) return;
+			this.#sessions.delete(init.toolCallId);
+			open.native.close();
+		};
 		return {
 			push: delta => {
 				streamed += delta;
@@ -791,10 +834,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				open.argsVersion++;
 				open.native.finish();
 			},
-			cancel: () => {
-				open.native.close();
-				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-			},
+			cancel: release,
+			// The call is over; it never reached `execute` (blocked, denied, invalid, skipped) unless it is gone.
+			settle: release,
 		};
 	}
 
@@ -833,67 +875,84 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		context?: AgentToolContext,
 		rawSnapshot?: string,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		let open = this.#sessions.get(toolCallId);
+		// Serialized before the streamed session is taken over: a throw here leaves it to the loop's settle.
 		const argsJson = JSON.stringify(params);
-		if (open && open.finalArgsJson !== argsJson) {
-			open.native.close();
-			this.#sessions.delete(toolCallId);
-			open = undefined;
-		}
-		if (open) {
-			// The streamed session was opened before any signal existed; URL targets
-			// resolved during apply honor this call's abort.
-			open.resolveContext.signal = signal;
-		} else {
-			// No deltas were streamed (non-streaming provider, inline recovery,
-			// Cursor batch frames), or a pre-execution hook revised the arguments:
-			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, signal);
-			open.native.setArgsJson(argsJson);
-			open.native.finish();
-		}
-		open.argsJson = () => argsJson;
-		open.argsVersion++;
-		open.applying = true;
-		const current = open;
-		const editSession = open.native;
-		const batch = getLspBatchRequest(context?.toolCall);
 		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
 		const checkoutNotices = new Map<string, string>();
+		let open = this.#sessions.get(toolCallId);
+		// The edit takes the streamed session over here, so the loop's settle of this call leaves it alone.
+		// From here this call closes it, however the call ends.
+		if (open) this.#sessions.delete(toolCallId);
 		let outcome;
 		try {
-			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
-				async (_error, request) => {
-					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
-						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
+			if (open && open.finalArgsJson !== argsJson) {
+				open.native.close();
+				open = undefined;
+			}
+			if (open) {
+				// The streamed session was opened before any signal existed; URL targets
+				// resolved during apply honor this call's abort.
+				open.resolveContext.signal = signal;
+			} else {
+				// No deltas were streamed (non-streaming provider, inline recovery,
+				// Cursor batch frames), or a pre-execution hook revised the arguments:
+				// the parsed args are the whole effective payload.
+				open = this.#openSession(false, signal);
+				open.native.setArgsJson(argsJson);
+				open.native.finish();
+			}
+			open.argsJson = () => argsJson;
+			open.argsVersion++;
+			open.applying = true;
+			const current = open;
+			const batch = getLspBatchRequest(context?.toolCall);
+			try {
+				outcome = await current.native.apply(
+					{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, signal },
+					async (_error, request) => {
+						if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
+							throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
+								path: request.path,
+							});
+						}
+						const response = await this.#write(request, current, signal);
+						const notice = resolveCheckoutNotice?.({
 							path: request.path,
+							moveTo: request.moveTo,
+							followSymlinks: request.op !== "delete",
+						});
+						if (notice !== undefined) {
+							checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+						}
+						return response;
+					},
+				);
+				if (outcome.isError && batch?.flush) {
+					try {
+						await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+					} catch (error) {
+						// The flush can still fail on its own (an earlier batch file that
+						// cannot be read back, say); after a cancel, the cancel outcome, which
+						// names what this call changed, is the result.
+						if (outcome.errorKind !== "cancelled") throw error;
+						logger.debug("LSP batch flush after a cancelled edit failed", {
+							batchId: batch.id,
+							error: error instanceof Error ? error.message : String(error),
 						});
 					}
-					const response = await this.#write(request, current, signal);
-					const notice = resolveCheckoutNotice?.({
-						path: request.path,
-						moveTo: request.moveTo,
-						followSymlinks: request.op !== "delete",
-					});
-					if (notice !== undefined) {
-						checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
-					}
-					return response;
-				},
-			);
-			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				}
+			} catch (error) {
+				if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				throw error;
 			}
-		} catch (error) {
-			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-			throw error;
 		} finally {
-			editSession.close();
-			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
+			open?.native.close();
 		}
 
 		if (outcome.isError) {
+			// No write began after the abort; the text names what this call's
+			// earlier writes changed.
+			if (outcome.errorKind === "cancelled") throw new ToolAbortError(outcome.text);
 			return {
 				content: [{ type: "text", text: outcome.text }],
 				details: { diff: "", errorKind: outcome.errorKind },
@@ -1308,6 +1367,23 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	}
 
 	async #write(request: EditWriteRequest, call: EditCall, signal?: AbortSignal): Promise<EditWriteResponse> {
+		// Last check before anything touches disk: an aborted call begins no
+		// write. Past it, `apply` does not interrupt the write; an abort that
+		// lands meanwhile is seen only where a step below checks the signal:
+		// - a remote target's write hands the signal to its scheme's `update`
+		//   hook; an abort seen there fails the write;
+		// - the ACP bridge route checks once more just before it calls the
+		//   client; an abort seen there fails the write ("Operation aborted"),
+		//   and nothing is written;
+		// - otherwise the change lands (on disk, or through the client), and the
+		//   LSP notice that follows it goes out even after the abort (bounded by
+		//   its own 2 s timeout): the write succeeds.
+		// A failed write ends the call as `write_failed`, naming no earlier
+		// file, or, in a call that closes an LSP batch, as the batch flush's
+		// error when that flush fails too. A write that succeeds is named by
+		// the next write's `cancelled` outcome; as the call's last write, the
+		// call succeeds.
+		if (signal?.aborted) return { written: "", cancelled: true };
 		const fetched = call.fetched.get(request.path);
 		if (fetched) return this.#writeRemote(fetched, request, signal);
 		const unfetched = remoteMirrorUrl(request.path);
@@ -1331,11 +1407,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			journal(request.path, null);
 			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[{ filePath: request.path, type: FileChangeType.Deleted }],
-					signal,
-				);
+				await notifyWorkspaceWatchedFiles(this.session.cwd, [
+					{ filePath: request.path, type: FileChangeType.Deleted },
+				]);
 			}
 			this.session.bumpFileMutationVersion?.(request.path);
 			const diagnostics =
@@ -1365,14 +1439,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			journal(request.path, null);
 			journal(request.moveTo, request.content, destination);
 			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[
-						{ filePath: request.path, type: FileChangeType.Deleted },
-						{ filePath: request.moveTo, type: FileChangeType.Created },
-					],
-					signal,
-				);
+				await notifyWorkspaceWatchedFiles(this.session.cwd, [
+					{ filePath: request.path, type: FileChangeType.Deleted },
+					{ filePath: request.moveTo, type: FileChangeType.Created },
+				]);
 			}
 			this.session.bumpFileMutationVersion?.(request.path);
 			this.session.bumpFileMutationVersion?.(request.moveTo);

@@ -17,6 +17,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { HubRecentLine } from "../pickers/agent-hub";
+import type { ImagePlaceholderLink } from "../../transcript/tool-block";
 
 /** Terminal-only facts on a `tool` node's `term` prop (the tool block's plus the view's). */
 export interface ToolTerm {
@@ -50,11 +51,7 @@ export interface ToolTerm {
 	/** False when the terminal should suppress inline result pictures. */
 	readonly showImages?: false;
 	/** The result's image placeholders in order: where a look draws one, it links to its image. */
-	readonly imageLinks?: readonly {
-		readonly text: string;
-		readonly blob: string;
-		readonly source?: string;
-	}[];
+	readonly imageLinks?: readonly ImagePlaceholderLink[];
 	readonly [fact: string]: unknown;
 }
 

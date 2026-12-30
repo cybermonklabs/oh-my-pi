@@ -276,13 +276,17 @@ export interface Hover {
  */
 export interface LinterClient {
 	/** Format file content. Returns formatted content. */
-	format(filePath: string, content: string): Promise<string>;
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
-	/** Get diagnostics for a file. Content should already be written to disk. */
-	lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]>;
+	/**
+	 * Get diagnostics for a file. Content should already be written to disk. `budgetMs` is how long the caller waits
+	 * for the result: a client that bounds its own runs must not end one sooner. A run the client ends at a bound of
+	 * its own rejects, so that the caller does not read the file as clean.
+	 */
+	lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]>;
 
 	/** Dispose of any resources (e.g., LSP connection) */
-	dispose?(): void;
+	dispose?(): void | Promise<void>;
 }
 
 /** Factory function to create a LinterClient */
@@ -419,6 +423,17 @@ export interface LspServerCapabilities {
 	[key: string]: unknown;
 }
 
+/**
+ * Collects the edits a client applies for its server's `workspace/applyEdit` requests while
+ * a request of ours (a code action's command) runs. Each apply that starts while the watcher
+ * is registered adds its result to `edits` and holds a `landing` promise until its files are
+ * written (or its edit failed).
+ */
+export interface ServerEditWatcher {
+	edits: string[];
+	landing: Set<Promise<void>>;
+}
+
 /** Last busy and idle build-status notifications for a document, as client-wide sequence numbers. */
 export interface DocumentBuildStatus {
 	busySeq: number;
@@ -469,6 +484,8 @@ export interface LspClient {
 	startedAt?: number;
 	/** Serializes outbound JSON-RPC writes to the server process. */
 	writeQueue: Promise<void>;
+	/** Watchers of the edits the server applies through `workspace/applyEdit` (see {@link ServerEditWatcher}). */
+	serverEditWatchers?: Set<ServerEditWatcher>;
 	/** Open work-done progress tasks from the server (`$/progress` begun, not yet ended), by token. */
 	activeProgressTokens: Map<string | number, LspWorkProgress>;
 	/** Resolves when the server's initial project loading completes (or after timeout) */

@@ -30,18 +30,28 @@ import {
 	judgmentImagePatches,
 	resolveJudgmentImageInput,
 } from "@oh-my-pi/pi-catalog/compat/judgment-images";
+<<<<<<< HEAD
 import { resolveJudgmentBasePath, resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+||||||| 571236a1085b
+import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+=======
+import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+>>>>>>> 899836acd5f0
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
 import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
 import { openaiDecisionsWire } from "./openai-decisions";
@@ -236,6 +246,13 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	imageInput?: JudgmentImageInput;
 	/** Fields merged over every encoded request body (e.g. OpenRouter `provider` routing preferences). */
 	extraBody?: Record<string, unknown>;
+	/** The catalog model this judge asks; when set, each judgment passes the process's model-call guard. */
+	catalogModel?: Model;
+	/**
+	 * Whether a variable sent this judge's requests away from the vendor's own
+	 * address; such a judge, given no fetch, trusts the `NODE_EXTRA_CA_CERTS` CA.
+	 */
+	redirected?: boolean;
 }
 
 /** Per-call options for {@link NativeJudge.judge}. */
@@ -421,6 +438,7 @@ export class NativeJudge implements Judge {
 	readonly #maxQuestions: number | undefined;
 	readonly #imageInput: JudgmentImageInput | undefined;
 	readonly #extraBody: Record<string, unknown> | undefined;
+	readonly #catalogModel: Model | undefined;
 
 	constructor(options: NativeJudgeOptions) {
 		this.#apiKey = options.apiKey;
@@ -431,7 +449,7 @@ export class NativeJudge implements Judge {
 		this.#basePath = options.basePath ?? "";
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		this.#fetch = vendorRequestFetch(options.fetch, options.redirected ?? false);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -439,12 +457,22 @@ export class NativeJudge implements Judge {
 		this.#maxQuestions = options.maxQuestions;
 		this.#imageInput = options.imageInput;
 		this.#extraBody = options.extraBody;
+		this.#catalogModel = options.catalogModel;
 		const optedIntoImages = options.supportsImages ?? this.#wire.imagesRequireOptIn !== true;
 		if (this.#wire.images !== undefined && optedIntoImages) this.supportsImages = true;
 		this.label = `${this.provider}/${this.model}`;
 	}
 
-	async judge<Q extends Questions>(
+	judge<Q extends Questions>(
+		request: JudgmentRequest<Q>,
+		options?: NativeJudgeCallOptions,
+	): Promise<JudgmentResult<Q>> {
+		// The state carries the session's text: a catalog model's judgment passes the model-call guard.
+		const model = this.#catalogModel;
+		return model ? guardModelRequest(model, () => this.#judge(request, options)) : this.#judge(request, options);
+	}
+
+	async #judge<Q extends Questions>(
 		request: JudgmentRequest<Q>,
 		options?: NativeJudgeCallOptions,
 	): Promise<JudgmentResult<Q>> {
@@ -512,7 +540,12 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
+<<<<<<< HEAD
 						onPartialUsage: usage => rejected.push(usage),
+||||||| 571236a1085b
+=======
+						beforeDispatch: options?.beforeDispatch,
+>>>>>>> 899836acd5f0
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -568,7 +601,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders),
+			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload, request);
@@ -637,9 +670,22 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
+<<<<<<< HEAD
 		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
+||||||| 571236a1085b
+		const target = this.#wire.target(this.baseUrl, this.model, key);
+=======
+		const target = this.#wire.target(this.baseUrl, this.model, key);
+		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor),
+		// and a wire may build its target from a root of its own. Only a target that is still not an
+		// absolute URL has no root, and is never sent.
+		if (!URL.canParse(target.url)) {
+			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
+		}
+>>>>>>> 899836acd5f0
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
@@ -652,20 +698,39 @@ export class NativeJudge implements Judge {
 		if (this.provider === "github-copilot") applyCopilotIdentity(headers, requestHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
-			const timeout = AbortSignal.timeout(this.#timeoutMs);
+			const catalogModel = this.#catalogModel;
 			let response: Response;
+			let sent = false;
 			try {
-				response = await this.#fetch(
-					target.url,
-					withInferenceUserAgent(target.url, {
-						method: "POST",
-						headers,
-						body,
-						signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-					}),
-				);
+				// Each attempt, retries included, holds before its timeout is armed:
+				// the timeout bounds the endpoint, not a caller's hold (`/pause`).
+				// The fetch starts in the same synchronous step as the last read of
+				// the hold's probe, so a gate that closed after the hold answered
+				// still holds the attempt. The model-call guards are read in that
+				// step too, before `sent` is set: each attempt (the first, each retry
+				// after a 408, 429 or 5xx backoff, and each auth-retry key) reads
+				// them after the hold, and a held one sends nothing and is not retried.
+				response = await dispatchWhenOpen(hold, signal, () => {
+					if (catalogModel) assertModelCallAllowed(catalogModel);
+					sent = true;
+					const timeout = AbortSignal.timeout(this.#timeoutMs);
+					const sentAt = Date.now();
+					const pending = this.#fetch(
+						target.url,
+						withInferenceUserAgent(target.url, {
+							method: "POST",
+							headers,
+							body,
+							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+						}),
+					);
+					notifyRequestDispatched(hold, sentAt);
+					return pending;
+				});
 			} catch (error) {
-				if (signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				// A hold that failed or was cancelled fails the judgment as itself:
+				// nothing was sent, so there is nothing to retry.
+				if (!sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
@@ -678,7 +743,9 @@ export class NativeJudge implements Judge {
 			const transient =
 				(response.status === 408 || response.status === 429 || response.status >= 500) &&
 				!isGatewayCredentialsExhausted(error);
-			if (!transient || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			// A cyber_policy refusal is never sent again, whatever its status (a gateway relays it as a 5xx): it
+			// ends here, and the model-call guard around `judge` records it.
+			if (!transient || AIError.isCyberPolicyRefusal(text) || attempt + 1 >= MAX_ATTEMPTS) throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}
@@ -712,6 +779,7 @@ function applyCopilotIdentity(
  * @throws ConfigurationError when the model's API is not a judgment API.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
+	model = withOpenAIVendorBaseUrl(model);
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}
@@ -726,6 +794,8 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
 		extraBody: openRouterDecisionsBody(model),
+		catalogModel: model,
+		redirected: isRedirectedOpenAIModel(model),
 	});
 }
 

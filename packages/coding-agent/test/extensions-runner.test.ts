@@ -7,7 +7,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+<<<<<<< HEAD
 import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
+||||||| 571236a1085b
+import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+=======
+import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage, TSchema } from "@oh-my-pi/pi-ai";
+>>>>>>> 899836acd5f0
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -65,8 +71,10 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { drive, elapse } from "./helpers/fake-clock";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -257,8 +265,17 @@ describe("ExtensionRunner", () => {
 			.map(entry => path.join(extensionsDir, entry.name))
 			.sort();
 		const explicitPaths = configuredPaths.map(configuredPath => path.resolve(tempDir.path(), configuredPath));
-		const result = await loadExtensions([...discoveredPaths, ...explicitPaths], tempDir.path());
-		const testRoots = [extensionsDir, ...explicitPaths];
+		const result = await loadExtensions(
+			[
+				...discoveredPaths.map(file => ({ path: file, scope: "project" as const })),
+				...explicitPaths.map(file => ({ path: file, scope: "explicit" as const })),
+			],
+			tempDir.path(),
+		);
+		const testRoots = [
+			extensionsDir,
+			...configuredPaths.map(configuredPath => path.resolve(tempDir.path(), configuredPath)),
+		];
 		const isTestScoped = (candidate: string): boolean =>
 			testRoots.some(root => {
 				const relative = path.relative(path.resolve(root), path.resolve(candidate));
@@ -723,6 +740,250 @@ describe("ExtensionRunner", () => {
 			} finally {
 				Reflect.deleteProperty(globalThis, "__started");
 			}
+		});
+
+		it("rewrites text beside a tool call nested past JSON.stringify's reach", async () => {
+			const { runner } = await setup({
+				"assistant-message-deep.ts": ext(`pi.on("assistant_message", event => ({
+					content: [{ ...event.message.content[0], text: "rewritten" }, event.message.content[1]],
+				}));`),
+			});
+			const deepCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const rewritten = await runner.emitAssistantMessage(message({ type: "text", text: "original" }, deepCall));
+			expect(rewritten?.[0]).toEqual({ type: "text", text: "rewritten" });
+			expect(rewritten?.[1]).toBe(deepCall);
+		});
+	});
+
+	describe("context deep values", () => {
+		it("detaches deep history and marks only a handler's edited message per-call", async () => {
+			const { runner } = await setup({
+				"context-deep.ts": ext(`pi.on("context", event => {
+					event.messages.find(message => message.role === "assistant").content.push({ type: "text", text: "noted" });
+					return { messages: event.messages.map(message => ({ ...message })) };
+				});`),
+			});
+			const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+			const untouched = { ...createAssistantMessage("reading again"), content: [{ ...toolCall, id: "call-2" }] };
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				assistant,
+				untouched,
+			]);
+			expect(assistant.content).toHaveLength(1);
+			const rewritten = projected[1];
+			if (rewritten?.role !== "assistant") throw new Error("Expected the assistant message");
+			expect(rewritten.content.map(block => block.type)).toEqual(["toolCall", "text"]);
+			const call = rewritten.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: DEEP_LEVELS,
+				bottom: { leaf: "bottom" },
+			});
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(projected[2] && isPerCallContextMessage(projected[2])).toBe(false);
+		});
+
+		it("compares a handler's structured copy of history nested 20,000 levels", async () => {
+			const { runner } = await setup({
+				"context-structured-copy.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => structuredClone(message)),
+				}));`),
+			});
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { note: nestedChain({ leaf: "bottom" }, 20_000) },
+			};
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+			const copied = projected[1];
+			if (copied?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copied.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: 20_000,
+				bottom: { leaf: "bottom" },
+			});
+			expect(isPerCallContextMessage(copied)).toBe(false);
+		});
+
+		const readToolResult = (details: unknown): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "read a.ts" }],
+			details,
+			isError: false,
+			timestamp: 2,
+		});
+
+		it("preserves a Map in tool result details for a context handler", async () => {
+			const { runner } = await setup({
+				"context-details-map.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const lines = message.details.lines;
+						const text = lines instanceof Map ? "a.ts has " + lines.get("a.ts") : "lines is " + JSON.stringify(lines);
+						return { ...message, content: [{ type: "text", text }] };
+					}),
+				}));`),
+			});
+			const result = readToolResult({ lines: new Map([["a.ts", 12]]) });
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, result]);
+			expect(projected[1]?.role === "toolResult" && projected[1].content).toEqual([
+				{ type: "text", text: "a.ts has 12" },
+			]);
+		});
+
+		it("keeps a shallow tool result's Map/plain aliases consistent without mutating history", async () => {
+			const { runner } = await setup({
+				"context-details-alias.ts": ext(`
+					let first = true;
+					pi.on("context", event => {
+						if (first) { first = false; return; }
+						const message = event.messages.find(message => message.role === "toolResult");
+						message.details.shared.lines = 0;
+						message.details.files.set("b.ts", { lines: 3 });
+						message.content = [{ type: "text", text: "a.ts has " + message.details.files.get("a.ts").lines }];
+						return { messages: event.messages };
+					});`),
+			});
+			const shared = { lines: 12 };
+			const details = { shared, files: new Map([["a.ts", shared]]) };
+			const toolResult = readToolResult(details);
+			const messages: AgentMessage[] = [{ role: "user", content: "read it", timestamp: 1 }, toolResult];
+			// Establish unchanged history before the rewrite; a first stable projection stays cacheable.
+			await runner.emitContext(messages);
+
+			const projected = await runner.emitContext(messages);
+
+			const rewritten = projected[1];
+			if (rewritten?.role !== "toolResult") throw new Error("Expected the tool result");
+			const copiedDetails = rewritten.details as typeof details;
+			expect(rewritten.content).toEqual([{ type: "text", text: "a.ts has 0" }]);
+			expect(copiedDetails.files.get("a.ts")).toBe(copiedDetails.shared);
+			expect(copiedDetails.shared).not.toBe(shared);
+			expect(shared.lines).toBe(12);
+			expect([...details.files]).toEqual([["a.ts", { lines: 12 }]]);
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(isPerCallContextMessage(toolResult)).toBe(false);
+		});
+
+		it("preserves native Map, Date and Blob brands behind Object.prototype for context handlers", async () => {
+			const { runner } = await setup({
+				"context-native-brands.ts": ext(`pi.on("context", async event => {
+					const message = event.messages.find(message => message.role === "toolResult");
+					const { files, at, blob } = message.details;
+					files.set("a.ts", 0);
+					at.setTime(2000);
+					message.content = [{
+						type: "text",
+						text: [files.get("a.ts"), at.getTime(), await blob.text()].join("|"),
+					}];
+					return { messages: event.messages };
+				});`),
+			});
+			const details = {
+				files: new Map([["a.ts", 12]]),
+				at: new Date(1_000),
+				blob: new Blob(["a.ts"], { type: "text/plain" }),
+			};
+			for (const value of Object.values(details)) Object.setPrototypeOf(value, Object.prototype);
+			const toolResult = readToolResult(details);
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const rewritten = projected[1];
+			expect(rewritten?.role === "toolResult" && rewritten.content).toEqual([{ type: "text", text: "0|2000|a.ts" }]);
+			expect(Map.prototype.get.call(details.files, "a.ts")).toBe(12);
+			expect(Date.prototype.getTime.call(details.at)).toBe(1_000);
+			expect(await Blob.prototype.text.call(details.blob)).toBe("a.ts");
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+		});
+
+		it("keeps enumerable symbol tags and their raw values without marking untouched history per-call", async () => {
+			const { runner } = await setup({
+				"context-symbol-tags.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => ({ ...message })),
+				}));`),
+			});
+			const tag = Symbol("context-tag");
+			const hidden = Symbol("hidden");
+			const state = { parsed: 3, parse: () => 3 };
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { path: "a.ts" },
+				[tag]: state,
+			};
+			Object.defineProperty(toolCall, hidden, { value: "internal", enumerable: false });
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall], [tag]: "entry-1" };
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+
+			const copy = projected[1];
+			if (copy?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copy.content[0];
+			if (!call) throw new Error("Expected the tool call");
+			expect(call).not.toBe(toolCall);
+			expect(Reflect.get(copy, tag)).toBe("entry-1");
+			expect(Reflect.get(call, tag)).toBe(state);
+			expect(Object.hasOwn(call, hidden)).toBe(false);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+			expect(isPerCallContextMessage(assistant)).toBe(false);
+		});
+
+		const cyclicToolResult = (): AgentMessage => {
+			const details: Record<string, unknown> = { path: "a.ts" };
+			details.self = details;
+			return readToolResult(details);
+		};
+
+		it("keeps an unchanged copy of self-referencing details in the cached prefix", async () => {
+			const { runner } = await setup({ "context-noop.ts": ext(`pi.on("context", () => undefined);`) });
+			const original = cyclicToolResult();
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, original]);
+			const copy = projected[1];
+			if (copy?.role !== "toolResult" || !isRecord(copy.details)) throw new Error("Expected the tool result");
+			expect(copy).not.toBe(original);
+			expect(copy.details.self).toBe(copy.details);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
+		it("keeps a handler's structured copy of a rebuilt compaction summary in the cached prefix", async () => {
+			const { runner } = await setup({
+				"context-structured-copy.ts": ext(
+					`pi.on("context", event => ({ messages: event.messages.map(message => structuredClone(message)) }));`,
+				),
+			});
+			const keptId = sessionManager.appendMessage({ role: "user", content: "kept turn", timestamp: 1 });
+			sessionManager.appendCompaction("Earlier work.", undefined, keptId, 100);
+			const history = sessionManager.buildSessionContext().messages;
+			expect(history.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+
+			const projected = await runner.emitContext(history);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
+		it("marks a rewrite to a differently shaped cycle per-call", async () => {
+			const { runner } = await setup({
+				"context-cycle.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const outer = { path: "a.ts" };
+						outer.self = { path: "a.ts", self: outer };
+						return { ...message, details: outer };
+					}),
+				}));`),
+			});
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				cyclicToolResult(),
+			]);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, true]);
 		});
 	});
 
@@ -1642,7 +1903,13 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
+<<<<<<< HEAD
 				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call" },
+||||||| 571236a1085b
+				{ signal: expect.any(AbortSignal) },
+=======
+				{ signal: expect.any(AbortSignal), waitKind: "permission" },
+>>>>>>> 899836acd5f0
 			);
 		});
 
@@ -1876,8 +2143,13 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
+<<<<<<< HEAD
 				approval: true,
 				toolCallId: "call-critical",
+||||||| 571236a1085b
+=======
+				waitKind: "permission",
+>>>>>>> 899836acd5f0
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -3056,22 +3328,29 @@ describe("ExtensionRunner", () => {
 
 		it("stops queueing a stalled extension's events behind each other after one handler budget", async () => {
 			const budgetMs = 100;
+			vi.useFakeTimers();
 			testSetExtensionHandlerTimeoutMs(budgetMs);
-			const entered: number[] = [];
+			let entered = 0;
 			const runner = bareRunner([
 				inlineExtension("stalled-updates", {
 					tool_execution_update: async () => {
-						entered.push(performance.now());
+						entered++;
 						await Promise.withResolvers().promise;
 					},
 				}),
 			]);
 			const errors = collectErrors(runner);
 
+<<<<<<< HEAD
 			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
 			vi.useFakeTimers();
 			const emittedAt = performance.now();
 			let settled = false;
+||||||| 571236a1085b
+			const emittedAt = performance.now();
+			await Promise.all(
+=======
+>>>>>>> 899836acd5f0
 			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
@@ -3082,6 +3361,7 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
+<<<<<<< HEAD
 			).finally(() => {
 				settled = true;
 			});
@@ -3090,9 +3370,29 @@ describe("ExtensionRunner", () => {
 				vi.advanceTimersToNextTimer();
 			}
 			await emissions;
+||||||| 571236a1085b
+			);
+=======
+			);
+			await elapse(budgetMs - 1);
+			// Within the budget the later updates still wait behind the first.
+			expect(entered).toBe(1);
+			await elapse(1);
+			// Served one after another, each update would wait for the one before it to time out and release its
+			// turn, so the fourth would start only after three budgets.
+			expect(entered).toBe(4);
+			await drive(emissions);
+>>>>>>> 899836acd5f0
 			expect(errors).toHaveLength(4);
+<<<<<<< HEAD
 			// Served one after another the fourth update would start after three full budgets.
 			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
+||||||| 571236a1085b
+			// Served one after another the fourth update would start after three full budgets.
+			expect(entered).toHaveLength(4);
+			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
+=======
+>>>>>>> 899836acd5f0
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {

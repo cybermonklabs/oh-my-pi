@@ -6,11 +6,23 @@ import type { Api, FetchImpl } from "../types";
 export type ModelManagerConfig = {
 	apiKey?: string;
 	baseUrl?: string;
+	/**
+	 * The APIs whose requests go to `baseUrl`, for an endpoint override scoped to them (a
+	 * models.yml provider `api`); undefined sends every API there. A row of another API keeps its
+	 * own request root.
+	 */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 	/** Fetch for the shared models.dev catalog; defaults to `fetch`. */
 	catalogFetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
+	/**
+	 * `baseUrl` is not the vendor's own endpoint (a gateway, proxy or mirror): it
+	 * serves what its list names, and its description of a listed model outranks
+	 * the catalog's (`withEndpointDescription`).
+	 */
+	redirected?: boolean;
 };
 
 /**
@@ -26,6 +38,8 @@ export interface CatalogDiscoveryConfig extends Omit<CompiledProviderDiscovery, 
 export interface ProviderDescriptor {
 	providerId: string;
 	createModelManagerOptions(config: ModelManagerConfig): ModelManagerOptions<Api>;
+	/** False when the manager does not list the endpoint or chooses its own list cache namespace. */
+	usesStandardListCache?: false;
 	/** Preferred model ID when no explicit selection is made. */
 	defaultModel: string;
 	/** When true, the runtime creates a model manager even without a valid API key (e.g. ollama). */

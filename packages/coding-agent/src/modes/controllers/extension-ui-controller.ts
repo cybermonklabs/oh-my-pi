@@ -40,6 +40,7 @@ import type {
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 	SendMessageHandler,
+	SendUserInputHandler,
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
@@ -47,10 +48,16 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+<<<<<<< HEAD
 import type { SessionUiTeardown } from "../../session/agent-session";
+||||||| 571236a1085b
+=======
+import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+>>>>>>> 899836acd5f0
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -100,6 +107,7 @@ import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell"
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
+import { tuiSlashCommandHost } from "../../slash-commands/builtin-registry";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
@@ -112,6 +120,13 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
+<<<<<<< HEAD
+||||||| 571236a1085b
+import { successLineView } from "./command-views";
+=======
+import { successLineView } from "./command-views";
+import { createExtensionAgentActions } from "../runtime-init";
+>>>>>>> 899836acd5f0
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -289,7 +304,7 @@ export class ExtensionUiController {
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
-			custom: (factory, options) => this.showHookCustom(factory, options),
+			custom: (factory, options) => this.#showCustom(factory, options, !options?.managesStatus),
 			setEditorText: text => this.ctx.composer.setText(text),
 			pasteToEditor: text => {
 				// Through the composer's paste handling (image paths, large pastes collapsed into a
@@ -392,12 +407,24 @@ export class ExtensionUiController {
 
 		const session = this.ctx.session;
 		const sessionManager = this.ctx.sessionManager;
+		// session_start and resources_discover handlers share this action context, so
+		// a handler calling sendMessage/sendUserMessage starts an async session send
+		// the action itself never exposes a promise for. Every such send dispatches
+		// through the runner, which holds it until startup discovery below has
+		// rebuilt the prompt (PR #9379 review); `InteractiveMode.init()` extends that
+		// hold until the TUI observes the session and accepts input.
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
 			sendUserMessage: this.#sendExtensionUserMessage,
+			sendUserInput: this.#sendExtensionUserInput,
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
 			},
+			...createExtensionAgentActions({
+				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
+				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
+				getScopeStorage: () => this.ctx.sessionManager?.getStorage?.(),
+			}),
 			setLabel: (targetId, label) => {
 				sessionManager.appendLabelChange(targetId, label);
 			},
@@ -438,6 +465,7 @@ export class ExtensionUiController {
 			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
+			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
@@ -456,8 +484,17 @@ export class ExtensionUiController {
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
+<<<<<<< HEAD
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
+||||||| 571236a1085b
+				this.ctx.clearTransientSessionUi();
+				this.ctx.resetTranscript();
+				this.ctx.present(() => successLineView("New session started"));
+=======
+				this.ctx.replaceResetDisplay();
+				this.ctx.present(() => successLineView("New session started"));
+>>>>>>> 899836acd5f0
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -509,7 +546,29 @@ export class ExtensionUiController {
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
-		await extensionRunner.emit({ type: "session_start" });
+
+		// A `session_start` or `resources_discover` handler can call
+		// sendMessage/sendUserMessage synchronously; a triggered turn would read
+		// the system prompt before `discoverStartupSkillPaths()` has folded any
+		// extension-contributed skill directories into it. Hold those sends until
+		// discovery has rebuilt the prompt.
+		const startupRound = async (): Promise<void> => {
+			await extensionRunner.emit({
+				type: "session_start",
+			});
+			// resources_discover fires after `session_start` (extensibility/extensions/types.ts) —
+			// only now are runtime actions and the error listener above wired, so
+			// extension-contributed skill directories are folded into the session's
+			// skill snapshot before the first prompt.
+			await this.ctx.session.discoverStartupSkillPaths();
+		};
+		// A runner that queues no sends (a stand-in without `sends`) runs the
+		// round unheld — same guard as `InteractiveMode.init()`.
+		const sends = this.ctx.session.extensionRunner?.sends;
+		if (sends) await sends.withHeld(startupRound);
+		else await startupRound();
+		// A turn those sends start is not awaited here: it runs like any other turn,
+		// rendered live and interruptible.
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
@@ -619,7 +678,7 @@ export class ExtensionUiController {
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
 			helpText: dialogOptions?.helpText,
-			...(extra?.kind === "permission" ? { approval: true } : {}),
+			...((dialogOptions?.waitKind ?? extra?.kind) === "permission" ? { approval: true } : {}),
 		};
 		return this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
 			this.showHookSelector(title, options, { ...dialogOptions, signal }, extra),
@@ -1536,18 +1595,25 @@ export class ExtensionUiController {
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
 
+<<<<<<< HEAD
 	/**
 	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. Tern draws it as
 	 * a card over the composer (`inline`) unless the caller says otherwise; `extra.confirm` asks a yes/no
 	 * question there with the options as buttons.
 	 */
+||||||| 571236a1085b
+	/** Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. */
+=======
+	/** Show a selector for hooks; a declared `waitKind` overrides the default question or `extra.kind`. */
+>>>>>>> 899836acd5f0
 	showHookSelector(
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; confirm?: boolean },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+		const kind = dialogOptions?.waitKind ?? extra?.kind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			// Left/Right report the key, then dismiss the selector.
 			const thenCancel = (key: "onLeft" | "onRight") =>
@@ -1633,7 +1699,14 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
+<<<<<<< HEAD
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+||||||| 571236a1085b
+		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+=======
+		const kind = dialogOptions?.waitKind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
+>>>>>>> 899836acd5f0
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1688,7 +1761,14 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
+<<<<<<< HEAD
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+||||||| 571236a1085b
+		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+=======
+		const kind = dialogOptions?.waitKind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
+>>>>>>> 899836acd5f0
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
@@ -1730,10 +1810,19 @@ export class ExtensionUiController {
 	 * `options.overlay`, as an overlay (the whole screen with `fullscreen`). `done` closes it and
 	 * resolves; an abort of `options.signal` closes it and rejects.
 	 */
-	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
+	showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
+		return this.#showCustom(factory, options, false);
+	}
+
+	async #showCustom<T>(
+		factory: ExtensionCustomFactory<T>,
+		options: ExtensionCustomOptions | undefined,
+		reportStatus: boolean,
+	): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		const revision = signal(0);
 		let handle: OverlayHandle | undefined;
+		let release: (() => void) | undefined;
 		let closed = false;
 
 		const finish = (settle: () => void) => {
@@ -1743,6 +1832,7 @@ export class ExtensionUiController {
 			try {
 				handle?.close();
 			} finally {
+				release?.();
 				settle();
 			}
 		};
@@ -1763,6 +1853,14 @@ export class ExtensionUiController {
 					if (output && typeof output === "object" && "dispose" in output) output.dispose?.();
 					return;
 				}
+				release =
+					!reportStatus || (options?.timeout ?? 0) > 0
+						? undefined
+						: holdBlockedStatus({
+								state: "blocked",
+								kind: options?.waitKind ?? "question",
+								msg: "an extension custom dialog",
+							});
 				// The view (and a rows object's `dispose`) lives in the mounted root.
 				const view = (): UiNode =>
 					singleNode(
@@ -1773,7 +1871,13 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
+<<<<<<< HEAD
 					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
+||||||| 571236a1085b
+					handle = this.#showEditorAreaDialog(view);
+=======
+					handle = this.#showEditorAreaDialog(view, release ? { onClose: release } : undefined);
+>>>>>>> 899836acd5f0
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
@@ -1781,10 +1885,25 @@ export class ExtensionUiController {
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
+<<<<<<< HEAD
 					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
 				});
+||||||| 571236a1085b
+					{
+						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+						mouse: options.mouse,
+					},
+				);
+=======
+					{
+						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+						mouse: options.mouse,
+						onClose: release,
+					},
+				);
+>>>>>>> 899836acd5f0
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;
@@ -1907,6 +2026,16 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/**
+	 * Extension-originated sends go through {@link ExtensionSendQueue.dispatch} so a
+	 * startup or `/reload-plugins` discovery round can hold them until it has rebuilt
+	 * the system prompt (PR #9379). Without a runner there is nothing holding them.
+	 */
+	#dispatchExtensionSend<T>(send: () => Promise<T>): Promise<T> {
+		const sends = this.ctx.session.extensionRunner?.sends;
+		return sends ? sends.dispatch(send) : send();
+	}
+
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {
 		const normalized = normalizeCustomMessagePayload(message);
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
@@ -1919,18 +2048,22 @@ export class ExtensionUiController {
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
-		this.ctx.session
-			.sendCustomMessage(normalized, options)
+		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
+		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options));
+		task
 			.then(() => {
 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
 				// to the session silently (no message_start/message_end), so nothing else
 				// paints it and nothing else in the transcript changed.
 				const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
-				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
+				this.#applyCustomMessageDisplay(wasStreaming, normalized, messageCountBefore, silentAppend);
 			})
 			.catch((err: unknown) => {
 				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
 			});
+		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send held
+		// until the startup or reload handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+		return held ? Promise.resolve() : task.then(() => {});
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
@@ -1940,7 +2073,7 @@ export class ExtensionUiController {
 			denied.catch(() => {});
 			return denied;
 		}
-		const task = this.ctx.session.sendUserMessage(content, options);
+		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendUserMessage(content, options));
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);
 		});
@@ -1948,28 +2081,43 @@ export class ExtensionUiController {
 	};
 
 	/**
-	 * @param silentAppendBaseline message count before a silent idle `nextTurn` append,
-	 *   or `undefined` when the send was not such an append.
+	 * A collab guest's typed prompts go to the host and its other commands, apart from a few read-only local ones
+	 * (`COLLAB_GUEST_ALLOWED_COMMANDS`), are host-only, so a guest runs none of an extension's input on the replica.
+	 */
+	#sendExtensionUserInput: SendUserInputHandler = async (text, options) => {
+		if (this.#rejectGuestExtensionTurn()) return { handled: "unavailable" };
+		return sendSessionUserInput(this.ctx.session, text, options, tuiSlashCommandHost(this.ctx));
+	};
+
+	/**
+	 * @param countBefore the session's message count when the send began.
+	 * @param silentAppend whether the send was a silent idle `nextTurn` append.
 	 */
 	#applyCustomMessageDisplay(
 		wasStreaming: boolean,
 		message: { customType: string; display?: boolean },
-		silentAppendBaseline: number | undefined,
+		countBefore: number,
+		silentAppend: boolean,
 	): void {
 		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
 		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
-			// Append only the new message instead of replaying the whole transcript (#12183), unless
-			// it did not land as a plain append (queued behind a turn that began meanwhile).
+		if (!this.ctx.session.isStreaming) {
 			const messages = this.ctx.session.messages;
-			const appended = messages.at(-1);
-			if (
-				messages.length === silentAppendBaseline + 1 &&
-				appended?.role === "custom" &&
-				appended.customType === message.customType
-			) {
-				this.ctx.addMessageToChat(appended);
+			// When the send landed as an append, its message is one of these; a concurrent send of the
+			// same type can have appended others.
+			const sent = messages
+				.slice(countBefore)
+				.filter(appended => appended.role === "custom" && appended.customType === message.customType);
+			// An idle append that starts no turn and is not a silent `nextTurn` emits `message_start`, whose
+			// handler has already painted it: a rebuild would only replay the transcript it joined.
+			if (sent.length > 0 && sent.every(appended => this.ctx.eventController.hasPaintedCustomMessage(appended))) {
+				return;
+			}
+			// Append only the new message instead of replaying the whole transcript (#12183), unless it did
+			// not land as a plain append (queued behind a turn that began meanwhile, or another send appended too).
+			if (silentAppend && messages.length === countBefore + 1 && sent.length === 1) {
+				this.ctx.addMessageToChat(sent[0]!);
 				return;
 			}
 		}

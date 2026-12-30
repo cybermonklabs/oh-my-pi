@@ -1,4 +1,7 @@
 import { rm } from "node:fs/promises";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -7,16 +10,18 @@ import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { resolveRoleChain } from "../config/model-resolver";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
+import { sessionDisposalSignal } from "../hindsight/session-lifetime";
 import type {
 	MemoryBackend,
 	MemoryBackendSaveInput,
 	MemoryBackendSearchItem,
 	MemoryBackendStartOptions,
 	MemoryBackendStatus,
+	MemoryInstructions,
 	MemoryPromptPreparation,
 } from "../memory-backend/types";
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
@@ -98,6 +103,7 @@ async function installMnemopiState(
 		config,
 		session,
 		hasRecalledForFirstTurn: inherited?.hasRecalledForFirstTurn,
+		lifetime: sessionDisposalSignal(session),
 	});
 	// A bank that cannot open fails the start before it replaces the session's current state.
 	try {
@@ -163,26 +169,40 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, taskDepth): Promise<string | undefined> {
-		return withLoopPhase("mnemopi.recall", () => {
+	async buildDeveloperInstructions(
+		_agentDir,
+		_cwd,
+		settings,
+		session,
+		options,
+	): Promise<MemoryInstructions | undefined> {
+		const read = withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
 			const primary = state?.aliasOf ?? state;
-			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
-			const parts = [renderMnemopiInstructions(settings, subagent)];
-			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
+			return {
+				subagent: (options?.taskDepth ?? 0) > 0 || state?.aliasOf !== undefined,
+				recallSnippet: primary?.lastRecallSnippet,
+			};
+		});
+		// Each audience gets the recall read above.
+		return ({ toolRefs, recallDelivered }) => {
+			const parts = [renderMnemopiInstructions(settings, read.subagent, toolRefs)];
+			if (read.recallSnippet && !recallDelivered) parts.push(read.recallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
 			return truncateApproxTokens(rendered, cfgMnemopiInjectionTokenLimit.get(settings));
-		});
+		};
 	},
 
-	async beforeAgentStartPrompt(session, promptText, signal): Promise<MemoryPromptPreparation | undefined> {
+	async beforeAgentStartPrompt(session, promptText, signal, staged): Promise<MemoryPromptPreparation | undefined> {
 		const state = getMnemopiSessionState(session);
-		const preparation = await state?.beforeAgentStartPrompt(promptText, signal);
+		const preparation = await state?.beforeAgentStartPrompt(promptText, signal, undefined, staged);
 		if (!state || !preparation) return undefined;
 		return {
 			context: preparation.context,
+			reused: preparation.reused,
 			notice: preparation.notice,
+			canCommit: () => getMnemopiSessionState(session) === state && preparation.canCommit?.() !== false,
 			commit: () => getMnemopiSessionState(session) === state && preparation.commit(),
 		};
 	},
@@ -335,7 +355,8 @@ export const mnemopiBackend: MemoryBackend = {
 					operation: "memory.save",
 				},
 				scope: "bank",
-				extract: true,
+				// The stored text is the record; see the retain tool on extraction.
+				extract: false,
 				extractEntities: true,
 				veracity: "stated",
 				memoryType: "fact",
@@ -594,16 +615,30 @@ async function resolveMnemopiProviderOptions(
 			// journalCompletion snapshots the session id and leaf. /new, fork, and session
 			// switch keep this function, so bind inside each call. An in-flight call
 			// keeps the journal it already created and still journals to its start.
-			const { journal, request, signal } = {
-				journal: journalCompletion(usageLedger, { purpose: "memory", role: "memory" }),
-				request: resolveMemoryCompletionInput(prompt, opts),
-				signal:
-					typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
-						? AbortSignal.timeout(opts.timeout)
-						: undefined,
-			};
+			const journal = journalCompletion(usageLedger, { purpose: "memory", role: "memory" });
+			const request = resolveMemoryCompletionInput(prompt, opts);
+			// `opts.beforeDispatch` is the hold of the memory that asked, which
+			// ends with that memory or its session; a caller with no memory
+			// behind it still waits a pause out. The caller's timeout bounds the
+			// model, not a human's `/pause`: wait a pause out before arming it.
+			// A pause engaged once it runs can still expire it, and the call
+			// then returns no completion, as a slow one does.
+			const hold = opts?.beforeDispatch ?? agentPauseGate.dispatchHold();
+			try {
+				await hold();
+			} catch {
+				// The memory or its session went away while the call was held.
+				return null;
+			}
+			const signal =
+				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+					? AbortSignal.timeout(opts.timeout)
+					: undefined;
 
-			for (const { model, thinkingLevel } of resolveCandidates()) {
+			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
+			// unknown-family candidates (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
+			for (const { model, thinkingLevel } of walk.candidates(resolveCandidates(), entry => entry.model)) {
 				if (signal?.aborted) return null;
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 				try {
@@ -634,7 +669,7 @@ async function resolveMnemopiProviderOptions(
 						continue;
 					}
 
-					const hasApiKey = await modelRegistry.getApiKey(model, sessionId);
+					const hasApiKey = await probeModelApiKey(modelRegistry, model, sessionId);
 					if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 					if (!hasApiKey) {
 						logger.warn("Mnemopi: memory completion model has no current API key; trying the next fallback.", {
@@ -666,6 +701,7 @@ async function resolveMnemopiProviderOptions(
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
 										oneOff: true,
+										beforeDispatch: hold,
 									},
 								),
 							);
@@ -674,10 +710,11 @@ async function resolveMnemopiProviderOptions(
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {
+						walk.note(model, message);
 						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
 							provider: model.provider,
 							model: model.id,
-							error: message.errorMessage,
+							error: errorDisplayText(message),
 						});
 						continue;
 					}
@@ -691,6 +728,7 @@ async function resolveMnemopiProviderOptions(
 						.trim();
 				} catch (error) {
 					if (signal?.aborted) return null;
+					walk.note(model, error);
 					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
 						provider: model.provider,
 						model: model.id,

@@ -661,8 +661,8 @@ export interface BuildSystemPromptResult {
 	/**
 	 * Names of mounted commands whose catalog section this prompt renders.
 	 * Empty/undefined when no catalog was emitted (no mounted commands, or a custom
-	 * prompt template that omits the section). Lets the session fold these commands
-	 * into its announced-mount baseline so a same-turn mount notice does not re-list
+	 * prompt template that omits the section). Lets the session count these commands
+	 * as known to a request carrying this prompt, so its mount notice does not re-list
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
@@ -946,6 +946,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
 	// "none" (explicit off — and every subagent and print run) omits the block and skips the file lookup.
 	const bundledPersonality = personality === "none" ? "" : PERSONALITY_SPECS[personality].trim();
+	// This text is outside compared instruction sections. A late read cannot be replayed as a section notice.
 	const personalityPromise: Promise<string> =
 		personality === "none"
 			? Promise.resolve("")
@@ -984,7 +985,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		withDeadline("loadSkills", skillsPromise, prepDefaults.skills),
 		withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
 		withDeadline("resolveActiveRepoContext", activeRepoContextPromise, prepDefaults.activeRepoContext),
-		withDeadline("loadPersonalityOverride", personalityPromise, bundledPersonality),
+		personalityPromise,
 	]);
 	clearTimeout(deadlineTimer);
 	const agentsMdFiles = noContextFiles
@@ -1080,6 +1081,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: toolNames.some(name => toolReadsSkillUris(tools.get(name))) ||
 				mountedCommands.some(entry => toolReadsSkillUris(tools.get(entry.name)));
 	const hasSkillUriAccess = hasSkillReader && skills.length > 0;
+	const promptTools = [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])];
 	const schemeHost: SchemeHost = {
 		skillUriAccess: hasSkillUriAccess,
 		ruleCount: rules?.length ?? 0,
@@ -1090,6 +1092,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		subagent,
 		agentMessaging,
 		mcpUriAccess,
+		tools: promptTools,
 	};
 	const filteredSkills = renderSkillDescriptions(
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
@@ -1136,7 +1139,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPromptCustomization: effectiveSystemPromptCustomization,
 		customPrompt: resolvedCustomPrompt,
 		appendPrompt: resolvedAppendPrompt ?? "",
-		tools: [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])],
+		tools: promptTools,
 		toolInfo,
 		toolInventory,
 		inlineToolDescriptors,

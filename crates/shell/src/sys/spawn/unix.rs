@@ -1,23 +1,48 @@
 //! Unix spawning.
 //!
-//! **Paths.** `posix_spawn` (macOS; Linux with glibc ≥ 2.29) whenever it can
-//! express the spec: placement via `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio
-//! and extra fds via `adddup2`, cwd via `addchdir_np`, every signal not to be
-//! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
-//! Rust hosts ignore), an empty signal mask, and on macOS
-//! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
-//! so a spec whose umask differs from the process's, or that ignores a signal
-//! the host does not ignore, and every spawn while [`omp_builtins::oom`]
-//! raising is on, finishes its setup in the child before the exec (umask,
-//! extra fds, dispositions, `setsid`, out-of-memory score). On Linux that
-//! child is a `CLONE_VM | CLONE_VFORK` one, which copies no page tables
-//! ([`clone_exec`]); elsewhere, and with glibc < 2.29, it is std's `Command`
-//! with an async-signal-safe `pre_exec` hook (`fork_exec`). A spec with
-//! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
-//! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
-//! and an open in the child may wait for a FIFO's other end, which only the
-//! child may do (`fork_redirs`).
+//! **Paths.** On Linux an external starts in a vfork child (`vfork`): a
+//! `clone(CLONE_VM | CLONE_VFORK)` child, cloned by a launcher thread of the
+//! spawning thread (whose own signal mask never changes), that, on data
+//! prepared before the clone, places itself, takes a foreground job's
+//! terminal, sets the umask and cwd, installs the fds, sets every signal's
+//! disposition, empties its signal mask, sets its OOM adjustment and the
+//! resource limits, installs the filter that tracks the program's file
+//! changes where the spawn reports them (`seccomp`), and execs the program.
+//! The clone copies none of the host's memory, and the kernel lets a vfork
+//! child set its own OOM adjustment without changing the host's. The
+//! adjustment, 1000, which it sets while [`omp_builtins::oom`] raising is on,
+//! has the kernel kill the external and what it starts before the host when it
+//! picks one process to kill for lack of memory; it does not spare the host
+//! when a cgroup is killed as a whole (`memory.oom.group=1`). The spawner gives
+//! the external its nice value, 10,
+//! after the exec ([`omp_builtins::lower_tool_priority`]): the host's threads
+//! get about nine times as much of a CPU that the external's want too, and the
+//! external still gets every CPU the host leaves.
+//!
+//! On macOS, `posix_spawn` whenever it can express the spec: placement via
+//! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
+//! via `addchdir_np`, every signal not to be ignored reset to its default
+//! (`SETSIGDEF`, which restores `SIGPIPE` that Rust hosts ignore), an empty
+//! signal mask, and `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks
+//! into the child. It cannot set a umask or *ignore* a signal, so a spec
+//! whose umask differs from the process's, or that ignores a signal the host
+//! does not ignore, takes the fork path: std's `Command` with an
+//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
+//! `setsid`), the only path on other Unix systems. Linux never takes it: a
+//! `fork` copies the page tables of the whole host.
+//!
+//! A spec with redirections for the process to apply
+//! ([`SpawnSpec::redirs`]) takes a bare `fork`: the other paths wait for the
+//! exec, and an open in the child may wait for a FIFO's other end, which
+//! only the child may do (`fork_redirs`). On Linux that child sets its OOM
+//! adjustment and its nice value too.
+//!
+//! **glibc's own signals**, 32 and 33, reach every external as bash's fork
+//! and exec leaves them: ignored when the process ignores them, else at
+//! their default (`internal`). An ignore the process inherited is passed
+//! on only on glibc 2.34 or later (see `internal`). Every fork child clears
+//! its signal mask through [`crate::sys::restore_mask`], whose Linux system
+//! call also unblocks 32 and 33; libc's mask setters leave those two untouched.
 //!
 //! **Placement** follows [`Sessions`]: `Detach` makes every external a
 //! session leader; `Share` uses the `setpgid` leader idiom (`New` leads a
@@ -28,9 +53,18 @@
 //! then targets the child's pid alone (a [`Scope`]). A job-controlled spawn
 //! (`PgroupSpec::Job`, under `Share` or `Inherit`) is placed like a `Share`
 //! one; a foreground job's child also takes the shell's terminal before it
-//! execs (`posix_spawn` cannot do that), and the parent places it
-//! and hands over the terminal again after the spawn, so neither side
-//! races the other.
+//! execs (the vfork child on Linux, the fork path elsewhere), and the parent
+//! places it and hands over the terminal again after the spawn, so neither
+//! side races the other.
+//!
+//! **Busy programs.** On the vfork, `posix_spawn` and fork paths an exec
+//! that fails with `ETXTBSY` comes back at once as [`super::Started::Busy`], no
+//! process left of it, with the spawn kept for another try after a wait on the
+//! caller's timer ([`super::Started::settle`]); or, as the spec asks
+//! ([`OnBusy`]), as `ETXTBSY` at once, or through `fork_redirs` with no
+//! redirections. The child of `fork_redirs`, whose exec the parent does not
+//! wait for, tries again itself after the same waits, once it closed every
+//! close-on-exec descriptor.
 //!
 //! **Waiting** reports stops and continues besides the exit
 //! ([`ExtProc::poll_event`]).
@@ -39,6 +73,8 @@
 //! Linux, so its peak resident set is its own rather than the host's
 //! (`measure`).
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	cell::RefCell,
 	ffi::{CString, OsStr, c_char},
@@ -49,15 +85,12 @@ use std::{
 		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
 	path::Path,
-	sync::{
-		Arc, LazyLock,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::{Arc, LazyLock},
 	task::{Context, Poll},
 	thread,
 	time::{Duration, Instant},
 };
-#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
+#[cfg(not(target_os = "linux"))]
 use std::{
 	os::unix::process::CommandExt,
 	process::{Command, Stdio},
@@ -67,11 +100,11 @@ use bstr::BString;
 use omp_builtins::read_process_umask as process_umask;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, child_end};
+use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, Started, child_end};
 use crate::{
 	bash::{
-		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, PgroupSpec,
-		Platform, ProcEvent, ProcUsage, Rlimit, SigSet, Signal, SpawnSpec, StdioSpec,
+		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OnBusy, OpenFlags, OsHandle,
+		PgroupSpec, Platform, ProcEvent, ProcUsage, Rlimit, SigSet, Signal, SpawnSpec, StdioSpec,
 	},
 	sys::{
 		lifecycle::{Abandon, Tracker},
@@ -90,7 +123,7 @@ const NSIG: usize = 32;
 /// Waiter and escalation threads only wait and signal.
 const SMALL_STACK: usize = 64 << 10;
 
-/// Registry sweep interval (amortized O(1) per spawn).
+/// Additional scopes between periodic registry sweeps.
 const SWEEP: usize = 64;
 
 /// Waiter threads kept parked between externals (process-wide).
@@ -113,10 +146,23 @@ struct Mailbox {
 /// stack) per external, about a tenth of a spawn's cost on Linux.
 static IDLE: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Tests: [`watch`] on this thread fails with `EAGAIN`, as where no
+	/// waiter thread can start, once the process it was to wait for has a
+	/// child of its own ([`vfork::tests_wait_for_a_child`]).
+	pub(super) static FAIL_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Wait for the exit of `pid` on a parked waiter, or a new one: it records
 /// the status in `tracker` and reaps the process when nobody holds its
 /// `ExtProc` any more.
 fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()> {
+	#[cfg(all(test, target_os = "linux"))]
+	if FAIL_WATCH.get() {
+		vfork::tests_wait_for_a_child(pid);
+		return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+	}
 	let parked = IDLE.lock().pop();
 	if let Some(mb) = parked {
 		*mb.job.lock() = Some((pid, tracker, shared));
@@ -125,11 +171,13 @@ fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()>
 	}
 	let mb =
 		Arc::new(Mailbox { job: Mutex::new(Some((pid, tracker, shared))), ready: Condvar::new() });
-	thread::Builder::new()
-		.name("obash-wait".into())
-		.stack_size(SMALL_STACK)
-		.spawn(move || waiter(&mb))
-		.map(drop)
+	crate::sys::thread::spawn_helper(
+		thread::Builder::new()
+			.name("obash-wait".into())
+			.stack_size(SMALL_STACK),
+		move || waiter(&mb),
+	)
+	.map(drop)
 }
 
 /// A waiter thread: wait for each external handed to `mb`, park in
@@ -178,18 +226,17 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 
 /// Platform state of a spawner.
 pub(super) struct State {
-	/// The process umask when the spawner was created: `posix_spawn` cannot
-	/// set one, so specs asking for another finish their setup in the child.
-	umask:     Option<u32>,
-	groups:    Mutex<Groups>,
-	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
-	/// (glibc < 2.29), so such libcs take the fork path. The gate also keeps
-	/// `POSIX_SPAWN_SETSID` (glibc 2.26+) off libcs older than that, where
-	/// `Place::Session` spawns would be refused with `EINVAL`. Never relax it
-	/// into "the cwd is already right, skip `addchdir`": glibc 2.17–2.25 would
-	/// then reach `posix_spawn` and fail every `Place::Session` spawn.
-	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	add_chdir: Option<posix::AddChdir>,
+	/// The process umask when the spawner was created. On macOS,
+	/// `posix_spawn` cannot set another, so such specs take the fork path.
+	umask:       Option<u32>,
+	groups:      Mutex<Groups>,
+	/// The libc extension that lets `posix_spawn` set the child's cwd.
+	#[cfg(target_os = "macos")]
+	add_chdir:   Option<posix::AddChdir>,
+	/// The record of every abandon escalation, in the order the externals
+	/// were dropped.
+	#[cfg(test)]
+	escalations: Mutex<Vec<Arc<Mutex<Escalation>>>>,
 }
 
 /// Scopes the spawner created, for leak checks.
@@ -236,8 +283,9 @@ impl Scope {
 		}
 	}
 
-	/// Whether anything is left in the scope.
-	fn alive(self) -> bool {
+	/// Whether the leader's group or an unreaped process-only scope remains.
+	/// A session may also have survivors in other groups.
+	fn leader_alive(self) -> bool {
 		match self {
 			Self::Group(id) | Self::Session(id) => group_alive(id),
 			// Registered only while unreaped; zombies are filtered by the
@@ -281,20 +329,145 @@ impl Scope {
 	/// debugger's stopped inferior, a `setsid` daemon) is no longer in the
 	/// scope, and its parent's TERM may have left it to init.
 	/// Identity-pinned; a `Process` scope has nothing beyond the pid (and
-	/// no family: [`UnixProc::family`]).
-	fn sweep(self, family: &[ProcInfo]) {
+	/// no family: [`UnixProc::family`]). Returns the processes signalled, or
+	/// the first signal error after signalling every process read.
+	fn sweep(self, family: &[ProcInfo]) -> io::Result<Vec<ProcInfo>> {
 		if matches!(self, Self::Process { .. }) {
-			return;
+			return Ok(Vec::new());
 		}
-		let Ok(table) = proc::list() else {
-			return;
-		};
-		let doomed = proc::family(&table, family);
+		let table = proc::list()?;
+		let mut doomed = proc::family(&table, family);
+		let family_len = doomed.len();
 		let me = std::process::id() as i32;
-		let rest = table
-			.iter()
-			.filter(|p| p.pid != me && self.contains(p) && !doomed.iter().any(|d| d.pid == p.pid));
-		proc::signal_each(doomed.iter().chain(rest), libc::SIGKILL);
+		for p in table {
+			if p.pid != me && self.contains(&p) && !doomed[..family_len].iter().any(|d| d.pid == p.pid)
+			{
+				doomed.push(p);
+			}
+		}
+		let mut signalled = Ok(());
+		doomed.retain(|p| {
+			if p.state == ProcState::Zombie {
+				return false;
+			}
+			match proc::signal_pinned(p, Signal::Kill) {
+				Ok(true) => {
+					if p.state == ProcState::Stopped {
+						let _ = proc::signal_pinned(p, Signal::Cont);
+					}
+					true
+				},
+				Ok(false) => false,
+				Err(error) => {
+					if signalled.is_ok() {
+						signalled = Err(error);
+					}
+					false
+				},
+			}
+		});
+		signalled.map(|()| doomed)
+	}
+
+	/// The live (not zombie) processes of the scope.
+	#[cfg(test)]
+	fn members(self) -> io::Result<Vec<ProcInfo>> {
+		let mut all = match self {
+			Self::Group(id) => proc::group_members(id)?,
+			Self::Session(id) => proc::session_members(id)?,
+			Self::Process { pid } => proc::read(pid)?.into_iter().collect(),
+		};
+		all.retain(|p| p.state != ProcState::Zombie);
+		Ok(all)
+	}
+}
+
+/// What the abandon escalation of one external did, as it recorded it
+/// ([`NativeSpawner::escalations`](super::NativeSpawner::escalations)): what
+/// tests assert on, rather than on how long a process took to go on a busy
+/// host.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct Escalation {
+	/// The scope's id: session, group, or the external's own pid.
+	pub scope:     i32,
+	/// The external still ran when its `ExtProc` was dropped (rather than
+	/// having exited without the engine collecting it).
+	pub running:   bool,
+	/// When the `ExtProc` was dropped.
+	pub abandoned: Instant,
+	/// The KILL step, once it ran.
+	pub fired:     Option<Fired>,
+}
+
+/// The KILL step of an [`Escalation`].
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct Fired {
+	/// The deadline it waited for: when the escalation scheduled KILL.
+	pub due:    Instant,
+	/// When it ran.
+	pub at:     Instant,
+	/// The scope's live processes just before it: what TERM and the grace
+	/// left.
+	pub alive:  Result<Vec<ProcInfo>, String>,
+	/// KILL went to the scope: its leader still ran.
+	pub killed: bool,
+	/// The processes the sweep then sent KILL, once it ran (identity-pinned).
+	pub swept:  Option<Result<Vec<ProcInfo>, String>>,
+}
+
+/// Where an abandon escalation records what it does (`Escalation`): in
+/// test builds only, a no-op otherwise.
+#[derive(Clone)]
+struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>);
+
+impl Journal {
+	/// The record of the escalation of `scope`, whose `ExtProc` was dropped
+	/// at `abandoned` while it ran (`running`) or after it exited, opened in
+	/// `state`.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn open(state: &State, scope: Scope, running: bool, abandoned: Instant) -> Self {
+		#[cfg(test)]
+		{
+			let entry =
+				Arc::new(Mutex::new(Escalation { scope: scope.id(), running, abandoned, fired: None }));
+			state.escalations.lock().push(Arc::clone(&entry));
+			Self(entry)
+		}
+		#[cfg(not(test))]
+		{
+			let _ = (state, scope, running, abandoned);
+			Self()
+		}
+	}
+
+	/// The KILL step, due at `due`, runs now on `scope`; `killed` when it
+	/// sends KILL to it. Called before the signal goes out.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn fire(&self, scope: Scope, killed: bool, due: Instant) {
+		#[cfg(test)]
+		{
+			let at = Instant::now();
+			let alive = scope.members().map_err(|e| e.to_string());
+			self.0.lock().fired = Some(Fired { due, at, alive, killed, swept: None });
+		}
+		#[cfg(not(test))]
+		let _ = (self, scope, killed, due);
+	}
+
+	/// The sweep after the KILL step ran, with this outcome.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn swept(&self, outcome: &io::Result<Vec<ProcInfo>>) {
+		#[cfg(test)]
+		if let Some(fired) = &mut self.0.lock().fired {
+			fired.swept = Some(match outcome {
+				Ok(swept) => Ok(swept.clone()),
+				Err(error) => Err(error.to_string()),
+			});
+		}
+		#[cfg(not(test))]
+		let _ = (self, outcome);
 	}
 }
 
@@ -305,9 +478,22 @@ impl State {
 		Self {
 			umask: umask.or_else(process_umask),
 			groups: Mutex::new(Groups { list: Vec::new(), next_sweep: SWEEP }),
-			#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+			#[cfg(target_os = "macos")]
 			add_chdir: posix::add_chdir(),
+			#[cfg(test)]
+			escalations: Mutex::new(Vec::new()),
 		}
+	}
+
+	/// The record of every abandon escalation so far.
+	#[cfg(test)]
+	pub(super) fn escalations(&self) -> Vec<Escalation> {
+		self
+			.escalations
+			.lock()
+			.iter()
+			.map(|entry| entry.lock().clone())
+			.collect()
 	}
 
 	/// The process umask when the spawner was created.
@@ -321,7 +507,21 @@ impl State {
 			gs.list.push(s);
 		}
 		if gs.list.len() >= gs.next_sweep {
-			gs.list.retain(|s| s.alive());
+			let mut scan = None;
+			gs.list.retain(|s| {
+				if s.leader_alive() {
+					return true;
+				}
+				if !matches!(s, Scope::Session(_)) {
+					return false;
+				}
+				// A session is empty once its leader's group is gone and the
+				// table shows none of it. Share one listing across this sweep.
+				let table = scan.get_or_insert_with(proc::list);
+				table
+					.as_ref()
+					.map_or(true, |table| table.iter().any(|p| s.contains(p)))
+			});
 			gs.next_sweep = gs.list.len() + SWEEP;
 		}
 	}
@@ -329,10 +529,7 @@ impl State {
 	/// Whether `posix_spawn` can express a spec with this umask and these
 	/// ignored signals (it can neither set a umask nor ignore a signal; the
 	/// child inherits both from the host).
-	#[cfg_attr(
-		not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))),
-		allow(dead_code, reason = "no posix_spawn path on this target")
-	)]
+	#[cfg(target_os = "macos")]
 	fn posix_eligible(&self, umask: u32, ign: SigSet) -> bool {
 		self.umask == Some(umask) && ign.iter().all(host_ignores)
 	}
@@ -419,19 +616,54 @@ fn child_fd(
 /// Move every source fd above every target fd, so installing one target
 /// (`dup2`) can never clobber a source still to be installed.
 fn lift(fds: &mut [(i32, Source)]) -> io::Result<()> {
-	let floor = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
+	let floor = floor(fds);
 	for (_, fd) in fds.iter_mut() {
 		if fd.as_raw_fd() < floor {
-			// SAFETY: fcntl on an fd we hold; returns a new descriptor.
-			let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
-			if lifted < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
-			*fd = Source::Owned(unsafe { OwnedFd::from_raw_fd(lifted) });
+			*fd = Source::Owned(dup_above(fd.as_raw_fd(), floor)?);
 		}
 	}
 	Ok(())
+}
+
+/// Make every source the spawner's own, a copy above every target as
+/// [`lift`] left them: the engine keeps its own handles open only for the
+/// spawn call, and a busy spawn tries again after that ([`Busy`]).
+fn own(fds: &mut [(i32, Source)]) -> io::Result<()> {
+	let floor = floor(fds);
+	for (_, fd) in fds.iter_mut() {
+		if let Source::Host(handle) = *fd {
+			*fd = Source::Owned(dup_above(handle, floor)?);
+		}
+	}
+	Ok(())
+}
+
+/// The lowest number above every target of `fds`.
+fn floor(fds: &[(i32, Source)]) -> RawFd {
+	fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1
+}
+
+/// The lowest number above every fd that `redirs` set, copy or close.
+#[cfg(target_os = "linux")]
+fn floor_of_redirs(redirs: &ChildRedirs) -> RawFd {
+	let highest = redirs.list.iter().map(|redir| match redir {
+		ChildRedir::Open { fds, .. } => fds.iter().copied().max().unwrap_or(0),
+		ChildRedir::Dup { fd, src, .. } => (*fd).max(*src),
+		ChildRedir::Close { fd } => *fd,
+		ChildRedir::Fail { .. } => 0,
+	});
+	highest.max().unwrap_or(0).saturating_add(1)
+}
+
+/// A close-on-exec copy of `fd`, numbered `floor` or above.
+fn dup_above(fd: RawFd, floor: RawFd) -> io::Result<OwnedFd> {
+	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
+	let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, floor) };
+	if copy < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
+	Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// Where the child goes.
@@ -483,9 +715,21 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 
 /// Make `pgid` the foreground group of terminal `tty` (zsh `attachtty`),
 /// with `SIGTTOU` blocked: the caller may itself be in a background group
-/// by now (the shell after its job took the terminal). Async-signal-safe:
-/// the forked child calls it before it execs.
-fn attach_tty(tty: RawFd, pgid: i32) {
+/// by now (the shell after its job took the terminal). The handover's own
+/// failure is harmless (the child has exec'd, or the descriptor is no
+/// terminal) and not reported. The mask goes back through
+/// `crate::sys::try_restore_mask`, which keeps a block of glibc's signals
+/// 32 and 33. Fails where the block or the restore is refused.
+/// Async-signal-safe: the fork path's `pre_exec` calls it through
+/// `hand_over_in_child`, which gives the terminal back where a restore
+/// refused after the handover, or a later step, fails the spawn.
+fn attach_tty(tty: RawFd, pgid: i32) -> io::Result<()> {
+	attach_tty_reporting(tty, pgid, &mut false)
+}
+
+/// [`attach_tty`], setting `handed` where the `tcsetpgrp` took: a refused
+/// restore of the mask after it still fails the call.
+fn attach_tty_reporting(tty: RawFd, pgid: i32, handed: &mut bool) -> io::Result<()> {
 	// SAFETY: sigset_t is plain data; the calls only read and write the sets
 	// passed, and tcsetpgrp takes no pointers.
 	unsafe {
@@ -493,10 +737,113 @@ fn attach_tty(tty: RawFd, pgid: i32) {
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigemptyset(&raw mut ttou);
 		libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
-		libc::tcsetpgrp(tty, pgid);
-		libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
+		*handed = libc::tcsetpgrp(tty, pgid) == 0;
+		crate::sys::try_restore_mask(&old)
 	}
+}
+
+/// A foreground job's terminal and the group in its foreground before the
+/// spawn that hands it to the job's child ([`Handover::give_back`]).
+#[derive(Clone, Copy)]
+struct Handover {
+	tty:    RawFd,
+	before: libc::pid_t,
+}
+
+impl Handover {
+	/// The terminal `tty` a spawn hands its child, with its foreground group
+	/// now; none without a terminal, or where `tcgetpgrp` fails (a
+	/// descriptor that is no terminal: no group to lose).
+	fn of(tty: Option<RawFd>) -> Option<Self> {
+		let tty = tty?;
+		// SAFETY: tcgetpgrp takes no pointers.
+		let before = unsafe { libc::tcgetpgrp(tty) };
+		(before > 0).then_some(Self { tty, before })
+	}
+
+	/// After a spawn that failed once its child made `given_to` the
+	/// terminal's foreground group: give the terminal back to the group that
+	/// had it before, where `given_to` still has it. `given_to` is a group of
+	/// which nothing the shell may signal can still run: a group the child
+	/// led, where the child failed before its exec or the launcher's kill of
+	/// the group took; or the job's group, led or joined, where `started()`'s
+	/// kill of it took. A kill takes once it reached one member, so a member
+	/// running under another user id survives it and loses the terminal. No
+	/// job is registered for the failed spawn, so nothing else would give the
+	/// terminal back, and the shell's next read of it would get `EIO`. The
+	/// callers pass no group a program whose kill was refused still runs in.
+	/// Whether the group is empty yet is not asked: a killed process stays
+	/// in it as a zombie until it is reaped, maybe by another thread or by
+	/// `init`, and nothing would ask again. A group that took the terminal
+	/// since (a job of the shell's) keeps it. Through
+	/// [`crate::sys::tty::set_foreground`], with `SIGTTOU` blocked: the
+	/// shell is in the background by then. A give-back that fails leaves the
+	/// terminal so; the caller reports the spawn's own error.
+	fn give_back(self, given_to: libc::pid_t) {
+		if given_to <= 0 || given_to == self.before {
+			return;
+		}
+		// SAFETY: tcgetpgrp takes no pointers.
+		if unsafe { libc::tcgetpgrp(self.tty) } == given_to {
+			let _ = crate::sys::tty::set_foreground(self.tty, self.before);
+		}
+	}
+}
+
+/// In a forked child, before its exec (the fork path's `pre_exec`): make
+/// the child's group the foreground of `tty` ([`attach_tty`]), then run
+/// `rest`, the steps up to the exec. Where the handover's restore of the
+/// mask or a step of `rest` fails, give the terminal back to `before`, the
+/// group that had it before the spawn, and return the error:
+/// `Command::spawn` reports it, and no job is registered for the child.
+/// The give-back is made only where the child leads its group (it made it:
+/// a group it joined is a live job's, and `before` may be older than that
+/// job's own handover), its handover took, and its group still has the
+/// terminal. It goes through a close-on-exec copy of `tty` numbered
+/// `floor` or above, made before `rest`, whose redirections may replace
+/// `tty` itself (`10>/dev/null`) but no descriptor from `floor` up; where
+/// no copy can be made, through `tty`. `SIGTTOU` is blocked for it, as the
+/// child is in the background group by then; the child exits after its
+/// error. Async-signal-safe when `rest` is.
+#[cfg(any(test, not(target_os = "linux")))]
+fn hand_over_in_child(
+	tty: RawFd,
+	floor: RawFd,
+	before: Option<libc::pid_t>,
+	rest: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+	// SAFETY: getpgrp and getpid take no arguments; fcntl duplicates a
+	// descriptor of this process.
+	let (mine, leads, copy) = unsafe {
+		let mine = libc::getpgrp();
+		let copy = libc::fcntl(tty, libc::F_DUPFD_CLOEXEC, floor.max(tty + 1));
+		(mine, mine == libc::getpid(), if copy < 0 { tty } else { copy })
+	};
+	let mut handed = false;
+	let result = attach_tty_reporting(tty, mine, &mut handed).and_then(|()| rest());
+	if result.is_err()
+		&& handed
+		&& leads
+		&& let Some(before) = before
+		&& before != mine
+	{
+		// SAFETY: sigset_t is plain data; the calls only read and write the
+		// sets passed, and tcgetpgrp and tcsetpgrp take no pointers.
+		unsafe {
+			let mut ttou = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigemptyset(&raw mut ttou);
+			libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, std::ptr::null_mut());
+			if libc::tcgetpgrp(copy) == mine {
+				libc::tcsetpgrp(copy, before);
+			}
+		}
+	}
+	result
 }
 
 /// Whether to try joining group `pgid`: never when its leader lives in
@@ -523,19 +870,23 @@ fn ignored(ign: SigSet) -> [bool; NSIG] {
 
 /// Generation of the process's signal dispositions, bumped by
 /// [`dispositions_changed`].
+#[cfg(target_os = "macos")]
 static DISPOSITIONS: AtomicU64 = AtomicU64::new(1);
 
 /// The signals the process ignores, as [`host_ignored`] last read them, and
 /// the [`DISPOSITIONS`] generation of that reading.
+#[cfg(target_os = "macos")]
 static HOST_IGNORED: Mutex<(u64, [bool; NSIG])> = Mutex::new((0, [false; NSIG]));
 
 /// See [`crate::sys::dispositions_changed`].
+#[cfg(target_os = "macos")]
 pub(super) fn dispositions_changed() {
 	DISPOSITIONS.fetch_add(1, Ordering::Release);
 }
 
 /// The signals the process ignores (`true` at their numbers): read once per
 /// generation of the dispositions, not per spawn.
+#[cfg(target_os = "macos")]
 fn host_ignored() -> [bool; NSIG] {
 	let generation = DISPOSITIONS.load(Ordering::Acquire);
 	let mut cached = HOST_IGNORED.lock();
@@ -555,9 +906,137 @@ fn host_ignored() -> [bool; NSIG] {
 
 /// Whether the host itself ignores `sig` (children inherit that through
 /// `posix_spawn`).
+#[cfg(target_os = "macos")]
 fn host_ignores(sig: Signal) -> bool {
 	let n = usize::from(sig.number(Platform::current()));
 	host_ignored().get(n).copied().unwrap_or(false)
+}
+
+/// glibc's own signals, 32 (`SIGCANCEL`) and 33 (`SIGSETXID`), which its
+/// `sigaction`, `signal` and `sigaddset` refuse: read and set with the
+/// system call, and put in the vfork child's signal set by bit
+/// ([`internal::ignored_bits`]). An external starts with each ignored when
+/// the process ignores it ([`internal::ignored`]), else at its default, on
+/// every path. An ignore the process inherited and glibc then replaced with
+/// its own handler is passed on only on glibc 2.34 or later
+/// ([`internal::IGNORED_AT_LOAD`]). Only on `x86_64` and aarch64, whose
+/// layouts below are checked: elsewhere the vfork child gives both their
+/// default.
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod internal {
+	use std::{
+		io, ptr,
+		sync::atomic::{AtomicU8, Ordering},
+	};
+
+	/// The signals, in the order of [`ignored`]'s answer.
+	pub(super) const SIGNALS: [i32; 2] = [32, 33];
+
+	/// The kernel's `struct sigaction` on `x86_64` and aarch64, as words:
+	/// handler, flags, restorer, mask.
+	pub(super) type Action = [usize; 4];
+
+	/// The handler's word of an [`Action`].
+	pub(super) const HANDLER: usize = 0;
+
+	/// An action with `handler`, no flags and an empty mask.
+	pub(super) const fn with_handler(handler: libc::sighandler_t) -> Action {
+		[handler, 0, 0, 0]
+	}
+
+	/// `sig`'s action, replaced by `new` when given. Async-signal-safe.
+	pub(super) fn action(sig: i32, new: Option<&Action>) -> io::Result<Action> {
+		let mut old: Action = [0; 4];
+		// SAFETY: `new` is null or a valid action, `old` is writable and as
+		// large as the kernel's struct, and the kernel's sigset is 8 bytes.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigaction,
+				sig,
+				new.map_or(ptr::null(), ptr::from_ref),
+				&raw mut old,
+				size_of::<u64>(),
+			)
+		};
+		if rc == 0 {
+			Ok(old)
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Set once read: [`IGNORED_AT_LOAD`] holds the reading at load.
+	pub(super) const READ: u8 = 0x80;
+
+	/// Bit `i` set: the process ignored `SIGNALS[i]` when it was loaded
+	/// ([`READ`] marks the reading done).
+	pub(super) static IGNORED_AT_LOAD: AtomicU8 = AtomicU8::new(0);
+
+	/// Fills [`IGNORED_AT_LOAD`] when the program or library is loaded. On
+	/// glibc 2.34 or later, glibc gives `SIGSETXID` a handler of its own at
+	/// the process's first thread (and `SIGCANCEL` at its first
+	/// `pthread_cancel`), so a later reading cannot see it was ignored; a
+	/// program reads before any thread. A library loaded into a process
+	/// that already runs threads reads that process's handler, and its
+	/// children get the default. On glibc 2.33 and older, libpthread
+	/// installs both handlers in its preinit function, which runs before
+	/// every other initializer (`-z initfirst`), so this reading never sees
+	/// an inherited ignore and children get both at the default. obash's
+	/// `--fault-mode=exec` re-exec loses the reading too: the exec resets
+	/// glibc's handlers to the default before the new image reads.
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static READ_AT_LOAD: extern "C" fn() = read_at_load;
+
+	extern "C" fn read_at_load() {
+		let mut bits = READ;
+		for (i, sig) in SIGNALS.into_iter().enumerate() {
+			if action(sig, None).is_ok_and(|a| a[HANDLER] == libc::SIG_IGN) {
+				bits |= 1 << i;
+			}
+		}
+		IGNORED_AT_LOAD.store(bits, Ordering::Relaxed);
+	}
+
+	/// Whether an external starts with each of [`SIGNALS`] ignored: when
+	/// the process ignores it, or ignored it at load and glibc has given it
+	/// a handler since (bash starts no thread, so its children keep it
+	/// ignored).
+	pub(super) fn ignored() -> [bool; 2] {
+		// The address keeps the object holding the load-time reading in
+		// every program that spawns.
+		let _ = std::hint::black_box(&raw const READ_AT_LOAD);
+		let at_load = IGNORED_AT_LOAD.load(Ordering::Relaxed);
+		std::array::from_fn(|i| {
+			action(SIGNALS[i], None).is_ok_and(|a| {
+				let handler = a[HANDLER];
+				handler == libc::SIG_IGN || (handler != libc::SIG_DFL && at_load & (1 << i) != 0)
+			})
+		})
+	}
+
+	/// [`ignored`] as the vfork child reads it: bit `n - 1` of the kernel's
+	/// signal set for signal `n`, set for each one to start ignored.
+	pub(super) fn ignored_bits() -> u64 {
+		SIGNALS
+			.into_iter()
+			.zip(ignored())
+			.filter(|&(_, ign)| ign)
+			.fold(0, |set, (sig, _)| set | (1 << (sig - 1)))
+	}
+
+	/// In a forked child: give the signals the dispositions [`ignored`]
+	/// read before the fork. Async-signal-safe.
+	pub(super) fn apply(ignored: [bool; 2]) {
+		for (sig, ign) in SIGNALS.into_iter().zip(ignored) {
+			let handler = if ign { libc::SIG_IGN } else { libc::SIG_DFL };
+			let _ = action(sig, Some(&with_handler(handler)));
+		}
+	}
 }
 
 /// Everything `launch` needs besides the fds.
@@ -571,11 +1050,16 @@ struct Program<'a> {
 	/// `(resource, soft, hard)` set in the child before exec.
 	rlimits: &'a [(Rlimit, Option<u64>, Option<u64>)],
 	/// A foreground job's terminal: the child makes its group the
-	/// terminal's foreground before it execs ([`attach_tty`]).
+	/// terminal's foreground before it execs (`attach_tty` on the fork paths).
 	tty:     Option<RawFd>,
 	/// Targets the child gets closed ([`StdioSpec::Closed`]): each is
 	/// installed from a null-device placeholder, then closed.
 	closed:  &'a [i32],
+	/// The host's descriptor that `path` names (`/proc/self/fd/N`), if it does:
+	/// the child, which closes the host's before its exec, keeps this one for
+	/// the exec to close.
+	#[cfg(target_os = "linux")]
+	image:   Option<RawFd>,
 }
 
 /// A possible shell text file needs the engine's ENOEXEC retry. The child
@@ -613,14 +1097,22 @@ fn may_need_script_fallback(path: &[u8], cwd: &[u8]) -> bool {
 			.contains(&0)
 }
 
-/// Spawn `spec`; `measured`: for `time`, whose report reads its usage
-/// (`measure`).
-pub(super) fn spawn(
+/// First try, with measurement and file-change tracking preserved on retry.
+pub(super) fn start(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
-) -> io::Result<Box<dyn ExtProc>> {
+) -> Started {
+	try_start(shared, spec, measured, changes).unwrap_or_else(|e| Started::Done(Err(e)))
+}
+
+fn try_start(
+	shared: &Arc<Shared>,
+	spec: SpawnSpec<'_>,
+	measured: bool,
+	changes: Option<SpawnChanges>,
+) -> io::Result<Started> {
 	let SpawnSpec {
 		path,
 		argv,
@@ -635,6 +1127,7 @@ pub(super) fn spawn(
 		lineage,
 		redirs,
 		ctty,
+		on_busy,
 		..
 	} = spec;
 	if redirs.is_some() && may_need_script_fallback(path, cwd) {
@@ -687,28 +1180,44 @@ pub(super) fn spawn(
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
 	// below.
 	let pumps = Pumps::new(pumps, feeds, &tracker);
-	let program =
-		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	let program = Program {
+		path,
+		argv,
+		env,
+		cwd,
+		umask,
+		ign: sigmask_ign,
+		rlimits,
+		tty,
+		closed: &closed,
+		#[cfg(target_os = "linux")]
+		image: None,
+	};
+	let handover = Handover::of(tty);
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if changes.is_some()
-		&& seccomp::supported()
-		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
-	{
-		match seccomp::ChildSetup::new() {
-			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
-			Err(_) => (None, None),
-		}
-	} else {
-		(None, None)
-	};
+	let seccomp = changes
+		.as_ref()
+		.filter(|_| {
+			seccomp::supported() && !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
+		})
+		.and_then(|changes| {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
+			// Above every fd the child sets: setting one would close the socket.
+			let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
+			let (setup, channel) = seccomp::ChildSetup::new(floor).ok()?;
+			channel.start_supervisor(collector.clone()).ok()?;
+			Some(setup)
+		});
 	#[cfg(not(target_os = "linux"))]
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
 	drop(changes);
+	#[cfg(target_os = "linux")]
+	let measuring = report.is_some();
 	let direct = |fds: &[(i32, Source)]| match &redirs {
-		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
+		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref(), None),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
 	// A spare runs the program as an already started interpreter: nothing
@@ -740,21 +1249,97 @@ pub(super) fn spawn(
 	};
 	#[cfg(not(target_os = "linux"))]
 	let launched = warm.unwrap_or_else(|| direct(&fds));
+	// A busy program (`ETXTBSY`), as the spec asks ([`OnBusy`]). `Fail`
+	// reports it at once (below); a possible shell text file is waited
+	// for here even for `Child` (its exec may yet fail with `ENOEXEC`).
+	let launched = match on_busy {
+		OnBusy::Child { report, status, exec_diag }
+			if redirs.is_none() && is_busy(&launched) && !may_need_script_fallback(path, cwd) =>
+		{
+			let waits = ChildRedirs { list: Vec::new(), exec_diag };
+			fork_redirs(&program, &fds, place, &waits, seccomp.as_ref(), Some((&report, status)))
+		},
+		OnBusy::Retry | OnBusy::Child { .. } if redirs.is_none() && is_busy(&launched) => {
+			// A child that took the terminal before its exec was refused gave
+			// it back with its failure ([`vfork_exec`]).
+			at_busy_wait();
+			let kept = Kept {
+				pgroup,
+				lineage,
+				tracker,
+				pumps,
+				#[cfg(target_os = "linux")]
+				report,
+				#[cfg(target_os = "linux")]
+				changes,
+			};
+			return Busy::keep(
+				shared,
+				&program,
+				fds,
+				place,
+				kept,
+				seccomp,
+				#[cfg(target_os = "linux")]
+				measuring,
+			)
+			.map(|busy| Started::Busy(super::Busy(Box::new(busy))));
+		},
+		_ => launched,
+	};
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
-	#[cfg(target_os = "linux")]
-	{
-		// Every `Command` holding a reference is gone with the launch: this
-		// closes our copy of the child socket, so the supervisor sees end of
-		// file at once when no child sent a listener.
-		drop(seccomp);
-		if let (Some(channel), Some(changes)) = (channel, &changes) {
-			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
-			channel.start_supervisor(collector.clone());
-		}
-	}
+	drop(seccomp);
 	let (pid, place) = launched?;
+	Ok(Started::Done(started(shared, pid, place, tty, handover, Kept {
+		pgroup,
+		lineage,
+		tracker,
+		pumps,
+		#[cfg(target_os = "linux")]
+		report,
+		#[cfg(target_os = "linux")]
+		changes,
+	})))
+}
+
+/// What a spawn keeps from its preparation for the process it starts.
+struct Kept {
+	pgroup:  PgroupSpec,
+	lineage: crate::bash::Lineage,
+	tracker: Arc<Tracker>,
+	/// Polled by the `ExtProc`; dropped (stopping every pump) when no
+	/// process starts.
+	pumps:   Pumps,
+	#[cfg(target_os = "linux")]
+	report:  Option<fs::File>,
+	#[cfg(target_os = "linux")]
+	changes: Option<SpawnChanges>,
+}
+
+/// The external `pid`, spawned at `place`: placed, recorded and watched.
+/// `handover`: the job's terminal `tty` and its foreground group before the
+/// spawn, given back where the job is undone here.
+fn started(
+	shared: &Arc<Shared>,
+	pid: i32,
+	place: Place,
+	tty: Option<RawFd>,
+	handover: Option<Handover>,
+	kept: Kept,
+) -> io::Result<Box<dyn ExtProc>> {
+	let Kept {
+		pgroup,
+		lineage,
+		tracker,
+		pumps,
+		#[cfg(target_os = "linux")]
+		report,
+		#[cfg(target_os = "linux")]
+		changes,
+	} = kept;
+	let mut job_group = 0;
 	if let PgroupSpec::Job { .. } = pgroup
 		&& let Place::Group(pgid) = place
 	{
@@ -763,10 +1348,21 @@ pub(super) fn spawn(
 		// terminal's next read cannot come before the child is in it. After
 		// the child's exec this fails harmlessly (`EACCES`).
 		let want = if pgid == 0 { pid } else { pgid };
+		job_group = want;
 		// SAFETY: plain syscall without pointer arguments.
 		unsafe { libc::setpgid(pid, want) };
 		if let Some(tty) = tty {
-			attach_tty(tty, want);
+			// The job runs by now, so its spawn does not fail for this. A
+			// refused block skips this side of the handover: until the
+			// child's own `tcsetpgrp` runs (before its exec), the terminal
+			// stays the shell's, and a key such as `^C` typed then signals
+			// the shell's group, not the job's. A refused restore leaves
+			// `SIGTTOU` blocked on this thread: a write of its from the
+			// background is not stopped, and every process it starts after
+			// inherits the block (the shell's own forks, and off Linux each
+			// program the fork path starts: std's `Command` keeps the
+			// parent's mask).
+			let _ = attach_tty(tty, want);
 		}
 	}
 	let scope = Scope::of(place, pid);
@@ -790,9 +1386,17 @@ pub(super) fn spawn(
 	let parked = false;
 	if !parked && let Err(e) = watch(pid, Arc::clone(&tracker), Arc::clone(shared)) {
 		// Without a waiter nobody would observe the exit: undo the spawn
-		// (the child is unreaped, so its scope is still ours).
-		let _ = scope.signal(Signal::Kill);
+		// (the child is unreaped, so its scope is still ours), and the
+		// job's handover of its terminal where the kill took: it reached
+		// every process of the job's group the shell may signal, also of a
+		// group the job joined (whose registered members it ends too); a
+		// member under another user id survives it. A refused kill leaves
+		// the terminal with the group, whose other processes may still run.
+		let killed = scope.signal(Signal::Kill).is_ok();
 		shared.state.reap(pid);
+		if killed && let Some(handover) = handover {
+			handover.give_back(job_group);
+		}
 		return Err(e);
 	}
 	Ok(Box::new(UnixProc {
@@ -818,7 +1422,142 @@ pub(super) fn spawn(
 	}))
 }
 
-/// Spawn by the best path; returns the pid and the placement that took.
+/// Whether a try failed because the program was busy: a process holds it
+/// open for writing (`ETXTBSY`).
+fn is_busy<T>(tried: &io::Result<T>) -> bool {
+	matches!(tried, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY))
+}
+
+/// A spawn on the `posix_spawn` or fork path whose program was busy
+/// ([`super::Started::Busy`]): no process exists. It owns what the next try
+/// needs, copied from the spec only for such a spawn: the program's names,
+/// the child's descriptors (a copy of each of the engine's own handles,
+/// which the engine keeps open only for the spawn call), the pumps and the
+/// placement.
+pub(super) struct Busy {
+	shared:    Arc<Shared>,
+	path:      BString,
+	argv:      Vec<BString>,
+	env:       EnvView,
+	cwd:       BString,
+	rlimits:   Vec<(Rlimit, Option<u64>, Option<u64>)>,
+	umask:     u32,
+	ign:       SigSet,
+	/// A copy of a foreground job's terminal ([`Program::tty`]).
+	tty:       Option<OwnedFd>,
+	closed:    Vec<i32>,
+	fds:       Vec<(i32, Source)>,
+	place:     Place,
+	kept:      Kept,
+	seccomp:   Option<Seccomp>,
+	#[cfg(target_os = "linux")]
+	measuring: bool,
+}
+
+impl Busy {
+	/// The spawn of `prog` at `place` from `fds`, refused as busy, kept for
+	/// another try.
+	fn keep(
+		shared: &Arc<Shared>,
+		prog: &Program<'_>,
+		mut fds: Vec<(i32, Source)>,
+		place: Place,
+		kept: Kept,
+		seccomp: Option<Seccomp>,
+		#[cfg(target_os = "linux")] measuring: bool,
+	) -> io::Result<Self> {
+		own(&mut fds)?;
+		let tty = prog.tty.map(|tty| dup_above(tty, 3)).transpose()?;
+		Ok(Self {
+			shared: Arc::clone(shared),
+			path: BString::from(prog.path),
+			argv: prog.argv.to_vec(),
+			env: prog.env.clone(),
+			cwd: BString::from(prog.cwd),
+			rlimits: prog.rlimits.to_vec(),
+			umask: prog.umask,
+			ign: prog.ign,
+			tty,
+			closed: prog.closed.to_vec(),
+			fds,
+			place,
+			kept,
+			seccomp,
+			#[cfg(target_os = "linux")]
+			measuring,
+		})
+	}
+
+	/// The next try ([`super::Started::settle`]).
+	pub(super) fn retry(mut self: Box<Self>) -> Started {
+		let handover = Handover::of(self.tty.as_ref().map(AsRawFd::as_raw_fd));
+		// A failed try gives back the terminal its own child took
+		// ([`vfork_exec`]), as a first try does.
+		let mut fds = std::mem::take(&mut self.fds);
+		let launched = (|| {
+			#[cfg(target_os = "linux")]
+			let report = self
+				.measuring
+				.then(|| measure::Report::attach(&mut fds))
+				.flatten();
+			lift(&mut fds)?;
+			let program = self.program();
+			let direct = |fds: &[(i32, Source)]| {
+				launch(&self.shared.state, &program, fds, self.place, self.seccomp.as_ref())
+			};
+			#[cfg(target_os = "linux")]
+			{
+				let (launched, report) = match report {
+					Some(report) => report.launch(
+						&self.shared.state,
+						&program,
+						&mut fds,
+						self.place,
+						self.seccomp.as_ref(),
+						direct,
+					),
+					None => (direct(&fds), None),
+				};
+				self.kept.report = report;
+				launched
+			}
+			#[cfg(not(target_os = "linux"))]
+			{
+				direct(&fds)
+			}
+		})();
+		if is_busy(&launched) {
+			at_busy_wait();
+			self.fds = fds;
+			return Started::Busy(super::Busy(self));
+		}
+		let Self { shared, tty, kept, .. } = *self;
+		// Our copies of the child's ends, as after a first try.
+		drop(fds);
+		Started::Done(launched.and_then(|(pid, place)| {
+			started(&shared, pid, place, tty.as_ref().map(AsRawFd::as_raw_fd), handover, kept)
+		}))
+	}
+
+	fn program(&self) -> Program<'_> {
+		Program {
+			path: &self.path,
+			argv: &self.argv,
+			env: &self.env,
+			cwd: &self.cwd,
+			umask: self.umask,
+			ign: self.ign,
+			rlimits: &self.rlimits,
+			tty: self.tty.as_ref().map(AsRawFd::as_raw_fd),
+			closed: &self.closed,
+			#[cfg(target_os = "linux")]
+			image: None,
+		}
+	}
+}
+
+/// Spawn by the best path, then give the program the nice value of tool
+/// processes; returns the pid and the placement that took.
 fn launch(
 	state: &State,
 	prog: &Program<'_>,
@@ -826,203 +1565,90 @@ fn launch(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
+	let launched = best_exec(state, prog, fds, place, seccomp)?;
+	lower_priority(launched.0);
+	Ok(launched)
+}
+
+/// Give process `pid`, whose exec is done, and what it started since the nice
+/// value of tool processes.
+fn lower_priority(pid: i32) {
+	#[cfg(all(test, target_os = "linux"))]
+	if let Some(f) = AFTER_EXEC.with(|b| b.borrow_mut().take()) {
+		f(pid);
+	}
+	omp_builtins::lower_tool_priority(pid.cast_unsigned());
+}
+
+/// Spawn by the best path, at the host's nice value; returns the pid and the
+/// placement that took once the exec is done.
+fn best_exec(
+	state: &State,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec, nor install a seccomp filter,
-	// nor raise the out-of-memory score (a write after the spawn would lose
-	// the race to the program's first children).
-	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+	// to the child's group before the exec, nor install a seccomp filter.
+	#[cfg(target_os = "macos")]
 	if seccomp.is_none()
-		&& !omp_builtins::oom::enabled()
 		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
 		&& let Some(add_chdir) = state.add_chdir
 	{
 		let exec = Exec::new(prog)?;
-		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
-	}
-	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-	let _ = state;
-	// Before 2.24, glibc's `clone` with `CLONE_VM` overwrites the calling
-	// thread's cached thread id. Every libc with `add_chdir` (2.29+) is past
-	// that; musl never did it.
-	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	if state.add_chdir.is_none() {
-		return fork_exec(prog, fds, place, seccomp.cloned());
-	}
-	#[cfg(target_os = "linux")]
-	return clone_exec(prog, fds, place, seccomp);
-	#[cfg(not(target_os = "linux"))]
-	fork_exec(prog, fds, place, seccomp.cloned())
-}
-
-/// What the child of [`clone_exec`] needs, prepared before the clone.
-#[cfg(target_os = "linux")]
-struct CloneChild<'a> {
-	exec:    &'a Exec,
-	fds:     &'a [(i32, RawFd)],
-	closed:  &'a [i32],
-	ignore:  &'a [bool; NSIG],
-	limits:  &'a [(rlimit::Resource, libc::rlimit)],
-	mask:    libc::mode_t,
-	place:   Place,
-	tty:     Option<RawFd>,
-	seccomp: Option<&'a Seccomp>,
-	/// Why the child did not exec; the parent reads it once the child is gone.
-	errno:   i32,
-}
-
-#[cfg(target_os = "linux")]
-impl CloneChild<'_> {
-	/// Finish the setup and exec; returns the `errno` of the step that failed.
-	///
-	/// # Safety
-	///
-	/// Runs in the cloned child, on the parent's memory while the calling
-	/// thread is suspended: async-signal-safe calls only, no allocation, no
-	/// lock, and no write to anything but this value and the child's stack.
-	unsafe fn run(&self) -> i32 {
-		// SAFETY: plain system calls on integers and on data prepared before the
-		// clone.
-		unsafe {
-			let errno = || *libc::__errno_location();
-			for &(target, src) in self.fds.iter().filter(|(t, _)| *t <= 2) {
-				if libc::dup2(src, target) < 0 {
-					return errno();
-				}
-			}
-			if libc::chdir(self.exec.cwd()) != 0 {
-				return errno();
-			}
-			if let Place::Group(pgid) = self.place
-				&& libc::setpgid(0, pgid) != 0
-			{
-				return errno();
-			}
-			// The child takes the terminal while it still has the shell's
-			// dispositions.
-			if let Some(tty) = self.tty {
-				attach_tty(tty, libc::getpgrp());
-			}
-			libc::umask(self.mask);
-			omp_builtins::oom::raise_self();
-			for &(target, src) in self.fds.iter().filter(|(t, _)| *t > 2) {
-				if libc::dup2(src, target) < 0 {
-					return errno();
-				}
-			}
-			for &target in self.closed {
-				libc::close(target);
-			}
-			for (n, &ign) in self.ignore.iter().enumerate().skip(1) {
-				let n = n as i32;
-				if n != libc::SIGKILL && n != libc::SIGSTOP {
-					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
-				}
-			}
-			if self.place == Place::Session && libc::setsid() < 0 {
-				return errno();
-			}
-			for (res, lim) in self.limits {
-				if libc::setrlimit(*res, lim) != 0 {
-					return errno();
-				}
-			}
-			// No host handler is left, so signals may arrive again.
-			let mut none = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigemptyset(&raw mut none);
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
-			// Last: the filter must not see the setup above.
-			if let Some(setup) = self.seccomp {
-				setup.install_in_child();
-			}
-			libc::execve(
-				self.exec.path(),
-				self.exec.argv.as_ptr().cast(),
-				self.exec.env.ptrs.as_ptr().cast(),
-			);
-			errno()
-		}
-	}
-}
-
-/// The path for what `posix_spawn` cannot express, without `fork`: the child
-/// borrows the parent's memory until it execs (`CLONE_VM | CLONE_VFORK`, what
-/// glibc's `posix_spawn` does itself). `fork` copies the page tables under the
-/// memory-map lock, which stalls the host longer the more memory it holds.
-#[cfg(target_os = "linux")]
-fn clone_exec(
-	prog: &Program<'_>,
-	fds: &[(i32, Source)],
-	place: Place,
-	seccomp: Option<&Seccomp>,
-) -> io::Result<(i32, Place)> {
-	extern "C" fn enter(arg: *mut libc::c_void) -> libc::c_int {
-		// SAFETY: `arg` is the parent's `CloneChild`; the parent is suspended
-		// until this child execs or exits, so nothing else reads or writes it.
-		unsafe {
-			let child = &mut *arg.cast::<CloneChild<'_>>();
-			child.errno = child.run();
-			libc::_exit(127)
-		}
-	}
-	let exec = Exec::new(prog)?;
-	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
-	let (ignore, limits) = (ignored(prog.ign), limits(prog));
-	// 64 KiB, 16-byte aligned; the child only makes system calls on it.
-	let mut stack = vec![0u128; 4096];
-	retry_join(place, |place| {
-		let mut child = CloneChild {
-			exec: &exec,
-			fds: &raw,
-			closed: prog.closed,
-			ignore: &ignore,
-			limits: &limits,
-			mask: prog.umask as libc::mode_t,
+		return retry_join(
 			place,
-			tty: prog.tty,
-			seccomp,
-			errno: 0,
-		};
-		// SAFETY: signals stay blocked from before the clone until the child has
-		// replaced every handler, so no host handler runs on shared memory; the
-		// stack and `child` outlive the child's use of them (`CLONE_VFORK`).
-		unsafe {
-			let mut all = std::mem::zeroed::<libc::sigset_t>();
-			let mut old = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigfillset(&raw mut all);
-			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut old);
-			let pid = libc::clone(
-				enter,
-				stack.as_mut_ptr_range().end.cast(),
-				libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
-				(&raw mut child).cast(),
-			);
-			let failed = io::Error::last_os_error();
-			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
-			if pid < 0 {
-				return Err(failed);
-			}
-			let errno = std::ptr::read_volatile(&raw const child.errno);
-			if errno != 0 {
-				while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0
-					&& io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-				{}
-				return Err(io::Error::from_raw_os_error(errno));
-			}
-			Ok(pid)
-		}
-	})
+			|p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir),
+			|error: &io::Error| error.raw_os_error() == Some(libc::EPERM),
+		);
+	}
+	#[cfg(not(target_os = "macos"))]
+	let _ = state;
+	#[cfg(target_os = "linux")]
+	{
+		vfork_exec(prog, fds, place, seccomp)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		// Always `None`: only Linux tracks.
+		let _ = seccomp;
+		fork_exec(prog, fds, place)
+	}
 }
 
-/// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
-/// or moved sessions since `joinable`) retries as the leader of a new group.
-fn retry_join(
+/// What [`after_exec`] runs.
+#[cfg(all(test, target_os = "linux"))]
+type AfterExec = Box<dyn FnOnce(i32)>;
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Tests: runs once a program this thread launches has exec'd, before it
+	/// gets the nice value of tool processes ([`after_exec`]).
+	static AFTER_EXEC: RefCell<Option<AfterExec>> = const { RefCell::new(None) };
+}
+
+/// Tests: run `f` with the pid of the next program this thread launches (of a
+/// measured one, its helper's), once it has exec'd and before it gets the nice
+/// value of tool processes. The exec of a vfork child may still be ending: the
+/// kernel lets the launcher go on a moment before the process has the new
+/// program, so its `/proc/<pid>/exe` can still name this one.
+#[cfg(all(test, target_os = "linux"))]
+fn after_exec(f: impl FnOnce(i32) + 'static) {
+	AFTER_EXEC.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Retry only a refused group join before exec. A failure after the program
+/// ran must never start the program again.
+fn retry_join<E>(
 	place: Place,
-	mut spawn: impl FnMut(Place) -> io::Result<i32>,
-) -> io::Result<(i32, Place)> {
+	mut spawn: impl FnMut(Place) -> Result<i32, E>,
+	refused_join: impl Fn(&E) -> bool,
+) -> Result<(i32, Place), E> {
 	match spawn(place) {
-		Err(e) if place.joins() && e.raw_os_error() == Some(libc::EPERM) => {
+		Err(e) if place.joins() && refused_join(&e) => {
 			let lead = Place::Group(0);
 			spawn(lead).map(|pid| (pid, lead))
 		},
@@ -1131,19 +1757,98 @@ impl Exec {
 	}
 }
 
-/// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
-/// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
-/// itself. Linux uses [`clone_exec`] unless its glibc is too old. std would
-/// `execvp`, whose libc retries a file without `#!` as a `/bin/sh` script; the
-/// engine must see `ENOEXEC` instead and run such a script in-engine, like
-/// bash.
-#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
-fn fork_exec(
+/// The Linux path: a vfork child (`vfork`) that sets up and execs the
+/// program from what is prepared here, before the clone, with the filter that
+/// tracks its file changes installed last (`seccomp`). A spawn that failed
+/// after the program's exec fails with an error carrying [`vfork::Ran`] as
+/// its inner error, and is not retried. A failure after the child made its
+/// group the terminal's foreground gives the terminal back
+/// ([`Handover::give_back`]).
+#[cfg(target_os = "linux")]
+fn vfork_exec(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
 	place: Place,
-	seccomp: Option<Seccomp>,
+	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
+	let exec = Exec::new(prog)?;
+	let fds: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
+	let limits = limits(prog);
+	let ignored_set = ignored(prog.ign)
+		.iter()
+		.enumerate()
+		.skip(1)
+		.filter(|&(_, &ign)| ign)
+		.fold(0u64, |set, (n, _)| set | (1 << (n - 1)));
+	// No `SigSet` holds glibc's own signals: the child gets them as the
+	// process has them (`internal`).
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	let ignored_set = ignored_set | internal::ignored_bits();
+	let track = seccomp.map(|setup| {
+		// SAFETY: the child's last step before its exec, on a descriptor table
+		// of its own.
+		move || unsafe { setup.install_in_child() }
+	});
+	let mut child = vfork::Child {
+		path:    exec.path(),
+		argv:    exec.argv.as_ptr().cast(),
+		envp:    exec.env.ptrs.as_ptr().cast(),
+		cwd:     exec.cwd(),
+		session: false,
+		group:   None,
+		tty:     prog.tty,
+		umask:   prog.umask as libc::mode_t,
+		fds:     &fds,
+		closed:  prog.closed,
+		ignored: ignored_set,
+		limits:  &limits,
+		host:    None,
+		last:    track.as_ref().map(|track| track as &(dyn Fn() + Sync)),
+	};
+	// The thread's launcher starts before the spawn: its start allocates.
+	vfork::prepare()?;
+	// The child still needs what it execs and its tracking socket.
+	let kept: Vec<RawFd> = prog
+		.image
+		.into_iter()
+		.chain(seccomp.map(seccomp::ChildSetup::socket_fd))
+		.collect();
+	let host = omp_builtins::HostFiles::list(&kept);
+	child.host = Some(&host);
+	let handover = Handover::of(prog.tty);
+	retry_join(
+		place,
+		|p| {
+			(child.session, child.group) = match p {
+				Place::Session => (true, None),
+				Place::Group(pgid) => (false, Some(pgid)),
+				Place::Inherit => (false, None),
+			};
+			// SAFETY: `child` points into `exec`, `fds`, `limits` and `prog`,
+			// alive for the call.
+			unsafe { vfork::spawn(&child) }
+		},
+		vfork::Failure::refused_join,
+	)
+	.map_err(|failure| {
+		if let (Some(handover), Some(group)) = (handover, failure.handed()) {
+			handover.give_back(group);
+		}
+		io::Error::from(failure)
+	})
+}
+
+/// The fork path (off Linux): std's `Command` (fork, stdio, cwd, process group)
+/// plus an async-signal-safe `pre_exec` that finishes the setup and calls
+/// `execve` itself. std would `execvp`, whose libc retries a file without `#!`
+/// as a `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
+/// script in-engine, like bash.
+#[cfg(not(target_os = "linux"))]
+fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let mut cmd = Command::new(OsStr::from_bytes(prog.path));
 	cmd.current_dir(OsStr::from_bytes(prog.cwd));
@@ -1168,64 +1873,82 @@ fn fork_exec(
 	let limits = limits(prog);
 	let session = place == Place::Session;
 	let tty = prog.tty;
+	let before = Handover::of(tty).map(|handover| handover.before);
+	// The least descriptor no redirection of the child's replaces or closes:
+	// the child's copy of its terminal for a give-back goes there or above.
+	let floor = extra
+		.iter()
+		.map(|&(target, _)| target)
+		.chain(closed.iter().copied())
+		.max()
+		.unwrap_or(2)
+		+ 1;
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
-	// async-signal-safe functions (umask, open, write, dup2, close, signal,
-	// setsid, execve) on data prepared before the fork, without allocating.
+	// async-signal-safe functions (umask, dup2, close, signal, setsid,
+	// signal-mask restoration, execve, and the terminal's handover) on data
+	// prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
 			// capture that field (a bare `Vec<*mut c_char>`, not `Send`) instead
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
+			let rest = || {
+				libc::umask(mask);
+				for &(target, src) in &extra {
+					if libc::dup2(src, target) < 0 {
+						return Err(io::Error::last_os_error());
+					}
+				}
+				for &target in &closed {
+					libc::close(target);
+				}
+				for (n, &ign) in ignore.iter().enumerate().skip(1) {
+					let n = n as i32;
+					if n == libc::SIGKILL || n == libc::SIGSTOP {
+						continue;
+					}
+					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
+				}
+				// Dispositions are now the program's: unblock every signal. A
+				// forked child reports a refused restore over std's pipe.
+				let empty = std::mem::zeroed::<libc::sigset_t>();
+				crate::sys::try_restore_mask(&empty)?;
+				if session && libc::setsid() < 0 {
+					return Err(io::Error::last_os_error());
+				}
+				for (res, lim) in &limits {
+					if libc::setrlimit(*res, lim) != 0 {
+						return Err(io::Error::last_os_error());
+					}
+				}
+				libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
+				// Only reached when exec failed: std reports this errno.
+				Err(io::Error::last_os_error())
+			};
 			// std placed the child in its group already; it takes the
-			// terminal while it still has the shell's dispositions.
-			if let Some(tty) = tty {
-				attach_tty(tty, libc::getpgrp());
+			// terminal while it still has the shell's dispositions, and gives
+			// it back where a later step fails.
+			match tty {
+				Some(tty) => hand_over_in_child(tty, floor, before, rest),
+				None => rest(),
 			}
-			libc::umask(mask);
-			omp_builtins::oom::raise_self();
-			for &(target, src) in &extra {
-				if libc::dup2(src, target) < 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			for &target in &closed {
-				libc::close(target);
-			}
-			for (n, &ign) in ignore.iter().enumerate().skip(1) {
-				let n = n as i32;
-				if n == libc::SIGKILL || n == libc::SIGSTOP {
-					continue;
-				}
-				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
-			}
-			if session && libc::setsid() < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			for (res, lim) in &limits {
-				if libc::setrlimit(*res, lim) != 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			// Last: the filter must not see the setup above.
-			if let Some(setup) = &seccomp {
-				setup.install_in_child();
-			}
-			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
-			// Only reached when exec failed: std reports this errno.
-			Err(io::Error::last_os_error())
 		});
 	}
-	retry_join(place, |p| {
-		if let Place::Group(pgid) = p {
-			cmd.process_group(pgid);
-		}
-		// Dropping the `Child` neither waits nor kills; the waiter owns it.
-		cmd.spawn().map(|child| child.id() as i32)
-	})
+	retry_join(
+		place,
+		|p| {
+			if let Place::Group(pgid) = p {
+				cmd.process_group(pgid);
+			}
+			// Dropping the `Child` neither waits nor kills; the waiter owns it.
+			cmd.spawn().map(|child| child.id() as i32)
+		},
+		|error: &io::Error| error.raw_os_error() == Some(libc::EPERM),
+	)
 }
 
 /// The resource limits to set in the child; resources this platform lacks
@@ -1259,6 +1982,7 @@ enum ChildStep {
 	Open { fds: Vec<i32>, path: CString, flags: libc::c_int, mode: libc::mode_t, diag: Vec<u8> },
 	Dup { fd: i32, src: i32, diag: Vec<u8> },
 	Close { fd: i32 },
+	Fail { text: Vec<u8> },
 }
 
 impl ChildStep {
@@ -1291,6 +2015,7 @@ impl ChildStep {
 				Self::Dup { fd: *fd, src: *src, diag: diag.to_vec() }
 			},
 			ChildRedir::Close { fd } => Self::Close { fd: *fd },
+			ChildRedir::Fail { text } => Self::Fail { text: text.to_vec() },
 		})
 	}
 }
@@ -1303,11 +2028,27 @@ fn child_fail(diag: &[u8], errno: i32, status: i32, texts: &[Vec<u8>]) -> ! {
 		.ok()
 		.and_then(|n| texts.get(n))
 		.map_or(&b"Unknown error"[..], Vec::as_slice);
-	for part in [diag, text, b"\n"] {
+	child_exit(&[diag, text, b"\n"], status)
+}
+
+/// Write `parts` to fd 2 and exit with `status`. Async-signal-safe.
+fn child_exit(parts: &[&[u8]], status: i32) -> ! {
+	for part in parts {
 		// SAFETY: write(2) of a valid buffer; a failure is ignored (nowhere
 		// to report it).
 		unsafe { libc::write(2, part.as_ptr().cast(), part.len()) };
 	}
+	// SAFETY: `_exit` ends the forked child without running host code.
+	unsafe { libc::_exit(status) }
+}
+
+/// Write `text` to fd 2 and exit with `status`: the forked child's report
+/// of a program that stayed busy, as the engine renders it
+/// ([`OnBusy::Child`]). Async-signal-safe.
+fn child_report(text: &[u8], status: i32) -> ! {
+	// SAFETY: write(2) of a valid buffer; a failure is ignored (nowhere to
+	// report it).
+	unsafe { libc::write(2, text.as_ptr().cast(), text.len()) };
 	// SAFETY: `_exit` ends the forked child without running host code.
 	unsafe { libc::_exit(status) }
 }
@@ -1317,18 +2058,241 @@ fn errno() -> i32 {
 	io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// Runs `attempt` again after each wait of [`super::BUSY_WAITS_MS`]
+/// (through `wait`) while it fails with `ETXTBSY`; the first other result,
+/// or the last `ETXTBSY` once the waits run out. Async-signal-safe when
+/// `attempt` and `wait` are: it allocates nothing, so the child of
+/// [`fork_redirs`] uses it.
+fn retry_busy<T>(
+	mut attempt: impl FnMut() -> io::Result<T>,
+	mut wait: impl FnMut(u64),
+) -> io::Result<T> {
+	let mut waits = super::BUSY_WAITS_MS.iter();
+	loop {
+		match attempt() {
+			Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => match waits.next() {
+				Some(&ms) => wait(ms),
+				None => return Err(e),
+			},
+			done => return done,
+		}
+	}
+}
+
+#[cfg(test)]
+thread_local! {
+	/// A process a test kills when a spawn on this thread, or the child of
+	/// [`fork_redirs`] forked from it (which inherits the value), finds its
+	/// program busy ([`at_busy_wait`]): the stand-in for another session's
+	/// child that lets go of a program by its exec, or a sign the test
+	/// waits for.
+	pub(super) static KILL_AT_BUSY_WAIT: std::cell::Cell<libc::pid_t> =
+		const { std::cell::Cell::new(0) };
+	/// Whether the process that waits for a busy program stops itself
+	/// (`SIGSTOP`) at its first wait: the child of [`fork_redirs`] forked
+	/// from this thread inherits it, and a test reads the stopped child.
+	pub(super) static STOP_AT_BUSY_WAIT: std::cell::Cell<bool> =
+		const { std::cell::Cell::new(false) };
+	/// How many exec tries of the child of [`fork_redirs`] forked from this
+	/// thread (which inherits the value) report the program busy without
+	/// trying ([`fake_busy`]): a busy program on any kernel, gVisor's too,
+	/// which runs a program held open for writing.
+	pub(super) static FAKE_BUSY_EXECS: std::cell::Cell<u32> =
+		const { std::cell::Cell::new(0) };
+	/// A pipe a test reads ([`at_busy_wait`]): the process that waits for a
+	/// busy program writes its pid there at each wait, so a test sees which
+	/// process waited. A child forked from this thread inherits it.
+	pub(super) static BUSY_WAIT_REPORT: std::cell::Cell<RawFd> =
+		const { std::cell::Cell::new(-1) };
+}
+
+/// In tests, whether this exec try reports the program busy without trying
+/// ([`FAKE_BUSY_EXECS`]). Async-signal-safe.
+#[cfg(test)]
+fn fake_busy() -> bool {
+	FAKE_BUSY_EXECS.with(|left| {
+		left
+			.get()
+			.checked_sub(1)
+			.inspect(|n| left.set(*n))
+			.is_some()
+	})
+}
+
+/// Outside tests, no exec try is reported busy without trying.
+#[cfg(not(test))]
+const fn fake_busy() -> bool {
+	false
+}
+
+/// A spawn found its program busy and is about to wait: in tests, kill the
+/// process [`KILL_AT_BUSY_WAIT`] names, once, write this process's pid to
+/// [`BUSY_WAIT_REPORT`], and stop this process if [`STOP_AT_BUSY_WAIT`]
+/// says so, once. Async-signal-safe.
+#[cfg(test)]
+fn at_busy_wait() {
+	KILL_AT_BUSY_WAIT.with(|holder| {
+		let pid = holder.replace(0);
+		if pid > 0 {
+			// SAFETY: a plain syscall on the test's own child.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+		}
+	});
+	let report = BUSY_WAIT_REPORT.get();
+	if report >= 0 {
+		// SAFETY: getpid and a write of a local buffer to the test's pipe.
+		unsafe {
+			let pid = libc::getpid().to_ne_bytes();
+			libc::write(report, pid.as_ptr().cast(), pid.len());
+		}
+	}
+	if STOP_AT_BUSY_WAIT.with(|stop| stop.replace(false)) {
+		// SAFETY: a plain syscall on this process.
+		unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+	}
+}
+
+/// Outside tests, a spawn about to wait for a busy program does nothing
+/// more.
+#[cfg(not(test))]
+const fn at_busy_wait() {}
+
+/// Sleeps `ms` milliseconds, again for what is left after a signal, in the
+/// child of [`fork_redirs`]. Async-signal-safe (`nanosleep`).
+fn busy_wait(ms: u64) {
+	at_busy_wait();
+	let mut left = libc::timespec {
+		tv_sec:  (ms / 1000) as libc::time_t,
+		tv_nsec: ((ms % 1000) * 1_000_000) as libc::c_long,
+	};
+	// SAFETY: nanosleep with valid timespecs; it writes what is left on a
+	// signal, which the next call sleeps.
+	while unsafe { libc::nanosleep(&raw const left, &raw mut left) } != 0 && errno() == libc::EINTR {
+	}
+}
+
+/// Close every descriptor marked close-on-exec: what an exec would close.
+/// The child of [`fork_redirs`] does it before it waits for a busy
+/// program, so that while it waits it holds only the descriptors the
+/// program will (not another job's pipe, nor a program another session is
+/// writing). Async-signal-safe, without allocation: on Linux it reads the
+/// list of `/proc/self/fd`; elsewhere, or without `/proc`, it asks each
+/// number below `fd_bound`.
+///
+/// # Safety
+///
+/// For the forked child only: it closes descriptors other code of this
+/// process may hold.
+unsafe fn close_on_exec(fd_bound: i32) {
+	#[cfg(target_os = "linux")]
+	// SAFETY: as this function's.
+	if unsafe { close_listed_on_exec() } {
+		return;
+	}
+	for fd in 0..fd_bound {
+		// SAFETY: as this function's.
+		unsafe { close_if_on_exec(fd) };
+	}
+}
+
+/// Close `fd` if it is marked close-on-exec.
+///
+/// # Safety
+///
+/// As [`close_on_exec`]'s.
+unsafe fn close_if_on_exec(fd: i32) {
+	// SAFETY: fcntl and close take scalars.
+	unsafe {
+		let flags = libc::fcntl(fd, libc::F_GETFD);
+		if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
+			libc::close(fd);
+		}
+	}
+}
+
+/// [`close_on_exec`] over the descriptors `/proc/self/fd` lists; `false`
+/// when it could not read the whole list.
+///
+/// # Safety
+///
+/// As [`close_on_exec`]'s.
+#[cfg(target_os = "linux")]
+unsafe fn close_listed_on_exec() -> bool {
+	// SAFETY: open of a NUL-terminated path; the result is checked.
+	let dir = unsafe {
+		libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+	};
+	if dir < 0 {
+		return false;
+	}
+	// `linux_dirent64` records, 8-byte aligned.
+	let mut buf = [0u64; 512];
+	let listed = loop {
+		// SAFETY: getdents64 writes at most the buffer's size into it.
+		let n = unsafe {
+			libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), std::mem::size_of_val(&buf))
+		};
+		let Ok(n) = usize::try_from(n) else {
+			break false;
+		};
+		if n == 0 {
+			break true;
+		}
+		// SAFETY: the kernel wrote `n` bytes of records into `buf`.
+		let records = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+		let mut at = 0;
+		// Each record: inode (8 bytes), offset (8), length (2), type (1),
+		// then the NUL-terminated name.
+		while let Some(record) = records.get(at..)
+			&& let Some(&[lo, hi]) = record.get(16..18)
+		{
+			let len = usize::from(u16::from_ne_bytes([lo, hi]));
+			let Some(name) = record.get(19..len) else {
+				break;
+			};
+			if let Some(fd) = fd_number(name)
+				&& fd != dir
+			{
+				// SAFETY: as this function's.
+				unsafe { close_if_on_exec(fd) };
+			}
+			at += len;
+		}
+	};
+	// SAFETY: closes the descriptor opened above.
+	unsafe { libc::close(dir) };
+	listed
+}
+
+/// The descriptor a `/proc/self/fd` entry names (its NUL-terminated decimal
+/// name); `None` for `.` and `..`.
+#[cfg(target_os = "linux")]
+fn fd_number(name: &[u8]) -> Option<i32> {
+	let digits = name.split(|&b| b == 0).next()?;
+	if digits.is_empty() {
+		return None;
+	}
+	digits.iter().try_fold(0i32, |fd, &b| {
+		let digit = b.checked_sub(b'0').filter(|d| *d <= 9)?;
+		fd.checked_mul(10)?.checked_add(i32::from(digit))
+	})
+}
+
 /// The spawn of a process that applies redirections itself
 /// ([`ChildRedirs`]): a bare `fork` whose child installs its fds, applies
 /// the redirections in order (an open may wait for a FIFO's other end:
 /// only the child waits, as bash's does) and execs. The parent returns at
 /// once with the pid; a failure in the child is reported on its own fd 2
-/// and its exit status (1 for a redirection, 127 or 126 for the exec).
+/// and its exit status (1 for a redirection, 127 or 126 for the exec). A
+/// `busy` report `(text, status)` replaces the exec failure's when the last
+/// try still finds the program busy ([`OnBusy::Child`]).
 fn fork_redirs(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
 	place: Place,
 	redirs: &ChildRedirs,
 	seccomp: Option<&Seccomp>,
+	busy: Option<(&[u8], u8)>,
 ) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let steps = redirs
@@ -1337,39 +2301,94 @@ fn fork_redirs(
 		.map(ChildStep::new)
 		.collect::<io::Result<Vec<_>>>()?;
 	let exec_diag = redirs.exec_diag.to_vec();
+	let busy = busy.map(|(text, status)| (text.to_vec(), i32::from(status)));
 	let texts: &[Vec<u8>] = &ERRNO_TEXT;
+	// The bound of the child's close loop where `/proc` cannot list its
+	// descriptors ([`close_on_exec`]), read here: the child must not
+	// allocate.
+	// SAFETY: sysconf takes a constant and reads no memory of ours.
+	let fd_bound = i32::try_from(unsafe { libc::sysconf(libc::_SC_OPEN_MAX) })
+		.ok()
+		.filter(|&n| n > 0)
+		.unwrap_or(1 << 16);
 	let ignore = ignored(prog.ign);
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	let internal_ignored = internal::ignored();
 	let mask = prog.umask as libc::mode_t;
 	let limits = limits(prog);
 	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
 	let closed = prog.closed;
+	// What the child keeps of the descriptors it inherits from the host
+	// ([`close_all_but`]), how it closes the rest, and the bound of its
+	// counting loop, decided here: the child must not allocate.
+	let keep = kept_fds(&raw, closed, &open_without_cloexec());
+	// The kept ones that are the host's own, not placed: listed before the
+	// fork, so the child checks each again ([`close_reused`]).
+	let inherited: Vec<i32> = keep
+		.iter()
+		.copied()
+		.filter(|&fd| !raw.iter().any(|&(target, _)| target == fd))
+		.collect();
+	// The tracking socket is not inherited program I/O. Keep it through the
+	// early sweep (and out of close_reused), until install_in_child sends the
+	// listener and closes it immediately before exec.
+	#[cfg(target_os = "linux")]
+	let keep = {
+		let mut keep = keep;
+		if let Some(setup) = seccomp
+			&& let Err(at) = keep.binary_search(&setup.socket_fd())
+		{
+			keep.insert(at, setup.socket_fd());
+		}
+		keep
+	};
+	let open_max = open_max();
+	let sweep = sweep();
+	#[cfg(test)]
+	if let Some(f) = BEFORE_FORK.with(|b| b.borrow_mut().take()) {
+		f();
+	}
 	// Every signal stays blocked across the fork: the child runs with the
 	// host's handlers until it resets them, and a signal delivered then (a
 	// `kill $!` right after the spawn) would run host code and be lost
 	// while the child goes on to wait in a FIFO open. Blocked, it stays
-	// pending until the child's dispositions are the program's.
+	// pending until the child's dispositions are the program's. A refused
+	// block fails the spawn before the fork.
 	// SAFETY: sigset_t is plain data; the calls only read and write the
 	// sets passed.
 	let old = unsafe {
 		let mut all = std::mem::zeroed::<libc::sigset_t>();
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigfillset(&raw mut all);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
 		old
 	};
 	// SAFETY: the child calls only async-signal-safe functions on data
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
 	let pid = unsafe { libc::fork() };
+	// Read before the restore, which sets `errno` where it fails.
+	let forked = (pid < 0).then(io::Error::last_os_error);
 	if pid != 0 {
-		// SAFETY: restores the mask saved above.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+		// Restores the mask saved above, a block of glibc's signals 32 and
+		// 33 included (`restore_mask`).
+		crate::sys::restore_mask(&old);
 	}
-	if pid < 0 {
-		return Err(io::Error::last_os_error());
+	if let Some(err) = forked {
+		return Err(err);
 	}
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
+			// A fork child has memory of its own: this changes only its value.
+			#[cfg(target_os = "linux")]
+			omp_builtins::prefer_oom_kill();
 			match place {
 				Place::Session => {
 					libc::setsid();
@@ -1379,8 +2398,11 @@ fn fork_redirs(
 					if libc::setpgid(0, pgid) < 0 && pgid != 0 {
 						libc::setpgid(0, 0);
 					}
+					// Every signal is blocked across the fork, `SIGTTOU` too:
+					// the handover needs no mask of its own (as the vfork
+					// child's).
 					if let Some(tty) = prog.tty {
-						attach_tty(tty, libc::getpgrp());
+						libc::tcsetpgrp(tty, libc::getpgrp());
 					}
 				},
 				Place::Inherit => {},
@@ -1396,8 +2418,23 @@ fn fork_redirs(
 			for &target in closed {
 				libc::close(target);
 			}
+			// Before any redirection, close what the exec would close (every
+			// host descriptor with close-on-exec but the placed ones), as bash's
+			// child holds none of them: an open that waits (a FIFO's other end)
+			// would otherwise hold the host's own descriptors until the exec,
+			// other jobs' pipe ends among them, so their readers would wait for
+			// this open (bash's parent keeps no end of another job's pipe).
+			close_all_but(&keep, open_max, sweep);
+			close_reused(&inherited);
+			// The parent does not wait for this child's exec, so the child sets
+			// its own nice value; only now that it holds none of the host's
+			// descriptors ([`omp_builtins::lower_tool_priority`]). It has one
+			// thread, the one that execs.
+			#[cfg(target_os = "linux")]
+			if libc::getpriority(libc::PRIO_PROCESS, 0) < omp_builtins::TOOL_NICE {
+				libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
+			}
 			libc::umask(mask);
-			omp_builtins::oom::raise_self();
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
 				if n == libc::SIGKILL || n == libc::SIGSTOP {
@@ -1405,9 +2442,20 @@ fn fork_redirs(
 				}
 				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
 			}
+			#[cfg(all(
+				target_os = "linux",
+				target_env = "gnu",
+				any(target_arch = "x86_64", target_arch = "aarch64")
+			))]
+			internal::apply(internal_ignored);
 			// Only now may pending signals arrive: they act as on the program.
+			// The raw mask restore also unblocks glibc's signals 32 and 33. A
+			// refused unblock fails the start, as the program would run with
+			// every signal blocked.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if let Err(err) = crate::sys::try_restore_mask(&empty) {
+				child_fail(&exec_diag, err.raw_os_error().unwrap_or(0), 126, texts);
+			}
 			for (res, lim) in &limits {
 				if libc::setrlimit(*res, lim) != 0 {
 					child_fail(&exec_diag, errno(), 126, texts);
@@ -1437,14 +2485,43 @@ fn fork_redirs(
 					ChildStep::Close { fd } => {
 						libc::close(*fd);
 					},
+					ChildStep::Fail { text } => child_exit(&[text.as_slice()], 1),
 				}
 			}
 			// Last: the filter must not see the redirections' opens.
 			if let Some(setup) = seccomp {
 				setup.install_in_child();
 			}
-			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
-			let e = errno();
+			// A busy program is tried again ([`super::BUSY_WAITS_MS`]). The
+			// parent does not wait for this exec (this process is `$!`, its
+			// opens are done), so this child waits, and first closes what
+			// the exec would: while it waits it holds only the descriptors
+			// the program will.
+			let mut closed_on_exec = false;
+			let e = retry_busy::<()>(
+				|| {
+					if fake_busy() {
+						return Err(io::Error::from_raw_os_error(libc::ETXTBSY));
+					}
+					libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
+					Err(io::Error::last_os_error())
+				},
+				|ms| {
+					if !closed_on_exec {
+						close_on_exec(fd_bound);
+						closed_on_exec = true;
+					}
+					busy_wait(ms);
+				},
+			)
+			.err()
+			.and_then(|e| e.raw_os_error())
+			.unwrap_or(0);
+			if e == libc::ETXTBSY
+				&& let Some((text, status)) = &busy
+			{
+				child_report(text, *status);
+			}
 			child_fail(&exec_diag, e, if e == libc::ENOENT { 127 } else { 126 }, texts);
 		}
 	}
@@ -1470,7 +2547,310 @@ fn fork_redirs(
 	Ok((pid, place))
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+/// The descriptors the child of [`fork_redirs`] keeps, as bash's child
+/// does: the placed `targets` (stdio and extra fds) and every host
+/// descriptor without close-on-exec (`inherited`, listed before the fork; a
+/// `posix_spawn` or fork+exec child keeps those too, such as a make
+/// jobserver's pipe), but the `closed` ones. So the child closes early only
+/// what its exec would close. Every source a redirection may read is one of
+/// these or an fd an earlier redirection opened. Sorted, unique.
+fn kept_fds(targets: &[(i32, RawFd)], closed: &[i32], inherited: &[i32]) -> Vec<i32> {
+	let mut keep: Vec<i32> = targets
+		.iter()
+		.map(|&(target, _)| target)
+		.chain(inherited.iter().copied())
+		.filter(|fd| !closed.contains(fd))
+		.collect();
+	keep.sort_unstable();
+	keep.dedup();
+	keep
+}
+
+/// Close each of `inherited` (the host's descriptors the child of
+/// [`fork_redirs`] keeps, listed before the fork) that has close-on-exec
+/// now: another thread closed the one listed, and a new descriptor took the
+/// number before the fork (another job's pipe end, say). The exec would
+/// close it, so the child must not hold it while its open waits.
+/// Async-signal-safe, without allocation.
+///
+/// # Safety
+///
+/// Only in the forked child of [`fork_redirs`].
+unsafe fn close_reused(inherited: &[i32]) {
+	for &fd in inherited {
+		// SAFETY: F_GETFD only reads the descriptor's flags.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+		if flags != -1 && flags & libc::FD_CLOEXEC != 0 {
+			// SAFETY: closes a descriptor of the child's own table.
+			unsafe { libc::close(fd) };
+		}
+	}
+}
+
+#[cfg(test)]
+thread_local! {
+	static BEFORE_FORK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: the next [`fork_redirs`] on this thread runs `f` after it lists
+/// the host's descriptors and before it forks, the window [`close_reused`]
+/// covers.
+#[cfg(test)]
+fn before_fork(f: impl FnOnce() + 'static) {
+	BEFORE_FORK.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+}
+
+/// The host's open descriptors above 2 without close-on-exec, now (Linux:
+/// `/proc/self/fd`; elsewhere `/dev/fd`). None where neither can be read:
+/// the child then closes those too.
+fn open_without_cloexec() -> Vec<i32> {
+	let mut fds = Vec::new();
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		// SAFETY: the path is terminated; open makes a descriptor of ours.
+		let dir = unsafe {
+			libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+		};
+		if dir >= 0 {
+			let mut buf = [0u8; 1024];
+			// SAFETY: `dir` is an open directory descriptor of ours.
+			while let Some(n) = unsafe { fd_batch(dir, &mut buf, |fd| fds.push(fd)) }
+				&& n > 0
+			{}
+			// SAFETY: closes the descriptor opened above.
+			unsafe { libc::close(dir) };
+			fds.retain(|&fd| fd != dir);
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	if let Ok(entries) = std::fs::read_dir("/dev/fd") {
+		fds.extend(entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()));
+	}
+	fds.retain(|&fd| {
+		// SAFETY: F_GETFD only reads the descriptor flags (fails for the
+		// listing's own descriptor, closed by now).
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+		fd > 2 && flags != -1 && flags & libc::FD_CLOEXEC == 0
+	});
+	fds
+}
+
+/// The bound of [`count_close`]'s loop: the process's descriptor limit.
+fn open_max() -> i32 {
+	// SAFETY: sysconf takes a constant and reads no memory of ours.
+	let n = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+	if n <= 0 {
+		1 << 16
+	} else {
+		i32::try_from(n).unwrap_or(i32::MAX)
+	}
+}
+
+/// How the child of [`fork_redirs`] closes the host's descriptors:
+/// `close_range` over the gaps between the kept ones (Linux 5.9 and later);
+/// else each descriptor `/proc/self/fd` lists (a kernel without
+/// `close_range`, or a seccomp profile that refuses it); else every number
+/// below the descriptor limit (no `/proc`, and macOS). Tests force the
+/// slower ways (`force_sweep`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sweep {
+	CloseRange,
+	#[cfg_attr(not(test), allow(dead_code, reason = "only tests start the sweep past close_range"))]
+	Walk,
+	#[cfg_attr(not(test), allow(dead_code, reason = "only tests start the sweep past close_range"))]
+	Count,
+}
+
+#[cfg(test)]
+thread_local! {
+	static FORCED_SWEEP: std::cell::Cell<Sweep> = const { std::cell::Cell::new(Sweep::CloseRange) };
+}
+
+/// Tests: the children this thread spawns next start their sweep at
+/// `sweep` (each falls back from there as in production).
+#[cfg(test)]
+fn force_sweep(sweep: Sweep) {
+	FORCED_SWEEP.with(|s| s.set(sweep));
+}
+
+/// Where the next child's sweep starts ([`Sweep`]).
+#[cfg_attr(
+	not(test),
+	allow(clippy::missing_const_for_fn, reason = "tests read a thread-local here")
+)]
+fn sweep() -> Sweep {
+	#[cfg(test)]
+	return FORCED_SWEEP.with(std::cell::Cell::get);
+	#[cfg(not(test))]
+	Sweep::CloseRange
+}
+
+/// Close every descriptor above 2 but those in `keep` (sorted), in the
+/// forked child of [`fork_redirs`], starting at `sweep` ([`Sweep`]).
+/// Async-signal-safe, without allocation.
+///
+/// # Safety
+///
+/// For the forked child only: it closes descriptors other code of this
+/// process may hold.
+unsafe fn close_all_but(keep: &[i32], open_max: i32, sweep: Sweep) {
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		// SAFETY: as this function's.
+		if sweep == Sweep::CloseRange && unsafe { close_range_all_but(keep) } {
+			return;
+		}
+		// SAFETY: as this function's.
+		if sweep != Sweep::Count && unsafe { walk_close(keep) } {
+			return;
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	let _ = sweep;
+	// SAFETY: as this function's.
+	unsafe { count_close(keep, open_max) };
+}
+
+/// `close_range` over each gap between the descriptors in `keep` (sorted);
+/// false as soon as the kernel refuses it.
+///
+/// # Safety
+///
+/// As [`close_all_but`]'s.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn close_range_all_but(keep: &[i32]) -> bool {
+	let range = |first: i32, last: i32| {
+		first > last
+			// SAFETY: close_range takes scalars; it only closes descriptors.
+			|| unsafe {
+				libc::syscall(libc::SYS_close_range, first as libc::c_uint, last as libc::c_uint, 0 as libc::c_uint)
+			} == 0
+	};
+	let mut first = 3;
+	for &kept in keep {
+		if kept >= first {
+			if !range(first, kept - 1) {
+				return false;
+			}
+			first = kept + 1;
+		}
+	}
+	range(first, i32::MAX)
+}
+
+/// Close each descriptor above 2 that `/proc/self/fd` lists but those in
+/// `keep` (sorted), reading the directory with `getdents64` into a buffer on
+/// the stack (glibc's `closefrom` fallback works this way); false when the
+/// directory cannot be read. A pass that closed something reads the
+/// directory again from the start, so no entry is skipped.
+///
+/// # Safety
+///
+/// As [`close_all_but`]'s.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn walk_close(keep: &[i32]) -> bool {
+	// SAFETY: the path is terminated; open makes a descriptor of ours.
+	let dir = unsafe {
+		libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+	};
+	if dir < 0 {
+		return false;
+	}
+	let mut buf = [0u8; 1024];
+	let read = loop {
+		let mut closed = false;
+		let pass = loop {
+			// SAFETY: `dir` is an open directory descriptor; close takes a
+			// scalar.
+			let batch = unsafe {
+				fd_batch(dir, &mut buf, |fd| {
+					if fd > 2 && fd != dir && keep.binary_search(&fd).is_err() {
+						libc::close(fd);
+						closed = true;
+					}
+				})
+			};
+			match batch {
+				Some(0) => break true,
+				Some(_) => {},
+				None => break false,
+			}
+		};
+		if !pass || !closed {
+			break pass;
+		}
+		// SAFETY: rewinds the directory descriptor opened above.
+		unsafe { libc::lseek(dir, 0, libc::SEEK_SET) };
+	};
+	// SAFETY: closes the descriptor opened above.
+	unsafe { libc::close(dir) };
+	read
+}
+
+/// One `getdents64` batch of the descriptor directory `dir` read into
+/// `buf`, calling `each` with every descriptor number it lists: `Some` of
+/// the bytes read (0 at the end), `None` on an error. Allocates nothing: the
+/// forked child walks with it.
+///
+/// # Safety
+///
+/// `dir` must be an open directory descriptor.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn fd_batch(dir: RawFd, buf: &mut [u8], mut each: impl FnMut(i32)) -> Option<usize> {
+	let n = loop {
+		// SAFETY: getdents64 writes at most `buf.len()` bytes into `buf`.
+		let n = unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
+		if n < 0 && errno() == libc::EINTR {
+			continue;
+		}
+		break n;
+	};
+	let n = usize::try_from(n).ok()?;
+	let mut entries = &buf[..n];
+	// linux_dirent64: two u64 fields, a u16 record length, a u8 type, then
+	// the NUL-terminated name, whatever the userspace ABI.
+	while entries.len() >= 20 {
+		let len = usize::from(u16::from_ne_bytes([entries[16], entries[17]]));
+		if len < 20 || len > entries.len() {
+			return None;
+		}
+		let mut fd: i32 = 0;
+		let mut digits = 0;
+		for &b in &entries[19..len] {
+			if !b.is_ascii_digit() {
+				break;
+			}
+			fd = fd.saturating_mul(10).saturating_add(i32::from(b - b'0'));
+			digits += 1;
+		}
+		if digits > 0 && entries[..len].get(19 + digits) == Some(&0) {
+			each(fd);
+		}
+		entries = &entries[len..];
+	}
+	Some(n)
+}
+
+/// Close every number above 2 below `open_max` but those in `keep`
+/// (sorted): the last resort, where no descriptor list can be read.
+///
+/// # Safety
+///
+/// As [`close_all_but`]'s.
+unsafe fn count_close(keep: &[i32], open_max: i32) {
+	let mut kept = keep.iter().peekable();
+	for fd in 3..open_max {
+		while kept.next_if(|&&k| k < fd).is_some() {}
+		if kept.peek() == Some(&&fd) {
+			continue;
+		}
+		// SAFETY: close takes a scalar.
+		unsafe { libc::close(fd) };
+	}
+}
+
+#[cfg(target_os = "macos")]
 mod posix {
 	use std::{cell::RefCell, io, mem::MaybeUninit, os::fd::AsRawFd};
 
@@ -1544,38 +2924,14 @@ mod posix {
 		*const libc::c_char,
 	) -> libc::c_int;
 
-	#[cfg(target_os = "macos")]
-	#[allow(clippy::unnecessary_wraps, reason = "the libc extension is optional on Linux")]
+	#[allow(clippy::unnecessary_wraps, reason = "tests exercise the path without this extension")]
 	pub(super) const fn add_chdir() -> Option<AddChdir> {
 		Some(libc::posix_spawn_file_actions_addchdir_np)
 	}
 
-	#[cfg(target_os = "linux")]
-	pub(super) fn add_chdir() -> Option<AddChdir> {
-		// A direct reference prevents loading on glibc < 2.29 before the
-		// spawner can choose its existing fork fallback.
-		static ADD_CHDIR: std::sync::LazyLock<Option<AddChdir>> = std::sync::LazyLock::new(|| {
-			// SAFETY: RTLD_DEFAULT and this NUL-terminated symbol name are valid.
-			let symbol = unsafe {
-				libc::dlsym(libc::RTLD_DEFAULT, c"posix_spawn_file_actions_addchdir_np".as_ptr())
-			};
-			if symbol.is_null() {
-				None
-			} else {
-				// SAFETY: the resolved libc function has the AddChdir signature
-				// and remains available for the lifetime of the process.
-				Some(unsafe { std::mem::transmute::<*mut libc::c_void, AddChdir>(symbol) })
-			}
-		});
-		*ADD_CHDIR
-	}
-
 	/// `POSIX_SPAWN_SETSID` (`<sys/spawn.h>`, macOS 10.15+; absent from the
 	/// libc crate).
-	#[cfg(target_os = "macos")]
 	const SETSID: libc::c_int = 0x0400;
-	#[cfg(target_os = "linux")]
-	const SETSID: libc::c_int = libc::POSIX_SPAWN_SETSID as libc::c_int;
 
 	fn check(rc: libc::c_int) -> io::Result<()> {
 		if rc == 0 {
@@ -1683,10 +3039,7 @@ mod posix {
 				},
 				Place::Inherit => {},
 			}
-			#[cfg(target_os = "macos")]
-			{
-				flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
-			}
+			flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
 			// SAFETY: sigset_t is plain data, initialized by sigemptyset below.
 			let mut empty: libc::sigset_t = unsafe { std::mem::zeroed() };
 			// SAFETY: as above.
@@ -1796,14 +3149,14 @@ fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
 }
 
 /// A pidfd of child `pid` (close-on-exec; readable once it exited); `None`
-/// where the kernel has none (before 5.3) or refuses it.
+/// where the kernel has none (before 5.3) or refuses it. The child is
+/// unreaped, so no failure means it is gone: each leaves it to a waiter.
 #[cfg(target_os = "linux")]
 fn pidfd_open(pid: i32) -> Option<OwnedFd> {
-	// SAFETY: plain syscall without pointer arguments; the result is checked.
-	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-	let fd = RawFd::try_from(fd).ok().filter(|&fd| fd >= 0)?;
-	// SAFETY: a successful pidfd_open returned a descriptor we own.
-	Some(unsafe { OwnedFd::from_raw_fd(fd) })
+	match crate::sys::proc::pidfd_open(pid) {
+		Ok(omp_builtins::proc_sys::Pidfd::Open(fd)) => Some(fd),
+		_ => None,
+	}
 }
 
 /// The exit status of `pid` if it has exited, leaving it unreaped (Linux
@@ -1861,7 +3214,7 @@ fn reap(pid: i32) -> libc::rusage {
 
 /// The usage `wait4` reported for a reaped child. Instructions, cycles and the
 /// peak footprint stay 0: only macOS reports them, and
-/// [`ExtProc::usage`] fills them in from [`apple_usage`] there.
+/// [`ExtProc::usage`] fills them in from `apple_usage` there.
 fn proc_usage(ru: &libc::rusage) -> ProcUsage {
 	let ns = |tv: libc::timeval| {
 		(tv.tv_sec.max(0) as u64) * 1_000_000_000 + (tv.tv_usec.max(0) as u64) * 1_000
@@ -1909,8 +3262,9 @@ struct UnixProc {
 	scope:     Scope,
 	tracker:   Arc<Tracker>,
 	shared:    Arc<Shared>,
-	/// [`crate::bash::Lineage::detached`]: dropping it while it runs releases
-	/// the process instead of escalating TERM → KILL.
+	/// [`crate::bash::Lineage::detached`], or [`ExtProc::release`]d: dropping
+	/// it while it runs releases the process instead of escalating TERM →
+	/// KILL.
 	detached:  bool,
 	/// [`ExtProc::usage`] reaped it already: dropping it must not reap again
 	/// (the pid may name another child by then).
@@ -1977,7 +3331,7 @@ impl UnixProc {
 	/// TERM (and continue) the members of `family` the scope's TERM did not
 	/// reach: those that moved to a group or session of their own.
 	fn term_outside_scope(&self, family: &[ProcInfo]) {
-		proc::signal_each(family.iter().filter(|p| !self.scope.contains(p)), libc::SIGTERM);
+		let _ = proc::signal_each(family.iter().filter(|p| !self.scope.contains(p)), libc::SIGTERM);
 	}
 }
 
@@ -2039,8 +3393,7 @@ impl ExtProc for UnixProc {
 		if self.pidfd.is_some() && !(self.awaited && self.exited_now()) {
 			self.await_exit(cx.waker());
 		}
-		self.pumps.poll(cx, &self.tracker);
-		let status = self.tracker.poll(cx);
+		let status = self.pumps.poll_exit(cx, &self.tracker);
 		#[cfg(target_os = "linux")]
 		if status.is_ready() {
 			self.flush_changes();
@@ -2053,8 +3406,7 @@ impl ExtProc for UnixProc {
 		if self.pidfd.is_some() && !(self.awaited && self.exited_now()) {
 			self.await_exit(cx.waker());
 		}
-		self.pumps.poll(cx, &self.tracker);
-		let event = self.tracker.poll_event(cx);
+		let event = self.pumps.poll_event(cx, &self.tracker);
 		#[cfg(target_os = "linux")]
 		if matches!(event, Poll::Ready(ProcEvent::Exited(_))) {
 			self.flush_changes();
@@ -2112,6 +3464,13 @@ impl ExtProc for UnixProc {
 		};
 		Some(usage)
 	}
+
+	/// Drop then releases it as a detached one ([`Self::detached`]). Its
+	/// scope stays recorded: [`kill_leftovers`] (which only the test kit
+	/// calls) still reaches it; nothing else ends it.
+	fn release(&mut self) {
+		self.detached = true;
+	}
 }
 
 impl Drop for UnixProc {
@@ -2150,7 +3509,8 @@ impl Drop for UnixProc {
 			self.unpark();
 			return;
 		}
-		match life.abandon(Instant::now(), grace) {
+		let now = Instant::now();
+		match life.abandon(now, grace) {
 			Abandon::Exited => {
 				drop(life);
 				if !self.reaped {
@@ -2166,7 +3526,8 @@ impl Drop for UnixProc {
 				drop(life);
 				self.term_outside_scope(&family);
 				self.shared.state.reap(self.pid);
-				escalate_at(&self.tracker, self.scope, sweep_at, family);
+				let journal = Journal::open(&self.shared.state, self.scope, false, now);
+				escalate_at(&self.tracker, self.scope, sweep_at, family, journal);
 			},
 			Abandon::Escalate { term, kill_at } => {
 				// Under the lock: the waiter cannot record the exit and reap
@@ -2178,7 +3539,8 @@ impl Drop for UnixProc {
 				let _ = self.scope.signal(Signal::Cont);
 				drop(life);
 				self.term_outside_scope(&family);
-				escalate_at(&self.tracker, self.scope, kill_at, family);
+				let journal = Journal::open(&self.shared.state, self.scope, true, now);
+				escalate_at(&self.tracker, self.scope, kill_at, family, journal);
 				// Parked: a waiter observes the exit and reaps.
 				#[cfg(target_os = "linux")]
 				self.unpark();
@@ -2189,37 +3551,55 @@ impl Drop for UnixProc {
 
 /// [`escalate`] on a thread of its own; at once when no thread can be
 /// started (KILL now rather than never).
-fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, family: Vec<ProcInfo>) {
+fn escalate_at(
+	tracker: &Arc<Tracker>,
+	scope: Scope,
+	kill_at: Instant,
+	family: Vec<ProcInfo>,
+	journal: Journal,
+) {
 	let waiter = Arc::clone(tracker);
 	// A failed thread spawn drops its closure: share the family with it.
 	let family: Arc<[ProcInfo]> = family.into();
 	let theirs = Arc::clone(&family);
-	let started = thread::Builder::new()
-		.name("obash-kill".into())
-		.stack_size(SMALL_STACK)
-		.spawn(move || escalate(&waiter, scope, kill_at, &theirs));
+	let fallback = journal.clone();
+	let started = crate::sys::thread::spawn_helper(
+		thread::Builder::new()
+			.name("obash-kill".into())
+			.stack_size(SMALL_STACK),
+		move || escalate(&waiter, scope, kill_at, &theirs, &journal),
+	);
 	if started.is_err() {
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
-		escalate(tracker, scope, now, &family);
+		escalate(tracker, scope, now, &family, &fallback);
 	}
 }
 
 /// After `kill_at`: KILL the scope if its leader is still running (under the
 /// lock, so it is unreaped), then every straggler left in a group or session
 /// and every process of `family` and its descendants (identity-pinned).
-fn escalate(tracker: &Tracker, scope: Scope, kill_at: Instant, family: &[ProcInfo]) {
+/// `journal` records each step.
+fn escalate(
+	tracker: &Tracker,
+	scope: Scope,
+	kill_at: Instant,
+	family: &[ProcInfo],
+	journal: &Journal,
+) {
 	let now = Instant::now();
 	if kill_at > now {
 		thread::sleep(kill_at - now);
 	}
 	{
 		let mut life = tracker.lock();
-		if life.take_kill(Instant::now().max(kill_at)) {
+		let kill = life.take_kill(Instant::now().max(kill_at));
+		journal.fire(scope, kill, kill_at);
+		if kill {
 			let _ = scope.signal(Signal::Kill);
 		}
 	}
-	scope.sweep(family);
+	journal.swept(&scope.sweep(family));
 }
 
 fn leftover_procs(shared: &Shared) -> io::Result<Vec<(Scope, ProcInfo)>> {
@@ -2230,7 +3610,7 @@ fn leftover_procs(shared: &Shared) -> io::Result<Vec<(Scope, ProcInfo)>> {
 	let table = proc::list()?;
 	groups
 		.list
-		.retain(|s| table.iter().any(|p| s.contains(p)) || s.alive());
+		.retain(|s| table.iter().any(|p| s.contains(p)) || s.leader_alive());
 	groups.next_sweep = groups.list.len() + SWEEP;
 	Ok(table
 		.into_iter()
@@ -2261,6 +3641,8 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+#[cfg(target_os = "linux")]
+mod vfork;
 mod warm;
 
 /// Whether spawns can track their process tree's file changes.
@@ -2276,15 +3658,14 @@ pub(super) fn has_seccomp_tracking() -> bool {
 	}
 }
 
-/// The child's half of seccomp tracking, shared by every fork of one spawn
-/// (a retried join, a measuring helper's fallback); the last reference,
-/// dropped after the launch, closes the parent's copy of the child socket.
+/// The child's half of seccomp tracking, which every child of one spawn uses
+/// (a retried join, a measuring helper's fallback, a busy program's next try);
+/// dropped after the launch, it closes the parent's copy of the child socket.
 #[cfg(target_os = "linux")]
-type Seccomp = Arc<seccomp::ChildSetup>;
+type Seccomp = seccomp::ChildSetup;
 
 /// Placeholder off Linux: never constructed (`seccomp` stays `None`).
 #[cfg(not(target_os = "linux"))]
-#[derive(Clone)]
 struct Seccomp(());
 
 #[cfg(not(target_os = "linux"))]

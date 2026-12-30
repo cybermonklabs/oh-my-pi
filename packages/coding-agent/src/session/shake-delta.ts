@@ -307,7 +307,15 @@ class ShakePass {
 		readonly path: SessionEntry[],
 		readonly indices: Map<string, number>,
 		readonly at: number,
+		readonly wholeFrom: number,
 	) {}
+
+	/** Whether the caller reads no message of the reply or tool result at `pos` ({@link projectShakeBranch}). */
+	unread(pos: number): boolean {
+		if (pos >= this.wholeFrom) return false;
+		const entry = this.path[pos];
+		return entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult");
+	}
 
 	copy<T extends Editable>(entry: T): T {
 		if (this.owned.has(entry)) return entry;
@@ -319,7 +327,7 @@ class ShakePass {
 
 	queue(op: ShakeEdit): void {
 		const pos = this.indices.get(op.entryId);
-		if (pos === undefined) return;
+		if (pos === undefined || this.unread(pos)) return;
 		const entry = this.path[pos];
 		if (entry.type !== "message" && entry.type !== "custom_message") return;
 		switch (op.kind) {
@@ -398,7 +406,7 @@ class ShakePass {
 
 	applyAnchor(anchor: NonNullable<ShakeDelta["anchor"]>): void {
 		const pos = this.indices.get(anchor.entryId);
-		if (pos === undefined) return;
+		if (pos === undefined || this.unread(pos)) return;
 		const entry = this.path[pos];
 		if (entry.type !== "message" || entry.message.role !== "assistant") return;
 		const existing = entry.message.contextSnapshot;
@@ -412,8 +420,12 @@ class ShakePass {
 	}
 }
 
-/** Apply only events encountered on this root-to-leaf path, to their ancestors. */
-export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
+/**
+ * Apply only events encountered on this root-to-leaf path, to their ancestors. The replies and tool results before
+ * `wholeFrom` stay as they are, for a caller that reads no message of theirs: an edit copies its target, which reads a
+ * compacted one's content back from the cold store.
+ */
+export function projectShakeBranch(path: SessionEntry[], wholeFrom = 0): SessionEntry[] {
 	if (!path.some(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) return path;
 	const projected = path.slice();
 	const indices = new Map<string, number>();
@@ -423,7 +435,7 @@ export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
 			const delta = event.data;
 			if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
-				const pass = new ShakePass(projected, indices, delta.at);
+				const pass = new ShakePass(projected, indices, delta.at, wholeFrom);
 				for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
 				applyShakeRegions(pass.items, delta.at, observeSplice);
 				if (validAnchor(delta.anchor)) pass.applyAnchor(delta.anchor);

@@ -386,6 +386,7 @@ function mnemopiSession(id: string, cwd: string): AgentSession {
 		sessionManager: { getEntries: () => [], getCwd: () => cwd, getArtifactsDir: () => null, getSessionId: () => id },
 		emitNotice: () => {},
 		getHindsightSessionState: () => undefined,
+		getToolByName: () => undefined,
 		settings: Settings.isolated({ "memory.backend": "mnemopi" }),
 	} as unknown as AgentSession;
 }

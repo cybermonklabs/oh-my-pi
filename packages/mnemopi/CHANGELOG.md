@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data under `<OMP_CONFIG_ROOT>/mnemopi` and never copies in the legacy `~/.hermes` triples database
+- Storing a memory, invalidating one that an episodic summary covers, deleting one, checking stored embeddings against the active model, and fact recall's substring fallback no longer read every row of their tables: each goes through an index, which an existing memory store builds the first time it opens while no other process is writing it, or else at a later open (its stored memories' content hashes are filled in the background). Known limits: the first open of a store far larger than real ones (tens of thousands of facts or working memories) holds the write lock for several seconds, and the content_hash column and the summary link table it adds still wait for the write lock, as every other schema change of a memory store does, so another process's open in that window can fail after its 5 s wait; the background content-hash steps run on the event loop, and their commits can stall it, mostly in WAL checkpoints, about 3 s at worst on a heavily loaded host; a session that sees more than 5,000 facts finds a word part through the trigram index, which walks every fact in the store that holds it, so when other sessions hold that word part in many facts it can take longer than reading every fact did (50 to 75 ms at 100,000 facts)
+
+### Fixed
+
+- Fact search no longer finds a fact by words it held before an earlier release stored it again: the first open of such a store that finds the write lock free rebuilds the facts full-text index once; it never waits for another process's write, and when one holds the lock a later open rebuilds instead. Known limit: that rebuild holds the write lock for a time that grows with the number and length of facts: about 0.2 s at 20,000 facts and 0.5 s at 80,000 facts of about 45 characters; with autolearn on, it runs on the session-start path
+- Remote memory completions and embeddings do not send, and end without retrying, if provider access is revoked while dispatch is paused.
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed
@@ -106,6 +116,41 @@
 
 - Fixed fact extraction storing decimals, prices, and IP-address fragments as `version` facts and leaving symbols such as `→` in `metric` fact keys ([#18886](https://github.com/can1357/oh-my-pi/issues/18886))
 
+## [18.18.6-sami.20261221-233719] - 2026-12-21
+
+### Changed
+
+- Forgetting a working memory, or trimming old ones, no longer reads every episodic gist in the store: the gists are deleted through an index of their memory ids, which an existing store builds the first time it opens while no other process is writing it, or else at a later open
+
+## [18.18.6-sami.20261221-194218] - 2026-12-21
+
+### Fixed
+
+- Storing a fact again no longer leaves its old words in the facts full-text indexes, and a facts trigram index that holds such words is made again once, at the first open that finds the write lock free. Known limit: that rebuild holds the write lock, and its cost grows with the number and length of facts: tens of ms at 2,076 facts, about 1 s at 80,000 short facts and about 4 to 8 s at 80,000 facts of about 120 to 140 characters (the whole open up to about 9 s), long enough for another process waiting on the store to pass its 5 s busy timeout; with autolearn on, it runs on the session-start path
+- Fact recall's substring search in a session that sees at most 5,000 facts reads that session's facts through its index, instead of every fact in the store that holds the word part, which on a store where other sessions hold it often took longer than reading every fact
+
+## [18.18.6-sami.20261219-064046] - 2026-12-19
+
+### Fixed
+
+- Saving a memory or a batch of memories, an empty batch included, while another process saves one no longer fails with `database is locked` when the working memory is trimmed: the trim takes the write lock before it reads
+
+## [18.18.6-sami.20261215-204018] - 2026-12-15
+
+### Fixed
+
+- A remote completion (`llm.mode` remote) and an API embedding request (an API embedding model such as `openai/text-embedding-3-small`) read pi-ai's model-call guards before each attempt, so a request to a route a guard holds (one the model router cooled) sends nothing. Each also reports an error it meets to the guards, and never retries a `cyber_policy` refusal, even one relayed as a 5xx. The guards see a model built from the configured name: its family comes from the id (`openai/text-embedding-3-small` is OpenAI's, and an id the catalog cannot place is of an unknown family), and the `<provider>/` part names the route. A held or refused request returns no summary or vector, as a failed one does
+
+## [18.18.6-sami.20261124-152326] - 2026-11-24
+
+### Added
+
+- Added `bankDbPathIn()` to `@oh-my-pi/pi-mnemopi/core/banks`: the database file a bank lives in under a data directory, as `BankManager` lays banks out, without creating the `banks` directory a `BankManager` creates
+
+### Changed
+
+- The default extraction prompt records an `instructions` item as who asked for what, when and why, not as a bare command
+
 ## [18.18.4] - 2026-11-09
 
 ### Fixed
@@ -139,6 +184,12 @@
 ### Changed
 
 - Development installs reuse fastembed’s ONNX Runtime instead of installing a duplicate native runtime.
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Added
+
+- `MnemopiOptions.beforeDispatch`, awaited before every remote completion and embedding attempt and handed to a custom completion function, and `RecallOptions.signal`, which cancels a recall's query embedding ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.14.2] - 2026-10-31
 

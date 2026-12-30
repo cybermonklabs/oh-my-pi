@@ -23,6 +23,7 @@ The package root, `@oh-my-pi/pi-coding-agent`, is the complete embedding surface
 Import these core embedding APIs from the package root:
 
 - `createAgentSession`
+- `initializeExtensions` (required for direct-SDK `session_start`/`resources_discover` — see [Extension lifecycle events](#extension-lifecycle-events-session_start--resources_discover))
 - `SessionManager`
 - `Settings`
 - `AuthStorage`
@@ -253,6 +254,11 @@ keep their per-loop shape: every stopped loop is an `agent_end`, with
 `isTerminal: false` (RPC/JSON/collab) or `willContinue: true` (extensions) while
 the run goes on.
 
+If a scheduled continuation is dropped or outside work ends without a wake,
+those per-loop consumers can receive a second, terminal `agent_end` for the
+same loop. SDK subscribers instead receive `agent_pause` followed by the
+run's single `agent_end`; a pause does not guarantee another model loop.
+
 ## Prompt lifecycle
 
 `session.prompt(text, options?)` is the primary entry point.
@@ -272,13 +278,32 @@ Behavior:
 
 Related APIs:
 
-- `sendUserMessage(content, { deliverAs?, attribution? })`
-- `steer(text, images?, { attribution? })`
-- `followUp(text, images?, { synthetic?, attribution? })`
-- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
+- `sendUserMessage(content, { deliverAs?, attribution?, origin? })`
+- `steer(text, images?, { attribution?, origin? })`
+- `followUp(text, images?, { synthetic?, attribution?, origin? })`
+- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn?, origin? })`
+- `prompt(text, { ..., origin? })`, `resume({ origin? })`
 - `abort()`
 
-`deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
+`deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead. In plan mode, or while a user interrupt keeps auto-resume suppressed, the custom message is folded into context without a turn, unless it was sent with `triggerTurn`, which starts a turn even when the user interrupts after the send.
+
+`origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. Unset, input counts as made inside the session (loops, job results, extensions, other agents). The TUI, print mode, RPC and ACP set it on what a person or client sends. It records the input's provenance and changes no routing. An OpenAI `cyber_policy` refusal is handled per request: it ends the request it answers, and that request's own fallback walk goes to no other OpenAI route (nor to a route whose family the catalog cannot tell); it walks on to a candidate of another family if it has one, ending with the refusal only when none is left. It cools no route and rotates no account, so the next request and a sibling session reach their OpenAI model again.
+
+### System-prompt overrides and saved copies
+
+`systemPrompt` accepts fixed text, fixed blocks, or a callback over the generated blocks. A fixed replacement does not contain a generated tool inventory, so it does not by itself enable wire-description pruning.
+
+Internal fixed copies can pass `systemPromptRequestSwitches` with the exact `pruneToolDescriptions` and `intentTracing` booleans of the copied build, including explicit `false`. This option applies only to fixed text or blocks; passing it beside an arbitrary callback does not bind it to the callback's output.
+
+`session.baseSystemPromptState` captures the committed blocks, source ranges and both decisions together. `session.withheldPromptBuildState` captures the matching future build while a change is held. A `/tan` clone selects one complete state rather than combining held blocks with the live agent's flags.
+
+An internal revival callback can return that complete state while it replays held blocks. After the hold ends, it returns the newly generated blocks instead, so their own inventory and request decisions apply. Ordinary callback results still use the generated-inventory rules.
+
+Saved prompt copies record the decisions of the request that used them. Older copies are reused when their original pair is recorded or proved by historical explicit settings. Missing or ambiguous decisions are not treated as `false`: the session retains the conversation and notices, records why it refused that copy, and sends a fresh build with its own pair. A later request can reuse the newly recorded complete copy.
+
+Stored source paths are omitted from shared exports. If session-store masking changes prompt text, its old source ranges are dropped rather than being applied to the changed text.
+
+A turn whose every model is cooling past `retry.maxDelayMs`, or after a rate limit past what is left of `retry.rateLimitMaxTotalDelayMs` when that is set, sends nothing: its run ends before any request, the input stays in the session for the next turn, and `agent_end` carries `stop`. `resume()` and `sendCustomMessage(..., { triggerTurn: true })` then reject with `ModelCooldownError` (exported from the package root), whose `stop` has `code: "model_cooldown"`, `retryable: true`, `route` (the model whose cooldown ends soonest, `provider/id` with its `@upstream`), `retryAtMs` (when that cooldown ends, epoch ms) and `reason`; call again after `retryAtMs`. `sendCustomMessage` rejects only with the stop of the turn it started: a stop that ended another run while it prepared the message (its images normalizing, for example) is not its result. A run whose chosen model cannot hold the context, compacted or not, ends the same way with `code: "context_overflow"`, `retryable: false` and `route` the model chosen. A run no model may serve, each being above the session's effort cap or held back by the turn and none cooling, ends the same way with `code: "no_route"`, `retryable: false` and `route` the model the turn asked for. A turn the `fail-closed` usage reserve policy refuses before it starts (`retry.usageAwareFallback`, the serving model's usage depleted or at its reserve) gets that same `no_route` stop without a run: `prompt()` and `sendCustomMessage(..., { triggerTurn: true })` reject with `ModelCooldownError` carrying it, whose `reason` names the refusal, and the custom message stays in the session. `session.lastRouteStop` is the stop the session's last blocked run ended with.
 
 ## Idle maintenance
 
@@ -324,8 +349,10 @@ Only after work capable of appending session entries has settled does disposal c
   in `toolNames`; the extension can enable or hide tools afterwards with
   `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
   inline `extensions`, or extension paths). Restricted task subagents of the
-  session, including revived ones, inherit the opt-in. Isolated (worktree)
-  subagents bind no parent extensions, so nothing is admitted there.
+  session, including revived ones, inherit the opt-in. Cold revival reads it from
+  the live parent's tool session, or the root session when no parent tool session
+  is available, never from the stored contract. Isolated (worktree) subagents bind
+  no parent extensions, so nothing is admitted there.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.
@@ -357,6 +384,29 @@ const { session } = await createAgentSession({
 - `extensionRoots`: a live owner-root provider for child discovery and revival.
   Its explicit roots, discovery mode, and configured roots take precedence over
   the child's local extension-loading inputs.
+
+### Extension lifecycle events (`session_start` / `resources_discover`)
+
+`createAgentSession()` loads extensions and wires the per-tool approval gate, but it does **not** emit `session_start` or `resources_discover` — every built-in mode (print, RPC, ACP, interactive, task) emits those itself right after construction, at a point specific to that mode's own initialization order.
+
+A direct SDK embedder that skips every built-in mode (calling `session.prompt()` right after `createAgentSession()`) never triggers those events: extension handlers registered for `session_start`/`resources_discover` simply never run, and extension-contributed skill directories (`skillPaths` returned from `resources_discover`) never reach the session.
+
+Call `initializeExtensions(session, options)` once, after `createAgentSession()` and before the first `session.prompt()`, to opt in:
+
+```ts
+import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent";
+
+const { session } = await createAgentSession();
+
+await initializeExtensions(session, {
+	reportSendError: (action, error) => console.error(action, error),
+	reportRuntimeError: error => console.error(error),
+});
+
+await session.prompt("Summarize this repository in 3 bullets.");
+```
+
+This wires the runner's action handlers, emits `session_start`, then emits `resources_discover` (reason `"startup"`) and folds any returned `skillPaths` into the session's skill snapshot. It is a no-op when the session was constructed without an extension runner. Calling it more than once per session re-runs `session_start`, which violates the once-per-session contract — call it exactly once. Startup-deferred sources receive their own `session_start` and discovery when they bind; earlier extensions' startup handlers are not replayed.
 
 ### Runtime tool set changes
 
@@ -413,6 +463,8 @@ For SDK consumers building orchestrators (similar to task executor flow):
 These are optional for normal single-agent embedding.
 
 Process-wide state that follows one settings instance — setting effects (theme, request limits, the fallback credential-redaction switch) and discovery provider toggles — is held by every top-level session on its own `settings` until it is disposed. With several live sessions the newest holder drives it, and disposing a session hands it back to the previous holder. Sessions with a nonempty `parentTaskPrefix`, a nonzero `taskDepth` or `bindProcessState: false` never take it, and never publish their skills and rules as the lists `skill://` and `rule://` read for a caller that names no session. Independently of the holder, each session's own provider requests redact credential-shaped tokens per that session's `secrets.enabled`.
+
+The snapshots callers that name no session read — the skills `skill://` and the rules `rule://` fall back to (the TUI's `skill://` completion, a worker thread's rules), the `localProtocolOptions` you pass as the process `local://` override, and the session's MCP manager as `MCPManager.instance()` — follow the same holder rule, from the moment a top-level session holds its agent id: the newest live session that binds process state publishes them, a later skill rediscovery or prompt rebuild of an older session does not take them back, and disposing a session (or a startup that fails after taking its id) hands them back to the previous holder, or to what the process had before. A session without `localProtocolOptions` or without an MCP manager leaves that one to the newest session that has it. Sessions with `parentTaskPrefix`/`taskDepth` or `bindProcessState: false` never publish them.
 
 ## `createAgentSession()` return value
 

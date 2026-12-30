@@ -500,6 +500,14 @@ export const cfgTuiResizeScrollback = register({
 	},
 });
 
+export const cfgTuiScrollbackRows = register({
+	id: "tui.scrollbackRows",
+	type: "number",
+	default: 10_000,
+	description:
+		"Rows of scrollback the terminal keeps above its screen (default 10000). A settled inline transcript block whose every row lies more than this many rows plus the screen's height above the newest one leaves memory and is not redrawn on a resize or theme change; its rows stay in scrollback until the terminal drops them. Set to 0 to keep every block.",
+});
+
 export const cfgTuiScreen = register({
 	id: "tui.screen",
 	prepaint: true,
@@ -957,16 +965,46 @@ export const cfgTuiMotion = register({
 	},
 });
 
-/** Effective animation settings: `tui.motion`'s preset under the user's own spinner interval and shimmer. */
+export const cfgDisplayReduceMotion = register({
+	id: "display.reduceMotion",
+	type: "enum",
+	values: ["off", "on", "strict"] as const,
+	default: "off",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Reduce Motion",
+		description: "Freeze cosmetic terminal animations; strict also limits repaint frequency",
+		options: [
+			{ value: "off", label: "Off", description: "Use the configured Motion setting" },
+			{ value: "on", label: "On", description: "Freeze cosmetic animations" },
+			{ value: "strict", label: "Strict", description: "Freeze animations and limit repaints to 4 fps" },
+		],
+	},
+});
+
+/** The terminal repaint interval, including strict reduce-motion's floor. */
+export const cfgFrameInterval = combine(
+	{ maxFps: cfgTuiMaxFps, reduceMotion: cfgDisplayReduceMotion },
+	({ maxFps, reduceMotion }) => Math.max(1000 / maxFps, reduceMotion === "strict" ? 250 : 0),
+);
+
+/** Effective animation settings: reduce-motion freezes `tui.motion` and any explicit spinner or shimmer setting. */
 export const cfgMotionResolved = combine(
-	{ mode: cfgTuiMotion, spinnerInterval: cfgTuiSpinnerInterval, shimmer: cfgDisplayShimmer },
-	({ mode, spinnerInterval, shimmer }) => {
+	{
+		mode: cfgTuiMotion,
+		spinnerInterval: cfgTuiSpinnerInterval,
+		shimmer: cfgDisplayShimmer,
+		reduceMotion: cfgDisplayReduceMotion,
+	},
+	({ mode, spinnerInterval, shimmer, reduceMotion }) => {
 		const preset = MOTION_PRESETS[mode];
+		const still = reduceMotion !== "off";
 		return {
-			spinnerInterval: spinnerInterval ?? preset.spinnerInterval,
-			titleSpinnerInterval: spinnerInterval ?? preset.titleSpinnerInterval,
-			shimmer: preset.effects ? shimmer : ("disabled" as const),
-			effects: preset.effects,
+			spinnerInterval: still ? 0 : (spinnerInterval ?? preset.spinnerInterval),
+			titleSpinnerInterval: still ? 0 : (spinnerInterval ?? preset.titleSpinnerInterval),
+			shimmer: !still && preset.effects ? shimmer : ("disabled" as const),
+			effects: !still && preset.effects,
 		};
 	},
 );
@@ -1179,6 +1217,14 @@ export const cfgDisplayCollapseCompacted = register({
 		description:
 			"Collapse pre-compaction history behind the summary divider on the live transcript; disable to keep the full transcript inline with dividers at each compaction point",
 	},
+});
+
+export const cfgDisplayHistoryReplayMessages = register({
+	id: "display.historyReplayMessages",
+	type: "number",
+	default: 1000,
+	description:
+		"With compacted history shown inline, how many stored messages before the live transcript a redraw puts back into the transcript (default 1000), starting at a turn's first message. Set to 0 to show the whole history, which on a long session blocks input for as long as reading it back takes.",
 });
 
 export const cfgShowHardwareCursor = register({

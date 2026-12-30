@@ -85,6 +85,10 @@ async function runProbe(mode: ProbeMode, extraAgentEnv: string[] = []) {
 				USERPROFILE: home,
 				PI_CODING_AGENT_DIR: agentDir,
 				...DIR_RESOLUTION_ENV_RESET,
+				// The probe checks production export from the agent `.env` to the receiver above: a
+				// test child exports only to a receiver it declared itself, so it runs unmarked.
+				// Its OTEL_*, home and agent dir are all the fixture's own.
+				PI_TEST_RUNTIME: undefined,
 			},
 			stdin: "ignore",
 			stdout: "pipe",

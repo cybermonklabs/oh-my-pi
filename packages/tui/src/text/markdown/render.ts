@@ -12,6 +12,7 @@
  */
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
+import { MathBlockScan } from "@oh-my-pi/pi-utils/math-delimiters";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
@@ -23,10 +24,15 @@ import { tokens as ansiTokens } from "../ansi";
 import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
+<<<<<<< HEAD
 	DIRECTIVES,
 	type DirectiveName,
 	type DirectiveToken,
 	isDirective,
+||||||| 571236a1085b
+=======
+	lexBlocks,
+>>>>>>> 899836acd5f0
 	lexInline,
 	lexMarkdown,
 	lexWithPriorDefinitions,
@@ -1650,4 +1656,151 @@ function padVertically(rows: readonly string[], width: number, count: number, ou
 	for (const row of rows) out.push(row);
 	for (let i = 0; i < count; i++) out.push(spaces(width));
 	return out;
+}
+
+/** @internal Exported so tests can place fixtures at the first probe window's edge. */
+export const PROBE_WINDOW_BYTES = 2 * 1024;
+
+/** Leading rows of a finished Markdown document. */
+export interface MarkdownHead {
+	/** Each row equals the same row of a whole-document render. */
+	readonly rows: readonly string[];
+	/** Source after the cut was not rendered, so the number of hidden rows is only a minimum. */
+	readonly truncated: boolean;
+}
+
+/**
+ * A cut needs a token whose raw ends in "\n\n" strictly inside the probe window.
+ * Reach one character past the first blank line; no smaller window can cut.
+ * Without a blank line, only the whole text can be probed.
+ */
+function firstProbeSize(text: string): number {
+	const blank = text.indexOf("\n\n");
+	return blank === -1 ? text.length : Math.max(PROBE_WINDOW_BYTES, blank + 3);
+}
+
+/**
+ * After a probe finds no boundary or too few rows, at least double its window
+ * and reach one character past the first blank line at the old edge or `blockEnd`.
+ * Only such a blank line can end a later boundary. Jump past a cut math block's
+ * closer: doubling toward a far closer would re-lex the block once per window.
+ * With no blank line left, the next window covers the whole text.
+ */
+function nextProbeSize(text: string, size: number, blockEnd: number): number {
+	const blank = text.indexOf("\n\n", Math.max(size, blockEnd) - 2);
+	return blank === -1 ? text.length : Math.max(2 * size, blank + 3);
+}
+
+const WHITESPACE_LINE = /[^\S\n]*(\n|$)/y;
+
+/**
+ * Stop before the final window token: an unclosed fence, HTML block or comment
+ * runs to the end of its input, so the window may have cut it short.
+ * Tokens must tile the source; a bare math environment can leave text after its
+ * closing delimiter out of every token, invalidating offsets summed from raws.
+ *
+ * `mathBlocks` scans the whole text. If a non-math token starts a display block
+ * whose closer lies beyond the window, a whole-document lex makes one math token
+ * across its blank lines, so no boundary inside it is safe. `blockEnd` is that
+ * block's end, or 0 when none stopped the scan. An opener without a closer, or
+ * with a whitespace-only body, forms no block in either lex and leaves later
+ * boundaries alone.
+ * A list that can continue across a blank line stays whole. The source after a
+ * cut must begin with real content, not part of the blank separator.
+ */
+function probeBoundary(text: string, size: number, mathBlocks: MathBlockScan): { end: number; blockEnd: number } {
+	const tokens = lexBlocks(text.slice(0, size));
+	const base = tokens.length > 0 && !text.startsWith(tokens[0]!.raw) ? 1 : 0;
+	let endIndex = tokens.length - 1;
+	let blockEnd = 0;
+	for (let i = 0, pos = base; i < tokens.length; pos += tokens[i]!.raw.length, i++) {
+		if (!text.startsWith(tokens[i]!.raw, pos)) {
+			endIndex = Math.min(endIndex, i);
+			break;
+		}
+		if (tokens[i]!.type === "math") continue;
+		const block = mathBlocks.at(pos);
+		if (block !== undefined) {
+			blockEnd = pos + block.raw.length;
+			endIndex = Math.min(endIndex, i);
+			break;
+		}
+	}
+	let end = 0;
+	for (let i = 0, pos = base; i < endIndex; i++) {
+		const raw = tokens[i]!.raw;
+		pos += raw.length;
+		if (!raw.endsWith("\n\n")) continue;
+		const previous = i > 0 ? tokens[i - 1] : undefined;
+		if (previous?.type !== "list" || !listMayContinueAt(text, pos, previous.raw)) end = pos;
+	}
+	if (end === 0 || end >= text.length || text[end] === " " || text[end] === "\n") return { end: 0, blockEnd };
+	WHITESPACE_LINE.lastIndex = end;
+	return { end: WHITESPACE_LINE.test(text) ? 0 : end, blockEnd };
+}
+
+/**
+ * A definition can resolve references anywhere in the document, including above a cut.
+ * A quote or list item lexes a suffix of each source line, so a nested `[label]:`
+ * definition need not start at the original line's beginning. A line-anchored
+ * definition check would miss it. Match conservatively at any nesting depth;
+ * over-matching prose such as `[a] b]:` only makes a preview render whole.
+ * Scan once rather than restarting a search at every `[` in bracket-heavy text.
+ */
+function hasRefDefAnywhere(text: string): boolean {
+	if (!text.includes("]:")) return false;
+	let open = false;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 0x0a) open = false;
+		else if (c === 0x5b) open = true;
+		else if (c === 0x5d && open && text.charCodeAt(i + 1) === 0x3a) return true;
+	}
+	return false;
+}
+
+/**
+ * Render more than `minRows` leading rows, or the whole finished document if it is shorter or
+ * cannot be cut safely. Probe growing block-only windows, then render only a stable prefix.
+ * Under two probe windows, the first probe would lex at least half the source,
+ * leaving little work for a cut to save. A possible reference definition can
+ * resolve earlier rows, and a CR shifts offsets between the block-only and
+ * whole-document lexes, so either requires a whole render.
+ * Render whole also if orphan-fence repair would pair across a cut, or no
+ * boundary before the end yields more than `minRows` rows. Vertical padding
+ * and streaming options retain whole-document rendering.
+ */
+export function renderMarkdownHead(
+	source: string,
+	width: number,
+	options: MarkdownOptions,
+	minRows: number,
+): MarkdownHead {
+	// Probe the same normalized, repaired text as the final-mode renderer so
+	// source offsets and block boundaries describe the rows a full render draws.
+	const normalized = repairOrphanClosingFence(normalizeSource(source, false));
+	if (
+		!options.stream &&
+		!options.paddingY &&
+		normalized.length >= 2 * PROBE_WINDOW_BYTES &&
+		!normalized.includes("\r") &&
+		!hasRefDefAnywhere(normalized)
+	) {
+		const mathBlocks = new MathBlockScan(normalized);
+		for (let size = firstProbeSize(normalized); size < normalized.length;) {
+			const boundary = probeBoundary(normalized, size, mathBlocks);
+			if (boundary.end > 0) {
+				const head = normalized.slice(0, boundary.end);
+				// Rendering `head` repairs it again. The repair's line scan can see a fence
+				// hidden from the lexer inside an HTML block and pair it with one past the
+				// cut; rendering just the prefix would then repair it differently.
+				// Only a whole-document render preserves that pairing.
+				if (repairOrphanClosingFence(head) !== head) break;
+				const rows = renderMarkdown(head, width, options);
+				if (rows.length > minRows) return { rows, truncated: true };
+			}
+			size = nextProbeSize(normalized, size, boundary.blockEnd);
+		}
+	}
+	return { rows: renderMarkdown(source, width, options), truncated: false };
 }

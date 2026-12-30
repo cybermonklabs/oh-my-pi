@@ -18,9 +18,15 @@ import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config
 import type { OutboxEvent } from "@oh-my-pi/pi-coding-agent/hindsight/outbox";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+<<<<<<< HEAD
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+||||||| 571236a1085b
+=======
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+>>>>>>> 899836acd5f0
 
 import { hindsightConfig } from "./helpers/Ucodingagen27";
+import { assistantMessage } from "./hindsight-retain-harness";
 
 /** Retain stub whose calls block until the test releases them (or their signal aborts), tracking overlap. */
 class GatedHindsightApi extends HindsightApi {
@@ -108,15 +114,12 @@ beforeEach(() => {
 
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
-	const entries: unknown[] = [];
+	const sessionManager = SessionManager.inMemory();
 	let turn = 0;
 	const addTurn = () => {
 		turn++;
-		entries.push({ type: "message", message: { role: "user", content: `question ${turn}` } });
-		entries.push({
-			type: "message",
-			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
-		});
+		sessionManager.appendMessage({ role: "user", content: `question ${turn}`, timestamp: Date.now() });
+		sessionManager.appendMessage(assistantMessage([{ type: "text", text: `answer ${turn}` }], "stop"));
 	};
 	for (let i = 0; i < priorTurns; i++) addTurn();
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
@@ -124,7 +127,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 	const notices: string[] = [];
 	const notified = Promise.withResolvers<void>();
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager,
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);

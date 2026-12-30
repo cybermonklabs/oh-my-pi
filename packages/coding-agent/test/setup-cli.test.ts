@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 import { checkPythonSetup } from "../src/cli/setup-cli";
 import { Settings } from "../src/config/settings";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -52,7 +53,7 @@ function hideActivePythonEnv(): () => void {
 	vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 		shell: "/bin/sh",
 		args: ["-c"],
-		env: { PATH: Bun.env.PATH ?? "", HOME: Bun.env.HOME ?? "" },
+		env: createProductionChildEnv({ PATH: Bun.env.PATH }),
 		prefix: undefined,
 	});
 	return () => {

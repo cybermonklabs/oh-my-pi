@@ -4,14 +4,23 @@ import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import type { ToolSession } from ".";
 import { resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
-import { ToolError } from "./tool-errors";
+import { ToolError, throwIfAborted } from "./tool-errors";
 
-/** Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. */
+/**
+ * Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. With
+ * `content`, also whether the client can be sent that much.
+ */
 export async function shouldRouteWriteThroughBridge(
 	session: ToolSession,
 	requestedPath: string,
 	absolutePath: string,
+	content?: string,
 ): Promise<boolean> {
+	if (
+		content !== undefined &&
+		session.getClientBridge?.()?.canWriteTextFile?.({ path: absolutePath, content }) === false
+	)
+		return false;
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(requestedPath)) return false;
 	// Tag-based path recovery can rebind `plan.md#tag` onto the sandbox, leaving only the absolute path.
@@ -49,22 +58,25 @@ export async function routeWriteThroughBridge(
 ): Promise<BridgeWriteResult | undefined> {
 	const bridge = session.getClientBridge?.();
 	if (!bridge?.capabilities.writeTextFile || !bridge.writeTextFile) return undefined;
-	if (!(await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))) return undefined;
+	if (!(await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath, content))) return undefined;
 
 	// The pre-image tells a client that never persisted the write apart from a client-side reformat.
 	const file = Bun.file(absolutePath);
 	const existed = await file.exists();
 	const preImage = existed ? await file.text().catch(() => undefined) : undefined;
 	// ACP has no cancellation for fs writes: refuse to start after abort, never race a started one.
-	signal?.throwIfAborted();
+	// Use an Error rather than the signal's DOMException so napi keeps the writer's abort message.
+	throwIfAborted(signal);
 	try {
 		await bridge.writeTextFile({ path: absolutePath, content });
 	} catch (error) {
 		throw new ToolError(error instanceof Error ? error.message : String(error));
 	}
+	// The client has written the file, so the notice goes out even if the call
+	// was aborted meanwhile (bounded by the notice's own timeout).
 	if (session.enableLsp ?? true) {
 		const type = existed ? FileChangeType.Changed : FileChangeType.Created;
-		await notifyWorkspaceWatchedFiles(session.cwd, [{ filePath: absolutePath, type }], signal);
+		await notifyWorkspaceWatchedFiles(session.cwd, [{ filePath: absolutePath, type }]);
 	}
 	session.bumpFileMutationVersion?.(absolutePath);
 

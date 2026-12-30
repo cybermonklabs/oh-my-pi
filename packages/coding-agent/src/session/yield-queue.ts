@@ -18,8 +18,13 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	injectIdle(messages: AgentMessage[]): Promise<void>;
-	scheduleIdleFlush(run: () => Promise<void>): void;
+	/**
+	 * Deliver messages while idle. The signal aborts with the scheduled flush. Receipts settle on return unless
+	 * `"deferred"` hands them to a later transcript write, whose commit or discard hooks settle them instead.
+	 */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
+	/** Runs `run` as host-scheduled work, passing the signal that cancels it. */
+	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
 
 type YieldFlushMode = "streaming" | "idle";
@@ -146,14 +151,14 @@ export class YieldQueue {
 		}
 	}
 
-	async flush(mode: YieldFlushMode): Promise<void> {
+	async flush(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (mode === "idle") {
 			this.#idleFlushPending = false;
 			const delivery = this.takeIdle();
 			if (delivery.messages.length === 0) return;
 			try {
-				await this.#options.injectIdle(delivery.messages);
-				delivery.commit();
+				const injection = await this.#options.injectIdle(delivery.messages, signal);
+				if (injection !== "deferred") delivery.commit();
 			} catch (error) {
 				delivery.discard(toError(error));
 				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
@@ -251,10 +256,10 @@ export class YieldQueue {
 		if (this.#idleFlushPending) return;
 		this.#idleFlushPending = true;
 		try {
-			this.#options.scheduleIdleFlush(async () => {
+			this.#options.scheduleIdleFlush(async signal => {
 				this.#idleFlushPending = false;
 				if (this.#options.isStreaming()) return;
-				await this.flush("idle");
+				await this.flush("idle", signal);
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;

@@ -15,6 +15,7 @@ import {
 import { JSONC } from "bun";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { loadExtensions } from "../extensions/loader";
+import type { ExtensionPathEntry } from "../extensions/types";
 import { runBunCli } from "./bun-cli";
 import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory } from "./directory-link";
@@ -497,7 +498,11 @@ export class PluginManager {
 		}
 
 		if (options.load && entryByPath.size > 0) {
-			const { errors } = await loadExtensions([...entryByPath.keys()], this.#cwd);
+			const { errors } = await loadExtensions(
+				// Installs land in the user's plugin directory.
+				[...entryByPath.keys()].map((path): ExtensionPathEntry => ({ path, scope: "user" })),
+				this.#cwd,
+			);
 			for (const { path: failedPath, error } of errors) {
 				failures.push({ entry: entryByPath.get(failedPath) ?? failedPath, message: `${failedPath}: ${error}` });
 			}

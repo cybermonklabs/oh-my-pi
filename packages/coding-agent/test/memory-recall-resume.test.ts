@@ -11,7 +11,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Judge, Model } from "@oh-my-pi/pi-ai";
-import { Mnemopi } from "@oh-my-pi/pi-mnemopi";
+import { Mnemopi, type RecallResult } from "@oh-my-pi/pi-mnemopi";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
+import { MnemopiBank } from "@oh-my-pi/pi-coding-agent/mnemopi/bank";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
@@ -35,11 +36,13 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { MnemopiRecallOptions, MnemopiStoredMemoryRow } from "@oh-my-pi/pi-coding-agent/mnemopi/store-protocol";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
+import { keyedApiUrl } from "./helpers/keyed-api-url";
 import { judgeChain, memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
@@ -63,7 +66,7 @@ function tempDir(): TempDir {
 /** What a process's session runs on, for tests of automatic recall's relevance filter. */
 interface ProcessOptions {
 	/** The judge-role chain the relevance filter asks. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withCandidate" | "primaryModel">;
 	/** Resolves the judge role, which decides whether `auto` filters. */
 	modelRegistry?: ModelRegistry;
 	/** The session's model. */
@@ -95,10 +98,20 @@ function startProcess(
 			resolver: () => async () => undefined,
 		},
 		getToolCommandEntries: () => [],
+		getToolByName: () => undefined,
 		emitNotice: vi.fn(),
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},
+<<<<<<< HEAD
 		proposeHeadRefresh: async () => {},
+||||||| 571236a1085b
+		refreshBaseSystemPrompt: async () => {},
+=======
+		refreshBaseSystemPrompt: async () => {},
+		// `/memory clear` rehydrates through the backend, which binds `/pause` holds to the session's disposal.
+		isDisposed: false,
+		addDisposer: () => {},
+>>>>>>> 899836acd5f0
 	};
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,
@@ -141,6 +154,24 @@ async function firstTurn(
 
 function newSession(dir: TempDir): SessionManager {
 	return SessionManager.create(dir.path(), dir.join("sessions"));
+}
+
+/**
+ * A Mnemopi on `live`'s store and bank, on this thread, as another client of the store: the session's own
+ * bank runs on the store worker, out of a test's reach. Close it when done.
+ */
+function openSeeder(live: MnemopiSessionState): Mnemopi {
+	const bank = live.getScopedRetainTarget().bank;
+	return new Mnemopi({
+		dbPath: live.memory.dbPath,
+		bank,
+		sessionId: bank,
+		channelId: bank,
+		authorId: "coding-agent",
+		authorType: "agent",
+		noEmbeddings: true,
+		llm: false,
+	});
 }
 
 /** Persists a turn as the session does: the user message, the delivered note if any, then the reply. */
@@ -339,50 +370,188 @@ describe("Mnemopi recall across a resume", () => {
 		expect(await recallCutInRunbook(0)).not.toContain(runbook.slice(0, 10));
 	});
 
-	it("reports a recalled fact retired the way recall retires it", async () => {
-		/** Recalls a fact extracted from `source`, retires the source, and returns the resumed turn's note. */
-		const retireFactSource = async (source: (live: MnemopiSessionState) => Promise<string>) => {
-			const dir = tempDir();
-			const live = startProcess(dir, newSession(dir));
-			const sourceId = await source(live);
-			{
-				using db = new Database(live.memory.dbPath!);
-				db.prepare(
-					"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
-				).run("fact-deploy-host", live.getScopedRetainTarget().bank, "deploy host", "is", "zeta-5", sourceId);
-			}
-			const { block } = await firstTurn(live);
-			expect(block).toContain("zeta-5");
-			expect((await live.editScopedMemory("invalidate", sourceId)).status).toBe("invalidated");
-			const sessionFile = await writeTranscript(live.session.sessionManager);
-			const turn = await firstTurn(await resume(dir, sessionFile));
-			expect(turn.block).toBe(block);
-			return turn.notice?.content;
-		};
+	it("reports recalled facts whose working or episodic source was retired, and not a live one", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const workingSource = await live.rememberScoped("Ops notes for the week.");
+		const seeder = openSeeder(live);
+		let episodicSource: string;
+		try {
+			const beam = seeder.beam;
+			episodicSource = beam.consolidateToEpisodic("Ops summary for the week.", [
+				await live.rememberScoped("Ops notes."),
+			]);
+			const liveSource = await live.rememberScoped("Release notes for the week.");
+			const insertFact = beam.db.prepare(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+			);
+			insertFact.run("fact-working", beam.sessionId, "deploy host", "is", "zeta-5", workingSource);
+			insertFact.run("fact-episodic", beam.sessionId, "deploy host", "was", "kappa-2", episodicSource);
+			insertFact.run("fact-live", beam.sessionId, "deploy host", "uses", "sigma-8", liveSource);
+		} finally {
+			seeder.close();
+		}
+		const { block } = await firstTurn(live);
+		for (const value of ["zeta-5", "kappa-2", "sigma-8"]) expect(block).toContain(value);
 
-		// Recall hides a fact once its working-memory source is retired.
-		expect(await retireFactSource(live => live.rememberScoped("Ops notes for the week."))).toContain("zeta-5");
-		// Recall keeps showing a fact whose source is an episodic memory, so no change to report.
-		const episodic = async (live: MnemopiSessionState) => {
-			const wmId = await live.rememberScoped("Ops notes.");
-			const bank = live.getScopedRetainTarget().bank;
-			const seeder = new Mnemopi({
-				dbPath: live.memory.dbPath,
-				bank,
-				sessionId: bank,
-				channelId: bank,
-				authorId: "coding-agent",
-				authorType: "agent",
-				noEmbeddings: true,
-				llm: false,
-			});
-			try {
-				return seeder.beam.consolidateToEpisodic("Ops summary for the week.", [wmId]);
-			} finally {
-				seeder.close();
-			}
+		// Recall hides a fact once its source is retired, in either tier.
+		expect((await live.editScopedMemory("invalidate", workingSource)).status).toBe("invalidated");
+		expect((await live.editScopedMemory("invalidate", episodicSource)).status).toBe("invalidated");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const turn = await firstTurn(await resume(dir, sessionFile));
+		// The delivered block is resent unchanged; the note reports what changed since.
+		expect(turn.block).toBe(block);
+		expect(turn.notice?.content).toContain("No longer in memory");
+		expect(turn.notice?.content).toContain("zeta-5");
+		expect(turn.notice?.content).toContain("kappa-2");
+		expect(turn.notice?.content).not.toContain("sigma-8");
+	});
+
+	it("judges a fact's source by the rule recall uses when a bank already holds one id in both tiers", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const sharedId = await live.rememberScoped("Ops notes for the week.");
+		const seeder = openSeeder(live);
+		try {
+			const beam = seeder.beam;
+			beam.db.run(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+				["fact-shared", beam.sessionId, "deploy host", "is", "zeta-5", sharedId],
+			);
+			expect(beam.factRecall("deploy host", 10).map(row => row.id)).toContain("fact-shared");
+			expect((await live.getScopedMemory("fact-shared"))?.invalidated).toBe(false);
+
+			// A bank collided before import refused such rows: a retired episodic row with the
+			// working row's id. get() reads the live working row; recall retires the fact.
+			beam.db.run(
+				"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				[
+					sharedId,
+					"Ops summary for the week.",
+					"import",
+					new Date().toISOString(),
+					beam.sessionId,
+					0.6,
+					"replaced",
+				],
+			);
+			expect(beam.factRecall("deploy host", 10).map(row => row.id)).not.toContain("fact-shared");
+			expect((await live.getScopedMemory("fact-shared"))?.invalidated).toBe(true);
+		} finally {
+			seeder.close();
+		}
+	});
+
+	it("judges a memory row's expiry by the rule recall uses, an unparseable one included", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const ids = {
+			invalid: await live.rememberScoped("Zirconium ops note one."),
+			empty: await live.rememberScoped("Zirconium ops note two."),
+			none: await live.rememberScoped("Zirconium ops note three."),
 		};
-		expect(await retireFactSource(episodic)).toBeUndefined();
+		// Written straight into the open bank, as an older client would: the seeder opens first, so its
+		// own open does not rewrite them.
+		const seeder = openSeeder(live);
+		try {
+			seeder.beam.db.run("UPDATE working_memory SET valid_until = 'invalid-expiry' WHERE id = ?", [ids.invalid]);
+			seeder.beam.db.run("UPDATE working_memory SET valid_until = '' WHERE id = ?", [ids.empty]);
+
+			// Recall hides both; the resume check must agree.
+			const recalled = (await seeder.recall("zirconium ops note", 10)).map(row => row.id);
+			expect(recalled).toEqual([ids.none]);
+		} finally {
+			seeder.close();
+		}
+		expect({
+			invalid: (await live.getScopedMemory(ids.invalid))?.invalidated,
+			empty: (await live.getScopedMemory(ids.empty))?.invalidated,
+			none: (await live.getScopedMemory(ids.none))?.invalidated,
+		}).toEqual({ invalid: true, empty: true, none: false });
+	});
+
+	it("assembles a fresh prompt from three recalled memories with no expiry query per memory", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const memories = [
+			"The deploy host is alpha-7.",
+			"The deploy host listens on port 8443.",
+			"The deploy host reboots on Sundays.",
+		];
+		for (const memory of memories) await live.rememberScoped(memory);
+		// The session's bank runs on the store worker, whose SQL a test cannot see. For this test each bank call
+		// runs on this thread instead, as the worker serves it (store-worker.ts), on a Mnemopi opened on the same
+		// bank as `openBank` opens it; a call it does not serve here fails the test.
+		const bank = live.getScopedRetainTarget().bank;
+		const local = new Mnemopi({
+			dbPath: live.memory.dbPath,
+			bank,
+			sessionId: bank,
+			authorId: "coding-agent",
+			authorType: "agent",
+			channelId: bank,
+			...live.config.providerOptions,
+			proactiveLinking: live.config.proactiveLinking,
+			polyphonicRecall: live.config.polyphonicRecall,
+			enhancedRecall: live.config.enhancedRecall,
+		});
+		const served: Record<string, (...args: never[]) => unknown> = {
+			get: (id: string) => {
+				const row = local.get(id);
+				return typeof row === "object" && row !== null ? row : null;
+			},
+			factSourceRetired: (factId: string) => local.beam.factSourceRetired(factId),
+			memoryRowRetired: (row: MnemopiStoredMemoryRow) => local.beam.memoryRowRetired(row),
+			recallEnhanced: (query: string, limit: number, options: MnemopiRecallOptions) =>
+				local.recallEnhanced(query, limit, options),
+			embedQuery: async (query: string, signal?: AbortSignal) => {
+				const vector = await local.embedQuery(query, signal);
+				return vector && Array.from(vector);
+			},
+			formatContext: (results: readonly RecallResult[], format: "bullet" | "json") =>
+				local.beam.formatContext(results, format),
+		};
+		const unserved: string[] = [];
+		const bankCalls = Object.getOwnPropertyNames(MnemopiBank.prototype)
+			.filter(name => !["constructor", "dbPath", "opened", "close"].includes(name))
+			.map(name =>
+				vi.spyOn(MnemopiBank.prototype, name as never).mockImplementation((async (...args: never[]) => {
+					const serve = served[name];
+					if (!serve) {
+						unserved.push(name);
+						throw new Error(`MnemopiBank.${name} is not served on this thread in this test`);
+					}
+					return serve(...args);
+				}) as never),
+			);
+		const db = local.beam.db;
+		const statements: string[] = [];
+		const spies = (["query", "prepare"] as const).map(method => {
+			const original = db[method].bind(db);
+			return vi.spyOn(db, method).mockImplementation(((sql: string) => {
+				statements.push(sql);
+				return original(sql);
+			}) as never);
+		});
+		let block: string | undefined;
+		try {
+			block = (await firstTurn(live)).block;
+		} finally {
+			for (const spy of [...spies, ...bankCalls]) spy.mockRestore();
+			local.close();
+		}
+		for (const memory of memories) expect(block).toContain(memory);
+		// A point query that judges one memory's expiry: keyed on a memory or fact id, and calling
+		// the expiry parser. Recall itself filters by expiry in bulk; prompt assembly needs none.
+		const expiryPointQueries = statements.filter(
+			sql => sql.includes("mnemopi_expiry_ms") && /\b(?:\w+\.)?(?:id|fact_id) = \?/.test(sql),
+		);
+		expect({ statements: statements.length > 0, expiryPointQueries, unserved }).toEqual({
+			statements: true,
+			expiryPointQueries: [],
+			unserved: [],
+		});
 	});
 
 	it("reports a recalled fact whose value changed in place", async () => {
@@ -643,35 +812,43 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		},
 	};
 
-	it("spends the first turn's recall on a failed relevance check, injecting and persisting nothing", async () => {
+	it("retries a failed relevance check without injecting or persisting its unfiltered results", async () => {
 		const dir = await foreignStore();
 		let calls = 0;
+		let failing = true;
+		const allowed = memoryRelevanceJudge();
 		const counted: Judge = {
-			label: "unavailable",
+			label: "recovering",
 			judge: (request, options) => {
 				calls++;
-				return unavailable.judge(request, options);
+				return failing ? unavailable.judge(request, options) : allowed.judge(request, options);
 			},
 		};
 		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judgeChain(counted) });
 		const preparation = await live.beforeAgentStartPrompt(PROMPT);
-		expect(preparation?.context).toBeUndefined();
-		expect(preparation?.commit()).toBe(true);
-		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(preparation).toBeUndefined();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
 		expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		const failedCalls = calls;
-
-		// Neither the same turn's background recall nor a later turn asks the judge again.
-		await live.maybeRecallOnAgentStart();
-		expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
-		expect(calls).toBe(failedCalls);
-		expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
+		expect(failedCalls).toBeGreaterThan(0);
 		expect(await explicitRecall(live)).toContain(FOREIGN_FACT);
 
-		// Nothing was persisted, so a resume recalls afresh.
+		// A failed attempt wrote no recall for a resumed process to reuse.
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 		expect((await firstTurn(await resume(dir, sessionFile))).block).toContain(FOREIGN_FACT);
+
+		failing = false;
+		const recovered = await live.beforeAgentStartPrompt(PROMPT);
+		expect(recovered?.context).toContain(FOREIGN_FACT);
+		expect(live.hasRecalledForFirstTurn).toBe(false);
+		expect(recovered?.commit()).toBe(true);
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(recallEntryCount(live.session.sessionManager)).toBe(1);
+		expect(calls).toBeGreaterThan(failedCalls);
+		const successfulCalls = calls;
+		expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(calls).toBe(successfulCalls);
 	});
 
 	it("judges only what the injection budget leaves visible, as it would be shown", async () => {
@@ -746,6 +923,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		result?.commit();
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		expect(live.lastRecallSnippet).toBeUndefined();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
 	});
 
 	it("asks an on-device judge one memory at a time", async () => {
@@ -845,6 +1023,53 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			);
 			expect((await firstTurn(live)).block).toBeUndefined();
 			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(live.session.emitNotice).not.toHaveBeenCalled();
+		});
+
+		it("keeps first-turn recall retryable when a native primary is skipped before its callback", async () => {
+			const { dir } = await mixedStore();
+			const native = memoryRelevanceJudge(preview =>
+				preview.includes("cooking class") ? "irrelevant" : "relevant",
+			);
+			const local = memoryRelevanceJudge(() => "relevant", "local");
+			let skipped = true;
+			let fallbackCalls = 0;
+			const chain: Pick<ChainJudge, "withCandidate" | "primaryModel"> = {
+				primaryModel: native.primaryModel,
+				withCandidate: (run, options) => {
+					// A skipped candidate never reaches run; the first callback is the local fallback.
+					if (skipped) {
+						fallbackCalls++;
+						return local.withCandidate(run, options);
+					}
+					return native.withCandidate(run, options);
+				},
+			};
+			const live = startProcess(
+				dir,
+				newSession(dir),
+				{ "mnemopi.recallRelevance": "auto", modelRoles: { judge: NATIVE_JUDGE } },
+				{ automaticRecallJudge: chain, modelRegistry: judgeRegistry() },
+			);
+
+			expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(fallbackCalls).toBe(1);
+			expect(native.requests).toEqual([]);
+			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(false);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(0);
+			expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
+
+			skipped = false;
+			const recovered = await live.beforeAgentStartPrompt(PROMPT);
+			expect(recovered?.context).toContain("ops wiki");
+			expect(recovered?.context).not.toContain("cooking class");
+			expect(recovered?.commit()).toBe(true);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(1);
+			expect(native.requests).toEqual([2]);
+			expect(local.requests).toEqual([]);
 		});
 	});
 
@@ -879,7 +1104,7 @@ describe("Hindsight recall across a resume", () => {
 		hindsightApiToken: null,
 	};
 
-	/** What a Hindsight recall reads besides its bank: server, account, and tag filter. */
+	/** What a Hindsight recall reads besides its bank: server and tag filter, and the API token no scope names. */
 	interface HindsightScope {
 		hindsightApiUrl?: string;
 		hindsightApiToken?: string;
@@ -910,7 +1135,7 @@ describe("Hindsight recall across a resume", () => {
 		return preparation?.context;
 	}
 
-	it("reuses the transcript's recall for the same server, account, bank and tag filter only", async () => {
+	it("reuses the transcript's recall for the same server, bank and tag filter only, whatever the API token", async () => {
 		const dir = tempDir();
 		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
 		const sent = await hindsightFirstTurn(live);
@@ -920,16 +1145,69 @@ describe("Hindsight recall across a resume", () => {
 		const sessions = dir.join("sessions");
 		const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "moved to beta-9");
 		expect(await hindsightFirstTurn(resumed)).toBe(sent);
+		// The scope holds nothing derived from the token, so another token alone does not recall again.
+		const otherToken = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "gamma-3", {
+			hindsightApiToken: "token",
+		});
+		expect(await hindsightFirstTurn(otherToken)).toBe(sent);
 
 		const elsewhere: Array<[bankId: string, scope: HindsightScope]> = [
 			["other", {}],
-			["project", { hindsightApiToken: "token" }],
 			["project", { hindsightApiUrl: "http://memory.internal:8888" }],
 			["project", { recallTags: ["project:other"] }],
 		];
 		for (const [bankId, scope] of elsewhere) {
 			const state = startHindsight(await SessionManager.open(sessionFile, sessions), bankId, "gamma-3", scope);
 			expect(await hindsightFirstTurn(state)).toContain("gamma-3");
+		}
+	});
+
+	it("keeps nothing derived from the API token in the recall entry the session stores", async () => {
+		// The entry is written into the session, which is stored, copied and read wherever the transcript is.
+		const tokens = ["hsk-first-account-token", "hsk-second-account-token"];
+		const scopes: unknown[] = [];
+		for (const token of tokens) {
+			const live = startHindsight(newSession(tempDir()), "project", "alpha-7", { hindsightApiToken: token });
+			await hindsightFirstTurn(live);
+			const sessionFile = await writeTranscript(live.session.sessionManager);
+			const entries = live.session.sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "custom" && entry.customType === "memory_recall" ? [entry.data] : []));
+			expect(entries).toHaveLength(1);
+			const data = entries[0];
+			if (!data || typeof data !== "object" || !("scope" in data)) throw new Error("the recall entry has no scope");
+			scopes.push(data.scope);
+			const text = await Bun.file(sessionFile).text();
+			const hash = Bun.hash(token);
+			for (const derived of [token, hash.toString(16), hash.toString(36), hash.toString(10)]) {
+				expect(text).not.toContain(derived);
+			}
+		}
+		// A field derived from the token in any form differs between the two accounts.
+		expect(scopes[0]).toBe(scopes[1]);
+	});
+
+	it("keeps no key of `hindsight.apiUrl` in the recall entry, and reuses it under a spelling that differs only there", async () => {
+		// A key can sit in the URL's userinfo or query, and the entry is written into the session.
+		const dir = tempDir();
+		const keyed = keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret");
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.", {
+			hindsightApiUrl: keyed,
+		});
+		const sent = await hindsightFirstTurn(live);
+		expect(sent).toContain("alpha-7");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+		const text = await Bun.file(sessionFile).text();
+		for (const secret of ["hs-user", "hs-url-secret", "hs-query-secret"]) expect(text).not.toContain(secret);
+
+		const sessions = dir.join("sessions");
+		// The same server with no key, and with other keys in the same places.
+		const respelled = ["http://localhost:8888", keyedApiUrl("other", "other-secret", "other-key")];
+		for (const hindsightApiUrl of respelled) {
+			const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "gamma-3", {
+				hindsightApiUrl,
+			});
+			expect(await hindsightFirstTurn(resumed)).toBe(sent);
 		}
 	});
 });

@@ -2,8 +2,20 @@ import { $env } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
 export { normalizeToolCallId } from "./providers/transform-messages";
+<<<<<<< HEAD
 import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload, StreamOptions } from "./types";
 import { invalidToolCallArguments } from "./utils/tool-call-arguments";
+||||||| 571236a1085b
+import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import { invalidToolCallArguments } from "./utils/tool-call-arguments";
+=======
+import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import {
+	compactJsonWhitespaceOutsideStrings,
+	invalidToolCallArguments,
+	REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH,
+} from "./utils/tool-call-arguments";
+>>>>>>> 899836acd5f0
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
 const NON_WHITESPACE_RE = /\S/;
@@ -651,6 +663,9 @@ interface FunctionCallReplayItem extends Record<string, unknown> {
  * Unparsable text (stream cut off mid-JSON) 400s the whole request, but dropping
  * the call orphans its recorded tool result into an assistant note that can end
  * the request and 400 it again (#15568).
+ *
+ * Valid text over the replay cap is compacted lexically (whitespace outside strings only) so a
+ * session persisted before compaction existed replays under the cap (#22900).
  */
 function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
 	const raw = item.arguments;
@@ -660,7 +675,10 @@ function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
 	if (typeof raw === "string" && raw.trim().length > 0) {
 		try {
 			JSON.parse(raw);
-			replay = raw;
+			// A persisted call can already exceed the replay cap on insignificant whitespace
+			// (#22900); compact lexically so its stored number literals and key order survive.
+			replay =
+				raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? compactJsonWhitespaceOutsideStrings(raw) : raw;
 		} catch (error) {
 			replay = JSON.stringify(invalidToolCallArguments(raw, error));
 		}

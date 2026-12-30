@@ -115,4 +115,25 @@ describe("executor completion-probe stage and tool results", () => {
 			{ tool: "yield", intent: undefined, text: "Result submitted.", isError: false },
 		]);
 	});
+
+	it("fails a run whose tool-result reader threw, naming that failure as its error", async () => {
+		const session = scriptedSession(async emit => {
+			for (const event of toolPair("read-1", "bash", undefined, "rows")) emit(event);
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess(
+			executorOptions("tool-result-reader-threw", {
+				agent,
+				task: "check the rows",
+				settings: Settings.isolated(),
+				onToolResult: () => {
+					throw new Error("task widget is closed");
+				},
+			}),
+		);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("task widget is closed");
+	});
 });

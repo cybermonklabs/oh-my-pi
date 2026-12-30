@@ -6,20 +6,44 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { FileLock, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { DaemonCompletionEvent, DaemonEvent, DaemonNotifyEvent, DaemonOp } from "../../src/daemon/protocol";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 let daemon: TestDaemon | undefined;
 
+// This hook and then dispose() can each wait 6 s to connect, 5 s to stop each running unit (two at most here: 1 s of
+// grace, 2 s after the kill, 2 s to settle) and 5 s for the daemon to exit; dispose() then sweeps for 10 s. That is 52 s.
 afterEach(async () => {
-	await daemon?.dispose();
+	const current = daemon;
 	daemon = undefined;
-});
+	if (!current) return;
+	try {
+		if (current.running) {
+			const client = await current.connect();
+			try {
+				// Stop detached units too, before shutdown leaves them for a later daemon.
+				const { units } = await client.request({ op: "list" });
+				for (const unit of units) {
+					if (unit.state === "exited" || unit.state === "failed") continue;
+					await stop(client, unit.id);
+				}
+				await client.request({ op: "shutdown" });
+			} finally {
+				await client.close();
+			}
+			await until(() => (current.running ? undefined : true), "daemon process to exit after shutdown", 5_000);
+		}
+		expect(FileLock.isHeld(path.join(current.dir, "daemon.lock"))).toBe(false);
+	} finally {
+		await current.dispose();
+	}
+}, 60_000);
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();
 	daemon = started.daemon;
+	expect((await started.conn.request({ op: "ping" })).pid).toBe(started.daemon.pid);
 	return { ...started, root: started.daemon.root };
 }
 

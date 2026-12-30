@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	disposeAllKernelSessions,
 	disposeKernelSessionsByOwner,
@@ -19,6 +20,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const OK: KernelExecuteResult = { status: "ok", cancelled: false, timedOut: false, stdinRequested: false };
 
 class FakeKernel {
+	pendingWork = false;
 	alive = true;
 	readonly codes: string[] = [];
 	execute = vi.fn(async (code: string, _options?: KernelExecuteOptions): Promise<KernelExecuteResult> => {
@@ -33,6 +35,10 @@ class FakeKernel {
 
 	isAlive(): boolean {
 		return this.alive;
+	}
+
+	hasPendingWork(): boolean {
+		return this.pendingWork;
 	}
 }
 
@@ -65,6 +71,11 @@ const named = (name: "AbortError" | "TimeoutError", message: string): Error =>
 async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 6; i++) await Promise.resolve();
 }
+
+beforeEach(() => {
+	// Kernel lifecycle tests do not need first-run agent.db migrations or config discovery.
+	vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+});
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -531,7 +542,7 @@ describe("executePython (per-call)", () => {
 		});
 		stubStarts(kernel);
 		const controller = new AbortController();
-		const pending = perCall({ timeoutMs: 2000, signal: controller.signal });
+		const pending = perCall({ idleTimeoutMs: 2000, signal: controller.signal });
 		await executionStarted.promise;
 		controller.abort(named("TimeoutError", "execution deadline elapsed"));
 		const result = await pending;

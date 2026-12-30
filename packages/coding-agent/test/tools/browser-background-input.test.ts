@@ -17,7 +17,7 @@ import {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
 import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, TEST_CHROMIUM_ARGS } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
@@ -51,7 +51,13 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 	await openBackground(`${origin}/target`);
 	const target = await (await browser.waitForTarget(t => t.url() === `${origin}/target`)).page();
 	if (!target) throw new Error("Missing background page");
-	await target.waitForFunction("document.readyState === 'complete'");
+	// The tab lists /target as soon as its navigation starts, while it still shows its initial empty document, which
+	// already reads complete: omp would then find no page titled Target. Wait for /target's own document. rAF polling
+	// would never fire in this hidden tab.
+	await target.waitForFunction(
+		`location.href === ${JSON.stringify(`${origin}/target`)} && document.readyState === "complete"`,
+		{ polling: 50 },
+	);
 	expect(await target.evaluate(() => document.visibilityState)).toBe("hidden");
 	return target;
 }
@@ -132,11 +138,12 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 		browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
+			timeout: 0,
 			pipe: true,
 			enableExtensions: true,
 			userDataDir,
 			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
-			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
+			args: [...TEST_CHROMIUM_ARGS, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
 		});
 		await browser.installExtension(install.dir);
 		const workerUrl = `chrome-extension://${install.id}/background.js`;
@@ -221,7 +228,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("background tab input", () => {
 		const browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
+			timeout: 0,
 			args: [
+				...TEST_CHROMIUM_ARGS,
 				"--no-first-run",
 				"--no-default-browser-check",
 				"--use-mock-keychain",

@@ -2,7 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { __resetDirsFromEnvForTests, getAgentDir, getNativesDir } from "@oh-my-pi/pi-utils/dirs";
+import { __resetDirsFromEnvForTests, __saveDirsForTests, getAgentDir, getNativesDir } from "@oh-my-pi/pi-utils/dirs";
+
+/**
+ * The natives directory under the rule, from the environment as it is now. A process keeps
+ * its first answer (a `.env` file applied later moves nothing), so each read of the rule
+ * resolves afresh.
+ */
+function nativesDirNow(): string {
+	__resetDirsFromEnvForTests();
+	return getNativesDir();
+}
 
 const ENV_KEYS = [
 	"HOME",
@@ -12,6 +22,8 @@ const ENV_KEYS = [
 	"PI_CONFIG_DIR",
 	"PI_CODING_AGENT_DIR",
 	"PI_NATIVES_DIR",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
 	"XDG_DATA_HOME",
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
@@ -21,8 +33,10 @@ describe("native directory override", () => {
 	let tempRoot = "";
 	let home = "";
 	let originalEnv: Record<string, string | undefined> = {};
+	let restoreDirs: () => void;
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 		for (const key of ENV_KEYS) delete process.env[key];
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-utils-natives-dir-"));
@@ -40,7 +54,7 @@ describe("native directory override", () => {
 			if (originalEnv[key] === undefined) delete process.env[key];
 			else process.env[key] = originalEnv[key];
 		}
-		__resetDirsFromEnvForTests();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 
@@ -58,20 +72,23 @@ describe("native directory override", () => {
 		});
 		__resetDirsFromEnvForTests();
 		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
-		const root = xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate");
-		const defaultNatives = path.join(root, "profiles", "isolated", "natives");
+		// Profiles share the initialized base XDG root, as the loader does.
+		const defaultNatives = path.join(
+			xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate"),
+			"natives",
+		);
 		const agent = getAgentDir();
-		expect(getNativesDir()).toBe(defaultNatives);
+		expect(nativesDirNow()).toBe(defaultNatives);
 
 		process.env.PI_NATIVES_DIR = ` ${shared} `;
-		expect(getNativesDir()).toBe(shared);
+		expect(nativesDirNow()).toBe(shared);
 		expect(getAgentDir()).toBe(agent);
 
 		delete process.env.PI_NATIVES_DIR;
-		expect(getNativesDir()).toBe(defaultNatives);
+		expect(nativesDirNow()).toBe(defaultNatives);
 	});
 
-	// Tilde expands against home instead of reading as a cwd-relative path; unusable overrides keep the default root.
+	// Tilde expands against home; unusable overrides retain the default root.
 	it.each([
 		["~", () => home],
 		[" ~/unused/../shared ", () => path.join(home, "shared")],
@@ -80,6 +97,15 @@ describe("native directory override", () => {
 		["relative/natives", () => path.join(home, ".omp", "natives")],
 	])("resolves the override %j", (override, expected) => {
 		process.env.PI_NATIVES_DIR = override;
-		expect(getNativesDir()).toBe(expected());
+		expect(nativesDirNow()).toBe(expected());
+	});
+
+	it("takes the download root's natives below PI_NATIVES_DIR", () => {
+		const downloads = path.join(tempRoot, "downloads");
+		process.env.OMP_DOWNLOAD_ROOT = downloads;
+		process.env.OMP_CONFIG_ROOT = path.join(tempRoot, "config");
+		expect(nativesDirNow()).toBe(path.join(downloads, "natives"));
+		process.env.PI_NATIVES_DIR = path.join(tempRoot, "shared");
+		expect(nativesDirNow()).toBe(path.join(tempRoot, "shared"));
 	});
 });

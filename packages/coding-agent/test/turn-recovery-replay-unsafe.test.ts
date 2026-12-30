@@ -1,13 +1,18 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
-import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { Agent, AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
+import { type AssistantMessage, streamSimple, type ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -107,7 +112,9 @@ function codexQuota(content: Block[] = []): AssistantMessage {
 }
 
 function reminderText(message: AgentMessage | undefined): string {
-	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	if (message?.role !== "custom" || message.customType !== CONTINUE_REMINDER_MESSAGE_TYPE) {
+		throw new Error("expected the continue reminder");
+	}
 	return typeof message.content === "string"
 		? message.content
 		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
@@ -135,6 +142,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
 	const state = { messages: options.messages ?? [] };
+	// The session's router: the record site asks it which route the next run takes and records the failed one.
+	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
 		agent: {
 			state,
@@ -152,8 +161,17 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		modelRegistry,
 		configWarnings: [],
 		model: () => current,
+		requestedModel: () => current,
+		modelRouter: () => router,
 		contextFitsModel: () => options.contextFits !== false,
+<<<<<<< HEAD
 		textOutput: () => options.textOutput ?? "committed",
+||||||| 571236a1085b
+		textOutputCommitted: () => options.textOutputCommitted !== false,
+=======
+		getContextUsage: () => undefined,
+		textOutputCommitted: () => options.textOutputCommitted !== false,
+>>>>>>> 899836acd5f0
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -171,7 +189,6 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		sessionMessageAlreadyPersisted: () => false,
-		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
 		reconcileHead: async () => {},
 		forceHeadFold: async () => {},
@@ -211,73 +228,37 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	afterEach(() => mock.restore());
 
-	describe("fallback application races", () => {
-		function fallbackSetup(blockOn: "reconcile" | "event") {
-			const state = {
-				active: model,
-				modelChanges: [] as string[],
-				events: [] as string[],
-				thinking: [] as unknown[],
-			};
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const block = async () => {
+	it("does not admit a route or send a request when cancelled during its awaited change callback", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const requests: string[] = [];
+		const agent = new Agent({
+			initialState: { model, messages: [], tools: [], systemPrompt: ["Test"] },
+			getApiKey: () => "test-key",
+			streamFn: (serving, context, options) => {
+				requests.push(`${serving.provider}/${serving.id}`);
+				return createMockModel({
+					provider: serving.provider,
+					id: serving.id,
+					handler: { content: ["answered"] },
+				}).stream(serving, context, options);
+			},
+		});
+		agent.setRouteHook(
+			async () => ({ model: mini }),
+			async () => {
 				entered.resolve();
 				await release.promise;
-			};
-			const host = createHost();
-			host.model = () => state.active;
-			host.sessionManager = {
-				appendModelChange: (selector: string) => state.modelChanges.push(selector),
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = level => state.thinking.push(level);
-			host.setModelWithProviderSessionReset = async next => {
-				state.active = next;
-				if (blockOn === "reconcile" && next.id === mini.id) await block();
-			};
-			host.emitSessionEvent = async event => {
-				state.events.push(event.type);
-				if (blockOn === "event" && event.type === "retry_fallback_applied") await block();
-			};
-			const controller = new AbortController();
-			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
-				"default",
-				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
-				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-			return { state, entered: entered.promise, release: release.resolve, controller, applying };
-		}
-
-		it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("reconcile");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
-		});
-
-		it("does not commit a fallback superseded during model reconciliation", async () => {
-			const { state, entered, release, applying } = fallbackSetup("reconcile");
-			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
-			await entered;
-			state.active = selected;
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
-		});
-
-		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("event");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(true);
-			expect(state.active).toMatchObject({ provider: mini.provider, id: mini.id });
-			expect(state.modelChanges).toEqual([MINI]);
-		});
+			},
+		);
+		const run = agent.prompt("Choose a route");
+		await entered.promise;
+		const cancelled = agent.abort();
+		release.resolve();
+		await Promise.all([run, cancelled]);
+		expect(requests).toEqual([]);
+		expect(agent.state.model).toBe(model);
+		expect(agent.state.isStreaming).toBe(false);
 	});
 
 	it.each<[string, Block[], Partial<AssistantMessage>, boolean]>([
@@ -427,7 +408,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			};
 			const recovery = new TurnRecovery(host);
 			const redeem = spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-			const cooldown = spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+			const cooldown = spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 			return { host, recovery, delays, redeem, cooldown };
 		}
 
@@ -461,6 +442,22 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
+		});
+
+		it("does not mark a usage limit for an error that is also a cyber_policy refusal", async () => {
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			try {
+				// The error is classified both cyber_policy (ContentBlocked) and a quota limit. The refusal takes
+				// precedence: no credential is marked or rotated.
+				const failed = msg([], {
+					errorMessage:
+						"cyber_policy: This content was flagged for possible cybersecurity risk. 429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				});
+				expect(await rec().recordUsageLimitOutcome(failed)).toBe(false);
+				expect(mark).not.toHaveBeenCalled();
+			} finally {
+				mark.mockRestore();
+			}
 		});
 
 		it("ignores old-provider quota policy when the model changes during marking", async () => {
@@ -722,18 +719,20 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(recovery.resolveRetryFallbackRole(`${current.provider}/${current.id}`, current)).toBe(expected);
 	});
 
-	it("does not inherit the main session's active fallback role for an explicitly unpinned owner (#15101)", () => {
+	it("does not inherit a pinned fallback role for an explicitly unpinned owner (#15101)", () => {
 		const recovery = new TurnRecovery(
 			createHost(model, {
 				fallbackChains: { default: ["openai/gpt-4o"], advisor: [MINI] },
 				modelRoles: { advisor: SONNET },
 			}),
-			{ initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined } },
 		);
 		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
 			"advisor",
 		]);
-		expect(recovery.retryFallbackChainKeys(SONNET, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: "default", roleHint: "advisor" })).toEqual([
+			"default",
+			"advisor",
+		]);
 	});
 
 	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text
@@ -818,6 +817,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(continues).toEqual(["stream-stall-continue"]);
 	});
 
+<<<<<<< HEAD
 	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
 		const astra = bundled("openai-codex", "gpt-6-astra");
 		const message = msg(
@@ -834,6 +834,86 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(messages[0]).toBe(message);
 		expect(continues).toEqual(["stream-stall-continue"]);
 	});
+||||||| 571236a1085b
+	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
+		const truncated = JSON.stringify({
+			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
+		});
+		const message = await streamFactoryDroidGemini(
+			factoryGemini(),
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{
+				baseUrl: "https://api.factory.ai/api/llm/g/v1",
+				headers: { "x-api-provider": "google" },
+				fetch: captureFetch([], [truncated]),
+			},
+		).result();
+		const { recovery, continues } = continuationHost(message);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
+		const astra = bundled("openai-codex", "gpt-6-astra");
+		const message = msg(
+			[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
+			{
+				errorMessage:
+					"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
+			},
+			astra,
+		);
+		const { recovery, messages, continues } = continuationHost(message, {}, astra);
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(messages[0]).toBe(message);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+=======
+	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
+		const truncated = JSON.stringify({
+			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
+		});
+		const message = await streamFactoryDroidGemini(
+			factoryGemini(),
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{
+				baseUrl: "https://api.factory.ai/api/llm/g/v1",
+				headers: { "x-api-provider": "google" },
+				fetch: captureFetch([], [truncated]),
+			},
+		).result();
+		const { recovery, continues } = continuationHost(message);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it.each(["error", "stop"] as const)(
+		"continues a Codex steer rejection after committed text whatever stop reason ended the turn (%s)",
+		stopReason => {
+			// The native lane drops the response over omp's steer mid-stream like a
+			// transport failure, and committed text vetoes the replay retry. The
+			// rejection is a failure by its own text, not its stop reason: without a
+			// continuation the session stops on a pinned "Request failed", or a turn
+			// the provider ended as `stop` ends with the rest of its answer missing.
+			const astra = bundled("openai-codex", "gpt-6-astra");
+			const message = msg(
+				[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
+				{
+					stopReason,
+					errorMessage:
+						"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
+				},
+				astra,
+			);
+			const { recovery, messages, continues } = continuationHost(message, {}, astra);
+			expect(recovery.isRetryableError(message)).toBe(false);
+			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+			expect(messages[0]).toBe(message);
+			expect(continues).toEqual(["stream-stall-continue"]);
+		},
+	);
+>>>>>>> 899836acd5f0
 
 	it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
 		const cases: Array<[AssistantMessage, TextOutputSink]> = [
@@ -869,5 +949,97 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec().isRetryableReasonlessAbort(aborted([boundary, { type: "text", text: "Partial answer" }]))).toBe(
 			false,
 		);
+	});
+
+	it("claims an admitted prompt's turn after it waits out a busy agent, also when the session is disposed meanwhile", async () => {
+		let disposed = false;
+		let claims = 0;
+		const host: TurnRecoveryHost = {
+			...createHost(),
+			agent: {
+				state: { messages: [] },
+				prompt: () => {
+					claims++;
+					return claims === 1 ? Promise.reject(new AgentBusyError()) : Promise.resolve();
+				},
+				// The run it waits behind ends, and a listener of that end disposes the session.
+				waitForIdle: async () => {
+					disposed = true;
+				},
+			} as never,
+			isDisposed: () => disposed,
+		};
+		const recovery = new TurnRecovery(host);
+		let claimedLive = 0;
+
+		// A prompt admitted before the dispose still runs to a settled turn; only queued turns never start.
+		await recovery.promptAgentWithIdleRetry(
+			[],
+			undefined,
+			() => claimedLive++,
+			undefined,
+			() => false,
+		);
+		expect(disposed).toBe(true);
+		expect({ claims, claimedLive }).toEqual({ claims: 2, claimedLive: 1 });
+	});
+});
+
+// A call a guard held sent nothing, so its reply is no provider refusal, whatever the guard's reason carries. Turn
+// recovery classifies a reply against the active model's API, and when that API differs it classifies a copy of the
+// reply's fields and writes the id back: the held reply must not come back as blocked content. Controls: the same
+// held reply under an active model of its own API, and a provider's own refusal under a different API.
+describe("TurnRecovery classification of a held call's reply", () => {
+	const MOCK_API_SOURCE = "test/turn-recovery-held-reply";
+	const REASON = "held after an earlier failure (code=cyber_policy)";
+
+	beforeAll(async () => {
+		registerMockApi(MOCK_API_SOURCE);
+		tempDir = TempDir.createSync("@pi-turn-recovery-held-");
+		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
+	});
+
+	afterAll(() => {
+		unregisterCustomApis(MOCK_API_SOURCE);
+		authStorage.close();
+		tempDir.removeSync();
+	});
+
+	/** The reply a call to a mock model ends with: held by a guard, or the provider's own failure with `REASON`. */
+	async function replyOf(held: boolean): Promise<{ reply: AssistantMessage; mock: Model }> {
+		const mock = createMockModel({
+			id: `gpt-5.5-${held ? "held" : "refused"}`,
+			handler: held ? { content: ["hi"] } : { stopReason: "error", errorMessage: REASON },
+		});
+		const remove = addModelCallGuard({
+			refuse: candidate => (held && candidate.id === mock.id ? REASON : undefined),
+		});
+		try {
+			const reply = await streamSimple(mock, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }).result();
+			return { reply, mock: mock as unknown as Model };
+		} finally {
+			remove();
+		}
+	}
+
+	it.each([
+		{ name: "a held reply under an active model of another API", held: true, sameApi: false, blocked: false },
+		{
+			name: "a held reply under an active model of its own API (control)",
+			held: true,
+			sameApi: true,
+			blocked: false,
+		},
+		{ name: "a provider's refusal under another API (control)", held: false, sameApi: false, blocked: true },
+	])("$name", async ({ held, sameApi, blocked }) => {
+		const { reply, mock } = await replyOf(held);
+		expect(reply.errorMessage).toBe(REASON);
+		const recovery = new TurnRecovery(createHost(sameApi ? mock : model));
+
+		expect(recovery.handleMalformedFunctionCallStop(reply)).toBe(false);
+
+		expect({ blocked: AIError.is(reply.errorId, AIError.Flag.ContentBlocked) }).toEqual({ blocked });
 	});
 });

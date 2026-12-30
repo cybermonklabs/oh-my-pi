@@ -19,7 +19,7 @@ import type {
 import { logger } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { MNEMOPI_STORE_WORKER_ARG } from "../cli/worker-selectors";
-import { type RpcFrame, RpcLink, remoteClass } from "../thread/rpc";
+import { type RpcFrame, RpcLink, remoteClass, rpcSync } from "../thread/rpc";
 import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
@@ -37,6 +37,8 @@ const SMOKE_TEST_TIMEOUT_MS = 30_000;
 class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	remember: "call",
 	get: "call",
+	factSourceRetired: "call",
+	memoryRowRetired: "call",
 	update: "call",
 	forget: "call",
 	invalidate: "call",
@@ -119,7 +121,9 @@ class MnemopiStoreWorker {
 	}
 
 	async open(options: MnemopiOptions): Promise<RemoteMnemopiBank> {
-		const bank = await this.hold(() => this.link.call("open", options));
+		const hold = options.beforeDispatch;
+		const probe = hold?.isClosed;
+		const bank = await this.hold(() => this.link.call("open", options, probe ? rpcSync(probe) : undefined));
 		if (!(bank instanceof RemoteMnemopiBank)) throw new Error("Mnemopi store worker answered open without a bank");
 		return bank;
 	}
@@ -180,6 +184,16 @@ export class MnemopiBank {
 		return this.#run(bank => bank.get(id));
 	}
 
+	/** Whether recall hides the fact `factId` because its source is retired. */
+	factSourceRetired(factId: string): Promise<boolean> {
+		return this.#run(bank => bank.factSourceRetired(factId));
+	}
+
+	/** Whether recall hides a working or episodic row {@link get} returned: superseded, or expired. */
+	memoryRowRetired(row: MnemopiStoredMemoryRow): Promise<boolean> {
+		return this.#run(bank => bank.memoryRowRetired(row));
+	}
+
 	update(id: string, content: string | null, importance: number | null): Promise<boolean> {
 		return this.#run(bank => bank.update(id, content, importance));
 	}
@@ -197,8 +211,8 @@ export class MnemopiBank {
 	}
 
 	/** The query vector recall would derive; null when embeddings are off or failed. */
-	embedQuery(query: string): Promise<number[] | null> {
-		return this.#run(bank => bank.embedQuery(query));
+	embedQuery(query: string, signal?: AbortSignal): Promise<number[] | null> {
+		return this.#run(bank => bank.embedQuery(query, signal));
 	}
 
 	formatContext(results: readonly RecallResult[], format: "bullet" | "json"): Promise<string> {

@@ -1,11 +1,17 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { formatCurrentTime, formatMemories } from "../hindsight/content";
+import { formatCurrentTime, formatMemories, recallIncludeOptions, recallReferences } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	callableToolsDescription,
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -18,8 +24,11 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly approval = "read" as const;
 	readonly label = "Recall";
 	get description(): string {
-		return prompt.render(recallDescription);
+		return this.#describe(this.session);
 	}
+	readonly #describe = callableToolsDescription(["recall", "reflect", "memory_edit", "read"], toolRefs =>
+		prompt.render(recallDescription, { toolRefs }),
+	);
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
@@ -59,10 +68,14 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,
+				include: recallIncludeOptions(state.config.recallReferenceKeys),
 			});
 			const results = response.results ?? [];
 			if (results.length === 0) return undefined;
-			return { count: results.length, formatted: formatMemories(results) };
+			return {
+				count: results.length,
+				formatted: formatMemories(results, recallReferences(state.config.recallReferenceKeys, response)),
+			};
 		});
 	}
 }

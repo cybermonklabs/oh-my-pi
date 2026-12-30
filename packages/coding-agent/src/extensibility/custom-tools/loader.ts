@@ -24,6 +24,9 @@ import * as typebox from "../legacy-typebox";
 import { createNoOpUIContext, resolvePath, withHostGuard } from "../utils";
 import type { CustomToolAPI, CustomToolFactory, LoadedCustomTool, ToolLoadError } from "./types";
 
+/** The loading session's handles a factory resolves its own `local://` and MCP resources through. */
+type CustomToolSessionScope = Pick<CustomToolAPI, "localProtocolOptions" | "mcpManager">;
+
 interface LoadToolResult {
 	tools: LoadedCustomTool[];
 	errors: ToolLoadError[];
@@ -181,6 +184,7 @@ export class CustomToolLoader {
 			apply(reason: string): Promise<AgentToolResult<unknown>>;
 			reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 		}) => void,
+		session: CustomToolSessionScope = {},
 	) {
 		this.#sharedApi = {
 			cwd,
@@ -206,6 +210,8 @@ export class CustomToolLoader {
 					reject: action.reject,
 				});
 			},
+			localProtocolOptions: session.localProtocolOptions,
+			mcpManager: session.mcpManager,
 		};
 		this.#seenNames = new Set<string>(builtInToolNames);
 	}
@@ -252,6 +258,7 @@ export class CustomToolLoader {
  * @param cwd - Current working directory for resolving relative paths
  * @param builtInToolNames - Names of built-in tools to check for conflicts
  * @param reload - Evaluate the modules again, for this and later loads in the process
+ * @param session - The loading session's `local://` mapping and MCP manager, handed to factories on `CustomToolAPI`
  */
 export async function loadCustomTools(
 	pathsWithSources: ToolPathWithSource[],
@@ -264,8 +271,9 @@ export async function loadCustomTools(
 		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 	}) => void,
 	reload = false,
+	session?: CustomToolSessionScope,
 ) {
-	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction);
+	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction, session);
 	await loader.load(pathsWithSources, reload);
 	return {
 		tools: loader.tools,

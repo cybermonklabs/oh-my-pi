@@ -401,15 +401,48 @@ function normalizeCandidateArgs(args: string[]): string[] {
 }
 
 /**
- * The live Chromium-family browser holding a profile, whatever executable it
- * runs: a compiled launcher (Arch's /usr/bin/chromium) execs a binary whose
- * path neither realpath nor {@link resolveWrapperTarget} can derive. POSIX
- * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
- * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
+ * Whether another user's socket answers at 127.0.0.1:`port`, by the uid column of `/proc/net/tcp` and
+ * `tcp6` (Linux). False when they cannot be read or show no such listener: only a proven one counts.
  */
-export async function findProfileLockOwner(
-	userDataDir: string,
-): Promise<{ owner: Process; executable: string } | null> {
+async function answeredByAnotherUser(port: number): Promise<boolean> {
+	const uid = process.getuid?.();
+	if (process.platform !== "linux" || uid === undefined) return false;
+	const read = (file: string) => fs.readFile(file, "utf8").catch(() => "");
+	const tables = `${await read("/proc/net/tcp")}\n${await read("/proc/net/tcp6")}`;
+	const rows = tables.split("\n").map(row => row.trim().split(/\s+/));
+	const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+	// 127.0.0.1, every IPv4 address, every address: the first of these that is bound gets the connection. An
+	// IPv6 socket can be bound to the first two as well, as ::ffff:127.0.0.1 and ::ffff:0.0.0.0.
+	const mapped = "0000000000000000FFFF0000";
+	for (const addresses of [["0100007F", `${mapped}0100007F`], ["00000000", `${mapped}00000000`], ["0".repeat(32)]]) {
+		const bound = addresses.map(address => `${address}:${hexPort}`);
+		const listener = rows.find(
+			([, local, , state]) => local !== undefined && bound.includes(local) && state === "0A",
+		);
+		if (listener) return Number(listener[7]) !== uid;
+	}
+	return false;
+}
+
+/** Whether process `pid` runs as `uid`, real and effective, by `/proc/<pid>/status` (Linux). */
+async function runsAsUid(pid: number, uid: number): Promise<boolean> {
+	const status = await fs.readFile(`/proc/${pid}/status`, "utf8").catch(() => null);
+	const ids = status ? /^Uid:\s+(\d+)\s+(\d+)/m.exec(status) : null;
+	return ids !== null && Number(ids[1]) === uid && Number(ids[2]) === uid;
+}
+
+/** The processes among `candidates` that run as `uid` ({@link runsAsUid}). */
+async function ownedBy(candidates: Process[], uid: number): Promise<Process[]> {
+	const owned = await Promise.all(candidates.map(candidate => runsAsUid(candidate.pid, uid)));
+	return candidates.filter((_, index) => owned[index]);
+}
+
+/**
+ * The live process a profile's lock names, whatever executable it runs, with its argv. POSIX Chromium
+ * links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must still name the profile in its
+ * argv, so a stale lock whose pid was recycled is ignored.
+ */
+async function readProfileLock(userDataDir: string): Promise<{ owner: Process; args: string[] } | null> {
 	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
@@ -422,12 +455,47 @@ export async function findProfileLockOwner(
 	} catch {
 		return null;
 	}
-	const executable = args[0];
-	if (!executable || !isChromiumBrowserExecutable(executable)) return null;
 	const profile = findUserDataDirInArgs(args);
 	return profile !== null && path.isAbsolute(profile) && normalizeUserDataDir(profile) === normalizedUserDataDir
-		? { owner, executable }
+		? { owner, args }
 		: null;
+}
+
+/**
+ * The live Chromium-family browser holding a profile, to name it in a message only. It may be another
+ * user's, and `executable` is what the process says of itself (argv[0]): a browser omp may take over
+ * comes from {@link findOwnProfileLockOwner}.
+ */
+export async function findProfileLockOwner(
+	userDataDir: string,
+): Promise<{ owner: Process; executable: string } | null> {
+	const lock = await readProfileLock(userDataDir);
+	const executable = lock?.args[0];
+	return lock && executable && isChromiumBrowserExecutable(executable) ? { owner: lock.owner, executable } : null;
+}
+
+/**
+ * This user's live Chromium-family browser holding a profile, whatever executable it runs: a compiled
+ * launcher (Arch's /usr/bin/chromium) execs a binary whose path neither realpath nor
+ * {@link resolveWrapperTarget} can derive.
+ *
+ * Only a browser of this user may be adopted: the lock must be a symlink this user owns, the owner
+ * process must run as this user (real and effective uid), and its executable is the one
+ * `/proc/<pid>/exe` names, not its argv[0]. Without these checks another user's browser, on a profile
+ * in a shared directory, gives this user (or root) its CDP port. Linux only, since the checks read
+ * `/proc`; elsewhere no browser is adopted through a profile lock.
+ */
+async function findOwnProfileLockOwner(userDataDir: string): Promise<{ owner: Process; executable: string } | null> {
+	const uid = process.getuid?.();
+	if (process.platform !== "linux" || uid === undefined) return null;
+	const lockStat = await fs.lstat(path.join(userDataDir, "SingletonLock")).catch(() => null);
+	if (!lockStat?.isSymbolicLink() || lockStat.uid !== uid) return null;
+	const owner = (await readProfileLock(userDataDir))?.owner;
+	if (!owner || !(await runsAsUid(owner.pid, uid))) return null;
+	const link = await fs.readlink(`/proc/${owner.pid}/exe`).catch(() => null);
+	// An upgrade replaces the file under a running browser; the kernel then marks the path.
+	const executable = link?.replace(/ \(deleted\)$/, "");
+	return executable && isChromiumBrowserExecutable(executable) ? { owner, executable } : null;
 }
 
 /**
@@ -451,11 +519,15 @@ export async function findReusableCdp(
 	// for Chromium-family browsers on Linux.
 	const executablePath = await fs.realpath(exe).catch(() => exe);
 	const wrapperTarget = process.platform === "linux" && isChromium ? await resolveWrapperTarget(executablePath) : null;
-	const candidates = Process.fromPath(wrapperTarget ?? executablePath).filter(
+	const found = Process.fromPath(wrapperTarget ?? executablePath).filter(
 		candidate => candidate.status() === ProcessStatus.Running,
 	);
+	// Only this user's browsers are probed or adopted. Root with CAP_SYS_PTRACE resolves every user's
+	// /proc/<pid>/exe, so the lookup by path also finds browsers that other users run.
+	const uid = process.getuid?.();
+	const candidates = process.platform === "linux" && uid !== undefined ? await ownedBy(found, uid) : found;
 	if (isChromium && normalizedRequestedUserDataDir !== null) {
-		const holder = await findProfileLockOwner(normalizedRequestedUserDataDir);
+		const holder = await findOwnProfileLockOwner(normalizedRequestedUserDataDir);
 		if (holder && !candidates.some(candidate => candidate.pid === holder.owner.pid)) {
 			// Adopt only the requested browser under another path; a different browser
 			// on this profile is not what the caller asked for.
@@ -472,6 +544,7 @@ export async function findReusableCdp(
 	}
 	const candidateArgs: string[][] = [];
 	let hasUnreadableCandidate = false;
+	let portOfAnotherUser: number | null = null;
 	for (const process of candidates) {
 		let args: string[];
 		try {
@@ -494,6 +567,11 @@ export async function findReusableCdp(
 		const port = findCdpPortInArgs(args);
 		if (port === null) continue;
 		if (await probeCdpAt(port, options.signal)) {
+			// A browser whose port was taken when it started runs on without one.
+			if (await answeredByAnotherUser(port)) {
+				portOfAnotherUser = port;
+				continue;
+			}
 			const running = new Set(args.slice(1));
 			const missing = (options.appArgs ?? []).filter(
 				arg =>
@@ -521,6 +599,11 @@ export async function findReusableCdp(
 		});
 	if (!canLaunchIsolatedProfile && candidates.length > 0) {
 		const name = path.basename(exe);
+		if (portOfAnotherUser !== null) {
+			throw new ToolError(
+				`Cannot use the running ${name}: another user's program answers at its CDP port ${portOfAnotherUser}. Close ${name} and relaunch it with a --remote-debugging-port that is free.`,
+			);
+		}
 		throw new ToolError(
 			`Cannot launch ${name} because it is already running without a reusable CDP endpoint. Close ${name}, relaunch it with --remote-debugging-port, or pass its CDP endpoint URL as app.`,
 		);
@@ -962,12 +1045,15 @@ async function pickPageFromList(pages: Page[], options: PickTargetOptions): Prom
 
 /**
  * SIGTERM the process tree, wait briefly, then SIGKILL anything still alive.
- * Single-process variant for our own spawned children.
+ * A child that leads its own process group (as Chromium launched by puppeteer does) is ended with that group,
+ * so a process forked during shutdown cannot outlive its parent outside the tree. An app in omp's own group
+ * is ended by its tree alone.
  */
 export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): Promise<void> {
 	const process = Process.fromPid(pid);
 	if (!process) return;
-	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500 });
+	const group = process.groupId() === pid;
+	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group });
 }
 
 /** SIGKILL the process tree at once, for our own child whose graceful shutdown has nothing worth keeping. */

@@ -434,7 +434,8 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". For upstreams that validate the exact value.
+	 * captured. Default: "" where the provider rejects synthetic placeholders,
+	 * "." where it accepts them. For upstreams that validate the exact value.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -1815,6 +1816,15 @@ export interface CursorModelRoute {
 	maxMode?: boolean;
 }
 
+/** What one model's endpoint said of it in its model list; see `Model.endpointDescription`. */
+export interface EndpointDescription {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: InputModality[];
+	/** The endpoint states the model does not reason. */
+	reasoning?: false;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1994,6 +2004,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The fields the model's own endpoint gave for this row (a gateway's model
+	 * list). `buildModel` applies them over catalog corrections on every
+	 * rebuild: a correction fills what a vendor's list omits, and this endpoint
+	 * said it.
+	 */
+	endpointDescription?: EndpointDescription;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
@@ -2095,6 +2112,14 @@ export interface Model<TApi extends Api = Api> {
 	isRecommended?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Discovery's verdict that the endpoint lists none of the ids this row routes its efforts
+	 * to, so the row offers no reasoning: neither the compat engine nor the model manager
+	 * restores a dial for it. A configured `reasoning: true` or `thinking` patch replaces
+	 * this verdict. It is separate from `compat.trustExplicitThinkingOnly`, which a provider
+	 * or the catalog sets and which such a patch keeps.
+	 */
+	effortsUnlisted?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */

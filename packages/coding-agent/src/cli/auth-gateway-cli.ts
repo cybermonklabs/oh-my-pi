@@ -3,11 +3,19 @@
  *
  * Boots a forward-proxy server that lets less-trusted clients (the macOS
  * usage widget, robomp containers, …) make provider API calls without ever
+<<<<<<< HEAD
  * seeing the access token. The gateway is itself a broker client and
  * resolves credentials through the configured broker (via the same
  * `OMP_AUTH_BROKER_URL` / `auth.broker.url` precedence used elsewhere), plus
  * the logins this host keeps out of the broker in its local `agent.db`
  * (device-bound providers), exactly as the CLI sees them.
+||||||| 571236a1085b
+ * seeing the access token. The gateway is itself a broker client and
+ * resolves credentials through the configured broker (via the same
+ * `OMP_AUTH_BROKER_URL` / `auth.broker.url` precedence used elsewhere).
+=======
+ * seeing the access token. The gateway is itself a broker client.
+>>>>>>> 899836acd5f0
  *
  * Sub-verbs:
  *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>]` — boots the gateway against the configured broker.
@@ -16,7 +24,15 @@
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
  *   - `status` — prints the locally-stored gateway token and bind hint.
  */
+<<<<<<< HEAD
+||||||| 571236a1085b
+import * as fs from "node:fs/promises";
+=======
+import * as fs from "node:fs/promises";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+>>>>>>> 899836acd5f0
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	AuthStorage,
@@ -28,7 +44,24 @@ import {
 	type OAuthRequestIdentity,
 	oauthAccountKey,
 } from "@oh-my-pi/pi-ai";
+<<<<<<< HEAD
 import { AuthBrokerClient, openAuthCredentialStore, type SnapshotResponse } from "@oh-my-pi/pi-ai/auth-broker";
+||||||| 571236a1085b
+import {
+	AuthBrokerClient,
+	loadAuthBrokerAccountPool,
+	RemoteAuthCredentialStore,
+	type SnapshotResponse,
+} from "@oh-my-pi/pi-ai/auth-broker";
+=======
+import {
+	type AuthBrokerClient,
+	createAuthBrokerClient,
+	loadAuthBrokerAccountPool,
+	RemoteAuthCredentialStore,
+	type SnapshotResponse,
+} from "@oh-my-pi/pi-ai/auth-broker";
+>>>>>>> 899836acd5f0
 import {
 	type AuthGatewayClient,
 	DEFAULT_AUTH_GATEWAY_BIND,
@@ -99,8 +132,88 @@ function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
 }
 
+<<<<<<< HEAD
 function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
 	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+||||||| 571236a1085b
+/**
+ * Atomically create the token file, refusing to clobber an existing one.
+ * Returns `true` on success, `false` when the file already existed (so the
+ * caller re-reads it instead of racing another concurrent `ensureToken`).
+ */
+async function createTokenExclusive(token: string): Promise<boolean> {
+	const file = getTokenFilePath();
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	try {
+		// `wx` = O_CREAT | O_EXCL — fails with EEXIST if the file is already there.
+		await fs.writeFile(file, token, { flag: "wx", mode: 0o600 });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw err;
+	}
+	try {
+		await fs.chmod(file, 0o600);
+	} catch {
+		// Best-effort (e.g. Windows).
+	}
+	return true;
+}
+
+async function ensureToken(): Promise<string> {
+	const existing = await readTokenFile(getTokenFilePath());
+	if (existing) return existing;
+	const token = generateToken();
+	if (await createTokenExclusive(token)) return token;
+	// Another concurrent invocation won the create race; read what they wrote.
+	const fromRace = await readTokenFile(getTokenFilePath());
+	if (fromRace) return fromRace;
+	// File existed-then-disappeared between EEXIST and read; last resort, write
+	// our generated token unconditionally so callers don't see an empty string.
+	await writeTokenFile(getTokenFilePath(), token);
+	return token;
+}
+
+function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
+	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+}
+
+=======
+/**
+ * Atomically create the token file, refusing to clobber an existing one.
+ * Returns `true` on success, `false` when the file already existed (so the
+ * caller re-reads it instead of racing another concurrent `ensureToken`).
+ */
+async function createTokenExclusive(token: string): Promise<boolean> {
+	const file = getTokenFilePath();
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	try {
+		// `wx` = O_CREAT | O_EXCL — fails with EEXIST if the file is already there.
+		await fs.writeFile(file, token, { flag: "wx", mode: 0o600 });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw err;
+	}
+	try {
+		await fs.chmod(file, 0o600);
+	} catch {
+		// Best-effort (e.g. Windows).
+	}
+	return true;
+}
+
+async function ensureToken(): Promise<string> {
+	const existing = await readTokenFile(getTokenFilePath());
+	if (existing) return existing;
+	const token = generateToken();
+	if (await createTokenExclusive(token)) return token;
+	// Another concurrent invocation won the create race; read what they wrote.
+	const fromRace = await readTokenFile(getTokenFilePath());
+	if (fromRace) return fromRace;
+	// File existed-then-disappeared between EEXIST and read; last resort, write
+	// our generated token unconditionally so callers don't see an empty string.
+	await writeTokenFile(getTokenFilePath(), token);
+	return token;
+>>>>>>> 899836acd5f0
 }
 
 async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotResponse> {
@@ -121,8 +234,36 @@ async function openGatewayAuthStorage(
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+<<<<<<< HEAD
 	const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig });
 	const storage = new AuthStorage(store, { sourceLabel, accountPolicies, defaultReservePct });
+||||||| 571236a1085b
+	const client = createBrokerClient(brokerConfig);
+	const initialSnapshot = await fetchBrokerSnapshot(client);
+	const store = new RemoteAuthCredentialStore({
+		client,
+		initialSnapshot,
+		accountPool,
+	});
+	const storage = new AuthStorage(store, {
+		sourceLabel: `broker ${brokerConfig.url}`,
+		accountPolicies,
+		defaultReservePct,
+	});
+=======
+	const client = createAuthBrokerClient(brokerConfig);
+	const initialSnapshot = await fetchBrokerSnapshot(client);
+	const store = new RemoteAuthCredentialStore({
+		client,
+		initialSnapshot,
+		accountPool,
+	});
+	const storage = new AuthStorage(store, {
+		sourceLabel: `broker ${brokerConfig.url}`,
+		accountPolicies,
+		defaultReservePct,
+	});
+>>>>>>> 899836acd5f0
 	return { storage, settings };
 }
 
@@ -393,7 +534,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"`omp auth-gateway serve` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). The gateway is itself a broker client.",
+			"`omp auth-gateway serve` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 	if (flags.clients !== undefined && flags.noAuth) {
@@ -581,7 +722,9 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 		if (flags.json) {
 			process.stdout.write(`${JSON.stringify(status)}\n`);
 		} else {
-			process.stdout.write(`${chalk.yellow("No broker configured.")} Set OMP_AUTH_BROKER_URL.\n`);
+			process.stdout.write(
+				`${chalk.yellow("No broker configured.")} Set OMP_AUTH_BROKER_TOKEN_FILE or OMP_AUTH_BROKER_URL.\n`,
+			);
 			process.stdout.write(
 				`token: ${status.tokenPresent ? chalk.green("present") : chalk.red("missing")} at ${status.tokenFile}\n`,
 			);
@@ -591,7 +734,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 
 	try {
-		const snapshot = await fetchBrokerSnapshot(createBrokerClient(brokerConfig));
+		const snapshot = await fetchBrokerSnapshot(createAuthBrokerClient(brokerConfig));
 		const tokenPresent = token !== null;
 		const status = {
 			ready: tokenPresent,
@@ -774,14 +917,22 @@ async function probeOneModel(
 			oauthIdentity,
 			maxTokens: 32,
 			signal: attemptSignal,
+<<<<<<< HEAD
 			oneOff: true,
+||||||| 571236a1085b
+=======
+			// Only `omp auth-gateway check --strict` sends this, and that process
+			// never engages `/pause`, so the hold is always open. It is here so no
+			// completion omp issues outside an agent loop goes out unheld.
+			beforeDispatch: agentPauseGate.dispatchHold(attemptSignal),
+>>>>>>> 899836acd5f0
 		},
 	);
 	const latencyMs = Date.now() - start;
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
 		return {
 			ok: false,
-			reason: response.errorMessage ?? `chat probe ended with stopReason=${response.stopReason}`,
+			reason: errorDisplayText(response) ?? `chat probe ended with stopReason=${response.stopReason}`,
 			modelId: model.id,
 			latencyMs,
 		};
@@ -855,7 +1006,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"`omp auth-gateway check` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). It probes the same credentials the gateway would serve.",
+			"`omp auth-gateway check` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 

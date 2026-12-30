@@ -54,6 +54,7 @@ interface MrCheckoutOutcome {
 	isCrossRepository: boolean;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
+	notes?: string[];
 }
 
 export function mrLocalBranchName(projectFull: string, iid: number): string {
@@ -137,8 +138,18 @@ async function ensureMrRemoteWithRepo(
 }
 
 function formatMrCheckoutResult(outcome: MrCheckoutOutcome): string {
-	const { mr, localBranch, worktreePath, remoteName, remoteUrl, sourceBranch, isCrossRepository, reused, clonedWith } =
-		outcome;
+	const {
+		mr,
+		localBranch,
+		worktreePath,
+		remoteName,
+		remoteUrl,
+		sourceBranch,
+		isCrossRepository,
+		reused,
+		clonedWith,
+		notes,
+	} = outcome;
 	const lines: string[] = [
 		reused ? `# Merge Request !${mr.iid ?? "?"} Worktree` : `# Checked Out Merge Request !${mr.iid ?? "?"}`,
 		"",
@@ -161,6 +172,9 @@ function formatMrCheckoutResult(outcome: MrCheckoutOutcome): string {
 			? "Reused the existing MR worktree."
 			: "Created a dedicated worktree for this MR and configured the local branch to push back to the MR source branch.",
 	);
+	if (notes && notes.length > 0) {
+		lines.push("", "Notes:", ...notes.map(note => `- ${note}`));
+	}
 	return lines.join("\n").trim();
 }
 
@@ -316,7 +330,7 @@ async function checkoutMergeRequest(
 				signal,
 			);
 
-			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
+			const { resolvedWorktreePath, clonedWith, notes } = await ensureCheckoutWorktree(
 				session,
 				repository,
 				localBranch,
@@ -337,6 +351,7 @@ async function checkoutMergeRequest(
 				isCrossRepository,
 				reused: Boolean(existingWorktree),
 				clonedWith,
+				notes,
 			};
 		},
 		signal,

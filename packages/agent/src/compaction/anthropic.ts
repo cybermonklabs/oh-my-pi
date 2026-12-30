@@ -226,6 +226,11 @@ export interface AnthropicNativeCompactionRequest {
 	filesDueBefore?: number;
 	maxTokens: number;
 	reasoning?: Effort;
+	/**
+	 * Thinking is off, as the live turn sends it: no `reasoning` is resolved from the effort earlier controls left in
+	 * force, which an absent `reasoning` alone would take.
+	 */
+	disableReasoning?: boolean;
 }
 
 export interface AnthropicNativeCompactionResponse {
@@ -249,6 +254,8 @@ export interface AnthropicNativeCompactionOptions
 			| "maxInFlightRequests"
 			| "forceReasoningOff"
 			| "omitDemotedReasoning"
+			| "retryRateLimits"
+			| "beforeDispatch"
 		>,
 		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
 
@@ -269,13 +276,15 @@ export async function requestAnthropicNativeCompaction(
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
 	// Pure compaction policy checks must not load the provider; only an actual request needs it.
-	const reasoning = isAnthropicMessagesModel(model)
-		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
-				model,
-				request.context.messages,
-				request.reasoning,
-			)
-		: request.reasoning;
+	const reasoning = request.disableReasoning
+		? undefined
+		: isAnthropicMessagesModel(model)
+			? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
+					model,
+					request.context.messages,
+					request.reasoning,
+				)
+			: request.reasoning;
 	// Claude 5.6 cuts a summary off, or omits it, below 16K output tokens (64K at xhigh and max).
 	// The provider adds the effort's thinking allowance (4K at low, 32K at xhigh and max) to this cap.
 	const minSummaryTokens = reasoning === "xhigh" || reasoning === "max" ? 32_000 : 12_000;
@@ -290,6 +299,7 @@ export async function requestAnthropicNativeCompaction(
 			signal,
 			maxTokens,
 			reasoning,
+			disableReasoning: request.disableReasoning,
 			initiatorOverride: options.initiatorOverride,
 			metadata: options.metadata,
 			fetch: options.fetch,
@@ -300,6 +310,8 @@ export async function requestAnthropicNativeCompaction(
 			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
+			retryRateLimits: options.retryRateLimits,
+			beforeDispatch: options.beforeDispatch,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
 		},
 		{
@@ -316,13 +328,15 @@ export async function requestAnthropicNativeCompaction(
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
 		throw response.errorStatus === undefined
 			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+			: new AIError.ProviderHttpError(message, response.errorStatus, {
+					headers: AIError.errorRetryHeaders(response),
+				});
 	}
 	const payload = response.providerPayload;
 	if (
 		response.stopDetails?.type !== "compaction" ||
 		payload?.type !== "anthropicCompaction" ||
-		!payload.content ||
+		!payload.content?.trim() ||
 		!payload.signature
 	) {
 		throw new Error(

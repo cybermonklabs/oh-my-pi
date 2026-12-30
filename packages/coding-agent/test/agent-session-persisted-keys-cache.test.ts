@@ -37,6 +37,7 @@ it("does not duplicate a message on re-persist attempts", async () => {
 
 it("deduplicates compacted history without rescanning it on new messages", async () => {
 	const { sessionManager, persist } = setup();
+<<<<<<< HEAD
 	const text = "root".repeat(1024);
 	let reads = 0;
 	const root = sessionManager.appendMessage({
@@ -116,6 +117,19 @@ it("reindexes a reload of the same file and leaf", async () => {
 	await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
 	expect(sessionManager.getLeafId()).toBe(leaf);
 	expect(await persist(user("on disk", 1))).toHaveLength(2);
+||||||| 571236a1085b
+	const getBranch = spyOn(sessionManager, "getBranchView");
+	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
+	expect(getBranch).toHaveBeenCalledTimes(1);
+	getBranch.mockRestore();
+	expect(sessionManager.getBranch().filter(e => e.type === "message")).toHaveLength(25);
+=======
+	const getBranch = spyOn(sessionManager, "getBranchFromCut");
+	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
+	expect(getBranch).toHaveBeenCalledTimes(1);
+	getBranch.mockRestore();
+	expect(sessionManager.getBranch().filter(e => e.type === "message")).toHaveLength(25);
+>>>>>>> 899836acd5f0
 });
 
 it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", async () => {
@@ -132,4 +146,29 @@ it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", as
 
 	// A cache not invalidated on rewind would remember msg2 and skip it.
 	expect((await persist(msg2)).map(e => e.message.role)).toEqual(["assistant", "user"]);
+});
+
+// If this regresses, a message persisted before a compaction's cut that reaches persistence again after it is
+// appended a second time, so the transcript and every context rebuilt from it repeat the message.
+it("recognizes a message from before a compaction's cut as persisted", async () => {
+	const { sessionManager, persist } = setup();
+	const early = user("Before the cut", 3000);
+	await persist(early);
+	await persist(user("Kept", 3001));
+	const keptId = sessionManager
+		.getBranch()
+		.filter(entry => entry.type === "message")
+		.at(-1)!.id;
+	sessionManager.appendCompaction("Earlier turns.", undefined, keptId, 100);
+
+	await persist(early);
+	// Stamped like the message before the cut, but another message: it is persisted.
+	await persist({ role: "developer", content: "Same millisecond, another turn", timestamp: 3000 });
+
+	const messages = sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+	expect(messages.map(message => [message.role, message.timestamp])).toEqual([
+		["user", 3000],
+		["user", 3001],
+		["developer", 3000],
+	]);
 });

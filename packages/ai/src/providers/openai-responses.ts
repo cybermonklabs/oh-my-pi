@@ -1,9 +1,17 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { getSupportedEfforts, minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	$flag,
+	cloneJsonTree,
+	isRecord,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	structuredCloneJSON,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { getEnvApiKey } from "../env-api-key";
 import { stripStencilBodySpeed } from "./stencil-speed";
 import type {
@@ -11,16 +19,20 @@ import type {
 	AssistantMessage,
 	CacheRetention,
 	Context,
+	DispatchHold,
 	Model,
 	OpenAICompat,
 	ProviderSessionState,
 	ReasoningSummary,
+	ResponsesPrefixControls,
+	ResponsesReasoningBoundary,
 	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
 	Tool,
 	ToolChoice,
+	SimpleStreamOptions,
 } from "../types";
 import {
 	createOpenAIResponsesHistoryPayload,
@@ -32,10 +44,12 @@ import {
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import { sendsAdditionalTools } from "../utils/tool-carry";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -57,15 +71,8 @@ import {
 	recordResponsesToolControls,
 } from "./responses-tool-controls";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
-import {
-	adaptSchemaForStrict,
-	findStrictToolSchemaViolation,
-	flattenExclusiveRequiredRootUnion,
-	NO_STRICT,
-	normalizeSchemaForMoonshot,
-	sanitizeSchemaForOpenAIResponses,
-	toolWireSchema,
-} from "../utils/schema";
+import { findStrictToolSchemaViolation } from "../utils/schema";
+import { stripSchemaPatterns } from "../utils/schema/wire";
 import {
 	isForcedToolChoice,
 	mapToOpenAIResponsesToolChoice,
@@ -75,15 +82,15 @@ import { wireGrammarDefinition } from "./grammar";
 import {
 	applyEffortFallbackToControlState,
 	type OpenAIEffortControlState,
+	createOpenAIEffortControlState,
 	planStableOpenAIEffort,
-	releaseOpenAIEffortControlSession,
 	resolveOpenAIEffortControlState,
+	sendsConfigurationUpdates,
+	spliceOpenAIEffortTransitions,
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
-	clearOpenAIReasoningEffortFallbackState,
 	createOpenAIReasoningEffortFallbackKey,
-	createOpenAIReasoningEffortFallbackState,
 	getOpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
@@ -113,8 +120,6 @@ import {
 	applyWireModelIdTransform,
 	buildResponsesDeltaInput,
 	buildResponsesInput,
-	clearOpenAIStrictToolsState,
-	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
 	encodeResponsesToolName,
 	getJuiceValue,
@@ -125,6 +130,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
+	isAppendOnlyModel,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
@@ -152,10 +158,12 @@ import {
 	type ProcessResponsesStreamOptions,
 	withStainlessTimeout,
 } from "./openai-shared";
+import { nonFunctionTool, openAIFunctionTools, type OpenAIToolsRequest } from "./openai-tool-strict";
 import { readOpenRouterGenerationError } from "./openrouter-generation";
 import { extractOpenAIWireCacheRoot } from "./openai-wire-prefix";
 import {
-	OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX,
+	getOpenAIResponsesProviderSessionState,
+	peekOpenAIResponsesProviderSessionState,
 	resetOpenAIResponsesChainState,
 	storesResponsesServerSide,
 } from "./openai-responses-state";
@@ -166,9 +174,12 @@ import {
 	createInitialAssistantMessage,
 	stampStreamTiming,
 } from "./assistant-stream";
+import { reportProviderFallback } from "./provider-fallbacks";
+import { isSameModelTurn } from "./transform-messages";
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
+	responsesReasoningBoundary?: SimpleStreamOptions["responsesReasoningBoundary"];
 	/**
 	 * Prefer WebSocket response.create on the standard /responses endpoint.
 	 * Disabled unless this option or model.preferWebsockets is true; either
@@ -298,8 +309,11 @@ interface OpenAIResponsesPolledResult {
  * mismatched id, or a failed/cancelled run ends the poll immediately. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
- * stalled host cannot hold an already-failed turn past it. Returns the
- * terminal object, or undefined on give-up/abort.
+ * stalled host cannot hold an already-failed turn past it. Time a poll spends
+ * parked on the caller's dispatch hold is charged to neither: each request's
+ * timeout is a stop-the-clock guard, and the held time it reports pushes the
+ * deadline back by as much. Returns the terminal object, or undefined on
+ * give-up/abort.
  *
  * @internal Exported for tests.
  */
@@ -312,11 +326,22 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
 	wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<Record<string, unknown> | undefined> {
+	let heldMs = 0;
+	const heldTime = {
+		async trackLocalWork<T>(work: Promise<T>): Promise<T> {
+			const heldAt = Date.now();
+			try {
+				return await work;
+			} finally {
+				heldMs += Date.now() - heldAt;
+			}
+		},
+	};
 	const deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
 	for (let attempt = 0; attempt < OPENAI_RESPONSES_RESUME_MAX_POLLS; attempt++) {
 		if (args.signal?.aborted) return undefined;
 		if (attempt > 0) {
-			if (Date.now() + OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS >= deadline) return undefined;
+			if (Date.now() + OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS >= deadline + heldMs) return undefined;
 			try {
 				await waitForRetry(args.wait, OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS, args.signal);
 			} catch {
@@ -324,17 +349,19 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 			if (args.signal?.aborted) return undefined;
 		}
-		const remainingMs = deadline - Date.now();
+		const remainingMs = deadline + heldMs - Date.now();
 		if (remainingMs <= 0) return undefined;
-		const attemptTimeout = AbortSignal.timeout(
+		const attemptGuard = armPreResponseTimeout(
+			args.signal,
 			Math.min(OPENAI_RESPONSES_RESUME_POLL_ATTEMPT_TIMEOUT_MS, remainingMs),
+			heldTime,
 		);
 		let status: number | undefined;
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
 				headers: args.headers,
-				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
+				signal: attemptGuard.signal,
 			});
 			status = response.status;
 			if (status === 200) {
@@ -345,6 +372,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 		} catch {
 			body = undefined;
+		} finally {
+			attemptGuard.clear();
 		}
 		if (status === 200) {
 			if (body?.id !== args.responseId) return undefined;
@@ -523,65 +552,6 @@ export interface OpenAIResponsesChainState {
 	disabled: boolean;
 }
 
-function createOpenAIResponsesProviderSessionState(
-	model: Model<"openai-responses">,
-): OpenAIResponsesProviderSessionState {
-	const strictToolsState = createOpenAIStrictToolsState();
-	const reasoningEffortFallbackState = createOpenAIReasoningEffortFallbackState();
-	const state: OpenAIResponsesProviderSessionState = {
-		...strictToolsState,
-		...reasoningEffortFallbackState,
-		nativeHistoryReplayWarmed: !model.compat.connectionBoundNativeHistory,
-		closeCount: 0,
-		chains: new Map(),
-		effortControls: new Map(),
-		additionalToolsRejected: new Set(),
-		releaseSession: sessionId => {
-			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
-			if (!normalizedSessionId) return;
-			for (const [key, chain] of state.chains) {
-				if (chain.sessionId === normalizedSessionId) state.chains.delete(key);
-			}
-			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
-			state.transports?.releaseSession(normalizedSessionId);
-		},
-		close: () => {
-			state.nativeHistoryReplayWarmed = false;
-			state.closeCount++;
-			state.chains.clear();
-			state.effortControls.clear();
-			state.transports?.close();
-			state.transports = undefined;
-			clearOpenAIStrictToolsState(state);
-			clearOpenAIReasoningEffortFallbackState(state);
-			state.additionalToolsRejected.clear();
-		},
-	};
-	return state;
-}
-
-export function getOpenAIResponsesProviderSessionState(
-	model: Model<"openai-responses">,
-	providerSessionState: Map<string, ProviderSessionState> | undefined,
-): OpenAIResponsesProviderSessionState | undefined {
-	if (!providerSessionState) return undefined;
-	const existing = peekOpenAIResponsesProviderSessionState(model, providerSessionState);
-	if (existing) return existing;
-	const created = createOpenAIResponsesProviderSessionState(model);
-	providerSessionState.set(`${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`, created);
-	return created;
-}
-
-/** The state a session's Responses requests to `model`'s provider already created, without creating one. */
-function peekOpenAIResponsesProviderSessionState(
-	model: Model<"openai-responses">,
-	providerSessionState: Map<string, ProviderSessionState>,
-): OpenAIResponsesProviderSessionState | undefined {
-	return providerSessionState.get(`${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`) as
-		| OpenAIResponsesProviderSessionState
-		| undefined;
-}
-
 function isOpenAIResponsesStatefulEnabled(
 	options: OpenAIResponsesOptions | undefined,
 	model: Model<"openai-responses">,
@@ -704,7 +674,7 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
 	session_id?: string;
 	stream_options?: { include_obfuscation?: boolean };
 	provider?: OpenAICompat["openRouterRouting"];
-	reasoning?: { effort?: string } | { enabled: false };
+	reasoning?: ResponsesPrefixControls["reasoning"];
 	cache_control?: OpenRouterAnthropicCacheControl;
 	caching?: "auto";
 	cache_anchor_items?: number;
@@ -797,6 +767,10 @@ const streamOpenAIResponsesOnce = (
 		let firstTokenTime: number | undefined;
 
 		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
+		const keptPrefix = keptResponsesPrefix(model, context, options);
+		const { boundary } = keptPrefix;
+		const heldPrefix = keptPrefix.records ? keptPrefix.held : undefined;
+		if (boundary) output.responsesReasoningEpoch = boundary.epoch;
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let chainState: OpenAIResponsesChainState | undefined;
 		let sentPreviousResponseId: string | undefined;
@@ -833,13 +807,20 @@ const streamOpenAIResponsesOnce = (
 				model,
 				options?.providerSessionState,
 			));
+			// A model with no root of its own takes OpenAI's. One whose root is set but blank resolved
+			// to nothing here, after every provider-specific rule: a request on it would be relative, so it
+			// opens no transport. The payload needs no root, so it is still built and offered to
+			// `onPayload` before the request is refused.
+			const rootless = baseUrl !== undefined && !baseUrl.trim();
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
 			// A Stencil speed belongs to one generation, not a Responses WebSocket handshake.
 			// Its own delta tunnel carries this HTTP header separately on every turn.
 			attemptContext.mode ??=
-				model.provider !== "stencil" && resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+				!rootless &&
+				model.provider !== "stencil" &&
+				resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
 					? "websocket"
 					: "sse";
 			const idleTimeoutMs =
@@ -878,8 +859,33 @@ const streamOpenAIResponsesOnce = (
 			}
 			const recordsLiveRoot = routingSessionId !== undefined && options?.cursorRole === "main";
 			let useWebSocket = attemptContext.mode === "websocket";
+			// The WebSocket transport bypasses `options.fetch`, so it passes the
+			// caller's hold itself: before a fresh handshake and before every
+			// `response.create` frame. The wait is ours, not the provider's: `stream`
+			// reports it as local work so no stream watchdog runs through it, and
+			// the first-event deadline below moves back by as much.
+			const dispatchHold = options?.beforeDispatch;
+			let webSocketHeldMs = 0;
+			const webSocketHold: DispatchHold | undefined = dispatchHold
+				? Object.assign(
+						async () => {
+							const heldAt = Date.now();
+							try {
+								await stream.trackLocalWork(Promise.resolve(dispatchHold()));
+							} finally {
+								webSocketHeldMs += Date.now() - heldAt;
+							}
+						},
+						{
+							isClosed: dispatchHold.isClosed ? () => dispatchHold.isClosed!() : undefined,
+							onDispatch: dispatchHold.onDispatch,
+							onWireRequest: dispatchHold.onWireRequest,
+						},
+					)
+				: undefined;
 			const closeCountAtStart = providerSessionState?.closeCount;
-			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
+			// The endpoint as the request reaches it: a trailing slash in the configured URL is no other endpoint.
+			const strictToolsScope = getOpenAIStrictToolsScope(model, resolvedBaseUrl);
 			const promptCacheBreakpointPolicy =
 				resolveCacheRetention(options?.cacheRetention) !== "none" && options?.promptCache?.mode === "explicit"
 					? (options.promptCache.breakpoint ?? "message-boundaries")
@@ -891,10 +897,15 @@ const streamOpenAIResponsesOnce = (
 				providerSessionState
 			) {
 				chainState = getOpenAIResponsesChainState(providerSessionState, model, baseUrl, routingSessionId);
-				if (chainState.canAppend && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy) {
+				if (
+					boundary?.fresh ||
+					(chainState.canAppend && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy)
+				) {
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
+			// Set when a request that records its prefix opens. Its first event that does not reject it records what it sent.
+			let acceptPrefix: (() => void) | undefined;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let pendingReasoningEffortFallback:
@@ -908,6 +919,7 @@ const streamOpenAIResponsesOnce = (
 					resolvedBaseUrl,
 					typeof requestParams.model === "string" ? requestParams.model : model.id,
 				);
+				if (heldPrefix) return fallbackKey;
 				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
 					? requestReasoningEffortFallbacks.get(fallbackKey)
 					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
@@ -928,12 +940,83 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
-				const replacementPayload = await options?.onPayload?.(requestParams, model);
+			const applyPayloadReplacement = async (
+				requestParams: OpenAIResponsesSamplingParams,
+				builtSystemPrompt: string[] | undefined,
+				previousResponseId: string | undefined,
+			) => {
+				const startsFreshChain = boundary?.fresh === true;
+				const protectsHistory = boundary !== undefined;
+				const protectsFullReplay = startsFreshChain || (protectsHistory && previousResponseId == null);
+				// A later request may carry same-epoch reasoning selected by buildParams, but not hook edits to it.
+				const onPayload = options?.onPayload;
+				let builtReasoning: unknown[] | undefined;
+				if (protectsHistory && !startsFreshChain && onPayload && Array.isArray(requestParams.input)) {
+					for (const item of requestParams.input) {
+						if (item.type === "reasoning") (builtReasoning ??= []).push(cloneJsonTree(item));
+					}
+				}
+				// The kept fields are the reply's own record: a hook must not write into it.
+				const hookPayload =
+					heldPrefix && onPayload
+						? {
+								...requestParams,
+								reasoning: structuredClone(requestParams.reasoning),
+								text: structuredClone(requestParams.text),
+							}
+						: requestParams;
+				const replacementPayload = await onPayload?.call(options, hookPayload, model);
 				const payload =
-					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : hookPayload;
+				if (protectsFullReplay && payload.previous_response_id != null) {
+					throw new Error("A replacement Responses system prompt cannot reuse a previous response ID");
+				}
+				if (protectsHistory && !protectsFullReplay && payload.previous_response_id !== previousResponseId) {
+					throw new Error("A re-anchored Responses delta must keep its previous response ID");
+				}
 				applyReasoningEffortFallbackForRequest(payload);
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
+				if (heldPrefix) applyResponsesPrefixFields(payload, heldPrefix);
+				if (protectsHistory) {
+					const expected = builtSystemPrompt ?? [];
+					const input = payload.input;
+					let nextReasoning = 0;
+					if (
+						payload.conversation != null ||
+						// Refuse policy edits on a full replay rather than undo a redaction.
+						(protectsFullReplay &&
+							(payload.instructions != null ||
+								!Array.isArray(input) ||
+								expected.some((block, i) => developerItemText(input[i]) !== block) ||
+								developerItemText(input[expected.length]) !== undefined)) ||
+						(Array.isArray(input) &&
+							input.some((item: unknown) => {
+								if (!isRecord(item)) return false;
+								if (item.type === "reasoning") {
+									if (startsFreshChain) return true;
+									if (!onPayload) return false;
+									while (builtReasoning && nextReasoning < builtReasoning.length) {
+										if (Bun.deepEquals(item, builtReasoning[nextReasoning++])) return false;
+									}
+									return true;
+								}
+								return (
+									item.type === "compaction" ||
+									item.type === "compaction_summary" ||
+									item.type === "item_reference" ||
+									(item.type == null && typeof item.id === "string")
+								);
+							}))
+					) {
+						throw new Error(
+							protectsFullReplay
+								? "A replacement Responses request must contain its new leading policy and no prior opaque state"
+								: "A re-anchored Responses delta must contain no prior opaque state",
+						);
+					}
+				} else if (heldPrefix && builtSystemPrompt && requestParams.previous_response_id == null) {
+					restoreSystemPrompt(payload, heldPrefix.leading ?? builtSystemPrompt);
+				}
 				capturePendingLiveRoot(payload);
 				return payload;
 			};
@@ -966,16 +1049,33 @@ const streamOpenAIResponsesOnce = (
 						? buildOpenAIResponsesChainedParams(params, trailingScaffoldingItems, chainState)
 						: { params };
 				sentPreviousResponseId = chained.previousResponseId;
-				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
+				return {
+					builtParams,
+					chained: {
+						...chained,
+						params: await applyPayloadReplacement(
+							chained.params,
+							builtParams.systemPrompt,
+							chained.previousResponseId,
+						),
+					},
+				};
 			};
 			let { builtParams, chained } = await prepareRequest();
+			if (rootless) throw new AIError.ConfigurationError("OpenAI request setup did not resolve a base URL");
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+			let activePrefix = builtParams.prefixControls;
+			let activeSystemPrompt = builtParams.systemPrompt;
 			if (webSocketLease) {
 				const connection = webSocketLease.session.connection;
 				const freshHandshake = !connection.isOpen();
 				try {
-					await connection.connect(requestSignal);
+					// A fresh handshake is traffic of its own: the socket is constructed
+					// in the same synchronous step as the hold's last check.
+					await dispatchWhenOpen(freshHandshake ? webSocketHold : undefined, requestSignal, () =>
+						connection.connect(requestSignal),
+					);
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
 							{
@@ -1018,6 +1118,8 @@ const streamOpenAIResponsesOnce = (
 					({ builtParams, chained } = await prepareRequest());
 					activeParams = builtParams.params;
 					activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+					activePrefix = builtParams.prefixControls;
+					activeSystemPrompt = builtParams.systemPrompt;
 				}
 			}
 			const activeRawRequestDump: RawHttpRequestDump = {
@@ -1032,6 +1134,10 @@ const streamOpenAIResponsesOnce = (
 			// The input the latest frame actually sent: a chained WebSocket frame sends only its
 			// delta, so validation errors name positions within it.
 			let sentInput: OpenAIResponsesSamplingParams["input"];
+			// One first-event budget runs from the wire to the first event: each
+			// request's guard spends the part before headers, and the event
+			// iterator below waits on what that guard left, not on a fresh budget.
+			let firstEventBudgetLeftMs = firstEventTimeoutMs;
 			const openResponsesStream = async (
 				requestParams: OpenAIResponsesSamplingParams,
 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
@@ -1043,13 +1149,21 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let requestTimeout: NodeJS.Timeout | undefined;
-				if (!useWebSocket && requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
-					);
-				}
+				// A guard rather than a plain timer: it rides on the request signal,
+				// so the transport stops its clock while the request is prepared and
+				// parked on a dispatch hold, and `stream` (which a stream watchdog
+				// may observe) reports that time as ours rather than the provider's.
+				// A WebSocket request has no HTTP attempt to guard: its whole budget
+				// runs from the frame's send to the first event (`timeResponsesStream`).
+				const requestGuard = armPreResponseTimeout(
+					requestSignal,
+					useWebSocket ? undefined : requestTimeoutMs,
+					stream,
+				);
+				const guardedRequestSignal = requestGuard.signal ?? requestSignal;
+				requestGuard.onAbort(() => {
+					if (!requestSignal.aborted) abortTracker.abortLocally(firstEventTimeoutAbortError);
+				});
 				try {
 					if (useWebSocket) {
 						if (requestParams.previous_response_id != null) {
@@ -1060,10 +1174,20 @@ const streamOpenAIResponsesOnce = (
 						if ("background" in requestParams && requestParams.background === true) {
 							throw new Error("OpenAI responses WebSocket requests do not support background: true");
 						}
+						// Each WebSocket send (the first, a transient-stream retry, a fallback) reads the model-call
+						// guards here, before the session is touched, and the connection reads them again in the same
+						// step as each frame, the session's stale-anchor resend included. The HTTP path reads them in
+						// `postOpenAIStream`.
+						assertModelCallAllowed(model);
 						const lease = webSocketLease!;
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
-							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
+							hold: webSocketHold,
+							model,
+							chain:
+								!boundary?.fresh &&
+								isOpenAIResponsesWebSocketChainEnabled(options, model) &&
+								!lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,
 							onChainResult: accepted => lease.recordChainResult(accepted),
@@ -1075,10 +1199,12 @@ const streamOpenAIResponsesOnce = (
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
+						model,
 						headers: headersWithTimeout,
 						body: requestParams,
-						signal: requestSignal,
+						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						retryRateLimits: options?.retryRateLimits,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
@@ -1092,27 +1218,31 @@ const streamOpenAIResponsesOnce = (
 							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
 							lastSubmittedRequestWasFullReplay !== true,
 						// Transient 408/429/5xx get Retry-After-aware transport
-						// retries; the first-event watchdog aborts `requestSignal`,
-						// so retries cannot extend the caller's deadline.
+						// retries; the guard above covers every attempt and backoff
+						// sleep with one budget, so retries cannot extend the deadline.
 						onSseEvent: rawSseObserver,
 					});
-					// Disarm the first-event watchdog as soon as headers arrive — a slow
-					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					// Disarm the guard as soon as headers arrive, so it can never
+					// abort the connected body, and a slow onResponse callback is not
+					// charged to the provider.
+					requestGuard.clear();
+					firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					clearTimeout(requestTimeout);
+					requestGuard.clear();
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
 			const timeResponsesStream = (
 				events: AsyncIterable<ResponseStreamEvent>,
 			): AsyncGenerator<ResponseStreamEvent> => {
-				let firstItemTimeoutMs = firstEventTimeoutMs;
+				// Over SSE the guard spent the part before headers: the first event
+				// gets only what it left (see `armPreResponseTimeout`).
+				let firstItemTimeoutMs = useWebSocket ? firstEventTimeoutMs : firstEventBudgetLeftMs;
 				if (useWebSocket && requestTimeoutMs !== undefined) {
 					webSocketFirstEventDeadline ??= Date.now() + requestTimeoutMs;
-					firstItemTimeoutMs = webSocketFirstEventDeadline - Date.now();
+					firstItemTimeoutMs = webSocketFirstEventDeadline + webSocketHeldMs - Date.now();
 					if (firstItemTimeoutMs <= 0) throw abortTracker.abortLocally(firstEventTimeoutAbortError);
 				}
 				return iterateWithIdleTimeout(events, {
@@ -1131,6 +1261,8 @@ const streamOpenAIResponsesOnce = (
 							: requestAbortController.abort(),
 					abortSignal: options?.signal,
 					isProgressItem: useWebSocket ? isResponsesWebSocketProgressEvent : isOpenAIResponsesProgressEvent,
+					// A frame parked on the dispatch hold is our wait, not a provider stall.
+					localWork: useWebSocket ? stream : undefined,
 				});
 			};
 			let strictRetryAvailable = true;
@@ -1157,6 +1289,8 @@ const streamOpenAIResponsesOnce = (
 				activeRawRequestDump.body = chained.params;
 				activeParams = retry.builtParams.params;
 				activeTrailingScaffoldingItems = retry.builtParams.trailingScaffoldingItems;
+				activePrefix = retry.builtParams.prefixControls;
+				activeSystemPrompt = retry.builtParams.systemPrompt;
 				activeStrictToolsApplied = retry.builtParams.strictToolsApplied;
 				logger.debug("OpenAI responses replayed encrypted reasoning refused; retrying without it", {
 					provider: model.provider,
@@ -1174,6 +1308,24 @@ const streamOpenAIResponsesOnce = (
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
 							}
+							// A 200 is no acceptance: an SSE stream can still reject the request in its first event.
+							const sentPrefix = activePrefix;
+							const sentSystemPrompt = activeSystemPrompt;
+							const sentParams = chained.params;
+							const effortFallback = pendingReasoningEffortFallback;
+							delete output.responsesPrefixControls;
+							acceptPrefix = sentPrefix
+								? () => {
+										const accepted = acceptedResponsesPrefix(
+											sentPrefix,
+											heldPrefix,
+											sentParams,
+											sentSystemPrompt,
+											effortFallback,
+										);
+										if (accepted) output.responsesPrefixControls = accepted;
+									}
+								: undefined;
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
 								// per-request: persisting them under the model key would
@@ -1209,7 +1361,7 @@ const streamOpenAIResponsesOnce = (
 						} catch (error) {
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
-								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
+								!heldPrefix && activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
 									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 											explicitDisable:
 												options?.forceReasoningOff === true || options?.disableReasoning === true,
@@ -1255,6 +1407,8 @@ const streamOpenAIResponsesOnce = (
 								activeRawRequestDump.body = chained.params;
 								activeParams = fallback.builtParams.params;
 								activeTrailingScaffoldingItems = fallback.builtParams.trailingScaffoldingItems;
+								activePrefix = fallback.builtParams.prefixControls;
+								activeSystemPrompt = fallback.builtParams.systemPrompt;
 								activeStrictToolsApplied = fallback.builtParams.strictToolsApplied;
 								continue;
 							}
@@ -1264,23 +1418,33 @@ const streamOpenAIResponsesOnce = (
 							const canRetryWithoutStrictTools =
 								strictRetryAvailable &&
 								!requestSignal.aborted &&
-								(compiledGrammarTooLarge ||
+								(!heldPrefix ||
+									capturedErrorResponse?.status === 400 ||
+									(error instanceof OpenAIResponsesRequestRejection &&
+										(error.status === undefined || error.status === 400))) &&
+								((!heldPrefix && compiledGrammarTooLarge) ||
 									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
-										strictToolsApplied: activeStrictToolsApplied,
-										tools: context.tools,
+										strictToolsApplied: heldPrefix
+											? hasRejectedKeptStrictTool(error, chained.params.tools)
+											: activeStrictToolsApplied,
+										tools: heldPrefix ? chained.params.tools : context.tools,
 									}));
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
 								forceDisableStrictTools = true;
 								if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
 									reportProviderLatch(options, model, "strict-tools");
+									reportProviderFallback(options?.providerSessionState);
 								}
 								const fallback = await prepareRequest(true);
 								chained = fallback.chained;
-								activeRawRequestDump.body = chained.params;
 								activeParams = fallback.builtParams.params;
 								activeTrailingScaffoldingItems = fallback.builtParams.trailingScaffoldingItems;
+								activePrefix = fallback.builtParams.prefixControls;
+								activeSystemPrompt = fallback.builtParams.systemPrompt;
+								activeStrictToolsApplied = fallback.builtParams.strictToolsApplied;
+								activeRawRequestDump.body = chained.params;
 								continue;
 							}
 							if (!chainState || !sentPreviousResponseId || requestSignal.aborted) {
@@ -1328,11 +1492,13 @@ const streamOpenAIResponsesOnce = (
 							// retry must be chainable next turn, and the consecutive stale-failure
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
-							const retryParams = await applyPayloadReplacement(currentParams);
+							const retryParams = await applyPayloadReplacement(currentParams, currentBuilt.systemPrompt, undefined);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
 							activeTrailingScaffoldingItems = currentBuilt.trailingScaffoldingItems;
+							activePrefix = currentBuilt.prefixControls;
+							activeSystemPrompt = currentBuilt.systemPrompt;
 							activeStrictToolsApplied = currentBuilt.strictToolsApplied;
 						}
 					}
@@ -1363,6 +1529,11 @@ const streamOpenAIResponsesOnce = (
 				const timedOpenaiStream = useWebSocket ? openaiStream : timeResponsesStream(openaiStream);
 				const observedOpenaiStream = (async function* (): AsyncGenerator<ResponseStreamEvent> {
 					for await (const event of timedOpenaiStream) {
+						if (acceptPrefix && event.type !== "error" && event.type !== "response.failed") {
+							const accept = acceptPrefix;
+							acceptPrefix = undefined;
+							accept();
+						}
 						if (isOpenAIResponsesReplayUnsafeEvent(event)) {
 							sawReplayUnsafeOutput = true;
 							if (!forwardAttemptLive) {
@@ -1573,6 +1744,7 @@ const streamOpenAIResponsesOnce = (
 						(replaySafe &&
 							options?.maxHttpAttempts === undefined &&
 							transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+							!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
 							isRetryableOpenAIResponsesStreamFailure(streamFailure));
 					if (!canRetry) {
 						forwardAttemptEvents();
@@ -1593,7 +1765,7 @@ const streamOpenAIResponsesOnce = (
 					output.responseId = undefined;
 					output.serviceTier = undefined;
 					output.upstreamProvider = undefined;
-					output.errorMessage = undefined;
+					AIError.clearErrorText(output);
 					output.errorStatus = undefined;
 					output.errorId = undefined;
 					output.stopDetails = undefined;
@@ -1734,7 +1906,7 @@ const streamOpenAIResponsesOnce = (
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
+			if (rawMetadata) AIError.editErrorText(output, text => `${text}\n${rawMetadata}`);
 		} finally {
 			webSocketLease?.release();
 		}
@@ -1910,8 +2082,15 @@ export function buildParams(
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
 	responsesToolControls: ResponsesToolControls | undefined;
+	/** What an append-only main request keeps from here on, as built; see {@link acceptedResponsesPrefix}. */
+	prefixControls: ResponsesPrefixControls | undefined;
+	/** An append-only request's leading developer items as built, before any payload hook. */
+	systemPrompt: string[] | undefined;
 } {
-	const sourceContext = context;
+	const appendOnly = isAppendOnlyModel(model);
+	const keptPrefix = keptResponsesPrefix(model, context, options);
+	const { boundary, held } = keptPrefix;
+	const sourceContext = withoutReplacedToolControls(context, boundary);
 	// The session latch holds for every rebuild (stale-anchor recovery, compaction), not only the
 	// request that tripped it.
 	const additionalToolsLatched =
@@ -1930,7 +2109,8 @@ export function buildParams(
 	);
 	context = toolPlan.context;
 	const disableStrictTools =
-		disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
+		disableStrictToolsOverride ||
+		(held ? held.strict === false : isStrictToolsDisabledForScope(providerSessionState, strictToolsScope));
 	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 	// Function tools the request's `additional_tools` items declare, and whether any is strict.
 	const additionalFunctionTools: Tool[] = [];
@@ -1955,14 +2135,17 @@ export function buildParams(
 	const canReconstructReasoningReplay =
 		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
 	const toolNaming = responsesToolNaming(model);
+	const leadsWithDeveloperItems = policy.messages.systemRole === "developer" || model.compat.uncachedInstructions;
 	const messages = buildResponsesInput({
 		model,
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+		developerPromptChanges: appendOnly,
 		nativeHistory: {
 			replay: shouldReplayNativeHistory,
 			filterReasoning: policy.reasoning.filterReasoningHistory,
+			reasoningBoundary: boundary,
 		},
 		includeThinkingSignatures: shouldReplayNativeHistory && !policy.reasoning.filterReasoningHistory,
 		requiresReasoningReplayForAllTurns:
@@ -1978,7 +2161,9 @@ export function buildParams(
 		dropEncryptedReasoning,
 		additionalToolsItem: tools => {
 			const emitted: Tool[] = [];
-			const converted = convertTools(tools, strictMode, model, undefined, emitted);
+			const converted = appendOnly
+				? convertResponsesAdditionalTools(tools, model, emitted)
+				: convertTools(tools, strictMode, model, undefined, emitted);
 			emitted.forEach((tool, index) => {
 				if (converted[index]?.type === "function") additionalFunctionTools.push(tool);
 			});
@@ -1992,7 +2177,9 @@ export function buildParams(
 	// a carried `video_read` must still reach the model then.
 	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
 		for (const carrier of videoReadCarriers) {
-			carrier.item.tools = convertTools(carrier.tools, strictMode, model, undefined, undefined, true);
+			carrier.item.tools = appendOnly
+				? convertResponsesAdditionalTools(carrier.tools, model, undefined, true)
+				: convertTools(carrier.tools, strictMode, model, undefined, undefined, true);
 		}
 	}
 
@@ -2001,9 +2188,11 @@ export function buildParams(
 	// Top-level `instructions` cannot carry a breakpoint: only leading developer items get a cache head.
 	let cacheHeadItem = -1;
 	if (systemPrompts.length > 0) {
-		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
+		if (leadsWithDeveloperItems) {
 			// Use leading developer items for reasoning models that require them
 			// and for hosts where top-level instructions would miss the cache.
+			// Prepend after building the transcript. A native history snapshot can
+			// replace previously built items, but must not replace these instructions.
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
 			);
@@ -2131,17 +2320,17 @@ export function buildParams(
 	});
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
 		reasoningSummary: resolveReasoningSummaryOption(model, options),
-		forceReasoningOff: options?.forceReasoningOff,
+		forceReasoningOff: options?.forceReasoningOff && !keptPrefix.main,
 		mapEffort: effort => mapResponsesEffort(model, effort as NonNullable<OpenAIResponsesOptions["reasoning"]>),
 	});
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
-	// independent wire fields.
-	if (model.reasoningMode && !options?.forceReasoningOff) {
+	// independent wire fields. A row that does not reason (its endpoint says so)
+	// sends no mode.
+	if (model.reasoningMode && model.reasoning && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2150,10 +2339,60 @@ export function buildParams(
 	}
 
 	applyOpenAIExtraBody(params, options?.extraBody);
+	let prefixControls: ResponsesPrefixControls | undefined;
+	if (keptPrefix.main) {
+		const requested = params.reasoning && "effort" in params.reasoning ? params.reasoning.effort : undefined;
+		let effort: string | undefined = requested ?? undefined;
+		if (options?.disableReasoning || options?.forceReasoningOff || requested === "none") {
+			const lowest = getSupportedEfforts(model)[0];
+			effort = lowest === undefined ? undefined : mapResponsesEffort(model, lowest);
+			params.reasoning = effort !== undefined && isResponsesStableEffort(effort) ? { effort } : undefined;
+		}
+		const state = held?.effort
+			? structuredClone(held.effort)
+			: createOpenAIEffortControlState<string>(getOpenAIResponsesRoutingSessionId(options) ?? "");
+		if (!keptPrefix.records) {
+			// It keeps the earlier items in place and sends its own effort in `reasoning`, so the next
+			// request that keeps the prefix places the change after this request's input.
+			if (sendsConfigurationUpdates(model)) spliceOpenAIEffortTransitions(state, messages);
+		} else {
+			const nextEffort = effort ?? state.currentEffort;
+			if (sendsConfigurationUpdates(model) && typeof nextEffort === "string" && nextEffort !== "none") {
+				planStableOpenAIEffort(state, messages, nextEffort, minimizedResponsesEffort(model, options), true);
+			}
+			if (held) applyResponsesPrefixFields(params, held);
+			prefixControls = {
+				messageIndex: sourceContext.messages.length,
+				reasoning: params.reasoning,
+				textFormat: params.text?.format,
+				effort: state,
+				...(disableStrictTools && { strict: false as const }),
+			};
+		}
+	} else if (held?.effort && sendsConfigurationUpdates(model)) {
+		// A side request reads the main request's cached prefix: it replays that effort and its changes, and
+		// its own change follows them.
+		const state = structuredClone(held.effort);
+		const effort = params.reasoning && "effort" in params.reasoning ? params.reasoning.effort : undefined;
+		if (params.reasoning && typeof effort === "string" && isResponsesStableEffort(effort)) {
+			const base = planStableOpenAIEffort<ResponseInput[number], string>(
+				state,
+				messages,
+				effort,
+				minimizedResponsesEffort(model, options),
+				true,
+			);
+			if (isResponsesStableEffort(base)) params.reasoning = { ...params.reasoning, effort: base };
+		} else {
+			spliceOpenAIEffortTransitions(state, messages);
+		}
+	} else {
+		applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	}
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;
-	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
+	if (!keptPrefix.main && options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
 		const effort = options.reasoning ?? "medium";
 		const juice = getJuiceValue(effort);
 		messages.push({
@@ -2169,7 +2408,201 @@ export function buildParams(
 		strictToolsApplied,
 		toolNamesByWire: wireToolNames,
 		responsesToolControls: toolPlan.record,
+		prefixControls,
+		// The leading developer items `messages` starts with: see the `systemPrompts` branch above.
+		systemPrompt: appendOnly && leadsWithDeveloperItems ? systemPrompts : undefined,
 	};
+}
+
+/** How a request to `model` treats the append-only prefix of its conversation. */
+interface KeptResponsesPrefix {
+	/** Set while the model may read only the reasoning of the chain since a prompt replacement. */
+	boundary: ResponsesReasoningBoundary | undefined;
+	/** The newest record of the conversation this request continues. */
+	held: ResponsesPrefixControls | undefined;
+	/** A main request: it carries effort changes in its input and never turns reasoning off. */
+	main: boolean;
+	/**
+	 * The reply records what this request sent. Not for one that forces a named function on a host that takes no
+	 * named choice: that narrows its catalogue to the function.
+	 */
+	records: boolean;
+}
+
+function keptResponsesPrefix(
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions | undefined,
+): KeptResponsesPrefix {
+	if (!isAppendOnlyModel(model)) return { boundary: undefined, held: undefined, main: false, records: false };
+	const boundary = options?.responsesReasoningBoundary;
+	const main = options?.cursorRole === "main";
+	let records = main;
+	if (main && !model.compat.supportsNamedToolChoice) {
+		const choice = mapOpenAIResponsesToolChoiceForTools(options?.toolChoice, context.tools ?? [], model);
+		if (typeof choice === "object" && choice.type === "function") records = false;
+	}
+	for (let index = context.messages.length - 1; index >= 0; index--) {
+		const message = context.messages[index]!;
+		if (message.role !== "assistant" || message.responsesPrefixControls?.messageIndex !== index) continue;
+		if (!isSameModelTurn(message, model)) continue;
+		if (boundary && message.responsesReasoningEpoch !== boundary.epoch) continue;
+		return { boundary, held: message.responsesPrefixControls, main, records };
+	}
+	return { boundary, held: undefined, main, records };
+}
+
+/** `context` without the tool declarations replies of another chain than `boundary`'s recorded. */
+function withoutReplacedToolControls(context: Context, boundary: ResponsesReasoningBoundary | undefined): Context {
+	if (!boundary) return context;
+	return {
+		...context,
+		messages: context.messages.map(message =>
+			message.role === "assistant" &&
+			message.responsesToolControls &&
+			message.responsesReasoningEpoch !== boundary.epoch
+				? { ...message, responsesToolControls: undefined }
+				: message,
+		),
+	};
+}
+
+function applyResponsesPrefixFields(params: OpenAIResponsesSamplingParams, prefix: ResponsesPrefixControls): void {
+	params.reasoning = prefix.reasoning;
+	if (params.text?.format !== prefix.textFormat) {
+		params.text = { ...params.text, format: prefix.textFormat };
+	}
+}
+
+/** The text of a developer item, in the short form {@link buildParams} sends or the explicit `message` form. */
+function developerItemText(item: unknown): string | undefined {
+	if (!isRecord(item) || item.role !== "developer" || (item.type !== undefined && item.type !== "message")) {
+		return undefined;
+	}
+	if (typeof item.content === "string") return item.content;
+	const [part, ...rest] = Array.isArray(item.content) ? item.content : [];
+	return rest.length === 0 && isRecord(part) && part.type === "input_text" && typeof part.text === "string"
+		? part.text
+		: undefined;
+}
+
+/**
+ * Where a full request's kept system prompt is, given the developer text of each input item: the run of developer
+ * items that holds a kept block (found by its text in either form), with any edited blocks before it; with no kept
+ * block left, the developer items at the front; with none there either, nowhere.
+ */
+function keptSystemPromptRun(
+	texts: readonly (string | undefined)[],
+	systemPrompt: readonly string[],
+): { start: number; end: number } | undefined {
+	const found = texts.findIndex(text => text !== undefined && systemPrompt.includes(text));
+	let start = found >= 0 ? found : texts[0] !== undefined ? 0 : -1;
+	if (start < 0) return undefined;
+	while (start > 0 && texts[start - 1] !== undefined) start--;
+	let end = start;
+	while (end < texts.length && texts[end] !== undefined) end++;
+	return { start, end };
+}
+
+/**
+ * Send the kept system prompt as a full request's leading developer items, whatever the hook left: its run
+ * ({@link keptSystemPromptRun}) is replaced in place, and the kept items go first only when there is none.
+ */
+function restoreSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
+	const input = Array.isArray(params.input) ? params.input : [];
+	const run = keptSystemPromptRun(input.map(developerItemText), systemPrompt);
+	const kept = systemPrompt.map(content => ({ role: "developer" as const, content }));
+	if (!run) {
+		params.input = [...kept, ...input];
+		return;
+	}
+	const { start, end } = run;
+	const unchanged =
+		end - start === systemPrompt.length &&
+		systemPrompt.every((block, index) => {
+			const item = input[start + index];
+			return isRecord(item) && item.type === undefined && item.content === block;
+		});
+	if (!unchanged) params.input = [...input.slice(0, start), ...kept, ...input.slice(end)];
+}
+
+function hasRejectedKeptStrictTool(error: unknown, tools: OpenAITool[] | undefined): boolean {
+	if (!tools?.length) return false;
+	const message =
+		error instanceof OpenAIHttpError
+			? OpenAIHttpError.parseEnvelope(error.captured.bodyJson, error.captured.bodyText).detail
+			: error instanceof OpenAIResponsesRequestRejection
+				? error.message
+				: undefined;
+	const name = message?.match(
+		/\b(?:invalid schema for function|invalid tool parameters schema for(?: function)?)\s+(['"`])([^'"`\r\n]+)\1/i,
+	)?.[2];
+	return (
+		name !== undefined && tools.some(tool => tool.type === "function" && tool.strict === true && tool.name === name)
+	);
+}
+
+/**
+ * What an accepted main request keeps, as `sent` after any payload hook. Its leading developer items are the ones of
+ * its kept run ({@link keptSystemPromptRun}); where a hook removed a built block or put the built blocks out of their
+ * order it keeps nothing. A delta request sends no leading items, so those `held` already names stay.
+ */
+function acceptedResponsesPrefix(
+	prefix: ResponsesPrefixControls,
+	held: ResponsesPrefixControls | undefined,
+	sent: OpenAIResponsesSamplingParams,
+	built: readonly string[] | undefined,
+	effortFallback: { fallback: OpenAIReasoningEffortFallback; rejectedEffort: string | undefined } | undefined,
+): ResponsesPrefixControls | undefined {
+	let leading = held?.leading;
+	if (built && sent.previous_response_id == null) {
+		const texts = Array.isArray(sent.input) ? sent.input.map(developerItemText) : [];
+		const run = keptSystemPromptRun(texts, built);
+		const sentLeading = run ? texts.slice(run.start, run.end).filter(text => text !== undefined) : [];
+		if (sentLeading.length < built.length) return undefined;
+		// An item the hook put before or between the blocks shifts them; only blocks out of their order count as moved.
+		let last = -1;
+		for (const block of built) {
+			const at = sentLeading.indexOf(block, last + 1);
+			if (at >= 0) last = at;
+			else if (sentLeading.includes(block)) return undefined;
+		}
+		leading = Bun.deepEquals(sentLeading, built) ? undefined : sentLeading;
+	}
+	const reasoning = structuredClone(sent.reasoning);
+	const effort = prefix.effort;
+	if (!held && effort) {
+		if (effortFallback) {
+			const { fallback, rejectedEffort } = effortFallback;
+			applyEffortFallbackToControlState(
+				effort,
+				rejectedEffort,
+				typeof fallback === "string" && isResponsesStableEffort(fallback) ? fallback : null,
+			);
+		}
+		const wireEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
+		if (typeof wireEffort === "string") effort.baseEffort = effort.currentEffort = wireEffort;
+	}
+	return { ...prefix, reasoning, textFormat: structuredClone(sent.text?.format), ...(leading && { leading }) };
+}
+
+/**
+ * Convert the tools of an `additional_tools` item for a prefix-bound model, for main requests and remote compaction
+ * alike.
+ */
+export function convertResponsesAdditionalTools(
+	tools: Tool[],
+	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
+	emittedTools?: Tool[],
+	includeVideoRead?: boolean,
+): OpenAITool[] {
+	return convertTools(tools, false, model, undefined, emittedTools, includeVideoRead).map(tool => {
+		if (tool.type !== "function") return tool;
+		// The gateway only sanitizes schemas in the top-level tools field.
+		const { strict: _strict, ...declaration } = tool;
+		if (declaration.parameters) declaration.parameters = stripSchemaPatterns(declaration.parameters);
+		return declaration as OpenAITool;
+	});
 }
 
 /**
@@ -2186,7 +2619,7 @@ function applyResponsesStableEffort(
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 ): void {
-	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+	if (!sendsConfigurationUpdates(model) || !providerSessionState) return;
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
@@ -2256,7 +2689,11 @@ function responsesToolNaming(
 	return { prefix, maxLength: typeof maxLength === "number" ? maxLength : undefined };
 }
 
-/** @internal Exported for tests. */
+/**
+ * The `tool_choice` a Responses request to `model` sends for `choice` with `tools` offered, as the provider maps it:
+ * undefined where the host takes no `tool_choice` or the chosen tool is not offered, and `auto` for a forced choice the
+ * host takes none of.
+ */
 export function mapOpenAIResponsesToolChoiceForTools(
 	choice: ToolChoice | undefined,
 	tools: Tool[],
@@ -2297,7 +2734,10 @@ export function mapOpenAIResponsesToolChoiceForTools(
 		: { ...mapped, name: encodeResponsesToolName(mapped.name, naming) };
 }
 
-/** @internal Exported for tests. */
+/**
+ * @internal Exported for tests. `strictMode: false` sends no tool as strict (the request's strict-tools fallback);
+ * otherwise each function tool's flag and schema are {@link openAIFunctionTools}'s for the Responses API.
+ */
 export function convertTools(
 	tools: Tool[],
 	strictMode: boolean,
@@ -2310,12 +2750,22 @@ export function convertTools(
 	emittedTools?: Tool[],
 	includeVideoRead = false,
 ): OpenAITool[] {
-	const allowFreeform = supportsFreeformApplyPatch(model);
 	const rejectRootObjectUnion = model.compat.rejectRootObjectUnion;
 	const toolNaming = responsesToolNaming(model);
+	// Models without native computer support get the computer tool as a plain function tool (name, description,
+	// schema), so function-calling models can still drive the desktop.
+	const request: OpenAIToolsRequest = {
+		api: "openai-responses",
+		compat: model.compat,
+		freeformApplyPatch: supportsFreeformApplyPatch(model),
+		computerUse: model.supportsComputerUse === true,
+		disableStrictTools: !strictMode,
+	};
+	const declared = openAIFunctionTools(request, tools);
 	const out: OpenAITool[] = [];
 	let emittedVideoRead = false;
-	for (const tool of tools) {
+	for (let index = 0; index < tools.length; index++) {
+		const tool = tools[index]!;
 		if (tool.native?.type === "video_read") {
 			if (model.compat.supportsVideoRead === true && includeVideoRead && !emittedVideoRead) {
 				emittedVideoRead = true;
@@ -2324,44 +2774,31 @@ export function convertTools(
 			}
 			continue;
 		}
-		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
-			emittedTools?.push(tool);
-			out.push({ type: "computer" });
-			continue;
+		switch (nonFunctionTool(request, tool)) {
+			case "computer":
+				emittedTools?.push(tool);
+				out.push({ type: "computer" });
+				continue;
+			case "custom": {
+				emittedTools?.push(tool);
+				const customFormat = tool.customFormat!;
+				out.push({
+					type: "custom",
+					// Tool advertises its wire-level name (e.g. `apply_patch`) — the
+					// agent-loop dispatcher will match incoming calls by either the
+					// internal `name` or `customWireName`.
+					name: tool.customWireName ?? tool.name,
+					description: tool.description || "",
+					format: {
+						type: "grammar",
+						syntax: customFormat.syntax,
+						definition: wireGrammarDefinition(customFormat),
+					},
+				} as unknown as OpenAITool);
+				continue;
+			}
 		}
-		// Models without native computer support fall through and receive the
-		// tool as a plain function tool (name/description/schema below), so
-		// function-calling models can still drive the desktop.
-		if (allowFreeform && tool.customFormat) {
-			emittedTools?.push(tool);
-			out.push({
-				type: "custom",
-				// Tool advertises its wire-level name (e.g. `apply_patch`) — the
-				// agent-loop dispatcher will match incoming calls by either the
-				// internal `name` or `customWireName`.
-				name: tool.customWireName ?? tool.name,
-				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: wireGrammarDefinition(tool.customFormat),
-				},
-			} as unknown as OpenAITool);
-			continue;
-		}
-		const strict = !NO_STRICT && strictMode && tool.strict !== false;
-		const baseParameters = toolWireSchema(tool);
-		// MFJS must run AFTER the Responses sanitizer: the sanitizer normalizes
-		// `{}` → `true` (issue #1179), and Moonshot's validator rejects boolean
-		// subschemas ("property schema … must be an object"), so the Moonshot
-		// pass re-coerces them last.
-		const sanitized = sanitizeSchemaForOpenAIResponses(baseParameters);
-		const providerParameters = rejectRootObjectUnion ? flattenExclusiveRequiredRootUnion(sanitized) : sanitized;
-		const responseParameters =
-			model.compat.toolSchemaFlavor === "moonshot-mfjs"
-				? (normalizeSchemaForMoonshot(providerParameters) as Record<string, unknown>)
-				: providerParameters;
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(responseParameters, strict);
+		const { strict, parameters } = declared[index]!;
 		// Quarantine a tool whose emitted schema carries a provider-rejecting
 		// enum/const-vs-type contradiction: dropping just that tool keeps the rest
 		// of the request valid instead of letting one bad MCP schema 400 the whole
@@ -2378,19 +2815,8 @@ export function convertTools(
 			name: encodeResponsesToolName(tool.name, toolNaming),
 			description: tool.description || "",
 			parameters,
-			// `strict: false` and an omitted `strict` are NOT equivalent for every
-			// OpenAI-compat backend — some over-fill optional args when the flag is
-			// absent (#4336). Preserve the author's explicit `false` unless the
-			// provider is explicitly known not to understand the field
-			// (`supportsStrictMode: false`) or the strict-schema fallback is
-			// active — both paths rely on a uniformly absent wire flag. Mirrors the
-			// `supportsStrictMode !== false` gate used by openai-completions
-			// (#4527).
-			...(effectiveStrict
-				? { strict: true }
-				: !NO_STRICT && strictMode && tool.strict === false
-					? { strict: false }
-					: {}),
+			// `openAIFunctionTools` decides between `strict: false` and no flag, which some backends read differently.
+			...(strict === undefined ? {} : { strict }),
 		} as OpenAITool);
 	}
 	return out;
@@ -2405,6 +2831,8 @@ export interface OpenAIResponsesCompactionStreamOptions {
 	signal: AbortSignal | undefined;
 	callerSignal: AbortSignal | undefined;
 	timeoutMs: number | undefined;
+	/** Awaited before the handshake and before the request frame; see {@link StreamOptions.beforeDispatch}. */
+	beforeDispatch: DispatchHold | undefined;
 }
 
 /**
@@ -2424,6 +2852,7 @@ export function getOpenAIResponsesLivePrefix(
 	const scope = { url: new URL(endpoint).href, modelId: model.id, sessionId: routingSessionId };
 	return state.transports?.getLiveRoot(scope);
 }
+
 /**
  * Open an isolated ephemeral WebSocket stream for `openai-responses` V2 compaction.
  * Returns `undefined` when WebSocket is disabled, sticky SSE-only, or fails pre-send
@@ -2464,7 +2893,10 @@ export async function openOpenAIResponsesCompactionEventStream(
 		role: "fork",
 	});
 	try {
-		await lease.session.connection.connect(options.signal);
+		const connection = lease.session.connection;
+		await dispatchWhenOpen(connection.isOpen() ? undefined : options.beforeDispatch, options.signal, () =>
+			connection.connect(options.signal),
+		);
 	} catch (error) {
 		const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 		try {
@@ -2488,8 +2920,11 @@ export async function openOpenAIResponsesCompactionEventStream(
 	const streamSignal = options.signal ?? new AbortController().signal;
 	return (async function* (): AsyncGenerator<Record<string, unknown>> {
 		try {
+			assertModelCallAllowed(model);
 			for await (const event of lease.session.events(body as unknown as ResponseCreateParamsStreaming, {
 				signal: streamSignal,
+				hold: options.beforeDispatch,
+				model,
 				chain: false,
 				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 			})) {

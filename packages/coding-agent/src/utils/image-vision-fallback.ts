@@ -11,10 +11,18 @@
  *
  * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
  */
+<<<<<<< HEAD
 import { AsyncLocalStorage } from "node:async_hooks";
+||||||| 571236a1085b
+=======
+import * as fs from "node:fs";
+>>>>>>> 899836acd5f0
 import * as path from "node:path";
 import {
 	type AgentMessage,
+	type InputMessageReplacements,
+	type PreparedInputSettlement,
+	agentPauseGate,
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
 	instrumentedCompleteSimple,
@@ -22,8 +30,9 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import { isBlobRef, parseBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -37,6 +46,7 @@ import {
 import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
+import { cachedBlobDisplayPath } from "../session/blob-store";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
@@ -80,6 +90,10 @@ export interface DescribeAttachedImagesDeps {
 	settings: Settings;
 	/** Inputs for resolving the session-scoped `local://` root. */
 	localProtocolOptions: LocalProtocolOptions;
+	/** Transfer ownership of staged files to the caller until input acceptance. */
+	deferSave?: (files: StagedImageDescriptionFiles) => void;
+	/** Withdrawal or disposal, distinct from canceling just the vision request. */
+	discardSignal?: AbortSignal;
 	/** `provider/id` of the active model; a last-resort vision-model candidate (filtered to image-capable). */
 	activeModelString?: string;
 	telemetryConfig?: AgentTelemetryConfig;
@@ -90,6 +104,27 @@ export interface DescribeAttachedImagesDeps {
 	costGate?: CostGateApi;
 	/** The session the images were attached to; each description request is journaled there as `image-describe`. */
 	usageLedger?: Partial<ModelUsageLedger>;
+}
+
+export interface PreparedImageDescriptionPublication {
+	/** Replacement blocks when screening rejected any destinations. */
+	readonly replacements?: TextContent[];
+	/** Publish surviving blocks. Return replacements only if another destination failed. */
+	publish(rollback: Array<() => void>): TextContent[] | undefined;
+}
+
+export interface StagedImageDescriptionFiles {
+	/** Screen without publishing. Rejections belong only to this attempt. */
+	preparePublication(): PreparedImageDescriptionPublication;
+	/** Publish from the full staging set, then discard staging. */
+	publish(): TextContent[];
+	discard(): void;
+}
+
+interface StagedImageFile extends StagedImageDescriptionFiles {
+	readonly block: TextContent;
+	publishImage(): boolean;
+	saveDescription(description: string): Promise<void>;
 }
 
 /** Map an image MIME type to a file extension for the saved artifact. */
@@ -118,13 +153,144 @@ function imageFileName(image: ImageContent): string {
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
 }
 
-/** Persist an image under the local root; returns its `local://` URL. */
-async function saveImage(image: ImageContent, localRoot: string): Promise<string> {
-	const fileName = imageFileName(image);
-	const filePath = path.join(localRoot, fileName);
-	// Content-addressed: identical bytes overwrite themselves harmlessly. Bun.write creates parent dirs.
-	await Bun.write(filePath, Buffer.from(image.data, "base64"));
-	return `local://${fileName}`;
+const imageDescriptionKeys = new WeakMap<ImageContent, { data: string; mimeType: string; key: string | undefined }>();
+
+/** Inline and retained owners must share a claim before asynchronous preparation starts. */
+function imageDescriptionKey(image: ImageContent): string | undefined {
+	const cached = imageDescriptionKeys.get(image);
+	if (cached?.data === image.data && cached.mimeType === image.mimeType) return cached.key;
+	const hash = isBlobRef(image.data)
+		? parseBlobRef(image.data)
+		: new Bun.SHA256().update(Buffer.from(image.data, "base64")).digest("hex");
+	const key = hash ? `${hash}.${extensionForMime(image.mimeType)}` : undefined;
+	imageDescriptionKeys.set(image, { data: image.data, mimeType: image.mimeType, key });
+	return key;
+}
+
+function readImageChunk(fd: number, buffer: Buffer, length: number, position: number): boolean {
+	let filled = 0;
+	while (filled < length) {
+		const read = fs.readSync(fd, buffer, filled, length - filled, position + filled);
+		if (read === 0) return false;
+		filled += read;
+	}
+	return true;
+}
+
+function sameImageBytes(source: number, target: number, size: number): boolean {
+	if (size === 0) return true;
+	const chunkSize = Math.min(size, 64 * 1024);
+	const staged = Buffer.allocUnsafe(chunkSize);
+	const published = Buffer.allocUnsafe(chunkSize);
+	for (let position = 0; position < size; position += chunkSize) {
+		const length = Math.min(chunkSize, size - position);
+		if (
+			!readImageChunk(source, staged, length, position) ||
+			!readImageChunk(target, published, length, position) ||
+			staged.compare(published, 0, length, 0, length) !== 0
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isUnchangedImage(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
+	return (
+		after.isFile() &&
+		after.dev === before.dev &&
+		after.ino === before.ino &&
+		after.size === before.size &&
+		after.mtimeNs === before.mtimeNs &&
+		after.ctimeNs === before.ctimeNs
+	);
+}
+
+/** An existing name is reusable only if it still names the same complete bytes. */
+function matchesPublishedImage(staged: string, target: string): boolean {
+	if (!fs.lstatSync(target).isFile()) return false;
+	const readFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+	const fd = fs.openSync(target, readFlags);
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (!before.isFile()) return false;
+		const source = fs.openSync(staged, readFlags);
+		try {
+			const stagedBefore = fs.fstatSync(source, { bigint: true });
+			if (!stagedBefore.isFile() || before.size !== stagedBefore.size) return false;
+			const size = Number(stagedBefore.size);
+			return (
+				Number.isSafeInteger(size) &&
+				sameImageBytes(source, fd, size) &&
+				isUnchangedImage(stagedBefore, fs.fstatSync(source, { bigint: true })) &&
+				isUnchangedImage(before, fs.lstatSync(target, { bigint: true }))
+			);
+		} finally {
+			fs.closeSync(source);
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** Publish complete bytes without yielding to withdrawal or replacing an existing path. */
+function publishImage(staging: string, localRoot: string, fileName: string, rollback?: Array<() => void>): boolean {
+	const staged = path.join(staging, fileName);
+	const target = path.join(localRoot, fileName);
+	try {
+		fs.mkdirSync(localRoot, { recursive: true });
+		try {
+			fs.linkSync(staged, target);
+			rollback?.push(() => unlinkPublishedImage(staged, target));
+		} catch (error) {
+			if (!isEexist(error) || !matchesPublishedImage(staged, target)) throw error;
+		}
+		return true;
+	} catch (error) {
+		logger.warn("failed to publish image attachment file", { fileName, error: toError(error).message });
+		return false;
+	}
+}
+
+function canPublishImage(staged: string, target: string): boolean {
+	try {
+		return matchesPublishedImage(staged, target);
+	} catch (error) {
+		return isEnoent(error);
+	}
+}
+
+function unlinkPublishedImage(staged: string, target: string): void {
+	try {
+		const source = fs.statSync(staged, { bigint: true });
+		const destination = fs.lstatSync(target, { bigint: true });
+		if (source.dev === destination.dev && source.ino === destination.ino) fs.unlinkSync(target);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+async function writeStagedImage(
+	staged: string,
+	image: ImageContent,
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
+	try {
+		await fs.promises.writeFile(staged, image.data, { encoding: "base64", flag: "wx", mode: 0o600, signal });
+		return true;
+	} catch (error) {
+		try {
+			await fs.promises.unlink(staged);
+		} catch (cleanupError) {
+			if (!isEnoent(cleanupError)) {
+				logger.warn("failed to remove a partially staged image attachment", {
+					error: toError(cleanupError).message,
+				});
+			}
+		}
+		if (!signal?.aborted) logger.warn("failed to stage an image attachment file", { error: toError(error).message });
+		return false;
+	}
 }
 
 function formatImageBlock(localUrl: string, description: string): string {
@@ -181,6 +347,13 @@ async function describeImage(
 	// that needed it.
 	const journal = journalCompletion(deps.usageLedger, { purpose: "image-describe", usageOnly: true });
 	try {
+		// The caller holds before this helper, but reaching here crosses the
+		// api-key resolution and the image's save — awaits long enough for a
+		// `/pause` to land (an OAuth refresh, a slow disk). This call is paid,
+		// so it holds at the gate itself rather than following an older test.
+		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(signal);
+		signal?.throwIfAborted();
+		if (deps.costGate?.check()) return null;
 		const response = await instrumentedCompleteSimple(
 			visionModel,
 			{
@@ -196,7 +369,14 @@ async function describeImage(
 					},
 				],
 			},
-			{ apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal },
+			{
+				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
+				signal,
+				// Every request the completion layer puts on the wire holds here,
+				// immediately before the transport: this one, a thinking-loop
+				// re-sample, and each attempt with a rotated credential.
+				beforeDispatch: agentPauseGate.dispatchHold(signal),
+			},
 			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 		);
 		deps.costGate?.record(response.usage.cost.total);
@@ -227,70 +407,251 @@ async function describeImage(
 interface ImageDescription {
 	text: string;
 	outcome: "described" | "unrequested" | "failed";
+	files?: StagedImageFile;
+}
+
+/** Stage complete bytes privately; each publication attempt filters its own view. */
+async function stageImageFile(
+	image: ImageContent,
+	deps: DescribeAttachedImagesDeps,
+	sessionId: string | null | undefined,
+	discardSignal: AbortSignal | undefined,
+): Promise<StagedImageFile> {
+	discardSignal?.throwIfAborted();
+	const options = deps.localProtocolOptions;
+	const localRoot = resolveLocalRoot(options);
+	const localParent = path.dirname(localRoot);
+	const artifacts = options.getArtifactsDir?.();
+	const parent = artifacts && path.resolve(artifacts) === localParent ? path.dirname(localParent) : localParent;
+	await fs.promises.mkdir(parent, { recursive: true });
+	const staging = await fs.promises.mkdtemp(path.join(parent, ".image-"));
+	const fileName = imageFileName(image);
+	const block: TextContent = { type: "text", text: "" };
+	const names = [fileName];
+	let discarded = false;
+	const discard = () => {
+		if (discarded) return;
+		discarded = true;
+		discardSignal?.removeEventListener("abort", discard);
+		// Staging is private, so a leftover directory is harmless; a throw here would drop a published image's block.
+		try {
+			fs.rmSync(staging, { recursive: true, force: true });
+		} catch (error) {
+			logger.warn("failed to remove staged image attachments", { error: toError(error).message });
+		}
+	};
+	try {
+		if (!(await writeStagedImage(path.join(staging, fileName), image, discardSignal))) {
+			throw new Error("Image attachment could not be staged");
+		}
+		discardSignal?.throwIfAborted();
+		discardSignal?.addEventListener("abort", discard, { once: true });
+	} catch (error) {
+		discard();
+		throw error;
+	}
+	const current = () => !discarded && options.getSessionId?.() === sessionId;
+	const canPublish = () =>
+		current() &&
+		names.every(name => canPublishImage(path.join(staging, name), path.join(resolveLocalRoot(options), name)));
+	const publish = (rollback?: Array<() => void>) =>
+		current() && names.every(name => publishImage(staging, resolveLocalRoot(options), name, rollback));
+	return {
+		block,
+		publishImage: () => current() && publishImage(staging, resolveLocalRoot(options), fileName),
+		saveDescription: async description => {
+			discardSignal?.throwIfAborted();
+			const name = `${fileName}.description.md`;
+			await fs.promises.writeFile(path.join(staging, name), description, {
+				flag: "wx",
+				mode: 0o600,
+				signal: discardSignal,
+			});
+			if (!names.includes(name)) names.push(name);
+		},
+		preparePublication: () => {
+			// `remaining` belongs to this attempt, never to the owner's complete staging set.
+			let remaining = canPublish();
+			return {
+				replacements: remaining ? undefined : [],
+				publish: rollback => {
+					if (!remaining) return undefined;
+					if (publish(rollback)) return undefined;
+					remaining = false;
+					return [];
+				},
+			};
+		},
+		publish: () => {
+			try {
+				return publish() ? [block] : [];
+			} finally {
+				discard();
+			}
+		},
+		discard,
+	};
+}
+
+/** Preserve every image in the owner set when one corrected attempt is abandoned. */
+function combineImageFiles(files: readonly StagedImageFile[]): StagedImageDescriptionFiles {
+	return {
+		preparePublication: () => {
+			const attempts = files.map(file => ({ file, publication: file.preparePublication(), content: [file.block] }));
+			let changed = false;
+			for (const attempt of attempts) {
+				const replacement = attempt.publication.replacements;
+				if (!replacement) continue;
+				attempt.content = replacement;
+				changed = true;
+			}
+			return {
+				replacements: changed ? attempts.flatMap(attempt => attempt.content) : undefined,
+				publish: rollback => {
+					let changed = false;
+					for (const attempt of attempts) {
+						const replacement = attempt.publication.publish(rollback);
+						if (!replacement) continue;
+						attempt.content = replacement;
+						changed = true;
+					}
+					return changed ? attempts.flatMap(attempt => attempt.content) : undefined;
+				},
+			};
+		},
+		publish: () => files.flatMap(file => file.publish()),
+		discard: () => {
+			for (const file of files) file.discard();
+		},
+	};
 }
 
 /** Describes images for one text-only model: resolves the vision model once, then each image on demand. */
 interface ImageDescriber {
 	/** Whether a vision request can be made now. */
 	canRequest(): boolean;
-	describe(image: ImageContent, signal?: AbortSignal): Promise<ImageDescription>;
+	describe(image: ImageContent, signal?: AbortSignal, discardSignal?: AbortSignal): Promise<ImageDescription>;
 }
 
-async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<ImageDescriber> {
+async function createImageDescriber(
+	deps: DescribeAttachedImagesDeps,
+	deferSave = deps.deferSave !== undefined,
+): Promise<ImageDescriber> {
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
+	// Read before the credential lookup: a session that takes over during it must not receive these images.
+	const sessionId = deps.localProtocolOptions.getSessionId?.();
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 	const canRequest = () => Boolean(visionModel && apiKey) && !deps.costGate?.check();
-	const describe = async (image: ImageContent, signal?: AbortSignal): Promise<ImageDescription> => {
-		const localUrl = await saveImage(image, localRoot);
-		// Kept beside the saved image, so a resumed session does not pay for the description again.
-		const saved = path.join(localRoot, `${imageFileName(image)}.description.md`);
+	// Equal images save one description under one name, so they share the request that gives it.
+	const requests = new Map<string, Promise<string | null>>();
+	const describe = async (
+		image: ImageContent,
+		signal?: AbortSignal,
+		discardSignal = deps.discardSignal,
+	): Promise<ImageDescription> => {
+		signal?.throwIfAborted();
+		discardSignal?.throwIfAborted();
+		if (isBlobRef(image.data)) {
+			const cached = cachedBlobDisplayPath(image.data, undefined);
+			if (!cached) throw new Error("Image attachment has no cached bytes");
+			const bytes = await fs.promises.readFile(cached, { signal: signal ?? discardSignal });
+			signal?.throwIfAborted();
+			discardSignal?.throwIfAborted();
+			if (new Bun.SHA256().update(bytes).digest("hex") !== parseBlobRef(image.data)) {
+				throw new Error("Image attachment cached bytes do not match its reference");
+			}
+			image = { ...image, data: bytes.toString("base64") };
+		}
+		const files = await stageImageFile(image, deps, sessionId, discardSignal);
+		let transferred = false;
 		try {
-			const description = (await Bun.file(saved).text()).trim();
-			if (description) return { text: formatImageBlock(localUrl, description), outcome: "described" };
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!deferSave && !files.publishImage()) throw new Error("Image attachment could not be published");
+			const localUrl = `local://${imageFileName(image)}`;
+			const saved = path.join(localRoot, `${imageFileName(image)}.description.md`);
+			let description: string | undefined;
+			let outcome: ImageDescription["outcome"] = "described";
+			try {
+				description = (await Bun.file(saved).text()).trim() || undefined;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			if (!description) {
+				if (!visionModel || !apiKey) {
+					outcome = "unrequested";
+					description =
+						!visionModel && cfgOffline.get(deps.settings)
+							? prompt.render(offlineNoVisionTemplate, { provider: deps.activeModel.provider }).trim()
+							: NO_VISION_MODEL_NOTE;
+				} else if (deps.costGate?.check()) {
+					outcome = "unrequested";
+					description = DESCRIPTION_UNAVAILABLE_NOTE;
+				} else {
+					const fileName = imageFileName(image);
+					let request = requests.get(fileName);
+					if (!request) {
+						request = describeImage(image, visionModel, deps, telemetry, signal);
+						requests.set(fileName, request);
+					}
+					description = (await request) ?? undefined;
+					if (!description) {
+						outcome = "failed";
+						description = DESCRIPTION_UNAVAILABLE_NOTE;
+					}
+				}
+			}
+			discardSignal?.throwIfAborted();
+			files.block.text = formatImageBlock(localUrl, description);
+			if (outcome === "described") await files.saveDescription(description);
+			if (deferSave) {
+				transferred = true;
+				return { text: files.block.text, outcome, files };
+			}
+			const published = files.publish();
+			if (published.length === 0) throw new Error("Image attachment could not be published");
+			return { text: files.block.text, outcome };
+		} finally {
+			if (!transferred) files.discard();
 		}
-		if (!visionModel || !apiKey) {
-			const note =
-				!visionModel && cfgOffline.get(deps.settings)
-					? prompt.render(offlineNoVisionTemplate, { provider: deps.activeModel.provider }).trim()
-					: NO_VISION_MODEL_NOTE;
-			return { text: formatImageBlock(localUrl, note), outcome: "unrequested" };
-		}
-		if (deps.costGate?.check()) {
-			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
-		}
-		const description = await describeImage(image, visionModel, deps, telemetry, signal);
-		if (!description) return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
-		// Losing the saved copy only costs a resumed session another request; keep the paid-for description.
-		await Bun.write(saved, description).catch(err =>
-			logger.warn("could not save image description", { error: toError(err).message }),
-		);
-		return { text: formatImageBlock(localUrl, description), outcome: "described" };
 	};
 	return { canRequest, describe };
 }
 
 /**
- * Save each attached image under `local://` and replace it with a descriptive
- * text block. Returns one {@link TextContent} per input image, in order. Never
- * throws for an individual image: a failed description falls back to a note while
- * the saved-path block is still emitted.
+ * Stage each attached image privately, then save it under `local://` (at once, or through `deps.deferSave` when
+ * the input is accepted) with a text block that describes it and names its saved path. Returns one entry per input
+ * image, in order, so a caller can pair each description with its image by position. An image that cannot be
+ * staged, or saved into the session this call started in, has `undefined` in its place; a failed description of a
+ * saved image still gives a note with its path. Returns an empty array once `signal` or `deps.discardSignal`
+ * aborts. Never throws for an individual image.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
 	deps: DescribeAttachedImagesDeps,
 	signal?: AbortSignal,
-): Promise<TextContent[]> {
+): Promise<Array<TextContent | undefined>> {
+	if (images.length === 0) return [];
 	const describer = await createImageDescriber(deps);
-	return Promise.all(
-		images.map(async (image): Promise<TextContent> => ({
-			type: "text",
-			text: (await describer.describe(image, signal)).text,
-		})),
+	if (signal?.aborted || deps.discardSignal?.aborted) return [];
+	const results = await Promise.all(
+		images.map(async image => {
+			try {
+				return await describer.describe(image, signal);
+			} catch (error) {
+				if (!signal?.aborted && !deps.discardSignal?.aborted)
+					logger.warn("Image attachment preparation failed", { error: toError(error).message });
+				return undefined;
+			}
+		}),
 	);
+	const files = results.flatMap(result => (result?.files ? [result.files] : []));
+	if (signal?.aborted || deps.discardSignal?.aborted) {
+		for (const file of files) file.discard();
+		return [];
+	}
+	if (files.length > 0) deps.deferSave?.(combineImageFiles(files));
+	return results.map(result => (result ? { type: "text" as const, text: result.text } : undefined));
 }
 
 /** Bounds each vision request, and how long a request to a text-only model waits for descriptions. */
@@ -360,6 +721,10 @@ interface DescriptionEntry {
 	retryAt?: number;
 	/** The attempt in flight, if any. */
 	pending?: Promise<void>;
+	files?: StagedImageFile;
+	cancel?: AbortController;
+	accepted?: boolean;
+	excluded?: boolean;
 }
 
 /**
@@ -371,17 +736,26 @@ interface DescriptionEntry {
 export class ImageDescriptions {
 	readonly #getDeps: () => ImageDescriptionDeps;
 	readonly #entries = new LRUCache<string, DescriptionEntry>({ max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES });
+<<<<<<< HEAD
 	/** The text each image was first sent to a model as in its current {@link ImageDescriptionDeps.sentFormEpoch}, keyed per model. */
 	readonly #sentForms = new LRUCache<string, SentImageForm>({
 		max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES,
 	});
 	/** Set while a side request's context is built (see {@link sideRequest}). */
 	readonly #sideRequest = new AsyncLocalStorage<true>();
+||||||| 571236a1085b
+=======
+	readonly #lifetime = new AbortController();
+	readonly #owners = new Map<AgentMessage, Set<string>>();
+	readonly #imageOwners = new Map<string, Set<AgentMessage>>();
+	readonly #ownedEntries = new Map<string, DescriptionEntry>();
+>>>>>>> 899836acd5f0
 
 	constructor(getDeps: () => ImageDescriptionDeps) {
 		this.#getDeps = getDeps;
 	}
 
+<<<<<<< HEAD
 	/**
 	 * Runs `build`, a side request's context build (`/btw`), so the images its transform sends count
 	 * as sent by that side request only: they share the main conversation's forms and descriptions,
@@ -390,6 +764,153 @@ export class ImageDescriptions {
 	 */
 	sideRequest<T>(build: () => Promise<T>): Promise<T> {
 		return this.#sideRequest.run(true, build);
+||||||| 571236a1085b
+=======
+	/** End shared work with its owning session, not with any one caller. */
+	dispose(): void {
+		this.#lifetime.abort(new Error("Session disposed"));
+		for (const entry of this.#ownedEntries.values()) entry.files?.discard();
+		this.#owners.clear();
+		this.#imageOwners.clear();
+		this.#ownedEntries.clear();
+	}
+
+	/** Bind private artifacts to exact input identities without starting description work. */
+	bindInput(message: AgentMessage): void {
+		if (this.#owners.has(message)) return;
+		const images = describableImages([message]);
+		if (images.length === 0) return;
+		const root = resolveLocalRoot(this.#getDeps().localProtocolOptions);
+		const keys = new Set<string>();
+		for (const image of images) {
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${root}\0${identity}`;
+			keys.add(key);
+			let owners = this.#imageOwners.get(key);
+			if (!owners) this.#imageOwners.set(key, (owners = new Set()));
+			owners.add(message);
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key) ?? {};
+			this.#ownedEntries.set(key, entry);
+			this.#entries.set(key, entry);
+		}
+		this.#owners.set(message, keys);
+	}
+
+	/** Withdrawal cancels only work with no surviving or previously accepted owner. */
+	discardInput(message: AgentMessage): void {
+		this.#releaseInput(message, false);
+	}
+
+	#releaseInput(message: AgentMessage, accepted: boolean): void {
+		const keys = this.#owners.get(message);
+		if (!keys) return;
+		this.#owners.delete(message);
+		for (const key of keys) {
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
+			const owners = this.#imageOwners.get(key);
+			owners?.delete(message);
+			if (accepted && entry) entry.accepted = true;
+			if (owners?.size) continue;
+			this.#imageOwners.delete(key);
+			this.#ownedEntries.delete(key);
+			if (!entry) continue;
+			if (entry.accepted) {
+				this.#entries.set(key, entry);
+			} else {
+				entry.cancel?.abort(new DOMException("Queued input withdrawn", "AbortError"));
+				entry.files?.discard();
+				entry.files = undefined;
+				if (this.#entries.get(key) === entry) this.#entries.delete(key);
+			}
+		}
+	}
+
+	/** Record-only acceptance has no provider draft to correct. */
+	settleInputs(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
+		for (const message of messages) {
+			for (const key of this.#owners.get(message) ?? []) {
+				const entry = this.#ownedEntries.get(key);
+				if (!entry?.files) continue;
+				if (entry.files.publish().length === 0) {
+					entry.text = undefined;
+					entry.outcome = undefined;
+				}
+				entry.files = undefined;
+			}
+			this.#releaseInput(message, true);
+		}
+		return undefined;
+	}
+
+	/** A failed destination corrects this draft, never the original persisted input or the full staging set. */
+	prepareInputSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
+		const originals = messages.filter(message => this.#owners.has(message));
+		if (originals.length === 0) return undefined;
+		const attempts = new Map<DescriptionEntry, PreparedImageDescriptionPublication>();
+		for (const message of originals) {
+			for (const key of this.#owners.get(message)!) {
+				const entry = this.#ownedEntries.get(key);
+				if (entry?.files && !attempts.has(entry)) attempts.set(entry, entry.files.preparePublication());
+			}
+		}
+		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
+		const correction = () => {
+			// Presence requests another provider transform; raw inputs and their independently prepared companions stay intact.
+			if (!replacements) replacements = new Map<AgentMessage, readonly AgentMessage[]>();
+			return replacements;
+		};
+		let screened = false;
+		for (const [entry, publication] of attempts) {
+			if (!publication.replacements) continue;
+			entry.excluded = true;
+			screened = true;
+		}
+		const linked: Array<() => void> = [];
+		const rollback = () => {
+			for (const unlink of linked) unlink();
+			linked.length = 0;
+		};
+		return {
+			replacements: screened ? correction() : undefined,
+			publish: () => {
+				let changed = false;
+				for (const [entry, publication] of attempts) {
+					// A different owner may have accepted this same artifact since this attempt was screened.
+					if (entry.accepted && !entry.files) continue;
+					const start = linked.length;
+					const replacement = publication.publish(linked);
+					for (let index = start; index < linked.length; index++) {
+						const unlink = linked[index]!;
+						linked[index] = () => {
+							if (!entry.accepted) unlink();
+						};
+					}
+					if (!replacement) continue;
+					entry.excluded = true;
+					changed = true;
+				}
+				if (!changed) return undefined;
+				rollback();
+				return correction();
+			},
+			finish: result => {
+				if (result === "rollback") rollback();
+				for (const entry of attempts.keys()) {
+					if (result === "accept") {
+						entry.files?.discard();
+						entry.files = undefined;
+						if (entry.excluded) {
+							entry.text = undefined;
+							entry.outcome = undefined;
+						}
+					}
+					entry.excluded = false;
+				}
+				if (result === "accept") for (const message of originals) this.#releaseInput(message, true);
+			},
+		};
+>>>>>>> 899836acd5f0
 	}
 
 	/** Whether images sent to `model` must be replaced by their descriptions. */
@@ -414,7 +935,7 @@ export class ImageDescriptions {
 	/**
 	 * Describe the input images of `messages` for `model` when it cannot see them, so
 	 * {@link withDescriptions} can apply the results synchronously. The vision requests are not tied to
-	 * `signal`: an aborted caller leaves them to finish for the next use.
+	 * `signal`: an aborted caller leaves them to finish for the next use, unless the session is disposed.
 	 */
 	async prepare(
 		messages: readonly (Message | AgentMessage)[],
@@ -426,6 +947,7 @@ export class ImageDescriptions {
 
 	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
 		if (images.length === 0) return;
+		this.#lifetime.signal.throwIfAborted();
 		const { timeoutMs = IMAGE_DESCRIPTION_TIMEOUT_MS, ...baseDeps } = this.#getDeps();
 		const deps: DescribeAttachedImagesDeps = {
 			...baseDeps,
@@ -437,8 +959,11 @@ export class ImageDescriptions {
 		const due: { key: string; image: ImageContent; entry: DescriptionEntry }[] = [];
 		const now = Date.now();
 		for (const image of images) {
-			const key = `${localRoot}\0${imageFileName(image)}`;
-			let entry = this.#entries.get(key);
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${localRoot}\0${identity}`;
+			let entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
+			if (entry && !this.#imageOwners.has(key)) entry.accepted = true;
 			if (entry?.pending) {
 				waits.push(entry.pending);
 				continue;
@@ -447,9 +972,10 @@ export class ImageDescriptions {
 			if (entry?.outcome === "failed" && now < (entry.retryAt ?? 0)) continue;
 			if (due.some(item => item.key === key)) continue;
 			if (!entry) {
-				entry = {};
+				entry = { accepted: !this.#imageOwners.has(key) };
 				this.#entries.set(key, entry);
 			}
+			entry.cancel ??= new AbortController();
 			due.push({ key, image, entry });
 		}
 		if (due.length > 0) {
@@ -466,7 +992,8 @@ export class ImageDescriptions {
 		const timer = setTimeout(deadline.resolve, timeoutMs + IMAGE_DESCRIPTION_SETTLE_GRACE_MS);
 		timer.unref?.();
 		try {
-			await untilAborted(signal, Promise.race([Promise.all(waits), deadline.promise]));
+			const lifetime = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+			await untilAborted(lifetime, Promise.race([Promise.all(waits), deadline.promise]));
 		} finally {
 			clearTimeout(timer);
 		}
@@ -478,7 +1005,7 @@ export class ImageDescriptions {
 		timeoutMs: number,
 	): Promise<void> {
 		let describer: Promise<ImageDescriber> | undefined;
-		const getDescriber = () => (describer ??= createImageDescriber(deps));
+		const getDescriber = () => (describer ??= createImageDescriber(deps, true));
 		try {
 			// A note made without a request stays until a request is possible: redoing it would only rewrite the
 			// saved image and give the same note.
@@ -498,6 +1025,8 @@ export class ImageDescriptions {
 			let failing = false;
 			const worker = async (): Promise<void> => {
 				for (let item = work[--next]; item; item = work[--next]) {
+					if (this.#lifetime.signal.aborted) return;
+					if (item.entry.cancel?.signal.aborted) continue;
 					if (failing) {
 						item.entry.outcome ??= "failed";
 						if (item.entry.outcome === "failed") item.entry.retryAt = Date.now() + FAILED_DESCRIPTION_RETRY_MS;
@@ -522,10 +1051,28 @@ export class ImageDescriptions {
 	): Promise<void> {
 		try {
 			const describer = await getDescriber();
-			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs));
+			this.#lifetime.signal.throwIfAborted();
+			entry.cancel?.signal.throwIfAborted();
+			const discardSignal = entry.cancel
+				? AbortSignal.any([this.#lifetime.signal, entry.cancel.signal])
+				: this.#lifetime.signal;
+			const result = await describer.describe(
+				image,
+				AbortSignal.any([discardSignal, AbortSignal.timeout(timeoutMs)]),
+				discardSignal,
+			);
+			entry.files?.discard();
+			entry.files = result.files;
 			entry.text = result.text;
 			entry.outcome = result.outcome;
 			entry.retryAt = result.outcome === "failed" ? Date.now() + FAILED_DESCRIPTION_RETRY_MS : undefined;
+			if (entry.accepted) {
+				if (entry.files?.publish().length === 0) {
+					entry.text = undefined;
+					entry.outcome = undefined;
+				}
+				entry.files = undefined;
+			}
 		} catch (err) {
 			// Nothing was made (saving the image failed): forget the entry so the next use starts over.
 			if (entry.text === undefined && this.#entries.get(key) === entry) this.#entries.delete(key);
@@ -572,6 +1119,7 @@ export class ImageDescriptions {
 		const sentPrefix = frozenFor ? sentFormPrefix(frozenFor) : "";
 		const side = this.#sideRequest.getStore() === true;
 		let replaced = false;
+<<<<<<< HEAD
 		const described = content.map(block => {
 			if (block.type !== "image" || !block.data) return block;
 			const key = `${localRoot}\0${imageFileName(block)}`;
@@ -590,8 +1138,26 @@ export class ImageDescriptions {
 				text = sent.text ?? undefined;
 			}
 			if (text === undefined) return block;
+||||||| 571236a1085b
+		const described = content.map(block => {
+			if (block.type !== "image" || !block.data) return block;
+			const text = this.#entries.get(`${localRoot}\0${imageFileName(block)}`)?.text;
+			if (text === undefined) return block;
+=======
+		const described = content.flatMap(block => {
+			if (block.type !== "image" || !block.data) return [block];
+			const identity = imageDescriptionKey(block);
+			if (identity === undefined) return [block];
+			const key = `${localRoot}\0${identity}`;
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
+			if (entry?.excluded) {
+				replaced = true;
+				return [];
+			}
+			if (entry?.text === undefined) return [block];
+>>>>>>> 899836acd5f0
 			replaced = true;
-			return { type: "text", text } satisfies TextContent;
+			return [{ type: "text", text: entry.text } satisfies TextContent];
 		});
 		return replaced ? { ...message, content: described } : message;
 	}

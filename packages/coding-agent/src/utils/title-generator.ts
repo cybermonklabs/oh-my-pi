@@ -2,9 +2,13 @@
  * Generate session titles using a smol, fast model.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -13,7 +17,14 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+<<<<<<< HEAD
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+||||||| 571236a1085b
+import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+=======
+import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
+>>>>>>> 899836acd5f0
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -30,7 +41,7 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatTitleUserMessage } from "../tiny/message-preproc";
@@ -209,6 +220,14 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
+ * Hold a background title request until the pause gate opens.
+ */
+async function holdUntilResumed(signal: AbortSignal | undefined, sessionId: string | undefined): Promise<void> {
+	logger.debug("title-generator: held by the pause gate", { sessionId, reason: "paused" });
+	await agentPauseGate.waitUntilResumed(signal);
+}
+
+/**
  * Receives each title request that ran, with the user-turn text it was sent, for the caller's
  * usage ledger: every attempt a provider billed, and a local model's title, which bills nothing.
  * Must not throw: accounting never fails a title.
@@ -316,6 +335,9 @@ export async function generateSessionTitle(
 		);
 	}
 
+	// The local worker bills nothing, but `/pause` means nothing new starts.
+	if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+	if (signal?.aborted) return null;
 	// A local role selection is an explicit no-billing boundary. If the worker
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
@@ -390,8 +412,49 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title input with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			return undefined;
+		}
+	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since. A model this
+	// request's walk skips after a refusal is no successor.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (const later of walk.candidates(models.slice(from), candidate => candidate)) {
+			if (await resolveKey(later)) return true;
+		}
+		return false;
+	};
+
+	for (const [step, model] of walk.candidates(models.entries(), ([, candidate]) => candidate)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -400,6 +463,10 @@ async function generateTitleOnlineWithModels(
 			model: modelName,
 		};
 		logger.debug("title-generator: start", modelContext);
+		// `agentLoop` polls the pause gate before every model call; a title
+		// request runs outside that loop, so poll it here too, per attempt: a
+		// fallback candidate must not call a provider either.
+		if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
 
 		if (signal?.aborted) {
 			logger.debug("title-generator: aborted before attempt", {
@@ -410,15 +477,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -434,6 +493,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -449,6 +512,11 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
+					// The provider boundary, re-tested per attempt: the credential
+					// resolution above and this wrapper's backoff both await, so a
+					// `/pause` entered after the check at the top of this loop would
+					// otherwise let the request — or its retry — start under the hold.
+					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
 					const message = await completeSimple(
 						model,
 						{
@@ -466,8 +534,18 @@ async function generateTitleOnlineWithModels(
 							// reject sampling params drop this via `supportsSamplingParams`.
 							temperature: 0,
 							metadata,
+							// Every request the completion layer puts on the wire —
+							// this one, a thinking-loop re-sample, an attempt with a
+							// rotated credential — holds here, immediately before the
+							// transport, where no credential or header await follows.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
+<<<<<<< HEAD
 							oneOff: true,
+||||||| 571236a1085b
+=======
+							retryRateLimits: nextModelUsable ? false : undefined,
+>>>>>>> 899836acd5f0
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -475,7 +553,12 @@ async function generateTitleOnlineWithModels(
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);
 					return message;
 				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
+				{
+					signal,
+					provider: model.provider,
+					baseUrl: model.baseUrl,
+					retryRateLimits: nextModelUsable ? false : undefined,
+				},
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {
@@ -488,11 +571,12 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
 					stopReason: response.stopReason,
-					errorMessage: response.errorMessage,
+					errorMessage: errorDisplayText(response),
 				});
 				continue;
 			}
@@ -531,6 +615,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",
@@ -1078,6 +1163,12 @@ function startTerminalTitleSpinner(): void {
 		return;
 
 	terminalTitleRuntime.timer = setInterval(() => {
+		// Nothing displays this terminal, so its title is not on any screen: the
+		// frame would be an OSC write nobody can read. Established emptiness
+		// only — `undefined` (no multiplexer, failed probe) keeps animating.
+		// The state separator still rewrites on every real transition, so a
+		// re-attached pane shows the right title at once.
+		if (activeTerminalDriver()?.hasAudience === false) return;
 		terminalTitleRuntime.frame =
 			(terminalTitleRuntime.frame + 1) % TERMINAL_TITLE_SPINNER_STYLES[terminalTitleRuntime.style].length;
 		emitTerminalTitle();

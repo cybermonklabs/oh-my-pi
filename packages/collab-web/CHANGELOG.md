@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Shared sessions and HTML exports retain incomplete-server reasons beside parsed LSP diagnostic findings, and show home directories in diagnostic reasons, summaries and late-diagnostics messages as `~` ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Live sessions and subagent drawers replay entry patches across frames and polling windows, repaint shortened content, and hide patch records.
+- Generic tool cards show bounded JSON for deeply nested arguments rather than overflowing the browser's stack.
+- Task cards in shared sessions and HTML exports now show metadata-backed missing-yield warnings without mistaking warning-looking report text for a protocol failure; outcome counts still follow the subagent's exit status ([#16928](https://github.com/can1357/oh-my-pi/pull/16928) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Changed
@@ -67,6 +74,12 @@
 ### Changed
 
 - Ask result cards render saved notes beneath their matching selected answers ([#18779](https://github.com/can1357/oh-my-pi/pull/18779) by [@Shadorain](https://github.com/Shadorain))
+
+## [18.18.6-sami.20261125-164517] - 2026-11-25
+
+### Fixed
+
+- An HTML export's trace view shows a span's raw entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown, and its copy buttons copy it, instead of failing to render the span's details; a shallower entry is indented as before
 
 ## [18.18.3] - 2026-11-09
 

@@ -4,7 +4,12 @@ import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+<<<<<<< HEAD
 import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
+||||||| 571236a1085b
+=======
+import { requestBaseUrl } from "../utils/request-base-url";
+>>>>>>> 899836acd5f0
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -42,7 +47,8 @@ export function jsonBodyError(label: string, text: string, headers: Headers): Sp
 	return new SpeechApiError(
 		`${label} speech API returned an error body: ${detail.slice(0, 300)}`,
 		status ?? UNREPORTED_ERROR_BODY_STATUS,
-		{ headers },
+		// The numeric code is the status above; the body's machine code goes through the shared body reader.
+		{ headers, code: AIError.responseErrorCode(body) },
 	);
 }
 
@@ -73,11 +79,20 @@ export async function postSpeechRequest(
 	);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}${path}`;
 	const label = `${model.provider}/${model.id}`;
 	const decoded = await withAuth(
 		options.apiKey,
 		async key => {
+<<<<<<< HEAD
 			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
+||||||| 571236a1085b
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
+			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
+=======
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
+			const response = await fetchImpl(url, {
+>>>>>>> 899836acd5f0
 				method: "POST",
 				headers: {
 					...(await mediaRequestHeaders(model, options.sessionId, signal)),
@@ -90,6 +105,7 @@ export async function postSpeechRequest(
 			});
 			if (!response.ok) {
 				const detail = await response.text();
+<<<<<<< HEAD
 				throw mediaRequestError(
 					model,
 					new SpeechApiError(
@@ -98,6 +114,20 @@ export async function postSpeechRequest(
 						{ headers: response.headers },
 					),
 					detail,
+||||||| 571236a1085b
+				throw new SpeechApiError(
+					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
+					response.status,
+					{
+						headers: response.headers,
+					},
+=======
+				throw new SpeechApiError(
+					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
+					response.status,
+					// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
+					{ headers: response.headers, code: AIError.responseErrorCode(detail) },
+>>>>>>> 899836acd5f0
 				);
 			}
 			if (decodeJsonBody) return decodeJsonBody(await response.text(), response.headers);

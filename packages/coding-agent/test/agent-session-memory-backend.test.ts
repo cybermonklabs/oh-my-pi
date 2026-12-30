@@ -5,7 +5,9 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { runInModelCallScope } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
@@ -35,6 +37,7 @@ import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { getProjectAgentDir, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../src/utils/render-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MNEMOPI = { scoping: "global", autoRetain: false, noEmbeddings: true, llmMode: "none" };
 const HINDSIGHT = { apiUrl: "http://127.0.0.1:1", mentalModelsEnabled: false };
@@ -101,9 +104,20 @@ describe("AgentSession memory backend lifecycle", () => {
 	let session: AgentSession | undefined;
 	let settings: Settings;
 	let tempDir: TempDir;
+	let ambientConfigFiles: string | undefined;
 
 	beforeEach(() => {
+<<<<<<< HEAD
 		tempDir = TempDir.createSync("memory-backend-lifecycle-");
+||||||| 571236a1085b
+		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
+=======
+		// `PI_CONFIG_FILES` overlays outrank a project's config.yml, so an overlay in the shell
+		// running the suite would replace the backend, scoping and retention these cases write there.
+		ambientConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
+>>>>>>> 899836acd5f0
 		authStorage = createInMemoryAuthStorage();
 		settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -122,6 +136,7 @@ describe("AgentSession memory backend lifecycle", () => {
 		// `Settings.loadIsolated` opens agent.db under tempDir; close it before the directory goes away.
 		AgentStorage.close();
 		tempDir.removeSync();
+		restoreEnvValue("PI_CONFIG_FILES", ambientConfigFiles);
 	});
 
 	function createSession(createMemoryTools: () => Promise<AgentTool[]> = async () => []): AgentSession {
@@ -340,6 +355,61 @@ describe("AgentSession memory backend lifecycle", () => {
 				completion: { prompt: "Where does Sam work?", reply: FACT },
 			},
 		]);
+	});
+
+	// A memory completion is one operation: after OpenAI refuses its text with `cyber_policy`, the candidate loop
+	// sends it to no other OpenAI candidate and goes on to one of another family. An ordinary failure still walks
+	// to any candidate. The candidates are mock-API models with real ids, so mnemopi's real `completeSimple` runs
+	// through the model-call checkpoint to the mock's handler. Synthetic refusals only.
+	describe("after a cyber_policy refusal", () => {
+		const MOCK_API_SOURCE = "test/memory-cyber-policy";
+		beforeEach(() => registerMockApi(MOCK_API_SOURCE));
+		afterEach(() => unregisterCustomApis(MOCK_API_SOURCE));
+
+		function candidates(answer: (provider: string) => MockResponse) {
+			const sent: string[] = [];
+			const make = (provider: string, id: string) =>
+				createMockModel({
+					provider,
+					id,
+					handler: () => {
+						sent.push(`${provider}/${id}`);
+						return answer(provider);
+					},
+				});
+			const openai = make("openai", "gpt-5.5");
+			const codex = make("openai-codex", "gpt-5.6-sol");
+			const claude = make("anthropic", "claude-sonnet-4-6");
+			expect([openai, codex, claude].map(model => model.identity.class)).toEqual(["openai", "openai", "anthropic"]);
+			return { sent, openai, codex, claude };
+		}
+		const MEMORY: MockResponse = { content: ["Sam works at Globex."] };
+		const REFUSAL: MockResponse = {
+			stopReason: "error",
+			errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
+		};
+
+		it("skips the other OpenAI candidate after a cyber_policy refusal and answers on Claude, with one OpenAI send", async () => {
+			const { sent, openai, codex, claude } = candidates(provider => (provider === "openai" ? REFUSAL : MEMORY));
+			const { current, complete } = await startMemoryCompletion([openai, codex, claude]);
+
+			expect(await runInModelCallScope(current.agent.modelCallScope, () => complete("Sam works at Globex."))).toBe(
+				"Sam works at Globex.",
+			);
+			expect(sent).toEqual(["openai/gpt-5.5", "anthropic/claude-sonnet-4-6"]);
+		});
+
+		it("still tries the next OpenAI candidate after an ordinary failure, as before", async () => {
+			const { sent, openai, codex, claude } = candidates(provider =>
+				provider === "openai" ? { stopReason: "error", errorMessage: "400 Invalid request" } : MEMORY,
+			);
+			const { current, complete } = await startMemoryCompletion([openai, codex, claude]);
+
+			expect(await runInModelCallScope(current.agent.modelCallScope, () => complete("Sam works at Globex."))).toBe(
+				"Sam works at Globex.",
+			);
+			expect(sent).toEqual(["openai/gpt-5.5", "openai-codex/gpt-5.6-sol"]);
+		});
 	});
 
 	it("drops a late memory usage entry after the session changes", async () => {

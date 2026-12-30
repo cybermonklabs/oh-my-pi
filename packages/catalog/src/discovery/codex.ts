@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { Effort } from "../effort";
@@ -162,7 +163,7 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 
 		let payload: unknown;
 		try {
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			if (options.signal?.aborted) {
 				return null;

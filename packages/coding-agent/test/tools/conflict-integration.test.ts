@@ -264,6 +264,9 @@ const SIDE_ENDS_LIKE_CONTEXT = lines(
 
 const MALFORMED = /Malformed `conflict:\/\/\*` per-id block/;
 const TOKENS_ONLY = /only accepts the tokens @ours\/@theirs\/@base\/@both/;
+const EMPTY_THEIRS = lines("line 1", "<<<<<<< HEAD", "added(x)", "=======", ">>>>>>> feature/x", "line N");
+const EMPTY_OURS = lines("line 1", "<<<<<<< HEAD", "=======", "added(x)", ">>>>>>> feature/x", "line N");
+const EMPTY_BOTH = lines("line 1", "<<<<<<< HEAD", "=======", ">>>>>>> feature/x", "line N");
 const EMPTY_SIDES = lines(
 	"<<<<<<< A",
 	"a-ours",
@@ -368,13 +371,9 @@ const WRITE_CASES: WriteCase[] = [
 	],
 	["expands `@both` to ours then theirs", TWO_WAY, "conflict://1", "@both", "line 1\noldApi(x)\nnewApi(x)\nline N\n"],
 	// A side with no lines must resolve to no lines: no blank line is left behind.
-	[
-		"splices no lines for a token on an empty side",
-		lines("line 1", "<<<<<<< HEAD", "added(x)", "=======", ">>>>>>> feature/x", "line N"),
-		"conflict://1",
-		"@theirs",
-		"line 1\nline N\n",
-	],
+	["splices no lines for a token on an empty side", EMPTY_THEIRS, "conflict://1", "@theirs", "line 1\nline N\n"],
+	["splices no lines for `@ours` on an empty side", EMPTY_OURS, "conflict://1", "@ours", "line 1\nline N\n"],
+	["splices no lines for `@both` when both sides are empty", EMPTY_BOTH, "conflict://1", "@both", "line 1\nline N\n"],
 	[
 		"splices no lines for a bulk token on empty sides",
 		EMPTY_SIDES,
@@ -382,6 +381,22 @@ const WRITE_CASES: WriteCase[] = [
 		"@theirs",
 		"middle\ntail\n",
 		["Resolved 2 conflicts"],
+	],
+	[
+		"splices no lines for per-id directives on empty sides",
+		EMPTY_SIDES,
+		"conflict://*",
+		"1: @theirs\n2: @theirs\n",
+		"middle\ntail\n",
+		["Resolved 2 conflicts"],
+	],
+	["keeps one blank line for typed empty content", TWO_WAY, "conflict://1", "", "line 1\n\nline N\n"],
+	[
+		"keeps one typed blank line after an empty-side token",
+		EMPTY_THEIRS,
+		"conflict://1",
+		"@theirs\n\n",
+		"line 1\n\nline N\n",
 	],
 	[
 		"keeps every line of an `@ours` side that ends like the context below",

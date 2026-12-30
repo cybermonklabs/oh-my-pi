@@ -5,8 +5,9 @@
  * false or the session is disposed, `waitForSessionTransition()` once `isSessionTransitioning` is false
  * (the transition scope ended; a dispose that starts meanwhile does not end it), and `waitForQueueDrain()`
  * once `queuedMessageCount` is 0 or the session is disposed — at once when already satisfied and never
- * while held.
+ * while held. Wake-state subscriptions observe changes to `wakeSources` and disposal.
  */
+import type { WakeSources } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 /** A session flag that one of AgentSession's settle waits watches. */
 export type SettleFlag = "hasAdmittedSubmission" | "isStreaming" | "isRunActive" | "isSessionTransitioning";
@@ -32,6 +33,8 @@ export function settleFlags() {
 	let queuedMessageCount = 0;
 	let queueDrained: PromiseWithResolvers<void> | undefined;
 	let disposed = false;
+	let wakeSources: WakeSources | undefined;
+	const wakeStateListeners = new Set<() => void>();
 
 	const release = (flag: SettleFlag): void => {
 		cleared[flag]?.resolve();
@@ -65,6 +68,7 @@ export function settleFlags() {
 			if (!value) return;
 			for (const flag of RELEASED_ON_DISPOSE) release(flag);
 			releaseQueue();
+			for (const listener of wakeStateListeners) listener();
 		},
 		/** Resolves once `flag` is false (or on dispose for the flags AgentSession releases then): at once when already satisfied. */
 		whenCleared(flag: SettleFlag): Promise<void> {
@@ -77,6 +81,17 @@ export function settleFlags() {
 			if (queuedMessageCount === 0 || disposed) return Promise.resolve();
 			queueDrained ??= Promise.withResolvers<void>();
 			return queueDrained.promise;
+		},
+		get wakeSources(): WakeSources | undefined {
+			return wakeSources;
+		},
+		set wakeSources(value: WakeSources | undefined) {
+			wakeSources = value;
+			for (const listener of wakeStateListeners) listener();
+		},
+		subscribeWakeState(listener: () => void): () => void {
+			wakeStateListeners.add(listener);
+			return () => wakeStateListeners.delete(listener);
 		},
 	};
 }
@@ -121,6 +136,13 @@ export function fakeSettleSession() {
 		set isSessionTransitioning(value: boolean) {
 			flags.set("isSessionTransitioning", value);
 		},
+		get wakeSources(): WakeSources | undefined {
+			return flags.wakeSources;
+		},
+		set wakeSources(value: WakeSources | undefined) {
+			flags.wakeSources = value;
+		},
+		subscribeWakeState: flags.subscribeWakeState,
 		waitForAdmittedSubmissions: () => flags.whenCleared("hasAdmittedSubmission"),
 		waitForStreamEnd: () => flags.whenCleared("isStreaming"),
 		waitForRunEnd: () => flags.whenCleared("isRunActive"),

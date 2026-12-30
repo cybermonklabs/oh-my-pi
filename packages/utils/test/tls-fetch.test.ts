@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
-import { ExtraCaError, type FetchImpl, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
+import { type FetchImpl, PemPathError, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
 
 const SAMPLE_PEM =
 	"-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample/extra/ca/for/tests/1234567=\n-----END CERTIFICATE-----\n";
@@ -82,8 +82,15 @@ describe("wrapFetchForExtraCa", () => {
 		expect(ca).not.toContain(SAMPLE_PEM);
 	});
 
-	it("reports a missing configured bundle as ExtraCaError", async () => {
+	it("reports a missing configured bundle as PemPathError", async () => {
 		Bun.env.NODE_EXTRA_CA_CERTS = path.join(tmpDir, "missing.pem");
-		await expect(recordingFetch().call()).rejects.toBeInstanceOf(ExtraCaError);
+		await expect(recordingFetch().call()).rejects.toBeInstanceOf(PemPathError);
+	});
+
+	it("rejects a missing extensionless bundle before sending a request", async () => {
+		Bun.env.NODE_EXTRA_CA_CERTS = "corp-ca-bundle";
+		const fetchImpl = mock(async () => new Response("unexpected"));
+		await expect(wrapFetchForExtraCa(fetchImpl)(endpoint)).rejects.toBeInstanceOf(PemPathError);
+		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 });

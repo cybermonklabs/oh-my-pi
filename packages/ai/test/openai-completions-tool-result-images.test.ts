@@ -4,6 +4,7 @@ import { NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-g
 import type { ImageContent, Message, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { assistantMessage, completionsModel, genericCompat, gpt4oMini, toolResult } from "./helpers/tai8";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 
 const vision: Model<"openai-completions"> = { ...gpt4oMini, input: ["text", "image"] };
 const png = (data = "ZmFrZQ=="): ImageContent => ({ type: "image", data, mimeType: "image/png" });
@@ -95,6 +96,20 @@ describe("openai-completions convertMessages", () => {
 		const args = (messages[0] as { tool_calls: Array<{ function: { arguments: string } }> }).tool_calls[0]?.function
 			.arguments;
 		expect(JSON.parse(args ?? "")).toEqual({ path: "README.md" });
+	});
+
+	it("replays deeply nested tool arguments whole, as an object or JSON text", () => {
+		for (const argumentsValue of [nestedChain(), nestedChainJson()]) {
+			const messages = convert(
+				gpt4oMini,
+				{ role: "user", content: "Read README", timestamp: 0 },
+				callTurn({ arguments: argumentsValue as ToolCall["arguments"] }),
+			);
+			const assistant = messages.find(message => message.role === "assistant") as
+				| { tool_calls?: Array<{ function: { arguments: string } }> }
+				| undefined;
+			expect(assistant?.tool_calls?.[0]?.function.arguments).toBe(nestedChainJson());
+		}
 	});
 
 	// Issue #1859: text-only Qwen on consumer DashScope 400s on any `image_url` part even when

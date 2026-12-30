@@ -8,6 +8,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -59,7 +60,7 @@ export interface ParsedSlashCommand {
  */
 export type SlashCommandResult =
 	| undefined
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; error?: unknown }
 	| { prompt: string };
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
@@ -76,6 +77,14 @@ export interface SlashCommandRuntime {
 	warn?: (text: string) => void;
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
+	/**
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
+	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
+	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
+	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
+	 * the session or an extension runs a command of its own.
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
@@ -108,6 +117,7 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+<<<<<<< HEAD
 	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
 	setPlanMode?: (enabled: boolean) => Promise<void>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
@@ -116,12 +126,86 @@ export interface SlashCommandRuntime {
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+||||||| 571236a1085b
+=======
+	/**
+	 * The host's live voice call, which `/live on|off|status` drives. RPC mode provides it (its
+	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
+	 */
+	live?: SlashCommandLiveHost;
+	/** Run `/goal` through the host's goal controller. Refusals reject the command. */
+	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
+	/** Count of host aborts. Input read before a wait passes it back, so an abort during the wait refuses `/goal`. */
+	goalAbortGeneration?: () => number;
+>>>>>>> 899836acd5f0
 }
 
+<<<<<<< HEAD
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
+||||||| 571236a1085b
+=======
+export interface GoalCommandOptions {
+	queued?: boolean;
+	/** {@link SlashCommandRuntime.goalAbortGeneration} when the host received the command. Default: when it runs. */
+	abortGeneration?: number;
+	assertCurrent?: () => void;
+	/** Marks the tagged command taken after journal append, before notifying extensions; storage remains lazy. */
+	onGoalCommitted?: () => void;
+	/** The host retains this reservation and scope guard until the objective is admitted or fails. */
+	onFirstTurnReserved?: (release: () => void, assertCurrent: () => void) => void;
+}
+
+export interface GoalCommandResult {
+	message?: string;
+	prompt?: string;
+}
+
+/** State of a host's live voice call, as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			/** Where the call goes: `codex`, `openai` (GPT-Live), or the `live.endpoint` server's base URL. */
+			provider: string;
+			/** The voice in use; none on GPT-Live's API (`live.provider: openai`), which gets none from omp. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+
+/** One live voice call at a time on the host's audio (microphone and speaker). */
+export interface SlashCommandLiveHost {
+	/** Starts a call; resolves once it records, rejects with the reason it cannot start. */
+	start(): Promise<{ voice?: string }>;
+	/** Ends the call, if one is open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
+
+/**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`, including the host's live voice call.
+ * Request-scoped cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+	| "live"
+	| "runGoalCommand"
+	| "goalAbortGeneration"
+>;
+>>>>>>> 899836acd5f0
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
@@ -155,6 +239,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */
 	acpInputHint?: string;
+	/**
+	 * Not offered to ACP clients (`available_commands_update`), though ACP still runs `handle` when the
+	 * command is typed: the command needs what no ACP host has (`/live` drives the host's live call, which
+	 * only RPC mode and the terminal run), so ACP answers it as not available. RPC mode still lists it.
+	 */
+	acpHidden?: boolean;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
 	/**
@@ -172,5 +262,5 @@ export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =
 	| false
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; error?: unknown }
 	| { prompt: string };

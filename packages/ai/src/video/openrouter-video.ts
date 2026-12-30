@@ -4,6 +4,7 @@ import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type {
 	VideoAudioReference,
 	VideoContent,
@@ -37,10 +38,6 @@ const videoJobSchema = type({
 	"error?": "string",
 	"usage?": "object",
 });
-
-function videoBaseUrl(model: Model<Api>): string {
-	return model.baseUrl.replace(/\/+$/, "");
-}
 
 async function responseError(response: Response, model: Model<Api>): Promise<VideoApiError> {
 	const { detail, code } = await readOpenAIErrorEnvelope(response);
@@ -137,10 +134,11 @@ async function authenticatedFetch(
 	init?: Omit<RequestInit, "signal">,
 ): Promise<Response> {
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}${path}`;
 	return withAuth(
 		options.apiKey,
 		async key => {
-			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
+			const response = await fetchImpl(url, {
 				...init,
 				headers: {
 					...(await mediaRequestHeaders(model, options.sessionId, options.signal)),

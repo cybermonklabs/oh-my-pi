@@ -52,14 +52,20 @@ describe("task wire schema", () => {
 		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
 	});
 
-	it("rejects model arrays for the per-call model field", () => {
+	it("keeps model arrays unchanged for placeholder normalization and preflight refusal", () => {
 		const schema = getTaskSchema({
 			isolationEnabled: false,
 			batchEnabled: false,
 			effortEnabled: true,
 			perCallModel: true,
 		});
-		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] }) instanceof type.errors).toBe(true);
+		const populated = schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] });
+		expect(populated instanceof type.errors).toBe(false);
+		expect((populated as { model?: unknown }).model).toEqual(["openai/gpt-5.4"]);
+		// The empty form survives as an array too, which is what lets dispatch see it as naming nothing.
+		const empty = schema({ task: "x", solutionSpace: "c", model: [] });
+		expect(empty instanceof type.errors).toBe(false);
+		expect((empty as { model?: unknown }).model).toEqual([]);
 	});
 
 	it.each([

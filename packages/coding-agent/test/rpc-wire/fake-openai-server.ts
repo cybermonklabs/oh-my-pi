@@ -11,6 +11,8 @@
  *
  * Replies, by the conversation's last message:
  * - a tool result → text `tool said: <result text>`
+ * - in a request that offers no tools → text `pong`. Such a request is omp's own, as
+ *   for a compaction's summary: it quotes the conversation, the words below included
  * - a user message containing `echo_host` → a call to the `echo_host` tool with
  *   `{"message": "hello"}` (through a `bash` tool command on `echo_host` when the tool
  *   is mounted as a command)
@@ -46,6 +48,7 @@ function scriptedReply(request: ChatRequest): Reply {
 	const last = messages.at(-1);
 	if (last?.role === "tool") return { text: `tool said: ${messageText(last.content)}` };
 	const offered = new Set((request.tools ?? []).map(tool => tool.function?.name));
+	if (offered.size === 0) return { text: "pong" };
 	const userText = last?.role === "user" ? messageText(last.content) : "";
 	const runRequest = /\brun_command (\S[^\n]*)/.exec(userText);
 	if (runRequest) return { tool: "bash", args: { command: runRequest[1] } };

@@ -200,7 +200,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "live_start",
+<<<<<<< HEAD
 		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
+||||||| 571236a1085b
+		doc: "Start a live voice session bound to this session; returns the voice in use.",
+=======
+		doc: "Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`.",
+>>>>>>> 899836acd5f0
 		params: { "voice?": "string", "instructions?": "string" },
 		result: { "voice?": "string" },
 		unwrap: "voice",

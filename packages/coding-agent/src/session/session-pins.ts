@@ -90,10 +90,10 @@ export function unpinSession(sessionId: string, agentDir: string = getAgentDir()
  * caller's order (recency) is preserved. Unknown ids are a no-op so stale
  * pins for deleted sessions never disturb the listing.
  */
-export function sortPinnedFirst(sessions: SessionInfo[], pinnedIds: ReadonlySet<string>): SessionInfo[] {
+export function sortPinnedFirst<T extends Pick<SessionInfo, "id">>(sessions: T[], pinnedIds: ReadonlySet<string>): T[] {
 	if (pinnedIds.size === 0) return sessions;
-	const top: SessionInfo[] = [];
-	const rest: SessionInfo[] = [];
+	const top: T[] = [];
+	const rest: T[] = [];
 	for (const session of sessions) (pinnedIds.has(session.id) ? top : rest).push(session);
 	return top.length > 0 ? [...top, ...rest] : sessions;
 }

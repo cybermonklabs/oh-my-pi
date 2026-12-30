@@ -7,8 +7,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
 import { TempDir } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { DAEMON_DIR_ENV } from "../../src/daemon/protocol";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
+||||||| 571236a1085b
+=======
+import { createProductionChildEnv } from "../../../../scripts/test-env";
+import { UnleasedSessionStorage } from "../helpers/unleased-session-storage";
+>>>>>>> 899836acd5f0
 
 const MODEL = "hai-proxy/anthropic--claude-4.6-opus";
 
@@ -128,7 +134,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			keepDraft: "draft A",
 			storage: new SignalingDeleteStorage(attemptPath),
 		});
-		const termB = SessionManager.create(tempDir.path(), tempDir.path());
+		const termB = SessionManager.create(tempDir.path(), tempDir.path(), new UnleasedSessionStorage());
 		await termB.setSessionFile(file);
 		expect(await termB.consumeDraft()).toBe("draft A");
 
@@ -136,7 +142,13 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
+<<<<<<< HEAD
 				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },
+||||||| 571236a1085b
+				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+=======
+				env: createProductionChildEnv({ PATH: process.env.PATH }),
+>>>>>>> 899836acd5f0
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "ignore",

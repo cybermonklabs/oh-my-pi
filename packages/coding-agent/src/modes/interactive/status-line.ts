@@ -25,10 +25,19 @@ import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import type { VcsHeadState } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
+<<<<<<< HEAD
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
+||||||| 571236a1085b
+import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import type { AgentViewSession } from "../../session/agent-session-handle";
+=======
+import { getActiveProfile, getProjectDir, logger } from "@oh-my-pi/pi-utils";
+import type { AgentViewSession } from "../../session/agent-session-handle";
+>>>>>>> 0937feb22ad2
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -51,6 +60,10 @@ import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
+/** Back off on the smaller of two consecutive status durations, not a one-off index repair. */
+const GIT_STATUS_BACKOFF_FACTOR = 5;
+/** Report a slow status once per repository. */
+const GIT_STATUS_SLOW_LOG_MS = 1_000;
 /** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
 const USAGE_TTL_MS = 5 * 60_000;
 /** First usage fetch waits this long so startup paints first. */
@@ -69,6 +82,11 @@ function linkedWorktreeNames(
 	const base = path.basename(linked.primaryRoot);
 	const projectName = base.endsWith(".git") ? base.slice(0, -4) : base;
 	return projectName ? { projectName, worktreeName: path.basename(linked.root) } : undefined;
+}
+
+/** Which branch and commit HEAD is at; undefined when there is none to read. */
+function headKey(head: VcsHeadState | null | undefined): string | undefined {
+	return head ? `${head.kind}\0${head.refName ?? ""}\0${head.commit ?? ""}` : undefined;
 }
 
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
@@ -159,6 +177,11 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+<<<<<<< HEAD
+||||||| 571236a1085b
+=======
+	/** One run-state listener per session with an open window: its run can end while another session is in view. */
+>>>>>>> 0937feb22ad2
 	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
@@ -174,6 +197,13 @@ export class SessionStatusLine implements StatusLineModel {
 	#vcsStale = true;
 	/** When the last git/jj read started. */
 	#vcsReadAt = 0;
+	/** Additional delay after a sustained slow git status, measured from its completion. */
+	#gitStatusReadAfter = 0;
+	#gitStatusCwd: string | undefined;
+	/** Where HEAD was when the last git status started (see {@link headKey}). */
+	#gitStatusHead: string | undefined;
+	#gitStatusPrevElapsedMs = 0;
+	#gitStatusSlowLogged = false;
 	/** A read was skipped as too soon after the last one; paid by {@link #settleVcs}. */
 	#vcsOwed = false;
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
@@ -387,6 +417,12 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityEnd(): void {
+<<<<<<< HEAD
+||||||| 571236a1085b
+=======
+		// The queued agent_end of an earlier run: the open window is the present run's.
+		if (this.#session.runStartedAt !== undefined) return;
+>>>>>>> 0937feb22ad2
 		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
@@ -499,12 +535,31 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#startupContext = undefined;
 			const existing = this.#meters.get(session);
+<<<<<<< HEAD
 			if (existing?.since !== undefined && !hasOpenRun(session)) {
 				this.#clearOpenMeterWatcher(session);
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;
+||||||| 571236a1085b
+=======
+			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+				this.#clearOpenMeterWatcher(session);
+				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				existing.since = undefined;
+			}
+			// A run first seen under way, or begun while another session was in view, counts from its own start.
+			const meter = this.#meter();
+			if (meter.since === undefined && session.runStartedAt !== undefined) {
+				meter.since = session.runStartedAt;
+				this.#watchOpenMeter(session);
+>>>>>>> 0937feb22ad2
 			}
 			this.#attach(session);
+<<<<<<< HEAD
+||||||| 571236a1085b
+=======
+			this.#clock.set(Date.now());
+>>>>>>> 0937feb22ad2
 			this.#syncClock();
 		}
 		this.refresh();
@@ -537,6 +592,8 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsGeneration++;
 		this.#vcs.set(undefined);
 		this.#vcsStale = true;
+		this.#gitStatusReadAfter = 0;
+		this.#gitStatusPrevElapsedMs = 0;
 		if (this.#lastPr) {
 			this.#lastPr = undefined;
 			this.#onPullRequest?.(undefined);
@@ -557,9 +614,14 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+<<<<<<< HEAD
 		for (const unsubscribe of this.#openMeterWatchers.values()) {
 			unsubscribe();
 		}
+||||||| 571236a1085b
+=======
+		for (const unsubscribe of this.#openMeterWatchers.values()) unsubscribe();
+>>>>>>> 0937feb22ad2
 		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
@@ -877,10 +939,37 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	}
 
+	/**
+	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
+	 * slow-status delay, so that it no longer holds the next status back.
+	 */
+	#dropDelayIfHeadMoved(): void {
+		const cwd = this.#gitStatusCwd;
+		if (cwd === undefined || Date.now() >= this.#gitStatusReadAfter) return;
+		try {
+			const head = headKey((vcs.repoForDisplay(cwd) ?? vcs.repo(cwd))?.asGit()?.headSync());
+			if (head === undefined || head === this.#gitStatusHead) return;
+		} catch {
+			return;
+		}
+		this.#gitStatusReadAfter = 0;
+		if (!this.#vcsTimer) return;
+		clearTimeout(this.#vcsTimer);
+		this.#vcsTimer = undefined;
+		this.#settleVcs();
+	}
+
+	/** Whether a slow git status holds the next read back beyond {@link VCS_READ_INTERVAL_MS}; a fast one's delay ends within it. */
+	#slowStatusHoldsBack(): boolean {
+		return this.#gitStatusReadAfter > this.#vcsReadAt + VCS_READ_INTERVAL_MS;
+	}
+
 	/** The repository may have changed: read again on the next paint, or owe the read when the last one started too recently. */
 	#markVcsStale(): void {
-		if (Date.now() - this.#vcsReadAt >= VCS_READ_INTERVAL_MS) this.#vcsStale = true;
-		else this.#vcsOwed = true;
+		if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
+		if (Date.now() >= Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter)) {
+			this.#vcsStale = true;
+		} else this.#vcsOwed = true;
 	}
 
 	/** Nothing will mark the facts stale for a while (the run yielded): pay an owed read once the interval has passed. */
@@ -889,16 +978,23 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsTimer = setTimeout(
 			() => {
 				this.#vcsTimer = undefined;
+				if (Date.now() < this.#gitStatusReadAfter) {
+					this.#settleVcs();
+					return;
+				}
 				if (this.#disposed) return;
 				this.#vcsStale = true;
 				this.refresh();
 			},
-			Math.max(0, this.#vcsReadAt + VCS_READ_INTERVAL_MS - Date.now()),
+			Math.max(0, Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now()),
 		);
 		this.#vcsTimer.unref?.();
 	}
 
 	async #readVcs(cwd: string, wantsPr: boolean): Promise<void> {
+		const previousReadAt = this.#vcsReadAt;
+		const owed = this.#vcsOwed || this.#vcsStale;
+		const settling = this.#vcsTimer !== undefined || this.#vcsStale;
 		this.#vcsInFlight = true;
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
@@ -909,20 +1005,62 @@ export class SessionStatusLine implements StatusLineModel {
 		const generation = this.#vcsGeneration;
 		let next: VcsSnapshot | undefined;
 		try {
+			this.#dropDelayIfHeadMoved();
 			const active = statusLineHost.resolveActiveRepo(cwd);
 			const gitCwd = active?.repoRoot ?? cwd;
 			const repository = vcs.repoForDisplay(gitCwd) ?? vcs.repo(gitCwd);
+			const git = repository?.asGit();
+			const cached = git && this.#gitStatusCwd === gitCwd ? this.#vcs.peek() : undefined;
+			const reuseStatus = cached?.cwd === cwd && Date.now() < this.#gitStatusReadAfter;
+			// A newly visible PR can resolve now without repeating a slow status or clearing an owed refresh.
+			if (reuseStatus) {
+				this.#vcsReadAt = previousReadAt;
+				this.#vcsOwed = owed;
+				if (settling) this.#settleVcs();
+			}
 			if (!repository) {
 				next = { cwd, branch: null, status: null, pr: null };
 			} else {
-				const git = repository.asGit();
-				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
+				const headBranch = (head: VcsHeadState | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
-				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
+				const head = git?.headSync();
+				const branch = git ? headBranch(head) : ((await repository.label()) ?? null);
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
+				if (this.#gitStatusCwd !== gitCwd) {
+					this.#gitStatusCwd = gitCwd;
+					this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusReadAfter = 0;
+					this.#gitStatusSlowLogged = false;
+				}
+				let status = reuseStatus ? cached.status : null;
+				if (!reuseStatus) {
+					const at = headKey(head);
+					// A checkout rewrites the index, so what a status costs has likely changed: measure it anew.
+					if (at !== this.#gitStatusHead) this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusHead = at;
+					const startedAt = Date.now();
+					status = (await repository.statusSummary().catch(() => null)) ?? null;
+					const elapsedMs = Date.now() - startedAt;
+					if (git && !this.#disposed && generation === this.#vcsGeneration) {
+						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
+						this.#gitStatusPrevElapsedMs = elapsedMs;
+						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
+						if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
+						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
+							this.#gitStatusSlowLogged = true;
+							logger.warn("status-line.git-status-slow", {
+								cwd: gitCwd,
+								elapsedMs,
+								nextRefreshMs: Math.max(
+									0,
+									Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now(),
+								),
+							});
+						}
+					}
+				}
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
 				// The default branch has no pull request of its own: no lookup for it.
 				const pr =
@@ -944,6 +1082,11 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#vcsInFlight = false;
 		}
 		if (this.#disposed) return;
+		if (this.#vcsStale && Date.now() < this.#gitStatusReadAfter) {
+			this.#vcsStale = false;
+			this.#vcsOwed = true;
+			this.#settleVcs();
+		}
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;

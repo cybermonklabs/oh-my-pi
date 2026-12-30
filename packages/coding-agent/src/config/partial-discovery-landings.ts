@@ -1,7 +1,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { DiscoveryProviderConfig } from "./model-discovery";
-import type { BuiltInDiscoveryResult } from "./model-provider-discovery";
+import type { BuiltInDiscoveryPass } from "./model-provider-discovery";
 
 /** How long answered providers gather before they land together: every landing recomposes the catalog. */
 const PARTIAL_LANDING_DELAY_MS = 100;
@@ -10,6 +10,8 @@ const PARTIAL_LANDING_DELAY_MS = 100;
 export interface ConfiguredModelDiscoveryResult {
 	models: Model<Api>[];
 	replaceRuntimeModels: boolean;
+	/** The rows land beside the provider's running rows and remove none (a runtime key's list). */
+	additive?: boolean;
 }
 
 /** One configured provider's discovery outcome within a discovery pass. */
@@ -25,11 +27,11 @@ export type ConfiguredDiscoveryPassResult = ConfiguredModelDiscoveryResult & { p
 export class PartialDiscoveryLandings {
 	readonly #land: (
 		configured: readonly ConfiguredDiscoveryPassResult[],
-		builtIn: BuiltInDiscoveryResult,
+		builtIn: BuiltInDiscoveryPass,
 	) => Promise<void>;
 	readonly #landed = new Set<string>();
 	#configured: ConfiguredDiscoveryPassResult[] = [];
-	#builtIn: BuiltInDiscoveryResult[] = [];
+	#builtIn: BuiltInDiscoveryPass[] = [];
 	/** Providers with a result waiting for the next landing. */
 	#waiting: string[] = [];
 	#timer: Timer | undefined;
@@ -37,7 +39,7 @@ export class PartialDiscoveryLandings {
 	#closed = false;
 
 	constructor(
-		land: (configured: readonly ConfiguredDiscoveryPassResult[], builtIn: BuiltInDiscoveryResult) => Promise<void>,
+		land: (configured: readonly ConfiguredDiscoveryPassResult[], builtIn: BuiltInDiscoveryPass) => Promise<void>,
 	) {
 		this.#land = land;
 	}
@@ -53,7 +55,7 @@ export class PartialDiscoveryLandings {
 	}
 
 	/** `result` must be everything the pass discovers for `provider`: landing replaces its whole runtime layer. */
-	addBuiltIn(provider: string, result: BuiltInDiscoveryResult): void {
+	addBuiltIn(provider: string, result: BuiltInDiscoveryPass): void {
 		this.#builtIn.push(result);
 		this.#add(provider, result.replaceRuntimeProviders.size > 0);
 	}
@@ -82,10 +84,12 @@ export class PartialDiscoveryLandings {
 	async #landWaiting(): Promise<void> {
 		const providers = this.#waiting;
 		const configured = this.#configured;
-		const builtIn: BuiltInDiscoveryResult = {
+		const builtIn: BuiltInDiscoveryPass = {
 			models: this.#builtIn.flatMap(result => result.models),
 			authoritativeProviders: new Set(this.#builtIn.flatMap(result => [...result.authoritativeProviders])),
 			replaceRuntimeProviders: new Set(this.#builtIn.flatMap(result => [...result.replaceRuntimeProviders])),
+			additiveProviders: new Set(this.#builtIn.flatMap(result => [...(result.additiveProviders ?? [])])),
+			payloads: new Map(this.#builtIn.flatMap(result => [...result.payloads])),
 		};
 		this.#waiting = [];
 		this.#configured = [];

@@ -74,6 +74,7 @@ describe("task agent revived after its run ended", () => {
 			agent: AGENT,
 			parentToolCallId: "tc-task",
 			onWakeJob: spawned?.onWakeJob,
+			storeMaskCwd: "/tmp",
 		});
 
 		const finish = observer?.([parentMessage("retry")]);

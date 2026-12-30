@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { buildVersionDefine, releaseBuildVersion } from "./compile-binary";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
@@ -34,12 +35,11 @@ const inlineNativeNoticesPlugin: Bun.BunPlugin = {
 
 // Heavy, lazily-used third-party leaf deps. Each is a declared `dependency`, so the
 // published package resolves it from node_modules at runtime; bundling only embeds a
-// redundant copy that bloats dist/cli.js. NEVER add a patched dependency here — the
-// bundle is where a root `patchedDependencies` patch is baked in, so an externalized
-// import would load the unpatched npm package in users' installs (currently
-// @ark/schema is patched, so it — and arktype, which pulls @ark/schema — stay
-// bundled).
-const RUNTIME_EXTERNAL = ["puppeteer-core", "@babel/parser"];
+// redundant copy that bloats dist/cli.js. A root `patchedDependencies` patch reaches
+// users' installs only through the bundle: an externalized import loads the unpatched
+// npm package. So @babel/parser, which is patched, stays bundled; puppeteer-core is
+// patched too but external, and its patch does not reach installs from npm.
+const RUNTIME_EXTERNAL = ["puppeteer-core"];
 
 async function runCommand(command: string[]): Promise<void> {
 	const proc = Bun.spawn(command, {
@@ -118,6 +118,9 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			define: {
 				"process.env.PI_BUNDLED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify(docsPayload.payload),
+				// The release tag from OMP_BUILD_VERSION, empty without one, so an npm install's
+				// environment cannot rename what `omp --version` prints.
+				...buildVersionDefine(releaseBuildVersion()),
 			},
 			minify: {
 				whitespace: true,

@@ -1,9 +1,24 @@
 import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import type { SessionEntry } from "./session-entries";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
+import {
+	assistantToolCallContent,
+	type ColdToolCall,
+	type ColdToolStart,
+	coldToolCallsMark,
+	coldToolStartMark,
+} from "./cold-message";
+import {
+	registerSessionEntryIndex,
+	type SessionEntryIndexHooks,
+	type SessionEntryIndexKind,
+} from "./session-entry-indexes";
+import { type JobResultData, jobResultOf } from "./transcript/tool-execution";
+import type { CustomEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
@@ -88,7 +103,8 @@ function readPendingToolCalls(value: unknown): PendingToolCallDiagnostic[] | und
 	return value;
 }
 
-function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
+/** The `session_exit` record `entry` carries, or undefined when it is none or malformed. */
+export function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 	if (entry.type !== "custom" || entry.customType !== SESSION_EXIT_CUSTOM_TYPE || !isObject(entry.data)) {
 		return undefined;
 	}
@@ -147,10 +163,12 @@ function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callI
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "user") return undefined;
-		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
+		if (message.role !== "assistant") continue;
+		const content = assistantToolCallContent(entry);
+		if (!content.some(isToolCallContent)) continue;
 		const callIds: string[] = [];
-		for (const part of message.content) {
-			if (part.type === "toolCall") callIds.push(part.id);
+		for (const part of content) {
+			if (part?.type === "toolCall") callIds.push(part.id);
 		}
 		return { index, callIds };
 	}
@@ -167,6 +185,8 @@ export interface InterruptedTurnOptions {
 	 * crash, SIGKILL or power loss records none): `omp --restore` says so.
 	 */
 	assumeExit?: boolean;
+	/** The read's time (Unix ms): the time of an assumed exit. The clock's by default. */
+	now?: number;
 }
 
 /** A turn its process left unfinished: the branch's last message and when the process ended. */
@@ -213,6 +233,18 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
 }
 
 /**
+ * The current conversation's tail, with idle eval snapshots ignored as in
+ * `findTailIndex`. Nothing before the last `/clear` can be its tail.
+ */
+export function conversationTail(
+	entries: readonly SessionEntry[],
+): { index: number; message: AgentMessage } | undefined {
+	const index = findTailIndex(entries);
+	const entry = index >= 0 ? entries[index] : undefined;
+	return entry?.type === "message" ? { index, message: entry.message } : undefined;
+}
+
+/**
  * The turn a branch's last process left unfinished: a non-terminal message tail
  * ({@link findTailIndex}: a prompt or tool results the model never answered, tool calls
  * without results) followed by a process exit, recorded or (with `assumeExit`) assumed.
@@ -223,28 +255,13 @@ function findUnfinishedTurn(
 	entries: readonly SessionEntry[],
 	options?: InterruptedTurnOptions,
 ): UnfinishedTurn | undefined {
-	let exitIndex = -1;
-	let exit: SessionExitData | undefined;
-	for (let index = entries.length - 1; index >= 0; index--) {
-		if (entries[index]!.type === "reset_boundary") break;
-		const candidate = readSessionExit(entries[index]!);
-		if (!candidate) continue;
-		exitIndex = index;
-		exit = candidate;
-		break;
+	const last = conversationTail(entries);
+	if (!last) return undefined;
+	const { index: tailIndex, message: tail } = last;
+	if (tail.role === "assistant") {
+		const entry = entries[tailIndex]!;
+		if (entry.type !== "message" || !assistantToolCallContent(entry).some(isToolCallContent)) return undefined;
 	}
-
-	const tailIndex = findTailIndex(entries);
-	const tailEntry = tailIndex >= 0 ? entries[tailIndex] : undefined;
-	const tail: AgentMessage | undefined = tailEntry?.type === "message" ? tailEntry.message : undefined;
-	if (!tail) return undefined;
-	if (!exit || tailIndex > exitIndex) {
-		if (!options?.assumeExit) return undefined;
-		exit = { reason: "restore", kind: "process_exit", recordedAt: new Date().toISOString() };
-	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
-		return undefined;
-	}
-	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
 
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
@@ -258,6 +275,21 @@ function findUnfinishedTurn(
 		tail.role === "toolResult" &&
 		(previousAssistant?.stopReason === "error" || previousAssistant?.stopReason === "aborted")
 	) {
+		return undefined;
+	}
+	let exit: SessionExitData | undefined;
+	for (let index = entries.length - 1; index > tailIndex; index--) {
+		exit = readSessionExit(entries[index]!);
+		if (exit) break;
+	}
+	if (!exit) {
+		if (!options?.assumeExit) return undefined;
+		exit = {
+			reason: "restore",
+			kind: "process_exit",
+			recordedAt: new Date(options?.now ?? Date.now()).toISOString(),
+		};
+	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
 		return undefined;
 	}
 	return { tail, previousAssistant, recordedAt: exit.recordedAt };
@@ -294,7 +326,7 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 	}
 	for (let index = abortIndex - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (entry.type === "reset_boundary") return false;
 		if (entry.type !== "message" && entry.type !== "custom_message") continue;
 		if (!isEvalSnapshotEntry(entry)) return false;
 		return !hasRestorableTurn(entries.slice(0, index + 1));
@@ -303,13 +335,34 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 }
 
 /**
+ * Whether `message` ended its turn because no request could resolve the
+ * provider's key (`credentialUnavailable`), even after the turn's retries.
+ * Nothing was sent and nobody chose to stop, so the turn stays unfinished. A
+ * turn the provider refused or that failed otherwise does not carry the field.
+ */
+function isCredentialUnavailableTurn(message: AgentMessage): boolean {
+	return message.role === "assistant" && message.stopReason === "error" && message.credentialUnavailable === true;
+}
+
+/**
+ * Whether the branch's last turn ended because no request could resolve its
+ * provider's key ({@link isCredentialUnavailableTurn}): its last message, after its
+ * last `/clear`, is that marked error.
+ */
+export function endsOnCredentialUnavailableTurn(entries: readonly SessionEntry[]): boolean {
+	const tail = conversationTail(entries);
+	return tail !== undefined && isCredentialUnavailableTurn(tail.message);
+}
+
+/**
  * Whether `omp --restore` has a turn to go on with on this branch: one its last
- * process left unfinished ({@link findUnfinishedTurn}, the exit assumed), or one exit
- * recovery already closed that nothing followed, not even a normal exit, unless that
- * abort only closed an idle eval snapshot ({@link isFalseAbortAfterSnapshot}).
+ * process left unfinished, one exit recovery closed (unless it only closed an
+ * idle eval snapshot), or a credential-unavailable turn even after a normal exit.
+ * `/clear` ends the conversation; a stopped retry's aborted record ends its turn.
  */
 export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
-	const tailIndex = findTailIndex(entries);
+	if (endsOnCredentialUnavailableTurn(entries)) return true;
+	const tailIndex = conversationTail(entries)?.index ?? -1;
 	if (tailIndex < 0) return false;
 	for (let index = entries.length - 1; index > tailIndex; index--) {
 		if (readSessionExit(entries[index]!)?.kind === "normal") return false;
@@ -337,6 +390,24 @@ export function createInterruptedTurnAbortMessage(
 	if (!model) return undefined;
 
 	const recordedAt = Date.parse(turn.recordedAt);
+	return createTurnAbortRecord(
+		model,
+		INTERRUPTED_TURN_ERROR,
+		Number.isFinite(recordedAt) ? recordedAt : (options?.now ?? Date.now()),
+	);
+}
+
+/**
+ * The assistant record that ends a turn as aborted: no content, no usage, written
+ * under `model`'s identity, with `errorMessage` saying why the turn ended. Exit
+ * recovery closes an interrupted turn with one; a retry the user stops closes its
+ * turn with one too.
+ */
+export function createTurnAbortRecord(
+	model: AssistantModelMetadata,
+	errorMessage: string,
+	timestamp: number,
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -352,9 +423,64 @@ export function createInterruptedTurnAbortMessage(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "aborted",
-		errorMessage: INTERRUPTED_TURN_ERROR,
-		timestamp: Number.isFinite(recordedAt) ? recordedAt : Date.now(),
+		errorMessage,
+		timestamp,
 	};
+}
+
+/**
+ * Whether an abort stops a turn or cuts it off (its process is going away), as the
+ * reason the session's agent aborts with carries it to what runs under the turn: a
+ * sync subagent's run follows its parent's turn.
+ */
+export type TurnAbortKind = "stop" | "cutOff";
+
+/**
+ * The field that marks the platform's own abort reason with its kind
+ * ({@link plainTurnAbortReason}). The thread RPC carries an error's own fields,
+ * enumerable or not, and rebuilds a `DOMException` named `AbortError` as one, so the
+ * marked reason crosses a worker thread with its mark.
+ */
+const TURN_ABORT_KIND_FIELD = "turnAbortKind";
+
+/**
+ * The reason for an abort that gives none of its own: the platform's own abort
+ * reason (a `DOMException` named `AbortError`, which every abort label reads as a
+ * plain abort), marked with `kind`.
+ */
+export function plainTurnAbortReason(kind: TurnAbortKind): DOMException {
+	const controller = new AbortController();
+	controller.abort();
+	const reason: DOMException = controller.signal.reason;
+	Object.defineProperty(reason, TURN_ABORT_KIND_FIELD, { value: kind, configurable: true });
+	return reason;
+}
+
+/**
+ * The reason the jobs a session owns abort with as it ends, whose kind a subagent of
+ * each job reads: a stop or a cut-off marks the platform's own abort reason with it
+ * ({@link plainTurnAbortReason}); a shutdown, and an end that names no kind, give the
+ * job manager's shutdown reason, which cuts them off, so the task executor parks their
+ * subagents and `omp --restore` goes on with them.
+ */
+export function ownedJobsAbortReason(end: "shutdown" | TurnAbortKind | undefined): unknown {
+	return end === "stop" || end === "cutOff" ? plainTurnAbortReason(end) : ASYNC_JOB_MANAGER_SHUTDOWN_REASON;
+}
+
+/**
+ * The kind of abort a reason gives a turn. The interrupted-turn reason cuts the
+ * turn off. Any other reason that carries its own text or identity stops it: other
+ * text, a symbol, an error, a plain object. The platform's own abort reason (a
+ * `DOMException` named `AbortError`) says its kind when it is marked
+ * ({@link plainTurnAbortReason}); unmarked, like no reason at all, it cuts the turn
+ * off: nothing tells it apart from a process going away.
+ */
+export function turnAbortKind(reason: unknown): TurnAbortKind {
+	if (typeof reason === "string") return reason === INTERRUPTED_TURN_ERROR ? "cutOff" : "stop";
+	if (typeof reason === "symbol") return "stop";
+	if (typeof reason !== "object" || reason === null) return "cutOff";
+	if (!(reason instanceof DOMException) || reason.name !== "AbortError") return "stop";
+	return Reflect.get(reason, TURN_ABORT_KIND_FIELD) === "stop" ? "stop" : "cutOff";
 }
 
 /**
@@ -370,20 +496,118 @@ export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]):
 	return false;
 }
 
+/**
+ * The calls of a restored turn's cut-off batch that `omp --restore` does not run again, each with
+ * the subagents it started: those restore relaunched now (`relaunched`), and those an earlier
+ * restore already relaunched for it that are not running now (`ran`: the call's result on the
+ * branch is that restore's skip, {@link isRestoreSkippedCallResult}).
+ */
+export interface RestoreSkippedCalls {
+	relaunched?: Readonly<Record<string, readonly string[]>>;
+	ran?: Readonly<Record<string, readonly string[]>>;
+}
+
+/** How every skip result {@link restoreSkippedCallReason} writes begins. */
+const RESTORE_SKIPPED_CALL_PREFIX = "This call was cut off when the previous process ended and is not run again:";
+
+/**
+ * The flag a skip result's `details` carry (`{ [RESTORE_SKIPPED_CALL_DETAIL]: true }`): the session
+ * sets it on the result of a call it did not run again, and {@link isRestoreSkippedCallResult}
+ * reads only it, so no result text, which a tool or the model can write, reads as a skip.
+ */
+export const RESTORE_SKIPPED_CALL_DETAIL = "restoreSkippedCall";
+
+/**
+ * The result text of a cut-off call `omp --restore` does not run again because it started
+ * subagents: those restore relaunched (`relaunched`), whose results arrive when they are done, and
+ * those that ran before (`ran`), whose results did not reach the session. The call's other work
+ * did not run: a call that started any subagent is not run again, so work it had not started yet
+ * (a later item, the rest of a cell) is the model's to start again.
+ */
+export function restoreSkippedCallReason(relaunched: readonly string[], ran: readonly string[] = []): string {
+	const parts: string[] = [];
+	if (relaunched.length === 1) {
+		parts.push(
+			`Subagent ${relaunched[0]} it started was relaunched by --restore and goes on with its work. Its result arrives when it is done (as its own follow-up turn unless a \`wait\` takes it).`,
+		);
+	} else if (relaunched.length > 1) {
+		parts.push(
+			`Subagents ${relaunched.join(", ")} it started were relaunched by --restore and go on with their work. Each result arrives when it is done (as its own follow-up turn unless a \`wait\` takes it).`,
+		);
+	}
+	if (ran.length === 1) {
+		parts.push(
+			`Subagent ${ran[0]} it started is not running: it ran before the previous process ended, and its result did not reach this session; read it with \`read agent://${ran[0]}\`.`,
+		);
+	} else if (ran.length > 1) {
+		parts.push(
+			`Subagents ${ran.join(", ")} it started are not running: they ran before the previous process ended, and their results did not reach this session; read each with \`read agent://<id>\`.`,
+		);
+	}
+	return `${RESTORE_SKIPPED_CALL_PREFIX} ${parts.join(" ")} Do not start that work again. Any of this call's work that had not started when it was cut off did not run either: start that again if it is still needed.`;
+}
+
+/**
+ * Whether `message` is the result a call `omp --restore` did not run again got: an error tool
+ * result whose `details` carry {@link RESTORE_SKIPPED_CALL_DETAIL}. Its text
+ * ({@link restoreSkippedCallReason}) is for the model and is not read.
+ */
+export function isRestoreSkippedCallResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || !message.isError) return false;
+	const { details } = message;
+	return (
+		typeof details === "object" &&
+		details !== null &&
+		(details as Record<string, unknown>)[RESTORE_SKIPPED_CALL_DETAIL] === true
+	);
+}
+
+/** Adds the child's receipt to a failed call before the model sees the restored turn. */
+export function restoreSkippedCallResult(
+	result: ToolResultMessage,
+	options: RestoreSkippedCalls,
+): ToolResultMessage | undefined {
+	if (!result.isError) return undefined;
+	const relaunched = options.relaunched?.[result.toolCallId] ?? [];
+	const ran = options.ran?.[result.toolCallId] ?? [];
+	if (relaunched.length === 0 && ran.length === 0) return undefined;
+	const details: Record<string, unknown> = {
+		...(isRecord(result.details) ? result.details : {}),
+		[RESTORE_SKIPPED_CALL_DETAIL]: true,
+	};
+	// A call known to have started children cannot also be proven never run.
+	delete details.__synthetic;
+	delete details.executed;
+	if (details.mcpOutcome === "not_sent") delete details.mcpOutcome;
+	return {
+		...result,
+		content: [
+			{ type: "text", text: restoreSkippedCallReason(relaunched, ran) },
+			...(isRestoreSkippedCallResult(result) ? result.content.slice(1) : result.content),
+		],
+		details,
+	};
+}
+
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
 	entries: readonly SessionEntry[],
 	context: "process-exit" | "fork" = "process-exit",
+	now = Date.now(),
 ): ToolResultMessage[] {
 	let tail: AgentMessage | undefined;
-	let assistant: AssistantMessage | undefined;
+	let assistant: { stopReason: AssistantMessage["stopReason"]; calls: Pick<ToolCall, "id" | "name">[] } | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry?.type === "reset_boundary") break;
 		if (entry?.type !== "message") continue;
 		tail ??= entry.message;
 		if (entry.message.role === "assistant") {
-			assistant = entry.message;
+			const calls: Pick<ToolCall, "id" | "name">[] = [];
+			for (const block of assistantToolCallContent(entry)) {
+				if (block?.type === "toolCall") calls.push({ id: block.id, name: block.name });
+			}
+			assistant = { stopReason: entry.message.stopReason, calls };
 			break;
 		}
 	}
@@ -393,13 +617,19 @@ export function createInterruptedToolResults(
 		if (call.toolCallId) pendingById.set(call.toolCallId, call);
 	}
 	const results: ToolResultMessage[] = [];
-	for (const call of assistant.content) {
-		if (call.type !== "toolCall" || !pendingById.has(call.id)) continue;
+	for (const call of assistant.calls) {
 		const diagnostic = pendingById.get(call.id);
-		if (context === "fork" && assistant.stopReason === "length" && diagnostic?.startedAt === undefined) {
+		if (!diagnostic) continue;
+		if (context === "fork" && assistant.stopReason === "length" && diagnostic.startedAt === undefined) {
 			// A length stop retains its never-executed guard only without
-			// persisted evidence that the parent entered tool execution.
-			results.push(createSyntheticToolResultMessage(call, "length"));
+			// persisted evidence that the parent entered tool execution. The
+			// guard names the call by id and name alone.
+			results.push(
+				createSyntheticToolResultMessage(
+					{ type: "toolCall", id: call.id, name: call.name, arguments: {} },
+					"length",
+				),
+			);
 			continue;
 		}
 		results.push({
@@ -412,14 +642,28 @@ export function createInterruptedToolResults(
 					text:
 						context === "fork"
 							? "Owned by the parent session, which may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+							: INTERRUPTED_TOOL_RESULT_TEXT,
 				},
 			],
 			isError: true,
-			timestamp: Date.now(),
+			timestamp: now,
 		});
 	}
 	return results;
+}
+
+/** The text of each result exit recovery gives a call that its process left without one. */
+const INTERRUPTED_TOOL_RESULT_TEXT = "Previous OMP process exited before this tool returned; its outcome is unknown.";
+
+/**
+ * Whether `message` is a result exit recovery wrote for a call its process left without one
+ * ({@link createInterruptedToolResults}): a record of a cut-off turn, written when a later process
+ * opened the session, not a turn the session took.
+ */
+export function isInterruptedToolResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.isError !== true || message.content.length !== 1) return false;
+	const [part] = message.content;
+	return part?.type === "text" && part.text === INTERRUPTED_TOOL_RESULT_TEXT;
 }
 
 function isToolCallContent(value: unknown): value is ToolCallContent {
@@ -467,8 +711,233 @@ export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<s
 	return starts;
 }
 
-function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {
+/**
+ * When each of the calls `ids` began running (wall-clock ms): its newest start marker that names a time on `branch` at
+ * or after position `from`, as {@link toolExecutionStartTimes} over that part of the branch answers. The walk runs back
+ * from the branch's end and stops once every call asked for has its marker, or at `from`: a call whose newest marker
+ * lies further back, or that has none on that part of the branch, makes it read further, up to the whole range. A
+ * replay therefore asks only for calls the index says may have a marker ({@link ToolFactsIndex.started}).
+ */
+export function toolStartTimesOnBranch(
+	branch: readonly SessionEntry[],
+	from: number,
+	ids: Iterable<string>,
+): Map<string, number> {
+	const wanted = new Set(ids);
+	const starts = new Map<string, number>();
+	for (let index = branch.length - 1; index >= from && wanted.size > 0; index--) {
+		const start = readToolExecutionStart(branch[index]!);
+		if (!start || !wanted.has(start.toolCallId)) continue;
+		const at = Date.parse(start.startedAt);
+		if (!Number.isFinite(at)) continue;
+		starts.set(start.toolCallId, at);
+		wanted.delete(start.toolCallId);
+	}
+	return starts;
+}
+
+/** A settled job frame of a tool call, at its entry's place in file order. */
+interface JobFact {
+	readonly id: string;
+	readonly position: number;
+	readonly entry: SessionEntry;
+	readonly value: JobResultData;
+}
+
+/**
+ * The call ids start markers named, kept as 64-bit keys (two 32-bit hashes under different seeds) in an open-addressed
+ * table that doubles past three quarters full: 11 to 21 bytes a call, in memory the collector does not trace, where a
+ * Set of the ids holds a slot of 40 bytes or more. An id no marker named tests as present only if its key equals a
+ * named id's: if the two words behave as independent uniform hashes, about once in 2 × 10^14 such ids at 100,000
+ * calls. Such an id would stay present for the session, and every replay's walk would read the whole selected range
+ * for it, cold starts too large for their marks from the store; a 32-bit key would do so about once in 40,000 under the
+ * same approximation. An id a marker named always tests as present.
+ */
+class CallIdHashes {
+	/** Slot `i` holds a key's words at `2 * i` and `2 * i + 1`; a first word of 0 marks it empty. */
+	#slots = new Uint32Array(32);
+	#count = 0;
+
+	add(id: string): void {
+		if (!placeKey(this.#slots, firstWord(id), secondWord(id))) return;
+		this.#count++;
+		if (this.#count * 8 <= this.#slots.length * 3) return;
+		const old = this.#slots;
+		this.#slots = new Uint32Array(old.length * 2);
+		for (let at = 0; at < old.length; at += 2) if (old[at] !== 0) placeKey(this.#slots, old[at]!, old[at + 1]!);
+	}
+
+	has(id: string): boolean {
+		const slots = this.#slots;
+		const mask = slots.length / 2 - 1;
+		const first = firstWord(id);
+		let second: number | undefined;
+		for (let at = first & mask; slots[2 * at] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] === first && slots[2 * at + 1] === (second ??= secondWord(id))) return true;
+		}
+		return false;
+	}
+}
+
+const SECOND_WORD_SEED = 0x9e3779b9;
+
+/** The first word of `id`'s key; never 0, which marks an empty slot. */
+function firstWord(id: string): number {
+	return Bun.hash.xxHash32(id, 0) || 1;
+}
+
+function secondWord(id: string): number {
+	return Bun.hash.xxHash32(id, SECOND_WORD_SEED);
+}
+
+function placeKey(slots: Uint32Array, first: number, second: number): boolean {
+	const mask = slots.length / 2 - 1;
+	let at = first & mask;
+	while (slots[2 * at] !== 0) {
+		if (slots[2 * at] === first && slots[2 * at + 1] === second) return false;
+		at = (at + 1) & mask;
+	}
+	slots[2 * at] = first;
+	slots[2 * at + 1] = second;
+	return true;
+}
+
+/**
+ * The settled job frames of a session (`job_result`) by call id, and the call ids its start markers name, as the
+ * session manager keeps them current ({@link SessionEntryIndexHooks}). Each call id keeps all its valid frames in file
+ * order, so a reader can take the newest of all, as `jobResults` over every entry does, or the newest from a place in
+ * the file on. A call id is unique only within one run (a retry runs the same call again under it), so the newest of
+ * all can belong to an earlier attempt, as it does for that walk. Only a background job that settled after its call
+ * returned writes a frame. The index keeps a 64-bit hash of each observed started id ({@link CallIdHashes}), rather than
+ * a start-fact object or the id itself; it finds the position of an entry an in-place change turns into a frame in the
+ * list it is over.
+ *
+ * An entry written in place must be announced to the manager (`patchEntries`, `updateEntryBody`, or a change notice
+ * that names no target); an unannounced write is not seen.
+ */
+export class ToolFactsIndex implements SessionEntryIndexHooks {
+	readonly #jobs = new Map<string, JobFact[]>();
+	/** Each frame's fact, by its entry: a change can move it. */
+	readonly #frames = new Map<SessionEntry, JobFact>();
+	/**
+	 * Each call id a start marker that names a time was noted for: the calls a replay looks for the start of. A change
+	 * takes none out, so an id the session no longer holds a marker of only makes a replay's walk run further.
+	 */
+	readonly #started = new CallIdHashes();
+	/** The list this index is over: an entry a change makes a frame is placed by its position there. */
+	readonly #entries: readonly SessionEntry[];
+	/**
+	 * How many entries of `#entries`, from the first, were noted: once fresh instances over the same list replace this
+	 * one, the entries appended to it are theirs.
+	 */
+	#notedCount = 0;
+
+	constructor(entries: readonly SessionEntry[]) {
+		this.#entries = entries;
+	}
+
+	/** The index of `entries` (file order), for a list no session manager keeps one of. */
+	static of(entries: readonly SessionEntry[]): ToolFactsIndex {
+		const index = new ToolFactsIndex(entries);
+		for (let position = 0; position < entries.length; position++) index.note(entries[position]!, position);
+		return index;
+	}
+
+	note(entry: SessionEntry, position: number): void {
+		this.#notedCount = position + 1;
+		this.#noteStart(entry);
+		const value = jobResultOf(entry);
+		if (value) this.#keep(entry, position, value);
+	}
+
+	changed(entry: SessionEntry): void {
+		this.#noteStart(entry);
+		const held = this.#frames.get(entry);
+		if (held) {
+			dropFact(this.#jobs, held);
+			this.#frames.delete(entry);
+		}
+		const value = jobResultOf(entry);
+		if (!value) return;
+		const noted = this.#notedCount;
+		// A start of -1 would search the whole list: an instance that noted no entry places none.
+		const position = held?.position ?? (noted === 0 ? -1 : this.#entries.lastIndexOf(entry, noted - 1));
+		if (position !== -1) this.#keep(entry, position, value);
+	}
+
+	/** Call `id`'s newest settled job frame, of all (`jobResults`), or at or after file position `from`. */
+	job(id: string, from?: number): JobResultData | undefined {
+		const newest = this.#jobs.get(id)?.at(-1);
+		return newest && (from === undefined || newest.position >= from) ? newest.value : undefined;
+	}
+
+	/**
+	 * Whether a start marker of call `id` that names a time was noted, now or before a change ({@link #started}); true
+	 * also for an id whose 64-bit key equals a noted one's, about once in 2 × 10^14 ids at 100,000 calls if the two words
+	 * behave as independent uniform hashes.
+	 */
+	started(id: string): boolean {
+		return this.#started.has(id);
+	}
+
+	/**
+	 * The frames of the calls `ids` as they stand now, which later changes leave as they are: a replay draws every card
+	 * from the session as it stood when the replay began. `from` bounds them as {@link job} does.
+	 */
+	snapshot(ids: Iterable<string>, from?: number): ReadonlyMap<string, JobResultData> {
+		const jobs = new Map<string, JobResultData>();
+		for (const id of ids) {
+			const job = this.job(id, from);
+			if (job) jobs.set(id, job);
+		}
+		return jobs;
+	}
+
+	#keep(entry: SessionEntry, position: number, value: JobResultData): void {
+		const fact = { id: value.toolCallId, position, entry, value };
+		keepFact(this.#jobs, fact);
+		this.#frames.set(entry, fact);
+	}
+
+	#noteStart(entry: SessionEntry): void {
+		const start = readToolExecutionStart(entry);
+		if (start && Number.isFinite(Date.parse(start.startedAt))) this.#started.add(start.toolCallId);
+	}
+}
+
+/** Put `fact` among its call's facts in file order: at the end for an append, at its place for a changed entry. */
+function keepFact(facts: Map<string, JobFact[]>, fact: JobFact): void {
+	let list = facts.get(fact.id);
+	if (!list) facts.set(fact.id, (list = []));
+	let at = list.length;
+	while (at > 0 && list[at - 1]!.position > fact.position) at--;
+	list.splice(at, 0, fact);
+}
+
+function dropFact(facts: Map<string, JobFact[]>, fact: JobFact): void {
+	const list = facts.get(fact.id);
+	if (!list) return;
+	const at = list.indexOf(fact);
+	if (at !== -1) list.splice(at, 1);
+	if (list.length === 0) facts.delete(fact.id);
+}
+
+/** The kind each session manager keeps a {@link ToolFactsIndex} of. */
+export const toolFactsIndex: SessionEntryIndexKind<ToolFactsIndex> = {
+	id: "core.tool-facts",
+	create: entries => new ToolFactsIndex(entries),
+};
+registerSessionEntryIndex(toolFactsIndex);
+
+/**
+ * The `tool_execution_start` marker `entry` holds: for a cold marker from its mark, so no record is read but for the
+ * `args` of one, read back as they are read ({@link startOfMark}); undefined for any other entry.
+ */
+export function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {
 	if (entry.type !== "custom" || entry.customType !== TOOL_EXECUTION_START_CUSTOM_TYPE) return undefined;
+	const mark = coldToolStartMark(entry);
+	if (mark === null) return undefined;
+	if (mark !== undefined) return startOfMark(mark, entry);
 	const data = entry.data;
 	if (!isObject(data)) return undefined;
 	if (typeof data.toolCallId !== "string" || typeof data.toolName !== "string") return undefined;
@@ -487,22 +956,79 @@ function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | u
 	return result;
 }
 
-function appendAssistantToolCalls(pending: Map<string, PendingToolCallRecord>, message: AgentMessage): void {
-	if (message.role !== "assistant") return;
-	const content = Array.isArray(message.content) ? message.content : [];
+/**
+ * The start cold marker `marker` holds, from `mark`, a new object at each read of the mark ({@link coldToolStartMark}),
+ * finished in place: its time is the marker's `timestamp` as it is now where its data names none, and its `args` come
+ * from the store when they are read. Only the rebuild of a pending call reads them: it does so as it steps a marker of a
+ * call with no arguments from an assistant turn, even if a later entry settles that call. The tool facts index, as it
+ * notes the call id a marker names, and a transcript replay's start walk read none.
+ */
+function startOfMark(mark: ColdToolStart, marker: CustomEntry): ToolExecutionStartData {
+	const start: Partial<ToolExecutionStartData> & { argsStored?: true } = mark;
+	start.startedAt ??= marker.timestamp;
+	if (start.argsStored) {
+		delete start.argsStored;
+		Object.defineProperty(start, "args", {
+			get: () => {
+				const data = marker.data;
+				return isObject(data) && "args" in data ? summarizeToolArguments(data.args) : undefined;
+			},
+			enumerable: true,
+			configurable: true,
+		});
+	}
+	return start as ToolExecutionStartData;
+}
+
+/**
+ * The `arguments` of a call of a cold turn, which the turn's record holds and its mark does not (`COLD_TOOL_CALLS` in
+ * `cold-message.ts`): a pending call holds this in their place, so a fold over a branch reads them back only for the
+ * calls still pending at its end, as their answer is read out ({@link withoutKeys}) or its state stored (`toJSON`).
+ */
+class StoredToolArguments {
+	readonly #turn: SessionMessageEntry;
+	readonly #index: number;
+
+	constructor(turn: SessionMessageEntry, index: number) {
+		this.#turn = turn;
+		this.#index = index;
+	}
+
+	read(): unknown {
+		const { message } = this.#turn;
+		const call: unknown = message.role === "assistant" ? message.content[this.#index] : undefined;
+		return isObject(call) ? call.arguments : undefined;
+	}
+
+	toJSON(): unknown {
+		return this.read();
+	}
+}
+
+/**
+ * Replace the calls pending with those of an assistant turn's `content`; `stored`, the cold turn whose mark `content`
+ * is, holds their arguments ({@link StoredToolArguments}).
+ */
+function appendAssistantToolCalls(
+	pending: Map<string, PendingToolCallRecord>,
+	timestamp: unknown,
+	content: readonly unknown[],
+	stored: SessionMessageEntry | undefined,
+): void {
 	const toolCalls: PendingToolCallRecord[] = [];
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (!isToolCallContent(part)) continue;
 		const toolName = part.name ?? "unknown";
-		const key = part.id ?? `assistant:${message.timestamp ?? "unknown"}:${index}:${toolName}`;
+		const key = part.id ?? `assistant:${timestamp ?? "unknown"}:${index}:${toolName}`;
 		const record: PendingToolCallRecord = {
 			key,
 			toolName,
 		};
-		if (typeof message.timestamp === "number") record.assistantTimestamp = message.timestamp;
+		if (typeof timestamp === "number") record.assistantTimestamp = timestamp;
 		if (part.id) record.toolCallId = part.id;
-		if ("arguments" in part) record.args = part.arguments;
+		if (stored) record.args = new StoredToolArguments(stored, index);
+		else if ("arguments" in part) record.args = part.arguments;
 		toolCalls.push(record);
 	}
 	pending.clear();
@@ -530,43 +1056,64 @@ function applyToolExecutionStart(pending: Map<string, PendingToolCallRecord>, ma
 	pending.set(marker.toolCallId, record);
 }
 
-function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message: AgentMessage): void {
+/**
+ * Applies message entry `entry`. `mark` is its tool calls mark ({@link coldToolCallsMark}), read once by the caller,
+ * where `entry` is a cold assistant turn that has one: its calls' arguments then stay in the turn's record.
+ */
+function applyMessageEntry(
+	pending: Map<string, PendingToolCallRecord>,
+	entry: SessionMessageEntry,
+	mark: readonly (ColdToolCall | null)[] | undefined,
+): void {
+	const { message } = entry;
 	if (message.role === "toolResult") {
 		const toolCallId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
 		if (toolCallId) pending.delete(toolCallId);
 		return;
 	}
-	appendAssistantToolCalls(pending, message);
+	if (message.role !== "assistant") return;
+	const content = mark ?? message.content;
+	appendAssistantToolCalls(
+		pending,
+		message.timestamp,
+		Array.isArray(content) ? content : [],
+		mark === undefined ? undefined : entry,
+	);
 }
 
-/** Finds tool calls left pending at the end of a session branch. */
+/**
+ * Finds tool calls left pending at the end of a session branch. Each assistant
+ * message replaces the pending set with its own calls and a `/clear` ends the
+ * conversation, so the walk starts at the last of either and reads no entry
+ * before it.
+ */
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
-	// Every assistant message replaces the pending set, so the scan starts at the last one
-	// (or after the last /clear boundary): reading an earlier message's content would load
-	// stowed history back from the cold store.
-	let start = entries.length - 1;
-	while (start >= 0) {
-		const entry = entries[start]!;
-		if (entry.type === "reset_boundary") {
-			start++;
-			break;
-		}
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			break;
-		}
-		start--;
+	const start = Math.max(
+		0,
+		entries.findLastIndex(
+			entry =>
+				entry.type === "reset_boundary" || (entry.type === "message" && entry.message.role === "assistant"),
+		),
+	);
+	for (let index = start; index < entries.length; index++) stepPendingToolCalls(pending, entries[index]!);
+	return withoutKeys(pending.values());
+}
+
+/** Applies `entry` to the calls pending at the end of the entries before it ({@link collectPendingToolCalls}). */
+function stepPendingToolCalls(pending: Map<string, PendingToolCallRecord>, entry: SessionEntry): void {
+	if (entry.type === "message") {
+		applyMessageEntry(pending, entry, entry.message.role === "assistant" ? coldToolCallsMark(entry) : undefined);
+		return;
 	}
-	for (let index = Math.max(start, 0); index < entries.length; index++) {
-		const entry = entries[index];
-		if (entry.type === "message") {
-			applyMessageEntry(pending, entry.message);
-			continue;
-		}
-		const marker = readToolExecutionStart(entry);
-		if (marker) applyToolExecutionStart(pending, marker);
-	}
-	return [...pending.values()].map(({ key: _key, ...toolCall }) => toolCall);
+	const marker = readToolExecutionStart(entry);
+	if (marker) applyToolExecutionStart(pending, marker);
+}
+
+function withoutKeys(records: Iterable<PendingToolCallRecord>): PendingToolCallDiagnostic[] {
+	return [...records].map(({ key: _key, ...toolCall }) =>
+		toolCall.args instanceof StoredToolArguments ? { ...toolCall, args: toolCall.args.read() } : toolCall,
+	);
 }
 
 function appendArgumentSummary(parts: string[], args: unknown): void {

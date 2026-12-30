@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { applyDirenvPreflight, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { clearDirenvCachesForTests, findEnvrc, loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 
 const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
@@ -85,6 +86,52 @@ it("findEnvrc walks up to the nearest .envrc, or returns null", async () => {
 });
 
 describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
+	// direnv now evaluates the rc in the embedded shell: it must not change the host's adjustment.
+	// Its external commands and their children still receive the tool adjustment before exec.
+	const DIRENV_SCORE = "runs direnv's external and its child with oom_score_adj 1000, not the host";
+	it.skipIf(!BELOW_TOOL_SCORE)(
+		DIRENV_SCORE,
+		async () => {
+			await belowToolScore(import.meta.path, DIRENV_SCORE, async before => {
+				const root = tmp();
+				const score = "/proc/self/oom_score_adj";
+				const program = path.join(root, "tool");
+				await fs.writeFile(
+					program,
+					`#!/bin/sh\nread -r score < ${score}\nprintf '%s %s' "$score" "$(/bin/cat ${score})"\n`,
+					{ mode: 0o755 },
+				);
+				await allowedEnvrc(root, `export OMP_DIRENV_SCORES=$(./tool)\n`);
+				const diff = await loadDirenvEnv(root);
+				expect(diff?.set.OMP_DIRENV_SCORES).toBe("1000 1000");
+				expect(await Bun.file(score).text()).toBe(before);
+			});
+		},
+		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"never executes a PATH direnv in place of the embedded builtin",
+		async () => {
+			const root = tmp();
+			const bin = tmp();
+			await allowedEnvrc(root, "export OMP_DIRENV_BUILTIN=loaded\n");
+			setEnv("PATH", bin);
+			// Neither a failed exec nor an exit 127 from an external direnv may replace the native evaluator.
+			for (const body of [
+				"#!/nonexistent/interpreter\n",
+				`echo '{"OMP_DIRENV_RAN":"as shell code"}'\n`,
+				"#!/bin/sh\nexit 127\n",
+			]) {
+				await fs.writeFile(path.join(bin, "direnv"), body, { mode: 0o755 });
+				clearDirenvCachesForTests();
+				const diff = await loadDirenvEnv(root);
+				expect(diff?.set.OMP_DIRENV_BUILTIN).toBe("loaded");
+				expect(diff?.set.OMP_DIRENV_RAN).toBeUndefined();
+			}
+		},
+	);
+
 	it("sources the approved bytes even if a user library replaces .envrc during startup", async () => {
 		const root = tmp();
 		await allowedEnvrc(root, `export PI_DIRENV_SNAPSHOT="\${BASH_SOURCE[0]}"\n`);

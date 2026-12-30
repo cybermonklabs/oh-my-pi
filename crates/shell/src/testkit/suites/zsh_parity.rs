@@ -232,6 +232,26 @@ fn misc_local_of_a_computed_special_is_the_special_restored_at_return() {
 	);
 }
 
+/// A zsh fork copies the `$RANDOM` generator (`rand()`'s state) and the
+/// `$SECONDS` clock (`shtimer`): a child draws on from the shell's sequence
+/// without moving it, and neither side's `SECONDS=` reaches the other (the
+/// background job runs after the shell's `SECONDS=1000`). Goldens from
+/// zsh 5.9.
+#[test]
+fn misc_forks_copy_random_and_seconds() {
+	let (out, err, st) = zsh(
+		"RANDOM=7; c=$( print $RANDOM ); p=$RANDOM; [[ $c == $p ]] && print continues; RANDOM=7; \
+		 a=$RANDOM; RANDOM=7; ( : $RANDOM $RANDOM ) & wait; b=$RANDOM; [[ $a == $b ]] && print \
+		 kept; SECONDS=100; ( SECONDS=5000 ) & wait; (( SECONDS < 5000 )) && print parent; ( (( \
+		 SECONDS < 1000 )) && print child ) & SECONDS=1000; wait; print $SECONDS; x=$( SECONDS=7; \
+		 print $SECONDS ); print $x",
+	);
+	assert_eq!(
+		(out.as_str(), err.as_str(), st),
+		("continues\nkept\nparent\nchild\n1000\n7\n", "", 0)
+	);
+}
+
 #[test]
 fn misc_started_as_sh_has_no_zsh_only_specials_and_no_ties() {
 	let host = FakeHost::new();
@@ -603,6 +623,10 @@ fn trace_debug_trap_without_debug_before_cmd_runs_after_each_list() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_functions_assignment_functions_source_and_functrace() {
 	let (out, err, st) = zsh(
 		"functions+=(a \"echo foo\"); a; functions+=(a \"echo bar\"); a; functions[b]=\"print -r \
@@ -613,6 +637,10 @@ fn trace_functions_assignment_functions_source_and_functrace() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_ps4_command_stack_and_braceless_bodies_keep_the_callers_line() {
 	let (out, err, st) = zsh(
 		"PS4=\"%_> \"; set -x; if true; then true; else false; fi; while false; do :; done; { : } \
@@ -823,24 +851,50 @@ fn expandmb_quoting_backslashes_the_history_character() {
 
 #[test]
 fn expandmb_sorting_follows_lc_collate() {
-	// The expected order is en_US.UTF-8's; hosts without that locale sort
-	// bytewise.
-	if crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_none() {
+	// The expected order is the C library's for en_US.UTF-8: case apart from
+	// byte order everywhere, and glibc's and macOS's put `oracle_ob.py`
+	// before `oracle.py` where the Universal C Runtime (Windows) puts `.`
+	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree, platform checks
+	// run 49818971819). Whether the host has the locale is asked of the C
+	// library apart from obash: `newlocale` on a POSIX C library (no program
+	// on PATH needed), and every supported Windows' C runtime has it (the
+	// same run). Where the host has it, obash must find its collator; only
+	// where the C library has no such locale does the test say so.
+	#[cfg(unix)]
+	// SAFETY: a valid C string and no base locale; a locale object made is
+	// freed at once.
+	let host_has_it = unsafe {
+		let loc =
+			libc::newlocale(libc::LC_COLLATE_MASK, c"en_US.UTF-8".as_ptr(), core::ptr::null_mut());
+		!loc.is_null() && {
+			libc::freelocale(loc);
+			true
+		}
+	};
+	#[cfg(windows)]
+	let host_has_it = true;
+	if !host_has_it {
+		eprintln!("skipped: the C library has no en_US.UTF-8 locale on this host");
 		return;
 	}
+	assert!(
+		crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_some(),
+		"the host has en_US.UTF-8, and obash found no collator for it"
+	);
+	let (first, second) = if cfg!(windows) {
+		("oracle.py", "oracle_ob.py")
+	} else {
+		("oracle_ob.py", "oracle.py")
+	};
 	let (out, err, st) = zsh(
 		"LANG=en_US.UTF-8; a=(oracle.py oracle_ob.py drive.py B a b10 b9); print ${(o)a}; print \
 		 ${(On)a}; LC_COLLATE=C; print ${(o)a}",
 	);
-	assert_eq!(
-		(out.as_str(), err.as_str(), st),
-		(
-			"a B b10 b9 drive.py oracle_ob.py oracle.py\noracle.py oracle_ob.py drive.py b10 b9 B \
-			 a\nB a b10 b9 drive.py oracle.py oracle_ob.py\n",
-			"",
-			0
-		)
+	let want = format!(
+		"a B b10 b9 drive.py {first} {second}\n{second} {first} drive.py b10 b9 B a\nB a b10 b9 \
+		 drive.py oracle.py oracle_ob.py\n"
 	);
+	assert_eq!((out.as_str(), err.as_str(), st), (want.as_str(), "", 0));
 }
 
 #[test]

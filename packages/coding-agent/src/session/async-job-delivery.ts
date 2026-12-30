@@ -14,6 +14,7 @@ import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
+import type { EvalHeldAgentResult } from "../tools/details/eval";
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { escapeHarnessTags } from "./harness-tags";
@@ -74,6 +75,8 @@ type AsyncResultJobDetails = {
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
 	schema?: StructuredSubagentOutput;
+	/** The subagents whose results the job's result hands over (`AsyncJobDetails.agentResults`): this delivery is their handover. */
+	agentResults?: EvalHeldAgentResult[];
 };
 
 export type AsyncResultDetails = {
@@ -228,6 +231,7 @@ export function buildAsyncResultBatchMessage(
 			durationMs: entry.durationMs,
 			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
+			agentResults: entry.job?.latestDetails?.agentResults,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
 			hasStructuredData,
@@ -251,6 +255,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
+			...(job.agentResults ? { agentResults: job.agentResults } : {}),
 		})),
 	};
 	const text = prompt.render(asyncResultTemplate, {

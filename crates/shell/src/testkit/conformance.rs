@@ -23,8 +23,16 @@ use crate::{
 		Script, Shell, ShellApi, SigTarget, Signal, StateStore, Step, StoreError, UnitId, VarValue,
 		Vpid,
 		store::{
+<<<<<<< HEAD
 			BlobSlot, Change, Elem, Job, JobOrigin, JobState, Key, KeyBuf, LossyKind, MiscKey, OptId,
 			Record, Sticky, Table, TrapKey, Var, ZshScope,
+||||||| 571236a1085b
+			BlobSlot, Change, Elem, Job, JobState, Key, KeyBuf, LossyKind, MiscKey, OptId, Record,
+			Sticky, Table, TrapKey, Var, ZshScope,
+=======
+			BlobSlot, Change, Elem, Job, JobFact, JobProc, JobProcs, JobState, Key, KeyBuf, LossyKind,
+			MiscKey, OptId, ProcState, Record, Sticky, Table, TrapKey, Var, ZshScope,
+>>>>>>> 899836acd5f0
 		},
 		zshopt::{ZshOpt, ZshOpts},
 	},
@@ -265,6 +273,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		),
 		(KeyBuf::ZshAlias { suffix: true, name: bytes(b"G\xff") }, Record::Alias(bytes(b"vi"))),
 		(KeyBuf::Misc(MiscKey::Mode), Record::Misc(bytes(b"zsh-sh"))),
+		(KeyBuf::BgPid(Vpid(Vpid::BASE + 2)), Record::Misc(bytes(b"5:4242:0"))),
 		(KeyBuf::Alias(bytes(b"l\xffl")), Record::Alias(bytes(b"ls -l \xfe"))),
 		(KeyBuf::Opt(OptId::Errexit), Record::Opt(true)),
 		(KeyBuf::Opt(OptId::Nullglob), Record::Opt(false)),
@@ -276,6 +285,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		(
 			KeyBuf::Job(JobId(1)),
 			Record::Job(Job {
+<<<<<<< HEAD
 				id:       JobId(1),
 				number:   1,
 				vpid:     Vpid(Vpid::BASE + 1),
@@ -287,11 +297,42 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				origin:   JobOrigin::Own,
 				wd:       bytes(b"/t\xffmp"),
 				os_pid:   Some(4242),
+||||||| 571236a1085b
+				id:        JobId(1),
+				number:    1,
+				vpid:      Vpid(Vpid::BASE + 1),
+				text:      bytes(b"sleep 1"),
+				state:     JobState::Stopped(Signal::Tstp),
+				control:   true,
+				notified:  false,
+				nohup:     true,
+				inherited: false,
+				wd:        bytes(b"/t\xffmp"),
+				os_pid:    Some(4242),
+=======
+				id:         JobId(1),
+				number:     1,
+				vpid:       Vpid(Vpid::BASE + 1),
+				text:       bytes(b"sleep 1"),
+				state:      JobState::Stopped(Signal::Tstp),
+				control:    true,
+				notified:   false,
+				nohup:      true,
+				inherited:  false,
+				wd:         bytes(b"/t\xffmp"),
+				os_pid:     Some(4242),
+				signal:     None,
+				procs:      None,
+				foreground: false,
+				unreaped:   false,
+				held_kill:  false,
+>>>>>>> 899836acd5f0
 			}),
 		),
 		(
 			KeyBuf::Job(JobId(2)),
 			Record::Job(Job {
+<<<<<<< HEAD
 				id:       JobId(2),
 				number:   2,
 				vpid:     Vpid(Vpid::BASE + 2),
@@ -303,8 +344,126 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				origin:   JobOrigin::Own,
 				wd:       bytes(b"/"),
 				os_pid:   None,
+||||||| 571236a1085b
+				id:        JobId(2),
+				number:    2,
+				vpid:      Vpid(Vpid::BASE + 2),
+				text:      bytes(b"{ :; }"),
+				state:     JobState::Done(137),
+				control:   false,
+				notified:  true,
+				nohup:     false,
+				inherited: false,
+				wd:        bytes(b"/"),
+				os_pid:    None,
+=======
+				id:         JobId(2),
+				number:     2,
+				vpid:       Vpid(Vpid::BASE + 2),
+				text:       bytes(b"a | { :; }"),
+				state:      JobState::Done(137),
+				control:    false,
+				notified:   true,
+				nohup:      false,
+				inherited:  false,
+				wd:         bytes(b"/"),
+				os_pid:     None,
+				signal:     None,
+				procs:      None,
+				foreground: false,
+				unreaped:   false,
+				held_kill:  false,
+>>>>>>> 899836acd5f0
 			}),
 		),
+		(
+			KeyBuf::JobFacts(JobId(2)),
+			Record::JobFacts(vec![
+				JobFact::Signal(Signal::Kill),
+				JobFact::Procs(JobProcs {
+					list:     vec![
+						JobProc {
+							vpid:   Vpid(Vpid::BASE + 4),
+							os_pid: Some(4244),
+							text:   bytes(b"a"),
+							state:  ProcState::Exited(0),
+						},
+						JobProc {
+							vpid:   Vpid(Vpid::BASE + 5),
+							os_pid: None,
+							text:   bytes(b"{ :; }"),
+							state:  ProcState::Killed(Signal::Kill),
+						},
+					],
+					pipefail: true,
+				}),
+				JobFact::Foreground,
+				JobFact::HeldKill { unreaped: true },
+			]),
+		),
+		(
+			KeyBuf::Job(JobId(3)),
+			Record::Job(Job {
+				id:         JobId(3),
+				number:     3,
+				vpid:       Vpid(Vpid::BASE + 6),
+				text:       bytes(b"exit 137"),
+				state:      JobState::Done(137),
+				control:    false,
+				notified:   false,
+				nohup:      false,
+				inherited:  false,
+				wd:         bytes(b"/"),
+				os_pid:     None,
+				signal:     None,
+				procs:      None,
+				foreground: false,
+				unreaped:   false,
+				held_kill:  false,
+			}),
+		),
+		(
+			KeyBuf::Job(JobId(4)),
+			Record::Job(Job {
+				id:         JobId(4),
+				number:     4,
+				vpid:       Vpid(Vpid::BASE + 7),
+				text:       bytes(b"a | b"),
+				state:      JobState::Running,
+				control:    true,
+				notified:   false,
+				nohup:      false,
+				inherited:  false,
+				wd:         bytes(b"/"),
+				os_pid:     Some(4246),
+				signal:     None,
+				procs:      None,
+				foreground: false,
+				unreaped:   false,
+				held_kill:  false,
+			}),
+		),
+		(
+			KeyBuf::JobFacts(JobId(4)),
+			Record::JobFacts(vec![JobFact::Procs(JobProcs {
+				list:     vec![
+					JobProc {
+						vpid:   Vpid(Vpid::BASE + 8),
+						os_pid: Some(4245),
+						text:   bytes(b"a"),
+						state:  ProcState::Stopped(Signal::Stop),
+					},
+					JobProc {
+						vpid:   Vpid(Vpid::BASE + 9),
+						os_pid: Some(4246),
+						text:   bytes(b"b"),
+						state:  ProcState::Running,
+					},
+				],
+				pipefail: false,
+			})]),
+		),
+		(KeyBuf::BgPid(Vpid(Vpid::BASE + 3)), Record::Misc(bytes(b"137:4243:0"))),
 		(KeyBuf::Proc(Vpid(Vpid::BASE + 1)), Record::Proc {
 			parent: Some(Vpid(Vpid::BASE)),
 			status: None,
@@ -689,7 +848,7 @@ fn deleting_a_scope_drops_its_locals(store: &mut dyn StateStore) {
 }
 
 /// Every table, `Scope` and `Local` included.
-const TABLES: [Table; 14] = [
+const TABLES: [Table; 16] = [
 	Table::Var,
 	Table::Func,
 	Table::Alias,
@@ -704,6 +863,8 @@ const TABLES: [Table; 14] = [
 	Table::Local,
 	Table::ZshOpt,
 	Table::ZshAlias,
+	Table::JobFacts,
+	Table::BgPid,
 ];
 
 /// A scan of each table visits exactly that table's records, once each.

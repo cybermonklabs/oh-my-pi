@@ -18,12 +18,14 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { computeOwnerWake } from "@oh-my-pi/pi-coding-agent/session/owner-wake";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { type CoordinationDetails, isWaitingPollDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -1100,6 +1102,10 @@ describe("wait", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: () => {},
+				recordIdle: ({ make, save }: IdleRecord) => {
+					make?.();
+					save?.();
+				},
 			} as unknown as IrcBridgeHost);
 			const registry = AgentRegistry.global();
 			const live = {
@@ -1379,6 +1385,91 @@ describe("wait", () => {
 			// A wake relay asks for no reply back.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
 		});
+
+		test.each([false, true])("keeps an asked-for queued reply pending across idle (failed: %p)", async failed => {
+			const { registry, main, child } = registerParentAndChild();
+			const manager = quietManager();
+			manager.registerDeliverySink("Main", () => {});
+			const bus = IrcBus.global();
+			const sendNow = bus.send.bind(bus);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const abort = new AbortController();
+			await ask();
+			let waiting = failed
+				? undefined
+				: new WaitTool(session(manager, "Child")).execute("before-idle", {}, abort.signal);
+			vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				if (failed) throw new Error("delivery failed");
+				return sendNow(...args);
+			});
+			try {
+				const write = new WriteTool(session(manager, "Main", false, { getSessionFile: () => null }));
+				await write.execute("queued-answer", { path: "agent://Child", content: "heliotrope" });
+				await entered.promise;
+				main.endTurn();
+				registry.setStatus("Main", "idle");
+				waiting ??= new WaitTool(session(manager, "Child")).execute("after-idle", {}, abort.signal);
+				expect(await stillPending(waiting)).toBe(true);
+				release.resolve();
+				if (failed) {
+					const result = await withTimeout(waiting, 1_000, "wait did not settle after the queued send failed");
+					expect(result.details).toEqual({ op: "wait", jobs: [] });
+					expect(result.useless).toBeUndefined();
+					expect(child.delivered).toEqual([]);
+				} else {
+					const replies = await withTimeout(
+						received(waiting, child),
+						1_000,
+						"wait did not receive the queued reply",
+					);
+					expect(replies).toMatchObject([answered]);
+				}
+			} finally {
+				release.resolve();
+				abort.abort();
+				await waiting;
+				await manager.dispose();
+			}
+		});
+
+		test.each(["reads whom it waits for", "subscribes to queued sends"])(
+			"ends when the queued reply it saw settles before it %s",
+			async moment => {
+				const { registry, main } = registerParentAndChild();
+				await ask();
+				main.endTurn();
+				registry.setStatus("Main", "idle");
+				const bus = IrcBus.global();
+				const unanswered = bus.unansweredSends.bind(bus);
+				let looks = 0;
+				let subscribed = false;
+				// On a subagent worker the bus is a proxy: main settles the send between two calls and tells no listener.
+				vi.spyOn(bus, "unansweredSends").mockImplementation((...args) => {
+					looks++;
+					const settled = moment === "subscribes to queued sends" ? subscribed : looks > 1;
+					return unanswered(...args).map(row => (settled ? row : { ...row, pendingReply: true }));
+				});
+				const subscribe = bus.onQueuedSendSettled.bind(bus);
+				vi.spyOn(bus, "onQueuedSendSettled").mockImplementation((...args) => {
+					subscribed = true;
+					return subscribe(...args);
+				});
+				const abort = new AbortController();
+				const waiting = new WaitTool(session(undefined, "Child")).execute("late-subscriber", {}, abort.signal);
+				try {
+					const result = await withTimeout(waiting, 1_000, "wait missed the reply that settled as it began");
+					expect(subscribed).toBe(true);
+					expect(result.details).toEqual({ op: "wait", jobs: [] });
+					expect(result.useless).toBeUndefined();
+				} finally {
+					abort.abort();
+					await waiting.catch(() => {});
+				}
+			},
+		);
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
 			const { child } = registerParentAndChild();

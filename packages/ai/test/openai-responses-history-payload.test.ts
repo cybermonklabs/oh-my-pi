@@ -34,6 +34,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 
 beforeEach(() => {
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
@@ -334,6 +335,76 @@ function selfHostedTurn(
 }
 
 describe("OpenAI responses history payload", () => {
+	// A model can pad a call's JSON with whitespace between tokens past OpenAI's 1,048,576-character
+	// limit on a replayed `arguments` string (#22900). Both request builders must send it compacted,
+	// with every value as written (`1.50` stays `1.50`), or every later request fails.
+	it("replays native function call arguments with oversized whitespace compacted, values as written", () => {
+		const padding = " ".repeat(1_500_000);
+		const nativeCall = Object.freeze({
+			...readFunctionCall("read", "notes.txt"),
+			namespace: "files",
+			arguments: `{"path":${padding}"notes.txt",${padding}"limit":1.50}`,
+		});
+		const codexModel = createCodexModel("gpt-5.5");
+		for (const provider of ["openai", "openai-codex"] as const) {
+			const incremental = provider === "openai";
+			const context: Context = {
+				messages: [
+					nativeTurn([nativeCall], {
+						provider,
+						incremental,
+						content: [readToolCall("read", "notes.txt")],
+						stopReason: "toolUse",
+					}),
+					readResult("read", "file contents"),
+				],
+			};
+			const input = incremental
+				? responsesInput(gpt5Mini, context)
+				: convertCodexResponsesMessages(codexModel, context);
+			expect(JSON.stringify(input).length, provider).toBeLessThanOrEqual(1_048_576);
+			expect(findItem(input, "function_call", "call_read"), provider).toMatchObject({
+				name: "read",
+				namespace: "files",
+				arguments: '{"path":"notes.txt","limit":1.50}',
+			});
+			expect(findItem(input, "function_call_output", "call_read"), provider).toBeDefined();
+		}
+	});
+
+	it.each(["user", "developer", "inputPrefix"] as const)(
+		"compacts oversized stored function call arguments from Codex %s",
+		async route => {
+			const model = createCodexModel("gpt-5.5");
+			const call = Object.freeze({
+				...readFunctionCall("stored", "notes.txt"),
+				arguments: `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`,
+			});
+			const items = [call, { type: "function_call_output", call_id: "call_stored", output: "file contents" }];
+			const messages: Context["messages"] = [user("Continue")];
+			if (route !== "inputPrefix") {
+				messages.unshift({
+					role: route,
+					content: "Stored history",
+					timestamp: 0,
+					providerPayload: historyPayload(model.provider, items),
+				});
+			}
+			const body = await buildTransformedCodexRequestBody(
+				model,
+				{ messages },
+				undefined,
+				undefined,
+				route === "inputPrefix" ? items : undefined,
+			);
+
+			const args = findItem(body.input, "function_call", "call_stored")?.arguments;
+			expect(String(args).length).toBeLessThanOrEqual(1_048_576);
+			expect(args).toBe('{"path":"notes.txt","limit":1.50}');
+			expect(findItem(body.input, "function_call_output", "call_stored")?.output).toBe("file contents");
+		},
+	);
+
 	it("replays frozen native computer calls without writing to stored history", async () => {
 		const computer = Object.freeze({
 			type: "computer_call",
@@ -614,6 +685,24 @@ describe("OpenAI responses history payload", () => {
 		expect(cold.input).toEqual(warmPayload.input);
 	});
 
+	it("rebuilds a tool call with arguments nested past the native JSON writer's stack", () => {
+		const context: Context = {
+			messages: [
+				user("Read note.txt."),
+				assistant([{ type: "toolCall", id: "call_1", name: "read", arguments: nestedChain() }], {
+					api: "openai-completions",
+					provider: "other-host",
+					model: "other-model",
+					stopReason: "toolUse",
+				}),
+				toolResult("call_1", "read", "hello"),
+				user("Read it again."),
+			],
+		};
+		const input = responsesInput(plaintextReasoningModel, context);
+		expect(findItem(input, "function_call", "call_1")?.arguments).toBe(nestedChainJson());
+	});
+
 	it("replays only plaintext reasoning turns without server-issued state on a cold session", async () => {
 		// Reasoning alone does not make a turn safe to replay across processes: an `encrypted_content`
 		// blob or a surviving item id is exactly what #488's backends bind to one connection, and
@@ -756,9 +845,11 @@ describe("OpenAI responses history payload", () => {
 					maxTokens: 16_000,
 				}) as unknown as ResponsesModel;
 				const structuredNote = "- `src/abi.h:12`: `OvnfsCtrlHdr` is 16 bytes";
+				const nativeTrace = "native foreign Gemini trace";
 				const foreignWithSpec = assistant(
 					[
-						thinkingBlock(`WHOA!\n${structuredNote}`),
+						thinkingBlock(nativeTrace),
+						textBlock(`<think>\nWHOA!\n${structuredNote}\n</think>`),
 						{ type: "toolCall", id: "call_spec", name: "read", arguments: { path: "abi.h" } },
 					],
 					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
@@ -766,6 +857,7 @@ describe("OpenAI responses history payload", () => {
 				const foreignProseOnly = assistant(
 					[
 						thinkingBlock("Let's check the next file!"),
+						textBlock("<think>Let's check the next file!</think>"),
 						{ type: "toolCall", id: "call_prose", name: "read", arguments: { path: "next.h" } },
 					],
 					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
@@ -789,9 +881,27 @@ describe("OpenAI responses history payload", () => {
 				// Only the same-model Claude turn's native encrypted reasoning item replays;
 				// zero synthetic "reasoning unavailable" items and zero duplicate foreign reasoning items.
 				expect(reasoningItems(payload.input)).toEqual([nativeOwnItem]);
+				expect(JSON.stringify(payload.input)).not.toContain(nativeTrace);
 				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
 				expect(String(outputs[0]?.output ?? "")).toBe("abi.h contents");
 				expect(String(outputs[1]?.output ?? "")).toBe("next.h contents");
+<<<<<<< HEAD
+||||||| 571236a1085b
+
+				// Without the opt-in the structured context is left out cleanly.
+				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
+				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
+				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
+				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
+=======
+
+				// Without the opt-in the structured context is left out cleanly.
+				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
+				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
+				expect(JSON.stringify(omitted.input)).not.toContain(nativeTrace);
+				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
+				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
+>>>>>>> 899836acd5f0
 			},
 		);
 	});

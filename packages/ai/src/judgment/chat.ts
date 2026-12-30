@@ -80,7 +80,12 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							disableReasoning: true,
 							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
 							signal: judge.signal,
+<<<<<<< HEAD
 							oneOff: true,
+||||||| 571236a1085b
+=======
+							beforeDispatch: judge.beforeDispatch,
+>>>>>>> 899836acd5f0
 						},
 					),
 				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },

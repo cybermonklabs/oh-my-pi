@@ -1,4 +1,5 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { ToolSession } from "./registry";
 
 export const BUILTIN_TOOL_NAMES = [
 	"read",
@@ -134,9 +135,38 @@ export function presentationOrder(names: readonly string[], builtIns: ReadonlySe
 }
 
 /** The name the model calls tool `name` by (its custom wire name when it declares one), for prompts that reference it. */
-export function toolWireName(registry: ReadonlyMap<string, AgentTool>, name: string): string {
+export function toolWireName(registry: Pick<ReadonlyMap<string, AgentTool>, "get">, name: string): string {
 	const tool = registry.get(name);
 	return typeof tool?.customWireName === "string" ? tool.customWireName : name;
+}
+
+/**
+ * How a prompt names each tool a session can call, as the system prompt's `toolRefs` does: a top-level tool by
+ * {@link toolWireName}, a tool mounted as a command by its bare name, which is the command to run.
+ */
+export function promptToolRefs(
+	registry: Pick<ReadonlyMap<string, AgentTool>, "get">,
+	toolNames: Iterable<string>,
+	mountedNames: Iterable<string>,
+): Record<string, string> {
+	const refs: Record<string, string> = {};
+	for (const name of toolNames) refs[name] = toolWireName(registry, name);
+	for (const name of mountedNames) refs[name] ??= name;
+	return refs;
+}
+
+/**
+ * How a tool description names each of `names` the session can call now ({@link promptToolRefs}): a top-level tool
+ * by {@link toolWireName}, a tool mounted as a command by its bare name. A session that does not report its active
+ * tools (`isToolActive`) has none of them at top level.
+ */
+export function callableToolRefs(
+	session: Pick<ToolSession, "isToolActive" | "toolCommands" | "toolRegistry">,
+	names: readonly BuiltinToolName[],
+): Record<string, string> {
+	const active = names.filter(name => session.isToolActive?.(name) === true);
+	const mounted = names.filter(name => session.toolCommands?.mountedNames.has(name) === true);
+	return promptToolRefs(session.toolRegistry ?? new Map<string, AgentTool>(), active, mounted);
 }
 
 /** MCP tool names carry the `mcp__<server>_<tool>` prefix minted by `createMCPToolName`. */

@@ -1,4 +1,4 @@
-import { stringifyJson as stringifyJsonValue } from "@oh-my-pi/pi-utils";
+import { ContainerPath, type NestedWalk, runNested, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "../types";
 import { buildArgShapes, type ToolArgShape } from "./coercion";
 import type { DialectRenderOptions, DialectToolResult } from "./types";
@@ -17,7 +17,7 @@ export function harmonyRecipient(name: string): string {
 }
 
 export function stringifyJson(value: unknown): string {
-	return stringifyJsonValue(value) ?? "null";
+	return stringifyDeepJson(value, { bigintAsString: true, probeDepth: true }) ?? "null";
 }
 
 /**
@@ -46,22 +46,50 @@ function pyArgValue(value: unknown): string {
 	return pyValue(value);
 }
 
-/** Render a JSON-ish value as a Python literal (`True`/`False`/`None`, escaped strings, lists, dicts). */
+/** Render JSON-ish arguments as a Python literal without a recursion-depth limit. */
 export function pyValue(value: unknown): string {
+	return value !== null && typeof value === "object"
+		? runNested(pyContainer(value, new ContainerPath()))
+		: pyScalar(value);
+}
+
+function pyScalar(value: unknown): string {
 	if (value === null || value === undefined) return "None";
 	if (typeof value === "boolean") return value ? "True" : "False";
 	if (typeof value === "number") return Number.isFinite(value) ? String(value) : pyString(String(value));
 	if (typeof value === "string") return pyString(value);
-	if (Array.isArray(value)) return `[${value.map(pyValue).join(", ")}]`;
-	if (typeof value === "object") {
+	return pyString(String(value));
+}
+
+function* pyContainer(value: object, path: ContainerPath): NestedWalk<string> {
+	path.enter(value);
+	let text: string;
+	if (Array.isArray(value)) {
+		const items: string[] = [];
+		for (let index = 0; index < value.length; index++) {
+			if (!(index in value)) {
+				items.push("");
+				continue;
+			}
+			const item: unknown = value[index];
+			items.push(
+				item !== null && typeof item === "object" ? ((yield pyContainer(item, path)) as string) : pyScalar(item),
+			);
+		}
+		text = `[${items.join(", ")}]`;
+	} else {
 		const record = value as Record<string, unknown>;
 		let entries = "";
 		for (const key in record) {
-			entries += `${entries ? ", " : ""}${pyString(key)}: ${pyValue(record[key])}`;
+			const item = record[key];
+			const rendered =
+				item !== null && typeof item === "object" ? ((yield pyContainer(item, path)) as string) : pyScalar(item);
+			entries += `${entries ? ", " : ""}${pyString(key)}: ${rendered}`;
 		}
-		return `{${entries}}`;
+		text = `{${entries}}`;
 	}
-	return pyString(String(value));
+	path.leave(value);
+	return text;
 }
 
 function pyString(value: string): string {

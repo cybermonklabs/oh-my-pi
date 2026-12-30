@@ -1,6 +1,17 @@
 import type { CursorHistoryPayload } from "@oh-my-pi/pi-ai";
 import { isAnthropicServerToolHistoryBlock } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { countNewlines, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isImageBlock } from "@oh-my-pi/pi-ai/types";
+import {
+	ContainerPath,
+	countNewlines,
+	DEEP_JSON_LEVELS,
+	isRecord,
+	type NestedWalk,
+	nestsDeeperThan,
+	runNested,
+	stringifyDeepJson,
+	stringifyJsonIteratively,
+} from "@oh-my-pi/pi-utils";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BlobStore,
@@ -24,6 +35,10 @@ const TEXT_CONTENT_KEY = "content";
  *  generic string truncation, which appends {@link TRUNCATION_NOTICE} and
  *  corrupts the base64 the provider decodes on resume. */
 const SNAPCOMPACT_FRAMES_KEY = "frames";
+/** Key of a provider image's URL (OpenAI `input_image`, computer-use screenshot); a data URL there is one blob. */
+const IMAGE_URL_KEY = "image_url";
+/** Key of a provider audio item's URL (OpenAI `input_audio`, a video's soundtrack); a data URL there is one blob. */
+const AUDIO_URL_KEY = "audio_url";
 
 /** First unavailable UTF-16 offset when generic text is clipped, preserving surrogate pairs. */
 export function persistedPrefixLength(value: string): number {
@@ -42,17 +57,6 @@ export function persistedText(value: string): string {
 /** Detect strings damaged by an older persistence pass so loaders can migrate them safely. */
 export function isPersistenceTruncatedString(value: unknown): value is string {
 	return typeof value === "string" && value.endsWith(TRUNCATION_NOTICE);
-}
-
-export function isImageBlock(value: unknown): value is { type: "image"; data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		(value as { type?: string }).type === "image" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
-	);
 }
 
 function isAudioBlock(value: unknown): value is { type: "audio"; data: string; mimeType?: string } {
@@ -92,11 +96,9 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
  * True when an image or audio payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
  * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
- * entry, or a snapcompact frame under `frames[]`. The eager load path uses the same
- * position check but deliberately leaves snapcompact frames as references for lazy
- * context rebuilding.
+ * entry, or a snapcompact frame under `frames[]`.
  */
-export function isExternalizableImagePosition(
+function isExternalizableImagePosition(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
@@ -110,13 +112,88 @@ export function isExternalizableImagePosition(
 	);
 }
 
-function shouldExternalizeImagePayload(
-	value: unknown,
-	key: string | undefined,
-): value is { data: string; mimeType?: string } {
-	if (!isExternalizableImagePosition(value, key)) return false;
-	if (isBlobRef(value.data) || value.data.length < BLOB_EXTERNALIZE_THRESHOLD) return false;
-	return true;
+/**
+ * Where a node of a session entry holds an image or audio ({@link imageSiteOf}):
+ * `data` or `result`, the field of an object node that holds its base64; or
+ * `image_url` or `audio_url`, a string node that is itself its URL, of which a
+ * data URL is stored whole.
+ */
+export type ImageSite = "data" | "result" | typeof IMAGE_URL_KEY | typeof AUDIO_URL_KEY;
+
+/**
+ * Where `value`, a node under `key` of its holder (an array element under its
+ * array's key, at any depth), holds an image or audio: the `data` of a payload at
+ * an image position ({@link isExternalizableImagePosition}), the `result` of a
+ * generated image (`type: "image_generation_call"`), or `value` itself, a string
+ * under `image_url` or `audio_url`. The one rule by which persistence writes it
+ * to the blob store and its blob reference in its place, a load resolves that
+ * reference ({@link resolvedImageSiteOf}), and store masking keeps it.
+ */
+function imageSiteOf(value: unknown, key: string | undefined): ImageSite | undefined {
+	if (typeof value === "string") return key === IMAGE_URL_KEY || key === AUDIO_URL_KEY ? key : undefined;
+	if (typeof value !== "object" || value === null) return undefined;
+	if (isExternalizableImagePosition(value, key)) return "data";
+	const generated =
+		"type" in value &&
+		value.type === "image_generation_call" &&
+		"result" in value &&
+		typeof value.result === "string";
+	return generated ? "result" : undefined;
+}
+
+/**
+ * The {@link imageSiteOf} site of `value` whose blob reference a load resolves:
+ * every site but a snapcompact frame's, which stays a reference until context
+ * rebuilding draws the frame (`lazyImageDataSync`).
+ */
+export function resolvedImageSiteOf(value: unknown, key: string | undefined): ImageSite | undefined {
+	const site = imageSiteOf(value, key);
+	return site === "data" && key === SNAPCOMPACT_FRAMES_KEY ? undefined : site;
+}
+
+/**
+ * The image `value` holds at `site`, its {@link imageSiteOf} site: `value`
+ * itself, a string under `image_url` or `audio_url`, or else its field `site`.
+ */
+export function imageAt(value: unknown, site: ImageSite): unknown {
+	return typeof value === "string" ? value : (value as Record<string, unknown>)[site];
+}
+
+/**
+ * The {@link imageSiteOf} site of `value` whose image a persisted line
+ * externalizes: a data URL, or base64 that is no blob reference yet and at
+ * least {@link BLOB_EXTERNALIZE_THRESHOLD} long (a smaller image stays inline).
+ */
+function externalizedImageSite(value: unknown, key: string | undefined): ImageSite | undefined {
+	const site = imageSiteOf(value, key);
+	if (site === undefined) return undefined;
+	const image = imageAt(value, site);
+	if (typeof image !== "string") return undefined;
+	if (site === IMAGE_URL_KEY) return isImageDataUrl(image) ? site : undefined;
+	if (site === AUDIO_URL_KEY) return isAudioDataUrl(image) ? site : undefined;
+	return isBlobRef(image) || image.length < BLOB_EXTERNALIZE_THRESHOLD ? undefined : site;
+}
+
+/**
+ * The node a persisted line holds for `value` when it externalizes the image
+ * `value` holds ({@link externalizedImageSite}), with the image replaced by its
+ * blob reference; undefined for any other value.
+ */
+function externalizeImageNode(value: unknown, blobStore: BlobStore, key: string | undefined): unknown {
+	const site = externalizedImageSite(value, key);
+	if (site === undefined) return undefined;
+	if (typeof value === "string") return externalizeImageDataUrlSync(blobStore, value, { mirror: true });
+	if (site === "result") {
+		const generated = value as { result: string };
+		return {
+			...generated,
+			result: externalizeImagePayloadSync(blobStore, generated, generated.result, undefined, true),
+		};
+	}
+	const payload = value as { data: string; mimeType?: string };
+	// A snapcompact frame never goes to the tier: its archive's text draws it again.
+	const mirror = key !== SNAPCOMPACT_FRAMES_KEY;
+	return { ...payload, data: externalizeImagePayloadSync(blobStore, payload, payload.data, payload.mimeType, mirror) };
 }
 
 /** True for a non-empty string — marks signature/encrypted fields whose block must persist verbatim. */
@@ -141,16 +218,23 @@ interface ExternalizedImage {
  */
 const externalizedImageRefs = new WeakMap<BlobStore, WeakMap<object, ExternalizedImage>>();
 
+/**
+ * Externalize one image payload, once per live payload object. `mirror`
+ * also hands it to the blob store's tier, which keeps it until it lands, so
+ * this once-per-object cache never drops a write; a snapcompact frame never
+ * goes there, since its archive's text draws it again.
+ */
 function externalizeImagePayloadSync(
 	blobStore: BlobStore,
 	payload: object,
 	data: string,
 	mimeType: string | undefined,
+	mirror: boolean,
 ): string {
 	let refs = externalizedImageRefs.get(blobStore);
 	const cached = refs?.get(payload);
 	if (cached && cached.data === data && cached.mimeType === mimeType) return cached.ref;
-	const ref = externalizeImageDataSync(blobStore, data, mimeType);
+	const ref = externalizeImageDataSync(blobStore, data, mimeType, { mirror });
 	if (!refs) {
 		refs = new WeakMap();
 		externalizedImageRefs.set(blobStore, refs);
@@ -221,250 +305,351 @@ function isSnapcompactArchiveSlot(
 }
 
 /**
+ * One walk of a value for persistence, a rebuild ({@link truncateNode}) or an
+ * image externalization ({@link externalizedImagesNode}): its blob store, the
+ * containers it is inside (a cycle fails), and the deepest level it reached,
+ * which says whether the value nests past {@link DEEP_JSON_LEVELS}.
+ */
+interface PersistenceWalk {
+	readonly blobStore: BlobStore;
+	readonly path: ContainerPath;
+	deepest: number;
+}
+
+/** A rebuild also counts changes made by the persistence projection. */
+interface RebuildWalk extends PersistenceWalk {
+	changes: number;
+}
+
+/** What a rebuild learned of a value's shape: whether it nests past {@link DEEP_JSON_LEVELS}. */
+interface PersistedShape {
+	deep: boolean;
+}
+
+/**
+ * What {@link persistenceScan} found of a value: nothing a persisted line
+ * changes (`clean`), something it changes (`dirty`), or a level past
+ * {@link PERSISTENCE_SCAN_DEPTH} that it did not scan (`deep`).
+ */
+type PersistenceScan = "clean" | "dirty" | "deep";
+
+/**
+ * Levels {@link persistenceScan} scans before it answers `deep` instead: far
+ * deeper than an entry a session writes, far shallower than the call stack
+ * allows, a worker thread's included.
+ */
+const PERSISTENCE_SCAN_DEPTH = 1_000;
+
+/** Fields a scan read, in traversal order, and each container's number of fields read. */
+interface ScanTrail {
+	readonly values: unknown[];
+	size: number;
+	readonly counts: number[];
+	nodes: number;
+}
+
+/** Reentrant persistence calls from getters must hold separate trails. */
+const freeScanTrails: ScanTrail[] = [];
+const POOLED_SCAN_TRAIL_SLOTS = 1 << 16;
+
+function releaseScanTrail(trail: ScanTrail): void {
+	if (trail.values.length > POOLED_SCAN_TRAIL_SLOTS) return;
+	trail.values.fill(undefined, 0, trail.size);
+	trail.size = 0;
+	trail.nodes = 0;
+	freeScanTrails.push(trail);
+}
+
+/** A rebuild consumes scanned fields instead of invoking their getters again. */
+interface ScanReads {
+	readonly values: readonly unknown[];
+	readonly counts: readonly number[];
+	value: number;
+	node: number;
+}
+
+function scannedFieldCount(reads: ScanReads | undefined): number {
+	return reads ? (reads.counts[reads.node++] ?? 0) : 0;
+}
+
+/** A session line holds a bigint (an extension hook can put one in an entry) as its decimal string. */
+const BIGINT_AS_STRING = { bigintAsString: true } as const;
+
+function isContainer(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+/**
  * The snapcompact archive under `preserveData[PRESERVE_KEY]`: its frames
  * externalize to the blob store, and every other field persists verbatim. The
  * next compaction re-renders the archive from `text`, so a cut would drop the
  * newest history uncounted and render {@link TRUNCATION_NOTICE} into the frames.
  */
-function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
-	const frames = truncateForPersistence(archive.frames, blobStore, SNAPCOMPACT_FRAMES_KEY);
-	const persisted = frames === archive.frames ? archive : { ...archive, frames };
-	const view = archive.withoutThinking;
-	if (!isRecord(view) || !isRecord(view.archive)) return persisted;
-	const viewArchive = persistSnapcompactArchive(view.archive, blobStore);
-	return viewArchive === view.archive
-		? persisted
-		: { ...persisted, withoutThinking: { ...view, archive: viewArchive } };
-}
-
-function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boolean {
-	if (persistenceNodeNeedsRewrite(archive.frames, SNAPCOMPACT_FRAMES_KEY)) return true;
-	const view = archive.withoutThinking;
-	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive);
-}
-
-function isEncryptedOpenAiCompactionItem(value: unknown): value is Record<string, unknown> {
-	return (
-		isRecord(value) &&
-		(value.type === "compaction" || value.type === "compaction_summary") &&
-		isNonEmptyString(value.encrypted_content)
-	);
-}
-
-function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
-	const compactionItem = state.compactionItem;
-	const history = state.replacementHistory;
-	const keepCompactionItem = isEncryptedOpenAiCompactionItem(compactionItem);
-	if (!keepCompactionItem && !Array.isArray(history)) {
-		return truncateForPersistence(state, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+function* persistSnapcompactArchive(
+	archive: Record<string, unknown>,
+	walk: RebuildWalk,
+	depth: number,
+	reads?: ScanReads,
+): NestedWalk<Record<string, unknown>> {
+	walk.path.enter(archive);
+	const scanned = scannedFieldCount(reads);
+	const source = scanned > 0 ? reads!.values[reads!.value++] : archive.frames;
+	const frames = isContainer(source)
+		? yield truncateNode(source, SNAPCOMPACT_FRAMES_KEY, walk, depth + 1, "other", scanned > 0 ? reads : undefined)
+		: persistedLeaf(source, SNAPCOMPACT_FRAMES_KEY, walk);
+	let persisted: Record<string, unknown> = { ...archive, frames };
+	const view = scanned > 1 ? reads!.values[reads!.value++] : archive.withoutThinking;
+	const viewArchive = scanned > 1 ? reads!.values[reads!.value++] : isRecord(view) ? view.archive : undefined;
+	if (isRecord(view) && isRecord(viewArchive)) {
+		const next = yield persistSnapcompactArchive(viewArchive, walk, depth + 1, scanned > 1 ? reads : undefined);
+		persisted = { ...persisted, withoutThinking: { ...view, archive: next } };
 	}
-
-	const ordinary = { ...state };
-	if (keepCompactionItem) delete ordinary.compactionItem;
-	if (Array.isArray(history)) delete ordinary.replacementHistory;
-	const persisted = truncateForPersistence(ordinary, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
-	let persistedHistory = history;
-	if (Array.isArray(history)) {
-		let changed: unknown[] | undefined;
-		for (let i = 0; i < history.length; i++) {
-			const item = history[i];
-			const next = isEncryptedOpenAiCompactionItem(item)
-				? item
-				: truncateForPersistence(item, blobStore, "replacementHistory");
-			if (next === item) continue;
-			changed ??= history.slice();
-			changed[i] = next;
-		}
-		persistedHistory = changed ?? history;
-	}
-	if (persisted === ordinary && persistedHistory === history) return state;
-	// `ordinary` is a private projection, so neither assignment mutates the live state.
-	if (keepCompactionItem) persisted.compactionItem = compactionItem;
-	if (Array.isArray(history)) persisted.replacementHistory = persistedHistory;
+	walk.path.leave(archive);
 	return persisted;
 }
 
-function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
-	if (
-		entry.type !== "compaction" ||
-		!isRecord(entry.preserveData) ||
-		!isRecord(entry.preserveData.openaiRemoteCompaction)
-	) {
-		return truncateForPersistence(entry, blobStore) as FileEntry;
+function snapcompactArchiveScan(archive: Record<string, unknown>, depth: number, trail: ScanTrail): PersistenceScan {
+	const node = trail.nodes++;
+	trail.counts[node] = 0;
+	if (depth >= PERSISTENCE_SCAN_DEPTH) return "deep";
+	const source = archive.frames;
+	trail.values[trail.size++] = source;
+	trail.counts[node] = 1;
+	const frames = persistenceScan(source, SNAPCOMPACT_FRAMES_KEY, depth + 1, trail, "other");
+	if (frames !== "clean") return frames;
+	const view = archive.withoutThinking;
+	const viewArchive = isRecord(view) ? view.archive : undefined;
+	trail.values[trail.size++] = view;
+	trail.values[trail.size++] = viewArchive;
+	trail.counts[node] = 3;
+	return isRecord(viewArchive) ? snapcompactArchiveScan(viewArchive, depth + 1, trail) : "clean";
+}
+
+type PersistenceScope =
+	| "entry"
+	| "preserveData"
+	| "openaiRemoteCompaction"
+	| "replacementHistory"
+	| "openaiItem"
+	| "other";
+
+/** Only provider compaction slots preserve encrypted compaction items verbatim. */
+function childPersistenceScope(obj: object, key: string, scope: PersistenceScope): PersistenceScope {
+	if (scope === "entry" && key === "preserveData" && "type" in obj && obj.type === "compaction") {
+		return "preserveData";
 	}
-	const state = entry.preserveData.openaiRemoteCompaction;
-	const preserveData = { ...entry.preserveData };
-	delete preserveData.openaiRemoteCompaction;
-	const ordinary = { ...entry, preserveData };
-	const persisted = truncateForPersistence(ordinary, blobStore) as typeof ordinary;
-	const persistedState = persistOpenAiRemoteCompaction(state, blobStore);
-	if (persisted === ordinary && persistedState === state) return entry;
-	return { ...persisted, preserveData: { ...persisted.preserveData, openaiRemoteCompaction: persistedState } };
+	if (scope === "preserveData" && key === "openaiRemoteCompaction") return "openaiRemoteCompaction";
+	if (scope === "openaiRemoteCompaction") {
+		if (key === "compactionItem") return "openaiItem";
+		if (key === "replacementHistory") return "replacementHistory";
+	}
+	return "other";
 }
 
 /**
- * Recursively truncate large strings in an object for session persistence.
+ * Truncate large strings in an object for session persistence.
  * - Truncates oversized string fields (key-agnostic), except signed/encrypted
  *   blocks and signature keys, which persist verbatim
  * - Externalizes oversized image payloads to blob refs
  * - Updates lineCount when content is truncated
- * - Returns original object if no changes needed (structural sharing)
+ * - Returns original object if the initial scan finds no changes
+ *
+ * A scan first checks the common entry using a reusable trail. A dirty or deep
+ * entry is rebuilt on an explicit stack. The rebuild takes scanned fields from
+ * the trail and reads each remaining field once, so getters do not run again
+ * during the rebuild or when its plain copy is serialized. With `shape`, a
+ * rebuild past {@link DEEP_JSON_LEVELS} levels sets `shape.deep`.
  *
  * Runs in one synchronous tick so an OOM/SIGKILL landing right after a persist
  * call returns cannot lose the entry. Image externalization happens via the
  * synchronous blob-store path (`fs.writeFileSync`), so blob bytes are in the
  * kernel page cache before the JSONL line referencing them is written.
  */
-function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
-	if (obj === null || obj === undefined) return obj;
-	if (
-		typeof obj === "object" &&
-		"type" in obj &&
-		obj.type === "image_generation_call" &&
-		"result" in obj &&
-		typeof obj.result === "string" &&
-		!isBlobRef(obj.result) &&
-		obj.result.length >= BLOB_EXTERNALIZE_THRESHOLD
-	) {
-		return { ...obj, result: externalizeImagePayloadSync(blobStore, obj, obj.result, undefined) };
-	}
-	if (shouldExternalizeImagePayload(obj, key)) {
-		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
-	}
-	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/
-	// `arguments` no longer matches its signature and a truncated
-	// `redacted_thinking` blob is undecryptable, so the provider 400s the replay.
-	// Persist signed blocks verbatim — never truncate, externalize, or descend.
-	// Unsigned blocks (e.g. an interrupted stream) have no such binding and stay
-	// truncatable for size control.
-	// Anthropic validates native web-search and tool-search history byte-for-byte
-	// on replay. Keep the complete typed block atomic, including opaque content.
-	if (typeof obj === "object" && "type" in obj && obj.type === "anthropicServerTool" && "block" in obj) {
-		const block = obj.block;
-		if (typeof block === "object" && block !== null && "type" in block && typeof block.type === "string") {
-			const validationView = {
-				type: block.type,
-				...("name" in block ? { name: block.name } : {}),
-				...("id" in block ? { id: block.id } : {}),
-				...("tool_use_id" in block ? { tool_use_id: block.tool_use_id } : {}),
-				...("content" in block ? { content: block.content } : {}),
-			};
-			if (isAnthropicServerToolHistoryBlock(validationView)) return obj;
+function truncateForPersistence(value: unknown, blobStore: BlobStore, shape?: PersistedShape): unknown {
+	if (!isContainer(value)) return truncateLeaf(value, undefined, blobStore);
+	const trail = freeScanTrails.pop() ?? { values: [], size: 0, counts: [], nodes: 0 };
+	try {
+		let reads: ScanReads | undefined;
+		if (!Array.isArray(value)) {
+			if (persistenceScan(value, undefined, 0, trail, "entry") === "clean") return value;
+			reads = { values: trail.values, counts: trail.counts, value: 0, node: 0 };
 		}
+		const walk: RebuildWalk = { blobStore, path: new ContainerPath(), deepest: 0, changes: 0 };
+		const persisted = runNested(truncateNode(value, undefined, walk, 0, "entry", reads));
+		if (shape && walk.deepest > DEEP_JSON_LEVELS) shape.deep = true;
+		return persisted;
+	} finally {
+		releaseScanTrail(trail);
 	}
-	// Anthropic server-side compaction replay state: `encrypted_content` is
-	// opaque provider state the API validates byte-for-byte on replay, so the
-	// carrier persists atomically with its summary and metadata — both as a
-	// message `providerPayload` (`type: "anthropicCompaction"`) and under the
-	// preserveData slot, whose object carries no `type` marker of its own.
-	// Cursor server records are addressed by the SHA-256 of their bytes and carry
-	// signed reasoning, so they persist atomically too.
-	if (
-		typeof obj === "object" &&
-		obj !== null &&
-		(("type" in obj && (obj.type === "anthropicCompaction" || obj.type === "cursorHistory")) ||
-			(key === "anthropicCompaction" && "content" in obj && typeof obj.content === "string"))
-	) {
-		return obj;
+}
+
+/** {@link truncateNode} of `value`, no object, under `key` of its holder. */
+function truncateLeaf(value: unknown, key: string | undefined, blobStore: BlobStore): unknown {
+	if (typeof value !== "string") return value;
+	const image = externalizeImageNode(value, blobStore, key);
+	if (image !== undefined) return image;
+	if (value.length <= MAX_PERSIST_CHARS) return value;
+	// Defensive: signature keys normally sit on blocks the guard in truncateNode returns
+	// verbatim, but if one is reached here (unknown carrier shape), preserve it —
+	// truncation produces an invalid signature the API rejects, and clearing
+	// drops reasoning context the provider needs on replay.
+	if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
+		return value;
 	}
-	if (typeof obj === "object" && "type" in obj) {
-		const signed =
-			(obj.type === "thinking" && "thinkingSignature" in obj && isNonEmptyString(obj.thinkingSignature)) ||
-			(obj.type === "text" && "textSignature" in obj && isNonEmptyString(obj.textSignature)) ||
-			(obj.type === "toolCall" && "thoughtSignature" in obj && isNonEmptyString(obj.thoughtSignature));
-		const redacted = obj.type === "redactedThinking" && "data" in obj && isNonEmptyString(obj.data);
-		// OpenAI Responses reasoning items (providerPayload.items) carry
-		// `encrypted_content`, server-validated on replay — atomic like signed blocks.
-		const encryptedReasoning =
-			obj.type === "reasoning" && "encrypted_content" in obj && isNonEmptyString(obj.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return obj;
+	return persistedText(value);
+}
+
+/** Count a leaf rewrite so class instances with no changes keep their serialization behavior. */
+function persistedLeaf(value: unknown, key: string | undefined, walk: RebuildWalk): unknown {
+	const next = truncateLeaf(value, key, walk.blobStore);
+	if (next !== value) walk.changes++;
+	return next;
+}
+
+/** Plain containers serialize like copies of their fields; a class instance may have its own `toJSON`. */
+function isPlainContainer(obj: object): boolean {
+	const prototype = Object.getPrototypeOf(obj);
+	return prototype === Object.prototype || prototype === Array.prototype || prototype === null;
+}
+
+/**
+ * Rebuild a node from scanned values followed by unread fields. Plain containers
+ * always become copies so serialization cannot call their getters a second time.
+ */
+function* truncateNode(
+	obj: object,
+	key: string | undefined,
+	walk: RebuildWalk,
+	depth: number,
+	scope: PersistenceScope,
+	reads?: ScanReads,
+): NestedWalk {
+	const scanned = scannedFieldCount(reads);
+	if (depth > walk.deepest) walk.deepest = depth;
+	// A scanned node already passed these checks; a getter must not change that answer on a second read.
+	if (scanned === 0) {
+		const image = externalizeImageNode(obj, walk.blobStore, key);
+		if (image !== undefined) {
+			walk.changes++;
+			return image;
+		}
+		if (isAtomicPersistenceNode(obj, key, scope)) return obj;
 	}
 
-	if (typeof obj === "string") {
-		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
-			return externalizeImageDataUrlSync(blobStore, obj);
-		}
-		if (obj.length > MAX_PERSIST_CHARS) {
-			// Defensive: signature keys normally sit on blocks the guard above returns
-			// verbatim, but if one is reached here (unknown carrier shape), preserve it —
-			// truncation produces an invalid signature the API rejects, and clearing
-			// drops reasoning context the provider needs on replay.
-			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
-				return obj;
-			}
-			return persistedText(obj);
-		}
-		return obj;
-	}
-
+	const changes = walk.changes;
+	walk.path.enter(obj);
 	if (Array.isArray(obj)) {
-		let changed = false;
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const result: unknown[] = new Array(obj.length);
-		for (let i = 0; i < obj.length; i++) {
-			const item = obj[i];
-			const newItem = truncateForPersistence(item, blobStore, key);
-			if (newItem !== item) changed = true;
-			result[i] = newItem;
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
+		const result: unknown[] = [];
+		for (let i = 0; i < scanned; i++) {
+			const item = reads!.values[reads!.value++];
+			const next = isContainer(item)
+				? yield truncateNode(item, key, walk, depth + 1, itemScope, reads)
+				: persistedLeaf(item, key, walk);
+			if (i < obj.length) result.push(next);
 		}
-		return changed ? result : obj;
+		for (let i = scanned; i < obj.length; i++) {
+			const item: unknown = obj[i];
+			const next = isContainer(item)
+				? yield truncateNode(item, key, walk, depth + 1, itemScope)
+				: persistedLeaf(item, key, walk);
+			result.push(next);
+		}
+		walk.path.leave(obj);
+		return walk.changes === changes && !isPlainContainer(obj) ? obj : result;
 	}
 
-	if (typeof obj === "object") {
-		// Two-phase: first a no-allocation scan for the only things that can
-		// change (jsonlEvents presence, oversized/image/signature strings).
-		// The common persisted entry is already clean and returns here with
-		// zero array/tuple allocation; only a dirty node pays for the rebuild.
-		if (!persistenceNodeNeedsRewrite(obj)) return obj;
-		let changed = false;
-		const entries: Array<readonly [string, unknown]> = [];
-		for (const childKey in obj) {
-			if (!Object.hasOwn(obj, childKey)) continue;
-			const value = (obj as Record<string, unknown>)[childKey];
-			// Strip transient/redundant properties that shouldn't be persisted.
-			// - jsonlEvents: raw subprocess streaming events (already saved to artifact files)
-			if (childKey === "jsonlEvents") {
-				changed = true;
+	const holder = obj as Record<string, unknown>;
+	const entries: Array<readonly [string, unknown]> = [];
+	let scannedKeys: string[] | undefined;
+	for (let i = 0; i < scanned; i++) {
+		const childKey = reads!.values[reads!.value++] as string;
+		const value = reads!.values[reads!.value++];
+		(scannedKeys ??= []).push(childKey);
+		let next: unknown;
+		if (!isContainer(value)) next = persistedLeaf(value, childKey, walk);
+		else if (isSnapcompactArchiveSlot(key, childKey, value))
+			next = yield persistSnapcompactArchive(value, walk, depth + 1, reads);
+		else
+			next = yield truncateNode(
+				value,
+				childKey,
+				walk,
+				depth + 1,
+				childPersistenceScope(obj, childKey, scope),
+				reads,
+			);
+		if (childKey === "jsonlEvents") walk.changes++;
+		else if (Object.hasOwn(holder, childKey)) entries.push([childKey, next]);
+	}
+	let matched = 0;
+	let scannedSet: Set<string> | undefined;
+	for (const childKey in holder) {
+		if (!Object.hasOwn(holder, childKey)) continue;
+		if (scannedKeys !== undefined && matched < scannedKeys.length) {
+			if (scannedKeys[matched] === childKey) {
+				matched++;
 				continue;
 			}
-			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
-				? persistSnapcompactArchive(value, blobStore)
-				: truncateForPersistence(value, blobStore, childKey);
-			if (newValue !== value) changed = true;
-			entries.push([childKey, newValue]);
+			scannedSet ??= new Set(scannedKeys);
+			if (scannedSet.has(childKey)) continue;
 		}
-		if (!changed) return obj;
-
-		const contentEntry = entries.find(([childKey]) => childKey === "content");
-		const lineCountEntry = entries.find(([childKey]) => childKey === "lineCount");
-		if (
-			contentEntry &&
-			typeof contentEntry[1] === "string" &&
-			lineCountEntry &&
-			typeof lineCountEntry[1] === "number"
-		) {
-			// Same count as `content.split("\n").length` without the array.
-			const lineCount = countNewlines(contentEntry[1]) + 1;
-			const updatedEntries = entries.map(([childKey, value]) =>
-				childKey === "lineCount" ? ([childKey, lineCount] as const) : ([childKey, value] as const),
-			);
-			return Object.fromEntries(updatedEntries);
+		// A scan stops at a holder of transient subprocess events before reading any field.
+		if (childKey === "jsonlEvents") {
+			walk.changes++;
+			continue;
 		}
-		return Object.fromEntries(entries);
+		const value = holder[childKey];
+		let next: unknown;
+		if (!isContainer(value)) next = persistedLeaf(value, childKey, walk);
+		else if (isSnapcompactArchiveSlot(key, childKey, value))
+			next = yield persistSnapcompactArchive(value, walk, depth + 1);
+		else next = yield truncateNode(value, childKey, walk, depth + 1, childPersistenceScope(obj, childKey, scope));
+		entries.push([childKey, next]);
 	}
+	walk.path.leave(obj);
+	if (walk.changes === changes) return isPlainContainer(obj) ? Object.fromEntries(entries) : obj;
 
-	return obj;
+	const contentEntry = entries.find(([childKey]) => childKey === "content");
+	const lineCountEntry = entries.find(([childKey]) => childKey === "lineCount");
+	if (contentEntry && typeof contentEntry[1] === "string" && lineCountEntry && typeof lineCountEntry[1] === "number") {
+		const lineCount = countNewlines(contentEntry[1]) + 1;
+		const updatedEntries = entries.map(([childKey, value]) =>
+			childKey === "lineCount" ? ([childKey, lineCount] as const) : ([childKey, value] as const),
+		);
+		return Object.fromEntries(updatedEntries);
+	}
+	return Object.fromEntries(entries);
+}
+
+/**
+ * The JSON text {@link entryRecordText} writes for `entry`, an entry parsed from a session file, whose
+ * images are blob references already: by `stringifyJsonIteratively` past {@link DEEP_JSON_LEVELS} levels,
+ * as {@link persistedEntryText} writes its line, where `JSON.stringify` would take seconds or run out of
+ * stack, else by `JSON.stringify`.
+ */
+export function loadedEntryRecordText(entry: FileEntry): string {
+	return persistedJson(entry, { deep: nestsDeeperThan(entry, DEEP_JSON_LEVELS) });
 }
 
 /**
  * Whether this node can possibly change under `truncateForPersistence`:
- * carries `jsonlEvents`, an oversized or image-position string, or (for
- * objects) any child that can. Mirrors the change conditions of the rebuild
- * pass exactly — a false negative silently keeps oversized content, so when
- * in doubt this must return true.
+ * `dirty` when it carries `jsonlEvents`, an oversized or image-position
+ * string, or (for objects) a child that can. Mirrors the change conditions of
+ * the rebuild pass exactly — a false negative silently keeps oversized
+ * content, so when in doubt this must not answer `clean`. It recurses, so a
+ * node past {@link PERSISTENCE_SCAN_DEPTH} levels it answers `deep` for
+ * unscanned: the rebuild keeps its own stack and fails on a cycle, where this
+ * scan stops too. The first child that is not clean decides the answer.
  */
-function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
-	if (obj === null || obj === undefined) return false;
+function persistenceScan(
+	obj: unknown,
+	key: string | undefined,
+	depth: number,
+	trail: ScanTrail,
+	scope: PersistenceScope,
+): PersistenceScan {
+	if (obj === null || obj === undefined) return "clean";
 	if (typeof obj === "string") {
 		if (
 			obj.length > MAX_PERSIST_CHARS &&
@@ -472,72 +657,71 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 			key !== "thoughtSignature" &&
 			key !== "textSignature"
 		)
-			return true;
-		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) return true;
-		return false;
+			return "dirty";
+		return externalizedImageSite(obj, key) !== undefined ? "dirty" : "clean";
 	}
+	if (typeof obj !== "object") return "clean";
+	const node = trail.nodes++;
+	trail.counts[node] = 0;
+	if (depth >= PERSISTENCE_SCAN_DEPTH) return "deep";
+	const values = trail.values;
+	let read = 0;
 	if (Array.isArray(obj)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		for (const item of obj) {
-			if (
-				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
-			)
-				return true;
-		}
-		return false;
-	}
-	if (typeof obj === "object") {
-		if ("jsonlEvents" in obj) return true;
-		// Externalize shapes rewrite (not verbatim): check before the
-		// atomic/verbatim classification below.
-		if (typeof obj === "object" && "type" in obj) {
-			const typed = obj as Record<string, unknown>;
-			if (
-				typed.type === "image_generation_call" &&
-				"result" in typed &&
-				typeof typed.result === "string" &&
-				!isBlobRef(typed.result) &&
-				typed.result.length >= BLOB_EXTERNALIZE_THRESHOLD
-			) {
-				return true;
+			values[trail.size++] = item;
+			read++;
+			const found = persistenceScan(item, key, depth + 1, trail, itemScope);
+			if (found !== "clean") {
+				trail.counts[node] = read;
+				return found;
 			}
 		}
-		if (shouldExternalizeImagePayload(obj, key)) return true;
-		if (isAtomicPersistenceNode(obj, key)) return false;
-		for (const childKey in obj) {
-			if (!Object.hasOwn(obj, childKey)) continue;
-			const value = (obj as Record<string, unknown>)[childKey];
-			if (isSnapcompactArchiveSlot(key, childKey, value)) {
-				if (snapcompactArchiveNeedsRewrite(value)) return true;
-				continue;
-			}
-			if (persistenceNodeNeedsRewrite(value, childKey)) return true;
-		}
-		return false;
+		trail.counts[node] = read;
+		return "clean";
 	}
-	return false;
+	if ("jsonlEvents" in obj || externalizedImageSite(obj, key) !== undefined) return "dirty";
+	if (isAtomicPersistenceNode(obj, key, scope)) return "clean";
+	for (const childKey in obj) {
+		if (!Object.hasOwn(obj, childKey)) continue;
+		const value = (obj as Record<string, unknown>)[childKey];
+		const at = trail.size;
+		values[at] = childKey;
+		values[at + 1] = value;
+		trail.size = at + 2;
+		read++;
+		const found = isSnapcompactArchiveSlot(key, childKey, value)
+			? snapcompactArchiveScan(value, depth + 1, trail)
+			: persistenceScan(value, childKey, depth + 1, trail, childPersistenceScope(obj, childKey, scope));
+		if (found !== "clean") {
+			trail.counts[node] = read;
+			return found;
+		}
+	}
+	trail.counts[node] = read;
+	return "clean";
 }
 
 /**
- * True for nodes `truncateForPersistence` returns verbatim without
- * descending: image-generation results, externalizable image payloads,
- * anthropic server-tool/compaction carriers, and signed/encrypted blocks.
- * Must stay in sync with the early-return guards above the recursion.
+ * True for signed or provider-opaque nodes kept verbatim. The scan and rebuild
+ * share this predicate so neither reads fields the other would keep untouched.
  */
-function isAtomicPersistenceNode(obj: object, key?: string): boolean {
+function isAtomicPersistenceNode(obj: object, key: string | undefined, scope: PersistenceScope): boolean {
 	// NOTE: image_generation_call results and externalizable image payloads
 	// are NOT atomic — truncateForPersistence rewrites them via the blob
 	// store. They are checked explicitly in the predicate and must never be
 	// classified here.
+	if (key === "anthropicCompaction" && "content" in obj && typeof obj.content === "string") return true;
 	if (typeof obj === "object" && "type" in obj) {
 		const typed = obj as Record<string, unknown>;
-		// Mirror the truncate guard exactly: only a block that passes
+		// Anthropic validates native web-search and tool-search history
+		// byte-for-byte on replay. Keep the complete typed block atomic,
+		// including opaque content. Only a block that passes
 		// isAnthropicServerToolHistoryBlock is atomic. An interrupted,
 		// corrupt, or forward-version block that FAILS validation falls
-		// through here (and in the main function) into the generic
-		// recursion, so oversized strings and jsonlEvents inside it are
-		// still truncated/stripped instead of bypassing size controls.
+		// through into the generic recursion, so oversized strings and
+		// jsonlEvents inside it are still truncated/stripped instead of
+		// bypassing size controls.
 		if (typed.type === "anthropicServerTool" && "block" in typed) {
 			const block = typed.block;
 			if (
@@ -558,20 +742,18 @@ function isAtomicPersistenceNode(obj: object, key?: string): boolean {
 			}
 			return false;
 		}
-		if (
-			typed.type === "anthropicCompaction" ||
-			typed.type === "cursorHistory" ||
-			(key === "anthropicCompaction" && "content" in typed && typeof typed.content === "string")
-		)
-			return true;
+		if (typed.type === "anthropicCompaction" || typed.type === "cursorHistory") return true;
 		const signed =
 			(typed.type === "thinking" && "thinkingSignature" in typed && isNonEmptyString(typed.thinkingSignature)) ||
 			(typed.type === "text" && "textSignature" in typed && isNonEmptyString(typed.textSignature)) ||
 			(typed.type === "toolCall" && "thoughtSignature" in typed && isNonEmptyString(typed.thoughtSignature));
 		const redacted = typed.type === "redactedThinking" && "data" in typed && isNonEmptyString(typed.data);
-		const encryptedReasoning =
-			typed.type === "reasoning" && "encrypted_content" in typed && isNonEmptyString(typed.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return true;
+		const encrypted =
+			(typed.type === "reasoning" ||
+				(scope === "openaiItem" && (typed.type === "compaction" || typed.type === "compaction_summary"))) &&
+			"encrypted_content" in typed &&
+			isNonEmptyString(typed.encrypted_content);
+		if (signed || redacted || encrypted) return true;
 	}
 	return false;
 }
@@ -715,13 +897,42 @@ function stripWaitBashWidgets(entry: FileEntry): FileEntry {
 }
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	return preparedEntry(entry, blobStore, undefined);
+}
+
+/**
+ * The JSON text of the line a session file holds for `entry`:
+ * {@link prepareEntryForPersistence}'s result as `stringifyJson` writes it. An
+ * entry nested past {@link DEEP_JSON_LEVELS} levels is written by
+ * `stringifyJsonIteratively`, the same bytes in milliseconds where
+ * `JSON.stringify` takes seconds or runs out of stack.
+ */
+export function persistedEntryText(entry: FileEntry, blobStore: BlobStore): string {
+	const shape: PersistedShape = { deep: false };
+	return persistedJson(preparedEntry(entry, blobStore, shape), shape);
+}
+
+/**
+ * The JSON text of `value` as a session line holds it: by `stringifyJsonIteratively`
+ * where `shape` says it nests past {@link DEEP_JSON_LEVELS} levels, else by
+ * `JSON.stringify`; a bigint as its decimal string either way.
+ */
+function persistedJson(value: unknown, shape: PersistedShape): string {
+	return (
+		(shape.deep ? stringifyJsonIteratively(value, BIGINT_AS_STRING) : stringifyDeepJson(value, BIGINT_AS_STRING)) ??
+		"null"
+	);
+}
+
+/** {@link prepareEntryForPersistence}, setting `shape.deep` for an entry nested past {@link DEEP_JSON_LEVELS} levels. */
+function preparedEntry(entry: FileEntry, blobStore: BlobStore, shape: PersistedShape | undefined): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
 		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
 		blobStore,
 	);
 	try {
-		return persistEntryForPersistence(projected, blobStore);
+		return truncateForPersistence(projected, blobStore, shape) as FileEntry;
 	} catch (error) {
 		// The walk probes fields such as `data` and `type` with `in` and plain
 		// reads, so it also reaches non-enumerable and inherited accessors that
@@ -733,17 +944,126 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		// line would serialize, and no accessors.
 		let json: string | undefined;
 		try {
-			json = stringifyJson(projected);
+			json = stringifyDeepJson(projected, BIGINT_AS_STRING);
 		} catch {
 			throw error;
 		}
 		if (json === undefined) throw error;
 		try {
-			return persistEntryForPersistence(JSON.parse(json), blobStore);
+			return truncateForPersistence(JSON.parse(json), blobStore, shape) as FileEntry;
 		} catch {
 			// A cause the clone does not remove (blob I/O) fails again: keep the
 			// first error so the logged cause stays stable.
 			throw error;
 		}
 	}
+}
+
+/**
+ * `value` with each image payload a persisted line externalizes (content image
+ * blocks, `images[]`, snapcompact frames, image data URLs, generated images)
+ * replaced by its blob reference, and nothing else changed. A block a persisted
+ * line keeps verbatim ({@link isAtomicPersistenceNode}) keeps its images inline,
+ * as the line does. Untouched subtrees are shared. The walk keeps its own
+ * stack ({@link runNested}), so it reaches the images of a value of any depth
+ * `JSON.parse` reads; past {@link DEEP_JSON_LEVELS} levels it sets `shape.deep`.
+ */
+function externalizeImagesOnly(value: unknown, blobStore: BlobStore, shape: PersistedShape): unknown {
+	if (!isContainer(value)) return externalizedImagesLeaf(value, undefined, blobStore);
+	const walk: PersistenceWalk = { blobStore, path: new ContainerPath(), deepest: 0 };
+	const externalized = runNested(externalizedImagesNode(value, undefined, walk, 0, "entry"));
+	if (walk.deepest > DEEP_JSON_LEVELS) shape.deep = true;
+	return externalized;
+}
+
+/** {@link externalizeImagesOnly} of `value`, no object, under `key` of its holder. */
+function externalizedImagesLeaf(value: unknown, key: string | undefined, blobStore: BlobStore): unknown {
+	return externalizeImageNode(value, blobStore, key) ?? value;
+}
+
+/** {@link externalizeImagesOnly} of `value`, an object under `key` of its holder at `depth` levels. */
+function* externalizedImagesNode(
+	value: object,
+	key: string | undefined,
+	walk: PersistenceWalk,
+	depth: number,
+	scope: PersistenceScope,
+): NestedWalk {
+	// An image is replaced before its level counts toward `walk.deepest`: the walk does not go into it.
+	const image = externalizeImageNode(value, walk.blobStore, key);
+	if (image !== undefined) return image;
+	if (depth > walk.deepest) walk.deepest = depth;
+	if (isAtomicPersistenceNode(value, key, scope)) return value;
+	walk.path.enter(value);
+	if (Array.isArray(value)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
+		let changed: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item: unknown = value[index];
+			const next = isContainer(item)
+				? yield externalizedImagesNode(item, key, walk, depth + 1, itemScope)
+				: externalizedImagesLeaf(item, key, walk.blobStore);
+			if (next === item) continue;
+			changed ??= value.slice();
+			changed[index] = next;
+		}
+		walk.path.leave(value);
+		return changed ?? value;
+	}
+	let changed: Record<string, unknown> | undefined;
+	for (const childKey in value) {
+		if (!Object.hasOwn(value, childKey)) continue;
+		const child: unknown = Reflect.get(value, childKey);
+		const next = isContainer(child)
+			? yield externalizedImagesNode(child, childKey, walk, depth + 1, childPersistenceScope(value, childKey, scope))
+			: externalizedImagesLeaf(child, childKey, walk.blobStore);
+		if (next === child) continue;
+		changed ??= { ...value };
+		changed[childKey] = next;
+	}
+	walk.path.leave(value);
+	return changed ?? value;
+}
+
+/**
+ * The JSON text of `entry` as the manager holds it, with image payloads
+ * replaced by blob references (the blob store keeps their bytes). Unlike
+ * {@link prepareEntryForPersistence} nothing is truncated, stripped or masked:
+ * parsing the text and resolving its blob references gives the entry back,
+ * but for snapcompact frames, which resolving leaves as references where the
+ * entry may have held their base64 data; their readers resolve a reference as
+ * they read it (`lazyImageDataSync`). An entry nested past
+ * {@link DEEP_JSON_LEVELS} levels is written by `stringifyJsonIteratively`, as
+ * its session line is. Where the blob store cannot take an image (a full
+ * disk), the text is the entry's JSON with its images inline, which parses
+ * back to the entry as well. Throws only for a value JSON cannot write: a
+ * cycle, a getter or `toJSON` that throws, or a text longer than the engine's
+ * longest string (2^31 - 1 units). A value parsed from a transcript line holds
+ * none of the first two, and the last needs a line about that long.
+ */
+export function entryRecordText(entry: FileEntry, blobStore: BlobStore): string {
+	const shape: PersistedShape = { deep: false };
+	let externalized: unknown;
+	try {
+		externalized = externalizeImagesOnly(entry, blobStore, shape);
+	} catch (error) {
+		// A library object in `details` can carry a getter that throws when the
+		// walk probes it (see prepareEntryForPersistence); its plain JSON has none,
+		// and the walk replaces the images in that. A value JSON cannot write
+		// fails here: the first error is kept.
+		let json: string | undefined;
+		try {
+			json = stringifyDeepJson(entry, BIGINT_AS_STRING);
+		} catch {
+			throw error;
+		}
+		if (json === undefined) throw error;
+		try {
+			externalized = externalizeImagesOnly(JSON.parse(json), blobStore, shape);
+		} catch {
+			// The walk fails on the clone too: an image the blob store cannot take (a full disk).
+			return json;
+		}
+	}
+	return persistedJson(externalized, shape);
 }

@@ -6,8 +6,14 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+<<<<<<< HEAD
 import { COMMITTED_HEAD_CUSTOM_TYPE, type ModelUsageRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+||||||| 571236a1085b
+=======
+import { PromptCacheObservationReader } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+>>>>>>> 0937feb22ad2
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -417,20 +423,19 @@ describe("AgentSession prompt-cache status", () => {
 			response.resolve();
 			await tick(0);
 
-			// Queued for a provider slot, the refresh holds nothing off; sent after the lapse, it revives nothing.
+			// Queued for a provider slot, the refresh holds nothing off; once the entry has lapsed, it is not sent.
 			const slot = Promise.withResolvers<void>();
 			refreshGate = slot.promise;
-			const late = Promise.withResolvers<void>();
-			responseGate = late.promise;
 			sentAt = send();
 			await tick();
 			expectStatus(sentAt + SHORT_TTL_MS, { ...expired(sentAt + SHORT_TTL_MS), warming: { state: "scheduled" } });
 			vi.advanceTimersByTime(SHORT_TTL_MS - REFRESH_DELAY_MS + 1_000);
 			slot.resolve();
 			await tick(0);
-			expectStatus(Date.now(), { ...expired(sentAt + SHORT_TTL_MS), warming: { state: "refreshing" } });
-			late.resolve();
-			await tick(0);
+			expectStatus(Date.now(), {
+				...expired(sentAt + SHORT_TTL_MS),
+				warming: { state: "inactive", reason: "cache expiry safety margin reached" },
+			});
 		});
 
 		it("keeps a logged-in Codex entry warm across any gap, reporting what the newest reply read", async () => {
@@ -594,6 +599,8 @@ describe("AgentSession prompt-cache status", () => {
 			const refreshedAt = sentAt + REFRESH_DELAY_MS;
 			refresh(usage({ cacheRead: 50_000 }), { sentAt: refreshedAt, hit: true });
 			refresh(usage({ cacheWrite: 50_000 }));
+			// A damaged record with null for its outcome counts as one without.
+			refresh(usage({ cacheWrite: 50_000 }), null as never);
 			expectStatus(Date.now(), { state: "warm", touchedAt: refreshedAt });
 
 			// A refresh that wrote the prefix again left it cached from its send.
@@ -608,4 +615,37 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 	});
+});
+
+it("keeps prompt-cache observations incremental and invalidates them after a rewrite or branch move", () => {
+	const session = SessionManager.inMemory();
+	const reader = new PromptCacheObservationReader();
+	const digestId = session.appendCustomEntry("system-prompt-digest", "first");
+	const cachedReply = {
+		...createAssistantMessage("cached reply"),
+		usage: usage({ cacheWrite: 100 }),
+	};
+	const replyId = session.appendMessage(cachedReply);
+	const branch = session.getBranchView();
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ promptDigest: "first", compacted: false });
+	const digestEntry = branch[0]!;
+	let visits = 0;
+	Object.defineProperty(digestEntry, "type", {
+		configurable: true,
+		get: () => {
+			visits++;
+			return "custom";
+		},
+	});
+	session.appendCompaction("summary", undefined, replyId, 100);
+	visits = 0;
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ compacted: true });
+	expect(visits).toBe(0);
+	Object.defineProperty(digestEntry, "type", { configurable: true, writable: true, value: "custom" });
+	session.updateEntryBody(digestId, entry => {
+		if (entry.type === "custom") entry.data = "rewritten";
+	});
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ promptDigest: "rewritten", compacted: true });
+	session.branch(digestId);
+	expect(reader.read(session.getBranchView(), session.bodyRevision)).toBeUndefined();
 });

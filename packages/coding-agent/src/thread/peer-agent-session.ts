@@ -28,6 +28,7 @@ import type {
 	AgentSessionDisposeOptions,
 	HeadReload,
 	PromptOptions,
+	QueuedMessageTarget,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -115,6 +116,16 @@ export class PeerAgentSession implements AgentSessionHandle {
 		};
 	}
 
+	/** Main's current open-state verdict, not the last retained session data. */
+	get closed(): boolean {
+		try {
+			return !mainBridge().remote.callSync("isOpen", this);
+		} catch (error) {
+			if (error instanceof RpcClosedError) return true;
+			throw error;
+		}
+	}
+
 	get isStreaming(): boolean {
 		return this.#field("isStreaming");
 	}
@@ -141,6 +152,11 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get model(): Model | undefined {
 		return this.#field("model");
+	}
+
+	/** The model the session asked for; {@link model} is the route serving its runs. */
+	get requestedModel(): Model | undefined {
+		return this.#field("requestedModel");
 	}
 
 	get thinkingLevel(): ThinkingLevel | undefined {
@@ -226,6 +242,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		return mainBridge().remote.call("steer", this, text, images, options);
+	}
+
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): Promise<boolean> {
+		return mainBridge().remote.call("removeQueuedMessage", this, target, queue);
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {

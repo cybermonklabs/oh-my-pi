@@ -130,6 +130,7 @@ describe("plan-yolo approval autosave", () => {
 			waitForSessionMessagePersistence: async () => {},
 			proposeHeadRefresh: async () => {},
 			localProtocolOptions: () => localOptions,
+			continueInNewRun: () => {},
 		};
 		const host = new Proxy(members, {
 			get: (target, key) => (key in target ? target[key as keyof PrewalkCoordinatorHost] : () => undefined),

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -11,6 +12,19 @@ import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream"
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { assistantMsg, userMsg } from "./utilities";
+
+/** `message` as a side stream delivers it: its `error` event for a failed request, else its `done` event. */
+function streamOf(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() =>
+		stream.push(
+			message.stopReason === "error"
+				? { type: "error", reason: "error", error: message }
+				: { type: "done", reason: "stop", message },
+		),
+	);
+	return stream;
+}
 
 const UNRENDERABLE = "\u{378}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
@@ -51,6 +65,8 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 			modelRoles: { vision: `aimlapi/${AIML_CLAUDE}` },
 			...settings,
 		},
+		// Soft summaries go out on the session's side stream; read `streamSimple` per request so a test can stub it.
+		config: { sideStreamFn: (streamModel, context, options) => ai.streamSimple(streamModel, context, options) },
 	});
 	const firstKeptEntryId = sessionManager.getBranch()[0].id;
 	const compact = vi.spyOn(compactionModule, "compact").mockResolvedValue({
@@ -96,12 +112,14 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		const requests: string[] = [];
 		const policies: unknown[] = [];
 		const retries: OneshotRetryInfo[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+		vi.spyOn(ai, "streamSimple").mockImplementation(model => {
 			requests.push(`${model.provider}/${model.id}`);
 			const errorMessage = failureFor(requests.length);
-			return errorMessage === undefined
-				? assistantMsg("soft summary")
-				: { ...assistantMsg(""), stopReason: "error" as const, errorMessage };
+			return streamOf(
+				errorMessage === undefined
+					? assistantMsg("soft summary")
+					: { ...assistantMsg(""), stopReason: "error" as const, errorMessage },
+			);
 		});
 		compact.mockImplementation(async (preparation, model, _apiKey, _instructions, _signal, options) => {
 			const complete = options?.completeImpl;
@@ -313,6 +331,9 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 
 describe("automatic soft-compaction summary retry ownership", () => {
 	const LONG_RATE_LIMIT = "429 rate_limit_error retry-after-ms=60144000";
+	const flush = async () => {
+		for (let turn = 0; turn < 100; turn++) await Promise.resolve();
+	};
 
 	it("advances a long usage-limit failure to the next candidate without an inner retry", async () => {
 		const harness = createHarness({
@@ -393,6 +414,36 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		expect(Math.abs(waitedMs - 120_000)).toBeLessThan(1_000);
 	});
 
+	it.each([0, -1])(
+		"waits before it tries a final soft summary again when retry.maxDelayMs is %d",
+		async maxDelayMs => {
+			const harness = createHarness({
+				provider: "anthropic",
+				id: "claude-sonnet-4-6",
+				methodOrder: ["soft"],
+				settings: { "models.offline": true, "retry.baseDelayMs": 5_000, "retry.maxDelayMs": maxDelayMs },
+			});
+			vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([harness.session.model!]);
+			vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+				harness.session.model!,
+			]);
+			vi.useFakeTimers();
+			vi.spyOn(Math, "random").mockReturnValue(0);
+			const soft = harness.stubSoftSummarizer(request =>
+				request === 1 ? "overloaded_error: temporary transport failure" : undefined,
+			);
+			harness.triggerThreshold();
+			await flush();
+			vi.advanceTimersByTime(3_750);
+
+			const result = await harness.ended();
+			await harness.session.waitForIdle();
+			expect(result.errorMessage).toBeUndefined();
+			expect(soft.requests).toHaveLength(2);
+			expect(soft.retries.map(retry => retry.delayMs)).toEqual([3_750]);
+		},
+	);
+
 	it("recovers a final soft summary through a 12-second outage with the configured retry budget", async () => {
 		const harness = createHarness({
 			provider: "anthropic",
@@ -417,9 +468,6 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		);
 		const ended = harness.ended();
 		harness.triggerThreshold();
-		const flush = async () => {
-			for (let turn = 0; turn < 100; turn++) await Promise.resolve();
-		};
 		await flush();
 		for (const delayMs of [3_750, 6_000, 6_000, 6_000]) {
 			vi.advanceTimersByTime(delayMs);

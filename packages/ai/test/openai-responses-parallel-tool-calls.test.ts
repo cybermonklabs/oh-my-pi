@@ -207,6 +207,63 @@ describe("processResponsesStream: parallel function_call items", () => {
 		expect(result.deltas).toEqual(chunks.map((chunk, i) => ({ delta: chunk, contentIndex: indexes[i] })));
 	});
 
+	test.each([
+		{ name: "final arguments", siblingDeltas: [] as object[] },
+		{ name: "argument deltas", siblingDeltas: [delta('{"command":"printf b"}')] },
+	])(
+		"routes a sibling's identifierless $name past a call closed by a blank arguments done",
+		async ({ siblingDeltas }) => {
+			const result = await run([
+				added(call("a"), 0),
+				added(call("b"), 1),
+				// A call with no arguments: its blank `.done` closes it, so it cannot take the sibling's.
+				argsDone(""),
+				...siblingDeltas,
+				argsDone('{"command":"printf b"}'),
+				done(call("a"), 0),
+				done(call("b"), 1),
+			]);
+			expectCalls(result, { call_a: {}, call_b: { command: "printf b" } });
+		},
+	);
+
+	test("routes a sibling's identifierless chunk past a call that took an empty chunk and then a blank arguments done", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			// The empty chunk makes `a` the call later identifierless chunks continue; its blank `.done`
+			// closes it, so the next chunk starts the sibling.
+			delta(""),
+			argsDone(""),
+			delta('{"command":"printf b"}'),
+			argsDone('{"command":"printf b"}'),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: {}, call_b: { command: "printf b" } });
+	});
+
+	test("keeps an identifierless chunk on the open call when the only later call was closed by a blank arguments done", async () => {
+		const goodbye = '{"command":"echo goodbye"}';
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone("", { output_index: 1, item_id: "fc_b" }),
+			delta(hello),
+			// `a` cannot absorb a new object, but no later call is open to start it: it stays with `a`, as
+			// main routes it, and is not dropped.
+			delta(goodbye),
+			argsDone(hello),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: { command: "echo hello" }, call_b: {} });
+		expect(result.deltas).toEqual([
+			{ delta: hello, contentIndex: 0 },
+			{ delta: goodbye, contentIndex: 0 },
+		]);
+	});
+
 	// llama.cpp/Ollama add each parallel call with only `call_id` (no `item.id`, no
 	// `output_index`) and route deltas by an `item_id` derived from it. Without
 	// indexing those aliases, every delta lands on the trailing call and the earlier

@@ -10,6 +10,7 @@ import {
 } from "../../registry/agent-registry";
 import { type AgentViewSession, hasOpenRun, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { transcriptEntryMessage } from "../../session/transcript/transcript-entry";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { InteractiveModeContext } from "../types";
 
@@ -76,8 +77,13 @@ export class SessionFocusController {
 		return this.#attachedSession;
 	}
 	/** Focus the main view on an agent's live session. Throws an Error with a user-displayable message. */
-	async focusAgent(id: string): Promise<void> {
+	async focusAgent(requestedId: string): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
+		// A name can resolve to an agent registered under another id: the
+		// transcript this pane runs is the pane's own session, under the name
+		// peers and the roster know it by. Focusing it is returning to the main
+		// view, not attaching a second one.
+		const id = this.registry.get(requestedId)?.id ?? requestedId;
 		if (id === MAIN_AGENT_ID) return this.unfocus();
 		if (this.registry.get(id)?.runsElsewhere) {
 			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
@@ -263,6 +269,7 @@ export class SessionFocusController {
 			// reads of `target` already show, so nothing is drawn twice or into a replaced chat.
 			let arrivals = 0;
 			let shown: ShownByRebuild | undefined;
+			const newestStored = target.sessionManager.getLeafId();
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
 				const streamMessage = target.agent.state.streamMessage;
@@ -299,7 +306,7 @@ export class SessionFocusController {
 			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
-				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
+				const rebuilt = await this.#rebuild(target, generation, () => arrivals, newestStored, restoreAssistant);
 				shown = rebuilt?.shown;
 				restored = rebuilt?.restored;
 			});
@@ -349,12 +356,14 @@ export class SessionFocusController {
 	 * results) as one run of the serialized dispatch chain, and queue the restore of its live reply
 	 * and running tools (`restored`) behind the events that arrived by then, so an older reply
 	 * ending in between is drawn first. `shown` says which events, numbered by `arrivals` as they
-	 * came in, those reads already show. Undefined when a newer attachment took over.
+	 * came in, those reads already show; `newestStored` is the last entry the session held before
+	 * the first of them. Undefined when a newer attachment took over.
 	 */
 	async #rebuild(
 		target: AgentViewSession,
 		generation: number,
 		arrivals: () => number,
+		newestStored: string | null,
 		restoreAssistant: (message: AssistantMessage) => Promise<void>,
 	): Promise<{ shown: ShownByRebuild; restored: Promise<void> } | undefined> {
 		// A tool result emitted while nothing listened must be in the transcript rebuilt below.
@@ -387,9 +396,17 @@ export class SessionFocusController {
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
 		const resultTools = new Set<string>();
+		const recordReplayed = (message: AgentMessage): void => {
+			const key = transcriptKey(message);
+			const colliding = replayed.get(key);
+			if (colliding) colliding.push(message);
+			else replayed.set(key, [message]);
+			if (message.role === "toolResult") resultTools.add(message.toolCallId);
+		};
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
+<<<<<<< HEAD
 			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {
@@ -398,6 +415,28 @@ export class SessionFocusController {
 					if (colliding) colliding.push(message);
 					else replayed.set(key, [message]);
 					if (message.role === "toolResult") resultTools.add(message.toolCallId);
+||||||| 571236a1085b
+			onCommit: context => {
+				for (const message of context.messages) {
+					const key = transcriptKey(message);
+					const colliding = replayed.get(key);
+					if (colliding) colliding.push(message);
+					else replayed.set(key, [message]);
+					if (message.role === "toolResult") resultTools.add(message.toolCallId);
+=======
+			onCommit: (context, entriesRead) => {
+				for (const message of context.messages) recordReplayed(message);
+				// A compaction during the attachment puts messages that arrived just before it behind its
+				// divider: the replay read them and left them out, and their queued events must not draw
+				// them below it.
+				const entries = target.sessionManager.getEntries();
+				for (let index = entriesRead - 1; index >= 0; index--) {
+					const entry = entries[index]!;
+					if (entry.id === newestStored) break;
+					if (entry.type !== "message" && entry.type !== "custom_message") continue;
+					const message = transcriptEntryMessage(entry);
+					if (message) recordReplayed(message);
+>>>>>>> 0937feb22ad2
 				}
 			},
 		});

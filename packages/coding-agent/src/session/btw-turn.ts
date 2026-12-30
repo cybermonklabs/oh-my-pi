@@ -7,7 +7,7 @@ import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
-import type { EphemeralTurnResult } from "./agent-session-types";
+import type { EphemeralTurnResult, SideConversationNotices } from "./agent-session-types";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
 
 export interface BtwTurnStart {
@@ -141,6 +141,7 @@ export function btwHistoryMessages(
 
 /**
  * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context.
+ * Its call is billed at once; the reply's `btwUsageOrigin` names that billing row for `branchFromBtw`.
  * Not `async`: returns the session's own promise so callers settle on the same tick as the turn.
  */
 export function runBtwTurn(
@@ -156,6 +157,8 @@ export function runBtwTurn(
 		 */
 		replay?: readonly Message[];
 		conversationKey: string;
+		topicId?: string;
+		notices?: SideConversationNotices;
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
 	},
@@ -173,6 +176,8 @@ export function runBtwTurn(
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
+		topicId: args.topicId,
+		notices: args.notices,
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,

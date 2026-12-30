@@ -298,7 +298,7 @@ impl Time {
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
 	) -> bool {
-		if !self.child.on_done(run, status) {
+		if !self.child.on_done(run, status, None) {
 			return false;
 		}
 		self.signal = signal;
@@ -315,7 +315,13 @@ impl Time {
 			Phase::Start(opts) => {
 				self
 					.child
+<<<<<<< HEAD
 					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
+||||||| 571236a1085b
+					.start(api, turn, &self.call, opts.command.clone(), false, "");
+=======
+					.start(api, turn, &self.call, opts.command.clone(), false, "", false);
+>>>>>>> 899836acd5f0
 				Phase::Running { opts, start: turn.now }
 			},
 			Phase::Running { opts, start } => match self.child.status {

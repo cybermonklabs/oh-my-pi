@@ -23,6 +23,7 @@ import {
 	effect,
 	type Host,
 	type HostOptions,
+	type HistoryFlushOptions,
 	type KeyEvent,
 	type Reactive,
 	type Signal,
@@ -88,6 +89,11 @@ export interface ShellStartOptions extends Pick<
 	/** The terminal clock painters read (scripted replays); default the wall clock. */
 	readonly clock?: Accessor<number>;
 	readonly fullscreenMouse?: Accessor<boolean>;
+	/**
+	 * Rows of scrollback the terminal keeps above its screen (`Infinity`: no bound): a transcript block
+	 * whose rows all lie past them and the screen is dropped. Terminal renderer only; may change at runtime.
+	 */
+	readonly historyRows?: Accessor<number>;
 }
 
 /**
@@ -108,6 +114,8 @@ export class Shell {
 	readonly dock = new Dock();
 	readonly overlays: Overlays;
 	readonly surface: Surface;
+	/** Read when this shell exits, including a host adopted from prepaint. */
+	exitFlush: (() => HistoryFlushOptions) | undefined;
 	readonly #native: Signal<boolean> = signal(false);
 	readonly #hour12: Signal<boolean | undefined> = signal<boolean | undefined>(undefined);
 	readonly #size: Signal<TerminalSize> = signal<TerminalSize>({
@@ -242,10 +250,19 @@ export class Shell {
 			copySelection: text =>
 				void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true }),
 			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
+			...(options.historyRows
+				? {
+						historyCap: {
+							rows: options.historyRows,
+							release: (nodes: readonly UiNode[]) => this.transcript.release(nodes),
+						},
+					}
+				: {}),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
+			exitFlush: () => this.exitFlush?.() ?? {},
 			...(options.clear ? { clear: true } : {}),
 			...(options.holdFirstFrame ? { holdFirstFrame: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,

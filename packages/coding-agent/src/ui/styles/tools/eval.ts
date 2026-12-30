@@ -27,7 +27,7 @@ import { feedModel } from "../../tools/agent-common";
 import { type EvalTerm, type EvalTermCell, highlightLanguage } from "../../tools/eval";
 import { type StatusInk, statusFace } from "../../tools/eval-status";
 import { styledModelBadge } from "./agent-common";
-import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
+import { imageLink, resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
 import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS, toolIcon } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
@@ -257,15 +257,12 @@ function agentRows(cx: PaintContext, events: readonly EvalStatusEvent[], width: 
 	return rows;
 }
 
-/**
- * Placeholders of the result's images under the cells, but for those the tool
- * block draws as pictures; the block links them to their images.
- */
 function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 	const links = toolProps(node).term?.imageLinks ?? [];
+	let drawn = resultPictures(node, cx).length;
 	return links
-		.slice(resultPictures(node, cx).length)
-		.map(link => truncate(cx.theme.fg("toolOutput", link.text), cx.width));
+		.filter(link => !link.blob || drawn-- <= 0)
+		.map(link => truncate(cx.theme.fg("toolOutput", imageLink(cx, link.text, link.blob, link.source)), cx.width));
 }
 
 /** Call-level notes: timeout, notice, files changed without a card, background job, truncation warning. */
@@ -361,6 +358,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 		return { rows: [...rows, ...imagePlaceholderRows(node, cx), ...notes] };
 	}
 	const output = withoutDrawnPlaceholders(
+		cx,
 		term.output ?? "",
 		props.term?.imageLinks,
 		resultPictures(node, cx).length,

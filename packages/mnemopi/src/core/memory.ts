@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, DispatchHold, Model } from "@oh-my-pi/pi-ai";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
+import { normalizeExpiry } from "../util/datetime";
 import { BankManager } from "./banks";
 import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
@@ -57,6 +58,11 @@ export interface MnemopiOptions {
 	readonly enhancedRecall?: boolean;
 	/** Escalate best-effort failure logs (embedding pipeline) from debug to warn. */
 	readonly debug?: boolean;
+	/**
+	 * Awaited before every remote request this instance makes. See
+	 * `ResolvedMnemopiRuntimeOptions.beforeDispatch`.
+	 */
+	readonly beforeDispatch?: DispatchHold;
 	/**
 	 * When `false`, skip the embedding-model reconcile (wipe-and-rebuild) on open.
 	 * Read-only / ephemeral consumers (e.g. a stats snapshot) set this so an open
@@ -292,10 +298,11 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 	}
 
 	const debug = options.debug ? true : undefined;
-	if (embeddings === undefined && llm === undefined && debug === undefined) {
+	const beforeDispatch = options.beforeDispatch;
+	if (embeddings === undefined && llm === undefined && debug === undefined && beforeDispatch === undefined) {
 		return undefined;
 	}
-	return { embeddings, llm, debug };
+	return { embeddings, llm, debug, beforeDispatch };
 }
 
 let defaultInstance: Mnemopi | null = null;
@@ -324,7 +331,7 @@ function toRememberOptions(input: string | RememberInput, options: RememberFacad
 		source: options.source ?? memory?.source ?? "conversation",
 		importance: options.importance ?? memory?.importance ?? 0.5,
 		metadata: options.metadata ?? memory?.metadata ?? null,
-		valid_until: normalizeDate(options.valid_until ?? options.validUntil ?? memory?.valid_until),
+		valid_until: normalizeExpiry(options.valid_until ?? options.validUntil ?? memory?.valid_until),
 		scope: options.scope ?? memory?.scope ?? "session",
 		extractEntities:
 			options.extractEntities ??
@@ -360,6 +367,7 @@ function toRecallOptions(options: RecallFacadeOptions): BeamRecallFacadeOptions 
 		ftsWeight: options.ftsWeight ?? options.fts_weight ?? undefined,
 		importanceWeight: options.importanceWeight ?? options.importance_weight ?? undefined,
 		contentPreviewChars: options.contentPreviewChars,
+		signal: options.signal,
 	};
 	// Preserve the three-state semantics (`undefined` = auto-derive, `null` = explicitly
 	// FTS-only, `number[]` = caller-supplied) so callers can opt out of `recall()`'s
@@ -446,7 +454,7 @@ export class Mnemopi {
 			if (options.db !== undefined) {
 				const opened = this.beam.db;
 				initBeam(options.db);
-				Object.defineProperty(this.beam, "db", { value: options.db });
+				this.beam.moveContentHashBackfill(options.db);
 				Object.defineProperty(this.beam, "annotations", {
 					value: buildBeamAnnotations(options.db, this.dbPath),
 				});
@@ -476,6 +484,7 @@ export class Mnemopi {
 			if (this.#closed) return;
 			this.#closed = true;
 			if (this.#ownsDb) this.beam.close();
+			else this.beam.moveContentHashBackfill(null);
 		});
 	}
 
@@ -514,8 +523,8 @@ export class Mnemopi {
 	 * embeddings are off or the provider failed. Callers that bound the wait pass the
 	 * result (or `null` for keyword-only recall) as `queryEmbedding`.
 	 */
-	embedQuery(query: string): Promise<Vector | null> {
-		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query));
+	embedQuery(query: string, signal?: AbortSignal): Promise<Vector | null> {
+		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query, signal));
 	}
 
 	getContext(limit = 10): unknown[] {

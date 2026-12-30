@@ -8,6 +8,7 @@
  * represented by a proxy with the same surface. The TUI's focused-subagent
  * view additionally reads {@link AgentViewSession}.
  */
+import type { SessionStorage } from "./session-storage";
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -23,6 +24,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
@@ -32,6 +34,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { BranchPositions } from "./cold-entry-policy";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -44,6 +47,7 @@ import type {
 	HeadReload,
 	Prewalk,
 	PromptOptions,
+	QueuedMessageTarget,
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
@@ -58,6 +62,7 @@ import type { CustomMessage } from "./messages";
 import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+<<<<<<< HEAD
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 import type { TranscriptViewOptions } from "./transcript-view";
 
@@ -67,6 +72,12 @@ export interface InheritedContext {
 	contextFiles?: Array<{ path: string; content: string }>;
 	skills?: Skill[];
 }
+||||||| 571236a1085b
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+=======
+import type { ModelFallbackOf, ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
+>>>>>>> 0937feb22ad2
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -78,6 +89,8 @@ export interface AgentSessionManagerHandle {
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */
 	getArtifactsDir(): string | null;
+	/** Storage holding the session's transcript tree. */
+	getStorage?(): SessionStorage;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */
@@ -153,6 +166,8 @@ export interface AgentSessionHandle {
 	readonly sessionFile: string | undefined;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
+	/** The model the session asked for; `model` is the route serving its runs. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
@@ -187,10 +202,20 @@ export interface AgentSessionHandle {
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void>;
+	/**
+	 * Take back the queued steer or follow-up the caller submitted as `target` (its
+	 * text, or the {@link SteerOptions.queueId} it named a steer with), with its
+	 * hidden companions; false when it is no longer queued (delivered or removed).
+	 * A named steer a run took off the queue but has not put into its context yet
+	 * answers once that run takes it (false) or puts it back (taken back then).
+	 */
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): boolean | Promise<boolean>;
 	/** Abort the current operation and wait for the agent to become idle. */
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+		cutOff?: boolean;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
 		detachTools?: boolean;
@@ -200,6 +225,7 @@ export interface AgentSessionHandle {
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/**
+<<<<<<< HEAD
 	 * `/reload` on this session: reload skills and commands, re-render and apply its head. A subagent first
 	 * takes what its spawn handed it from its live parent again.
 	 */
@@ -215,6 +241,13 @@ export interface AgentSessionHandle {
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
+||||||| 571236a1085b
+	/** Dispose the session and release its resources. */
+	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+=======
+	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
+	 * waiting and a worker-homed session can release the worker hold for its reply.
+>>>>>>> 0937feb22ad2
 	 */
 	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
@@ -225,6 +258,17 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */
+	getEntriesView?(): readonly SessionEntry[];
+	/**
+	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
+	 * worker-homed mirror, whose readers read its entries.
+	 */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	/** {@link getBranch} at the current leaf without the copy (`SessionManager.getBranchView`). Absent on a mirror. */
+	getBranchView?(): readonly SessionEntry[];
+	/** Each entry's place on that branch, by id (`SessionManager.getBranchFacts`). Absent on a mirror. */
+	getBranchFacts?(): { readonly positions: BranchPositions };
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
@@ -258,6 +302,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	storeMask(): SessionStoreMask | null;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */
@@ -389,6 +435,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The updates of {@link activeToolExecutionUpdates} whose call is still executing or whose background job still runs. */
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The update of {@link activeToolExecutionUpdates} kept for `toolCallId`, if any. */
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined;
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */
@@ -405,11 +455,20 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Switch model without persisting it as the default. */
+	/**
+	 * Switch model without persisting it as the default. `options.fallbackOf` records the selector the model stands in
+	 * for, whose chain served it (`ModelChangeEntry.fallbackOf`).
+	 */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
+<<<<<<< HEAD
 		options?: TemporaryModelOptions,
+||||||| 571236a1085b
+		options?: { ephemeral?: boolean },
+=======
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+>>>>>>> 0937feb22ad2
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

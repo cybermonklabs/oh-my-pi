@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
+import * as AIError from "../error";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError, OpenAIResponsesRequestRejection } from "./openai-request-error";
 
@@ -161,6 +162,8 @@ function capturedStringField(
 ) {
 	if (requestError instanceof OpenAIResponsesRequestRejection) return requestError[field];
 	const body = isRecord(captured?.bodyJson) ? captured.bodyJson : undefined;
+	// The code through the shared body reader; the other fields as the body names them.
+	if (field === "code") return AIError.responseErrorCode(body);
 	const error = isRecord(body?.error) ? body.error : undefined;
 	if (typeof error?.[field] === "string") return error[field];
 	return typeof body?.[field] === "string" ? body[field] : undefined;

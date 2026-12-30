@@ -164,11 +164,17 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		return { name, description: "", filePath, baseDir: skillDir, source: "test" };
 	}
 
-	/** Hold the first item's turn setup after admission (the rest is queued) until `release`. */
+	/**
+	 * Hold the first item's turn setup after admission (the rest is queued) until `release`: its key read waits.
+	 * Only that read: a run's route choice reads the key too, and an autonomous run started meanwhile must not wait.
+	 */
 	function holdSetup(setApiKey: (key: () => Promise<string | undefined>) => void) {
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
+		let held = false;
 		setApiKey(async () => {
+			if (held) return "test-key";
+			held = true;
 			reached.resolve();
 			await release.promise;
 			return "test-key";

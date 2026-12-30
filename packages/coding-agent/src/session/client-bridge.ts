@@ -62,11 +62,19 @@ export interface ClientBridge {
 	sharesFilesystem?(): Promise<boolean>;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
+<<<<<<< HEAD
 	/**
 	 * Writer for a tool call's raw output, shown live by the client. `undefined` when it cannot.
 	 * The command itself always runs in omp: a client's own terminal lacks the embedded shell.
 	 */
 	openToolOutput?(toolCallId: string): ((chunk: string) => void) | undefined;
+||||||| 571236a1085b
+	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
+=======
+	/** False for a write too long for one message to the client: the tool then writes the file itself. */
+	canWriteTextFile?(params: { path: string; content: string }): boolean;
+	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
+>>>>>>> 899836acd5f0
 	requestPermission?(
 		toolCall: ClientBridgePermissionToolCall,
 		options: ClientBridgePermissionOption[],

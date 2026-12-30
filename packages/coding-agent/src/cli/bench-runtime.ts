@@ -19,6 +19,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -157,7 +158,7 @@ export async function drainBenchStream(
 			firstTokenAt = now();
 		}
 		if (event.type === "error") {
-			return { ok: false, error: event.error.errorMessage ?? "request failed" };
+			return { ok: false, error: errorDisplayText(event.error) ?? "request failed" };
 		}
 		if (event.type === "done") {
 			message = event.message;
@@ -165,7 +166,7 @@ export async function drainBenchStream(
 	}
 	message ??= await stream.result();
 	if (message.stopReason === "error" || message.errorMessage) {
-		return { ok: false, error: message.errorMessage ?? "request failed" };
+		return { ok: false, error: errorDisplayText(message) ?? "request failed" };
 	}
 	return { ok: true, message, firstTokenAt };
 }
@@ -184,6 +185,8 @@ export interface BenchModelRegistry {
 	getApiKey(model: Model<Api>, sessionId?: string): Promise<string | undefined>;
 	resolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver;
 	hasConfiguredAuth?(model: Model<Api>): boolean;
+	/** Provider-name form of `hasConfiguredAuth` (any case); the selector resolver asks it about the provider a selector names. */
+	hasConfiguredProviderNameAuth?(name: string): boolean;
 	/**
 	 * Discovery-backed providers the catalog may still need to fetch
 	 * (models.yml discovery, ollama, llama.cpp, lm-studio). Absent on
@@ -322,10 +325,13 @@ export async function resolveBenchTargets(
 			settings,
 			preferences,
 		});
-		if (result.error) return `${selector}: ${result.error}`;
-		if (!result.model) return `${selector}: model not found`;
+		// Bench handles credentials itself (`resolveAuthenticatedAlternative`), so a
+		// match the resolver refused as a provider swap is still its first pick,
+		// with the selector's thinking level.
+		const picked = result.model ? { model: result.model, thinkingLevel: result.thinkingLevel } : result.refusedSwap;
+		if (!picked) return `${selector}: ${result.error ?? "model not found"}`;
 		if (result.warning) warn(selector, "resolver", result.warning);
-		let model = result.model;
+		let model = picked.model;
 		const authSelector = result.configuredPatterns?.[result.configuredPatternIndex ?? 0] ?? selector;
 		const authenticated = resolveAuthenticatedAlternative(
 			authSelector,
@@ -344,7 +350,7 @@ export async function resolveBenchTargets(
 		return {
 			selector,
 			model,
-			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(result.thinkingLevel)),
+			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(picked.thinkingLevel)),
 		};
 	};
 	let outcomes = resolvePass();

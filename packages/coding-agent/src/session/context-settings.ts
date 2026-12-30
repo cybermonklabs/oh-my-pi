@@ -332,8 +332,7 @@ export const cfgCompactionReserveTokens = register({
 	default: undefined,
 });
 
-// No default: unset keeps the summary budget at min(0.8 × reserve, 16384),
-// the ceiling that keeps large-window summaries compressing (#7008).
+// No default: unset lets a summary use the summarizer's own output limit.
 export const cfgCompactionSummaryMaxTokens = register({
 	id: "compaction.summaryMaxTokens",
 	type: "number",

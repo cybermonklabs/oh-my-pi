@@ -73,7 +73,7 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
-	/** Daemon unit backing this handle; dispose disconnects instead of closing, kill routes to the daemon. */
+	/** Daemon unit backing this handle; dispose disconnects rather than stopping a shared browser, also with `kill`. */
 	sharedDaemon?: { name: string; projectDir: string };
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;
@@ -259,7 +259,9 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		if (existing) {
 			if (isConnected(existing)) return existing;
 			browsers.delete(key);
-			await disposeBrowserHandle(existing, { kill: false });
+			// A surviving holder may still own this handle after its connection drops.
+			// The last release disposes it, including its shared-browser lease.
+			if (existing.refCount === 0) await disposeBrowserHandle(existing, { kill: false });
 			continue;
 		}
 		// The tool wrapper's `untilAborted` only rejects its outer promise on abort; without this check the open would
@@ -433,7 +435,8 @@ async function openSpawnedHandle(
 		try {
 			await waitForCdp(cdpUrl, 30_000, opts.signal);
 		} catch (err) {
-			await gracefulKillTreeOnce(child.pid).catch(() => undefined);
+			// An exited app's pid may already belong to another process.
+			if (!hasExited(child)) await gracefulKillTreeOnce(child.pid).catch(() => undefined);
 			if (err instanceof ToolAbortError || (err instanceof Error && err.name === "AbortError")) throw err;
 			throw new ToolError(`Failed to attach to ${path.basename(exe)} on ${cdpUrl}: ${(err as Error).message}`);
 		}
@@ -442,7 +445,7 @@ async function openSpawnedHandle(
 	try {
 		browser = await connectCdp({ browserURL: cdpUrl });
 	} catch (err) {
-		if (subprocess) await gracefulKillTreeOnce(subprocess.pid);
+		if (subprocess && !hasExited(subprocess)) await gracefulKillTreeOnce(subprocess.pid);
 		throw new ToolError(`Connected to ${cdpUrl} but puppeteer.connect failed: ${(err as Error).message}`);
 	}
 	return puppeteerHandle(kind, browser, { cdpUrl, pid, subprocess });

@@ -56,7 +56,7 @@ describe("settings layout", () => {
 		// Usage-aware fallback is an opt-in advanced policy: its tuning shows once it is on.
 		[
 			"usage reserve tuning behind retry.usageAwareFallback",
-			["retry.usageReservePct", "retry.usageReservePolicy"],
+			["retry.usageReservePct", "retry.usageReservePolicy", "retry.usageReserveConfirmTimeout"],
 			cfgRetryUsageAwareFallback,
 		],
 	] as const)("gates %s", (_, paths, gate) => {

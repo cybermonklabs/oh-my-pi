@@ -43,6 +43,7 @@
  */
 
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { registerCustomApi } from "../api-registry";
 import * as AIError from "../error";
 import type {
@@ -61,6 +62,7 @@ import type {
 	Usage,
 } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { notifyRequestDispatched } from "../utils/dispatch-hold";
 
 /** The API string this provider serves. */
 export const MOCK_API = "mock" as const;
@@ -272,7 +274,9 @@ export function streamMock(
 		return stream;
 	}
 
+	const sentAt = Date.now();
 	model.calls.push({ context, options });
+	notifyRequestDispatched(options?.beforeDispatch, sentAt);
 	void runMock(stream, model, context, options);
 	return stream;
 }
@@ -407,7 +411,10 @@ async function runMock(
 			stream.push({ type: "thinking_delta", contentIndex, delta: block.thinking, partial });
 			stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial });
 		} else {
-			const serialized = typeof block.arguments === "string" ? block.arguments : JSON.stringify(block.arguments);
+			const serialized =
+				typeof block.arguments === "string"
+					? block.arguments
+					: (stringifyDeepJson(block.arguments, { probeDepth: true }) ?? "");
 			stream.push({ type: "toolcall_start", contentIndex, partial });
 			stream.push({ type: "toolcall_delta", contentIndex, delta: serialized, partial });
 			stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial });

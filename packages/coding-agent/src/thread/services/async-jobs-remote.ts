@@ -17,7 +17,9 @@
  * A job registered here keeps its body in this thread: main calls the `run`
  * function across the link and aborts it through the run context's signal.
  * Its `process` / `widgetInputs` stay here too; main reads them through a
- * {@link WireJobFeed} whose pulls and final push this module answers.
+ * {@link WireJobFeed} whose pulls and final push this module answers. The run body is one-shot and the feed drops
+ * its inputs after that push. Local inputs remain readable only for their registration, until main discards
+ * a released foreground row or the settled background inputs expire.
  */
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
@@ -27,8 +29,11 @@ import type {
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
+	AsyncJobReapResult,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
+	AsyncJobRunContext,
+	AsyncJobRunResult,
 	AsyncJobType,
 	JobNotify,
 } from "../../async/job-manager";
@@ -48,6 +53,7 @@ import {
 	type WireJobFeed,
 	type WireJobRun,
 	type WireRegisterOptions,
+	type WireRunContext,
 } from "./async-jobs-protocol";
 import { ignoreSettle, localUnsubscribe } from "./support";
 
@@ -58,9 +64,15 @@ interface LocalInputs {
 	readonly widgetInputs?: JobWidgetInputs;
 }
 
+/** Live inputs belong to an exact registration, never just a display id. */
+interface LocalJob {
+	readonly inputs: LocalInputs;
+	readonly registrationId: number;
+}
+
 /** Reads a worker job's live inputs as {@link JobFeedDelta}s: each source's text since the last read. */
 class WorkerJobFeed {
-	readonly #inputs: LocalInputs;
+	#inputs: LocalInputs;
 	readonly #offsets = new Map<string, { source: JobTextSource; end: number; open: boolean }>();
 
 	constructor(inputs: LocalInputs) {
@@ -82,7 +94,8 @@ class WorkerJobFeed {
 		const { process, widgetInputs } = this.#inputs;
 		if (!widgetInputs) return { pids: process ? [...process.pids()] : undefined };
 		const sources: JobFeedSource[] = [];
-		for (const source of widgetInputs.sources()) {
+		const offered = widgetInputs.sources();
+		for (const source of offered) {
 			const known = this.#offsets.get(source.id);
 			const reset = known !== undefined && known.source !== source;
 			const from = known && !reset ? known.end : 0;
@@ -97,7 +110,29 @@ class WorkerJobFeed {
 				...(reset ? { reset: true } : {}),
 			});
 		}
-		return { pids: process ? [...process.pids()] : undefined, brief: widgetInputs.brief(), sources };
+		// A source no longer offered never comes back (a child job the root evicted): forget it here, where
+		// its entry holds the source and all of its text, and tell main to drop its copy.
+		let gone: string[] | undefined;
+		if (this.#offsets.size > offered.length) {
+			const ids = new Set(offered.map(source => source.id));
+			for (const id of this.#offsets.keys()) {
+				if (ids.has(id)) continue;
+				this.#offsets.delete(id);
+				(gone ??= []).push(id);
+			}
+		}
+		return {
+			pids: process ? [...process.pids()] : undefined,
+			brief: widgetInputs.brief(),
+			sources,
+			...(gone ? { gone } : {}),
+		};
+	}
+
+	/** The final push transferred the output to main; later pulls retain no inputs. */
+	close(): void {
+		this.#inputs = {};
+		this.#offsets.clear();
 	}
 }
 
@@ -262,10 +297,21 @@ class RemoteJobWidgets
 	dispose(): void {}
 }
 
+/** Kept run contexts must not capture a registration's body or feed. */
+function localRunContext(ctx: WireRunContext): AsyncJobRunContext {
+	return {
+		jobId: ctx.jobId,
+		signal: fromWireSignal(ctx.signal),
+		reportProgress: ctx.reportProgress,
+		markRunning: () => ignoreSettle(ctx.markRunning()),
+	};
+}
+
 /** Worker-side root job manager; see the module doc. */
 export class RemoteAsyncJobManager
 	extends remoteClass<AsyncJobManagerProtocol>()({
 		atCapacity: "get",
+<<<<<<< HEAD
 		freezeProjectJobs: "callSync",
 		thawProjectJobs: "callSync",
 		availableSlots: "get",
@@ -275,8 +321,11 @@ export class RemoteAsyncJobManager
 		setResultTail: "callSync",
 		setEndTime: "callSync",
 		publishCompleted: "callSync",
+||||||| 571236a1085b
+		publishCompleted: "callSync",
+=======
+>>>>>>> 899836acd5f0
 		publishFailed: "callSync",
-		cancel: "callSync",
 		backgroundJob: "callSync",
 		/** A notification: nothing to wait for, and every later call reaches main after it. */
 		releaseForegroundJob: "notify",
@@ -294,7 +343,6 @@ export class RemoteAsyncJobManager
 		getEvictedJobs: "callSync",
 		waitForAll: "call",
 		waitForOwnerJobs: "call",
-		cancelAndReapOwnerJobs: "call",
 		drainDeliveries: "call",
 		isDeliverySuppressed: "callSync",
 		isDeliveryPending: "callSync",
@@ -306,9 +354,23 @@ export class RemoteAsyncJobManager
 {
 	readonly tailCursors = new TailCursorStore(this);
 	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
+<<<<<<< HEAD
 	readonly #local = new Map<number, LocalInputs>();
 	readonly #settled = new Map<number, Promise<void>>();
 	readonly #controllers = new Map<number, AbortController>();
+||||||| 571236a1085b
+	readonly #local = new Map<string, LocalInputs>();
+	readonly #settled = new Map<string, Promise<void>>();
+	readonly #controllers = new Map<string, AbortController>();
+=======
+	readonly #local = new Map<string, LocalJob>();
+	readonly #expiry = new Map<string, NodeJS.Timeout>();
+	readonly #discarded = (jobId: string, registrationId: number): void => {
+		if (this.#local.get(jobId)?.registrationId === registrationId) this.#dropLocal(jobId);
+	};
+	readonly #settled = new Map<string, Promise<void>>();
+	readonly #controllers = new Map<string, AbortController>();
+>>>>>>> 899836acd5f0
 	#widgets: RemoteJobWidgets | null | undefined;
 
 	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
@@ -335,23 +397,55 @@ export class RemoteAsyncJobManager
 		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}
 
+	onDeliverySettled(listener: () => void): () => void {
+		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
+<<<<<<< HEAD
 		const local: LocalInputs | undefined =
 			options?.process || options?.widgetInputs || options?.outputs
 				? { process: options.process, widgetInputs: options.widgetInputs, outputs: options.outputs }
+||||||| 571236a1085b
+		const local: LocalInputs | undefined =
+			options?.process || options?.widgetInputs
+				? { process: options.process, widgetInputs: options.widgetInputs }
+=======
+		const inputs: LocalInputs | undefined =
+			options?.process || options?.widgetInputs
+				? { process: options.process, widgetInputs: options.widgetInputs }
+>>>>>>> 899836acd5f0
 				: undefined;
+<<<<<<< HEAD
 		const feed = local && (local.process || local.widgetInputs) ? new WorkerJobFeed(local) : undefined;
+||||||| 571236a1085b
+		const feed = local ? new WorkerJobFeed(local) : undefined;
+=======
+		const feed = inputs ? new WorkerJobFeed(inputs) : undefined;
+		let pending: { readonly run: AsyncJobRun; readonly feed: WorkerJobFeed | undefined } | undefined = { run, feed };
+>>>>>>> 899836acd5f0
 		const wired: WireJobRun = async ctx => {
+			const body = pending;
+			pending = undefined;
+			if (!body) throw new Error(`Job ${ctx.jobId} already ran`);
 			try {
-				return await run({
-					jobId: ctx.jobId,
-					signal: fromWireSignal(ctx.signal),
-					reportProgress: ctx.reportProgress,
-					markRunning: () => ignoreSettle(ctx.markRunning()),
-				});
+				return await body.run(localRunContext(ctx));
 			} finally {
+<<<<<<< HEAD
 				// Sent ahead of the result, so main's final widget read sees the job's last output.
 				if (feed && ctx.pushFeed) ignoreSettle(ctx.pushFeed(feed.delta()));
+||||||| 571236a1085b
+				// Sent ahead of the result, so main's final widget read sees the job's last output.
+				if (feed && ctx.pushFeed) ignoreSettle(ctx.pushFeed(feed.delta()));
+				if (local) this.#expireLocal(ctx.jobId, local);
+=======
+				if (body.feed) {
+					// Ordered before the result, so main's last widget read sees all output.
+					if (ctx.pushFeed) ignoreSettle(ctx.pushFeed(body.feed.delta()));
+					body.feed.close();
+					this.#settleLocal(ctx.jobId);
+				}
+>>>>>>> 899836acd5f0
 			}
 		};
 		const wireOptions: WireRegisterOptions = {
@@ -359,6 +453,7 @@ export class RemoteAsyncJobManager
 			id: options?.id,
 			slug: options?.slug,
 			ownerId: options?.ownerId,
+			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
@@ -367,6 +462,7 @@ export class RemoteAsyncJobManager
 			intent: options?.intent,
 			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
+<<<<<<< HEAD
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,
 			deadlineAt: options?.deadlineAt,
@@ -383,15 +479,57 @@ export class RemoteAsyncJobManager
 				list: () => options.outputs!.list(),
 				readLines: (stream, request) => options.outputs!.readLines(stream, request),
 			},
+||||||| 571236a1085b
+=======
+			onDiscard: inputs ? this.#discarded : undefined,
+>>>>>>> 899836acd5f0
 		};
+<<<<<<< HEAD
 		const row = this.#remote.callSync("register", type, label, wired, wireOptions);
 		if (local) this.#local.set(row.generation, local);
 		return row.id;
+||||||| 571236a1085b
+		const id = this.#remote.callSync("register", type, label, wired, wireOptions);
+		if (local) this.#local.set(id, local);
+		return id;
+=======
+		const { id, registrationId } = this.#remote.callSync("register", type, label, wired, wireOptions);
+		this.#dropLocal(id);
+		if (inputs) this.#local.set(id, { inputs, registrationId });
+		return id;
+>>>>>>> 899836acd5f0
+	}
+
+	publishCompleted(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): string {
+		const id = this.#remote.callSync("publishCompleted", type, label, result, options);
+		this.#dropLocal(id);
+		return id;
+	}
+
+	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
+		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
 	}
 
 	getJob(id: string): AsyncJob | undefined {
 		const wire = this.#remote.callSync("getJob", id);
+<<<<<<< HEAD
 		if (!wire) return undefined;
+||||||| 571236a1085b
+		if (!wire) {
+			this.#local.delete(id);
+			return undefined;
+		}
+=======
+		if (!wire) {
+			this.#dropLocal(id);
+			return undefined;
+		}
+>>>>>>> 899836acd5f0
 		return this.#row(wire);
 	}
 
@@ -447,6 +585,10 @@ export class RemoteAsyncJobManager
 		);
 	}
 
+	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number, reason: unknown): Promise<AsyncJobReapResult> {
+		return this.#remote.call("cancelAndReapOwnerJobs", ownerId, deadlineAt, toWireReason(reason));
+	}
+
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
 	whenSettled(jobId: string, generation: number): Promise<void> {
 		let settled = this.#settled.get(generation);
@@ -485,10 +627,47 @@ export class RemoteAsyncJobManager
 	}
 
 	#row(wire: AsyncJobWire): RemoteAsyncJob {
+<<<<<<< HEAD
 		return new RemoteAsyncJob(this, wire, this.#local.get(wire.generation));
+||||||| 571236a1085b
+		return new RemoteAsyncJob(this, wire, this.#local.get(wire.id));
+=======
+		let local = this.#local.get(wire.id);
+		if (local && local.registrationId !== wire.registrationId) {
+			this.#dropLocal(wire.id);
+			local = undefined;
+		}
+		return new RemoteAsyncJob(this, wire, local?.inputs);
+>>>>>>> 899836acd5f0
 	}
 
 	#rows(wires: AsyncJobWire[]): AsyncJob[] {
 		return wires.map(wire => this.#row(wire));
 	}
+<<<<<<< HEAD
+||||||| 571236a1085b
+
+	/** Drop a settled job's live inputs once main's row is certainly gone. */
+	#expireLocal(jobId: string, local: LocalInputs): void {
+		const timer = setTimeout(() => {
+			if (this.#local.get(jobId) === local) this.#local.delete(jobId);
+		}, LOCAL_INPUTS_RETENTION_MS);
+		timer.unref();
+	}
+=======
+
+	/** Retain background inputs for stream readers; main's discard notification releases foreground inputs earlier. */
+	#settleLocal(jobId: string): void {
+		if (!this.#local.has(jobId)) return;
+		const timer = setTimeout(() => this.#dropLocal(jobId), LOCAL_INPUTS_RETENTION_MS);
+		timer.unref();
+		this.#expiry.set(jobId, timer);
+	}
+
+	#dropLocal(jobId: string): void {
+		clearTimeout(this.#expiry.get(jobId));
+		this.#expiry.delete(jobId);
+		this.#local.delete(jobId);
+	}
+>>>>>>> 899836acd5f0
 }

@@ -6,7 +6,7 @@ import type { Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-p
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
+import { prompt, splitPathAndSel, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage, ReadTarget, ToolFileTargets } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
@@ -241,6 +241,12 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 }
 
 /**
+ * Tool arguments may nest past `JSON.stringify`'s stack. Probe their depth before
+ * writing them, and preserve bigints as decimal strings like `stringifyJson`.
+ */
+const ARGUMENT_JSON = { bigintAsString: true, probeDepth: true } as const;
+
+/**
  * Render an assistant turn's tool calls as a compact `name(args)` list for the
  * legacy serializer.
  */
@@ -248,7 +254,7 @@ function renderToolCalls(calls: ToolCall[]): string {
 	return calls
 		.map(call => {
 			const argsStr = Object.entries(call.arguments as Record<string, unknown>)
-				.map(([k, v]) => `${k}=${stringifyJson(v) ?? "null"}`)
+				.map(([k, v]) => `${k}=${stringifyDeepJson(v, ARGUMENT_JSON) ?? "null"}`)
 				.join(", ");
 			return `${call.name}(${argsStr})`;
 		})

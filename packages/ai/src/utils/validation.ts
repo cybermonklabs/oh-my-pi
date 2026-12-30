@@ -13,7 +13,14 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
-import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import {
+	ContainerPath,
+	isRecord,
+	type NestedWalk,
+	runNested,
+	stringifyDeepJson,
+	structuredCloneJSON,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { customToolInput } from "../providers/grammar";
 import type { Tool, ToolCall } from "../types";
@@ -114,6 +121,9 @@ function tryCoerceBooleanToNumber(value: unknown, expectedTypes: string[]): { va
 	return { value: value ? 1 : 0, changed: true };
 }
 
+/** String-coerced containers can nest past the native JSON writer's stack. */
+const COERCED_STRING_JSON = { probeDepth: true } as const;
+
 function tryCoerceString(
 	value: unknown,
 	expectedTypes: string[],
@@ -129,7 +139,7 @@ function tryCoerceString(
 		// diagnosis — never a union-branch guess.
 		if (!allowLossy) return { value, changed: false };
 		try {
-			const stringified = JSON.stringify(value);
+			const stringified = stringifyDeepJson(value, COERCED_STRING_JSON);
 			if (stringified === undefined) return { value, changed: false };
 			return { value: stringified, changed: true };
 		} catch {
@@ -603,6 +613,120 @@ function deleteValueAtPointer(root: unknown, pointer: string): unknown {
 	return deleteAtSegment(root, segments, 0);
 }
 
+/** An unrecognized key the coercion pass deleted, kept so it can be restored. */
+interface DeletedKey {
+	pointer: string;
+	value: unknown;
+}
+
+/**
+ * Collects the unrecognized keys deleted while repairing a lenient tool's
+ * arguments. `prefix` is the JSON pointer, relative to the call's root
+ * arguments, of the value being repaired — nested repairs (a union branch
+ * repaired during normalization) record root-relative pointers through it.
+ * `rootOnly` narrows the record to unknown keys of the call's own root object,
+ * which is all {@link ValidateToolArgumentsOptions.keepUnknownRootKeys}
+ * promises a caller that did not mark the tool `lenientArgValidation`.
+ */
+interface DeletionRecorder {
+	readonly keys: DeletedKey[];
+	readonly prefix: string;
+	readonly rootOnly: boolean;
+}
+
+function childRecorder(recorder: DeletionRecorder | undefined, segment: PropertyKey): DeletionRecorder | undefined {
+	return (
+		recorder && {
+			keys: recorder.keys,
+			prefix: recorder.prefix + pathToPointer([segment]),
+			rootOnly: recorder.rootOnly,
+		}
+	);
+}
+
+/**
+ * A union candidate's deletions are provisional: a candidate that is not
+ * adopted must not leave records behind, or a later branch that legitimately
+ * repaired the same key would have its repair overwritten on restore.
+ */
+function candidateRecorder(recorder: DeletionRecorder | undefined): DeletionRecorder | undefined {
+	return recorder && { keys: [], prefix: recorder.prefix, rootOnly: recorder.rootOnly };
+}
+
+function adoptCandidate(recorder: DeletionRecorder | undefined, candidate: DeletionRecorder | undefined): void {
+	if (recorder && candidate) recorder.keys.push(...candidate.keys);
+}
+
+/** A `rootOnly` recorder records only unknown keys of the call's own root object. */
+function shouldRecordDeletion(recorder: DeletionRecorder, instancePath: string): boolean {
+	if (!recorder.rootOnly) return true;
+	return recorder.prefix === "" && decodeJsonPointer(instancePath).length === 1;
+}
+
+/**
+ * Returns a new structure with `value` set at `pointer`, shallow-cloning only
+ * the containers along the path — the input is never mutated (the coercion
+ * pass shares sibling subtrees with the caller's original arguments). Returns
+ * the input unchanged when a container along the path is missing.
+ */
+function insertValueAtPointer(root: unknown, pointer: string, value: unknown): unknown {
+	const segments = decodeJsonPointer(pointer);
+	if (segments.length === 0) return root;
+	return insertAtSegment(root, segments, 0, value);
+}
+
+function insertAtSegment(node: unknown, segments: string[], depth: number, value: unknown): unknown {
+	const segment = segments[depth];
+	const isLeaf = depth === segments.length - 1;
+	if (Array.isArray(node)) {
+		const index = Number(segment);
+		if (isLeaf || !Number.isInteger(index) || index < 0 || index >= node.length) return node;
+		const next = node.slice();
+		next[index] = insertAtSegment(node[index], segments, depth + 1, value);
+		return next;
+	}
+	if (node === null || typeof node !== "object") return node;
+	const record = node as Record<string, unknown>;
+	if (isLeaf) {
+		const next: Record<string, unknown> = { ...record };
+		// Define rather than assign: `constructor`/`__proto__` must come back as
+		// plain own fields, never as a prototype swap.
+		Object.defineProperty(next, segment, { value, enumerable: true, writable: true, configurable: true });
+		return next;
+	}
+	if (!Object.hasOwn(record, segment)) return node;
+	return { ...record, [segment]: insertAtSegment(record[segment], segments, depth + 1, value) };
+}
+
+/**
+ * Put back the unrecognized keys deleted on the way to a successful
+ * validation.
+ *
+ * A pointer recorded twice (once as written, again after a later repair
+ * reintroduced it) comes back as the model first wrote it, so only the
+ * earliest record for a pointer is replayed. Shallower pointers are replayed
+ * first: a parent deleted after its child was recorded without that child, so
+ * it must be back before the child is re-inserted into it. Siblings keep the
+ * order they were recorded in, which is the order the model wrote them —
+ * consumers that report the surviving unknown keys (the `yield` tool names
+ * them in its rejection) must name them in the caller's own order.
+ */
+function restoreDeletedKeys(value: unknown, deletedKeys: DeletedKey[] | undefined): unknown {
+	if (deletedKeys === undefined || deletedKeys.length === 0) return value;
+	const earliest = new Map<string, unknown>();
+	for (const key of deletedKeys) if (!earliest.has(key.pointer)) earliest.set(key.pointer, key.value);
+	const ordered = [...earliest].map(([pointer, entry]) => ({
+		pointer,
+		entry,
+		depth: decodeJsonPointer(pointer).length,
+	}));
+	// Stable sort: equal-depth pointers stay in their recorded order.
+	ordered.sort((a, b) => a.depth - b.depth);
+	let restored = value;
+	for (const { pointer, entry } of ordered) restored = insertValueAtPointer(restored, pointer, entry);
+	return restored;
+}
+
 function deleteAtSegment(node: unknown, segments: string[], depth: number): unknown {
 	const segment = segments[depth];
 	const isLeaf = depth === segments.length - 1;
@@ -712,6 +836,7 @@ function normalizeOptionalNullsForSchema(
 	root: unknown = schema,
 	insideContent = false,
 	speculativeUnion = false,
+	recorder?: DeletionRecorder,
 ): { value: unknown; changed: boolean } {
 	if (value === null || value === undefined) return { value, changed: false };
 	if (schema === null || typeof schema !== "object") return { value, changed: false };
@@ -728,6 +853,7 @@ function normalizeOptionalNullsForSchema(
 		// still requires that data.
 		for (const branch of branches) {
 			if (!branchMatchesSchema(branch, value, root)) continue;
+			const candidate = candidateRecorder(recorder);
 			const normalized = normalizeOptionalNullsForSchema(
 				branch,
 				value,
@@ -735,11 +861,13 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion,
+				candidate,
 			);
 			if (
 				branchMatchesSchema(branch, normalized.value, root) &&
 				branchMatchesSchema(schemaObject, normalized.value, root)
 			) {
+				adoptCandidate(recorder, candidate);
 				return normalized;
 			}
 		}
@@ -748,6 +876,7 @@ function normalizeOptionalNullsForSchema(
 		for (const branch of branches) {
 			// Only unresolved ancestors restrict descendants. A failed branch
 			// with a unique discriminator is still authoritative.
+			const candidate = candidateRecorder(recorder);
 			const normalized = normalizeOptionalNullsForSchema(
 				branch,
 				value,
@@ -755,6 +884,7 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion || selectedBranch !== branch,
+				candidate,
 			);
 			if (!normalized.changed) continue;
 
@@ -767,13 +897,17 @@ function normalizeOptionalNullsForSchema(
 				speculativeUnion,
 			};
 			const result = validateContext(branchContext, normalized.value);
-			if (result.success && branchMatchesSchema(branch, normalized.value, root)) return normalized;
+			if (result.success && branchMatchesSchema(branch, normalized.value, root)) {
+				adoptCandidate(recorder, candidate);
+				return normalized;
+			}
 
 			// Diagnose against the enclosing union to retain authoritative vs.
 			// speculative issue provenance, but normalize only this candidate's
 			// branch. Failed candidates never escape to a sibling.
-			const repaired = runCoercionPasses(branchContext, normalized.value, result, isRoot, insideContent);
+			const repaired = runCoercionPasses(branchContext, normalized.value, result, isRoot, insideContent, candidate);
 			if (repaired.result.success && branchMatchesSchema(branch, repaired.args, root)) {
+				adoptCandidate(recorder, candidate);
 				return { value: repaired.args, changed: true };
 			}
 		}
@@ -790,7 +924,7 @@ function normalizeOptionalNullsForSchema(
 
 	if (Array.isArray(schemaObject.allOf)) {
 		const allOf = normalizeAllOf(schemaObject.allOf, value, (branch, current) =>
-			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion),
+			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion, recorder),
 		);
 		if (allOf.changed) return allOf;
 	}
@@ -800,8 +934,16 @@ function normalizeOptionalNullsForSchema(
 		if (itemSchema === null || typeof itemSchema !== "object" || Array.isArray(itemSchema)) {
 			return { value, changed: false };
 		}
-		return normalizeArrayItems(value, item =>
-			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion),
+		return normalizeArrayItems(value, (item, i) =>
+			normalizeOptionalNullsForSchema(
+				itemSchema,
+				item,
+				false,
+				root,
+				insideContent,
+				speculativeUnion,
+				childRecorder(recorder, i),
+			),
 		);
 	}
 
@@ -873,6 +1015,7 @@ function normalizeOptionalNullsForSchema(
 			root,
 			insideContent || Object.hasOwn(CONTENT_CARRYING_KEYS, key),
 			speculativeUnion,
+			childRecorder(recorder, key),
 		);
 		if (!normalized.changed) continue;
 
@@ -1081,39 +1224,45 @@ function trimIdentifierStringLeaf(input: unknown): unknown {
 }
 
 /**
- * Recursively strip trailing line terminators from string values whose property
- * key matches {@link IDENTIFIER_STRING_KEYS}. Runs by property name only so it
- * fires uniformly across ArkType and plain JSON Schema tools.
+ * Strip trailing line terminators from identifier fields at any JSON depth.
+ * Content-carrying fields retain their whitespace.
  */
 function normalizeIdentifierStringWhitespace(
 	value: unknown,
 	insideContent = false,
 ): { value: unknown; changed: boolean } {
-	if (insideContent) return { value, changed: false };
-	if (Array.isArray(value)) return normalizeArrayItems(value, item => normalizeIdentifierStringWhitespace(item));
+	if (insideContent || value === null || typeof value !== "object") return { value, changed: false };
+	const next = runNested(identifierStringsNode(value, new ContainerPath()));
+	return { value: next, changed: next !== value };
+}
 
-	if (value === null || typeof value !== "object") return { value, changed: false };
+function* identifierStringsNode(value: object, path: ContainerPath): NestedWalk {
+	path.enter(value);
+	if (Array.isArray(value)) {
+		let next: unknown[] | undefined;
+		for (let i = 0; i < value.length; i += 1) {
+			const item: unknown = value[i];
+			const normalized = item !== null && typeof item === "object" ? yield identifierStringsNode(item, path) : item;
+			if (normalized === item) continue;
+			next ??= [...value];
+			next[i] = normalized;
+		}
+		path.leave(value);
+		return next ?? value;
+	}
 
 	const source = value as Record<string, unknown>;
-	let changed = false;
-	let out: Record<string, unknown> = source;
+	let out: Record<string, unknown> | undefined;
 	for (const [key, entry] of Object.entries(source)) {
-		let nextEntry = entry;
 		if (Object.hasOwn(CONTENT_CARRYING_KEYS, key)) continue;
-		if (IDENTIFIER_STRING_KEYS.has(key)) {
-			const trimmed = trimIdentifierStringLeaf(entry);
-			if (trimmed !== entry) nextEntry = trimmed;
-		}
-		const nested = normalizeIdentifierStringWhitespace(nextEntry);
-		if (nested.changed) nextEntry = nested.value;
+		let nextEntry = IDENTIFIER_STRING_KEYS.has(key) ? trimIdentifierStringLeaf(entry) : entry;
+		if (nextEntry !== null && typeof nextEntry === "object") nextEntry = yield identifierStringsNode(nextEntry, path);
 		if (nextEntry === entry) continue;
-		if (!changed) {
-			out = { ...source };
-			changed = true;
-		}
+		out ??= { ...source };
 		out[key] = nextEntry;
 	}
-	return { value: changed ? out : value, changed };
+	path.leave(value);
+	return out ?? value;
 }
 
 // ============================================================================
@@ -1166,16 +1315,31 @@ function decodeDoubleEncodedKey(key: string): string | null {
  * otherwise clobber a sibling and silently lose data.
  */
 function normalizeDoubleEncodedKeys(value: unknown): { value: unknown; changed: boolean } {
-	if (Array.isArray(value)) return normalizeArrayItems(value, item => normalizeDoubleEncodedKeys(item));
-
 	if (value === null || typeof value !== "object") return { value, changed: false };
+	const next = runNested(doubleEncodedKeysNode(value, new ContainerPath()));
+	return { value: next, changed: next !== value };
+}
+
+function* doubleEncodedKeysNode(value: object, path: ContainerPath): NestedWalk {
+	path.enter(value);
+	if (Array.isArray(value)) {
+		let next: unknown[] | undefined;
+		for (let i = 0; i < value.length; i += 1) {
+			const item: unknown = value[i];
+			const normalized = item !== null && typeof item === "object" ? yield doubleEncodedKeysNode(item, path) : item;
+			if (normalized === item) continue;
+			next ??= [...value];
+			next[i] = normalized;
+		}
+		path.leave(value);
+		return next ?? value;
+	}
 
 	const source = value as Record<string, unknown>;
 	let changed = false;
 	const out: Record<string, unknown> = {};
 	for (const [key, entry] of Object.entries(source)) {
-		const normalizedChild = normalizeDoubleEncodedKeys(entry);
-		const nextChild = normalizedChild.changed ? normalizedChild.value : entry;
+		const nextChild = entry !== null && typeof entry === "object" ? yield doubleEncodedKeysNode(entry, path) : entry;
 
 		const decodedKey = decodeDoubleEncodedKey(key);
 		// `Object.hasOwn` (not `in`) so a decoded `constructor`/`toString` is not
@@ -1188,7 +1352,7 @@ function normalizeDoubleEncodedKeys(value: unknown): { value: unknown; changed: 
 				? decodedKey
 				: key;
 
-		if (targetKey !== key || normalizedChild.changed) changed = true;
+		if (targetKey !== key || nextChild !== entry) changed = true;
 		// `defineProperty` so a decoded `__proto__` key becomes an own property
 		// instead of mutating the result object's prototype.
 		Object.defineProperty(out, targetKey, {
@@ -1199,7 +1363,8 @@ function normalizeDoubleEncodedKeys(value: unknown): { value: unknown; changed: 
 		});
 	}
 
-	return { value: changed ? out : value, changed };
+	path.leave(value);
+	return changed ? out : value;
 }
 
 // ============================================================================
@@ -1583,7 +1748,7 @@ interface FlatIssue {
  *  - **unrecognized**: when a closed object received an extra key
  *    (`additionalProperties: false`), drop that key so re-validation succeeds.
  *    This effectively coerces object schemas to loose semantics recursively.
- *    Dropped root keys are recorded in `droppedRootKeys` when one is supplied.
+ *    A deleted key is recorded on `recorder` when one is supplied.
  *
  * The function is safe and conservative:
  *   - Only processes "type" and "unrecognized" issues
@@ -1594,7 +1759,7 @@ interface FlatIssue {
 function coerceArgsFromIssues(
 	args: unknown,
 	issues: FlatIssue[],
-	droppedRootKeys?: Map<string, unknown>,
+	recorder: DeletionRecorder | undefined,
 ): { value: unknown; changed: boolean } {
 	if (issues.length === 0) return { value: args, changed: false };
 
@@ -1610,14 +1775,18 @@ function coerceArgsFromIssues(
 		// Container-to-string conversion remains enabled for string branches.
 		if (issue.keyword === "unrecognized") {
 			if (issue.unionBranch) continue;
-			if (droppedRootKeys) {
-				const segments = decodeJsonPointer(issue.instancePath);
-				const dropped = segments.length === 1 ? getValueAtPointer(nextArgs, issue.instancePath) : undefined;
-				if (dropped !== undefined) droppedRootKeys.set(segments[0]!, dropped);
-			}
 			const previous = nextArgs;
 			nextArgs = deleteValueAtPointer(nextArgs, issue.instancePath);
-			if (nextArgs !== previous) changed = true;
+			if (nextArgs !== previous) {
+				changed = true;
+				// The delete is copy-on-write, so `previous` still holds the key.
+				if (recorder && shouldRecordDeletion(recorder, issue.instancePath)) {
+					recorder.keys.push({
+						pointer: recorder.prefix + issue.instancePath,
+						value: getValueAtPointer(previous, issue.instancePath),
+					});
+				}
+			}
 			continue;
 		}
 		if (issue.keyword !== "type") continue;
@@ -1644,6 +1813,7 @@ function coerceArgsFromIssues(
 		if (coercedValue === undefined) continue;
 
 		if (!owned) {
+			// Preserve structured values beside a repaired field; omit values a JSON fallback cannot copy.
 			nextArgs = structuredCloneJSON(nextArgs);
 			owned = true;
 			changed = true;
@@ -1695,19 +1865,6 @@ type ContextValidationResult =
 function preserveUnknownRootFields(input: unknown, parsed: unknown): unknown {
 	if (!isRecord(input) || !isRecord(parsed)) return parsed;
 	return { ...input, ...parsed };
-}
-
-/** Put root keys the unrecognized-key repair deleted back onto a validated value, never overwriting a key it kept. */
-function restoreDroppedRootKeys(value: unknown, dropped: ReadonlyMap<string, unknown> | undefined): unknown {
-	if (!dropped || dropped.size === 0 || !isRecord(value)) return value;
-	const out: Record<string, unknown> = { ...value };
-	for (const [key, entry] of dropped) {
-		// Own-property check and define: `constructor`/`__proto__` must restore as plain fields.
-		if (!Object.hasOwn(out, key)) {
-			Object.defineProperty(out, key, { value: entry, enumerable: true, writable: true, configurable: true });
-		}
-	}
-	return out;
 }
 
 function flattenJsonSchemaIssues(
@@ -1980,27 +2137,49 @@ export function validateToolCall(tools: Tool[], toolCall: ToolCall): ToolCall["a
 /** Cap per-field string lengths when embedding received args in an error message. */
 const MAX_ERROR_ARG_STRING_LENGTH = 256;
 
+/** Deep error arguments stay on one line instead of producing quadratic indentation. */
+const ERROR_ARGS_JSON = { space: 2 } as const;
+
 function truncateArgsForError(value: unknown): unknown {
-	if (typeof value === "string") {
-		if (value.length <= MAX_ERROR_ARG_STRING_LENGTH) return value;
-		return `${value.slice(0, MAX_ERROR_ARG_STRING_LENGTH)}… [truncated ${value.length - MAX_ERROR_ARG_STRING_LENGTH} chars]`;
-	}
-	if (Array.isArray(value)) return value.map(truncateArgsForError);
-	if (value !== null && typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) out[key] = truncateArgsForError(entry);
+	return value !== null && typeof value === "object"
+		? runNested(truncatedArgsNode(value, new ContainerPath()))
+		: truncatedArgLeaf(value);
+}
+
+function truncatedArgLeaf(value: unknown): unknown {
+	if (typeof value !== "string" || value.length <= MAX_ERROR_ARG_STRING_LENGTH) return value;
+	return `${value.slice(0, MAX_ERROR_ARG_STRING_LENGTH)}… [truncated ${value.length - MAX_ERROR_ARG_STRING_LENGTH} chars]`;
+}
+
+function* truncatedArgsNode(value: object, path: ContainerPath): NestedWalk {
+	path.enter(value);
+	if (Array.isArray(value)) {
+		const out: unknown[] = [];
+		for (const item of value) {
+			out.push(
+				item !== null && typeof item === "object" ? yield truncatedArgsNode(item, path) : truncatedArgLeaf(item),
+			);
+		}
+		path.leave(value);
 		return out;
 	}
-	return value;
+	const out: Record<string, unknown> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		out[key] =
+			entry !== null && typeof entry === "object" ? yield truncatedArgsNode(entry, path) : truncatedArgLeaf(entry);
+	}
+	path.leave(value);
+	return out;
 }
 
 /** Options for {@link validateToolArguments}. */
 export interface ValidateToolArgumentsOptions {
 	/**
 	 * Keep unknown root keys on the validated value instead of letting the
-	 * unrecognized-key repair delete them from a closed schema. Set for tools
-	 * that own their refusal (`lenientArgValidation`), so execute() can reject
-	 * fields the model sent rather than run without them.
+	 * unrecognized-key repair delete them from a closed schema, so a caller can
+	 * reject fields the model sent rather than run without them. A tool marked
+	 * `lenientArgValidation` keeps every unrecognized key it deleted, at any
+	 * depth, whether or not this option is set.
 	 */
 	keepUnknownRootKeys?: boolean;
 }
@@ -2026,6 +2205,18 @@ export function validateToolArguments(
 	}
 	const ctx = getValidationContext(tool);
 	const { json } = ctx;
+
+	// A lenient tool owns its refusal, so it must see every key the model wrote.
+	// Unknown keys are still deleted to let validation (and every other repair)
+	// succeed, then put back on the validated value — never silently dropped.
+	// A caller that only passes `keepUnknownRootKeys` keeps the call's own root
+	// extras and nothing deeper.
+	const recorder: DeletionRecorder | undefined =
+		tool.lenientArgValidation === true
+			? { keys: [], prefix: "", rootOnly: false }
+			: options.keepUnknownRootKeys === true
+				? { keys: [], prefix: "", rootOnly: true }
+				: undefined;
 
 	// Always normalize first — strip null/string "null" from optional fields,
 	// strip optional empty strings only when their property schema rejects the
@@ -2068,7 +2259,15 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs);
+	const initialNormalization = normalizeOptionalNullsForSchema(
+		json,
+		normalizedArgs,
+		true,
+		json,
+		false,
+		false,
+		recorder,
+	);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
 		changed = true;
@@ -2116,14 +2315,13 @@ export function validateToolArguments(
 	}
 
 	let result = validateContext(ctx, normalizedArgs);
-	if (result.success) return result.value as ToolCall["arguments"];
+	if (result.success) return restoreDeletedKeys(result.value, recorder?.keys) as ToolCall["arguments"];
 
-	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, recorder);
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
-	if (result.success) return restoreDroppedRootKeys(result.value, droppedRootKeys) as ToolCall["arguments"];
+	if (result.success) return restoreDeletedKeys(result.value, recorder?.keys) as ToolCall["arguments"];
 
 	// Last resort: some providers parse in-band tool-call syntax server-side,
 	// and a mistyped/missing `</arg_value>` closer inlines the remaining pairs
@@ -2135,11 +2333,11 @@ export function validateToolArguments(
 		changed = true;
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, recorder);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}
-		if (result.success) return restoreDroppedRootKeys(result.value, droppedRootKeys) as ToolCall["arguments"];
+		if (result.success) return restoreDeletedKeys(result.value, recorder?.keys) as ToolCall["arguments"];
 	}
 
 	// Format validation errors nicely. The header phrase is asserted by
@@ -2167,7 +2365,7 @@ export function validateToolArguments(
 	const expected = parameters === undefined ? "" : `\n\nExpected parameters: ${parameters}`;
 	const errorMessage = `Validation failed for tool "${
 		toolCall.name
-	}":\n${errors}${expected}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
+	}":\n${errors}${expected}\n\nReceived arguments:\n${stringifyDeepJson(receivedArgs, ERROR_ARGS_JSON)}`;
 
 	throw new AIError.ValidationError(errorMessage);
 }
@@ -2212,7 +2410,7 @@ function runCoercionPasses(
 	initial: ContextValidationResult,
 	isRoot = true,
 	insideContent = false,
-	droppedRootKeys?: Map<string, unknown>,
+	recorder?: DeletionRecorder,
 ): { args: unknown; result: ContextValidationResult; changed: boolean } {
 	const { json } = ctx;
 	const root = ctx.kind === "json" ? (ctx.root ?? json) : json;
@@ -2221,7 +2419,7 @@ function runCoercionPasses(
 	let changed = false;
 	for (let pass = 0; pass < MAX_COERCION_PASSES; pass += 1) {
 		if (result.success) break;
-		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, droppedRootKeys);
+		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, recorder);
 		let passChanged = coercion.changed;
 		normalizedArgs = coercion.value;
 
@@ -2246,6 +2444,7 @@ function runCoercionPasses(
 			root,
 			insideContent,
 			speculativeUnion,
+			recorder,
 		);
 		if (nullNormalization.changed) {
 			normalizedArgs = nullNormalization.value;

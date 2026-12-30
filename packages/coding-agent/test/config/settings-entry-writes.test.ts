@@ -129,4 +129,23 @@ describe("Settings config.yml writes", () => {
 		expect(fs.statSync(box.configPath).mtimeMs).toBeGreaterThan(before.mtimeMs);
 		expect(await readConfig()).toMatchObject({ theme: { dark: "titanium" } });
 	});
+
+	// If this regresses, a model role named `__proto__` never reaches config.yml (an assignment into the file's role
+	// map drops it, or the save skips it as stale after another process's edit), a reload loses it, or clearing it
+	// rewrites the whole file and drops its comments.
+	it("persists and clears a model role named __proto__ across another process's edit", async () => {
+		const settings = await load({});
+		const reloadedRoles = async () =>
+			Object.entries((await Settings.loadIsolated({ agentDir: box.agentDir, cwd: box.cwd })).getModelRoles());
+		settings.setModelRole("__proto__", "openai/gpt-5-mini");
+		// Another process edits config.yml before the save merges this write into it.
+		await Bun.write(box.configPath, "# kept\ntemperature: 0.3\n");
+		await settings.flush();
+		expect(await reloadedRoles()).toEqual([["__proto__", "openai/gpt-5-mini"]]);
+
+		settings.setModelRole("__proto__", undefined);
+		await settings.flush();
+		expect(await reloadedRoles()).toEqual([]);
+		expect(fs.readFileSync(box.configPath, "utf8")).toContain("# kept");
+	});
 });

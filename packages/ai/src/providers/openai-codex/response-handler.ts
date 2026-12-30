@@ -1,4 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import * as AIError from "../../error";
 import { ProviderHttpError } from "../../error";
 
 export type CodexRateLimit = {
@@ -64,7 +65,8 @@ export async function parseCodexError(response: Response): Promise<CodexErrorInf
 				? { primary, secondary }
 				: undefined;
 
-		const code = String((err as { code?: string; type?: string }).code ?? (err as { type?: string }).type ?? "");
+		// The code through the shared body reader (OpenAI's refusal by its sentence too), else the error's type.
+		const code = AIError.responseErrorCode(parsed) ?? String((err as { type?: string }).type ?? "");
 		errorCode = code || undefined;
 		const errResetsAt = typeof err.resets_at === "number" ? err.resets_at : undefined;
 		const minutesUntil = (resetsAt: number | undefined): number | undefined =>

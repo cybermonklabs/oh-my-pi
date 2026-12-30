@@ -190,6 +190,38 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
+	it("saves and restores the requested model, not the fallback serving it, across plan mode", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				"retry.fallbackChains": { "anthropic/claude-sonnet-4-5": ["anthropic/claude-haiku-4-5"] },
+			},
+		});
+		const requested = findModel("claude-sonnet-4-5");
+		// Sonnet cools, so its chain's Haiku serves the session while Sonnet stays the requested model.
+		session.modelRegistry.suppressSelector(
+			"anthropic/claude-sonnet-4-5",
+			Date.now() + 60 * 60_000,
+			"error: 503 Service Unavailable",
+		);
+		await session.setModelTemporary(requested, Effort.High);
+		expect(session.requestedModel?.id).toBe(requested.id);
+		expect(session.model?.id).toBe("claude-haiku-4-5");
+		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+
+		await mode.handlePlanModeCommand();
+		expect(session.sessionManager.getEntries().at(-1)).toMatchObject({
+			type: "mode_change",
+			mode: "plan",
+			data: { prePlanModelIdentity: "anthropic/claude-sonnet-4-5", prePlanThinkingLevel: "high" },
+		});
+
+		await mode.handlePlanModeCommand();
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.requestedModel?.id).toBe(requested.id);
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+	});
+
 	it("does not switch to the plan-role model after exit when the entry switch was deferred by streaming", async () => {
 		await createHarness();
 		// Streaming throughout entry queues the plan-model switch instead of applying it.

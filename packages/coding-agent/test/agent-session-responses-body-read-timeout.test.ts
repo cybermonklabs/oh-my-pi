@@ -9,7 +9,14 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	FileSessionStorage,
+	type SessionStorage,
+	type SessionStorageWriter,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
@@ -89,11 +96,46 @@ function defaultMessages(tail = "recent protected tail ".repeat(20_000)): AgentM
 	];
 }
 
+/** File storage whose next appended line containing `failNextAppendContaining` throws, as a full disk refuses a write. */
+class FailingAppendFileSessionStorage extends FileSessionStorage {
+	failNextAppendContaining: string | undefined;
+
+	override openWriter(
+		filePath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+	): SessionStorageWriter {
+		const writer = super.openWriter(filePath, options);
+		const admit = (line: string): void => {
+			const marker = this.failNextAppendContaining;
+			if (marker === undefined || !line.includes(marker)) return;
+			this.failNextAppendContaining = undefined;
+			throw new Error("injected append failure");
+		};
+		return {
+			append: line => {
+				admit(line);
+				return writer.append(line);
+			},
+			appendSync: line => {
+				admit(line);
+				if (!writer.appendSync) throw new Error("file writer lost appendSync");
+				writer.appendSync(line);
+			},
+			flush: () => writer.flush(),
+			flushSync: () => writer.flushSync?.(),
+			isOpen: () => writer.isOpen(),
+			close: () => writer.close(),
+			getError: () => writer.getError(),
+		};
+	}
+}
+
 interface HarnessOptions {
 	settings?: Record<string, unknown>;
 	messages?: AgentMessage[];
 	replies?: Reply[];
 	tools?: AgentTool[];
+	storage?: SessionStorage;
 }
 
 interface Harness {
@@ -126,7 +168,7 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			},
 		});
 		base.defer(() => server.stop(true));
-		const sessionManager = SessionManager.create(base.dir.path(), base.dir.path());
+		const sessionManager = SessionManager.create(base.dir.path(), base.dir.path(), options.storage);
 		const messages = options.messages ?? defaultMessages();
 		for (const message of messages) sessionManager.appendMessage(message as never);
 		await sessionManager.ensureOnDisk();
@@ -238,6 +280,32 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		expectTerminalError(harness);
 	});
 
+	it("records a terminal timeout the live context dropped, once, so a rebuild leaves it out", async () => {
+		const harness = await createHarness({ settings: { "compaction.enabled": false } });
+		await harness.prompt();
+		expect(harness.requests).toHaveLength(1);
+		expectTerminalError(harness);
+		await harness.prompt("next prompt after the timeout");
+		expect(harness.requests).toHaveLength(2);
+		expect(harness.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!);
+		try {
+			const history = convertToLlm(reloaded.buildSessionContext().messages);
+			expect(history.some(message => message.role === "assistant" && message.stopReason === "error")).toBe(false);
+		} finally {
+			await reloaded.close();
+		}
+		const branch = harness.sessionManager.getBranch();
+		const failed = branch.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error",
+		);
+		const marks = branch.flatMap(entry =>
+			entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : [],
+		);
+		expect(marks).toEqual([{ entryId: failed?.id, dropped: true }]);
+	});
+
 	it("does not retry when the actual artifact placeholder misses minimum savings", async () => {
 		const harness = await createHarness({ messages: [] });
 		const artifactsDir = harness.sessionManager.getArtifactsDir()!;
@@ -324,11 +392,20 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 				vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValue({ id: "x", path: base.dir.path() }),
 		],
 		[
+<<<<<<< HEAD
 			"the durable shake delta cannot be appended",
 			({ sessionManager }) =>
 				vi.spyOn(sessionManager, "appendShakeDelta").mockRejectedValueOnce(new Error("injected")),
 		],
 		[
+||||||| 571236a1085b
+			"the durable history write fails (in-memory rewrite rolls back)",
+			({ sessionManager }) =>
+				vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("injected")),
+		],
+		[
+=======
+>>>>>>> 899836acd5f0
 			"cancelled while artifact reservation is pending",
 			({ sessionManager, session }) =>
 				vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
@@ -347,6 +424,7 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		expectTerminalError(harness);
 	});
 
+<<<<<<< HEAD
 	it("keeps the durable delta authoritative after abort before the caller resumes", async () => {
 		const harness = await createHarness();
 		const rewriteStarted = Promise.withResolvers<void>();
@@ -366,13 +444,46 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		releaseRewrite.resolve();
 		await abort;
 		await firstPrompt;
+||||||| 571236a1085b
+	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
+		const harness = await createHarness();
+		const rewriteStarted = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		const originalRewrite = harness.sessionManager.rewriteEntries.bind(harness.sessionManager);
+		vi.spyOn(harness.sessionManager, "rewriteEntries")
+			.mockImplementationOnce(async () => {
+				rewriteStarted.resolve();
+				await releaseRewrite.promise;
+				await originalRewrite();
+			})
+			.mockImplementation(originalRewrite);
+		const firstPrompt = harness.prompt();
+		await rewriteStarted.promise;
+		const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
+		releaseRewrite.resolve();
+		await abort;
+		await firstPrompt;
+=======
+	it("keeps the elision live and lands it in the session file after its record fails to write", async () => {
+		const storage = new FailingAppendFileSessionStorage();
+		const harness = await createHarness({ storage });
+		storage.failNextAppendContaining = "entry_patch";
+		const persistenceErrors: string[] = [];
+		base.defer(harness.sessionManager.onPersistenceError(error => persistenceErrors.push(error.message)));
+		await harness.prompt();
+		// The failed write reaches the persistence-error surface; the elision
+		// stays applied, so the retried request carries the placeholder.
+		expect(persistenceErrors).toEqual(["injected append failure"]);
+		expect(harness.requests).toHaveLength(2);
+		expect(harness.requests[1]).toMatch(ARTIFACT_REF);
+		expect(harness.requests[1]).not.toContain("historical tool result");
+>>>>>>> 899836acd5f0
 
-		const active = JSON.stringify(harness.session.agent.state.messages);
-		expect(active).toMatch(ARTIFACT_REF);
-		expect(active).not.toContain("historical tool result");
-		expect(active).toContain("historical fenced context");
+		// A later successful save lands the elision in the file.
+		await harness.sessionManager.flush();
 		const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, base.dir.path());
 		base.defer(() => reloaded.close());
+<<<<<<< HEAD
 		expect(JSON.stringify(reloaded.buildSessionContext().messages)).toMatch(ARTIFACT_REF);
 		expect(JSON.stringify(reloaded.getBranch())).toContain("historical tool result");
 
@@ -381,5 +492,62 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		expect(harness.requests[1]).toContain("historical fenced context");
 		expect(harness.requests[1]).not.toContain("historical tool result");
 		expectRecovered(harness);
+||||||| 571236a1085b
+		expect(JSON.stringify(reloaded.getBranch())).toMatch(ARTIFACT_REF);
+
+		await harness.prompt("next");
+		expect(shaken(harness)).toEqual([false, true]);
+		expect(harness.requests[1]).toContain("historical fenced context");
+		expect(harness.requests[1]).not.toContain("historical tool result");
+		expectRecovered(harness);
+=======
+		const branchMessages = JSON.stringify(
+			reloaded.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+		);
+		expect(branchMessages).toMatch(ARTIFACT_REF);
+		expect(branchMessages).not.toContain("historical tool result");
+>>>>>>> 899836acd5f0
 	});
+
+	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
+		const harness = await createHarness();
+		const recordStarted = Promise.withResolvers<void>();
+		const releaseRecord = Promise.withResolvers<void>();
+		const originalPatch = harness.sessionManager.patchEntries.bind(harness.sessionManager);
+		const patchEntries = vi
+			.spyOn(harness.sessionManager, "patchEntries")
+			.mockImplementationOnce(async patches => {
+				recordStarted.resolve();
+				await releaseRecord.promise;
+				await originalPatch(patches);
+			})
+			.mockImplementation(originalPatch);
+		try {
+			const firstPrompt = harness.prompt();
+			// Below the test's timeout: a write that never starts fails here and names itself.
+			await withTimeout(recordStarted.promise, 10_000, "the elision's record write never started");
+			const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
+			releaseRecord.resolve();
+			await abort;
+			await firstPrompt;
+
+			const active = JSON.stringify(harness.session.agent.state.messages);
+			expect(active).toMatch(ARTIFACT_REF);
+			expect(active).not.toContain("historical tool result");
+			expect(active).toContain("historical fenced context");
+			const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, base.dir.path());
+			base.defer(() => reloaded.close());
+			expect(JSON.stringify(reloaded.getBranch())).toMatch(ARTIFACT_REF);
+
+			await harness.prompt("next");
+			expect(shaken(harness)).toEqual([false, true]);
+			expect(harness.requests[1]).toContain("historical fenced context");
+			expect(harness.requests[1]).not.toContain("historical tool result");
+			expectRecovered(harness);
+		} finally {
+			// An assertion or a timeout before the release must not leave the write blocked through teardown.
+			releaseRecord.resolve();
+			patchEntries.mockRestore();
+		}
+	}, 30_000);
 });

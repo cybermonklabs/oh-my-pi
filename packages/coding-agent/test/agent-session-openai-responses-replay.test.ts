@@ -15,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
+import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
 
 const openaiModel = getTestModel("openai", model => model.api === "openai-responses" && model.reasoning);
 const alternateOpenaiModel = getTestModel(
@@ -171,7 +172,7 @@ async function persist(dir: string, populate: (sm: SessionManager) => void): Pro
 }
 
 async function editExternally(file: string, dir: string, edit: (sm: SessionManager) => void): Promise<void> {
-	const sm = await SessionManager.open(file, dir);
+	const sm = await SessionManager.open(file, dir, new UnleasedSessionStorage());
 	edit(sm);
 	await sm.flush();
 	await sm.close();
@@ -263,9 +264,12 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		it("retires provider sessions at a model switch but closes them only after the streaming run ends", async () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
+			const initialState = session.providerSessionState.get(OPENAI_KEY);
 			const opened = { close: vi.fn() } satisfies ProviderSessionState;
 			const firstStream = new AssistantMessageEventStream();
+			const nextStream = new AssistantMessageEventStream();
 			const started = Promise.withResolvers<void>();
+			const nextStarted = Promise.withResolvers<void>();
 			const dispatches: Array<{ model: string; state: ProviderSessionState | undefined }> = [];
 			session.agent.streamFn = (model, _context, options) => {
 				dispatches.push({ model: model.id, state: options?.providerSessionState?.get(OPENAI_KEY) });
@@ -273,60 +277,138 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 					started.resolve();
 					return firstStream;
 				}
+				if (dispatches.length === 2) {
+					nextStarted.resolve();
+					return nextStream;
+				}
 				const stream = new AssistantMessageEventStream();
 				stream.push({ type: "done", reason: "stop", message: reply(model) });
 				return stream;
 			};
 
+			let stateBeforeNextRequest: ProviderSessionState | undefined;
 			const run = session.agent.prompt("First request");
 			try {
 				await started.promise;
 				await session.setModel(alternateOpenaiModel);
-				// A side request (`/btw`) on the new model opens its own session before the first response ends.
-				session.providerSessionState.set(OPENAI_KEY, opened);
+				expect(session.requestedModel?.id).toBe(alternateOpenaiModel.id);
+				expect(session.model?.id).toBe(openaiModel.id);
+				expect(session.providerSessionState.get(OPENAI_KEY)?.close).toBe(retired);
+				expect(session.providerSessionState.get(OPENAI_KEY)).toBe(initialState);
 				session.agent.followUp({ role: "user", content: "Follow-up request", timestamp: Date.now() });
 				expect(retired).not.toHaveBeenCalled();
+				const removeHook = session.agent.addBeforeModelCallHook(() => {
+					if (session.model?.id !== alternateOpenaiModel.id) return;
+					stateBeforeNextRequest = session.providerSessionState.get(OPENAI_KEY);
+					// A side request on the newly serving route opens a session after the old one was retired.
+					session.providerSessionState.set(OPENAI_KEY, opened);
+					removeHook();
+				});
 			} finally {
 				firstStream.push({ type: "done", reason: "stop", message: reply(openaiModel) });
 				await run;
 			}
 
-			expect(dispatches.map(dispatch => dispatch.model)).toEqual([openaiModel.id, alternateOpenaiModel.id]);
-			expect(dispatches[1]?.state).toBe(opened);
+			try {
+				await nextStarted.promise;
+				expect(dispatches.map(dispatch => dispatch.model)).toEqual([openaiModel.id, alternateOpenaiModel.id]);
+				expect(dispatches[0]?.state).toBe(initialState);
+				expect(session.requestedModel?.id).toBe(alternateOpenaiModel.id);
+				expect(session.model?.id).toBe(alternateOpenaiModel.id);
+				expect(stateBeforeNextRequest).toBeUndefined();
+				expect(dispatches[1]?.state).toBe(opened);
+				expect(retired).not.toHaveBeenCalled();
+				expect(opened.close).not.toHaveBeenCalled();
+				session.agent.followUp({ role: "user", content: "Next run follow-up", timestamp: Date.now() });
+			} finally {
+				nextStream.push({ type: "done", reason: "stop", message: reply(alternateOpenaiModel) });
+				await session.waitForIdle();
+			}
+
+			expect(dispatches.map(dispatch => dispatch.model)).toEqual([
+				openaiModel.id,
+				alternateOpenaiModel.id,
+				alternateOpenaiModel.id,
+			]);
+			expect(dispatches[2]?.state).toBe(opened);
 			expect(retired).toHaveBeenCalledTimes(1);
 			expect(opened.close).not.toHaveBeenCalled();
+			await session.dispose();
+			expect(retired).toHaveBeenCalledTimes(1);
+			expect(opened.close).toHaveBeenCalledTimes(1);
+			await session.dispose();
+			expect(retired).toHaveBeenCalledTimes(1);
+			expect(opened.close).toHaveBeenCalledTimes(1);
 		});
 
 		it("keeps a switch's retired sessions open when a later reset closes provider sessions mid-run", async () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
-			// Exiting vibe mode rewrites history, which closes the current Codex session at once.
-			session.agent.replaceMessages([
-				{
-					role: "custom",
-					customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
-					content: "Vibe mode directive",
-					display: false,
-					timestamp: Date.now(),
-				},
-			]);
 			const gate = gateFirstStream(session);
 
 			const run = session.agent.prompt("First request");
 			try {
 				await gate.started;
 				await session.setModel(codexModel);
-				const codexClose = seedState(session, CODEX_KEY);
-				session.setVibeModeState(undefined);
-				expect(codexClose).toHaveBeenCalledTimes(1);
-				// The first response still streams over the session the switch retired.
+				expect(session.requestedModel?.id).toBe(codexModel.id);
+				expect(session.model?.id).toBe(openaiModel.id);
+				expect(session.providerSessionState.get(OPENAI_KEY)?.close).toBe(retired);
 				expect(retired).not.toHaveBeenCalled();
 			} finally {
 				gate.finish();
 				await run;
 			}
 
+<<<<<<< HEAD
 			// The rewrite commits the switch: the session served the old history and closes with the run.
+||||||| 571236a1085b
+=======
+			expect(session.requestedModel?.id).toBe(codexModel.id);
+			expect(session.model?.id).toBe(openaiModel.id);
+			expect(retired).not.toHaveBeenCalled();
+
+			const nextStream = new AssistantMessageEventStream();
+			const nextStarted = Promise.withResolvers<void>();
+			const nextModels: string[] = [];
+			const codexClose = vi.fn();
+			session.agent.streamFn = model => {
+				nextModels.push(selector(model));
+				nextStarted.resolve();
+				return nextStream;
+			};
+			const nextRun = session.agent.prompt("Next run request");
+			try {
+				await nextStarted.promise;
+				expect(nextModels).toEqual([selector(codexModel)]);
+				expect(session.requestedModel?.id).toBe(codexModel.id);
+				expect(session.model?.id).toBe(codexModel.id);
+				expect(session.providerSessionState.has(OPENAI_KEY)).toBe(false);
+				expect(retired).not.toHaveBeenCalled();
+
+				// Exit vibe mode only once Codex serves: the rewrite closes its current session at once.
+				session.agent.replaceMessages([
+					...session.messages,
+					{
+						role: "custom",
+						customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+						content: "Vibe mode directive",
+						display: false,
+						timestamp: Date.now(),
+					},
+				]);
+				session.providerSessionState.set(CODEX_KEY, { close: codexClose } satisfies ProviderSessionState);
+				session.setVibeModeState(undefined);
+				expect(codexClose).toHaveBeenCalledTimes(1);
+				expect(session.providerSessionState.has(CODEX_KEY)).toBe(false);
+				// A later reset must not close the session still waiting for this streaming run to end.
+				expect(retired).not.toHaveBeenCalled();
+			} finally {
+				nextStream.push({ type: "done", reason: "stop", message: reply(codexModel) });
+				await nextRun;
+			}
+
+			expect(codexClose).toHaveBeenCalledTimes(1);
+>>>>>>> 899836acd5f0
 			expect(retired).toHaveBeenCalledTimes(1);
 		});
 
@@ -440,6 +522,27 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		expectSanitized(persisted(forked, "assistant", "Forked assistant snapshot"));
 		expect(persisted(forked, "user", "Fork summary").providerPayload).toEqual(userPayload());
 		await forked.close();
+	});
+
+	it("counts the stripped replay metadata in a fork's body revision, as a resume of the same session does", async () => {
+		// A reader comparing body revisions must see the startup metadata rewrite in both load paths.
+		const sourceDir = tmp();
+		const forkDir = tmp();
+		const file = await persist(sourceDir, sm => {
+			appendStaleTurn(sm, "Forked revision snapshot");
+		});
+		// Fork first: resuming rewrites the source without the stale metadata.
+		const forked = await SessionManager.forkFrom(file, forkDir, forkDir);
+		try {
+			const resumed = await SessionManager.open(file, sourceDir);
+			try {
+				expect({ forked: forked.bodyRevision, resumed: resumed.bodyRevision }).toEqual({ forked: 1, resumed: 1 });
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await forked.close();
+		}
 	});
 
 	describe("same-file reload", () => {

@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { signal } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/messages";
@@ -69,6 +70,49 @@ describe("assistant message block error rendering", () => {
 	it("renders a short single-line error unchanged", () => {
 		const lines = settledLines(message([], { stopReason: "error", errorMessage: "overloaded_error: Overloaded" }));
 		expect(lines.some(line => line.includes("Error: overloaded_error: Overloaded"))).toBe(true);
+	});
+
+	it("shows the request dump from display text without putting it in provider text", () => {
+		const provider = '400 {"error":{"message":"The requested model is not supported."}}';
+		const shown = `${provider}\nraw-http-request=/home/user/.omp/logs/http-400-requests/1.json`;
+		const value = message([], { stopReason: "error", errorMessage: provider, errorDisplayMessage: shown });
+		const lines = settledLines(value).join("\n");
+		expect(lines).toContain("The requested model is not supported.");
+		expect(lines).toContain("raw-http-request=");
+		expect(lines).toContain("http-400-requests/1.json");
+		expect(value.errorMessage).toBe(provider);
+	});
+
+	it("keeps a recovered failure's shown diagnostics in its expandable details", () => {
+		const value = message([], {
+			stopReason: "error",
+			errorMessage: "529 overloaded",
+			errorDisplayMessage: "529 overloaded\nraw-http-request=/home/user/dump.json",
+			retryRecovery: {
+				kind: "auto-retry",
+				status: "recovered",
+				attempt: 1,
+				recoveredAt: "2026-07-04T00:00:00.000Z",
+				recovery: "plain",
+				note: "retried",
+			},
+		});
+		const model: AssistantMessageModel = {
+			message: signal(value),
+			finalized: signal(true),
+		};
+		const env = corpusEnvironment("dark");
+		const lines = createRoot(dispose => {
+			try {
+				return JSON.stringify(
+					resolveChildren(AssistantMessageBlock({ model }))().map(node => describeTree(node, env)),
+				);
+			} finally {
+				dispose();
+			}
+		});
+		expect(lines).toContain("raw-http-request=");
+		expect(lines).toContain("dump.json");
 	});
 });
 

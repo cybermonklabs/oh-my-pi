@@ -364,21 +364,61 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
+	#descriptionKey = -1;
+	#description = "";
+	/** The work-pool parameters by the item numbers they enumerate: one object per list, so their identity follows it. */
+	#workPoolParameters: { indices: readonly number[]; value: TSchema } | undefined;
 
 	get strict(): boolean {
 		return !this.#workPoolWorker && this.#schemaStrict;
 	}
 
 	get description(): string {
+<<<<<<< HEAD
 		return prompt.render(yieldDescription, {
 			hasOutputSchema: this.#validate !== undefined,
 			workPoolItems: this.#workPoolWorker,
 		});
+||||||| 571236a1085b
+		return prompt.render(yieldDescription, {
+			hasOutputSchema: this.#validate !== undefined,
+			workPoolItems: this.#workPoolItems().length > 0,
+		});
+=======
+		const hasOutputSchema = this.#validate !== undefined;
+		const workPoolItems = this.#workPoolItems().length > 0;
+		const key = (hasOutputSchema ? 1 : 0) | (workPoolItems ? 2 : 0);
+		if (key !== this.#descriptionKey) {
+			this.#description = prompt.render(yieldDescription, { hasOutputSchema, workPoolItems });
+			this.#descriptionKey = key;
+		}
+		return this.#description;
+>>>>>>> 899836acd5f0
 	}
 
 	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
 	get parameters(): TSchema {
+<<<<<<< HEAD
 		return this.#workPoolWorker ? WORK_POOL_YIELD_PARAMETERS : this.#parameters;
+||||||| 571236a1085b
+		const items = this.#workPoolItems();
+		return items.length > 0 ? wrapWorkPoolYieldParameters(items) : this.#parameters;
+=======
+		const items = this.#workPoolItems();
+		if (items.length === 0) return this.#parameters;
+		const indices = items.map(item => item.index);
+		const cached = this.#workPoolParameters;
+		if (
+			cached &&
+			cached.indices.length === indices.length &&
+			cached.indices.every((index, position) => Object.is(index, indices[position]))
+		) {
+			return cached.value;
+		}
+		const value = wrapWorkPoolYieldParameters(items);
+		this.#workPoolParameters = { indices, value };
+		return value;
+>>>>>>> 899836acd5f0
 	}
 
 	constructor(session: ToolSession) {
@@ -812,11 +852,81 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 	if (tool && canResetTurnState(tool)) tool.resetTurnState();
 }
 
+<<<<<<< HEAD
 // Register subprocess tool handler for extraction.
 subprocessToolRegistry.register<YieldItem>("yield", {
+||||||| 571236a1085b
+// Register subprocess tool handler for extraction + termination.
+subprocessToolRegistry.register<YieldDetails>("yield", {
+=======
+/**
+ * Whether a `yield` tool result whose call succeeded ends its run: every yield but an incremental
+ * section (`type` a non-empty string array) that does not complete its workpool batch.
+ */
+export function yieldEndsRun(details: unknown): boolean {
+	if (!details || typeof details !== "object") return true;
+	const record = details as Record<string, unknown>;
+	if (record.complete === true) return true;
+	return !(
+		record.status === "success" &&
+		Array.isArray(record.type) &&
+		record.type.length > 0 &&
+		record.type.every(item => typeof item === "string")
+	);
+}
+
+// Register subprocess tool handler for extraction + termination.
+subprocessToolRegistry.register<YieldDetails>("yield", {
+>>>>>>> 899836acd5f0
 	extractData: event => {
+<<<<<<< HEAD
 		// An extension's tool_result handler can reject a call yet leave success-shaped details.
 		if (event.isError) return undefined;
 		return yieldItem(event.result?.details);
 	},
+||||||| 571236a1085b
+		const details = event.result?.details;
+		if (!details || typeof details !== "object") return undefined;
+		const record = details as Record<string, unknown>;
+		const status = record.status;
+		if (status !== "success" && status !== "aborted") return undefined;
+		return {
+			data: record.data,
+			status,
+			error: typeof record.error === "string" ? record.error : undefined,
+			type: isYieldType(record.type) ? record.type : undefined,
+			complete: record.complete === true ? true : undefined,
+			schemaOverridden: record.schemaOverridden === true ? true : undefined,
+		};
+	},
+	shouldTerminate: event => {
+		if (event.isError) return false;
+		const details = event.result?.details;
+		if (!details || typeof details !== "object") return true;
+		const record = details as Record<string, unknown>;
+		if (record.complete === true) return true;
+		return !(
+			record.status === "success" &&
+			Array.isArray(record.type) &&
+			record.type.length > 0 &&
+			record.type.every(item => typeof item === "string")
+		);
+	},
+=======
+		const details = event.result?.details;
+		if (!details || typeof details !== "object") return undefined;
+		const record = details as Record<string, unknown>;
+		const status = record.status;
+		if (status !== "success" && status !== "aborted") return undefined;
+		return {
+			data: record.data,
+			status,
+			error: typeof record.error === "string" ? record.error : undefined,
+			type: isYieldType(record.type) ? record.type : undefined,
+			complete: record.complete === true ? true : undefined,
+			schemaOverridden: record.schemaOverridden === true ? true : undefined,
+		};
+	},
+	shouldTerminate: event => !event.isError && yieldEndsRun(event.result?.details),
+>>>>>>> 899836acd5f0
 });

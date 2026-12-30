@@ -14,6 +14,7 @@
  * classifier and are separately bounded by the caller's policy.
  */
 import * as AIError from "../error";
+<<<<<<< HEAD
 import type {
 	Api,
 	AssistantMessage,
@@ -23,6 +24,12 @@ import type {
 	Model,
 	StreamOptions,
 } from "../types";
+||||||| 571236a1085b
+import type { AssistantMessage, AssistantMessageEvent, Context, DiscardedAttemptReason } from "../types";
+=======
+import { heldModelCall } from "../model-call-guard";
+import type { Api, AssistantMessage, AssistantMessageEvent, Context, DiscardedAttemptReason, Model } from "../types";
+>>>>>>> 899836acd5f0
 import { AssistantMessageEventStream } from "./event-stream";
 import { notifyProviderRetry, waitForRetry } from "./retry-wait";
 
@@ -71,6 +78,7 @@ export interface StreamRetryOptions {
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
 	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
+	retryRateLimits?: boolean;
 }
 
 /**
@@ -121,7 +129,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 	void (async () => {
 		let emptyRetries = 0;
 		let providerErrorRetries = 0;
-		while (true) {
+		for (let attemptIndex = 0; ; attemptIndex++) {
 			const buffered: AssistantMessageEvent[] = [];
 			let committed = options?.acceptEmptyResponse === true;
 			let terminal: AssistantMessageEvent | undefined;
@@ -134,7 +142,14 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				// The attempt factory can throw synchronously (e.g. a config error
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
-				inner = attempt(model, context, options);
+				// A retry sends the whole request again after a wait: it reads the model-call guards first, and a
+				// held one ends the call with the held error and sends nothing. (The first attempt was read by the
+				// call's own checkpoint just before.)
+				inner = (attemptIndex > 0 ? heldModelCall(model) : undefined) ?? attempt(model, context, options);
+				// A watchdog on `outer` must see the attempt's local work — a request
+				// parked on a dispatch hold above all — or it reads that silence as a
+				// stalled provider and aborts a request that was never sent.
+				outer.forwardLocalWorkFrom(inner);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
@@ -178,6 +193,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
+				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(
 						failedMessage.errorMessage,

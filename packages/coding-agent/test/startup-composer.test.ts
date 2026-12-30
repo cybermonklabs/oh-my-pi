@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -10,8 +11,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { toExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import * as setup from "@oh-my-pi/pi-coding-agent/modes/setup";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
@@ -21,13 +24,24 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-worktree";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { commandUsage, hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
+import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
+import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { Reason } from "@oh-my-pi/pi-utils/postmortem";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
+import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { HeldSqlClient } from "./helpers/sql-session-storage";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import {
@@ -49,12 +63,23 @@ import {
 let savedInteractiveHost: boolean;
 beforeEach(() => {
 	savedInteractiveHost = isInteractiveHost();
+	// InteractiveMode opens the process-wide history store, whose first open fixes its file for the process, and
+	// the usage counters open agent.db on their first load; the test thread waits on each sync of a file store.
+	// The mention warm-up runs 150 ms after startup, so only a case that lasts that long meets it: its sources
+	// open history.db for past sessions and agent.db for saved secrets.
+	HistoryStorage.close();
+	HistoryStorage.open(":memory:");
+	vi.spyOn(hintUsage, "load").mockResolvedValue();
+	vi.spyOn(commandUsage, "load").mockResolvedValue();
+	vi.spyOn(Composer.prototype, "warmAutocomplete").mockImplementation(() => {});
 });
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => {
 	clearOmpExtensionCliRoots();
 	setInteractiveHost(savedInteractiveHost);
+	HistoryStorage.close();
+	vi.restoreAllMocks();
 });
 
 describe("guarded prepaint shutdown", () => {
@@ -71,14 +96,21 @@ describe("guarded prepaint shutdown", () => {
 				import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 				import { takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 				import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+				import { register } from "@oh-my-pi/pi-utils/postmortem";
 				const term = memoryTerminal({ columns: 80, rows: 24 });
 				beginStartupComposer({ driver: term.options, cache: false });
 				await takeStartupComposerLease().ready;
 				if (!term.options.stdin.isRaw) throw new Error("prepaint did not claim the terminal");
-				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw })));
+				let cleaned = false;
+				register("startup-exit-probe", async () => {
+					await Promise.resolve();
+					cleaned = true;
+				});
+				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw, cleaned })));
 				await withHostGuard(async () => {
 					try { process.exit(99); } catch (error) { if (!(error instanceof ExtensionExitError)) throw error; }
 					term.feed(${JSON.stringify(input)});
+					await Promise.withResolvers<never>().promise;
 				});
 				throw new Error("startup interrupt did not exit");`,
 			],
@@ -90,7 +122,7 @@ describe("guarded prepaint shutdown", () => {
 			new Response(child.stderr).text(),
 		]);
 		expect(status, stderr).toBe(code);
-		expect(JSON.parse(stdout)).toEqual({ raw: false });
+		expect(JSON.parse(stdout)).toEqual({ raw: false, cleaned: true });
 	});
 });
 
@@ -153,7 +185,7 @@ describe("outer startup collaboration gate", () => {
 			return testSession.session;
 		});
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
@@ -163,13 +195,19 @@ describe("outer startup collaboration gate", () => {
 		const running = runRootCommand(parseArgs(rawArgs), rawArgs, {
 			settings: activeSettings,
 			discoverAuthStorage: async () => authStorage,
+			modelCacheDbPath: ":memory:",
 			createAgentSession: async options => {
 				if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
 				await options.sessionManager?.close();
 				return {
 					session: testSession.session,
 					setToolUIContext: () => {},
-					extensionsResult: options.preloadedExtensions,
+					extensionsResult: {
+						...options.preloadedExtensions,
+						preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
+							toExtensionPathEntry(prepared),
+						),
+					},
 					eventBus: options.eventBus,
 				};
 			},
@@ -276,6 +314,112 @@ describe("outer startup collaboration gate", () => {
 	});
 });
 
+describe("a prompt typed before a question of the start", () => {
+	it.each([
+		{ start: "the setup screen", asks: true },
+		{ start: "the worktree question", asks: true },
+		{ start: "the worktree setting where no worktree is possible", asks: false },
+		{ start: "no question", asks: false },
+	])("waits unsent in the composer when the start asks, else it is sent: $start", async ({ start, asks }) => {
+		const originalProject = getProjectDir();
+		const tty = { stdin: process.stdin.isTTY, stdout: process.stdout.isTTY };
+		resetSettingsForTest();
+		await initTheme();
+		const testSession = await createTestSession({
+			inMemory: true,
+			settingsOverrides: { "worktree.onStart": start.includes("worktree") ? "ask" : "off" },
+		});
+		setProjectDir(testSession.tempDir);
+		const settings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+		for (const flag of [cfgStartupCheckUpdate, cfgStartupShowSplash]) flag.override(settings, false);
+		cfgStartupSetupWizard.override(settings, start === "the setup screen");
+		vi.spyOn(sessionWorktree, "canAutoCreateWorktree").mockResolvedValue(asks);
+		cfgStartupChangelogMode.override(settings, "hidden");
+		cfgMarketplaceAutoUpdate.override(settings, "off");
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
+		const answered = Promise.withResolvers<void>();
+		const question = vi.fn(() => answered.promise);
+		vi.spyOn(setup, "runSetupWizard").mockImplementation(question);
+		vi.spyOn(InteractiveMode.prototype, "showHookConfirm").mockImplementation(async () => {
+			await question();
+			return false;
+		});
+		const finished = new Error("finished observing startup");
+		let mode: InteractiveMode | undefined;
+		vi.spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
+			mode = this;
+			throw finished;
+		});
+		for (const stream of [process.stdin, process.stdout])
+			Object.defineProperty(stream, "isTTY", { value: true, configurable: true });
+		const authStorage = await AuthStorage.create(":memory:");
+		const term = createModeTerminal({ columns: 80, rows: 24 });
+		beginStartupComposer({ driver: term.memory.options, version: "test", cache: false });
+		term.type("PROMPT-ONE");
+		term.press("enter");
+		const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+		const running = runRootCommand(parseArgs(rawArgs), rawArgs, {
+			settings,
+			discoverAuthStorage: async () => authStorage,
+			modelCacheDbPath: ":memory:",
+			createAgentSession: async options => {
+				if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
+				await options.sessionManager?.close();
+				return {
+					session: testSession.session,
+					setToolUIContext: () => {},
+					extensionsResult: { ...options.preloadedExtensions, preparedExtensions: [] },
+					eventBus: options.eventBus,
+				};
+			},
+		}).then(
+			() => undefined,
+			error => error,
+		);
+		try {
+			if (asks) {
+				await term.waitFor(() => question.mock.calls.length > 0);
+				// Another Enter on its way to the question sends nothing either.
+				term.press("enter");
+				await term.settle();
+				expect(prompt).not.toHaveBeenCalled();
+				answered.resolve();
+			}
+			expect(await running).toBe(finished);
+			await term.settle();
+			const sent = () => prompt.mock.calls.map(call => call[0]);
+			expect({ asked: question.mock.calls.length, sent: sent(), draft: mode?.composer.text() }).toEqual(
+				asks ? { asked: 1, sent: [], draft: "PROMPT-ONE" } : { asked: 0, sent: ["PROMPT-ONE"], draft: "" },
+			);
+			if (asks) {
+				term.press("enter");
+				await term.waitFor(() => prompt.mock.calls.length > 0);
+				expect(sent()).toEqual(["PROMPT-ONE"]);
+			}
+		} finally {
+			answered.resolve();
+			await running;
+			mode?.stop();
+			await mode?.shell.stop();
+			stopPendingStartupComposer();
+			vi.restoreAllMocks();
+			term.dispose();
+			authStorage.close();
+			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			await testSession.cleanup();
+			resetSettingsForTest();
+			for (const [stream, isTTY] of [
+				[process.stdin, tty.stdin],
+				[process.stdout, tty.stdout],
+			] as const)
+				Object.defineProperty(stream, "isTTY", { value: isTTY, configurable: true });
+		}
+	});
+});
+
 describe("startup prepaint frame", () => {
 	let settings: Settings;
 	let config: StartupPreferences;
@@ -283,8 +427,15 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let originalProject: string;
+	let project: TempDir;
 
 	beforeEach(async () => {
+		// Adopted sessions take the project dir as their cwd, and the status line and settings discovery read that
+		// tree: a temp dir keeps them off the checkout running the tests.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("@omp-startup-prepaint-");
+		setProjectDir(project.path());
 		resetSettingsForTest();
 		initTheme();
 		settings = await Settings.init({ inMemory: true });
@@ -300,15 +451,22 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
@@ -356,17 +514,17 @@ describe("startup prepaint frame", () => {
 		const startupHost = lease.frame.shell.host;
 		term.type("alpha");
 		term.press("enter");
-		await term.waitFor(() => lease.frame.composer.text() === "alpha");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha");
+		// Refused: it ends its line.
+		expect(lease.frame.composer.text()).toBe("alpha\n");
 		term.type(" ");
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha ");
+		expect(lease.frame.composer.text()).toBe("alpha\n ");
 
-		const expectedDraft = "alpha one\ntwo omega";
+		const expectedDraft = "alpha\n one\ntwo omega";
 		const expectedCursor = expectedDraft.length - 1;
 		initTheme({ symbolPreset: "ascii" });
 		cfgComposerShape.set(settings, "box");
@@ -417,23 +575,111 @@ describe("startup prepaint frame", () => {
 			await enteredInit.promise;
 			term.type("alpha");
 			term.press("enter");
-			await term.waitFor(() => mode.composer.text() === "alpha");
 			await term.settle();
+			expect(mode.composer.text().trimEnd()).toBe("alpha");
 			expect(prompt).not.toHaveBeenCalled();
 
 			releaseInit.resolve();
 			await initializing;
-			// Init wired the submit pipeline and lifted the gate: an Enter before
-			// the input loop's first getUserInput dispatches directly with steer
-			// instead of being silently dropped.
-			term.press("enter");
+			// Init wired the submit pipeline and lifted the gate: the refused Enter sends the unchanged draft.
 			await term.waitFor(() => prompt.mock.calls.length > 0);
 			expect(prompt).toHaveBeenCalledWith("alpha", expect.objectContaining({ streamingBehavior: "steer" }));
+			expect(mode.composer.text()).toBe("");
+			// An Enter before the input loop's first getUserInput dispatches directly with steer
+			// instead of being silently dropped.
+			term.type("beta");
+			term.press("enter");
+			await term.waitFor(() => prompt.mock.calls.length > 1);
+			expect(prompt).toHaveBeenLastCalledWith("beta", expect.objectContaining({ streamingBehavior: "steer" }));
 			expect(mode.composer.text()).toBe("");
 		} finally {
 			releaseInit.resolve();
 		}
 	});
+
+	it("sends a prompt typed before the mode existed once, when it can", async () => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		await term.settle();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		await term.settle();
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(["alpha"]);
+		expect(mode.composer.text()).toBe("");
+	});
+
+	it.each(["typed", "pasted"])("keeps the line end of the Enter the start refused before %s text", async how => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		if (how === "typed") term.type("beta");
+		else term.paste("beta");
+		await term.settle();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("alpha\nbeta");
+	});
+
+	it.each(["", "beta"])("ends the line of an Enter behind a refused send button, then %j", async more => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		term.type("alpha");
+		await term.settle();
+		mode.composer.submit(); // what a click on the button does
+		// One at a time: two line ends with text behind them in one go are a paste, which the start keeps for the mode.
+		term.press("enter");
+		await term.settle();
+		term.press("enter");
+		await term.settle();
+		if (more) term.type(more);
+		await term.settle();
+		expect(mode.composer.text()).toBe(`alpha\n${more}`);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => (more ? mode.composer.text() === "alpha\nbeta" : prompt.mock.calls.length > 0));
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(more ? [] : ["alpha"]);
+	});
+
+	it("keeps two lines typed during the start in the composer, also when each ended in Enter", async () => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		term.type("alpha");
+		term.press("enter");
+		await term.settle();
+		term.press("enter");
+		await term.settle();
+		term.type("beta");
+		term.press("enter");
+		await term.settle();
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("alpha\nbeta");
+	});
+
+	it.each(["alpha\nbeta", "\nalpha\n", "alpha\n"])(
+		"keeps the pasted %j in the composer when an Enter behind it was refused",
+		async text => {
+			const lease = await prepaint();
+			const { mode, session } = await adopt(lease);
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			term.paste(text);
+			term.press("enter");
+			// The start keeps a paste, and the keys behind it, for the mode: both are in before it takes them.
+			await term.settle();
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.settle();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.composer.expandedText()).toBe(text);
+		},
+	);
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
 		const lease = await prepaint();
@@ -458,6 +704,162 @@ describe("startup prepaint frame", () => {
 		turn.resolve(true);
 		await initialTurn;
 	});
+
+	it.each(
+		(["unsaved", "saved", "unconfirmed", "disk failure", "teardown failed"] as const).flatMap(state => {
+			const routes =
+				state === "unsaved" || state === "saved"
+					? ([
+							"stop",
+							"ctrl+d",
+							"disconnect",
+							Reason.UNCAUGHT_EXCEPTION,
+							Reason.EXIT,
+							Reason.MANUAL,
+							Reason.SIGHUP,
+							Reason.SIGTERM,
+							Reason.SIGINT,
+						] as const)
+					: (["stop", Reason.UNCAUGHT_EXCEPTION, Reason.MANUAL] as const);
+			return routes.map(route => ({ state, route }));
+		}),
+	)(
+		"flushes a $state session through $route using the session policy except on signals and disconnect",
+		async ({ state, route }) => {
+			// Keep all rows pending so this matrix measures exit policy, not pressure retirement.
+			const lease = await prepaint({ columns: 40, rows: 10, preferences: { screen: "fullscreen" } });
+			// Startup normally plays or skips this intro in init(); this fixture adopts without init().
+			lease.frame.welcome.skipIntro();
+			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
+			if (state !== "unsaved") await sessionManager.ensureOnDisk();
+			if (state === "unconfirmed") {
+				vi.spyOn(sessionManager, "persistenceView").mockReturnValue("pending");
+				expect(await sessionManager.isSessionOnDisk()).toBe(true);
+			}
+			if (state === "disk failure") {
+				const directory = path.dirname(sessionManager.getSessionFile()!);
+				await fs.rm(directory, { recursive: true, force: true });
+				await Bun.write(directory, "not a directory\n");
+				let failure: unknown;
+				await sessionManager.rewriteEntries().catch(error => {
+					failure = error;
+				});
+				expect(sessionManager.hasPersistenceFailure()).toBe(true);
+				const clean = cleanup!;
+				cleanup = async () => {
+					await clean().catch(error => {
+						if (error !== failure) throw error;
+					});
+				};
+			}
+			if (state === "teardown failed") {
+				const dispose = vi.spyOn(session, "dispose").mockImplementation(async () => {
+					session.beginDispose();
+					throw new Error("session log not written");
+				});
+				vi.spyOn(mode, "showError").mockImplementation(() => {});
+				await mode.shutdown();
+				expect(mode.teardownFailed).toBe(true);
+				dispose.mockRestore();
+			}
+			const rows: string[] = [];
+			mode.shell.host!.onFrame(frame => {
+				for (const row of frame.history) {
+					const text = Bun.stripANSI(row).trim();
+					if (text.startsWith("row-")) rows.push(text);
+				}
+			});
+			const blocks = 1_100;
+			batch(() => {
+				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
+			});
+			if (route === "stop") mode.stop();
+			else if (route === "ctrl+d") {
+				term.press("ctrl+d");
+				await term.waitFor(() => exit.mock.calls.length > 0);
+				expect(exit).toHaveBeenCalledWith(0);
+			} else if (route === "disconnect") {
+				// The fixture supplies the memory stdin behind the driver's stream interface.
+				const stdin = term.memory.options.stdin as MemoryStdin;
+				stdin.emit("end");
+			} else emergencyTerminalRestore(route);
+			await mode.shell.stop();
+			const forcedCap =
+				route === "disconnect" || route === Reason.SIGHUP || route === Reason.SIGTERM || route === Reason.SIGINT;
+			const kept = state === "saved" || forcedCap ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
+			expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
+		},
+	);
+
+	it.each(["pending", "unknown"] as const)(
+		"flushes in full while the store's view of the session file is %s",
+		async state => {
+			// A remote store publishes asynchronously: its index already lists the file,
+			// but the exit can abort the write still in flight, so scrollback stays the
+			// only complete copy (the resume hint's condition). After the close let go
+			// of a session file outside the directories the store loaded, the exit
+			// cannot wait for a store read to learn more, so it flushes in full too.
+			const cwd = TempDir.createSync("@omp-exit-flush-");
+			const lease = await prepaint({ columns: 40, rows: 10, preferences: { screen: "fullscreen" } });
+			lease.frame.welcome.skipIntro();
+			const sqlite = new SQL("sqlite::memory:");
+			const client = new HeldSqlClient(sqlite);
+			const storage = await SqlSessionStorage.create({ client });
+			// The role's own directory, as a start loads it; the closed session lives in another one.
+			const roleDir = path.resolve("/sessions/role");
+			await storage.load({ dirs: [roleDir] });
+			const manager = SessionManager.create(
+				cwd.path(),
+				state === "pending" ? roleDir : path.resolve("/sessions/other"),
+				storage,
+				{ suppressBreadcrumb: true },
+			);
+			const { mode, session } = await adopt(lease, { sessionManager: manager });
+			let firstWrite: Promise<void> | undefined;
+			const clean = cleanup!;
+			cleanup = async () => {
+				client.allowReplace.resolve();
+				await firstWrite;
+				try {
+					await clean();
+				} finally {
+					await sqlite.end();
+					cwd.removeSync();
+				}
+			};
+			if (state === "pending") {
+				client.holdQueryPrefix = "INSERT INTO omp_session_files";
+				client.holdNextReplace = true;
+				firstWrite = manager.ensureOnDisk();
+				await client.replaceStarted.promise;
+				expect(await manager.isSessionOnDisk()).toBe(true);
+			} else {
+				// Its writes wait for the keyed load of its file, then land.
+				manager.appendMessage(userMsg("a turn"));
+				manager.appendMessage(assistantMsg("a reply"));
+				await manager.flush();
+				// A quit's teardown closes the session before the TUI stops.
+				await session.dispose();
+				// The store holds the session: only its loaded view does not.
+				expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
+			}
+			expect(manager.persistenceView()).toBe(state);
+			const rows: string[] = [];
+			mode.shell.host!.onFrame(frame => {
+				for (const row of frame.history) {
+					const text = Bun.stripANSI(row).trim();
+					if (text.startsWith("row-")) rows.push(text);
+				}
+			});
+			const blocks = 1_100;
+			batch(() => {
+				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
+			});
+			mode.stop();
+			await mode.shell.stop();
+			expect(rows).toEqual(Array.from({ length: blocks }, (_, i) => `row-${i}`));
+		},
+	);
 
 	it("stops an unadopted prepaint frame on dispose, and leaves an adopted one running", async () => {
 		const abandoned = await prepaint();
@@ -613,9 +1015,11 @@ describe("startup prepaint frame", () => {
 
 		applyStartupComposerPreferences({ ...config, quiet: true, composerShape: "box", theme: {} });
 		await term.waitFor(rows => !rows.some(row => row.includes("v9.9.9")));
+		expect(screen()).not.toContain("v9.9.9");
 
 		term.type("still editable");
 		await term.waitFor(rows => rows.some(row => row.includes("still editable")));
+		expect(screen()).toContain("still editable");
 	});
 
 	it("starts a fullscreen session on the alternate screen without erasing the shell's scrollback", async () => {
@@ -640,6 +1044,8 @@ describe("startup prepaint frame", () => {
 		const lease = await prepaint({ rows: 30, version: "18.0.4" });
 		const { mode, sessionManager } = await adopt(lease, {}, "18.0.4");
 		if (resuming) {
+			// The replay asks for the last recap through the session index, which opens this path on its own.
+			sessionManager.setRecapJournalPath(":memory:");
 			sessionManager.appendMessage(userMsg("resume marker question"));
 			sessionManager.appendMessage(assistantMsg("resume marker answer"));
 		}

@@ -17,37 +17,70 @@ import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
-let restore: (() => Promise<void>) | undefined;
+let restore: ((reason?: postmortem.Reason) => void) | undefined;
+let handBackAfterFatal: ((reason: postmortem.Reason) => Promise<void> | undefined) | undefined;
+const pendingOutputDrains = new Set<() => void>();
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
 let activeStdinListeners: TerminalStdinListenerMap | null = null;
 
-/** Record `driver` as the terminal's owner (its `start`). */
+/**
+ * Record `driver` as the terminal's owner (its `start`). `restoreOwner` hands the terminal back
+ * synchronously. `fatalHandBack`, when given, hands it back asynchronously after a fatal error on a
+ * terminal that must answer an exit fence, and returns undefined when it restored nothing.
+ */
 export function claimTerminal(
 	driver: ProcessTerminalDriver,
-	restoreOwner: () => Promise<void>,
+	restoreOwner: (reason?: postmortem.Reason) => void,
 	stdinListeners?: TerminalStdinListenerMap,
+	fatalHandBack?: (reason: postmortem.Reason) => Promise<void> | undefined,
 ): void {
 	active = driver;
 	restore = restoreOwner;
+	handBackAfterFatal = fatalHandBack;
 	activeStdinListeners = stdinListeners ?? null;
 	if (restoreRegistered) return;
 	restoreRegistered = true;
-	// Only the actual exit event cannot await replies. Signals and fatal errors
-	// still have an event loop: hand the terminal back before printing the report.
-	postmortem.register("terminal-restore", reason =>
-		reason === postmortem.Reason.EXIT ? emergencyTerminalRestore() : restore?.(),
-	);
+	postmortem.register("terminal-restore", restoreAtExit);
 }
 
-/** Release ownership if `driver` holds it (its `stop`). */
-export function releaseTerminal(driver: ProcessTerminalDriver): void {
+/**
+ * postmortem's terminal restore. Exits and signals restore synchronously ({@link emergencyTerminalRestore}),
+ * so no cleanup deadline can drop restore bytes still queued for a stalled terminal or let a report overtake
+ * them. A fatal error still has an event loop: a TSP terminal first gets the owner's asynchronous hand-back,
+ * which keeps raw mode until the terminal answers the exit fence and its pending acknowledgements are read;
+ * the synchronous restore then drains whatever is left, also when that hand-back fails.
+ */
+function restoreAtExit(reason: postmortem.Reason): Promise<void> | void {
+	let handingBack: Promise<void> | undefined;
+	if (reason === postmortem.Reason.UNCAUGHT_EXCEPTION || reason === postmortem.Reason.UNHANDLED_REJECTION) {
+		try {
+			handingBack = handBackAfterFatal?.(reason);
+		} catch {
+			// Falls through to the synchronous restore.
+		}
+	}
+	if (!handingBack) return emergencyTerminalRestore(reason);
+	return handingBack.finally(() => emergencyTerminalRestore(reason));
+}
+
+/**
+ * Release ownership if `driver` holds it (its `stop`). Keep `drainOutput` available
+ * to emergency cleanup until the returned disposer is called after the final flush/close.
+ */
+export function releaseTerminal(driver: ProcessTerminalDriver, drainOutput?: () => void): (() => void) | undefined {
 	if (active === driver) {
 		active = null;
 		restore = undefined;
+		handBackAfterFatal = undefined;
 		activeStdinListeners = null;
 	}
+	if (!drainOutput) return undefined;
+	pendingOutputDrains.add(drainOutput);
+	return () => {
+		pendingOutputDrains.delete(drainOutput);
+	};
 }
 
 /** The started driver that owns the terminal in this thread, if any. */
@@ -110,17 +143,24 @@ export function notifyTerminal(message: string | TerminalNotification): void {
 }
 
 /**
- * Hand the terminal back from a crash or hard-exit path without awaiting
- * anything: stdout and stderr go back to the terminal (fatal reports must show), and
- * the running driver restores screen, cursor, input modes and raw mode.
+ * Hand the terminal back from a crash or hard-exit path: stdout and stderr go back
+ * to the terminal (fatal reports must show), and the driver restores modes and
+ * synchronously drains output without a deadline, even when releasing raw mode throws.
  * Registered with postmortem once a driver has started.
  */
-export function emergencyTerminalRestore(): void {
+export function emergencyTerminalRestore(reason?: postmortem.Reason): void {
 	try {
-		active?.restoreNow();
+		restore?.(reason);
 	} catch {
 		// The terminal may already be gone.
 	} finally {
+		for (const drainOutput of pendingOutputDrains) {
+			try {
+				drainOutput();
+			} catch {
+				// One failed drain must not skip another stopped driver's output.
+			}
+		}
 		releaseTerminalOutput();
 	}
 }

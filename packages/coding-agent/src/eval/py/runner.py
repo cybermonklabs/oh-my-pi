@@ -36,6 +36,35 @@ frames (a `view` pretty-prints text the cell already printed).
 
 from __future__ import annotations
 
+# A tool process: the host's launcher sets its OOM adjustment and its nice value
+# before Python's own startup (`site`, `sitecustomize`). Set them here too, best
+# effort, where that launcher could not run. Children inherit them; the host keeps
+# its own. Linux keeps a nice value per thread, and a thread starts with its
+# creator's: set each listed thread, and read the list once more for those started
+# meanwhile, 500 in all.
+try:
+    with open("/proc/self/oom_score_adj", "w") as _oom_score_adj:
+        _oom_score_adj.write("1000")
+except OSError:
+    pass
+_TOOL_NICE = 10  # as `TOOL_NICE` of packages/utils/src/oom-score.ts
+try:
+    import os as _os
+
+    _tasks_set: set[str] = set()
+    for _pass in range(2):
+        for _task in _os.listdir("/proc/self/task"):
+            if _task in _tasks_set or len(_tasks_set) == 500:
+                continue
+            _tasks_set.add(_task)
+            try:
+                if _os.getpriority(_os.PRIO_PROCESS, int(_task)) < _TOOL_NICE:
+                    _os.setpriority(_os.PRIO_PROCESS, int(_task), _TOOL_NICE)
+            except OSError:
+                pass
+except OSError:
+    pass
+
 import ast
 import asyncio
 import base64

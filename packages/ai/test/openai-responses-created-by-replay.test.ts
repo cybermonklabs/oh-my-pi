@@ -18,6 +18,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { endpoint, type ResponsesWireEvent, send, sse, textEvents } from "./fixtures/openai-responses-server";
 import { assistantMessage, captureRequest, responsesModel, toolResult, type WireItem } from "./helpers/tai4";
+import { captureFetch } from "./helpers/tai5";
 
 // The Responses API sets `created_by` on output items (and on each entry of a
 // `shell_call_output` item's `output`) and refuses a request whose input item
@@ -200,18 +201,19 @@ const webSocketRoute = (createdBy: CreatedBy) =>
 	});
 
 const codexClaims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
-const codexWebSocketRoute = (createdBy: CreatedBy) =>
-	loopbackRoute(createdBy, "openai-codex", "ws", (origin, context, options) => {
-		const model = responsesModel<"openai-codex-responses">({
-			id: "gpt-5.3-codex-spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: `${origin}/backend-api/codex`,
-			preferWebsockets: true,
-		});
-		const apiKey = `aaa.${Buffer.from(JSON.stringify(codexClaims), "utf8").toBase64()}.bbb`;
-		return streamOpenAICodexResponses(model, context, { ...options, apiKey }).result();
+const codexApiKey = `aaa.${Buffer.from(JSON.stringify(codexClaims), "utf8").toBase64()}.bbb`;
+const codexModel = (origin: string, preferWebsockets: boolean) =>
+	responsesModel<"openai-codex-responses">({
+		id: "gpt-5.3-codex-spark",
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		baseUrl: `${origin}/backend-api/codex`,
+		preferWebsockets,
 	});
+const codexWebSocketRoute = (createdBy: CreatedBy) =>
+	loopbackRoute(createdBy, "openai-codex", "ws", (origin, context, options) =>
+		streamOpenAICodexResponses(codexModel(origin, true), context, { ...options, apiKey: codexApiKey }).result(),
+	);
 
 /**
  * Turn 1 stores a response whose items carry `created_by`. In a new session,
@@ -261,6 +263,56 @@ describe.each([
 		},
 	);
 });
+
+// Codex over SSE: no chain, so each request replays the whole history.
+
+/** Turn 1 stores a custom tool call; turn 2 replays it behind a compaction's replacement history. */
+async function runCodexSse(createdBy: CreatedBy) {
+	const call = {
+		id: "ctc_t1",
+		type: "custom_tool_call",
+		call_id: "call_t1",
+		name: "apply_patch",
+		input: "*** Begin Patch\n*** End Patch\n",
+		status: "completed",
+	};
+	const fetch = captureFetch((_request, index) =>
+		sse(index === 0 ? outputEvents("resp_1", [withCreatedBy(call, createdBy)]) : textEvents("Done", "resp_2")),
+	);
+	const options = {
+		...chainOptions,
+		apiKey: codexApiKey,
+		fetch,
+		preferWebsockets: false,
+		providerSessionState: new Map<string, ProviderSessionState>(),
+	};
+	const model = codexModel("https://chatgpt.com", false);
+	const messages: Message[] = [
+		replacementHistory("openai-codex", createdBy),
+		{ role: "user", content: "Patch the readme", timestamp: 1 },
+	];
+	const turn = () => streamOpenAICodexResponses(model, { systemPrompt: SYSTEM_PROMPT, messages }, options).result();
+	const first = await turn();
+	messages.push(first, toolResultFor(first, "patched"));
+	expect((await turn()).stopReason).toBe("stop");
+	return { inputs: fetch.requests.map(request => inputOf(request.body)), stored: storedItems(first) };
+}
+
+it.each(CREATED_BY_VALUES)(
+	"created_by on the Codex route over SSE: replays a stored custom_tool_call and a replacement history without created_by (%s)",
+	async (_label, createdBy) => {
+		const { inputs, stored } = await runCodexSse(createdBy);
+		// The stub's created_by reached the stored item, so the probe can see it.
+		expect(createdByPaths(stored)).toHaveLength(1);
+		expect(inputs.map(createdByPaths)).toEqual([[], []]);
+		const replayed = inputs[1]!;
+		expectOne(replayed, "custom_tool_call", "call_id", "call_t1");
+		expectOne(replayed, "custom_tool_call_output", "call_id", "call_t1");
+		expectOne(replayed, "function_call_output", "call_id", "call_earlier");
+		expectOne(replayed, "compaction", "encrypted_content", "enc_earlier");
+		expect(inputs).toEqual((await runCodexSse(undefined)).inputs);
+	},
+);
 
 // Azure: no native history of its own, only replayed payloads.
 

@@ -309,6 +309,7 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment, popover?:
 	// A loading attachment's chip is drawn anew once it lands (a new atom), with its picture.
 	const progress = attachment?.progress;
 	const loading = progress !== undefined && untrack(progress) !== undefined;
+	const blob = !loading && atom.image ? draftImageBlob(atom.image) : undefined;
 	return (
 		<card
 			key={String(atom.id)}
@@ -338,11 +339,17 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment, popover?:
 				/>
 			) : loading ? (
 				<spinner />
+<<<<<<< HEAD
 			) : data.type === "audio" ? (
 				<meter style="wave" value={null} peaks={audioPeaks} />
 			) : atom.image ? (
+||||||| 571236a1085b
+			) : atom.image ? (
+=======
+			) : blob ? (
+>>>>>>> 899836acd5f0
 				<image
-					blob={draftImageBlob(atom.image)}
+					blob={blob}
 					w={size?.w}
 					h={size?.h}
 					alt={atom.label}

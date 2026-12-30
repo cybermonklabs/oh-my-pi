@@ -2,8 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { RunTrace, ShellVisualization } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import {
@@ -12,11 +17,48 @@ import {
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	shellPresentationOptions,
+||||||| 571236a1085b
+import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
+=======
+import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import {
+	attachedShellVisualization,
+	defaultShellVizPreferences,
+	persistedShellTrace,
+>>>>>>> 899836acd5f0
 } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
 import { presentShellTrace } from "../../../src/ui/tools/shell-viz";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
+
+/** Freeze `value` and everything it holds, as a stored entry comes back. */
+function deepFreeze(value: unknown): void {
+	if (typeof value !== "object" || value === null || Object.isFrozen(value)) return;
+	Object.freeze(value);
+	for (const child of Object.values(value)) deepFreeze(child);
+}
+
+/** The first frame the stored path draws for `trace`, with no live run behind it. */
+async function nextFrame(
+	trace: ShellTrace,
+	preferences: ShellVizPreferences,
+): Promise<ShellVizPresentation | undefined> {
+	const { promise, resolve } = Promise.withResolvers<ShellVizPresentation | undefined>();
+	const dispose = createRoot(dispose => {
+		effect(() => {
+			const frame = presentShellTrace(trace, preferences, false, undefined);
+			if (frame) resolve(frame);
+		});
+		return dispose;
+	});
+	try {
+		return await promise;
+	} finally {
+		dispose();
+	}
+}
 
 /**
  * Run `command` and give its final result to a card, as a session does: the persisted trace is what
@@ -172,6 +214,7 @@ describe("a bash call's shell presentation", () => {
 		rebuilt.dispose();
 	});
 
+<<<<<<< HEAD
 	it("advances live output without rebuilding the rows, but replays the requested journal position", async () => {
 		const command = "echo hello";
 		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
@@ -221,6 +264,66 @@ describe("a bash call's shell presentation", () => {
 		} finally {
 			present.mockRestore();
 			version.mockRestore();
+||||||| 571236a1085b
+=======
+	// Failure mode: a stored entry comes back deep-frozen (`session/cold-entries.ts`), and a frame
+	// kept on the trace itself threw "Attempting to define property on object that is not
+	// extensible" in the paint, which ends the terminal a few seconds after the start.
+	it("draws a trace that came back frozen, and draws it again from the cache", async () => {
+		const command = "echo frozen";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		const stored: unknown = JSON.parse(JSON.stringify(persistedShellTrace(run.trace!)));
+		if (!isShellTrace(stored)) throw new Error("Expected a persisted trace");
+		deepFreeze(stored);
+		expect(Object.isFrozen(stored)).toBe(true);
+
+		const preferences = defaultShellVizPreferences();
+		// No live run: the stored path, which is the one a restored session takes.
+		expect(presentShellTrace(stored, preferences, false, undefined)).toBeNull();
+		const frame = await nextFrame(stored, preferences);
+		expect(frame?.timeline.length).toBeGreaterThan(0);
+		// From the cache: a second call that rendered again would be pending (null) once more.
+		expect(presentShellTrace(stored, preferences, false, undefined)).toBe(frame);
+	});
+
+	it("shows a card for a finished bash command whose entry was put away and read back", async () => {
+		const command = "echo put-away";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		const trace = persistedShellTrace(run.trace!);
+		const entry = {
+			type: "message",
+			id: "e1",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			message: {
+				role: "toolResult",
+				toolCallId: "c1",
+				toolName: "bash",
+				isError: false,
+				content: [{ type: "text", text: "put-away\n" }],
+				details: { trace },
+			},
+		} as unknown as SessionEntry;
+
+		using dir = TempDir.createSync("@omp-shell-frame-cold-");
+		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
+		try {
+			expect(convertToColdEntry(entry, () => store)).toBe(true);
+			const message = (entry as { message: { details?: { trace?: unknown } } }).message;
+			const back: unknown = message.details?.trace;
+			if (!isShellTrace(back)) throw new Error("Expected the stored trace to come back");
+			// What the repair is about: the entry it came from refuses every write.
+			expect(Object.isFrozen(back)).toBe(true);
+
+			const call = new ToolCall({ id: "cold", name: "bash", args: { command } });
+			call.setArgsComplete();
+			call.updateResult({ content: [{ type: "text", text: "put-away\n" }], details: { trace: back } }, false);
+			const frame = await nextPresentation(call, shown => shown.timeline.length > 0);
+			expect(frame.output).toBe("put-away\n");
+			call.dispose();
+		} finally {
+			store.close();
+>>>>>>> 899836acd5f0
 		}
 	});
 });

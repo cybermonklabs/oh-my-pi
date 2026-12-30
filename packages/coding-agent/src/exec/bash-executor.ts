@@ -10,6 +10,7 @@ import {
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
+	type PtyRunResult,
 	PtySession,
 	RunTrace,
 	Shell,
@@ -25,6 +26,7 @@ import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/deta
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -50,6 +52,7 @@ import {
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { beginSessionRun, noteSessionProcessesVisible } from "./session-processes";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
@@ -191,6 +194,15 @@ export interface BashPtyOptions {
 	onStdin?: (write: (data: string) => void) => void;
 }
 
+/**
+ * Heads the output when the embedded shell dropped part of it: the command
+ * finished before its timeout, but past the timeout nothing took its output
+ * for 2 s (5 s on Windows), so the shell stopped delivering it
+ * (`ShellRunResult.outputDropped`). The exit code is still the command's.
+ */
+export const OUTPUT_DROPPED_NOTICE =
+	"Output incomplete: the command finished before its timeout, but delivery of its output stalled after the timeout and the rest was dropped";
+
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
 	backgroundJobs?: readonly PublishedShellJob[];
@@ -210,8 +222,9 @@ export interface BashResult extends OutputSummary {
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
 	/**
-	 * The shell stopped delivering output before the command's output ended (the output
-	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 * The shell stopped delivering output before the command's output ended: finite
+	 * reader shutdown discarded a tail, or the output consumer stalled or failed.
+	 * `exitCode` is still the command's own.
 	 */
 	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
@@ -448,8 +461,8 @@ const shellSessionsInUse = new Set<string>();
  */
 const retainedShells = new Map<Shell, string>();
 const RETAIN_REAP_INTERVAL_MS = 5_000;
-// Native cancellation may spend two seconds unwinding the shell before its
-// N-API chunk bridge drains. The JS watchdog must not race that teardown.
+// Native owns explicit deadlines and may keep draining at the consumer's pace
+// afterwards. Only lack of delivered chunks may trip the JS hang backstop.
 const NATIVE_TIMEOUT_FALLBACK_GRACE_MS = 5_000;
 // Upper bound on how long a cancelled run that returned before its native run
 // settled keeps the persistent session busy. Native cancellation normally
@@ -512,7 +525,10 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 		return false;
 	}
 	if (live <= 0) return false;
+	// The shell was in neither map while this ran, so no listing could see what it holds: publishing it
+	// makes those processes visible again, and a listing taken before it is not read as quiet (session-processes.ts).
 	retainedShells.set(shell, sessionKey);
+	noteSessionProcessesVisible();
 	const interval = setInterval(() => {
 		void shell
 			.liveBackgroundJobCount()
@@ -638,7 +654,8 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
 	for (const [key, shell] of shellSessions) {
 		if (!isShellSessionOwnedBy(key, agentSessionKey)) continue;
 		shellSessions.delete(key);
-		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell, key);
+		if (shellSessionsInUse.has(key)) continue;
+		void retainShellWithLiveBackgroundJobs(shell, key);
 	}
 }
 
@@ -837,44 +854,55 @@ async function executeUserShellPty(run: {
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
-	const result = await session.startArgv(
-		{
-			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
-			cwd: run.cwd,
-			env: run.env,
-			timeoutMs: run.timeoutMs,
-			signal: run.signal,
-			cols: run.pty.cols,
-			rows: run.pty.rows,
-		},
-		(err, chunk) => {
-			if (err || !chunk) return;
-			const reply = responder.feed(chunk);
-			if (reply) {
-				try {
-					session.write(reply);
-				} catch {
-					// The command exited between its output and the reply.
+	// A tool process: the spawn gives the shell their nice value right after its exec (`toolNice`), so the user's rc files run
+	// at it too. The command first sets the shell's OOM adjustment, so what the rc files start keeps this process's.
+	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
+	// Count the PTY run through native settlement. startArgv can also throw before returning a promise.
+	const ptyRunEnded = beginSessionRun();
+	let result: PtyRunResult;
+	try {
+		result = await session.startArgv(
+			{
+				application: run.shell,
+				args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
+				cwd: run.cwd,
+				env: run.env,
+				timeoutMs: run.timeoutMs,
+				signal: run.signal,
+				cols: run.pty.cols,
+				rows: run.pty.rows,
+				toolNice: true,
+			},
+			(err, chunk) => {
+				if (err || !chunk) return;
+				const reply = responder.feed(chunk);
+				if (reply) {
+					try {
+						session.write(reply);
+					} catch {
+						// The command exited between its output and the reply.
+					}
 				}
-			}
-			run.pty.onChunk(chunk);
-			// Preserve raw bytes for the terminal display, but extract graphics
-			// before the transcript sink sanitizes or truncates the clean text.
-			const clean = run.graphics.push(chunk);
-			if (clean) run.sink.push(newlines.push(clean));
-		},
-		err => {
-			if (err) return;
-			run.pty.onStdin?.(data => {
-				try {
-					session.write(data);
-				} catch {
-					// The command exited between the keystroke and the write.
-				}
-			});
-		},
-	);
+				run.pty.onChunk(chunk);
+				// Preserve raw bytes for the terminal display, but extract graphics
+				// before the transcript sink sanitizes or truncates the clean text.
+				const clean = run.graphics.push(chunk);
+				if (clean) run.sink.push(newlines.push(clean));
+			},
+			err => {
+				if (err) return;
+				run.pty.onStdin?.(data => {
+					try {
+						session.write(data);
+					} catch {
+						// The command exited between the keystroke and the write.
+					}
+				});
+			},
+		);
+	} finally {
+		ptyRunEnded();
+	}
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -897,7 +925,17 @@ async function executeUserShellPty(run: {
 	};
 }
 
+/**
+ * Runs `command` on a shell. The run is counted ({@link beginSessionRun}) from the moment its
+ * child is spawned until that child settles, not from this call: before the spawn the run can
+ * have left nothing, and after it the command can leave a process its shell holds or one that
+ * carries a session's tag at any moment, with no event here.
+ */
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	return await runBash(command, options);
+}
+
+async function runBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
@@ -1111,6 +1149,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 
 	let timeoutTimer: NodeJS.Timeout | undefined;
+	let lastNativeChunkAt: number | undefined;
 	const timeoutDeferred = Promise.withResolvers<"timeout">();
 	const requestedTimeoutMs = options?.timeout;
 	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
@@ -1122,6 +1161,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			: deadlineTimeoutMs;
 		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
+			if (nativeOwnsTimeout && lastNativeChunkAt !== undefined) {
+				fallbackAt = Math.max(fallbackAt, lastNativeChunkAt + NATIVE_TIMEOUT_FALLBACK_GRACE_MS);
+			}
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
 			// the rest, or a running command is reported timed out (and the backend hung)
@@ -1141,8 +1183,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
-			// Give native cancellation time to flush pipeline output and drain the
-			// N-API bridge before this result-only watchdog gives up on the run.
+			// Keep accepting a progressing drain, even past deadline + grace;
+			// only a native run that stopped delivering output hits this backstop.
 			if (!nativeOwnsTimeout) {
 				abortCurrentExecution();
 			}
@@ -1213,9 +1255,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			(err, chunk) => {
 				if (!err) {
 					enqueueChunk(chunk);
+					if (nativeOwnsTimeout) lastNativeChunkAt = performance.now();
 				}
 			},
 		);
+		// The command's child exists from here: the run counts from its spawn until it settles, which
+		// outlasts this call when a timeout or an abort leaves it running (session-processes.ts).
+		const runEnded = beginSessionRun();
+		void runPromise.then(runEnded, runEnded);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -1249,10 +1296,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 			let notice = "cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
-				// With an explicit timeout the native shell owns enforcement and
-				// this JS timer is only a backstop. If it still wins, the native
-				// run never returned — any output is stuck in the undrained pipe,
-				// so this is not a confirmed empty run (#10308).
+				// With an explicit timeout native owns enforcement. This backstop
+				// wins only after delivery stopped, not merely because the drain
+				// outlasted the deadline. Native never confirmed an empty run (#10308).
 				notice = formatTimeoutNotice(deadlineTimeoutMs);
 				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
@@ -1331,9 +1377,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
-		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
-		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
+		// A complete native capture can repair bridge loss. A past-deadline
+		// drop uses its own notice, not the generic incomplete-output flag.
+		const outputIncomplete = !winner.result.outputDropped && winner.result.outputIncomplete && !minimizedMeta;
+		const outputNotice = winner.result.outputDropped
+			? OUTPUT_DROPPED_NOTICE
+			: outputIncomplete
+				? formatOutputIncompleteNotice(winner.result.exitCode)
+				: undefined;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
@@ -1346,7 +1397,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
+			...(await dump(outputNotice)),
 		};
 	} catch (err) {
 		resetSession = true;

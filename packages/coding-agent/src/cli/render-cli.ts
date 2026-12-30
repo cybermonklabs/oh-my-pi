@@ -25,12 +25,16 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { AppFrame } from "../modes/interactive/frame";
+import { cfgDisplayHistoryReplayMessages, cfgTuiScrollbackRows } from "../modes/settings";
 import { InteractiveMode } from "../modes/interactive-mode";
 import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
 import { resolveSessionFileArg } from "./session-arg";
 import { SessionManager } from "../session/session-manager";
 import { initTheme } from "../ui/theme/service";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { enoent } from "../session/session-storage-errors";
+import { copyTranscript } from "../session/session-transcript-tree";
 
 export interface RenderCommandArgs {
 	/** Session file path or id prefix; default: most recent session for cwd. */
@@ -73,10 +77,26 @@ function formatMs(ms: number): string {
 export async function runRenderCommand(args: RenderCommandArgs): Promise<number> {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
+<<<<<<< HEAD
+||||||| 571236a1085b
+	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
+	// teardown has no leftovers of its own to reap.
+	cfgBashReapBackground.override(settings, false);
+=======
+	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
+	// teardown has no leftovers of its own to reap.
+	cfgBashReapBackground.override(settings, false);
+	// The whole thread is printed from the transcript's blocks: none may leave for scrollback's sake.
+	cfgTuiScrollbackRows.override(settings, 0);
+	// Nor does the live chat's limit on stored history hold here: nobody waits at a prompt for this print.
+	cfgDisplayHistoryReplayMessages.override(settings, 0);
+>>>>>>> 0937feb22ad2
 	initTheme();
 
+	const storage = defaultSessionStorage();
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
-	const sourceSize = (await fs.stat(sourcePath)).size;
+	await storage.load?.({ paths: [sourcePath] });
+	const sourceSize = storage.statSync(sourcePath).size;
 
 	// Copy before opening: SessionManager.open takes the single-writer lock and
 	// session teardown appends a session_exit entry — neither may touch a live
@@ -90,7 +110,11 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	let session: AgentSession | undefined;
 	let mode: InteractiveMode | undefined;
 	try {
-		await fs.copyFile(sourcePath, workingCopy);
+		// The copy goes into the same storage the original came from, because
+		// that is where `SessionManager.open` below reads it; any other storage
+		// copies it chunk by chunk, never holding the transcript whole.
+		if (storage instanceof FileSessionStorage) await fs.copyFile(sourcePath, workingCopy);
+		else if (!(await copyTranscript(storage, sourcePath, workingCopy))) throw enoent(sourcePath);
 		const openStart = performance.now();
 		const sessionManager = await SessionManager.open(workingCopy, undefined, undefined, {
 			suppressBreadcrumb: true,
@@ -181,6 +205,15 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 			await session?.dispose();
 		} catch (err) {
 			logger.debug("omp render teardown failed", { error: String(err) });
+		}
+		// Removing the directory reclaims a file copy; a copy the storage holds
+		// as a row is removed from the storage.
+		if (!(storage instanceof FileSessionStorage)) {
+			try {
+				await storage.unlink(workingCopy);
+			} catch (err) {
+				logger.debug("omp render working copy cleanup failed", { error: String(err) });
+			}
 		}
 		tempDir.removeSync();
 	}

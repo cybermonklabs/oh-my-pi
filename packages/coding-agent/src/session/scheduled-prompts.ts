@@ -52,8 +52,8 @@ export interface SchedulerClock {
 }
 
 export interface PromptSchedulerHost {
-	/** Every entry of the session file, oldest first. */
-	entries(): readonly SessionEntry[];
+	/** The newest snapshot in the session file ({@link readScheduledPrompts} over all its entries). */
+	stored(): ScheduledPromptsEntryData;
 	persist(data: ScheduledPromptsEntryData): void;
 	deliver(prompt: ScheduledPrompt): Promise<ScheduledPromptDelivery>;
 	clock?: SchedulerClock;
@@ -79,18 +79,23 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 	);
 }
 
-/** The newest scheduled-prompt snapshot among `entries`; malformed prompts are dropped. */
+/** The snapshot a {@link SCHEDULED_PROMPTS_CUSTOM_TYPE} entry's `data` holds; malformed prompts are dropped. */
+export function scheduledPromptsOf(data: unknown): ScheduledPromptsEntryData {
+	const stored = data as { nextId?: unknown; prompts?: unknown } | undefined;
+	const prompts = Array.isArray(stored?.prompts) ? stored.prompts.filter(isScheduledPrompt) : [];
+	const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
+	const nextId = Number.isSafeInteger(stored?.nextId) ? Math.max(stored?.nextId as number, highest + 1) : highest + 1;
+	return { nextId, prompts };
+}
+
+const NO_SCHEDULED_PROMPTS: ScheduledPromptsEntryData = { nextId: 1, prompts: [] };
+
+/** The newest scheduled-prompt snapshot among `entries`, or an empty one. */
 export function readScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
-		const data = entry.data as { nextId?: unknown; prompts?: unknown } | undefined;
-		const prompts = Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
-		const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
-		const nextId = Number.isSafeInteger(data?.nextId) ? Math.max(data?.nextId as number, highest + 1) : highest + 1;
-		return { nextId, prompts };
-	}
-	return { nextId: 1, prompts: [] };
+	const newest = entries.findLast(
+		entry => entry.type === "custom" && entry.customType === SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	);
+	return newest?.type === "custom" ? scheduledPromptsOf(newest.data) : NO_SCHEDULED_PROMPTS;
 }
 
 /**
@@ -124,7 +129,7 @@ export class PromptScheduler {
 
 	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
 	reload(): void {
-		const data = readScheduledPrompts(this.#host.entries());
+		const data = this.#host.stored();
 		this.#generation++;
 		this.#retryAt = 0;
 		this.#prompts = [...data.prompts].sort(bySoonest);

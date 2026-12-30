@@ -45,6 +45,10 @@ enum Mode {
 /// Incremental decoder for one stdout/stderr stream.
 pub struct OutputDecoder {
 	mode:              Mode,
+	/// How many of the held bytes, from the first, [`Self::release`] already
+	/// gave out. They stay until the bytes after them show where their
+	/// character ends, and that character is then dropped.
+	released:          usize,
 	#[cfg(windows)]
 	fallback_codepage: u32,
 }
@@ -66,13 +70,14 @@ impl OutputDecoder {
 	/// Decode as UTF-8 only; no ANSI fallback exists off Windows.
 	#[cfg(not(windows))]
 	pub const fn new() -> Self {
-		Self { mode: Mode::Utf8(Incomplete::empty()) }
+		Self { mode: Mode::Utf8(Incomplete::empty()), released: 0 }
 	}
 
 	/// Decode as UTF-8 only, with invalid sequences as U+FFFD.
 	pub const fn utf8() -> Self {
 		Self {
 			mode: Mode::Utf8(Incomplete::empty()),
+			released: 0,
 			#[cfg(windows)]
 			fallback_codepage: CP_UTF8,
 		}
@@ -82,12 +87,19 @@ impl OutputDecoder {
 	/// run on any Windows host, not only a Chinese ACP.
 	#[cfg(windows)]
 	pub const fn with_fallback_codepage(codepage: u32) -> Self {
-		Self { mode: Mode::Utf8(Incomplete::empty()), fallback_codepage: codepage }
+		Self {
+			mode:              Mode::Utf8(Incomplete::empty()),
+			released:          0,
+			fallback_codepage: codepage,
+		}
 	}
 
 	/// Push the next pipe read. Returns text that is safe to emit now;
 	/// incomplete UTF-8 / DBCS sequences stay buffered.
 	pub fn push(&mut self, bytes: &[u8]) -> String {
+		if self.released > 0 {
+			return self.push_released(bytes);
+		}
 		match &mut self.mode {
 			Mode::Utf8(held) => {
 				let held = mem::replace(held, Incomplete::empty());
@@ -103,6 +115,9 @@ impl OutputDecoder {
 
 	/// Flush held bytes at EOF.
 	pub fn finish(&mut self) -> String {
+		if self.released > 0 {
+			return self.finish_released();
+		}
 		match &mut self.mode {
 			Mode::Utf8(held) if held.is_empty() => String::new(),
 			Mode::Utf8(held) => {
@@ -114,6 +129,173 @@ impl OutputDecoder {
 			},
 			#[cfg(windows)]
 			Mode::Acp(held) => decode_acp(self.fallback_codepage, held, true),
+		}
+	}
+
+	/// Give out the held bytes while the stream goes on, as
+	/// [`ByteDecoder::release`] says.
+	///
+	/// In UTF-8 the held bytes are the start of one character. They come out
+	/// as the end of the stream would give them: U+FFFD, or where this
+	/// decoder has an ANSI fallback, the code page's reading of them (a
+	/// CP1252 `é` at the end of a program's output stays `é`; a lone lead
+	/// byte of a double-byte code page is what the code page makes of it). A
+	/// stream already read from the code page holds at most the lead byte of
+	/// a double-byte character, and it comes out as U+FFFD.
+	///
+	/// The released bytes stay held, marked as given out, until the bytes
+	/// after them show where their character ends; that whole character is
+	/// then dropped, and no other byte. It ends:
+	/// - while the stream is read as UTF-8, after the continuation bytes that
+	///   finish it, if they come;
+	/// - otherwise, on a decoder that reads the code page or can fall back to
+	///   it, where the code page ends it: one byte later if the code page reads
+	///   the released bytes as ending in a lead byte and reads that lead with
+	///   the next byte as one character, else right after them;
+	/// - otherwise (UTF-8 with no fallback) after the continuation bytes that
+	///   came before the sequence broke off: with the released bytes they are
+	///   one invalid sequence, the U+FFFD the release gave out.
+	///
+	/// The byte a released lead takes can be ASCII: `@` through `~` after
+	/// some leads of 932, 936 and 950, and a letter after some leads of 949.
+	/// A `D` that a process still holding the pipe writes right after such a
+	/// lead is dropped. The next command's output never is, since it has a
+	/// relay and a pipe of its own. The bytes after the released character
+	/// are decoded as if it had never been written.
+	///
+	/// A second release before that character ends gives nothing: all that
+	/// is held then is that character.
+	pub fn release(&mut self) -> String {
+		// A push settles the released character unless it still waits for
+		// its rest as UTF-8, and then nothing after it is held.
+		if self.released > 0 || self.held().is_empty() {
+			return String::new();
+		}
+		// After a push, at most the start of one character is held:
+		// everything before it was decoded.
+		self.released = self.held().len();
+		#[cfg(windows)]
+		if matches!(self.mode, Mode::Utf8(_)) && has_acp_fallback(self.fallback_codepage) {
+			// What the end of the stream would read, in the code page.
+			return read_acp(self.fallback_codepage, self.held());
+		}
+		REPLACEMENT_CHARACTER.to_owned()
+	}
+
+	/// [`Self::push`] while the released bytes wait for the bytes after them
+	/// to show where their character ends. Once they show it, drops that
+	/// character (the release gave it out already) and decodes the rest.
+	fn push_released(&mut self, bytes: &[u8]) -> String {
+		match &mut self.mode {
+			Mode::Utf8(held) => {
+				let mut held = mem::replace(held, Incomplete::empty());
+				let Some((completed, rest)) = held.try_complete(bytes) else {
+					// Still the start of a UTF-8 character: the next bytes
+					// show whether they finish it.
+					self.mode = Mode::Utf8(held);
+					return String::new();
+				};
+				let released = mem::take(&mut self.released);
+				let (head, end) = match completed {
+					// Completion can include later characters: drop only the first.
+					Ok(text) => (text.as_bytes(), text.chars().next().map_or(0, char::len_utf8)),
+					Err(malformed) => {
+						let next = malformed.get(released).or_else(|| rest.first()).copied();
+						let end = self
+							.code_page_end(&malformed[..released], next)
+							.unwrap_or(malformed.len());
+						(malformed, end)
+					},
+				};
+				self.decode_after(head, rest, end)
+			},
+			// All it holds is the released lead. An empty read waits: the
+			// byte after the lead shows where its character ends.
+			#[cfg(windows)]
+			Mode::Acp(_) if bytes.is_empty() => String::new(),
+			#[cfg(windows)]
+			Mode::Acp(held) => {
+				let held = mem::take(held);
+				self.released = 0;
+				let end = self
+					.code_page_end(&held, bytes.first().copied())
+					.unwrap_or(held.len());
+				self.decode_after(&held, bytes, end)
+			},
+		}
+	}
+
+	/// [`Self::finish`] while the released bytes wait for the bytes after
+	/// them: the end of the stream ends their character.
+	fn finish_released(&mut self) -> String {
+		let released = mem::take(&mut self.released);
+		match &mut self.mode {
+			Mode::Utf8(held) => {
+				let held = mem::replace(held, Incomplete::empty());
+				let held = &held.buffer[..usize::from(held.buffer_len)];
+				// Without the code page, what came after the released bytes
+				// continued them as UTF-8 to the end: with them it is one
+				// unfinished sequence, the U+FFFD the release gave out.
+				let end = self
+					.code_page_end(&held[..released], held.get(released).copied())
+					.unwrap_or(held.len());
+				let mut out = self.decode_after(held, &[], end);
+				out.push_str(&self.finish());
+				out
+			},
+			// All it holds is the released lead.
+			#[cfg(windows)]
+			Mode::Acp(held) => {
+				held.clear();
+				String::new()
+			},
+		}
+	}
+
+	/// Decodes `head` and then `rest`, the held bytes and the read after
+	/// them, past their first `end` bytes, the released character, as if
+	/// that character had never been written.
+	fn decode_after(&mut self, head: &[u8], rest: &[u8], end: usize) -> String {
+		let (head, rest) = match head.get(end..) {
+			Some(head) => (head, rest),
+			None => (&[][..], &rest[end - head.len()..]),
+		};
+		let mut out = self.push(head);
+		out.push_str(&self.push(rest));
+		out
+	}
+
+	/// Where the code page ends the character that `released`, the released
+	/// bytes, start: one byte after them if it reads them as ending in a lead
+	/// byte and reads that lead with `next`, the byte after them, as one
+	/// character, else right after them. `None` on a decoder that neither
+	/// reads the code page nor can fall back to it.
+	#[cfg(windows)]
+	fn code_page_end(&self, released: &[u8], next: Option<u8>) -> Option<usize> {
+		let codepage = self.fallback_codepage;
+		if !has_acp_fallback(codepage) {
+			return None;
+		}
+		let lead_at = complete_acp_len(codepage, released, false);
+		let trail_follows = lead_at < released.len()
+			&& next.is_some_and(|byte| one_character(codepage, [released[lead_at], byte]));
+		Some(released.len() + usize::from(trail_follows))
+	}
+
+	/// No ANSI fallback exists off Windows: UTF-8 alone ends the released
+	/// character.
+	#[cfg(not(windows))]
+	#[expect(clippy::unused_self, reason = "the Windows fallback reads the code page")]
+	const fn code_page_end(&self, _: &[u8], _: Option<u8>) -> Option<usize> {
+		None
+	}
+
+	/// The start of a character the last read cut off.
+	fn held(&self) -> &[u8] {
+		match &self.mode {
+			Mode::Utf8(held) => &held.buffer[..usize::from(held.buffer_len)],
+			#[cfg(windows)]
+			Mode::Acp(held) => held,
 		}
 	}
 
@@ -188,10 +370,16 @@ impl OutputDecoder {
 #[cfg(windows)]
 fn decode_acp(codepage: u32, held: &mut Vec<u8>, eof: bool) -> String {
 	let len = complete_acp_len(codepage, held, eof);
-	let text = decode_codepage(codepage, &held[..len], 0)
-		.unwrap_or_else(|| String::from_utf8_lossy(&held[..len]).into_owned());
+	let text = read_acp(codepage, &held[..len]);
 	held.drain(..len);
 	text
+}
+
+/// `bytes` read from `codepage`, as if they were all there is.
+#[cfg(windows)]
+fn read_acp(codepage: u32, bytes: &[u8]) -> String {
+	decode_codepage(codepage, bytes, 0)
+		.unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// The hook that decodes each external program's output with the host ANSI
@@ -227,15 +415,16 @@ impl ByteDecoder for OutputDecoder {
 	}
 
 	fn holds_bytes(&self) -> bool {
-		match &self.mode {
-			Mode::Utf8(held) => !held.is_empty(),
-			#[cfg(windows)]
-			Mode::Acp(held) => !held.is_empty(),
-		}
+		// The released bytes were given out already.
+		self.held().len() > self.released
 	}
 
 	fn finish(&mut self) -> String {
 		Self::finish(self)
+	}
+
+	fn release(&mut self) -> String {
+		Self::release(self)
 	}
 }
 
@@ -571,6 +760,14 @@ fn is_dbcs_lead(codepage: u32, byte: u8) -> bool {
 	unsafe { windows_sys::Win32::Globalization::IsDBCSLeadByteEx(codepage, byte) != 0 }
 }
 
+/// Whether `codepage` reads `pair`, a lead byte and the byte after it, as
+/// one character, by the system's own table.
+#[cfg(windows)]
+fn one_character(codepage: u32, pair: [u8; 2]) -> bool {
+	decode_codepage(codepage, &pair, windows_sys::Win32::Globalization::MB_ERR_INVALID_CHARS)
+		.is_some_and(|text| text.chars().count() == 1)
+}
+
 /// Bytes at the start of `bytes` that form complete ACP characters.
 ///
 /// A trail byte in GBK/Shift-JIS can itself be a lead-byte value, so holding
@@ -655,11 +852,118 @@ mod tests {
 		assert_eq!(decoder.finish(), "");
 	}
 
+	/// UTF-8 only: where the host has an ANSI fallback, the end of the stream
+	/// reads these bytes from the code page instead
+	/// (`incomplete_utf8_at_eof_falls_back_to_acp`).
 	#[test]
 	fn incomplete_utf8_at_eof_becomes_replacement() {
-		let mut decoder = OutputDecoder::new();
+		let mut decoder = OutputDecoder::utf8();
 		assert_eq!(decoder.push(&[0xe4]), "");
 		assert_eq!(decoder.finish(), "\u{FFFD}");
+	}
+
+	/// A release while the stream goes on gives an unfinished character out
+	/// as one U+FFFD; the bytes that would have finished it (here A5, the end
+	/// of 日) are part of it and are dropped, so the rest decodes as before.
+	#[test]
+	fn release_gives_an_unfinished_character_as_one_replacement() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"done\n\xe6\x97"), "done\n");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[0xa5]), "");
+		assert_eq!(decoder.push("本\n".as_bytes()), "本\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// The newline after a released UTF-8 character still reaches the consumer,
+	/// even when xutf returns both characters in the completed text.
+	#[test]
+	fn release_preserves_a_newline_after_a_completed_character() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"ab\xc3"), "ab");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"\xa9\n"), "\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// A complete multibyte character can share xutf's four-byte buffer with
+	/// the released character; it and the input beyond that buffer must survive.
+	#[test]
+	fn release_preserves_multibyte_text_in_the_completion_buffer() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"\xc3"), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"\xa9\xc2\xa2\n"), "¢\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// Text after the released character survives when xutf stops its completed
+	/// text before a malformed sequence or a new character cut off by the read.
+	#[test]
+	fn release_preserves_text_before_a_malformed_or_incomplete_tail() {
+		let cases: [(&[u8], &str); 2] = [(b"\xa9x\xff\xe4", "x\u{FFFD}"), (b"\xa9x\xe4", "x")];
+		for (rest, expected) in cases {
+			let mut decoder = OutputDecoder::utf8();
+			assert_eq!(decoder.push(b"\xc3"), "");
+			assert_eq!(decoder.release(), "\u{FFFD}");
+			assert_eq!(decoder.push(rest), expected, "{rest:02x?}");
+			assert_eq!(decoder.push(b"\xb8\xad\n"), "中\n");
+			assert_eq!(decoder.finish(), "");
+		}
+	}
+
+	/// Only continuation bytes are dropped after a release, at most as many as
+	/// the released character lacked, across reads; any other byte ends the
+	/// drop, and a character it starts is decoded whole.
+	#[test]
+	fn release_drops_only_the_rest_of_its_character() {
+		let mut decoder = OutputDecoder::utf8();
+		// F0 9F of a four-byte character: two continuation bytes are its rest.
+		assert_eq!(decoder.push(&[0xf0, 0x9f]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[0x98]), "");
+		assert_eq!(decoder.push(&[0x80, b'x', 0x80]), "x\u{FFFD}");
+		// E4 released; `!` ends the drop and E4 B8 AD that follows is 中.
+		assert_eq!(decoder.push(&[0xe4]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[b'!', 0xe4]), "!");
+		assert_eq!(decoder.push(&[0xb8, 0xad]), "中");
+		// E0 takes A0-BF next: 80 is no part of it, and is a U+FFFD of its
+		// own, as it is when nothing was released.
+		assert_eq!(decoder.push(&[0xe0]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[0x80, b'y']), "\u{FFFD}y");
+		// The end of the stream ends a character still waiting for its rest.
+		assert_eq!(decoder.push(&[0xf0]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[0x9f]), "");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// With nothing held a release gives nothing and drops nothing.
+	#[test]
+	fn release_with_nothing_held_changes_nothing() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"abc"), "abc");
+		assert_eq!(decoder.release(), "");
+		assert_eq!(decoder.push(&[0x80]), "\u{FFFD}");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// A second release while the first one's character still waits for its
+	/// rest gives nothing: all that is held is that character, given out
+	/// already. Its rest (here AD, the end of 中) is dropped when it comes,
+	/// and `本` after it is read as UTF-8.
+	#[test]
+	fn a_second_release_gives_nothing_more() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(&[0xe4]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(&[0xb8]), "");
+		assert_eq!(decoder.release(), "");
+		assert_eq!(decoder.push(&[0xad]), "");
+		assert_eq!(decoder.push("本\n".as_bytes()), "本\n");
+		assert_eq!(decoder.finish(), "");
 	}
 
 	#[cfg(windows)]
@@ -726,6 +1030,217 @@ mod tests {
 		let mut decoder = OutputDecoder::with_fallback_codepage(1252);
 		assert_eq!(decoder.push(&[0xe9]), "");
 		assert_eq!(decoder.finish(), "é");
+	}
+
+	/// Where the host has an ANSI fallback, a release reads a code-page letter
+	/// at the end of a program's output as the end of the stream would:
+	/// CP1252 `caf E9` is `café`, not `caf` and U+FFFD. The decoder stays in
+	/// UTF-8 for what follows.
+	#[cfg(windows)]
+	#[test]
+	fn release_reads_a_held_letter_from_the_code_page() {
+		let mut decoder = OutputDecoder::with_fallback_codepage(1252);
+		assert_eq!(decoder.push(b"caf\xe9"), "caf");
+		assert_eq!(decoder.release(), "é");
+		assert_eq!(decoder.push("日本語\n".as_bytes()), "日本語\n");
+		assert_eq!(decoder.finish(), "");
+		// GBK 鏃 (E6 97) is also the start of a three-byte UTF-8 character.
+		let mut decoder = OutputDecoder::with_fallback_codepage(936);
+		assert_eq!(decoder.push(b"ok \xe6\x97"), "ok ");
+		assert_eq!(decoder.release(), "鏃");
+		assert_eq!(decoder.push("日本語\n".as_bytes()), "日本語\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// A release is not the end of the stream: where the host has an ANSI
+	/// fallback, the held start of a UTF-8 character (E6 97 of 日) is read from
+	/// the code page, the rest of that character (A5) is dropped, and the
+	/// decoder stays in UTF-8, so `本語` and `日本語` after it are not read from
+	/// the code page.
+	#[cfg(windows)]
+	#[test]
+	fn release_keeps_utf8_where_the_host_has_an_ansi_fallback() {
+		for (codepage, start) in [(1252, "æ—"), (936, "鏃")] {
+			let mut decoder = OutputDecoder::with_fallback_codepage(codepage);
+			assert_eq!(decoder.push(b"done\n\xe6\x97"), "done\n", "code page {codepage}");
+			assert_eq!(decoder.release(), start, "code page {codepage}");
+			let mut rest = vec![0xa5];
+			rest.extend_from_slice("本語\n".as_bytes());
+			assert_eq!(decoder.push(&rest), "本語\n", "code page {codepage}");
+			assert_eq!(decoder.push("日本語".as_bytes()), "日本語", "code page {codepage}");
+			assert_eq!(decoder.finish(), "", "code page {codepage}");
+		}
+	}
+
+	/// In a stream already read from the code page, a release gives the held
+	/// lead byte of a double-byte character (CE of 文) as U+FFFD and drops its
+	/// trail (C4) when it comes next, so the characters after it keep their
+	/// alignment: C4 is itself a GBK lead, and paired with what follows it
+	/// would misread `中文`.
+	#[cfg(windows)]
+	#[test]
+	fn release_in_an_acp_stream_drops_the_rest_of_its_character() {
+		let mut decoder = OutputDecoder::with_fallback_codepage(936);
+		// GBK 中, then the lead byte of 文.
+		assert_eq!(decoder.push(&[0xd6, 0xd0, 0xce]), "中");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert!(!crate::sys::ByteDecoder::holds_bytes(&decoder), "the released lead is out");
+		assert_eq!(decoder.push(&[0xc4, 0xd6, 0xd0, 0xce, 0xc4, b'\r', b'\n']), "中文\r\n");
+		// The drop is one byte, and only one the released lead takes: an
+		// ASCII control after a released lead is kept.
+		assert_eq!(decoder.push(&[0xce]), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"\r\nok"), "\r\nok");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// On a code-page host, a double-byte lead held while the stream is still
+	/// read as UTF-8 (GBK D6, the start of 中, is also a UTF-8 lead) comes out
+	/// at the release as the end of the stream reads it, and the byte after
+	/// it, its trail, is dropped with it. Kept, the trail would start a
+	/// character of its own and misread the text after it: GBK
+	/// `D0 | D6 D0 CE C4 0D 0A` read from D0 is `兄形`, then `C4 0D` and the
+	/// `\r` lost. One split character per double-byte code page a Windows
+	/// host can have; each lead is also a UTF-8 lead.
+	#[cfg(windows)]
+	#[test]
+	fn release_of_a_lead_held_while_reading_utf8_drops_its_trail() {
+		// (code page, the character split, the text after it)
+		let cases: [(u32, &str, &str); 5] = [
+			(936, "中", "中文\r\n"),
+			(936, "你", "好世界\r\n"),
+			(932, "珥", "日本語\r\n"),
+			(949, "한", "글\r\n"),
+			(950, "劦", "中文\r\n"),
+		];
+		for (codepage, split, text) in cases {
+			let character = encode(codepage, split);
+			assert_eq!(character.len(), 2, "code page {codepage}: {split} is one lead and one trail");
+			let mut decoder = OutputDecoder::with_fallback_codepage(codepage);
+			let mut head = b"ok ".to_vec();
+			head.push(character[0]);
+			assert_eq!(decoder.push(&head), "ok ", "code page {codepage}");
+			assert!(
+				matches!(decoder.mode, Mode::Utf8(_)),
+				"code page {codepage}: still reading UTF-8"
+			);
+			// The end of the stream's reading of the lone lead.
+			let mut ended = OutputDecoder::with_fallback_codepage(codepage);
+			assert_eq!(ended.push(&character[..1]), "", "code page {codepage}");
+			assert_eq!(decoder.release(), ended.finish(), "code page {codepage}");
+			let mut rest = character[1..].to_vec();
+			rest.extend_from_slice(&encode(codepage, text));
+			assert_eq!(decoder.push(&rest), text, "code page {codepage}");
+			assert_eq!(decoder.finish(), "", "code page {codepage}");
+		}
+	}
+
+	/// After a release on a code-page host only the bytes that end the
+	/// released character go. CP1252 E9 is the whole of `é`, so A9 (`©`)
+	/// after it stays, though it could also have continued E9 as UTF-8: the
+	/// decoder holds it until the next byte shows it does not.
+	#[cfg(windows)]
+	#[test]
+	fn release_keeps_a_byte_that_does_not_end_its_character() {
+		let mut decoder = OutputDecoder::with_fallback_codepage(1252);
+		assert_eq!(decoder.push(b"caf\xe9"), "caf");
+		assert_eq!(decoder.release(), "é");
+		assert_eq!(decoder.push(&[0xa9]), "");
+		assert_eq!(decoder.push(b" 2024\n"), "© 2024\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// Bytes after a release that finish the released bytes as a UTF-8
+	/// character are its rest and go, read by read, even where the code page
+	/// would pair them otherwise (E4 B8 is a GBK character); `本` after them
+	/// is read as UTF-8.
+	#[cfg(windows)]
+	#[test]
+	fn release_takes_the_bytes_that_finish_it_as_utf8() {
+		// E4 of 中 under 936; E6 of 日 under 1252.
+		for (codepage, character) in [(936, "中"), (1252, "日")] {
+			let bytes = character.as_bytes();
+			let mut decoder = OutputDecoder::with_fallback_codepage(codepage);
+			assert_eq!(decoder.push(&bytes[..1]), "", "code page {codepage}");
+			assert!(!decoder.release().is_empty(), "code page {codepage}");
+			assert_eq!(decoder.push(&bytes[1..2]), "", "code page {codepage}");
+			let mut rest = bytes[2..].to_vec();
+			rest.extend_from_slice("本\n".as_bytes());
+			assert_eq!(decoder.push(&rest), "本\n", "code page {codepage}");
+			assert_eq!(decoder.finish(), "", "code page {codepage}");
+		}
+	}
+
+	/// After a released lead byte, the next byte is dropped only when the
+	/// code page reads the two as one character, not whenever some lead of
+	/// the page takes that byte. 949 reads no character from C7 and `[` or
+	/// `D` (C7 begins 한, C7 D1), so they are kept after a released C7,
+	/// whether the stream was still read as UTF-8 (C7 is also a UTF-8 lead)
+	/// or already from the code page. In 936 a held A3 (the lead of `，`, no
+	/// UTF-8 lead) means the stream is read from the code page: the release
+	/// gives U+FFFD, and `D` after it is dropped exactly when the system's
+	/// table reads A3 44 as one character (a user-defined character of GBK,
+	/// which tables that map that area to private use read).
+	#[cfg(windows)]
+	#[test]
+	fn release_drops_a_byte_only_where_the_released_lead_takes_it() {
+		use windows_sys::Win32::Globalization::MB_ERR_INVALID_CHARS;
+		let one_character = |codepage, pair: [u8; 2]| {
+			decode_codepage(codepage, &pair, MB_ERR_INVALID_CHARS)
+				.is_some_and(|text| text.chars().count() == 1)
+		};
+		assert!(!one_character(949, [0xc7, b'D']), "949 reads C7 44 as one character");
+		assert!(!one_character(949, [0xc7, b'[']), "949 reads C7 5B as one character");
+		assert!(one_character(949, [0xc7, 0xd1]), "949 does not read C7 D1 as 한");
+		for text in ["Data\n", "[INFO]\n"] {
+			// C7 held while reading UTF-8.
+			let mut decoder = OutputDecoder::with_fallback_codepage(949);
+			assert_eq!(decoder.push(b"ok \xc7"), "ok ");
+			let mut ended = OutputDecoder::with_fallback_codepage(949);
+			assert_eq!(ended.push(&[0xc7]), "");
+			assert_eq!(decoder.release(), ended.finish());
+			assert_eq!(decoder.push(text.as_bytes()), text, "949, reading UTF-8");
+			// 글 (B1 DB) read from the code page, then C7 held.
+			let mut decoder = OutputDecoder::with_fallback_codepage(949);
+			assert_eq!(decoder.push(&[0xb1, 0xdb, 0xc7]), "글");
+			assert_eq!(decoder.release(), "\u{FFFD}");
+			assert_eq!(decoder.push(text.as_bytes()), text, "949, reading the code page");
+			assert_eq!(decoder.finish(), "");
+		}
+		let pair = decode_codepage(936, &[0xa3, b'D'], MB_ERR_INVALID_CHARS);
+		eprintln!("TABLE 936 reads A3 44 as {pair:?}");
+		let pairs = one_character(936, [0xa3, b'D']);
+		let mut decoder = OutputDecoder::with_fallback_codepage(936);
+		assert_eq!(decoder.push(b"ok \xa3"), "ok ");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"Data\n"), if pairs { "ata\n" } else { "Data\n" }, "936");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// The ASCII bytes that a lead byte can take as its trail, by the
+	/// system's own tables, are the ones `OutputDecoder::release` names: `@`
+	/// through `~` in 932, 936 and 950, and the letters in 949.
+	#[cfg(windows)]
+	#[test]
+	fn ascii_a_lead_byte_can_take_as_its_trail() {
+		use windows_sys::Win32::Globalization::MB_ERR_INVALID_CHARS;
+		for codepage in [932, 936, 949, 950] {
+			let named = |byte: u8| match codepage {
+				949 => byte.is_ascii_alphabetic(),
+				_ => matches!(byte, b'@'..=b'~'),
+			};
+			let leads: Vec<u8> = (0x80..=u8::MAX)
+				.filter(|&byte| is_dbcs_lead(codepage, byte))
+				.collect();
+			assert!(!leads.is_empty(), "code page {codepage} has no lead bytes");
+			for byte in 0..0x80 {
+				let taken = leads.iter().any(|&lead| {
+					decode_codepage(codepage, &[lead, byte], MB_ERR_INVALID_CHARS)
+						.is_some_and(|text| text.chars().count() == 1)
+				});
+				assert_eq!(taken, named(byte), "code page {codepage}, byte {byte:#04x}");
+			}
+		}
 	}
 
 	#[cfg(windows)]

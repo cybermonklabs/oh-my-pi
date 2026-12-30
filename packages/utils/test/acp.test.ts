@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 import {
 	type Agent,
 	AgentSideConnection,
@@ -112,6 +113,20 @@ describe("ACP JSON-RPC transport", () => {
 		reader.releaseLock();
 	});
 
+	it("writes a message nested past JSON.stringify's reach", async () => {
+		const output = new TransformStream<Uint8Array, Uint8Array>();
+		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
+		const writer = stream.writable.getWriter();
+		const written = new Response(output.readable).text();
+
+		await writer.write({ jsonrpc: "2.0", method: "session/update", params: { rawInput: nestedChain() } });
+		await writer.close();
+
+		expect(await written).toBe(
+			`{"jsonrpc":"2.0","method":"session/update","params":{"rawInput":${nestedChainJson()}}}\n`,
+		);
+	});
+
 	it("writes a notification with U+0085/U+2028/U+2029 as one splitlines-safe record", async () => {
 		const output = new TransformStream<Uint8Array, Uint8Array>();
 		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
@@ -132,6 +147,115 @@ describe("ACP JSON-RPC transport", () => {
 		writer.releaseLock();
 		reader.releaseLock();
 	});
+
+	describe("with a longest line", () => {
+		const maxBytes = 1_000;
+		const long = "x".repeat(2_000);
+
+		/** A connection that may write lines of at most `maxBytes`, and the lines it wrote. */
+		function limited(
+			answer: (method: string) => unknown = () => ({}),
+			shorten?: (message: AnyMessage) => AnyMessage[],
+		) {
+			const output = new TransformStream<Uint8Array, Uint8Array>();
+			const input = new TransformStream<Uint8Array, Uint8Array>();
+			const connection = new RpcConnection(
+				ndJsonStream(output.writable, input.readable, { maxBytes, shorten }),
+				async method => answer(method),
+			);
+			const written = new Response(output.readable).text();
+			const peer = input.writable.getWriter();
+			return {
+				connection,
+				ask: (message: AnyMessage) => peer.write(new TextEncoder().encode(`${JSON.stringify(message)}\n`)),
+				/** Ends the input, and waits until every request has its answer. */
+				async hangUp() {
+					await peer.close();
+					await connection.closed;
+				},
+				async lines(): Promise<AnyMessage[]> {
+					await connection.notify("last");
+					await output.writable.close();
+					const text = (await written).split("\n").filter(Boolean);
+					for (const line of text) expect(Buffer.byteLength(line) + 1).toBeLessThanOrEqual(maxBytes);
+					return text.map(line => JSON.parse(line)).slice(0, -1);
+				},
+			};
+		}
+
+		it("counts the newline and the escapes, and leaves a line of exactly that length as it is", async () => {
+			const shortened: AnyMessage[] = [];
+			const { connection, lines } = limited(undefined, message => {
+				shortened.push(message);
+				return [];
+			});
+			const empty = JSON.stringify({ jsonrpc: "2.0", method: "a", params: { text: "" } }).length + 1;
+			// U+2028 goes out as six bytes, not as its three.
+			const text = `\u2028${"x".repeat(maxBytes - empty - 6)}`;
+			await connection.notify("a", { text });
+			await connection.notify("a", { text: `${text}x` });
+
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "a", params: { text } }]);
+			expect(shortened).toEqual([{ jsonrpc: "2.0", method: "a", params: { text: `${text}x` } }]);
+		});
+
+		it("sends what a long message is shortened to, with nothing in between", async () => {
+			const { connection, lines } = limited(undefined, message => [
+				{ ...message, params: { part: 1 } } as AnyMessage,
+				{ ...message, params: { part: 2 } } as AnyMessage,
+			]);
+			await Promise.all([connection.notify("a", { long }), connection.notify("b")]);
+
+			expect(await lines()).toEqual([
+				{ jsonrpc: "2.0", method: "a", params: { part: 1 } },
+				{ jsonrpc: "2.0", method: "a", params: { part: 2 } },
+				{ jsonrpc: "2.0", method: "b" },
+			]);
+		});
+
+		it("fails a request that is still too long, and goes on", async () => {
+			const { connection, hangUp, lines } = limited();
+			const failure = connection.request("fs/write", { long }).catch((error: unknown) => error);
+			await connection.notify("next");
+			// Ends a request that is still waiting, so this fails and does not hang when nothing refuses it.
+			await hangUp();
+
+			expect(await failure).toMatchObject({
+				code: -32603,
+				message: expect.stringContaining("longer than the 1000 bytes a line may have"),
+				data: { bytes: expect.any(Number), maxBytes },
+			});
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "next" }]);
+		});
+
+		it("answers a request with an error when the answer is too long", async () => {
+			const { ask, hangUp, lines } = limited(method => (method === "small" ? { ok: true } : { long }));
+			await ask({ jsonrpc: "2.0", id: 7, method: "large" });
+			await ask({ jsonrpc: "2.0", id: 8, method: "small" });
+			await hangUp();
+
+			expect(await lines()).toEqual([
+				{
+					jsonrpc: "2.0",
+					id: 7,
+					error: {
+						code: -32603,
+						message: expect.stringContaining("longer than the 1000 bytes a line may have"),
+						data: { bytes: expect.any(Number), maxBytes },
+					},
+				},
+				{ jsonrpc: "2.0", id: 8, result: { ok: true } },
+			]);
+		});
+
+		it("leaves out a notification that is still too long, and goes on", async () => {
+			const { connection, lines } = limited();
+			await connection.notify("a", { long });
+			await connection.notify("b");
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "b" }]);
+		});
+	});
+
 	it("drains accepted inbound requests before resolving closed on clean EOF", async () => {
 		const { stream, reader, writer } = rpcPair();
 		const sessionStarted = Promise.withResolvers<void>();
@@ -252,6 +376,55 @@ describe("ACP JSON-RPC transport", () => {
 
 		await expect(promise).rejects.toBeInstanceOf(RequestError);
 		await expect(promise).rejects.toMatchObject({ code: -32800 });
+	});
+	it("unstable_createElicitationWithCancel ends the client's form handler via its abort signal", async () => {
+		// The reserve-deadline path cancels an open form elicitation. `cancel()`
+		// must reach the client handler through its abort signal (so the dialog
+		// tears down) and reject the elicit as request-cancelled, its late
+		// response for the dropped id ignored.
+		const pair = transportPair();
+		const handlerStarted = Promise.withResolvers<void>();
+		const handlerEnded = Promise.withResolvers<void>();
+		let handlerSignal: AbortSignal | undefined;
+		const client: Client = {
+			requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+			sessionUpdate: async () => {},
+			unstable_createElicitation(_params, options) {
+				handlerSignal = options?.signal;
+				handlerStarted.resolve();
+				const gate = Promise.withResolvers<void>();
+				if (options?.signal?.aborted) gate.resolve();
+				else options?.signal?.addEventListener("abort", () => gate.resolve(), { once: true });
+				return gate.promise.then(() => {
+					handlerEnded.resolve();
+					return { action: "cancel" as const };
+				});
+			},
+		};
+		new ClientSideConnection(() => client, pair.left);
+		const agentConnection = new AgentSideConnection(
+			() => agent(async () => ({ stopReason: "end_turn" })),
+			pair.right,
+		);
+
+		const { promise, cancel } = agentConnection.unstable_createElicitationWithCancel({
+			mode: "form",
+			sessionId: "session-1",
+			message: "Trust?",
+			requestedSchema: { type: "object", properties: {} },
+		});
+		await handlerStarted.promise;
+		expect(handlerSignal).toBeDefined();
+
+		cancel();
+		await handlerEnded.promise;
+
+		const error = await promise.then(
+			() => undefined,
+			(rejection: unknown) => rejection,
+		);
+		expect(error).toBeInstanceOf(RequestError);
+		expect((error as RequestError).code).toBe(-32800);
 	});
 
 	it("answers a peer $/cancel_request with -32800 on the wire when the dispatcher honors cancellation", async () => {

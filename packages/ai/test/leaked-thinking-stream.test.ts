@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AnthropicServerToolContent,
@@ -514,6 +514,74 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(result.content).toEqual(content.map(timed));
 	});
 
+	it("preserves a server-side fallback marker and redacted thinking at their source positions", async () => {
+		// A `server-side-fallback` handoff mid-stream: the primary's partial
+		// thinking, the `fallback` boundary block, then the fallback model's own
+		// thinking, text, and tool call. Neither the marker nor a redacted block
+		// emits a stream event, so the projector only sees them in the terminal
+		// message. Dropping either changes the persisted turn: Anthropic then
+		// rejects its replay with "thinking blocks in the latest assistant
+		// message cannot be modified".
+		const primaryThinking: ThinkingContent = {
+			type: "thinking",
+			thinking: "start",
+			thinkingSignature: "sig-primary",
+		};
+		const marker: Block = {
+			type: "fallback",
+			from: { model: "claude-fable-5" },
+			to: { model: "claude-opus-5" },
+		};
+		const redacted: Block = { type: "redactedThinking", data: "opaque" };
+		const fallbackThinking: ThinkingContent = {
+			type: "thinking",
+			thinking: "continue",
+			thinkingSignature: "sig-fallback",
+		};
+		const text: TextContent = { type: "text", text: "Reading the file." };
+		const call: ToolCall = { type: "toolCall", id: "toolu_cat", name: "bash", arguments: { command: "cat a.txt" } };
+		const content: Block[] = [primaryThinking, marker, redacted, fallbackThinking, text, call];
+
+		const { result } = await run(s => {
+			s.inner.push({
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: "start",
+				partial: msg({ content: [primaryThinking] }),
+			});
+			s.inner.push({
+				type: "thinking_end",
+				contentIndex: 0,
+				content: "start",
+				partial: msg({ content: [primaryThinking] }),
+			});
+			s.inner.push({
+				type: "thinking_delta",
+				contentIndex: 3,
+				delta: "continue",
+				partial: msg({ content: content.slice(0, 4) }),
+			});
+			s.inner.push({
+				type: "thinking_end",
+				contentIndex: 3,
+				content: "continue",
+				partial: msg({ content: content.slice(0, 4) }),
+			});
+			s.inner.push({
+				type: "text_delta",
+				contentIndex: 4,
+				delta: text.text,
+				partial: msg({ content: content.slice(0, 5) }),
+			});
+			const terminal = msg({ content, stopReason: "toolUse" });
+			s.inner.push({ type: "toolcall_start", contentIndex: 5, partial: terminal });
+			s.inner.push({ type: "toolcall_end", contentIndex: 5, toolCall: call, partial: terminal });
+			s.done(terminal);
+		});
+
+		expect(result.content).toEqual(content.map(timed));
+	});
+
 	const signedReasoning = JSON.stringify({ id: "rs_1", type: "reasoning", encrypted_content: "abc" });
 	it.each<[string, Block[], Block[]]>([
 		[
@@ -596,6 +664,100 @@ describe("wrapLeakedThinkingStream", () => {
 			expect(events.find(event => event.type === "thinking_end")).toMatchObject({ content: text });
 		},
 	);
+
+	it("preserves native thinking durations through deltas and signed replay", async () => {
+		let now = 1_000;
+		const clock = spyOn(performance, "now").mockImplementation(() => (now += 10));
+		try {
+			const { events, result } = await run(s =>
+				s
+					.emit("thinking_delta", 0, "streamed ", { duration: 17 })
+					.emit("thinking_end", 0, "tail", { thinkingSignature: "delta-sig", summary: false })
+					.emit("thinking_end", 1, "replayed", {
+						thinkingSignature: "replay-sig",
+						summary: true,
+						duration: 29,
+					})
+					.done(),
+			);
+			expect(result.content).toEqual([
+				{
+					type: "thinking",
+					thinking: "streamed tail",
+					thinkingSignature: "delta-sig",
+					summary: false,
+					duration: 17,
+				},
+				{
+					type: "thinking",
+					thinking: "replayed",
+					thinkingSignature: "replay-sig",
+					summary: true,
+					duration: 29,
+				},
+			]);
+			expect(events.flatMap(event => (event.type === "thinking_delta" ? [event.delta] : []))).toEqual([
+				"streamed ",
+				"tail",
+				"replayed",
+			]);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("replaces measured thinking time with a late zero duration but keeps it when the source has none", async () => {
+		let now = 1_000;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			const s = new Script();
+			const out = wrapLeakedThinkingStream(s.inner);
+			const endedDurations: (number | undefined)[] = [];
+			s.emit("thinking_delta", 0, "late");
+			for await (const event of out) {
+				if (event.type === "thinking_delta") {
+					now += 17;
+					s.emit("thinking_end", event.contentIndex);
+				} else if (event.type === "thinking_end") {
+					const block = event.partial.content[event.contentIndex] as ThinkingContent;
+					endedDurations.push(block.duration);
+					if (event.contentIndex === 0) {
+						now = 2_000;
+						s.emit("thinking_delta", 1, "untimed");
+					} else {
+						const terminal = s.snapshot();
+						(terminal.content[0] as ThinkingContent).duration = 0;
+						s.done(terminal);
+					}
+				}
+			}
+			const result = await out.result();
+			expect(endedDurations).toEqual([17, 17]);
+			expect(result.content).toEqual([
+				{ type: "thinking", thinking: "late", duration: 0 },
+				{ type: "thinking", thinking: "untimed", duration: 17 },
+			]);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("keeps the output duration when healed and native reasoning share a thinking block", async () => {
+		let now = 1_000;
+		const clock = spyOn(performance, "now").mockImplementation(() => (now += 10));
+		try {
+			const { result } = await run(s =>
+				s
+					.emit("text_delta", 0, "<think>healed </think>")
+					.emit("thinking_delta", 1, "native", { duration: 91 })
+					.emit("thinking_end", 1)
+					.done(),
+			);
+			expect(result.content).toEqual([{ type: "thinking", thinking: "healed native", duration: 10 }]);
+		} finally {
+			clock.mockRestore();
+		}
+	});
 
 	it("keeps a thinking block's summary state on every projection path", async () => {
 		const signature = JSON.stringify({ id: "rs_1", type: "reasoning", summary: [] });

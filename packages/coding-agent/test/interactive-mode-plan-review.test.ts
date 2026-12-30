@@ -30,6 +30,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
@@ -47,7 +48,7 @@ const SONNET_ID = "claude-sonnet-4-5";
 const OPUS_ID = "claude-opus-4-5";
 const FAILED_FINALIZE = "Failed to finalize approved plan";
 
-/** `#approvePlan` alone passes `{ synthetic: true }`, so that flag identifies the plan-approved dispatch. */
+/** `#approvePlan` passes `{ synthetic: true, origin }`, so the synthetic flag identifies plan-approved dispatch. */
 const isPlanApprovedCall = (args: unknown[]): boolean =>
 	typeof args[0] === "string" && (args[1] as { synthetic?: boolean } | undefined)?.synthetic === true;
 
@@ -223,6 +224,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		// The shared registry holds the router's cooldowns: a route one row cools would hold the next row's requests.
+		modelRegistry.clearSuppressedSelectors();
 		mode?.stop();
 		await mode?.shell.stop();
 		term?.dispose();
@@ -381,6 +384,7 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[1]?.[0]).not.toContain("First plan");
 	});
 
+<<<<<<< HEAD
 	describe("collab plan review", () => {
 		beforeEach(() => {
 			installInMemoryRelay();
@@ -558,6 +562,29 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(mode.shell.overlays.open()).toBe(false);
 			expect(mode.planModeEnabled).toBe(true);
 		});
+||||||| 571236a1085b
+=======
+	// A person's pick in the review is input from outside the session; an extension's answer is so only when the
+	// extension says it relays a person's pick (`input.origin`).
+	it.each([
+		["an extension's own approval carries no origin", undefined, undefined],
+		["an approval an extension relays as a person's carries outside", "outside", "outside"],
+	] as const)("%s", async (_name, passed, expected) => {
+		await planReady();
+		stubClear();
+		const prompt = stubPrompt();
+		const recorder = planReviewRecorder("remote", (event, ctx) => {
+			ctx.resolvePlanReview(event.reviewId, "execute", passed ? { origin: passed } : undefined);
+		});
+		await loadExtensions(recorder.extension);
+
+		await approve();
+		await recorder.resolved;
+
+		const approved = prompt.mock.calls.find(isPlanApprovedCall);
+		expect(approved).toBeDefined();
+		expect((approved?.[1] as { origin?: string } | undefined)?.origin).toBe(expected);
+>>>>>>> 899836acd5f0
 	});
 
 	it("keeps the review open when a remote answer is stale, disabled, incomplete, or names no selectable tier", async () => {
@@ -720,7 +747,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(await second.resolved).toMatchObject({ choice: "refine", by: "extension" });
 		expect(accepted).toBe(true);
-		expect(prompt).toHaveBeenCalledWith("  split step 2\n");
+		// An extension's own refinement carries no outside origin.
+		expect(prompt).toHaveBeenCalledWith("  split step 2\n", { origin: undefined });
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
@@ -773,7 +801,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(answers).toEqual([true, false]);
-		expect(prompt).toHaveBeenCalledWith("FIRST choice");
+		expect(prompt).toHaveBeenCalledWith("FIRST choice", { origin: undefined });
 		expect(prompt).not.toHaveBeenCalledWith("SECOND choice");
 		const resolved = events.filter(event => event.type === "plan_review_resolved");
 		expect(resolved).toHaveLength(1);
@@ -994,7 +1022,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK);
+		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { origin: "outside" });
 		expect(restored).toEqual([undefined, undefined]);
 	});
 
@@ -1254,7 +1282,7 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(await Bun.file(oldArtifactPath).text()).toBe("pre-approval handoff");
 		// The executor receives the final approved text, including in-overlay edits.
 		const call = prompt.mock.calls.find(isPlanApprovedCall);
-		expect(call?.[1]).toEqual({ synthetic: true });
+		expect(call?.[1]).toEqual({ synthetic: true, origin: "outside" });
 		expect(call?.[0]).toContain("final approved body");
 		expect(call?.[0]).not.toContain("original body");
 	});
@@ -1299,6 +1327,33 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[0]?.[2][2]).toMatchObject({
 			id: "keep",
 			meta: `~${compactNumber(180_000)} / ${compactNumber(executionWindow)}`,
+		});
+	});
+
+	it("measures keep-context approval against the requested model, not a fallback serving it, without a pre-plan model", async () => {
+		const requested = modelRegistry.find("anthropic", SONNET_ID)!;
+		const fallback = modelRegistry.find("anthropic", "claude-opus-4-6")!;
+		const requestedWindow = requested.contextWindow!;
+		expect(fallback.contextWindow!).toBeGreaterThan(requestedWindow);
+		// Sonnet cools, so its chain's Opus serves the session while Sonnet stays the requested model.
+		cfgRetryFallbackChains.override(session.settings, { [SONNET]: ["anthropic/claude-opus-4-6"] });
+		modelRegistry.suppressSelector(SONNET, Date.now() + 60 * 60_000, "error: 503 Service Unavailable");
+		await session.setModelTemporary(requested);
+		expect(session.requestedModel?.id).toBe(SONNET_ID);
+		expect(session.model?.id).toBe("claude-opus-4-6");
+		// Plan mode without a captured pre-plan model: keep-context reads the session's requested model.
+		await planReady();
+		const tokens = Math.round(requestedWindow * 0.98);
+		const usage = contextUsage(tokens);
+		const review = pick("refine");
+
+		await approve();
+
+		expect(usage).toHaveBeenCalledWith({ contextWindow: requestedWindow });
+		expect(review.mock.calls[0]?.[2][2]).toMatchObject({
+			id: "keep",
+			meta: `~${compactNumber(tokens)} / ${compactNumber(requestedWindow)}`,
+			disabled: "Context is over 95% full",
 		});
 	});
 
@@ -1371,7 +1426,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 			expect(clear).toHaveBeenCalledTimes(clears);
 			expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nKeep context.");
-			expect(prompt).toHaveBeenCalledWith(expect.any(String), { synthetic: true });
+			expect(prompt).toHaveBeenCalledWith(expect.any(String), { synthetic: true, origin: "outside" });
 			expect(markAbort).toHaveBeenCalledTimes(1);
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},

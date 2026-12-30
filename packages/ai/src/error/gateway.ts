@@ -1,4 +1,4 @@
-import { isPromptPolicyRefusal, isUsageLimit } from "./flags";
+import { isCyberPolicyRefusal, isPromptPolicyRefusal, isUsageLimit } from "./flags";
 
 /** A gateway-facing classification of an arbitrary upstream/internal error. */
 export interface GatewayErrorClassification {
@@ -12,7 +12,14 @@ export interface GatewayErrorClassification {
  * format-neutral type. The order is intentional:
  *
  *  0. A usage-policy refusal of the prompt is the 400 the provider answers,
- *     whatever status carried it: as a 5xx, clients would replay it.
+ *     whatever status carried it: as a 5xx, clients would replay it. The same
+ *     holds for OpenAI's `cyber_policy` refusal (the shared classifier, which
+ *     reads the error's code, its causes and its text): it is the request's own
+ *     error, no credential, route or retry cures it, so it is never an auth
+ *     failure or a 5xx a client would send again. Its message names the code
+ *     (`(code=cyber_policy)`, as the chat path's error text does) when the
+ *     provider's wording leaves it out, so a client behind the gateway
+ *     recognizes the refusal from the body of any route.
  *  1. Honour an explicit numeric `status` property on the thrown error.
  *  2. Parse a status code embedded in the message string. Provider errors
  *     virtually always carry one (`Google API error (400): …`, `HTTP 429`,
@@ -23,7 +30,21 @@ export interface GatewayErrorClassification {
  *     all require boundaries so they don't collide with provider field names.
  */
 export function classifyGatewayError(err: unknown): GatewayErrorClassification {
-	const message = err instanceof Error ? err.message : String(err);
+	// A failed reply (an assistant message) is classified as itself, so a held call's reply stays one.
+	const message =
+		err instanceof Error
+			? err.message
+			: typeof err === "object" &&
+				  err !== null &&
+				  typeof (err as { errorMessage?: unknown }).errorMessage === "string"
+				? (err as { errorMessage: string }).errorMessage
+				: String(err);
+
+	// 0. A content refusal, read before any status.
+	if (isCyberPolicyRefusal(err)) {
+		const named = isCyberPolicyRefusal(message) ? message : `${message} (code=cyber_policy)`;
+		return { status: 400, type: "invalid_request_error", message: named };
+	}
 	if (isPromptPolicyRefusal(message)) return { status: 400, type: "invalid_request_error", message };
 
 	// 1. Custom pi-ai errors may attach a numeric `status` property.

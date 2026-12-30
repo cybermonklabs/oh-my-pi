@@ -17,7 +17,7 @@ import {
 	configFileSources,
 	readConfigFile,
 } from "../utils/config-file-sources";
-import { BiomeClient } from "./clients/biome-client";
+import { BIOME_ROOT_MARKERS, BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
 import type { ServerConfig } from "./types";
@@ -61,6 +61,9 @@ interface ProjectServers {
 	/** Candidates whose markers the directory held when this was built; another one's marker appeared since. */
 	considered: ReadonlySet<string>;
 }
+
+// Target discovery retains the enabled definition, not a completed project resolution.
+const biomeDefinitions = new WeakMap<LspConfig, ServerConfig>();
 
 // =============================================================================
 // Default Server Configuration Loading
@@ -213,7 +216,7 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 /**
  * Check if any root marker file exists in the directory
  */
-export function hasRootMarkers(cwd: string, markers: string[]): boolean {
+export function hasRootMarkers(cwd: string, markers: readonly string[]): boolean {
 	let entries: string[] | null = null;
 	for (const marker of markers) {
 		// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
@@ -247,8 +250,32 @@ export function hasRootMarkers(cwd: string, markers: string[]): boolean {
 /**
  * Check whether any ancestor directory of a file is an LSP project root.
  */
+<<<<<<< HEAD
 export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
 	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
+||||||| 571236a1085b
+export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
+	if (markers.length === 0) return false;
+
+	let dir = path.dirname(path.resolve(filePath));
+	while (true) {
+		if (hasRootMarkers(dir, markers)) return true;
+		const parent = path.dirname(dir);
+		if (parent === dir) return false;
+		dir = parent;
+	}
+=======
+export function hasRootMarkerAncestor(filePath: string, markers: readonly string[]): boolean {
+	if (markers.length === 0) return false;
+
+	let dir = path.dirname(path.resolve(filePath));
+	while (true) {
+		if (hasRootMarkers(dir, markers)) return true;
+		const parent = path.dirname(dir);
+		if (parent === dir) return false;
+		dir = parent;
+	}
+>>>>>>> 899836acd5f0
 }
 
 // =============================================================================
@@ -555,13 +582,15 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return {
+	const config: LspConfig = {
 		servers,
 		idleTimeoutMs,
 		nested: { cwd, servers: nested, candidates: { ...nested }, activationFiles: new Set(), external: new Map() },
 		unresolved,
 		policy,
 	};
+	if (candidates.biome && !candidates.biome.disabled) biomeDefinitions.set(config, candidates.biome);
+	return config;
 }
 
 /** Whether `filePath` is `cwd` or below it, compared lexically. */
@@ -772,6 +801,13 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	for (const [name, , project] of externalProjects(config, filePath)) {
 		const server = project?.servers[name];
 		if (server) matches.set(name, server);
+	}
+	// Biome's native root:false/enclosing-root semantics need target-based
+	// discovery even when the session cwd lies below its configuration.
+	// Acquisition applies the same operator policy and external PATH-only rule.
+	const biome = matches.has("biome") ? undefined : biomeDefinitions.get(config);
+	if (biome && serverHandlesFile(biome, filePath) && hasRootMarkerAncestor(filePath, BIOME_ROOT_MARKERS)) {
+		matches.set("biome", biome);
 	}
 
 	// Sort: primary servers (non-linters) first, then linters

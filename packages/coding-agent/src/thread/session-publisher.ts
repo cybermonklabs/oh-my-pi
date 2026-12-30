@@ -56,7 +56,6 @@ import type { AgentMessage, AgentTool, QueuedMessageGate } from "@oh-my-pi/pi-ag
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
-import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -69,6 +68,7 @@ import {
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
+import { serveSubagentParentInputs } from "../task/persisted-revive";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, notifyWire, type RpcServe } from "./rpc";
 import {
@@ -80,11 +80,11 @@ import {
 	type SessionHostProtocol,
 	type SessionQueuedEntry,
 	type SessionRunState,
-	type SessionSettingsSource,
 	type SessionViewState,
 	diffWireValue,
 	encodeToolUpdate,
 	meteredDelta,
+	sessionSettingsSource,
 	type TokenRateUpdate,
 	toWireData,
 	type WireSessionEvent,
@@ -109,6 +109,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		streamMessage: read.streamMessage(session),
 		pendingToolCalls: read.pendingToolCalls(session),
 		model: read.model(session),
+		requestedModel: read.requestedModel(session),
 		servingModel: read.servingModel(session),
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
@@ -175,18 +176,6 @@ function sameItems(a: readonly unknown[] | null, b: readonly unknown[] | null): 
 	if (!a || !b || a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
-}
-
-/** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
-function settingsSource(settings: Settings): SessionSettingsSource {
-	const layers: OverlayLayers[] = [];
-	let current: Settings | undefined = settings;
-	while (current && !isRpcProxy(current)) {
-		layers.push(current.overlayLayers());
-		current = current.overlayParent();
-	}
-	layers.reverse();
-	return { base: current ?? null, layers };
 }
 
 /** Publishes one worker-homed session to main; see the module doc. */
@@ -681,6 +670,7 @@ export class SessionPublisher {
 					: sources.toolNames.filter(name => session.hasBuiltInTool(name)),
 			pendingToolResults: toWireData([...session.agent.getPendingToolResults()]),
 			runToolCallIds: [...session.runToolCallIds],
+			toolCallsSettledUnseen: session.toolCallsSettledUnseen,
 			systemPrompt: previous && reuse("systemPrompt") ? previous.systemPrompt : [...sources.systemPrompt],
 			activeRepoRoot: session.activeRepoRoot,
 			skills: previous && reuse("skills") ? previous.skills : toWireData([...session.skills]),
@@ -711,7 +701,7 @@ export class SessionPublisher {
 			queuedMessages: toWireData(session.getQueuedMessages()),
 			restorableQueue: toWireData({ steering: steering.map(queuedEntry), followUp: followUp.map(queuedEntry) }),
 			ephemeralMaxTokensPreservesRequest: session.ephemeralMaxTokensPreservesRequest(),
-			settings: settingsSource(session.settings),
+			settings: sessionSettingsSource(session.settings),
 		};
 	}
 }
@@ -749,6 +739,11 @@ function localModel(session: AgentSession, model: Model): Model {
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
+	removeQueuedMessage: (publisher, target, queue) => {
+		const removed = publisher.session.removeQueuedMessage(target, queue);
+		publisher.schedule();
+		return removed;
+	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
@@ -820,12 +815,17 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
+<<<<<<< HEAD
 	restartRequest: publisher => {
 		publisher.session.requests.live?.restart();
 	},
 	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
 	rawSseText: publisher => publisher.rawSseText(),
 	renderTranscript: (publisher, options) => publisher.session.renderTranscript(options),
+||||||| 571236a1085b
+=======
+	subagentParentInputs: (publisher, id, descriptors) => serveSubagentParentInputs(publisher.session, id, descriptors),
+>>>>>>> 0937feb22ad2
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

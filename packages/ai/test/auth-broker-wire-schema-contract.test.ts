@@ -19,6 +19,8 @@ const REMOTE_OAUTH = {
 	access: "access",
 	refresh: "__remote__",
 	expires: 5_000,
+	workspaceId: "workspace-console",
+	loginProvider: "anthropic-console",
 	tokenUrl: "https://example.test/token",
 	clientId: "provider-client",
 };
@@ -219,6 +221,16 @@ describe("auth-broker public wire schemas", () => {
 		["oauthCredentialSchema", { ...REAL_OAUTH, access: "" }],
 		["oauthCredentialSchema", { ...REAL_OAUTH, region: 42 }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, region: 42 }],
+<<<<<<< HEAD
+||||||| 571236a1085b
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, activeOrganizationId: 42 }],
+=======
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, activeOrganizationId: 42 }],
+		["oauthCredentialSchema", { ...REAL_OAUTH, workspaceId: 42 }],
+		["oauthCredentialSchema", { ...REAL_OAUTH, loginProvider: 42 }],
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, workspaceId: 42 }],
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, loginProvider: 42 }],
+>>>>>>> 899836acd5f0
 		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],

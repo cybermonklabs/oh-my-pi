@@ -82,10 +82,19 @@ function createContext(options: ContextOptions = {}) {
 			getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 			getSessionFile: vi.fn(() => sessionFile),
 			getSessionId: vi.fn(() => "parent-session-id"),
+<<<<<<< HEAD
 			isSessionOnDisk: vi.fn(() => onDisk),
 			ensureOnDisk: vi.fn(async () => {
 				onDisk = sessionFile !== undefined;
 			}),
+||||||| 571236a1085b
+			isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
+			flush,
+=======
+			isSessionOnDisk: vi.fn(async () => sessionFile !== undefined),
+			getStorage: vi.fn(() => ({ exists: async () => sessionFile !== undefined })),
+			flush,
+>>>>>>> 899836acd5f0
 		},
 		settings: options.settings ?? {
 			getAgentDir: () => options.agentDir ?? "/user/agent",

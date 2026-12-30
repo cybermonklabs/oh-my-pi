@@ -37,16 +37,24 @@ interface LoopWatchdogTimer {
  */
 const CPU_BUSY_RATIO = 0.01;
 
+<<<<<<< HEAD
 // Bound the healthy CPU history included in a late tick's cpuMs. Extra
 // pre-stall CPU can only favor reporting a block, never hide one as sleep.
 const CPU_WINDOW_MS = 1000;
+||||||| 571236a1085b
+=======
+/** A late tick logged even inside a run of late ticks: a block long enough that a person notices it. */
+const LONG_BLOCK_MS = 1_000;
+>>>>>>> 899836acd5f0
 
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
- * past its deadline means the loop was blocked that long. The overshoot is
- * logged once on the rising edge (one block ⇒ one line, deduped via
- * `#wasBlocked`). Attribution via
+ * past its deadline means the loop was blocked that long. A run of late ticks
+ * is logged once, on its rising edge (deduped via `#wasBlocked`), except that a
+ * tick late by {@link LONG_BLOCK_MS} or more is always logged: back-to-back
+ * blocks a person notices are separate blocks, and the first must not hide the
+ * next. Attribution via
  * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
  * deadline. A phase is named, with `phaseMs`, only when its total outweighs all
  * unlabeled time in that late window; otherwise the block remains "unknown".
@@ -187,7 +195,7 @@ export class LoopWatchdog {
 				this.#wasBlocked = false;
 			} else {
 				this.#stallEndedAt = now;
-				if (!this.#wasBlocked) {
+				if (!this.#wasBlocked || blockedMs >= LONG_BLOCK_MS) {
 					this.#wasBlocked = true;
 					const samples = this.#sampler?.drain();
 					const block = samples?.length ? summarizeBlock(samples, blockedMs) : undefined;

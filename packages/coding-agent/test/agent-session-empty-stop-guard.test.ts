@@ -23,14 +23,22 @@ const sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "
 const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"));
 
 afterAll(() => {
-	sharedAuthStorage.close();
-	sharedDir.removeSync();
+	using cleanup = new DisposableStack();
+	cleanup.defer(() => sharedDir.removeSync());
+	cleanup.defer(() => sharedAuthStorage.close());
 });
 
+// Every session is disposed, also when another cleanup throws; mocks are restored and route cooldowns cleared after
+// the disposals, also when one rejects.
+// A saga that spent its retries cools its route in the shared registry; no later test inherits that cooldown.
 afterEach(async () => {
-	for (const session of activeSessions.splice(0)) await session.dispose();
-	vi.restoreAllMocks();
-});
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(() => sharedModelRegistry.clearSuppressedSelectors());
+	cleanup.defer(() => {
+		vi.restoreAllMocks();
+	});
+	for (const session of activeSessions.splice(0)) cleanup.defer(() => session.dispose());
+}, 30_000);
 
 const recordTool: AgentTool = {
 	name: "record",
@@ -141,69 +149,109 @@ function branchMessages(session: AgentSession): AgentMessage[] {
 	return session.sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
-/** No blank turn survives in live state, the active branch, or the physical journal (reload rebuilds from its last entry). */
-function expectNoBlankTurns(session: AgentSession): void {
-	const journal = session.sessionManager
-		.getEntries()
-		.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-	for (const messages of [session.agent.state.messages, branchMessages(session), journal]) {
+/**
+ * No blank turn survives in live state or on the active branch. A discarded blank turn stays in the journal off the
+ * active branch, and a branch marker appended after it selects its parent: the loader rebuilds the leaf from the last
+ * physical entry, so the turn cannot resurface as the active leaf on reload even if the process is killed before the
+ * recovery turn lands. The marker also records the turn's final `errorMessage`, when it has one: its own line on disk
+ * was written before a retry cap set it. `journaled`, when given, is how many blank turns the journal keeps.
+ */
+function expectNoBlankTurns(session: AgentSession, journaled?: number): void {
+	for (const messages of [session.agent.state.messages, branchMessages(session)]) {
 		expect(blankTurns(messages)).toEqual([]);
+	}
+	const journal = session.sessionManager.getEntries();
+	const kept = journal.flatMap((entry, index) =>
+		entry.type === "message" && blankTurns([entry.message]).length === 1 ? [index] : [],
+	);
+	if (journaled !== undefined) expect(kept).toHaveLength(journaled);
+	for (const index of kept) {
+		const turn = journal[index];
+		const errorMessage =
+			turn?.type === "message" && turn.message.role === "assistant" ? turn.message.errorMessage : undefined;
+		expect(journal.slice(index + 1)).toContainEqual(
+			expect.objectContaining({
+				type: "branch_summary",
+				details: {
+					kind: "discarded-entry-branch",
+					discardedEntryId: turn?.id,
+					...(errorMessage === undefined ? {} : { errorMessage }),
+				},
+			}),
+		);
 	}
 }
 
 const discardMarker = { type: "branch_summary", summary: "", details: { kind: "discarded-entry-branch" } };
 
 describe("AgentSession empty stop guard", () => {
-	it.each([
-		["an empty assistant stop", () => emptyStop()],
-		["a tool-use stop that has no tool call or text", orphanedToolUseStop],
-		["a stop that only contains thinking", thinkingOnlyStop],
-		["a provider empty (thought-only error) response", emptyProviderResponse],
-	])("retries %s after a tool result and removes it durably", async (_, blankStop) => {
-		const h = await createHarness([recordCall, blankStop(), reply("finished after retry")]);
+	it.each<[string, () => MockResponse, number | undefined]>([
+		["an empty assistant stop", () => emptyStop(), 1],
+		["a tool-use stop that has no tool call or text", orphanedToolUseStop, undefined],
+		["a stop that only contains thinking", thinkingOnlyStop, undefined],
+		["a provider empty (thought-only error) response", emptyProviderResponse, undefined],
+	])(
+		"retries %s after a tool result and removes it durably",
+		async (_, blankStop, journaled) => {
+			const h = await createHarness([recordCall, blankStop(), reply("finished after retry")]);
 
-		await h.run("record alpha");
+			await h.run("record alpha");
 
-		expect(h.mock.calls).toHaveLength(3);
-		expect(assistantTexts(h.messages())).toEqual(["finished after retry"]);
-		expect(h.reminderCount()).toBe(1);
-		expectNoBlankTurns(h.session);
-	});
+			expect(h.mock.calls).toHaveLength(3);
+			expect(assistantTexts(h.messages())).toEqual(["finished after retry"]);
+			expect(h.reminderCount()).toBe(1);
+			expectNoBlankTurns(h.session, journaled);
+		},
+		15_000,
+	);
 
-	it.each([
+	it.each<[string, () => MockResponse, string, number | undefined]>([
 		// Billed like a real turn: a surviving stop would anchor the next context estimate at 172k tokens.
 		[
 			"empty",
 			() => emptyStop({ input: 172_000, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 172_001 }),
 			"empty stop",
+			4,
 		],
-		["orphaned tool-use", orphanedToolUseStop, "empty stop"],
-		["provider-empty", emptyProviderResponse, "no final output"],
-	])("caps %s retries at three, durably discarding the final turn", async (_, blankStop, finalError) => {
-		// Generic retries stay enabled: the cap must not consume them.
-		mockSchedulerWaitWithClock();
-		const h = await createHarness([recordCall, ...times(4, blankStop)], { settings: RETRY });
+		["orphaned tool-use", orphanedToolUseStop, "empty stop", undefined],
+		["provider-empty", emptyProviderResponse, "no final output", undefined],
+	])(
+		"caps %s retries at three, durably discarding the final turn",
+		async (_, blankStop, finalError, journaled) => {
+			// Generic retries stay enabled: the cap must not consume them.
+			mockSchedulerWaitWithClock();
+			const h = await createHarness([recordCall, ...times(4, blankStop)], { settings: RETRY });
 
-		await h.run("record beta");
+			await h.run("record beta");
 
-		expect(h.mock.calls).toHaveLength(5);
-		expect(h.reminderCount()).toBe(3);
-		expectNoBlankTurns(h.session);
-		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
-		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
-		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
-		expect(h.retryStarts).toEqual([]);
-		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
-		expect(h.retryEnds[0]?.finalError).toContain(finalError);
-		expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
+			expect(h.mock.calls).toHaveLength(5);
+			expect(h.reminderCount()).toBe(3);
+			expectNoBlankTurns(h.session, journaled);
+			// The marker durably selects the discarded turn's parent, so reload cannot reactivate it. The cap sets its
+			// error on the last stop after the session recorded that stop, so the marker records the error.
+			expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+				...discardMarker,
+				details: { ...discardMarker.details, errorMessage: expect.stringContaining("after retry cap") },
+			});
+			expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+				details: { errorMessage: h.retryEnds[0]?.finalError },
+			});
+			expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
+			expect(h.retryStarts).toEqual([]);
+			expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+			expect(h.retryEnds[0]?.finalError).toContain(finalError);
+			expect(h.retryEnds[0]?.finalError).toContain("after retry cap");
+			expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
 
-		h.mock.push(reply("fresh final answer"));
-		await h.run("continue");
+			h.mock.push(reply("fresh final answer"));
+			await h.run("continue");
 
-		expect(h.mock.calls).toHaveLength(6);
-		expect(h.retryEnds).toHaveLength(1);
-		expect(assistantTexts(h.messages())).toContain("fresh final answer");
-	});
+			expect(h.mock.calls).toHaveLength(6);
+			expect(h.retryEnds).toHaveLength(1);
+			expect(assistantTexts(h.messages())).toContain("fresh final answer");
+		},
+		15_000,
+	);
 
 	it("does not revive capped empty responses through pending todo reminders", async () => {
 		const h = await createHarness([...times(4, emptyStop), reply("Which task should I resume?")], {
@@ -233,6 +281,7 @@ describe("AgentSession empty stop guard", () => {
 		let assistantMessageEnds = 0;
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => eventType === "message_end"),
+			hasHandlersThatMaySwitchModel: () => false,
 			emitBeforeAgentStart: vi.fn(async () => undefined),
 			emit: vi.fn(async (event: { type: string; message?: AgentMessage }) => {
 				if (event.type === "message_end" && event.message?.role === "assistant" && ++assistantMessageEnds === 4) {

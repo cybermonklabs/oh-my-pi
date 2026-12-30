@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { browserHost, disposeBrowsers, serveHtml } from "../helpers/Ucodingagen6";
 import { chromiumAvailable } from "./chromium-probe";
+import { holdHeadlessBrowserForFile } from "./held-browser";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
@@ -86,6 +87,7 @@ zone.addEventListener("drop", event => {
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-upload-"));
 await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
 const { server, url } = serveHtml({ "/navigating": navigatingHtml, "*": html });
+holdHeadlessBrowserForFile(CHROMIUM_AVAILABLE, () => tempDir);
 
 afterAll(async () => {
 	await disposeBrowsers();

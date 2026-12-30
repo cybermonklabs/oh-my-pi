@@ -1,8 +1,15 @@
+import { Database } from "bun:sqlite";
 import type { Mock } from "bun:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+<<<<<<< HEAD
 import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
+||||||| 571236a1085b
+=======
+import { refreshOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
+>>>>>>> 899836acd5f0
 import * as nativeSchemeCallback from "@oh-my-pi/pi-ai/registry/oauth/native-scheme-callback";
 import type { OAuthCredentials, OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -305,7 +312,52 @@ describe("zai oauth flow", () => {
 		expect(requests[5]?.body).toEqual({ clientType: "zcode", clientVersion: expect.any(String) });
 	});
 
+<<<<<<< HEAD
 	it("reuses OMP's existing key instead of ZCode's or creating another", async () => {
+||||||| 571236a1085b
+	it("reuses an existing key and takes the full secret from copy, not the masked list value", async () => {
+=======
+	it("resolves the original non-refreshing login after SQLite reload and local refresh", async () => {
+		const { fetchMock } = makeBizFetch();
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected global request"));
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const auth = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		try {
+			await auth.credentials.set("zai", [{ type: "api_key", key: "legacy-api-key" }]);
+			let state: string | null = null;
+			await auth.oauth.login("zai-coding-plan", {
+				onAuth: info => {
+					state = new URL(info.url).searchParams.get("state");
+				},
+				onPrompt: async () => "",
+				onManualCodeInput: async () => `auth-code#${state}`,
+				fetch: fetchMock,
+			});
+
+			await auth.credentials.reload();
+			const storedRows = store.listAuthCredentials("zai");
+			const [stored] = storedRows;
+			if (stored?.credential.type !== "oauth") throw new Error("expected a Z.ai OAuth credential");
+			expect(storedRows.map(row => row.credential.type)).toEqual(["oauth"]);
+			expect(store.listAuthCredentials("zai-coding-plan")).toEqual([]);
+			await refreshOAuthToken("zai", stored.credential);
+
+			const resolved = await auth.keys.getWithCredential("zai", "session-zai-alias");
+			const expectedComposedKey = "created-key.real-secret";
+			expect(resolved).toMatchObject({
+				apiKey: expectedComposedKey,
+				credentialId: stored.id,
+				credentialType: "oauth",
+				loginProvider: "zai-coding-plan",
+			});
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("reuses an existing key and takes the full secret from copy, not the masked list value", async () => {
+>>>>>>> 899836acd5f0
 		const { fetchMock, requests } = makeBizFetch({
 			existingKeys: [
 				{ name: "zcode-api-key", apiKey: "zcode-key", secretKey: "*****aaaa" },

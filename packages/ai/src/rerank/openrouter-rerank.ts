@@ -4,7 +4,12 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { mergeHeaders } from "../providers/anthropic-headers";
+<<<<<<< HEAD
 import { modelHeaders } from "../utils/media-request";
+||||||| 571236a1085b
+=======
+import { requestBaseUrl } from "../utils/request-base-url";
+>>>>>>> 899836acd5f0
 import type { RerankRequest, RerankResult } from "./types";
 
 export interface RerankOptions {
@@ -61,21 +66,7 @@ function documentText(document: unknown): string | undefined {
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<RerankApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string" || typeof envelope.code === "number") code = String(envelope.code);
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = AIError.responseErrorDetail(await response.text());
 	return new RerankApiError(
 		`${model.provider}/${model.id} rerank API error (${response.status}): ${detail || response.statusText}`,
 		response.status,
@@ -97,10 +88,11 @@ export async function rerankOpenRouter(
 		...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
 	});
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}/rerank`;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				// A configured Authorization (any case) replaces the bearer, and a
 				// keyless provider's sentinel is never sent as one.

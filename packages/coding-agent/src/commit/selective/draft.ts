@@ -42,6 +42,7 @@ import {
 } from "./attribution";
 import type { ChangeJournal, ChangeRecord, RecordedWrite } from "./journal";
 import { formatTextPatch } from "./patch";
+import { REPOSITORY_PATHSPEC } from "../../utils/git-pathspec";
 
 /** Files above this size are selected whole, without line attribution. */
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
@@ -336,9 +337,15 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 
 	const [statusText, staged, fileModeValue, symlinksValue] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
+<<<<<<< HEAD
 		repo.changedFiles({ cached: true }, source.signal),
 		repo.configGet("core.fileMode", source.signal),
 		repo.configGet("core.symlinks", source.signal),
+||||||| 571236a1085b
+		repo.changedFiles({ cached: true }, source.signal),
+=======
+		repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }, source.signal),
+>>>>>>> 899836acd5f0
 	]);
 	const worktree = {
 		root,

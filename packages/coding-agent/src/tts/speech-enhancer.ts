@@ -15,6 +15,7 @@
  *   mechanical {@link SpeakableStream} cleanup — speech never blocks on the
  *   model.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -94,12 +95,17 @@ export class SpeechEnhancer {
 			const metadata = this.#deps.metadataResolver?.(model.provider);
 			const bounded = boundBlock(block);
 			const journal = journalCompletion(this.#deps.usageLedger, { purpose: "speech-rewrite", role: "tiny" });
+			// The deadline bounds the model, not a human's `/pause`: a pause engaged
+			// before this block's rewrite parks it here, before any attempt arms
+			// its deadline, so the resume still rewrites it.
+			await agentPauseGate.dispatchHold(signal)();
 			const response = await retryTransientCompletion(
 				async () => {
 					if (cfgOffline.get(settings) && model.provider !== this.#deps.getSessionProvider?.()) {
 						throw new Error("Speech rewrite provider no longer matches the active session provider.");
 					}
 					const timeout = AbortSignal.timeout(REWRITE_TIMEOUT_MS);
+					const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 					const attempt = await completeSimple(
 						model,
 						{
@@ -112,8 +118,19 @@ export class SpeechEnhancer {
 							maxTokens: ANSWER_MAX_TOKENS,
 							disableReasoning: true,
 							metadata,
+<<<<<<< HEAD
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 							oneOff: true,
+||||||| 571236a1085b
+							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+=======
+							signal: requestSignal,
+							// Each attempt holds at the provider boundary too. A pause
+							// engaged once its deadline runs can still expire it, and
+							// that block falls back to the mechanical cleanup, as any
+							// slow rewrite does.
+							beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
+>>>>>>> 899836acd5f0
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

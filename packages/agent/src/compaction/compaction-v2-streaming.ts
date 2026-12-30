@@ -7,8 +7,16 @@
  * compaction item as replacement history.
  */
 
-import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	CodexCompactionContext,
+	DispatchHold,
+	FetchImpl,
+	Model,
+	ProviderSessionState,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -26,6 +34,9 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import {
@@ -35,10 +46,12 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import { $env, isUnexpectedSocketCloseMessage, logger, stringifyJson, toError } from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -330,8 +343,13 @@ export function withCompactionV2TrimmedInput(request: CompactionV2Request, input
 // Streaming Request Handler
 // ============================================================================
 
-/** Request V2 compaction over the normal OpenAI Responses streaming endpoint. */
-export async function requestCompactionV2Streaming(
+/**
+ * Request V2 compaction over the normal OpenAI Responses streaming endpoint. It passes pi-ai's model-call
+ * checkpoint: a model a guard holds sends nothing, every attempt (each retry after a backoff included) reads
+ * the guards right before it goes out, and an error the request meets (a `cyber_policy` refusal included)
+ * reaches them before the caller sees it. A `cyber_policy` refusal is never retried.
+ */
+export function requestCompactionV2Streaming(
 	model: Model,
 	apiKey: string,
 	request: CompactionV2Request,
@@ -345,16 +363,32 @@ export async function requestCompactionV2Streaming(
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
 		isolateCompactionTransport?: boolean;
+		/** Awaited before each attempt goes out; see `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: DispatchHold;
 	},
 ): Promise<CompactionV2Response> {
+	return guardModelRequest(model, () => sendCompactionV2Streaming(model, apiKey, request, signal, options));
+}
+
+async function sendCompactionV2Streaming(
+	model: Model,
+	apiKey: string,
+	request: CompactionV2Request,
+	signal: AbortSignal | undefined,
+	options: Parameters<typeof requestCompactionV2Streaming>[4],
+): Promise<CompactionV2Response> {
+	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
+	const guardedModel = model;
+	model = withOpenAIVendorBaseUrl(model);
+	const redirected = isRedirectedOpenAIModel(model);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, redirected, globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({
-			model,
-			apiKey,
-			fetch: fetchImpl,
-		} = await prepareBedrockCompactionRequest(model, apiKey, options?.fetch, signal));
+		// Bedrock's fetch signs the request on its way to the wire, so an
+		// attempt's send is not one synchronous call: the hold rides into the
+		// transport too, which reads it again where the signed request leaves.
+		const heldFetch = transportFetch(model, options?.fetch, options?.beforeDispatch);
+		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
 	if (!endpoint) {
@@ -382,19 +416,46 @@ export async function requestCompactionV2Streaming(
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
-		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
+		let sent = false;
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
-				codexMetadata,
-				providerSessionState: options?.providerSessionState,
-				codexCompaction: options?.codexCompaction,
-				preferWebsockets: options?.preferWebsockets,
-				codexAccessPrograms: options?.codexAccessPrograms,
-				isolateCompactionTransport: options?.isolateCompactionTransport === true,
-				callerSignal: signal,
-				timeoutMs: options?.timeoutMs,
+			// Held before the attempt's timeout is armed: the timeout bounds the
+			// provider, and a `/pause` that outlasted it would otherwise fail a held
+			// compaction instead of sending it on resume. Each retry holds again.
+			// The attempt starts in the same synchronous step as the last read of
+			// the hold's probe, so a gate that closed after the hold answered still
+			// holds it. The timeout is a pre-response guard, so a transport that
+			// holds the request again — Bedrock's, which signs it on the way out —
+			// stops its clock while it holds and starts it again when it leaves.
+			// The attempt reads the model-call guards in that same step, right
+			// before its fetch, so a refusal recorded during the hold holds it.
+			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
+				sent = true;
+				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
+				return attemptCompactionV2Streaming(
+					endpoint,
+					apiKey,
+					model,
+					guardedModel,
+					request,
+					fetchImpl,
+					timeoutSignal,
+					{
+						codexMetadata,
+						providerSessionState: options?.providerSessionState,
+						codexCompaction: options?.codexCompaction,
+						preferWebsockets: options?.preferWebsockets,
+						codexAccessPrograms: options?.codexAccessPrograms,
+						isolateCompactionTransport: options?.isolateCompactionTransport === true,
+						callerSignal: signal,
+						timeoutMs: options?.timeoutMs,
+						beforeDispatch: options?.beforeDispatch,
+					},
+				);
 			});
 		} catch (err) {
+			// A hold that failed or was cancelled fails the compaction as itself:
+			// nothing was sent, so there is nothing to retry.
+			if (!sent) throw err;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -417,10 +478,20 @@ export async function requestCompactionV2Streaming(
 	throw lastError ?? new Error("V2 compaction failed after max retries");
 }
 
+/**
+ * `/responses/compact` (V1 remote compaction) does not accept the effort updates that normal turns replay. V2
+ * re-issues the turn on `/responses`, which takes them, and keeps them to read the turn's cached prefix.
+ */
+export function withoutConfigurationUpdates<T>(input: T[]): T[] {
+	const isUpdate = (item: T) => isRecord(item) && item.type === "configuration_update";
+	return input.some(isUpdate) ? input.filter(item => !isUpdate(item)) : input;
+}
+
 async function attemptCompactionV2Streaming(
 	endpoint: string,
 	apiKey: string,
 	model: Model,
+	guardedModel: Model,
 	request: CompactionV2Request,
 	fetchImpl: FetchImpl,
 	signal: AbortSignal | undefined,
@@ -433,6 +504,7 @@ async function attemptCompactionV2Streaming(
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
 		timeoutMs: number | undefined;
+		beforeDispatch: DispatchHold | undefined;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: extend the frozen prefix node with the compaction trigger
@@ -456,6 +528,7 @@ async function attemptCompactionV2Streaming(
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
+			beforeDispatch: options.beforeDispatch,
 			responsesLite: request.responsesLite,
 			isolateCompactionTransport: options.isolateCompactionTransport,
 			allowPostSendSseReplay: !compactionInputHasBinaryMedia(body.input),
@@ -474,7 +547,9 @@ async function attemptCompactionV2Streaming(
 		endpoint,
 		options.codexMetadata,
 	);
-	if (shouldUseOpenAIResponsesWebSocketTransport(model)) {
+	const triesWebSocket = shouldUseOpenAIResponsesWebSocketTransport(model);
+	if (triesWebSocket) {
+		assertModelCallAllowed(guardedModel);
 		const eventStream = await openOpenAIResponsesCompactionEventStream(model, body, {
 			endpoint: resolvedEndpoint,
 			headers,
@@ -484,6 +559,7 @@ async function attemptCompactionV2Streaming(
 			signal,
 			callerSignal: options.callerSignal,
 			timeoutMs: options.timeoutMs,
+			beforeDispatch: options.beforeDispatch,
 		});
 		if (eventStream) {
 			try {
@@ -510,12 +586,17 @@ async function attemptCompactionV2Streaming(
 		}
 	}
 
-	const response = await fetchImpl(resolvedEndpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
-		signal,
-	});
+	const post = () => {
+		assertModelCallAllowed(guardedModel);
+		return fetchImpl(resolvedEndpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(withCodexRoutingFieldsFirst(body)),
+			signal,
+		});
+	};
+	// The caller's hold answered right before this attempt; the WebSocket try waited since then.
+	const response = await (triesWebSocket ? dispatchWhenOpen(options.beforeDispatch, signal, post) : post());
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
@@ -758,15 +839,13 @@ function handleCompactionV2Event(
 	}
 
 	if (type === "response.failed" || type === "response.incomplete") {
-		throw new Error(formatCompactionV2Failure(event, type));
+		throw compactionV2Failure(event, type);
 	}
 
 	// A standalone `error` event terminates the stream. Keep its status so a
 	// deterministic 4xx (e.g. context_too_large) is not retried as a dropped stream.
 	if (type === "error") {
-		const message = formatCompactionV2Failure(event, type);
-		const status = numberField(event, "status");
-		throw status === undefined ? new Error(message) : new AIError.ProviderHttpError(message, status);
+		throw compactionV2Failure(event, type, numberField(event, "status"));
 	}
 }
 
@@ -794,7 +873,12 @@ export function parseResponsesCompactionUsage(usage: unknown): ResponsesCompacti
 	};
 }
 
-function formatCompactionV2Failure(event: Record<string, unknown>, type: string): string {
+/**
+ * The error a failed V2 stream event ends the compaction with. Its code, read through the shared body reader, rides
+ * as the error's `code`, where the shared classifiers read it (a `cyber_policy` refusal is never sent again); the
+ * text names the code for display only.
+ */
+function compactionV2Failure(event: Record<string, unknown>, type: string, status?: number): Error {
 	const response = isRecord(event.response) ? event.response : undefined;
 	const error = isRecord(event.error)
 		? event.error
@@ -803,8 +887,11 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 			: undefined;
 	// Responses `error` events carry code/message at the top level.
 	const message = stringField(error ?? event, "message");
-	const code = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
-	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}`;
+	const shown = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
+	const text = `V2 compaction stream ${type}${shown ? ` (${shown})` : ""}${message ? `: ${message}` : ""}`;
+	const code = AIError.responseErrorCode(event);
+	if (status !== undefined) return new AIError.ProviderHttpError(text, status, { code });
+	return code === undefined ? new Error(text) : Object.assign(new Error(text), { code });
 }
 
 function isRetryableCompactionError(error: Error): boolean {
@@ -812,6 +899,8 @@ function isRetryableCompactionError(error: Error): boolean {
 	if (error instanceof ResponsesWebSocketTransportError || error.name === "CodexWebSocketTransportError") {
 		return false;
 	}
+	// OpenAI judged the request's content: a resend adds a refusal to the organization's record.
+	if (AIError.isCyberPolicyRefusal(error)) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

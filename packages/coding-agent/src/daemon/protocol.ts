@@ -41,6 +41,19 @@ export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
 export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
 /**
+ * How long a client that found no daemon keeps dialling, starting the daemon again while none answers. A daemon
+ * keeps at least this long before its first idle exit, so the client that started it reaches it within this window.
+ */
+export const DAEMON_START_TIMEOUT_MS = 10_000;
+/**
+ * How long an accepted connection may wait before its hello. A client sends one as soon as it connects; a
+ * connection still silent after this is closed and no longer keeps the daemon.
+ */
+export const DAEMON_HELLO_TIMEOUT_MS = 10_000;
+/** Env var overriding {@link DAEMON_HELLO_TIMEOUT_MS} (milliseconds) in the daemon; for tests. */
+export const DAEMON_HELLO_TIMEOUT_ENV = "OMP_DAEMON_HELLO_TIMEOUT_MS";
+
+/**
  * Milliseconds from env var `name`, parsed as a JavaScript number: `1e6` reads as `1000000`,
  * `2.5` as `2.5`. When `allowInfinite` is set, `-1` returns `Infinity` (never expire); `0`,
  * negative values, blank, non-finite, non-numeric, and unset values use `fallback`.
@@ -102,6 +115,10 @@ export interface OpenRequest {
 	owner?: string;
 	/** Stop a live unit with this identity and start a new one. */
 	replace?: boolean;
+	/** Adopt only this existing unit/process; a mismatch must never create or lease a replacement. */
+	unitId?: string;
+	startedAt?: number;
+	generation?: string;
 	/** `false` answers once the unit launches; follow with `wait`. Default true. */
 	awaitReady?: boolean;
 	/** Take a connection-bound lease. Default true; released by `release` or when the connection closes. */
@@ -114,6 +131,12 @@ export interface OpenResult {
 	lease?: string;
 	/** The request created the unit rather than adopting a live one. */
 	created: boolean;
+	/**
+	 * How long before this answer the daemon launched a `proc` unit, on its monotonic clock; older daemons
+	 * omit it. A client that waits for readiness itself counts the spec's timeout from the launch with it,
+	 * not from its request (which may first spawn the daemon or stop a replaced unit).
+	 */
+	launchedMsAgo?: number;
 }
 
 /** Control-mode operations. */

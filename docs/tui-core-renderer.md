@@ -43,8 +43,9 @@ interface FramePlan {
 `viewport` is the complete mutable screen image for this frame. An `append`
 history batch holds the rows of settled blocks retiring whole, or rows of a
 streaming block's stable head. A `replay` batch holds the complete ledger at
-the current width: every committed block, then whatever retires in the same
-frame (a streaming head's stable rows under pressure among it).
+the current width: every committed block (under a history cap, the newest
+within it: section 6), then whatever retires in the same frame (a streaming
+head's stable rows under pressure among it).
 
 A history batch has a monotonic id. `present()` returns the id once the writer
 wrote it (the acknowledgement); the backend keeps offering the same batch until
@@ -67,7 +68,8 @@ Block states, per `main` node:
   a prefix of `main` (the commit frontier), in commit order. A block inserted
   above committed blocks (or above the block partly in history), a removal of
   that block, or committed blocks changing places replays history, so every
-  block is written once, in order.
+  block is written once, in order. The oldest blocks a history cap releases
+  leave `main` without a replay (section 6).
 
 Streaming heads: a painter may report `Block.stable`, leading rows that later
 input can no longer change (`md` with `stream`, the coding agent's assistant
@@ -246,11 +248,13 @@ is left as it was.
   them, Escape restores the reading position and draft. Inline and native
   hosts decline transcript actions.
 - Nothing reaches history until the shutdown flush, which composes the usual
-  inline frame: the writer leaves the alternate screen and writes every block
-  after the commit frontier below where the session started. With
-  `tui.exitTranscript: false`, fullscreen exits without this flush. Emergency
-  restoration never invokes application painters: the crash reporter prints a
-  resume command after cleanup when the session reached durable storage.
+  inline frame: the writer leaves the alternate screen and writes the eligible
+  settled prefix after the commit frontier below where the session started.
+  With `tui.exitTranscript: false`, fullscreen exits without this flush.
+  Emergency restoration uses the same eligible prefix and exit policy, with
+  signals and disconnects always capped (see section 3.1).
+  The crash reporter prints a resume command after cleanup when the session
+  reached durable storage.
 - The commit frontier survives switching modes at runtime: blocks committed
   inline stay committed, a fullscreen stretch commits nothing, and the next
   inline frame retires from the frontier on, so every block reaches history
@@ -303,13 +307,22 @@ The renderer never probes the user's scroll position.
 ### 3.1 Shutdown
 
 `Host.stop()` flushes before it hands the terminal back
-(`TermBackend.flush()`): one last frame writes every live `main` block as it is
-now (settled or not) into history, after the ledger a pending replay still
-owes, and keeps the dock as the viewport. When the writer cannot write inline
-yet (a resize borrow, a quiet resize, an anchor probe), or the driver skips the
-frame because output is backlogged, the writer holds that frame and writes it
-from the viewport top when the driver stops. `Host.suspend()` does
-not flush: the display is replayed when the program resumes.
+(`TermBackend.flush(options)`): one last frame writes the eligible settled
+`main` prefix before its first active block and keeps the dock as the viewport.
+A fullscreen flush with no history rows leaves the normal screen and its
+shell cursor untouched instead of writing only the dock.
+A row cap selects the newest whole blocks from that prefix; acknowledgement
+also retires the older omitted blocks. An exiting flush cancels a queued
+destructive clear/replay, preserving history the terminal already owns.
+When a resize or output backlog prevents an inline write, the writer holds
+the flush frame and writes it from the viewport top when the driver stops.
+Non-signal emergency exits use the host's lazy exit policy; signals and
+disconnects always cap the flush at 2,000 rows.
+
+`Host.suspend()` never invokes the exit policy. It flushes the eligible prefix
+in full for an inline handoff, but flushes nothing while a fullscreen session
+or overlay holds the terminal. A clearing replay queued under that overlay
+stays queued across the handoff and runs after the overlay closes.
 
 ## 4. ANSI and width invariants
 
@@ -495,6 +508,24 @@ multiplexer, without Kitty graphics, or with `PI_NO_KITTY_FILES=1`. An
 image's rows stay reserved until its file is found or written; an upload
 whose file went missing, changed size, or whose path exceeds one command
 sends the data instead.
+
+Committed blocks stay in `main` so a replay can write them again, which keeps
+every block of a long session in memory. A program bounds that with
+`TermBackendOptions.historyCap` (the coding agent's `tui.scrollbackRows`), the
+rows of scrollback the terminal keeps above its screen. The backend counts the
+rows each committed block wrote to history, its separator and the rows of a
+head it wrote in earlier batches included, at the width they were written. A
+committed block whose every row lies more than the cap plus the screen's rows
+above the newest committed row goes to `historyCap.release`, which removes it
+from `main` before it returns; every frame checks this, so a lowered cap or a
+shorter screen releases blocks with no history written. Their rows stay in
+terminal history, which the terminal drops past its own depth anyway, and no
+replay writes them again: a replay writes the committed blocks with a row
+within that reach at the current width (always the newest one with rows) and
+releases the rest once it is written. The last block with rows in history is
+never released, so the separator above the live tail is unchanged; removing
+released blocks from `main` leaves the committed rest its prefix, so it
+replays nothing.
 
 ## 7. Core invariants
 

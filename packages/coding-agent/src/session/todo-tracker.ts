@@ -6,7 +6,7 @@ import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import midRunTodoNudgePrompt from "../prompts/system/mid-run-todo-nudge.md" with { type: "text" };
 import { toolWireName } from "../tools/builtin-names";
-import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
+import { isTodoPhase, latestTodoPhases } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "../tools/details/todo";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -90,6 +90,11 @@ export interface TodoTrackerHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The settings the declarations the requests send were written for: under a held settings change, the values the
+	 * bound prompt and the kept tool definitions were sent with (`AgentSession.requestSettings`).
+	 */
+	requestSettings(): Settings;
 	model(): Model | undefined;
 	agentKind(): "main" | "sub";
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
@@ -141,7 +146,7 @@ export class TodoTracker {
 
 	/** Rehydrates todo phases from the current transcript branch. */
 	syncFromBranch(): void {
-		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
+		this.setPhases(latestTodoPhases(this.#host.sessionManager));
 	}
 
 	/** Returns a defensive clone suitable for snapshots and branch state. */
@@ -405,7 +410,7 @@ export class TodoTracker {
 		const registry = this.#host.toolRegistry();
 		return {
 			toolRefs: { task: toolWireName(registry, "task"), todo: toolWireName(registry, "todo") },
-			taskBatch: cfgTaskBatch.get(this.#host.settings),
+			taskBatch: cfgTaskBatch.get(this.#host.requestSettings()),
 		};
 	}
 

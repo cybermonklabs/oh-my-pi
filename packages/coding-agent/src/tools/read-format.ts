@@ -3,7 +3,14 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { countNewlines } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
+||||||| 571236a1085b
+import { getEditStore } from "../edit/store";
+=======
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
+import { getEditStore } from "../edit/store";
+>>>>>>> 899836acd5f0
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
 import { isMarkdownPath } from "../utils/lang-from-path";
@@ -185,6 +192,31 @@ function countSplitLines(text: string): number {
 /** Raw reads retain the addressable empty line of an empty source, as disk reads do. */
 function countRawLines(text: string): number {
 	return text.length === 0 ? 1 : countSplitLines(text);
+}
+
+/** Texts at least this long (in UTF-16 units) share their split lines; see {@link addressableLines}. */
+const SHARED_LINES_MIN_LENGTH = 1024 * 1024;
+
+/**
+ * The addressable lines of each large in-memory text that a read holds, by the text itself.
+ * Concurrent reads of one large resource (a pull request's whole diff) get the same text; they
+ * share one split of it instead of each holding its own array of every line. The map keeps no
+ * lines alive and drops the key text once its array is collected.
+ */
+const sharedTextLines = new WeakValueMap<string, readonly string[]>();
+
+/**
+ * A text's addressable lines, as `splitAddressableFileLines` gives them. A large text's lines are
+ * split once and shared while a read holds them. That shared array is typed `readonly string[]`:
+ * code that wrote to it would fail the type check instead of changing another read's result.
+ */
+function addressableLines(text: string): readonly string[] {
+	if (text.length < SHARED_LINES_MIN_LENGTH) return splitAddressableFileLines(text);
+	const held = sharedTextLines.get(text);
+	if (held) return held;
+	const lines: readonly string[] = splitAddressableFileLines(text);
+	sharedTextLines.set(text, lines);
+	return lines;
 }
 
 /** `lines.slice(start, end).join("\n")` as a substring of the `text` that `lines` was split from. */
@@ -430,7 +462,7 @@ export async function buildInMemoryTextResult(
 	if (rawDisplay) details.raw = true;
 	// Raw mode addresses verbatim `\n` segments and shows no block context, so it
 	// slices the window straight out of `text`; only addressable reads need every line.
-	const allLines = rawDisplay ? undefined : splitAddressableFileLines(text);
+	const allLines = rawDisplay ? undefined : addressableLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
 	// User-requested 0-indexed range start. Lines BEFORE this are leading
@@ -674,7 +706,7 @@ export async function buildInMemoryMultiRangeResult(
 	const details = options.details ?? {};
 	if (options.raw) details.raw = true;
 	// Raw mode only emits the requested windows, so it never splits the whole text.
-	const allLines = options.raw === true ? undefined : splitAddressableFileLines(text);
+	const allLines = options.raw === true ? undefined : addressableLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
 	const {

@@ -7,8 +7,20 @@ import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
+||||||| 571236a1085b
+import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+=======
+import {
+	createJobCompletion,
+	deriveEvalJobSlug,
+	raceJobSettlement,
+	resolveAutoBackgroundWaitMs,
+	ToolCallBackgrounder,
+} from "../async";
+>>>>>>> 899836acd5f0
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import type { EvalDisplayOutput } from "../eval/types";
@@ -25,6 +37,7 @@ import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
 import {
 	type EvalCellResult,
+	type EvalHeldAgentResult,
 	type EvalLanguage,
 	type EvalStatusEvent,
 	type EvalToolDetails,
@@ -69,6 +82,7 @@ import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings"
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
+import { renderInputsSnapshot, sameRenderInputs } from "./render-inputs";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -137,12 +151,35 @@ const LIVE_UPDATE_INTERVAL_MS = 50;
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
 	const firstCallPreludes: { name: string; summary: string }[] = [];
+<<<<<<< HEAD
 	// An inline listing needs both each summary and its full topic. Read live documentation
 	// (e.g. computer's act helpers) once, not separately for the two render paths.
 	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
 		? options.preludes?.map(({ name, documentation, summary, topics }) => ({ name, documentation, summary, topics }))
 		: options.preludes;
 	for (const prelude of definitions ?? []) {
+||||||| 571236a1085b
+	const inlinePreludes: { name: string; documentation: string }[] = [];
+	for (const prelude of options.preludes ?? []) {
+		if (prelude.inlineDocumentation && !options.inlineTopics) {
+			const documentation = prelude.documentation.trim();
+			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
+			continue;
+		}
+=======
+	const inlinePreludes: { name: string; documentation: string }[] = [];
+	// An inline listing needs both each summary and its full topic. Read live documentation
+	// (e.g. computer's act helpers) once, not separately for the two render paths.
+	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
+		? options.preludes?.map(({ name, documentation, summary }) => ({ name, documentation, summary }))
+		: options.preludes;
+	for (const prelude of definitions ?? []) {
+		if (prelude.inlineDocumentation && !options.inlineTopics) {
+			const documentation = prelude.documentation.trim();
+			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
+			continue;
+		}
+>>>>>>> 899836acd5f0
 		const summary = evalPreludeSummary(prelude);
 		if (summary === undefined) continue;
 		// Without `read` every topic is inlined in full, so a first-call guide changes nothing there.
@@ -155,10 +192,36 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
 		toolNames: options.toolNames,
+<<<<<<< HEAD
+||||||| 571236a1085b
+		inlinePreludes,
+		inlineTopics: inlineTopics.length > 0,
+=======
+		inlinePreludes,
+>>>>>>> 899836acd5f0
 		inlineTopics: inlineTopics !== undefined,
 	});
 	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
 	return description.render();
+}
+
+type DescribedPrelude = NonNullable<EvalToolDescriptionOptions["preludes"]>[number];
+
+/**
+ * The fields of `prelude` that {@link getEvalToolDescription} reads under `options`, as plain values it renders the
+ * same text from. A definition can compute `documentation` and `firstCallDocumentation` in getters (the browser's run
+ * the act gate), and comparing the definition whole on each description read would run them all.
+ */
+function listedPrelude(prelude: DescribedPrelude, options: EvalToolDescriptionOptions): DescribedPrelude {
+	const { name } = prelude;
+	if (options.inlineTopics) return { name, documentation: prelude.documentation, summary: prelude.summary };
+	if (prelude.inlineDocumentation) return { name, documentation: prelude.documentation, inlineDocumentation: true };
+	const summary = evalPreludeSummary(prelude);
+	// The listing reads no documentation once it has a summary; without one, the documentation was blank.
+	if (summary === undefined || !options.firstCallGuides || !hasEvalPreludeGuide(prelude)) {
+		return { name, documentation: "", summary };
+	}
+	return { name, documentation: "", summary, hasFirstCallGuide: true };
 }
 
 /** The single cell an eval call runs, resolved against its backend. */
@@ -256,7 +319,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	}
 
 	get description(): string {
-		return getEvalToolDescription(this.#descriptionOptions());
+		const options = this.#descriptionOptions();
+		const inputs = { ...options, preludes: options.preludes?.map(prelude => listedPrelude(prelude, options)) };
+		// Compared with a copy of the inputs the description was rendered from, so a prelude or tool name list the
+		// embedder changes in place still renders it again.
+		if (!sameRenderInputs(this.#descriptionInputs, inputs)) {
+			this.#description = getEvalToolDescription(inputs);
+			this.#descriptionInputs = renderInputsSnapshot(inputs);
+		}
+		return this.#description;
 	}
 
 	/** `help://eval/<topic>` docs follow the live prelude set, so a newly announced prelude is readable at once. */
@@ -278,6 +349,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		);
 		const perCallModel = perCallModelEnabled(session.settings, "eval");
 		const perCallModelAdvertisement =
+			session.advertisedPerCallModels?.() ??
 			session.advertisedPerCallModel?.() ??
 			(perCallModel
 				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
@@ -301,6 +373,40 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 	}
 
+<<<<<<< HEAD
+||||||| 571236a1085b
+	/** Only syntax not obvious from the field schema; filtered by enabled language. */
+	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
+		{
+			caption: "Load a script with spaces without echoing its source",
+			call: { language: "py", code: '%load "scripts/my setup.py"' },
+		},
+	];
+	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
+		const langs = new Set(this.#enabledLanguages());
+		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
+	}
+
+=======
+	/** Only syntax not obvious from the field schema; filtered by enabled language. */
+	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
+		{
+			caption: "Load a script with spaces without echoing its source",
+			call: { language: "py", code: '%load "scripts/my setup.py"' },
+		},
+	];
+	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
+		const langs = this.#enabledLanguages();
+		const key = langs.join(",");
+		if (this.#examplesKey !== key) {
+			const enabled = new Set(langs);
+			this.#cachedExamples = EvalTool.#examples.filter(ex => "call" in ex && enabled.has(ex.call.language));
+			this.#examplesKey = key;
+		}
+		return this.#cachedExamples;
+	}
+
+>>>>>>> 899836acd5f0
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
@@ -321,6 +427,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly #proxyExecutor?: EvalProxyExecutor;
 	#paramsKey?: string;
 	#cachedParams?: typeof evalSchema;
+	#descriptionInputs?: EvalToolDescriptionOptions;
+	#description = "";
+	// The examples by the enabled languages they were filtered for: one array per list, so the tool's per-tool key
+	// (and with it the declared-tools memo) stays the same while the list does.
+	#examplesKey?: string;
+	#cachedExamples: readonly ToolExample<typeof evalSchema.infer>[] = [];
 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
 
 	/**
@@ -386,6 +498,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
+		const sessionId = session.getSessionId?.() ?? undefined;
 
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
@@ -454,9 +567,17 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
+<<<<<<< HEAD
 		let backgrounded = false;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
 		const journal = new LineJournal();
+||||||| 571236a1085b
+		let backgrounded = startBackgrounded;
+		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
+=======
+		let backgrounded = startBackgrounded;
+		const completion = createJobCompletion<ManagedEvalJobCompletion>();
+>>>>>>> 899836acd5f0
 
 		const jobId = autoBgManager.register(
 			"eval",
@@ -529,11 +650,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const backgroundStartResult = (reason?: string) =>
 			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
 		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
+		const backgrounder = backend.id === "python" ? ToolCallBackgrounder.get(session) : undefined;
 		const waitResult = await raceJobSettlement(
 			completion.promise,
 			foregroundWaitMs,
 			signal,
 			ctx?.toolCall?.steeringSignal,
+			backgrounder && {
+				backgrounder,
+				sessionId,
+				toolCallId,
+				manager: autoBgManager,
+				jobId,
+				canPromote: () => !completion.settled && !sessionAbortController.signal.aborted,
+				onBackground: () => {
+					backgrounded = true;
+				},
+			},
 		);
 		// A detaching interrupt (`detachTools`) asks a backgroundable cell to keep
 		// running: the detach and the hard abort land in the same tick, so the wait can
@@ -547,14 +680,34 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
 			case "aborted":
+<<<<<<< HEAD
 				if (!detachRequested) {
 					autoBgManager.cancel(jobId);
 					autoBgManager.releaseForegroundJob(jobId);
 					throw new ToolAbortError(latestText || "Eval cell aborted");
 				}
+||||||| 571236a1085b
+				autoBgManager.cancel(jobId);
+				autoBgManager.releaseForegroundJob(jobId);
+				throw new ToolAbortError(latestText || "Eval cell aborted");
+=======
+				autoBgManager.cancel(jobId, undefined, signal?.reason);
+				autoBgManager.releaseForegroundJob(jobId);
+				throw new ToolAbortError(latestText || "Eval cell aborted");
+>>>>>>> 899836acd5f0
 		}
+<<<<<<< HEAD
 		backgrounded = true;
 		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
+||||||| 571236a1085b
+		backgrounded = true;
+		autoBgManager.backgroundJob(jobId);
+=======
+		if (waitResult.kind !== "promoted") {
+			backgrounded = true;
+			autoBgManager.backgroundJob(jobId);
+		}
+>>>>>>> 899836acd5f0
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
 		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
@@ -581,6 +734,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let backgroundJobIds: Set<string> | undefined;
 		let mediaPaths: Set<string> | undefined;
 		const images: ImageContent[] = [];
+<<<<<<< HEAD
+||||||| 571236a1085b
+		const replies: string[] = [];
+=======
+		const replies: string[] = [];
+		// The latest result each bridged call handed the cell, at the time of that handover.
+		const agentResults = new Map<string, EvalHeldAgentResult>();
+>>>>>>> 899836acd5f0
 		const cellResult: EvalCellResult = {
 			index: 0,
 			title: cell.title,
@@ -616,7 +777,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				if (backgroundJobs) details.backgroundJobs = backgroundJobs;
 			}
 			if (live && images.length > 0) details.images = images;
+<<<<<<< HEAD
 			if (mediaPaths) details.mediaPaths = [...mediaPaths];
+||||||| 571236a1085b
+			if (replies.length > 0) details.replies = live ? [...replies] : replies;
+=======
+			if (replies.length > 0) details.replies = live ? [...replies] : replies;
+			if (!live && agentResults.size > 0) details.agentResults = [...agentResults.values()];
+>>>>>>> 899836acd5f0
 			if (notice) details.notice = notice;
 			return details;
 		};
@@ -678,10 +846,18 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					environment: cell.environment,
 					onChunk: chunk => outputSink.push(chunk),
 					onFileChange: change => changes.add(change),
+<<<<<<< HEAD
 					onMedia: path => {
 						(mediaPaths ??= new Set()).add(path);
 						pushUpdate();
 					},
+||||||| 571236a1085b
+=======
+					onAgentResults: results => {
+						for (const held of results) agentResults.set(held.id, held);
+					},
+					spawnCallId: cell.toolCallId,
+>>>>>>> 899836acd5f0
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();

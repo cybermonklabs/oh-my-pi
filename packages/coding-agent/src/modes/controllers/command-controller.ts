@@ -24,7 +24,14 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
+<<<<<<< HEAD
 import { unsavedModelPresetWarning } from "../../config/model-presets";
+||||||| 571236a1085b
+import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+=======
+import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
+>>>>>>> 0937feb22ad2
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -40,13 +47,19 @@ import {
 	seedAlreadyExists,
 	summarizeMentalModel,
 } from "../../hindsight";
-import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
+import { memoryStatsUnavailableMessage, resolveMemoryBackend, viewMemoryInstructions } from "../../memory-backend";
 import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+<<<<<<< HEAD
 import type { WorkingSpec } from "../../ui/dock";
+||||||| 571236a1085b
+=======
+import type { TranscriptEntryLike } from "../../session/transcript/transcript-entry";
+import type { TranscriptBlock } from "../../ui/shell";
+>>>>>>> 0937feb22ad2
 import { continuesConversation } from "../utils/conversation-position";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
@@ -82,6 +95,17 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
+<<<<<<< HEAD
+||||||| 571236a1085b
+import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
+=======
+import {
+	assertSessionsOnDisk,
+	SessionStorageUnsupportedError,
+	STATS_DISK_ONLY_REASON,
+} from "../../session/session-storage-config";
+import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
+>>>>>>> 0937feb22ad2
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -126,7 +150,15 @@ import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
+<<<<<<< HEAD
 import { cfgTerminalShowImages } from "../settings";
+||||||| 571236a1085b
+import { cfgTerminalShowImages } from "../settings";
+import { cfgProviderAppendOnlyContext } from "../../session/settings";
+=======
+import { cfgTerminalShowImages, cfgTuiScrollbackRows } from "../settings";
+import { cfgProviderAppendOnlyContext } from "../../session/settings";
+>>>>>>> 0937feb22ad2
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
@@ -458,6 +490,13 @@ export class CommandController {
 			return;
 		}
 		try {
+			assertSessionsOnDisk(this.ctx.sessionManager.getStorage(), "/trace", STATS_DISK_ONLY_REASON);
+		} catch (error) {
+			if (!(error instanceof SessionStorageUnsupportedError)) throw error;
+			this.ctx.showError(error.message);
+			return;
+		}
+		try {
 			// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
@@ -556,20 +595,49 @@ export class CommandController {
 			const width = Math.max(1, this.ctx.shell.size().columns);
 			const env = staticEnvironment(currentTheme());
 			const renderedLines: string[] = [];
-			for (const block of this.ctx.shell.transcript.blocks()) {
-				// The terminal draws a blank row between blocks unless both pack as compact rows.
-				if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
-				for (const row of renderBlock(block.node, width, { env }).rows)
-					renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+			const render = (blocks: readonly TranscriptBlock[]): void => {
+				for (const block of blocks) {
+					// The terminal draws a blank row between blocks unless both pack as compact rows.
+					if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
+					for (const row of renderBlock(block.node, width, { env }).rows)
+						renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+				}
+			};
+			// Under `display.historyReplayMessages` the transcript holds only the newest stored history: the rest is
+			// replayed from the session into a transcript of its own, so the dump stays whole.
+			const history = this.ctx.historyBeforeTranscript();
+			if (history.length > 0) {
+				const replica = this.ctx.createTranscriptReplica(
+					history.map((message, index): TranscriptEntryLike => ({
+						type: "message",
+						id: `history-${index}`,
+						parentId: null,
+						timestamp: "",
+						message,
+					})),
+					false,
+				);
+				try {
+					render(replica.blocks());
+				} finally {
+					replica.dispose();
+				}
 			}
+			render(this.ctx.shell.transcript.blocks());
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError("No messages to dump yet.");
 				return;
 			}
+			// The terminal renderer drops the oldest blocks past its scrollback cap: say the dump lacks them.
+			const released = this.ctx.shell.transcript.releasedCount;
+			const note =
+				released > 0
+					? `The ${released} oldest blocks are not in this dump: they left memory past tui.scrollbackRows (${cfgTuiScrollbackRows.get(this.ctx.settings)} rows).`
+					: undefined;
 			const tmpPath = path.join(os.tmpdir(), `${Snowflake.next()}-tmp.txt`);
-			await Bun.write(tmpPath, `${rendered}\n`);
-			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}`);
+			await Bun.write(tmpPath, note ? `${note}\n\n${rendered}\n` : `${rendered}\n`);
+			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}${note ? `\n${note}` : ""}`);
 		} catch (error: unknown) {
 			this.ctx.showError(
 				`Failed to write debug transcript: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -656,9 +724,17 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
+<<<<<<< HEAD
 		const session = this.ctx.commandSession();
 		if (!session) return;
 		const stats = session.getSessionStats();
+||||||| 571236a1085b
+		const stats = this.ctx.session.getSessionStats();
+=======
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
+		const stats = this.ctx.session.getSessionStats();
+>>>>>>> 0937feb22ad2
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
 				? stats.premiumRequests
@@ -1029,6 +1105,7 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1170,7 +1247,24 @@ export class CommandController {
 		const backend = await resolveMemoryBackend(settings);
 
 		if (action === "view") {
+<<<<<<< HEAD
 			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
+||||||| 571236a1085b
+			const payload = await backend.buildDeveloperInstructions(
+				agentDir,
+				this.ctx.sessionManager.getCwd(),
+				this.ctx.settings,
+				this.ctx.session,
+			);
+=======
+			const payload = await viewMemoryInstructions(
+				backend,
+				agentDir,
+				this.ctx.sessionManager.getCwd(),
+				this.ctx.settings,
+				this.ctx.session,
+			);
+>>>>>>> 0937feb22ad2
 			if (!payload) {
 				this.ctx.showWarning("Memory payload is empty (memory backend off, disabled, or no memory available).");
 				return;
@@ -1181,9 +1275,18 @@ export class CommandController {
 
 		if (action === "reset" || action === "clear") {
 			try {
+<<<<<<< HEAD
 				await backend.clear(agentDir, cwd, session);
 				// Cleared memory must leave the prompt now, even while the cache is warm.
 				await session.forceHeadFold();
+||||||| 571236a1085b
+				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
+				await this.ctx.session.refreshBaseSystemPrompt();
+=======
+				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
+				// The cleared recall must not go out again in a request whose context lost it.
+				await this.ctx.session.withdrawMemoryRecall();
+>>>>>>> 0937feb22ad2
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1514,8 +1617,15 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
+<<<<<<< HEAD
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
+||||||| 571236a1085b
+		this.ctx.clearTransientSessionUi();
+		this.ctx.resetTranscript();
+=======
+		this.ctx.replaceResetDisplay();
+>>>>>>> 0937feb22ad2
 
 		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
@@ -1550,10 +1660,20 @@ export class CommandController {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
 		}
+<<<<<<< HEAD
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
 		this.ctx.eventController.resetTranscriptAnchors();
+||||||| 571236a1085b
+		// Drop the rendered transcript so the UI matches the now-empty model
+		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
+		// the session id, title, and transcript file all survive).
+		this.ctx.clearTransientSessionUi();
+		this.ctx.resetTranscript();
+=======
+		this.ctx.replaceResetDisplay();
+>>>>>>> 0937feb22ad2
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi();
@@ -1590,7 +1710,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1683,18 +1803,23 @@ export class CommandController {
 			return;
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
+		let transcriptStored: boolean;
 		try {
-			await fs.access(sourceSessionFile);
+			transcriptStored = await this.ctx.sessionManager.getStorage().exists(sourceSessionFile);
 		} catch {
+			transcriptStored = false;
+		}
+		if (!transcriptStored) {
 			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
 			return;
 		}
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			// The child asks for the model this session asked for (`@upstream` pin kept), not the route serving it.
+			const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
-			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+			if (requestedModel) childArgs.push("--model", formatModelStringWithRouting(requestedModel));
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
 			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
@@ -1775,6 +1900,12 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
+<<<<<<< HEAD
+||||||| 571236a1085b
+		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
+=======
+		if (!(await this.ctx.sessionManager.isSessionOnDisk())) return "the current session has not been persisted yet";
+>>>>>>> 0937feb22ad2
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -1956,6 +2087,9 @@ export class CommandController {
 					error: worktree.cloneError,
 				});
 			}
+			for (const note of worktree.notes ?? []) {
+				this.ctx.showWarning(`Worktree ${worktree.path}: ${note}`);
+			}
 			if (!(await this.#relocateSession(worktree.path))) return false;
 			created = worktree;
 			const cleanup = worktree.keptChanges
@@ -2012,7 +2146,6 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
-
 		const previousState = this.ctx.sessionManager.captureState();
 		try {
 			await this.ctx.session.moveSession(resolvedPath);
@@ -2113,7 +2246,6 @@ export class CommandController {
 		});
 		run.setExpanded(this.ctx.toolOutputExpanded);
 		this.ctx.bashRun = run;
-		// Provisional until the session records the run.
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
@@ -2121,6 +2253,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: current => presentation.admitted(current),
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
@@ -2225,12 +2358,12 @@ export class CommandController {
 		});
 		run.setExpanded(this.ctx.toolOutputExpanded);
 		this.ctx.pythonRun = run;
-		// Provisional until the session records the cell.
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 
 		try {
 			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: current => presentation.admitted(current),
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
@@ -2253,12 +2386,9 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
-
-		if (messageCount < 2) {
+		if (this.ctx.sessionManager.getEntries().filter(entry => entry.type === "message").length < 2) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}
@@ -2282,9 +2412,17 @@ export class CommandController {
 				beforeFlush,
 				mode,
 				options.readerModel,
+				options.origin,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(
+			customInstructions,
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+			options?.origin,
+		);
 	}
 
 	/**
@@ -2360,9 +2498,15 @@ export class CommandController {
 		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
 		// returns before both, so the held follow-ups are released here instead.
 		let compactionFlushes = false;
-		await this.handleCompactCommand(request.instructions, request.mode, () => {
-			compactionFlushes = true;
-		});
+		// A person's `/compact`, queued for the next yield: input from outside the session.
+		await this.handleCompactCommand(
+			request.instructions,
+			request.mode,
+			() => {
+				compactionFlushes = true;
+			},
+			{ origin: "outside" },
+		);
 		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
@@ -2398,10 +2542,17 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		/**
+		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
+		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
+		 * its own `CompactOptions.origin`. The session's compaction gets it.
+		 */
+		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
+<<<<<<< HEAD
 		const options =
 			baseOptions || effectiveMode || readerModel
 				? {
@@ -2410,6 +2561,19 @@ export class CommandController {
 						readerModel: readerModel ?? baseOptions?.readerModel,
 					}
 				: undefined;
+||||||| 571236a1085b
+		const options =
+			baseOptions || effectiveMode || readerModel
+				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
+				: undefined;
+=======
+		const options = {
+			...baseOptions,
+			...(effectiveMode ? { mode: effectiveMode } : {}),
+			...(readerModel ? { readerModel } : {}),
+			...(origin ? { origin } : {}),
+		};
+>>>>>>> 0937feb22ad2
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
 		if (

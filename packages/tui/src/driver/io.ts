@@ -60,7 +60,15 @@ export type TerminalStdinListenerMap = Partial<
 /** The input/lifecycle half of a {@link TerminalDriver}. */
 export interface TerminalInput extends Pick<
 	TerminalDriver,
-	"columns" | "rows" | "capabilities" | "start" | "onInput" | "onResize" | "onCapabilities" | "setTitle"
+	| "columns"
+	| "rows"
+	| "capabilities"
+	| "hasAudience"
+	| "start"
+	| "onInput"
+	| "onResize"
+	| "onCapabilities"
+	| "setTitle"
 > {
 	readonly identity: TerminalIdentity;
 	/** Quiesce input, request a bounded output flush, then consume trailing replies in raw mode. */

@@ -37,6 +37,10 @@ const StdioSpec = type({
 	spawnEnv: "Record<string, string>",
 	timeoutMs: "number",
 	"requestIdFormat?": "'string' | 'number'",
+	"cacheOnly?": "boolean",
+	"catalogKey?": "string",
+	"unresolvedCredentials?": "boolean",
+	"catalogSeed?": "unknown[]",
 });
 const RemoteSpec = type({
 	transport: "'http' | 'sse'",
@@ -45,6 +49,10 @@ const RemoteSpec = type({
 	timeoutMs: "number",
 	"headerPolicy?": "'origin-locked'",
 	"requestIdFormat?": "'string' | 'number'",
+	"cacheOnly?": "boolean",
+	"catalogKey?": "string",
+	"unresolvedCredentials?": "boolean",
+	"catalogSeed?": "unknown[]",
 });
 const PeerState = type({
 	child: { pid: "number", startedAt: "number", stdin: "number", stdout: "number", stderr: "number" },
@@ -105,7 +113,8 @@ export const mcpModule: DaemonModule = {
 		const spec = parseSpec(params);
 		let reply: McpResolveReply;
 		try {
-			reply = { era: await resolver.resolve(spec) };
+			const seed = resolver.catalog(spec);
+			reply = seed === undefined ? { era: await resolver.resolve(spec) } : { seed };
 		} catch (error) {
 			// A rejected call reaches the client as a bare string; the session needs the structured failure.
 			const failure = normalizeMCPTransportError(error, {

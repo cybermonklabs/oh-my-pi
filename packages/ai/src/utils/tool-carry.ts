@@ -1,4 +1,5 @@
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import { isAppendOnlyModel } from "../providers/openai-shared";
 import type { AssistantMessage, Model } from "../types";
 
 /**
@@ -6,9 +7,11 @@ import type { AssistantMessage, Model } from "../types";
  * catalog verified passes them through (`supports-additional-tools`), reached at that host's own
  * endpoint. Codex never carries: its persistent prompt cache folds tool changes into the head.
  * A proxy on a custom `baseUrl` could drop the item with a 200 and hide the tool, which no
- * rejection latch would notice.
+ * rejection latch would notice. A model whose reasoning is bound to its prefix sends them at any
+ * endpoint: a changed declaration there costs it the reasoning of every earlier turn.
  */
 export function sendsAdditionalTools(model: Model): boolean {
+	if (isAppendOnlyModel(model)) return true;
 	const compat = model.compat as { supportsAdditionalTools?: boolean } | undefined;
 	return (
 		model.api === "openai-responses" &&

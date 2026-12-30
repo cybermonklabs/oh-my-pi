@@ -6,11 +6,19 @@
  * decodes it. The terminal backend draws images where the terminal supports
  * a graphics protocol; transcript looks fall back to a `[Image: mime]` line.
  */
+import * as fs from "node:fs";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
 import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+<<<<<<< HEAD
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
+||||||| 571236a1085b
+import { readImageHeaderDimensions } from "../../../utils/image-resize";
+=======
+import { cachedBlobDisplayPath, cachedImageAttachment, isBlobRef, parseBlobRef } from "../../../session/blob-store";
+import { readImageHeaderDimensions } from "../../../utils/image-resize";
+>>>>>>> 899836acd5f0
 
 /** An image content part (base64 bytes). */
 export interface ImagePart {
@@ -21,8 +29,42 @@ export interface ImagePart {
 
 const blobIds = new Map<string, string>();
 
-/** The blob id of a base64 payload (registered once). */
-export function imageBlob(image: ImagePart): string {
+/** Files larger than this stay openable without reading them into a thumbnail. */
+export const FILE_IMAGE_PREVIEW_LIMIT = 16 * 1024 * 1024;
+
+function readCachedPreview(data: string): Buffer | undefined {
+	const file = cachedBlobDisplayPath(data, undefined);
+	if (!file) return undefined;
+	try {
+		const fd = fs.openSync(file, "r");
+		try {
+			const { size } = fs.fstatSync(fd);
+			if (size === 0 || size > FILE_IMAGE_PREVIEW_LIMIT) return undefined;
+			const bytes = Buffer.allocUnsafe(size);
+			for (let offset = 0; offset < size;) {
+				const read = fs.readSync(fd, bytes, offset, size - offset, null);
+				if (read === 0) return undefined;
+				offset += read;
+			}
+			return bytes;
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/** Register inline bytes or a bounded preview of a verified session-cache file. */
+export function imageBlob(image: ImagePart): string | undefined {
+	if (isBlobRef(image.data)) {
+		const hash = parseBlobRef(image.data);
+		if (!hash) return undefined;
+		if (getBlob(hash)) return hash;
+		const bytes = readCachedPreview(image.data);
+		if (!bytes || new Bun.SHA256().update(bytes).digest("hex") !== hash) return undefined;
+		return registerBlob(bytes, image.mimeType);
+	}
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
 	if (id === undefined || !getBlob(id)) {
@@ -32,6 +74,7 @@ export function imageBlob(image: ImagePart): string {
 	return id;
 }
 
+<<<<<<< HEAD
 interface ImageSource extends ImagePart {
 	readonly blob: string;
 	readonly size: ImageHeaderDimensions | undefined;
@@ -39,6 +82,15 @@ interface ImageSource extends ImagePart {
 
 // Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
 const imageSources = new WeakMap<ImagePart, ImageSource>();
+||||||| 571236a1085b
+=======
+export function imagePreview(image: ImagePart) {
+	const blob = imageBlob(image);
+	const bytes = blob ? getBlob(blob)?.bytes : undefined;
+	const file = isBlobRef(image.data) ? cachedImageAttachment(image.data, image.mimeType) : undefined;
+	return { blob, file, size: bytes && readImageHeaderDimensions(bytes) };
+}
+>>>>>>> 899836acd5f0
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
 export function openableImage(filePath: string | undefined): {
@@ -136,9 +188,12 @@ export function ImageNode(props: {
 	readonly title?: string;
 	/** The file the image opens (undefined: not openable). */
 	readonly path?: Reactive<string | undefined>;
+	/** Role shared by the native and terminal image renderers. */
+	readonly role?: string;
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
+<<<<<<< HEAD
 	const { image } = props;
 	let source = imageSources.get(image);
 	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
@@ -148,16 +203,33 @@ export function ImageNode(props: {
 		imageSources.set(image, source);
 	}
 	const { blob, size } = source;
+||||||| 571236a1085b
+	const size = readImageHeaderDimensions(Buffer.from(props.image.data, "base64"));
+=======
+	const { blob, file, size } = imagePreview(props.image);
+	const openPath = () => (props.path === undefined ? file : read(props.path));
+	if (!blob) {
+		const name = props.alt ?? props.title ?? "Image";
+		const path = openPath() ?? file;
+		return path ? <attachment key={props.nodeKey} path={path} name={name} /> : <text text={name} />;
+	}
+>>>>>>> 899836acd5f0
 	return (
 		<image
 			key={props.nodeKey}
 			blob={blob}
+<<<<<<< HEAD
+||||||| 571236a1085b
+			blob={imageBlob(props.image)}
+=======
+			role={props.role}
+>>>>>>> 899836acd5f0
 			w={size?.width}
 			h={size?.height}
 			alt={props.alt}
 			title={props.title}
-			href={() => openableImage(read(props.path)).href}
-			actions={() => openableImage(read(props.path)).actions}
+			href={() => openableImage(openPath()).href}
+			actions={() => openableImage(openPath()).actions}
 			term={inlineImageTerm(props.term)}
 		/>
 	);

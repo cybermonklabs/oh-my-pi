@@ -29,7 +29,7 @@ it.each([false, true])("resets transcript state on /new with a focused subagent:
 		statusLine: { refresh: () => {}, resetActiveTime: () => {} },
 		updateEditorBorderColor: () => {},
 		clearTransientSessionUi: () => {},
-		resetTranscript: () => calls.push("transcript"),
+		replaceResetDisplay: () => calls.push("transcript"),
 		present: () => calls.push("present"),
 		reloadTodos: async () => {},
 		shell: { host: undefined },

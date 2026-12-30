@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	type AuthCredentialStore,
 	AuthStorage,
+	isSameOAuthAccount,
 	REMOTE_REFRESH_SENTINEL,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
@@ -98,6 +99,27 @@ describe("anthropic org-scoped credential identity", () => {
 		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`);
 		await save("anonymous-again", TEAM_ORG, "org");
 		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`, `org:${TEAM_ORG}`);
+	});
+
+	it("keeps a workspace-scoped Console grant beside the same org's subscription grant", async () => {
+		const consoleCredential = (suffix: string) => ({
+			...orgCredential(suffix, TEAM_ORG),
+			workspaceId: "wrkspc_console",
+			loginProvider: "anthropic-console",
+		});
+		await save("team", TEAM_ORG);
+		await fixture.store.upsertAuthCredential("anthropic", consoleCredential("console"));
+		// Re-logins of either kind update their own row only.
+		await save("team-renewed", TEAM_ORG);
+		await fixture.store.upsertAuthCredential("anthropic", consoleCredential("console-renewed"));
+
+		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`, `${EMAIL_KEY}|org:${TEAM_ORG}|workspace:wrkspc_console`);
+		expect(fixture.store.listAuthCredentials("anthropic").map(row => row.credential)).toEqual([
+			expect.objectContaining({ access: "access-team-renewed", orgId: TEAM_ORG }),
+			expect.objectContaining({ access: "access-console-renewed", workspaceId: "wrkspc_console" }),
+		]);
+		// Imports and broker migration must not collapse these rows as one account.
+		expect(isSameOAuthAccount(orgCredential("team", TEAM_ORG), consoleCredential("console"))).toBe(false);
 	});
 
 	it("never claims across organizations or across bases for org-less logins", async () => {

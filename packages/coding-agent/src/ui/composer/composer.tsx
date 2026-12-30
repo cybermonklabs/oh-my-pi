@@ -587,6 +587,8 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
+	/** The last submission refused while {@link setDisableSubmit} held them; `first`: none was refused before it. */
+	#refusedSubmit: { readonly revision: number; readonly first: boolean; readonly broke: boolean } | undefined;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
@@ -1370,6 +1372,16 @@ export class Composer {
 	insertText(text: string): void {
 		this.#closeCompletion();
 		this.#insert(text);
+	}
+
+	/** Insert pasted `text` at the caret: like {@link insertText}, a file path set apart from the word before it. */
+	pasteText(text: string): void {
+		this.insertText(`${this.#pasteGap(text, this.#selectionRange().from)}${text}`);
+	}
+
+	/** The space a pasted file path gets when it would run into the word before `at`; empty for any other paste. */
+	#pasteGap(text: string, at: number): string {
+		return /^[/~.]/.test(text) && /\w/.test(this.#text().charAt(at - 1)) ? " " : "";
 	}
 
 	/** Move the caret to UTF-16 offset `offset` (clamped). */
@@ -2344,6 +2356,7 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
+<<<<<<< HEAD
 			if (enter && !item.inlineAction) this.submit();
 			return;
 		}
@@ -2354,6 +2367,11 @@ export class Composer {
 			if (!before.endsWith(open.prefix) || this.#document.peek().overlapsAtom(from, to)) return;
 			this.#change(from, to, "", from, "edit");
 			item.inlineAction.run();
+||||||| 571236a1085b
+			if (enter) this.submit();
+=======
+			if (enter) this.#enter();
+>>>>>>> 899836acd5f0
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -2367,8 +2385,16 @@ export class Composer {
 		if (!this.#applyCompletionResult(result, start, mentionItem?.secretAtom)) return;
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
+<<<<<<< HEAD
 		if (run) this.submit();
 		else if (name || item.inlineAction || isNamespace) void this.#complete();
+||||||| 571236a1085b
+		if (run) this.submit();
+		else if (name || isNamespace) void this.#complete();
+=======
+		if (run) this.#enter();
+		else if (name || isNamespace) void this.#complete();
+>>>>>>> 899836acd5f0
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
 			else if (!enter) void this.#complete(true);
@@ -2504,6 +2530,8 @@ export class Composer {
 		this.#jump = undefined;
 		const text = this.#text();
 		if (event.len !== text.length) return false;
+		const gap = event.paste ? this.#pasteGap(event.text, event.from) : "";
+		if (gap) event = { ...event, text: `${gap}${event.text}`, cursor: event.cursor + gap.length };
 		if (event.from === event.to && event.text === "") {
 			const before = { text, cursor: this.#cursor() };
 			if (event.cursor !== before.cursor) this.#closeCompletion();
@@ -2727,7 +2755,7 @@ export class Composer {
 			return true;
 		}
 		if (submit && key.raw !== "\n") {
-			this.submit();
+			this.#enter();
 			return true;
 		}
 		if (tab) {
@@ -2845,7 +2873,10 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			this.#refuseSubmit(false);
+			return;
+		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2984,8 +3015,39 @@ export class Composer {
 		this.#imeSafeCursor.set(enabled);
 	}
 
-	setDisableSubmit(disabled: boolean): void {
+	/**
+	 * Refuse submissions while the app cannot take one (startup). Lifting it sends the draft when an Enter
+	 * was refused and the draft is still the one line it was pressed on, unless `sendRefused` is false.
+	 */
+	setDisableSubmit(disabled: boolean, sendRefused = true): void {
 		this.#disableSubmit.set(disabled);
+		if (disabled) return;
+		const refused = this.#refusedSubmit;
+		this.#refusedSubmit = undefined;
+		if (refused?.revision !== this.#revision) return;
+		if (refused.broke) {
+			const end = this.#text().length - 1;
+			this.#change(end, end + 1, "", end, "edit");
+		}
+		if (sendRefused && refused.first && !this.expandedText().includes("\n")) this.submit();
+	}
+
+	/** The Enter key: one that cannot submit yet ends its line, so what is typed or pasted behind it starts the next one. */
+	#enter(): void {
+		if (this.#disableSubmit()) this.#refuseSubmit(true);
+		else this.submit();
+	}
+
+	#refuseSubmit(endsLine: boolean): void {
+		const text = this.#text();
+		const before = this.#refusedSubmit;
+		const same = before?.revision === this.#revision;
+		// Refused again on the same draft: one Enter behind the send button still ends its line, a second one does not.
+		if (text.trim() === "" || (same && (before.broke || !endsLine))) return;
+		const first = !before || (same && before.first);
+		const broke = endsLine && this.#cursor() === text.length;
+		if (broke) this.#change(text.length, text.length, "\n", text.length + 1, "edit");
+		this.#refusedSubmit = { revision: this.#revision, first, broke };
 	}
 
 	/** The app's status facts in the native composer. */

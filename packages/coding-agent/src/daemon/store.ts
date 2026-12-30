@@ -234,27 +234,33 @@ export class DaemonStore {
 		};
 		const serialized = JSON.stringify(values);
 		if (this.#written.get(unit.id) === serialized) return;
-		this.#db.transaction(() => {
-			if (hash !== null && envText !== undefined) {
-				this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, envText);
-			}
-			this.#db
-				.query(
-					`INSERT INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid,
-						pid_started_at, child_fds, module_state, output_offset, owner, completion, pending_completions, updated_at)
-					VALUES ($id, $kind, $scope, $scope_key, $key, $label, $policy, $proc, $env_hash, $snapshot, $pid,
-						$pid_started_at, $child_fds, $module_state, $output_offset, $owner, $completion, $pending_completions, $updated_at)
-					ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, scope_key = excluded.scope_key,
-						key = excluded.key, label = excluded.label, policy = excluded.policy, proc = excluded.proc,
-						env_hash = excluded.env_hash, snapshot = excluded.snapshot, pid = excluded.pid,
-						pid_started_at = excluded.pid_started_at, child_fds = excluded.child_fds,
-						module_state = excluded.module_state, output_offset = excluded.output_offset, owner = excluded.owner,
-						completion = excluded.completion, pending_completions = excluded.pending_completions,
-						updated_at = excluded.updated_at`,
-				)
-				.run({ ...values, $updated_at: Date.now() });
-			this.#collectEnvs();
-		})();
+		try {
+			this.#db.transaction(() => {
+				if (hash !== null && envText !== undefined) {
+					this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, envText);
+				}
+				this.#db
+					.query(
+						`INSERT INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid,
+							pid_started_at, child_fds, module_state, output_offset, owner, completion, pending_completions, updated_at)
+						VALUES ($id, $kind, $scope, $scope_key, $key, $label, $policy, $proc, $env_hash, $snapshot, $pid,
+							$pid_started_at, $child_fds, $module_state, $output_offset, $owner, $completion, $pending_completions, $updated_at)
+						ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, scope_key = excluded.scope_key,
+							key = excluded.key, label = excluded.label, policy = excluded.policy, proc = excluded.proc,
+							env_hash = excluded.env_hash, snapshot = excluded.snapshot, pid = excluded.pid,
+							pid_started_at = excluded.pid_started_at, child_fds = excluded.child_fds,
+							module_state = excluded.module_state, output_offset = excluded.output_offset, owner = excluded.owner,
+							completion = excluded.completion, pending_completions = excluded.pending_completions,
+							updated_at = excluded.updated_at`,
+					)
+					.run({ ...values, $updated_at: Date.now() });
+				this.#collectEnvs();
+			})();
+		} catch (error) {
+			// Unknown on-disk state: force the next saveUnit call to write again.
+			this.#written.delete(unit.id);
+			throw error;
+		}
 		this.#written.set(unit.id, serialized);
 	}
 

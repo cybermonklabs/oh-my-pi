@@ -19,22 +19,23 @@ export interface UnitIdentity {
 }
 
 /** True while the unit has a process (or is about to). */
-export function isLiveUnit(unit: UnitSnapshot | undefined): boolean {
-	return unit !== undefined && unit.state !== "exited" && unit.state !== "failed";
+export function isLiveUnit(unit: UnitSnapshot | undefined | null): boolean {
+	return unit != null && unit.state !== "exited" && unit.state !== "failed";
 }
 
-/** The unit's snapshot, or undefined when the daemon knows no such unit (or did not answer). */
+/** Snapshot, undefined for a known unknown unit, or null when describe did not answer reliably. */
 export async function describeUnit(
 	client: DaemonClient,
 	unit: UnitIdentity | string,
 	signal?: AbortSignal,
-): Promise<UnitSnapshot | undefined> {
+): Promise<UnitSnapshot | undefined | null> {
 	try {
 		return (await client.request({ op: "describe", unit }, signal)).unit;
 	} catch (error) {
 		throwIfAborted(signal);
+		if (error instanceof Error && /^unknown (?:\S+ )?unit\b/i.test(error.message)) return undefined;
 		logger.debug("Daemon describe failed", { error: error instanceof Error ? error.message : String(error) });
-		return undefined;
+		return null;
 	}
 }
 
@@ -46,8 +47,12 @@ export class UnitLease {
 	readonly #unsubscribe: () => void;
 	#lease: string | undefined;
 	#released = false;
+	#retakeVersion = 0;
 
 	constructor(client: DaemonClient, request: OpenRequest, result: OpenResult) {
+		if (typeof result.lease !== "string" || result.lease.length === 0) {
+			throw new Error("Shared browser acquisition requires a granted lease");
+		}
 		this.#client = client;
 		this.#request = request;
 		this.#unit = result.unit;
@@ -63,20 +68,42 @@ export class UnitLease {
 	}
 
 	async #retake(): Promise<void> {
+		const version = ++this.#retakeVersion;
 		this.#lease = undefined;
 		const { kind, scope, key } = this.#request;
 		const current = await describeUnit(this.#client, { kind, scope, key });
-		if (this.#released || !current || !isLiveUnit(current) || current.generation !== this.#unit.generation) return;
+		if (
+			this.#released ||
+			version !== this.#retakeVersion ||
+			!current ||
+			!isLiveUnit(current) ||
+			current.id !== this.#unit.id ||
+			current.startedAt !== this.#unit.startedAt ||
+			current.generation !== this.#unit.generation
+		)
+			return;
 		try {
 			const reopened = await this.#client.open({
 				...this.#request,
+				unitId: this.#unit.id,
+				startedAt: this.#unit.startedAt,
+				generation: this.#unit.generation,
 				replace: false,
 				awaitReady: false,
 				lease: true,
 			});
-			if (this.#released) {
+			if (
+				this.#released ||
+				version !== this.#retakeVersion ||
+				reopened.unit.id !== this.#unit.id ||
+				reopened.unit.startedAt !== this.#unit.startedAt ||
+				reopened.unit.generation !== this.#unit.generation
+			) {
 				if (reopened.lease) await this.#client.release(reopened.lease);
 				return;
+			}
+			if (typeof reopened.lease !== "string" || reopened.lease.length === 0) {
+				throw new Error("Shared browser acquisition requires a granted lease");
 			}
 			this.#lease = reopened.lease;
 		} catch (error) {
@@ -91,6 +118,7 @@ export class UnitLease {
 	async release(): Promise<void> {
 		if (this.#released) return;
 		this.#released = true;
+		this.#retakeVersion++;
 		this.#unsubscribe();
 		const lease = this.#lease;
 		this.#lease = undefined;

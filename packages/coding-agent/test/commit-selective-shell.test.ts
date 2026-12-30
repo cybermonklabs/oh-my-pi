@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import * as os from "node:os";
@@ -10,6 +10,7 @@ import {
 	shellChangeSnapshots,
 } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { openDaemonTouch } from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
@@ -18,6 +19,7 @@ import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { touchFrame } from "./fixtures/touch-wire";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
@@ -60,6 +62,21 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		resetSettingsForTest();
 		await cleanupTempDirs();
 	});
+
+	// What a command's programs write reaches the journal only over the daemon's touch channel, which the test
+	// runner opens only to a daemon of its own. Start it before any command so a missing channel fails here.
+	let isolated: IsolatedDaemon | undefined;
+	beforeAll(async () => {
+		isolated = await IsolatedDaemon.create();
+		// openDaemonTouch() alone gives the daemon 10 s to start; this wait may take as long as the hook.
+		await isolated.client();
+		const route = await openDaemonTouch("commit-selective-shell-warmup");
+		expect(route).toBeDefined();
+		route?.close();
+	}, 30_000);
+	afterAll(async () => {
+		await isolated?.dispose();
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	it("attributes what a command's builtins and redirections wrote, and nothing a spawned program wrote itself", async () => {
 		const root = await repoWith({
@@ -243,7 +260,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
 			expect(records.some(entry => entry.path === path.join(outside, "scratch.txt"))).toBe(false);
 			expect(await Bun.file(path.join(outside, "scratch.txt")).text()).toBe("scratch\n");
-			expect(records.filter(entry => entry.path.includes("/out/"))).toEqual([]);
+			expect(records.filter(entry => path.relative(root, entry.path).startsWith("out/"))).toEqual([]);
 			const notes = records.filter(entry => entry.path === path.join(root, "notes.md"));
 			expect(await journal.snapshots(notes)).toEqual([
 				{ agent: "Main", before: "one\ntwo\n", after: "one\ntwo\nthree\n" },

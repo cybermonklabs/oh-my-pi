@@ -195,6 +195,24 @@ describe("selective commit flow", () => {
 		expect(await repo.git("status", "--porcelain")).toBe("");
 	});
 
+	it("drafts the same changes from a subdirectory as from the root, staged paths outside it included", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "root.ts": "one\n", "user.txt": "one\n", "sub/app.ts": "one\n" });
+		await repo.edit({ "root.ts": "one\ntwo\n", "sub/app.ts": "one\ntwo\n" });
+		await Bun.write(repo.at("user.txt"), "staged by the user\n");
+		await repo.git("add", "user.txt");
+		const read = (draft: Draft) => ({ selected: paths(draft), staged: draft.staged });
+		const fromRoot = read(await repo.draft());
+		expect(fromRoot).toEqual({ selected: ["root.ts", "sub/app.ts"], staged: ["user.txt"] });
+		const previousCwd = process.cwd();
+		try {
+			process.chdir(repo.at("sub"));
+			expect(read(await repo.draft({ cwd: repo.at("sub") }))).toEqual(fromRoot);
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
+
 	it("never selects a second copy of a paragraph already committed during a reorder", async () => {
 		const repo = await emptyRepo();
 		const contents = (order: string, main = "old", other = "old") =>

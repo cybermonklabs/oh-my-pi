@@ -35,6 +35,8 @@ const OPTION_TIERS = {
 	thinkingTitles: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
+	// Narrows how a `none` choice is sent; it names no caller, payer or transport.
+	toolFreeTurn: "client",
 	taskBudget: "client",
 	include: "client",
 	// The gateway builds Anthropic's top-level `compaction` parameter from it.
@@ -52,6 +54,11 @@ const OPTION_TIERS = {
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
 	textVerbosity: "client",
+	// Changes only the caller's own request: a client behind the gateway needs a 429
+	// to reach its fallback chain after one request, not after the gateway's retries.
+	retryRateLimits: "client",
+	// Names a point in the conversation the caller sent with the request.
+	responsesReasoningBoundary: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -103,6 +110,7 @@ const OPTION_TIERS = {
 	liveSteering: "server",
 	maxInFlightRequests: "server",
 	beforeDispatch: "server",
+	wrapTransport: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
 	onResponse: "server",

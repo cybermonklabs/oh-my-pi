@@ -3,6 +3,7 @@ import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/provider
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { withEnv } from "./helpers";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "./helpers/deep-nesting";
 import { testModel } from "./helpers/uai2";
 
 const BINDING_BETA = "thinking-binding-controls-2026-08-01";
@@ -38,7 +39,7 @@ interface CapturedRequest {
 		context_management?: unknown;
 		fallback_credit_token?: string;
 		fallbacks?: unknown;
-		messages?: unknown;
+		messages?: Array<{ role: string; content: string | Array<Record<string, unknown>> }>;
 		output_config?: { effort?: string; task_budget?: unknown };
 		tools?: Array<Record<string, unknown>>;
 	};
@@ -177,6 +178,61 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 		expectExperimentalBetasWithheld(request.beta);
 		// The fresh body's own betas ride, not the saved list describing the old body.
 		expect(request.beta).toContain(EFFORT_BETA);
+	});
+
+	// A frozen redemption must retain tool inputs deeper than the native request writer can serialize.
+	it("redeems a frozen fallback-credit request whose tool arguments nest 50,000 levels", async () => {
+		const input = nestedChain();
+		const request = await captureRequest(off(GATEWAY), {
+			fallbackCreditRedemption: {
+				token: "fct_frozen",
+				prefillClaim: false,
+				params: {
+					model: "claude-fable-5-1",
+					messages: [
+						{ role: "user", content: "hi" },
+						{ role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "inspect", input }] },
+						{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] },
+					],
+					max_tokens: 1024,
+					stream: true,
+				},
+				betas: [],
+				expiresAt: Date.now() + 60_000,
+			},
+		});
+		// The frozen body carries no withheld field, so it is redeemed as frozen.
+		expect(request.body.fallback_credit_token).toBe("fct_frozen");
+		const content = request.body.messages?.[1]?.content;
+		const call = Array.isArray(content) ? content.find(block => block.type === "tool_use") : undefined;
+		expect(nestingOf(call?.input)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	}, 30_000);
+
+	// The check compares a copy the switch's fields were withheld from with a second copy, not with the body: a value
+	// that is not JSON data is copied through JSON (a `Date` as its string), so no copy equals a body that holds one.
+	it("redeems a frozen fallback-credit request whose tool arguments hold a value that is not JSON data", async () => {
+		const request = await captureRequest(off(GATEWAY), {
+			fallbackCreditRedemption: {
+				token: "fct_frozen",
+				prefillClaim: false,
+				params: {
+					model: "claude-fable-5-1",
+					messages: [
+						{ role: "user", content: "hi" },
+						{
+							role: "assistant",
+							content: [{ type: "tool_use", id: "toolu_1", name: "inspect", input: { when: new Date(0) } }],
+						},
+						{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] },
+					],
+					max_tokens: 1024,
+					stream: true,
+				},
+				betas: [],
+				expiresAt: Date.now() + 60_000,
+			},
+		});
+		expect(request.body.fallback_credit_token).toBe("fct_frozen");
 	});
 
 	it("withholds the switch's controls inside server-side fallback entries", async () => {

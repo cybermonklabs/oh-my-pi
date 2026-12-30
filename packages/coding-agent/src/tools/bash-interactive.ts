@@ -1,8 +1,8 @@
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
+import type { ExtensionHostUIContext } from "../extensibility/extensions/runner";
 import { cfgPtyNotify } from "../modes/settings";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
@@ -95,9 +95,14 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 	};
 }
 
-/** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
+/**
+ * Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`.
+ * Production callers use `shellProcessCommand`: that worker sets its own tool OOM adjustment in the CLI
+ * before loading the embedded engine, without wrapping arbitrary argv or changing PTY spawn errors. The
+ * spawn starts it at the nice value of tool processes.
+ */
 export async function runInteractiveBashPty(
-	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+	ui: Pick<ExtensionHostUIContext, "custom">,
 	options: {
 		command: string;
 		application: string;
@@ -228,6 +233,7 @@ export async function runInteractiveBashPty(
 							signal: options.signal,
 							cols: grid.cols,
 							rows: grid.rows,
+							toolNice: true,
 						},
 						(err, chunk) => {
 							if (finished || err || !chunk) return;
@@ -253,6 +259,12 @@ export async function runInteractiveBashPty(
 					sheet = handle;
 				},
 			},
+<<<<<<< HEAD
+||||||| 571236a1085b
+			{ overlay: true },
+=======
+			{ overlay: true, managesStatus: true },
+>>>>>>> 899836acd5f0
 		);
 	} finally {
 		teardown?.();

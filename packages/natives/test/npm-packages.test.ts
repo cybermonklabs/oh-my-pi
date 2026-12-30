@@ -1,5 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { addonSetDigest } from "../scripts/embed-native";
 import { buildLeafManifest, generateNpmPackages } from "../scripts/gen-npm-packages";
 import { useTempDirs } from "./helpers/tnatives1";
 
@@ -58,6 +60,47 @@ describe("generated native npm leaf packages", () => {
 		expect("exports" in manifest).toBe(false);
 		expect(await leafFile("LICENSE").text()).toBe("MIT payload\n");
 		expect(await leafFile("THIRD-PARTY-NOTICES.txt").text()).toBe("Notice payload\n");
+	});
+
+	it("ships one linux-x64 addon when the release's x86-64-v3 addon sits beside it", async () => {
+		// A package install loads only pi_natives.linux-x64.node, so the x86-64-v3 addon, as large as that one,
+		// would be downloaded by every install and loaded by none.
+		const packageDir = await packageWith({
+			LICENSE: "MIT payload\n",
+			"THIRD-PARTY-NOTICES.txt": "Notice payload\n",
+			"native/pi_natives.linux-x64.node": "x86-64-v2",
+			"native/pi_natives.linux-x64-modern.node": "x86-64-v3",
+		});
+
+		const [leaf] = await generateNpmPackages({ packageDir, tags: ["linux-x64"] });
+
+		expect(leaf.files).toEqual(["pi_natives.linux-x64.node"]);
+		expect((await fs.readdir(leaf.dir)).filter(name => name.endsWith(".node"))).toEqual([
+			"pi_natives.linux-x64.node",
+		]);
+		const manifest = await Bun.file(path.join(leaf.dir, "package.json")).json();
+		expect(manifest.nativeAddons.files.map((file: { filename: string }) => file.filename)).toEqual([
+			"pi_natives.linux-x64.node",
+		]);
+	});
+
+	it("records each addon's size and SHA-256, and the set's digest, in the leaf's package.json", async () => {
+		const addons = { "pi_natives.win32-x64.node": "addon bytes" };
+		const packageDir = await packageWith({
+			LICENSE: "MIT payload\n",
+			"THIRD-PARTY-NOTICES.txt": "Notice payload\n",
+			...Object.fromEntries(Object.entries(addons).map(([file, bytes]) => [`native/${file}`, bytes])),
+		});
+
+		const [leaf] = await generateNpmPackages({ packageDir, tags: ["win32-x64"] });
+
+		const files = Object.entries(addons).map(([filename, bytes]) => ({
+			filename,
+			size: bytes.length,
+			sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+		}));
+		const manifest = await Bun.file(path.join(leaf.dir, "package.json")).json();
+		expect(manifest.nativeAddons).toEqual({ digest: addonSetDigest(files), files });
 	});
 
 	it("refuses to stand in another notice for the natives package's own", async () => {

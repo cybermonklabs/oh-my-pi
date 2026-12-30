@@ -1,6 +1,8 @@
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolView, type ToolViewProps } from "../src/tool-render/ToolView";
+import { argsDigest } from "../src/tool-render/util";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
 	return renderToStaticMarkup(<ToolView name={name} defaultOpen {...props} />);
@@ -187,6 +189,39 @@ it("renders batch tasks and numbered steps and labels an unnamed flat spawn by i
 	expect(flat).not.toContain("Then more");
 });
 
+it.each([
+	["initial", "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders."],
+	["wake", "SYSTEM WARNING: Structured subagent replied without calling yield."],
+] as const)("renders metadata-backed %s warnings and counts the real exit status", (missingYield, warning) => {
+	for (const exitCode of [0, 1]) {
+		const output = exitCode === 0 ? `${warning}\n\nreport` : warning;
+		const html = render("task", {
+			result: result({
+				results: [{ id: missingYield, agent: "task", exitCode, output, missingYield }],
+				totalDurationMs: 1,
+			}),
+		});
+		expect(html).toContain("tv-note--warn");
+		expect(html).toContain(warning);
+		expect(html.split(warning).length - 1).toBe(1);
+		expect(html).toContain(exitCode === 0 ? "1 succeeded" : "1 failed");
+		expect(html).not.toContain(exitCode === 0 ? "1 failed" : "1 succeeded");
+	}
+});
+
+it("leaves warning-looking task report text alone without provenance", () => {
+	const warning = "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
+	const html = render("task", {
+		result: result({
+			results: [{ id: "yielded", agent: "task", exitCode: 0, output: `${warning}\n\nordinary yielded report` }],
+			totalDurationMs: 1,
+		}),
+	});
+	expect(html).not.toContain("tv-note--warn");
+	expect(html).toContain(warning);
+	expect(html).toContain("1 succeeded");
+});
+
 it("outlines pending ask fields by legend and falls back to result text if no answers arrive", () => {
 	const html = `<form>
 <fieldset><legend>Storage</legend><input type="radio" name="db" value="sqlite"><input type="radio" name="db" value="pg"></fieldset>
@@ -237,4 +272,89 @@ it("shows checkout notices for both a single edit result and individual files in
 			checkout.checkoutNotice,
 		);
 	}
+});
+
+it("renders a bounded JSON prefix for deeply nested generic arguments instead of overflowing or showing Object text", () => {
+	const args = { deep: nestedChain({ leaf: "BOTTOMMARK" }) };
+	const digest = argsDigest(args);
+	expect(digest).toStartWith('{"deep":{"next":');
+	expect(digest.length).toBeLessThanOrEqual(97);
+	expect(digest).not.toContain("BOTTOMMARK");
+	const html = render("unregistered_deep_tool", { args });
+	expect(html).toContain("next");
+	expect(html).toContain("…");
+	expect(html).not.toContain("[object Object]");
+	expect(html).not.toContain("BOTTOMMARK");
+	expect(html.length).toBeLessThan(20_000);
+});
+
+it("keeps incomplete-server status beside parsed diagnostic findings in shared sessions and exports", () => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: result(
+			{},
+			[
+				"1 error(s):",
+				"a.ts:1:1 [error] successful finding",
+				"Warning a.ts: diagnostics incomplete: biome: native scan killed",
+			].join("\n"),
+		),
+	});
+	expect(html).toContain("successful finding");
+	expect(html).toContain("biome: native scan killed");
+});
+
+const MISSING_BIOME = "diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome";
+const SHORTENED_BIOME = "Biome executable not found for ~/project: biome";
+
+it("shows home directories as ~ in diagnostic status notes beside parsed findings", () => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: result(
+			{},
+			["1 error(s):", "a.ts:1:1 [error] successful finding", `Warning a.ts: ${MISSING_BIOME}`].join("\n"),
+		),
+	});
+	expect(html).toContain("successful finding");
+	expect(html).toContain(SHORTENED_BIOME);
+	expect(html).not.toContain("/home/alice");
+});
+
+it.each([
+	{
+		servers: "every server failed",
+		text: `Error a.ts: all language servers failed\nWarning a.ts: ${MISSING_BIOME}`,
+		isError: true,
+	},
+	{
+		servers: "a clean server beside a failed one",
+		text: `no issues from typescript\nWarning a.ts: ${MISSING_BIOME}`,
+		isError: false,
+	},
+])("shows home directories as ~ in LSP diagnostics without findings when $servers", ({ text, isError }) => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: { ...result({}, text), isError },
+	});
+	expect(html).toContain(SHORTENED_BIOME);
+	expect(html).not.toContain("/home/alice");
+	expect(html.includes("tv-pre--error")).toBe(isError);
+});
+
+it("shows home directories as ~ in write and edit diagnostic summaries, not in file contents", () => {
+	const diagnostics = { server: "biome", messages: [], summary: MISSING_BIOME, errored: false };
+	const write = render("write", {
+		args: { path: "/repo/a.ts", content: "// copied from /home/alice/project/a.ts" },
+		result: result({ diagnostics }),
+	});
+	expect(write).toContain(SHORTENED_BIOME);
+	expect(write).not.toContain("not found for /home/alice");
+	expect(write).toContain("// copied from /home/alice/project/a.ts");
+	const edit = render("edit", {
+		args: { path: "/repo/a.ts" },
+		result: result({ diff: "-old /home/alice/project/a.ts\n+new /home/alice/project/a.ts", diagnostics }),
+	});
+	expect(edit).toContain(SHORTENED_BIOME);
+	expect(edit).not.toContain("not found for /home/alice");
+	expect(edit).toContain("new /home/alice/project/a.ts");
 });

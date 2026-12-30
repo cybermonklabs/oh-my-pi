@@ -76,9 +76,9 @@ class "openai" {
 	}
 	// Starting with GPT-6.2, Responses appends top-level instructions after
 	// input, beyond cache breakpoints. Leading developer messages can cache
-	// on every host, including proxies.
+	// on every host, including proxies. Keep collapsed ids like gpt-52 out.
 	// https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works
-	revision ">=6.2" {
+	revision ">=6.2 <10" {
 		uncached-instructions #true
 	}
 	// Cache entries last at least 30 minutes from their latest write or read.

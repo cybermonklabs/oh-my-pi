@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
 	resolveToolEffect,
+	type SyntheticToolResultDetails,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { toProviderReplayMessage } from "@oh-my-pi/pi-agent-core/replay-policy";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
 import type {
 	AgentContext,
@@ -29,6 +31,7 @@ import type {
 	AssistantMessageEvent,
 	Context,
 	Message,
+	Model,
 	ToolCall,
 	ToolEffect,
 	ToolResultMessage,
@@ -40,12 +43,21 @@ import {
 	type MockResponse,
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import {
 	createAssistantMessage,
 	createHarmonyMitigationModel,
@@ -310,6 +322,53 @@ describe("agentLoop with AgentMessage", () => {
 		}
 	});
 
+	it.each([
+		{ name: "a native prompt", opener: true, queued: false },
+		{ name: "a native prompt with untagged steering", opener: true, queued: true },
+		{ name: "a native prompt with tagged steering", opener: true, queued: true, tag: "queued-input" },
+		{ name: "an untagged queue continuation", opener: false, queued: true },
+	])("opens a turn for a credential resolver waiting on its event: $name", async ({ opener, queued, tag }) => {
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const opened = Promise.withResolvers<void>();
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			getApiKey: async () => {
+				await withTimeout(opened.promise, 2_000, "turn_start did not release the credential wait");
+				return "test-key";
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "turn_start") opened.resolve();
+		});
+		if (queued) agent.steer({ ...createUserMessage("queued steer"), tag });
+		if (opener) await agent.prompt("native prompt");
+		else await agent.continue();
+		expect(agent.state.error).toBeUndefined();
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toHaveLength(Number(opener) + Number(queued));
+	});
+
+	it("delivers a prompt when the input preparation list is empty", async () => {
+		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const prompt = createUserMessage("unprepared prompt");
+		const stream = agentLoop(
+			[prompt],
+			context,
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getInputPreparations: () => [],
+			},
+			undefined,
+			mock.stream,
+		);
+		await stream.result();
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toEqual([prompt]);
+	});
+
 	it("ends gracefully without a provider call after the deadline", async () => {
 		const { events, messages, mock, prompts } = await runLoop({
 			responses: [{ content: ["Too late"] }],
@@ -339,6 +398,114 @@ describe("agentLoop with AgentMessage", () => {
 		expect(result.telemetry?.chats.total).toBe(1);
 		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
 	});
+
+	it.each(["once", "each request", "record only", "credential pause"] as const)(
+		"handles stale input preparation without phantom model calls (%s)",
+		async mode => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+			const input = createUserMessage("staged input");
+			const companion = createUserMessage("draft companion");
+			const commit = vi.fn(() => true);
+			let revision = 0;
+			let prepared = 0;
+			let providerGates = 0;
+			let credentialLookups = 0;
+			const preview = (invalidate: boolean) => {
+				const current = revision;
+				return {
+					systemPrompt: context.systemPrompt,
+					baseSystemPrompt: context.systemPrompt,
+					claimsRecall: false,
+					messages: [companion],
+					isCurrent: () => !invalidate && revision === current,
+					commit,
+				};
+			};
+			const { stream, detailed } = agentLoopDetailed(
+				[input],
+				context,
+				{
+					model: mock.model,
+					convertToLlm: identityConverter,
+					getInputPreparations: () => [
+						{
+							owners: [input],
+							initial: preview(false),
+							isOwned: () => true,
+							prepare: (_base, _signal, forProvider) =>
+								preview(++prepared < 64 && mode === "record only" && !forProvider),
+						},
+					],
+					beforeModelCall: () => {
+						providerGates++;
+						if (mode === "record only") {
+							revision++;
+							return { stop: true };
+						}
+						if (mode === "once" || mode === "each request") {
+							if (providerGates === 1 || (mode === "each request" && providerGates < 64)) revision++;
+						}
+					},
+					getApiKey:
+						mode === "credential pause"
+							? () => {
+									if (++credentialLookups === 1) agentPauseGate.pause();
+									return "test-key";
+								}
+							: undefined,
+					onPauseChange: paused => {
+						if (mode === "credential pause" && paused) {
+							revision++;
+							agentPauseGate.resume();
+						}
+					},
+				},
+				undefined,
+				mock.stream,
+			);
+			try {
+				if (mode === "each request") {
+					const error = "Input context changed again before the model request could start";
+					await expect(detailed()).rejects.toThrow(error);
+					const recorded: AgentMessage[] = [];
+					await expect(
+						(async () => {
+							for await (const event of stream) {
+								if (event.type === "message_end") recorded.push(event.message);
+							}
+						})(),
+					).rejects.toThrow(error);
+					expect(recorded).toEqual([input]);
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(2);
+					expect(prepared).toBe(2);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				const result = await detailed();
+				if (mode === "record only") {
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(1);
+					expect(prepared).toBe(2);
+					expect(result.messages).toEqual([input]);
+					expect(result.telemetry?.stepCount).toBe(0);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				expect(mock.calls).toHaveLength(1);
+				expect(providerGates).toBe(2);
+				expect(prepared).toBe(2);
+				expect(commit).toHaveBeenCalledTimes(1);
+				expect(result.telemetry?.stepCount).toBe(1);
+				expect(result.telemetry?.chats.total).toBe(1);
+				expect(result.telemetry?.errors.total).toBe(0);
+				if (mode === "credential pause") expect(credentialLookups).toBe(2);
+			} finally {
+				if (mode === "credential pause") agentPauseGate.resume();
+			}
+		},
+	);
 
 	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
 		const secondCallRoles: string[] = [];
@@ -626,6 +793,53 @@ describe("agentLoop with AgentMessage", () => {
 		expect(start.args).toEqual({ __parseError: parseError.__parseError });
 	});
 
+	it("runs a strict tool whose valid arguments nest past JSON.stringify's reach", async () => {
+		const received: unknown[] = [];
+		const toolSchema = type({ data: "object" });
+		const tool: AgentTool<typeof toolSchema, { data: object }> = {
+			name: "store",
+			label: "Store",
+			description: "Store tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				received.push(params.data);
+				return { content: [{ type: "text", text: "stored" }] };
+			},
+		};
+		const { messages } = await runLoop({
+			tools: [tool],
+			responses: [{ content: [call("store", { data: nestedChain() }, "tool-1")] }, DONE],
+		});
+
+		expect(toolResults(messages)[0]?.isError).toBe(false);
+		expect(received.map(nestingOf)).toEqual([{ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } }]);
+	});
+
+	it("reports deep invalid arguments as a schema error with their complete received JSON", async () => {
+		const toolSchema = type({ count: "number" });
+		const tool: AgentTool<typeof toolSchema, { count: number }> = {
+			name: "count",
+			label: "Count",
+			description: "Count tool",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [] };
+			},
+		};
+		const { messages } = await runLoop({
+			tools: [tool],
+			responses: [{ content: [call("count", { count: nestedChain() }, "tool-1")] }, DONE],
+		});
+
+		const result = toolResults(messages)[0];
+		expect(result?.isError).toBe(true);
+		const text = toolResultText(result);
+		expect(text).toStartWith(
+			'Validation failed for tool "count":\n  - count: count must be a number (was an object)',
+		);
+		expect(text).toEndWith(`Received arguments:\n{"count":${nestedChainJson()}}`);
+	});
+
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
 		const executed: string[] = [];
 		const { messages } = await runLoop({
@@ -798,13 +1012,61 @@ describe("agentLoop with AgentMessage", () => {
 			expect(text).not.toContain("Tool execution failed due to an error");
 			expect(text.toLowerCase()).toContain("not executed");
 			expect(text.toLowerCase()).toContain("provider");
-			expect(text).toContain(upstream);
+			expect(text).not.toContain(upstream);
+			const replay = toProviderReplayMessage(result);
+			expect(replay).toBeDefined();
+			expect(textOf(replay!)).not.toContain(upstream);
 			const marker = { __synthetic: true, source: "assistant_stop_error", executed: false };
 			expect(result.details).toEqual({ ...marker, upstreamError: upstream });
 			const [end] = eventsOf(events, "tool_execution_end");
 			expect(end.isError).toBe(true);
 			expect(end.result.details).toMatchObject(marker);
 		});
+
+		it.each(["error", "aborted"] as const)(
+			"keeps per-tool local instructions separate from the provider report on an %s stop",
+			async stopReason => {
+				const upstream = "provider stopped the request";
+				const localReason = "TTSR matched rule: no-unwrap";
+				const matched = call("echo", { value: "matched" }, "matched");
+				const sibling = call("echo", { value: "sibling" }, "sibling");
+				const partial: AssistantMessage = {
+					...createAssistantMessage([matched, sibling], stopReason),
+					errorMessage: upstream,
+					toolCallAbortMessages: { matched: localReason },
+				};
+				const executed: string[] = [];
+				const { messages, events } = await runLoop({
+					tools: [echoTool(executed)],
+					streamFn: scriptedStream([
+						{ type: "start", partial },
+						{ type: "toolcall_end", contentIndex: 0, toolCall: matched, partial },
+						{ type: "toolcall_end", contentIndex: 1, toolCall: sibling, partial },
+						{ type: "error", reason: stopReason, error: partial },
+					]),
+				});
+
+				expect(executed).toEqual([]);
+				const results = toolResults(messages);
+				expect(results.map(result => result.toolCallId)).toEqual(["matched", "sibling"]);
+				expect(textOf(results[0])).toContain(localReason);
+				expect(textOf(results[1])).not.toContain(localReason);
+				for (const result of results) {
+					expect(textOf(result)).not.toContain(upstream);
+					expect(result.details).toMatchObject({
+						__synthetic: true,
+						source: `assistant_stop_${stopReason}`,
+						executed: false,
+						upstreamError: upstream,
+					});
+				}
+				expect(textOf(toProviderReplayMessage(results[0]))).toContain(localReason);
+				for (const event of eventsOf(events, "tool_execution_end")) {
+					expect(JSON.stringify(event.result.content)).not.toContain(upstream);
+					expect(event.result.details).toMatchObject({ upstreamError: upstream });
+				}
+			},
+		);
 	});
 
 	describe("fallback tool resolution", () => {
@@ -2350,6 +2612,41 @@ describe("agentLoop pre-model-call gate", () => {
 		return () => (++calls === n ? overBudget : undefined);
 	};
 
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"] };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"] };
+				},
+			],
+		});
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			// The mock consumes and reports the real dispatch at its request boundary.
+			streamFn: mock.stream,
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		agent.setBeforeModelCall(stopOnCall(2));
+		await agent.prompt("first");
+		note = "status: busy";
+		await agent.prompt("second");
+		await agent.prompt("third");
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1]?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(contexts[1]?.messages[0])).toBe(true);
+	});
+
 	it("gates the provider-bound context before opening the initial turn", async () => {
 		const providerMessage = createUserMessage("provider") as Message;
 		let pending = true;
@@ -2659,6 +2956,393 @@ describe("agentLoop pre-model-call gate", () => {
 			model: retryModel.id,
 		});
 	});
+
+	// A gate that ends a run to hand the task to another model (a return to the requested
+	// model) stops only where a request opens a new turn. The loop says so with each call (`turnBoundary`).
+	it("tells the gate a Harmony re-sample inside the open turn is no turn boundary, so a gate that stops only at one lets it through", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }, { content: ["recovered"] }],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: harmonyMitigationModel,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+
+		// The first request of the run and the re-sample of the open turn are no turn boundary: both went out.
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(events.filter(event => event.type === "turn_start")).toHaveLength(1);
+		expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
+		const final = messages.at(-1);
+		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
+		expect(final.stopReason).toBe("stop");
+		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	it("tells the gate a Harmony re-sample after a completed tool turn is no turn boundary: the request after the tool turn is one, its re-sample in the open turn is not", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["Some prose. analysis to=functions.edit code"] },
+				{ content: ["recovered"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: harmonyMitigationModel,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(executed).toEqual(["first"]);
+		expect(boundaries).toEqual([false, true, false]);
+		expect(mock.calls).toHaveLength(3);
+		const final = messages.at(-1);
+		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
+		expect(final.stopReason).toBe("stop");
+	});
+
+	it("tells the gate the request after a completed tool turn opens a new turn; a stop there records its input, leaves no turn open and adds no stop reply", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["should not be reached"] },
+			],
+		});
+		const calls: Array<{ turnBoundary: boolean | undefined; model: string | undefined }> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				calls.push({ turnBoundary: call?.turnBoundary, model: call?.model.id });
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+
+		expect(calls).toEqual([
+			{ turnBoundary: false, model: mock.model.id },
+			{ turnBoundary: true, model: mock.model.id },
+		]);
+		expect(mock.calls).toHaveLength(1);
+		expect(executed).toEqual(["first"]);
+		expect(events.filter(event => event.type === "turn_end")).toHaveLength(
+			events.filter(event => event.type === "turn_start").length,
+		);
+		// The run ends on the tool's result, which the next run answers: no aborted reply stands in for the stop.
+		expect(messages.at(-1)?.role).toBe("toolResult");
+		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	it("tells the gate a re-sample of a paused reply (pause_turn) is no turn boundary", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			responses: [
+				{ content: ["progress so far"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		// The re-sample continues the paused reply, which a new run could not answer: it is no turn boundary.
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+	it("sends a per-call message rebuilt with the same text as history", async () => {
+		const mock = createMockModel({ handler: { content: ["done"], responseHeaders: {} } });
+		let timestamp = 0;
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			transformContext: async messages => {
+				const note: Message = { role: "user", content: "unchanged status", timestamp: ++timestamp };
+				markPerCallContextMessage(note);
+				return [note, ...messages];
+			},
+		});
+		await agent.prompt("first");
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(mock.calls).toHaveLength(3);
+		const [first, second, third] = mock.calls.map(({ context }) => context.messages[0]);
+		expect(isPerCallContextMessage(first)).toBe(true);
+		expect(isPerCallContextMessage(second)).toBe(false);
+		expect(second?.content).toBe("unchanged status");
+		expect(isPerCallContextMessage(third)).toBe(false);
+		expect(third?.content).toBe("unchanged status");
+	});
+
+	// A continuation the loop makes as the rest of the same turn is no turn boundary, whatever
+	// input the boundary folded in after the reply it continues.
+	it("tells the gate a pause_turn re-sample is no turn boundary when a steer queued during the paused reply joins it", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			responses: [
+				{ content: ["progress so far"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				{ content: ["done"] },
+			],
+		});
+		let steered = false;
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getSteeringMessages: async () => {
+				if (steered || mock.calls.length === 0) return [];
+				steered = true;
+				return [createUserMessage("steer during the paused reply")];
+			},
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(steered).toBe(true);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("tells the gate the re-sample after a paused reply's (pause_turn) tool calls ran is no turn boundary: the paused turn is still open", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "paused" } }],
+					stopReason: "stop",
+					stopDetails: { type: "pause_turn" },
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		expect(executed).toEqual(["paused"]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("tells the gate the continuation after a reply cut at its output limit (length) is no turn boundary", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "cut" } }],
+					stopReason: "length",
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The cut call is paired with a skipped result and the turn goes on: the continuation is the rest of this turn.
+		expect(executed).toEqual([]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("tells the gate a soft tool requirement's forced turn is no turn boundary, and the turn after the required call is", async () => {
+		const executed: string[] = [];
+		const required: ValueTool = { ...echoTool(executed), name: "required" };
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed), required] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "detour" } }] },
+				{ content: [{ type: "toolCall", id: "tool-2", name: "required", arguments: { value: "required" } }] },
+				{ content: ["should not be reached"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getToolChoice: () => ({ soft: true, id: "pending-action", toolName: "required", reminder: [] }),
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The detour is skipped and the next request forces the required tool (the same turn); once it ran, the next
+		// request opens a new turn, where a gate may stop.
+		expect(executed).toEqual(["required"]);
+		expect(boundaries).toEqual([false, false, true]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	// The agent passes the call's turn-boundary information to its host gate
+	// and to every added gate.
+	it("passes the turn-boundary information and the request's model to the host gate and to every added gate", async () => {
+		const executed: string[] = [];
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({
+			initialState: { model: mock.model, tools: [echoTool(executed)] },
+			streamFn: mock.stream,
+		});
+		const seen: Record<"host" | "first" | "second", Array<[boolean | undefined, string | undefined]>> = {
+			host: [],
+			first: [],
+			second: [],
+		};
+		agent.setBeforeModelCall((_context, _signal, call) => {
+			seen.host.push([call?.turnBoundary, call?.model.id]);
+		});
+		agent.addBeforeModelCall((_context, _signal, call) => {
+			seen.first.push([call?.turnBoundary, call?.model.id]);
+		});
+		agent.addBeforeModelCall((_context, _signal, call) => {
+			seen.second.push([call?.turnBoundary, call?.model.id]);
+		});
+
+		await agent.prompt("start");
+
+		const expected: Array<[boolean, string]> = [
+			[false, mock.model.id],
+			[true, mock.model.id],
+		];
+		expect(seen).toEqual({ host: expected, first: expected, second: expected });
+		expect(executed).toEqual(["first"]);
+	});
+
+	// A host whose gate is always registered (a return to the requested model) must not change what a user
+	// abort before the next request leaves: the interrupted turn a retry resumes, never a clean stop.
+	it.each([
+		["no gate", "none"],
+		["a gate that lets the request through", "pass"],
+		["a gate the abort lands in while it awaits", "await"],
+	] as const)(
+		"an abort before the request after a tool turn ends that turn aborted, whatever the gates: %s",
+		async (_label, gate) => {
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+					{ content: ["should not be reached"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: mock.model, tools: [echoTool(executed)] },
+				streamFn: mock.stream,
+			});
+			if (gate === "pass") agent.addBeforeModelCall(() => undefined);
+			if (gate === "await") {
+				agent.addBeforeModelCall(async () => {
+					if (executed.length === 0) return undefined;
+					agent.abort();
+					// The gate goes on after the abort, as a gate reading a key does, then lets the request through.
+					await Promise.resolve();
+					return undefined;
+				});
+			} else {
+				agent.addBeforeModelCallHook(() => {
+					if (executed.length === 1) agent.abort();
+				});
+			}
+			const events: AgentEvent[] = [];
+			agent.subscribe(event => events.push(event));
+
+			await agent.prompt("start");
+
+			expect(mock.calls).toHaveLength(1);
+			expect(executed).toEqual(["first"]);
+			const last = agent.state.messages.at(-1);
+			if (last?.role !== "assistant") throw new Error("expected the aborted reply that ends the interrupted turn");
+			expect(last.stopReason).toBe("aborted");
+			expect(events.filter(event => event.type === "turn_end")).toHaveLength(
+				events.filter(event => event.type === "turn_start").length,
+			);
+		},
+	);
 
 	it("closes an open Harmony retry turn when abort lands inside the retry gate", async () => {
 		const controller = new AbortController();
@@ -3556,6 +4240,659 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
 	});
 
+	describe("cut tool calls, numbered and over Responses", () => {
+	const replySchema = type({ text: "string" });
+	const cutReplyTool: AgentTool<typeof replySchema> = {
+		name: "reply",
+		label: "Reply",
+		description: "Reply tool",
+		parameters: replySchema,
+		async execute() {
+			throw new Error("cut calls must not execute");
+		},
+	};
+	const cut = (n: number): MockResponse => ({
+		content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
+		stopReason: "length",
+	});
+	const silentPause: MockResponse = { content: [], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+	it("ends the run on a length turn after three cut-call continuations in a row", async () => {
+		const mock = createMockModel({
+			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), { content: ["done"] }],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// The first cut and three continuations, each call paired with its `length` result; the run
+		// then ends on the fourth cut turn for the caller's length recovery.
+		expect(mock.calls).toHaveLength(4);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+		]);
+		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("does not restart the cut-call continuation count on text in a cut reply", async () => {
+		const cutWithText = (n: number): MockResponse => ({
+			content: [
+				"Writing the file now.",
+				{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } },
+			],
+			stopReason: "length",
+		});
+		const mock = createMockModel({
+			responses: [
+				cutWithText(1),
+				cutWithText(2),
+				cutWithText(3),
+				cutWithText(4),
+				cutWithText(5),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// Text before a call the output limit cut is no progress: the run still ends on the fourth cut.
+		expect(mock.calls).toHaveLength(4);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("restarts the cut-call continuation count after a text reply and a follow-up", async () => {
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: ["first task done"] },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// The text reply ends the first run of cuts, so the follow-up task gets its own three
+		// continuations: three cuts, the text, then four cuts before the run ends.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+		]);
+		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+	it("restarts the cut-call continuation count for new input after the cap ends a run of cuts", async () => {
+		const mock = createMockModel({
+			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), cut(7), cut(8), { content: ["done"] }],
+		});
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// The cap ends the first task on its fourth cut; the follow-up task taken in the same run
+		// gets its own three continuations before the cap ends it too.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+			"cut-8",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-8" });
+	});
+	it("does not restart the cut-call continuation count on a pause with no visible text", async () => {
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				silentPause,
+				cut(2),
+				silentPause,
+				cut(3),
+				silentPause,
+				cut(4),
+				silentPause,
+				cut(5),
+				silentPause,
+				cut(6),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// A silent pause is no progress, so the cuts around it still count in a row: the run ends
+		// on the fourth cut, after three pauses.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("restarts the cut-call continuation count on a pause with visible text", async () => {
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: ["Still reading the files."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// Visible text is progress the person sees, so the cuts after it get their own three
+		// continuations: three cuts, the pause, then four cuts.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+	it("restarts the cut-call continuation count for a follow-up after a tool-free turn stops", async () => {
+		const mock = createMockModel({
+			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), cut(7), cut(8), cut(9), { content: ["done"] }],
+		});
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+		let resolutions = 0;
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				// A turn that takes no tool call needs an Anthropic Messages model.
+				model: { ...mock.model, api: "anthropic-messages" },
+				convertToLlm: identityConverter,
+				// The fourth request opens a turn that takes no tool call.
+				getToolChoice: () => (++resolutions === 4 ? "none" : undefined),
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// Three ordinary cuts spend the count; the tool-free turn's cut gets its one continuation
+		// and its second cut stops the run. The follow-up task then gets its own three continuations.
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-9" });
+	});
+	it("gives a turn that takes no tool call its one continuation", async () => {
+		const mock = createMockModel({
+			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), { content: ["done"] }],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				// A turn that takes no tool call needs an Anthropic Messages model.
+				model: { ...mock.model, api: "anthropic-messages" },
+				convertToLlm: identityConverter,
+				getToolChoice: () => "none",
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// The first cut gets its one continuation with a hard `none`; the second cut ends the run.
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-2" });
+	});
+	it("does not restart the cut-call continuation count on a call the hook blocks", async () => {
+		const blocked = (n: number): MockResponse => ({
+			content: [{ type: "toolCall", id: `blocked-${n}`, name: "reply", arguments: { text: "The sea." } }],
+		});
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				blocked(1),
+				cut(2),
+				blocked(2),
+				cut(3),
+				blocked(3),
+				cut(4),
+				blocked(4),
+				cut(5),
+				blocked(5),
+				cut(6),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// A blocked call never runs, so it is no progress: the run ends on the fourth cut.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("restarts the cut-call continuation count after a tool call runs", async () => {
+		const executed: string[] = [];
+		const echoSchema = type({ value: "string" });
+		const echoTool: AgentTool<typeof echoSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: echoSchema,
+			async execute(_id, params) {
+				executed.push(params.value);
+				return { content: [{ type: "text", text: params.value }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: [{ type: "toolCall", id: "echo-1", name: "echo", arguments: { value: "real" } }] },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool, echoTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// The call that runs is progress, so the cuts after it get their own three continuations.
+		expect(executed).toEqual(["real"]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+	/**
+	 * Runs the loop on the real Responses provider against a loopback server that answers request `n`
+	 * with the scripted stream `turns[n]`, and with a final answer once they run out.
+	 */
+	const runResponsesLoopback = async (turns: readonly (readonly object[])[], tools: AgentTool<any>[]) => {
+		const answer = [
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "message",
+					id: "msg_done",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: "done", annotations: [] }],
+				},
+			},
+			{ type: "response.completed", response: { id: "resp_done", status: "completed" } },
+		];
+		let requests = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				const events = turns[requests++] ?? answer;
+				return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+		});
+		try {
+			const model = buildModel({
+				api: "openai-responses",
+				provider: "openai",
+				id: "gpt-test",
+				name: "GPT Test",
+				baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				contextWindow: 8192,
+				maxTokens: 2048,
+				input: ["text", "image"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			// The local server reads no key; the provider needs one to send the request.
+			const placeholderKey = "test-key";
+			const messages = await agentLoop(
+				[createUserMessage("reply")],
+				{ systemPrompt: [""], messages: [], tools },
+				{ model, convertToLlm: identityConverter },
+				undefined,
+				(streamModel, context, options) =>
+					streamOpenAIResponses(streamModel as Model<"openai-responses">, context, {
+						...options,
+						apiKey: placeholderKey,
+					}),
+			).result();
+			return { requests, messages };
+		} finally {
+			server.stop(true);
+		}
+	};
+	const maxOutputCut = (output?: object[]) => ({
+		type: "response.incomplete",
+		response: { id: "resp_cut", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output },
+	});
+	/** A `reply` call that the output bound cuts inside its arguments. */
+	const cutTurn = (n: number): object[] => [
+		{
+			type: "response.output_item.added",
+			output_index: 0,
+			item: { type: "function_call", id: `fc_cut_${n}`, call_id: `call_cut_${n}`, name: "reply", arguments: "" },
+		},
+		{
+			type: "response.function_call_arguments.delta",
+			output_index: 0,
+			item_id: `fc_cut_${n}`,
+			delta: '{"text":"The se',
+		},
+		maxOutputCut(),
+	];
+	it.each([
+		{
+			name: "an image-only pause restarts it",
+			pause: [
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: {
+						type: "image_generation_call",
+						id: "ig_1",
+						status: "completed",
+						result:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+					},
+				},
+				{ type: "response.completed", response: { id: "resp_image", status: "completed", end_turn: false } },
+			],
+			// Three cuts, the pause, then four cuts.
+			requests: 8,
+		},
+		{
+			name: "a hosted web search pause with no answer does not restart it",
+			pause: [
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: {
+						type: "web_search_call",
+						id: "ws_1",
+						status: "completed",
+						action: { type: "search", query: "sea" },
+					},
+				},
+				{ type: "response.completed", response: { id: "resp_search", status: "completed" } },
+			],
+			// Three cuts, the pause, then the fourth cut ends the run.
+			requests: 5,
+		},
+	])("decides the cut-call continuation count over Responses: $name", async ({ pause, requests }) => {
+		const turns = [cutTurn(1), cutTurn(2), cutTurn(3), pause, cutTurn(4), cutTurn(5), cutTurn(6), cutTurn(7)];
+
+		const result = await runResponsesLoopback(turns, [cutReplyTool]);
+
+		// The decoder pauses the turn (an image with `end_turn: false`, a search with no answer).
+		const pauses = result.messages.filter(m => m.role === "assistant" && m.stopDetails?.type === "pause_turn");
+		expect(pauses).toHaveLength(1);
+		expect(result.requests).toBe(requests);
+		expect(result.messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+	});
+	it.each([
+		{ name: "the same call id, the cut item listed first", wholeCallId: "call_shared", order: ["cut", "whole"] },
+		{ name: "the same call id, the cut item listed last", wholeCallId: "call_shared", order: ["whole", "cut"] },
+		{ name: "distinct call ids", wholeCallId: "call_whole", order: ["cut", "whole"] },
+	])(
+		"runs no call of a cut turn over Responses beside a completed sibling with $name",
+		async ({ wholeCallId, order }) => {
+			const executed: string[] = [];
+			const cut = { type: "function_call", id: "fc_cut", call_id: "call_shared", name: "echo", arguments: "" };
+			const whole = { type: "function_call", id: "fc_whole", call_id: wholeCallId, name: "echo", arguments: "" };
+			const cutArguments = '{"value":"fir';
+			const wholeArguments = '{"value":"second"}';
+			const listed: Record<string, object> = {
+				cut: { ...cut, arguments: cutArguments, status: "incomplete" },
+				whole: { ...whole, arguments: wholeArguments, status: "completed" },
+			};
+			const turn = [
+				{ type: "response.output_item.added", output_index: 0, item: cut },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_cut", delta: cutArguments },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_cut", arguments: "" },
+				{ type: "response.output_item.added", output_index: 1, item: whole },
+				{
+					type: "response.function_call_arguments.delta",
+					output_index: 1,
+					item_id: "fc_whole",
+					delta: wholeArguments,
+				},
+				{
+					type: "response.function_call_arguments.done",
+					output_index: 1,
+					item_id: "fc_whole",
+					arguments: wholeArguments,
+				},
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: { ...whole, arguments: wholeArguments, status: "completed" },
+				},
+				maxOutputCut(order.map(key => listed[key])),
+			];
+
+			const result = await runResponsesLoopback([turn], [echoTool(executed)]);
+
+			// The cut call keeps the turn at `length`, so neither call runs; the loop samples once more.
+			expect(executed).toEqual([]);
+			expect(result.requests).toBe(2);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		},
+	);
+	describe("the max-output cut decision over Responses", () => {
+		type Key = { index?: number; id?: string };
+		type EchoCall = { type: "function_call"; id?: string; call_id: string; name: "echo"; arguments: string };
+		const first = '{"value":"first"}';
+		const second = '{"value":"second"}';
+		const cutSecond = '{"value":"sec';
+		const echoCall = (callId: string, id?: string): EchoCall => ({
+			type: "function_call",
+			...(id === undefined ? {} : { id }),
+			call_id: callId,
+			name: "echo",
+			arguments: "",
+		});
+		const keyOf = ({ index, id }: Key) => ({
+			...(index === undefined ? {} : { output_index: index }),
+			...(id === undefined ? {} : { item_id: id }),
+		});
+		const added = (item: EchoCall, index?: number) => ({
+			type: "response.output_item.added",
+			...(index === undefined ? {} : { output_index: index }),
+			item,
+		});
+		const delta = (key: Key, text: string) => ({
+			type: "response.function_call_arguments.delta",
+			...keyOf(key),
+			delta: text,
+		});
+		const argsDone = (key: Key, args: string) => ({
+			type: "response.function_call_arguments.done",
+			...keyOf(key),
+			arguments: args,
+		});
+		const listed = (item: EchoCall, args: string, status: string) => ({ ...item, arguments: args, status });
+		const finishedAt = (item: EchoCall, index: number, args: string) => [
+			added(item, index),
+			delta({ index, id: item.id }, args),
+			argsDone({ index, id: item.id }, args),
+		];
+		const cutAt = (item: EchoCall, index: number) => [
+			added(item, index),
+			delta({ index, id: item.id }, cutSecond),
+			argsDone({ index, id: item.id }, ""),
+		];
+		const same = echoCall("call_shared", "fc_same");
+		const sharedPair = [...cutAt(same, 0), ...finishedAt(same, 1, second)];
+		const sharedWholeDone = {
+			type: "response.output_item.done",
+			output_index: 1,
+			item: { ...same, arguments: second, status: "completed" },
+		};
+
+		it.each([
+			{
+				name: "two calls sharing an item id and no output index, the first call's .done reaching the second (R2)",
+				turn: [
+					added(echoCall("call_a", "fc_dup")),
+					delta({ id: "fc_dup" }, first),
+					added(echoCall("call_b", "fc_dup")),
+					argsDone({ id: "fc_dup" }, first),
+					delta({ id: "fc_dup" }, cutSecond),
+					maxOutputCut(),
+				],
+			},
+			{
+				name: "events that name no call, the second call's .done reaching the first",
+				turn: [
+					added(echoCall("call_a")),
+					added(echoCall("call_b")),
+					delta({}, cutSecond),
+					delta({}, first),
+					argsDone({}, first),
+					maxOutputCut(),
+				],
+			},
+			{
+				name: "two calls sharing call id and item id, the cut one not listed (Gemini 8b)",
+				turn: [...sharedPair, sharedWholeDone, maxOutputCut([listed(same, second, "completed")])],
+			},
+			{
+				name: "two calls sharing call id and item id, the cut one listed in_progress (Gemini 8c)",
+				turn: [
+					...sharedPair,
+					sharedWholeDone,
+					maxOutputCut([listed(same, second, "completed"), listed(same, cutSecond, "in_progress")]),
+				],
+			},
+			{
+				name: "two calls sharing call id and item id, the whole one never closing its item (reviewer input 2)",
+				turn: [...sharedPair, maxOutputCut([listed(same, second, "completed")])],
+			},
+			{
+				name: "a cut call whose item id two entries share, completed and in_progress (Gemini 10)",
+				turn: [
+					...cutAt(echoCall("call_a", "fc_1"), 0),
+					maxOutputCut([
+						listed(echoCall("call_a", "fc_1"), second, "completed"),
+						listed(echoCall("call_a", "fc_1"), cutSecond, "in_progress"),
+					]),
+				],
+			},
+			{
+				name: "a cut call whose item id two completed entries share (reviewer input 1)",
+				turn: [
+					...cutAt(echoCall("call_a", "fc_1"), 0),
+					maxOutputCut([
+						listed(echoCall("call_a", "fc_1"), second, "completed"),
+						listed(echoCall("call_a", "fc_1"), cutSecond, "completed"),
+					]),
+				],
+			},
+		])("runs no call of a max-output turn with $name", async ({ turn }) => {
+			const executed: string[] = [];
+
+			const result = await runResponsesLoopback([turn], [echoTool(executed)]);
+
+			expect(executed).toEqual([]);
+			expect(result.requests).toBe(2);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		});
+
+		it("runs each finished call of a max-output turn with its own arguments", async () => {
+			const executed: string[] = [];
+			const turn = [
+				...finishedAt(echoCall("call_a", "fc_a"), 0, first),
+				...finishedAt(echoCall("call_b", "fc_b"), 1, second),
+				maxOutputCut([listed(echoCall("call_a", "fc_a"), second, "completed")]),
+			];
+
+			const result = await runResponsesLoopback([turn], [echoTool(executed)]);
+
+			expect(executed).toEqual(["first", "second"]);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "toolUse" });
+		});
+	});
+	});
+
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const { events } = await runLoop({
 			tools: [
@@ -3592,6 +4929,7 @@ describe("agentLoop passive additionalContext", () => {
 			const [result] = toolResults(messages);
 			expect(result).toMatchObject({ toolCallId: "tc-late-1", isError: true });
 			expect(textOf(result)).toContain("Deadline exceeded");
+			expect((result.details as SyntheticToolResultDetails | undefined)?.upstreamError).toBeUndefined();
 		});
 
 		it("does not dequeue follow-up messages when the deadline is crossed during onBeforeYield", async () => {

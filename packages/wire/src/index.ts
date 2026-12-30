@@ -120,6 +120,7 @@ export interface SessionHeader {
 
 export interface EntryBase {
 	id: string;
+	/** Nearest ancestor the host sends in replication frames; transcript reads retain the file's own links. */
 	parentId: string | null;
 	timestamp: string;
 }
@@ -148,6 +149,7 @@ export interface CompactionEntry extends EntryBase {
 	type: "compaction";
 	summary: string;
 	shortSummary?: string;
+	/** In replication frames, the first kept entry the host actually sends. */
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	tokensAfter?: number;
@@ -173,6 +175,25 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 	thinkingLevel?: string | null;
 }
 
+/** A /clear boundary; context starts after the newest one, without a visible row. */
+export interface ResetBoundaryEntry extends EntryBase {
+	type: "reset_boundary";
+}
+
+/** The context notebook is the only custom entry a snapshot includes. */
+export interface ContextNotesEntry extends EntryBase {
+	type: "custom";
+	customType: "experimental_context_notes";
+	data: unknown;
+}
+
+/** Live-only record that sets fields on entries a guest already holds; never rendered as a row. */
+export interface EntryPatchEntry extends EntryBase {
+	type: "custom";
+	customType: "entry_patch";
+	data: unknown;
+}
+
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
@@ -180,7 +201,9 @@ export type SessionEntry =
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
-	| ThinkingLevelChangeEntry;
+	| ThinkingLevelChangeEntry
+	| ResetBoundaryEntry
+	| ContextNotesEntry;
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
@@ -470,7 +493,7 @@ export type HostFrame =
 	 * carries `final: true`; guests finalize the replica on that frame.
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
-	| { t: "entry"; entry: SessionEntry }
+	| { t: "entry"; entry: SessionEntry | EntryPatchEntry }
 	| { t: "event"; event: AgentEvent }
 	| { t: "state"; state: SessionState }
 	/** Mirrored EventBus traffic (task subagent lifecycle/progress channels only). */

@@ -1,6 +1,12 @@
+<<<<<<< HEAD
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+||||||| 571236a1085b
+import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+=======
+>>>>>>> 899836acd5f0
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
+import { imageBlob } from "../transcript/messages/image";
 
 /** An image the draft carries (base64 bytes). */
 export interface DraftImage {
@@ -9,21 +15,26 @@ export interface DraftImage {
 	readonly mimeType: string;
 }
 
-/** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */
-const kBlob = Symbol("composer.imageBlob");
-
-interface DraftImageWithBlob extends DraftImage {
-	[kBlob]?: string;
-}
+/**
+ * A draft image's blob id, beside the image and never on it: going back to an
+ * older user message brings that message's stored image part into the composer,
+ * and a stored entry comes back deep-frozen (`session/cold-entries.ts`), where
+ * a write throws. Keyed by the part, so the bytes are hashed and registered
+ * once for each image the draft carries.
+ */
+const blobs = new WeakMap<DraftImage, string>();
 
 /**
  * The blob id of a draft image, its bytes registered so a terminal can be sent them: what the
  * chip's token in the field and the picture on its card name.
  */
-export function draftImageBlob(image: DraftImage): string {
-	const tagged = image as DraftImageWithBlob;
-	tagged[kBlob] ??= registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-	return tagged[kBlob];
+export function draftImageBlob(image: DraftImage): string | undefined {
+	let blob = blobs.get(image);
+	if (blob === undefined) {
+		blob = imageBlob(image);
+		if (blob !== undefined) blobs.set(image, blob);
+	}
+	return blob;
 }
 
 export type PixelSize = RichTextPixelSize;

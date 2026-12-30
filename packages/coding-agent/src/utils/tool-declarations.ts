@@ -5,7 +5,7 @@ import type { Tool } from "@oh-my-pi/pi-ai";
  * declaration cannot drift from what providers serialize. Anything else on a live tool object (sessions, runners,
  * caches) is execution state that never reaches the wire (#17819).
  */
-const TOOL_DECLARATION_KEYS = Object.keys({
+export const TOOL_DECLARATION_KEYS = Object.keys({
 	name: true,
 	description: true,
 	parameters: true,
@@ -15,8 +15,15 @@ const TOOL_DECLARATION_KEYS = Object.keys({
 	customWireName: true,
 	native: true,
 	examples: true,
+<<<<<<< HEAD
 	editPayload: true,
 } satisfies Record<keyof Tool, true>) as (keyof Tool)[];
+||||||| 571236a1085b
+} satisfies Record<keyof Tool, true>) as (keyof Tool)[];
+=======
+	lenientArgValidation: true,
+} satisfies Record<keyof Tool, true>) as readonly (keyof Tool)[];
+>>>>>>> 899836acd5f0
 
 /**
  * `tools` as providers declare them: each tool's {@link Tool} fields only. The agent loop spreads live tool objects

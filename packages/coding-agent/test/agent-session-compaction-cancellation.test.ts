@@ -16,6 +16,8 @@ import {
 	useSessionHarness,
 	userMessage,
 } from "./helpers/agent-session-8";
+import { watchPromptAdmission } from "./helpers/maintenance-guard";
+import { rejectionMessage } from "./helpers/rejection";
 
 async function cancellationFrom(promise: Promise<unknown>): Promise<CompactionCancelledError> {
 	try {
@@ -117,6 +119,49 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		release();
 		await compaction;
 		await promptPromise;
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports compacting from the compact() call on, so a prompt sent in the same tick parks and a handoff is refused", async () => {
+		// An RPC client or an extension can send a prompt or a handoff compaction right after it calls compact(),
+		// before the pass's first await settles: the session already reports the compaction, and the prompt waits.
+		const { session, started, release } = await createSession("gated");
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+		const admission = watchPromptAdmission();
+
+		const compaction = session.compact();
+		expect(session.isCompacting).toBe(true);
+		const promptPromise = session.prompt("normal prompt");
+		const handoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		await admission.entered;
+		await started;
+		expect(admission.settled).toBe(false);
+		expect(agentPrompt).not.toHaveBeenCalled();
+		expect(await handoff).toBe("Compaction already in progress");
+
+		release();
+		await compaction;
+		await promptPromise;
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("releases the session when a cancelled compaction's onError throws, so the next prompt runs", async () => {
+		// An extension's `ctx.compact({ onError })` whose callback throws: the cancel still releases the session.
+		const { session, started, release } = await createSession("gated");
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+		const onError = vi.fn((_error: Error) => {
+			throw new Error("callback threw");
+		});
+
+		const compaction = rejectionMessage(session.compact(undefined, { onError }));
+		await started;
+		session.abortCompaction("cancelled while the hook ran");
+		release();
+
+		expect(await compaction).toBe("callback threw");
+		expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(CompactionCancelledError);
+		expect(session.isCompacting).toBe(false);
+		await session.prompt("after the cancelled compaction");
 		expect(agentPrompt).toHaveBeenCalledTimes(1);
 	});
 

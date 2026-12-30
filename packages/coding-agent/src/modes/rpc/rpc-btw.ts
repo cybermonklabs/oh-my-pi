@@ -9,6 +9,7 @@
  */
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
+import type { SideConversationNotices } from "../../session/agent-session-types";
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
@@ -33,6 +34,7 @@ interface RunningBtw {
 	abort: AbortController;
 	/** The turn asked for a steering prompt in an `<inject>` block. */
 	inject: boolean;
+	notices?: SideConversationNotices;
 }
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
@@ -162,7 +164,7 @@ export class RpcBtwController {
 		while (this.#writes.size > 0) await Promise.all(this.#writes);
 		for (const [id, failed] of this.#unsaved) {
 			try {
-				await failed.store.retry(failed.record);
+				await failed.store.retry(failed.record, failed.notices);
 				this.#unsaved.delete(id);
 			} catch (error) {
 				if (error instanceof BtwHistoryConflictError) {
@@ -206,7 +208,7 @@ export class RpcBtwController {
 			// session's question must not keep streaming into this one's view.
 			this.cancel();
 		}
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await BtwHistoryStore.open(artifactsDir, { storeMask: () => manager.storeMask() });
 		// A concurrent open for the same session already replaced the cache: keep one store.
 		if (this.#storeKey === key && this.#store !== cached) return this.#store!;
 		this.#store = store;
@@ -222,12 +224,14 @@ export class RpcBtwController {
 	): Promise<void> {
 		if (this.#running !== running) return;
 		try {
-			const { replyText } = await runBtwTurn(this.#session, {
+			const { replyText, notices } = await runBtwTurn(this.#session, {
 				question,
 				history,
 				inject: running.inject,
 				ternActions: sideTernExe() !== undefined && cfgBtwTernActions.get(this.#session.settings),
 				conversationKey,
+				topicId: running.record.id,
+				notices: running.store.getNotices(running.record.id),
 				signal: running.abort.signal,
 				onTextDelta: delta => {
 					if (this.#running !== running) return;
@@ -239,24 +243,25 @@ export class RpcBtwController {
 					this.#output({ type: "btw_delta", recordId: running.record.id, delta });
 				},
 			});
-			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
 		} catch (error) {
 			this.#finish(running, { status: "error", error: toError(error).message, updatedAt: Date.now() });
 		}
 	}
 
 	/** Record the turn's terminal state once; later outcomes of the same turn are ignored. */
-	#finish(running: RunningBtw, patch: Partial<BtwHistoryTurn>): void {
+	#finish(running: RunningBtw, patch: Partial<BtwHistoryTurn>, notices?: SideConversationNotices): void {
 		if (this.#running !== running) return;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
+		running.notices = notices;
 		const inject = running.inject ? getBtwRecordInject(running.record) : undefined;
 		this.#output({
 			type: "btw_record",
 			record: toRpcRecord(running.record),
 			...(inject === undefined ? {} : { inject }),
 		});
-		const write = running.store.upsert(running.record).then(
+		const write = running.store.upsert(running.record, running.notices).then(
 			() => {
 				this.#unsaved.delete(running.record.id);
 			},

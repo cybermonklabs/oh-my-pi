@@ -212,9 +212,9 @@ describe("anthropic fallback content-block replay policy", () => {
 		]);
 	});
 
-	it("keeps one model's reasoning when the marker cannot go on the wire", () => {
-		// Each model signed its reasoning against the turn's original prefix; back to back
-		// without the marker, Anthropic rejects the latest turn's thinking as modified.
+	it("drops both models' reasoning from a fallback turn another model served", () => {
+		// The turn belongs to the fallback model. Fable receives neither model's
+		// reasoning, whether or not the boundary marker can go on the wire.
 		const history = prior([
 			thinking("primary plan", "sig-primary"),
 			FABLE_TO_OPUS,
@@ -223,16 +223,8 @@ describe("anthropic fallback content-block replay policy", () => {
 		]);
 		expect(
 			convertAnthropicMessages(history, fableModel, false, { serverSideFallbackEnabled: true })[0]?.content,
-		).toEqual([
-			wireThinking("primary plan", "sig-primary"),
-			FABLE_TO_OPUS,
-			wireThinking("fallback plan", "sig-fallback"),
-			text("continued"),
-		]);
-		expect(convertAnthropicMessages(history, fableModel, false)[0]?.content).toEqual([
-			wireThinking("fallback plan", "sig-fallback"),
-			text("continued"),
-		]);
+		).toEqual([FABLE_TO_OPUS, text("continued")]);
+		expect(convertAnthropicMessages(history, fableModel, false)[0]?.content).toEqual([text("continued")]);
 	});
 });
 

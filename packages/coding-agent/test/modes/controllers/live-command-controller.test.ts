@@ -88,6 +88,7 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(false);
 	});
 
+<<<<<<< HEAD
 	it("moves the call to a picked voice model, keeping a refused pick out of the session's settings", async () => {
 		const { ctx, shell, dialogs } = createContext();
 		const authStorage = {
@@ -129,6 +130,30 @@ describe("LiveCommandController", () => {
 			"xai/grok-voice-3.0",
 		]);
 		await controller.stop();
+||||||| 571236a1085b
+=======
+	it("labels GPT-Live's spoken lines with the openai provider and its model, not Codex's", async () => {
+		const { ctx } = createContext({ "live.provider": "openai" });
+		const view = { message: signal(undefined), transient: signal(false), finalized: signal(false) };
+		const present = vi.fn((..._args: Parameters<InteractiveModeContext["presentAssistant"]>) => view);
+		Object.assign(ctx, { presentAssistant: present });
+		const { controller } = stubbed(ctx, () => ({
+			start: async options =>
+				options.callbacks.onTranscript({ role: "assistant", turn: 1, text: "On it.", final: true }),
+		}));
+		try {
+			await controller.handleCommand();
+			expect(
+				present.mock.calls.map(([message]) => ({
+					api: message?.api,
+					provider: message?.provider,
+					model: message?.model,
+				})),
+			).toEqual([{ api: "openai-responses", provider: "openai", model: "gpt-live-1.1" }]);
+		} finally {
+			await controller.stop();
+		}
+>>>>>>> 899836acd5f0
 	});
 
 	it("gives an extension session its SDP answer, its events, and one end when `/live` stops it", async () => {
@@ -172,6 +197,18 @@ describe("LiveCommandController", () => {
 		await controller.handleCommand();
 		await live.stop();
 		expect(ends).toEqual([undefined]);
+	});
+
+	it("gives an extension session on GPT-Live's API (`live.provider: openai`) no voice", async () => {
+		const { ctx } = createContext({ "live.voice": "vale", "live.provider": "openai" });
+		const { controller, created } = stubbed(ctx, () => ({ sdpAnswer: "v=0 answer" }));
+		const live = await controller.startRemote({ sdpOffer: "v=0 offer", voice: "cove" });
+		try {
+			expect(created.map(options => options.voice)).toEqual([undefined]);
+			expect(live).not.toHaveProperty("voice");
+		} finally {
+			await live.stop();
+		}
 	});
 
 	it("lets exactly one of two starts queued behind a closing session win", async () => {

@@ -14,7 +14,13 @@ import {
 	DEBUGGER_ALREADY_ATTACHED,
 	TAB_WIDE_SWITCHES,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
+import { ownsDebugger } from "../debugger-ownership";
 import type { RelayLink } from "./relay";
+
+/** Answers only on this extension's own attachment: `getTargets` reports DevTools' and other extensions' too. */
+export function probeDebugger(tabId: number): Promise<unknown> {
+	return chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo");
+}
 
 /** Root-session commands that switch something on the shared attachment. */
 const SHARED_SWITCHES = [...TAB_WIDE_SWITCHES, "Target.setAutoAttach"] as const;
@@ -32,13 +38,18 @@ const shared = new Map<number, Shared>();
 const pending = new Map<number, Promise<void>>();
 /** Tabs a holder's `detach` is detaching, so their `detached` event says the relay asked. */
 const detaching = new Set<number>();
+/**
+ * Tabs with a `chrome.debugger.attach` in flight, and whether Chrome ended their attachment meanwhile (the user's
+ * cancel on the debugging bar): an attach Chrome answers after that holds nothing.
+ */
+const attaching = new Map<number, { ended: boolean }>();
 
 /**
  * Attach `origin` to tab `tabId`: join its holders, running `attach` (Chrome's `chrome.debugger.attach`) only when no
  * live link holds the tab.
  *
  * @throws Chrome's refusal of `attach`, except the one for an attachment this extension already holds, which `origin`
- * adopts.
+ * adopts once {@link probeDebugger} shows it is this extension's.
  */
 export function attachTab(tabId: number, origin: RelayLink, attach: () => Promise<void>): Promise<void> {
 	return serialize(tabId, async () => {
@@ -47,13 +58,24 @@ export function attachTab(tabId: number, origin: RelayLink, attach: () => Promis
 			if (origin.open) tab.holders.add(origin);
 			return;
 		}
+		const attempt = { ended: false };
+		attaching.set(tabId, attempt);
 		try {
 			await attach();
 		} catch (error) {
-			// Chrome refuses a second attach only to the extension already debugging the tab: this one, for links that
-			// ended or from before the worker restarted. That attachment is the one to share.
+			// Chrome refuses a second attach to the extension already debugging the tab: this one, for links that ended,
+			// from before the worker restarted, or an attach whose link ended and that went through after a newer link's
+			// hello read the tab as unattached. That attachment is the one to share, once the probe shows it is this
+			// extension's. Every other refusal stands, one by policy among them, and so does this one where the probe
+			// fails, as on a tab only another debugger holds.
 			if (!DEBUGGER_ALREADY_ATTACHED.test(String(error))) throw error;
+			if (!(await ownsDebugger(tabId, probeDebugger))) throw error;
+		} finally {
+			attaching.delete(tabId);
 		}
+		// Chrome ended the attachment before it answered: the relay heard of that detach, and no holder may take the
+		// tab as attached, or its next attach would skip Chrome and its commands fail with "Debugger is not attached".
+		if (attempt.ended) return;
 		// An attach that outlived its link leaves the tab to the next hello, like the tabs it held.
 		if (origin.open) shared.set(tabId, { holders: new Set([origin]), wants: new Map() });
 	});
@@ -109,14 +131,35 @@ export async function sendToTab(
 }
 
 /**
- * Hand `origin` the tabs in `attached`, this extension's attachments, that no live link holds and no attach or detach
- * is settling; the ones handed over, for its hello. It drives and detaches them as if it had attached them.
+ * Tabs whose attachment Chrome ended since each hello in progress listed this extension's attachments (see
+ * {@link watchDetaches}).
  */
-export function adoptOrphans(attached: readonly number[], origin: RelayLink): number[] {
+const detachWatches = new Set<Set<number>>();
+
+/**
+ * Start collecting the tabs whose attachment Chrome ends from now on, for a hello about to read which tabs this
+ * extension debugs; `stop` ends the collection. A tab in `ended` was detached after that read.
+ */
+export function watchDetaches(): { ended: ReadonlySet<number>; stop(): void } {
+	const ended = new Set<number>();
+	detachWatches.add(ended);
+	return { ended, stop: () => detachWatches.delete(ended) };
+}
+
+/**
+ * Hand `origin` the tabs in `attached`, this extension's attachments, that no live link holds and no attach or detach
+ * is settling; the ones handed over, for its hello. It drives and detaches them as if it had attached them. A tab in
+ * `endedSince` lost its attachment after `attached` was read: the relay hears of that detach, and nobody holds it.
+ */
+export function adoptOrphans(
+	attached: readonly number[],
+	origin: RelayLink,
+	endedSince: ReadonlySet<number> = new Set(),
+): number[] {
 	const adopted: number[] = [];
 	if (!origin.open) return adopted;
 	for (const tabId of attached) {
-		if (shared.has(tabId) || pending.has(tabId)) continue;
+		if (shared.has(tabId) || pending.has(tabId) || endedSince.has(tabId)) continue;
 		shared.set(tabId, { holders: new Set([origin]), wants: new Map() });
 		adopted.push(tabId);
 	}
@@ -134,6 +177,9 @@ export function releaseLink(origin: RelayLink): void {
 /** Chrome ended tab `tabId`'s attachment (`chrome.debugger.onDetach`): drop its holders; whether a holder's detach did. */
 export function attachmentEnded(tabId: number): boolean {
 	shared.delete(tabId);
+	for (const ended of detachWatches) ended.add(tabId);
+	const attempt = attaching.get(tabId);
+	if (attempt) attempt.ended = true;
 	return detaching.delete(tabId);
 }
 

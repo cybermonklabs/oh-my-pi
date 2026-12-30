@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { messageTexts, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 const REMINDER_MARKER = "todo failed, so todo progress is not visible to the user.";
@@ -18,6 +19,8 @@ interface Case {
 	calls: Array<[string, Record<string, unknown>]>;
 	/** Task contents per phase after the run; completed tasks carry a `✓` suffix. */
 	phases: string[][];
+	/** Ordered `[call id, failed]` tool results, checked before the next prompt. */
+	outcomes?: Array<[string, boolean]>;
 	/** Call whose diagnostic is the one reminder delivered with the next prompt; omitted = no reminder. */
 	remindedOf?: string;
 	/** Calls whose diagnostics must not appear in that reminder. */
@@ -38,6 +41,22 @@ const cases: Case[] = [
 		name: "drops the reminder only after its append retry succeeds",
 		calls: [missingItems, retry],
 		phases: [["Write code", "Add tests"], ["Release"]],
+	},
+	{
+		name: "drops the reminder after a retry whose arguments nest past JSON.stringify's reach",
+		// init/append reject undeclared fields. Seed with append, then retry a real done operation:
+		// both compared calls keep the deep extension value, and only the corrected task target succeeds.
+		calls: [
+			["todo-seed", { op: "append", phase: "Build", items: ["Add tests"] }],
+			["todo-fail", { note: nestedChain(), op: "done", task: "Missing task" }],
+			["todo-retry", { note: nestedChain(), op: "done", task: "Add tests" }],
+		],
+		phases: [["Write code", "Add tests ✓"], ["Release"]],
+		outcomes: [
+			["todo-seed", false],
+			["todo-fail", true],
+			["todo-retry", false],
+		],
 	},
 	{
 		name: "settles after a terminal todo error and delivers the reminder with the next prompt",
@@ -93,7 +112,7 @@ const cases: Case[] = [
 describe("AgentSession todo-error reminder", () => {
 	const harness = useSessionHarness();
 
-	it.each(cases)("$name", async ({ calls, phases, remindedOf, notRemindedOf = [], notInReminder }) => {
+	it.each(cases)("$name", async ({ calls, phases, outcomes, remindedOf, notRemindedOf = [], notInReminder }) => {
 		const firstRun: MockResponse[] = calls.map(([id, args]) => toolCallResponse("todo", args, id));
 		const settings = { "todo.reminders": false, "tools.commands": false };
 		const todo = new TodoTool({
@@ -122,6 +141,15 @@ describe("AgentSession todo-error reminder", () => {
 			settled: true,
 			queued: 0,
 		});
+		if (outcomes) {
+			expect(
+				agent.state.messages.flatMap(message =>
+					message.role === "toolResult" && message.toolName === "todo"
+						? [[message.toolCallId, message.isError === true]]
+						: [],
+				),
+			).toEqual(outcomes);
+		}
 		await session.prompt("Next request");
 		await session.waitForIdle();
 

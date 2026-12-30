@@ -12,11 +12,12 @@
 //! to the spawner and exits as the program did.
 //!
 //! The helper is raw-syscall machine code assembled into this library
-//! ([`global_asm!`]; `x86_64` and `aarch64`), wrapped at runtime in a minimal
-//! ELF image in a sealed memfd, and exec'd through `/proc/self/fd` by the
-//! regular spawn paths. Where that is not possible (no such architecture,
-//! no `/proc`, memfds not executable, a seccomp policy refusing the exec)
-//! the program is spawned directly, its peak then including the host's.
+//! ([`core::arch::global_asm!`]; `x86_64` and `aarch64`), wrapped at runtime
+//! in a minimal ELF image in a sealed memfd, and exec'd through `/proc/self/fd`
+//! by the regular spawn paths. Where that is not possible (no such
+//! architecture, no `/proc`, memfds not executable, a seccomp policy refusing
+//! the exec) the program is spawned directly, its peak then including the
+//! host's.
 //!
 //! **Protocol.** The spawner execs the helper with `time FD PATH ARGV...`
 //! (`FD` in decimal), the program's environment, and the program's fds,
@@ -49,7 +50,7 @@ use std::{
 
 use bstr::BString;
 
-use super::{Place, Program, Seccomp, Source, State, launch, reap};
+use super::{Place, Program, Seccomp, Source, State, best_exec, lower_priority, reap};
 
 /// Where the image loads; the code itself is position-independent.
 const BASE: u64 = 0x40_0000;
@@ -629,7 +630,10 @@ impl Report {
 	/// the pipe to read its `rusage` from after the exit. When the helper
 	/// cannot be exec'd, `direct` spawns the program with its own fds
 	/// instead, without a pipe. A program the helper failed to exec fails
-	/// the spawn with the exec's error, as a direct spawn would.
+	/// the spawn with the exec's error, as a direct spawn would. The helper
+	/// and the program get the nice value of tool processes once the program
+	/// runs: this thread waits for its exec, which at a low priority,
+	/// beside busy CPUs, can take more than a second.
 	pub(super) fn launch(
 		self,
 		state: &State,
@@ -650,9 +654,10 @@ impl Report {
 			BString::from(prog.path),
 		]);
 		argv.extend_from_slice(prog.argv);
-		let wrapped = Program { path: &helper.path, argv: &argv, ..*prog };
+		let image = Some(helper.fd.as_raw_fd());
+		let wrapped = Program { path: &helper.path, argv: &argv, image, ..*prog };
 		// The helper carries the filter: it reaches the program it execs.
-		let launched = launch(state, &wrapped, fds, place, seccomp);
+		let launched = best_exec(state, &wrapped, fds, place, seccomp);
 		// Only the helper holds the write end now: its exit ends the pipe.
 		fds.pop();
 		let Ok((pid, place)) = launched else {
@@ -667,6 +672,7 @@ impl Report {
 				return (Err(io::Error::from_raw_os_error(errno)), None);
 			}
 		}
+		lower_priority(pid);
 		(Ok((pid, place)), Some(self.reader))
 	}
 }

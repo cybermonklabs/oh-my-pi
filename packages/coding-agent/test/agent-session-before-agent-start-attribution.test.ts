@@ -20,6 +20,7 @@ it.each<[string, PromptOptions | undefined, "user" | "agent"]>([
 	const extensionRunner = {
 		emitBeforeAgentStart,
 		emit: vi.fn().mockResolvedValue(undefined),
+		hasHandlersThatMaySwitchModel: () => true,
 	} as unknown as ExtensionRunner;
 	const { session } = h.create({ extensionRunner });
 
