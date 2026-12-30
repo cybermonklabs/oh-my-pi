@@ -11,7 +11,7 @@ import { withEnv } from "../helpers/Ucodingagen4";
 describe("agent mesh", () => {
 	// A daemon the mesh started would belong to no test: it runs in a session of its own and can outlive the test file.
 	it("never starts a daemon under the test runner", async () => {
-		using dir = TempDir.createSync("omp-mesh-daemon-");
+		using dir = TempDir.createSync("@omp-mesh-daemon-");
 		const daemon = await IsolatedDaemon.create();
 		const dial = vi.spyOn(daemonClientModule, "daemonClient");
 		try {

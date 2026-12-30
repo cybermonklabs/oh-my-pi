@@ -54,7 +54,7 @@ describe("a facts full-text index that holds postings of replaced facts", () => 
 	// If this regresses, a store whose facts were stored again by the earlier writer keeps finding them by words they
 	// no longer hold, and FTS5's integrity check of the facts index fails.
 	it("is rebuilt at the next open of a store the earlier schema and writer left", () => {
-		using dir = TempDir.createSync("mnemopi-facts-repair-");
+		using dir = TempDir.createSync("@mnemopi-facts-repair-");
 		const dbPath = dir.join("mnemopi.db");
 		let fact: ReplacedFact;
 		{
@@ -73,7 +73,7 @@ describe("a facts full-text index that holds postings of replaced facts", () => 
 	// If this regresses, every open rebuilds the facts index again, holding the write lock for a time that grows with
 	// the number of facts.
 	it("is not rebuilt again at a later open", () => {
-		using dir = TempDir.createSync("mnemopi-facts-repair-");
+		using dir = TempDir.createSync("@mnemopi-facts-repair-");
 		const dbPath = dir.join("mnemopi.db");
 		{
 			using first = openDatabase(dbPath);
@@ -92,7 +92,7 @@ describe("a facts full-text index that holds postings of replaced facts", () => 
 
 	// If this regresses, opening a store waits on another process's write for the rebuild, or never rebuilds it.
 	it("is skipped without waiting while another connection holds the write lock, and rebuilt once it is free", () => {
-		using dir = TempDir.createSync("mnemopi-facts-repair-");
+		using dir = TempDir.createSync("@mnemopi-facts-repair-");
 		const dbPath = dir.join("mnemopi.db");
 		using db = openDatabase(dbPath);
 		const fact = makeUnrebuiltStore(db);
@@ -116,7 +116,7 @@ describe("a facts full-text index that holds postings of replaced facts", () => 
 	// If this regresses, a rebuild that fails (here: the disk is full) records that it ran, so no later open repairs the
 	// index, or the store no longer opens.
 	it("records no rebuild when the rebuild fails, and is rebuilt at a later open", () => {
-		using dir = TempDir.createSync("mnemopi-facts-repair-");
+		using dir = TempDir.createSync("@mnemopi-facts-repair-");
 		const dbPath = dir.join("mnemopi.db");
 		using db = openDatabase(dbPath);
 		const fact = makeUnrebuiltStore(db);
@@ -146,7 +146,7 @@ describe("a facts full-text index that holds postings of replaced facts", () => 
 	// If this regresses, an open whose record of the rebuild cannot be written changes the index anyway, so the rebuild
 	// and its record no longer succeed or fail together.
 	it("keeps the index as it was when the record of the rebuild cannot be written", () => {
-		using dir = TempDir.createSync("mnemopi-facts-repair-");
+		using dir = TempDir.createSync("@mnemopi-facts-repair-");
 		const dbPath = dir.join("mnemopi.db");
 		using db = openDatabase(dbPath);
 		const fact = makeUnrebuiltStore(db);
