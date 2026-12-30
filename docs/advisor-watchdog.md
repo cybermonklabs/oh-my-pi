@@ -248,6 +248,8 @@ A quota/usage-limit failure that cannot recover through credential rotation, mod
 
 A runtime reset or rebuild still clears the pause: compaction, dropping images, a shake, a session switch or new session, an `/advisor` rebuild, a configuration reload, or a restart. Tool-output pruning does not clear it. The primary's catch-up waiters (`advisor.syncBacklog`) are released as soon as an advisor is failing; only the headless shutdown drain waits through active recovery.
 
+While the advisor's model [cools](./non-compaction-retry-policy.md#cooldowns) after a failure in any session of the process and no fallback can serve, nothing is sent: the update is kept and reviewed together with the next one.
+
 The advisor also uses `model.toolCallLoopGuard.*` to bound repeated identical tool calls. One detected loop injects a corrective; if the same bound trips again during that review, the review is aborted without treating the stop as a provider failure or starting fallback recovery. The detector resets at the next review/context boundary.
 
 Unsafe Advisor output follows a separate quarantine path rather than that

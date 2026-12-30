@@ -56,6 +56,7 @@
 - After a refusal, a turn also skips the same model on another provider, under another spelling or on another route of it. Another product of the same version, such as GPT-5.6 Luna after GPT-5.6, is still asked.
 - When every model a turn can use is already cooling, the turn waits for the first one within `retry.maxDelayMs` instead of failing. A task at work does the same at its next turn when another session cools its model meanwhile, and keeps its tool results.
 - A model that failed in one session is skipped by the other sessions and subagents of the process until its cooldown ends, also after a resume. Refreshing the model list or picking the model no longer lifts the cooldown. A session with no other model is not held back by a cooldown whose end the provider did not state.
+- While a model cools, titles, `/btw`, compactions, handoffs, branch summaries, judges, advisors and extensions send nothing to it either: such a request ends at once with an error that names the model and the end of its cooldown, or goes to the caller's next model. An advisor keeps an update it could not send for its next review.
 
 ### Fixed
 

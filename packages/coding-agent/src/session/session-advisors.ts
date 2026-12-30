@@ -1663,6 +1663,7 @@ export class SessionAdvisors {
 				serviceTierResolver: advisorServiceTierResolver,
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
+			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			// Pin the advisor's own request head: its tool slate and model are final here.
 			advisorAgent.commitWireTools();
@@ -2341,6 +2342,7 @@ export class SessionAdvisors {
 
 		const currentModel = advisor.agent.requireModel();
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
+		const held = AIError.isHeldModelCall(assistantFailure ?? error);
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,
@@ -2348,6 +2350,7 @@ export class SessionAdvisors {
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
 					errorRequiresCompaction: assistantFailure.errorRequiresCompaction,
+					heldByModelCallGuard: assistantFailure.heldByModelCallGuard,
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
@@ -2382,6 +2385,7 @@ export class SessionAdvisors {
 		const contentRefused = advisor.refusalWalk.note(currentModel, assistantFailure ?? error);
 		const usageLimit =
 			!contentRefused &&
+			!held &&
 			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
 				isUsageLimitOutcome(extractHttpStatusFromError(error), message));
 		let usageRetryAtMs: number | undefined;
@@ -2467,7 +2471,7 @@ export class SessionAdvisors {
 			assistantFailure !== undefined &&
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused && !contentRefused) {
+		if (!primaryRefused && !contentRefused && !held) {
 			this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 		}
 		// The request shape this hop leaves. Captured before any swap so the

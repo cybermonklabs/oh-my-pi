@@ -376,6 +376,7 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
 		errorRequiresCompaction: message.errorRequiresCompaction,
+		heldByModelCallGuard: message.heldByModelCallGuard,
 	});
 	const error: RpcPromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",

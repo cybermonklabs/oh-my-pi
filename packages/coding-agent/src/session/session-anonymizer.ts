@@ -120,6 +120,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
 		"errorInternal",
+		"heldByModelCallGuard",
 		"duration",
 		"ttft",
 		"dt",

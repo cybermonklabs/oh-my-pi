@@ -830,6 +830,21 @@ describe("RpcPromptResults", () => {
 		]);
 	});
 
+	test.each([
+		{ reply: "a held call's reply, whatever limit its reason names, is not worth another try", held: true },
+		{ reply: "the same text from a provider is (control)", held: false },
+	])("$reply", async ({ held }) => {
+		const { frames, session, results } = createHarness();
+		session.isStreaming = true;
+		results.settle(results.begin("held"));
+		const errorMessage = "The route is cooling; no request goes to it (rate limit).";
+		results.observe(
+			agentEnd([assistant({ stopReason: "error", errorMessage, ...(held && { heldByModelCallGuard: true }) })]),
+		);
+		await flushFrames();
+		expect(frames).toMatchObject([{ status: "error", error: { message: errorMessage, retryable: !held } }]);
+	});
+
 	test("reports an interrupted prompt's own aborted run, not the replacement run still streaming", async () => {
 		const { frames, session, results } = createHarness();
 		const interrupted = results.begin("req_old");

@@ -9,6 +9,7 @@
 
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -438,6 +439,7 @@ async function attemptCompactionV2Streaming(
 		timeoutMs: number | undefined;
 	},
 ): Promise<CompactionV2Response> {
+	assertModelCallAllowed(model);
 	// Faithful to Codex: extend the frozen prefix node with the compaction trigger
 	// leaf. `store` remains false — compaction must never persist a server-side
 	// response object, and the frozen prefix root is never mutated in place.
@@ -814,6 +816,7 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 
 function isRetryableCompactionError(error: Error): boolean {
 	if (AIError.isCyberPolicyRefusal(error)) return false;
+	if (AIError.isHeldModelCall(error)) return false;
 	// Post-send WebSocket failures must not silently replay over HTTP.
 	if (error instanceof ResponsesWebSocketTransportError || error.name === "CodexWebSocketTransportError") {
 		return false;

@@ -40,6 +40,7 @@ import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { heldModelCall } from "./model-call-guard";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { mergeHeaders } from "./providers/anthropic-headers";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
@@ -353,7 +354,10 @@ export const __providerInFlightForTesting = {
 };
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "beforeDispatch" | "routeChosen" | "headers"
+	> & {
 		apiKey?: ApiKey;
 		extraHeaders?: Record<string, string>;
 	},
@@ -378,7 +382,8 @@ function withProviderInFlightLimit<
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
 		const held = options?.beforeDispatch?.();
-		const start = () => healLeakedThinking(model, context, dispatch(false));
+		// Asked after the hold: a model can start to cool while the call waits.
+		const start = () => heldModelCall(model, options) ?? healLeakedThinking(model, context, dispatch(false));
 		return held ? dispatchAfterHold(held, start) : start();
 	}
 	const sharedScope =
@@ -418,7 +423,8 @@ function withProviderInFlightLimit<
 					};
 				},
 			});
-			const inner = healLeakedThinking(model, context, dispatch(true));
+			// Asked after the last wait, for the slot or on the hold: a model can start to cool meanwhile.
+			const inner = heldModelCall(model, options) ?? healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -590,7 +596,10 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	return (
+		heldModelCall(model, options) ??
+		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts))
+	);
 }
 
 /** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
@@ -843,6 +852,7 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
+	if (AIError.isHeldModelCall(error)) return false;
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
@@ -952,8 +962,11 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-		streamSimpleAttempt(model, ctx, opts),
+	return (
+		heldModelCall(model, options) ??
+		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+			streamSimpleAttempt(model, ctx, opts),
+		)
 	);
 }
 
@@ -1308,6 +1321,7 @@ function streamSimpleRoute<TApi extends Api>(
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
 		const held = requestOptions.beforeDispatch?.();
 		const start = () =>
+			heldModelCall(model, requestOptions) ??
 			healLeakedThinking(
 				model,
 				context,
@@ -1759,6 +1773,7 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		routeChosen: options?.routeChosen,
 		onPayload: options?.onPayload,
 		onSend: options?.onSend,
 		onResponse: options?.onResponse,

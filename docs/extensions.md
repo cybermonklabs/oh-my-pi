@@ -698,7 +698,7 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
 - `recordFailure(model, { reason, untilMs? })` — records a failure Oh My Pi did not classify itself, for example a content filter that ended a reply after it sent text. The model cools until `untilMs`, else for as long as `reason` reads as (5 minutes when it names no known limit); a longer [cooldown](./non-compaction-retry-policy.md#cooldowns) it already has stands. The session's next run then goes to the next model of its chain, and back once the cooldown ends. Returns the cooldown's end (epoch ms).
-- `cooldownUntil(model)` — when the cooldown that keeps requests off `model` ends, or `undefined` while none runs.
+- `cooldownUntil(model)` — when the cooldown that keeps requests off `model` ends, or `undefined` while none runs. A direct `completeSimple` to the model meanwhile [sends nothing](./non-compaction-retry-policy.md#cooldowns) and answers with an error reply.
 
 ```ts
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).

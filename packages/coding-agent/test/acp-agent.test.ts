@@ -2028,11 +2028,23 @@ describe("ACP agent", () => {
 		},
 		{ name: "streamed", errorMessage: "upstream stream failed", errorStatus: 500, streamed: true },
 		{ name: "missing text", streamed: false },
+		{
+			name: "held call whose reason reads like a refusal",
+			errorMessage: "The route is cooling; no request goes to it (content refused).",
+			streamed: false,
+			heldByModelCallGuard: true as const,
+		},
 	])(
 		"reports the terminal provider failure without duplicating error text ($name)",
-		async ({ errorMessage, errorStatus, streamed }) => {
+		async ({ errorMessage, errorStatus, streamed, heldByModelCallGuard }) => {
 			const { harness, sessionId, session } = await openSession();
-			const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage, errorStatus };
+			const message = {
+				...makeAssistantMessage(""),
+				stopReason: "error",
+				errorMessage,
+				errorStatus,
+				heldByModelCallGuard,
+			};
 			const events = streamed ? [messageUpdate(message, { type: "error", error: message })] : [];
 			scriptPrompt(session, () => session.finishTurn(message, events));
 

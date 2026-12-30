@@ -1009,8 +1009,33 @@ function classifyText(
 	return fallbackStatus ?? 0;
 }
 
+/** A failure that can say a model-call guard held its call (`AssistantMessage.heldByModelCallGuard`). */
+type HeldCarrier = { heldByModelCallGuard?: true };
+
+/** Records `failure` as the failure of a model call a guard held (`model-call-guard.ts`): no request went out for it. */
+export function markHeldModelCall(failure: object): void {
+	(failure as HeldCarrier).heldByModelCallGuard = true;
+}
+
+/**
+ * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
+ * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
+ */
+export function isHeldModelCall(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if ((link as HeldCarrier).heldByModelCallGuard === true) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/** The kinds of failure `error` and its causes show; none for a held call ({@link isHeldModelCall}), whatever its text. */
 export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
+	if (isHeldModelCall(error)) return 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
 	let link: unknown = error;
@@ -1154,6 +1179,7 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
  * record, so a caller ends the request instead of sending it again.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
+	if (isHeldModelCall(error)) return false;
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== undefined && link !== null) {
@@ -1435,6 +1461,7 @@ export function isGitHubCopilotPolicyDenial(
 	return errorMessage !== undefined && GITHUB_COPILOT_POLICY_DENIAL_PATTERN.test(errorMessage);
 }
 
+/** {@link classify} for a stored failed reply; keeps the result as its `errorId`. */
 export function classifyMessage(message: {
 	api?: Api;
 	provider?: string;
@@ -1444,7 +1471,12 @@ export function classifyMessage(message: {
 	errorClassificationMessage?: string;
 	errorStatus?: number;
 	errorRequiresCompaction?: boolean;
+	heldByModelCallGuard?: true;
 }): number {
+	if (message.heldByModelCallGuard) {
+		message.errorId = 0;
+		return 0;
+	}
 	if (message.errorRequiresCompaction === true) {
 		const id = create(Flag.ContextOverflow);
 		message.errorId = id;

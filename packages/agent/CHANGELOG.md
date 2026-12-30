@@ -7,6 +7,7 @@
 - `CustomMessage` has an optional `tag`, a caller's correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.removePendingQueuedMessages()` and a filter on `Agent.withdrawUndeliveredQueuedMessages()` remove chosen queued messages; `Agent.steer()` and `Agent.followUp()` accept a group of messages ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.detachTools()` raises the running tool batch's `detachSignal` without aborting the run.
+- Remote compaction requests ask pi-ai's model-call guards before each attempt, and `Agent.modelCallScope` sets the scope of the model calls made while the agent runs. A run whose host chose its route (`setRouteHook`) passes the guards.
 - Added `BeforeToolCallResult.deadlineMs` and `ToolCallContext.holdDeadline` for per-call execution deadlines that pause during approval. Expired calls abort, return one error, discard late output and context, and let the loop continue even when the tool ignores its signal. Hosts dispatching outside the loop can use the exported `ToolCallDeadline`.
 - `AgentContinueOptions.onNoTurn` hears that `Agent.continue()` ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a dequeue hook can take the queue back as the drain starts), an `accept` wake found no batch it accepts, or an abort came first.
 

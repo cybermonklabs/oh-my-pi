@@ -526,7 +526,7 @@ export class AdvisorRuntime {
 		return true;
 	}
 
-	/** Hold a superseded batch ahead of everything captured after it. */
+	/** Hold a batch that no review judged (superseded, or its call held) ahead of everything captured after it. */
 	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
@@ -1750,6 +1750,15 @@ export class AdvisorRuntime {
 							wip,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
+						continue;
+					}
+					if (terminalFailure?.heldByModelCallGuard) {
+						// No request went out: the next update takes this batch along and asks for the route again.
+						this.#consecutiveFailures = 0;
+						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
+						this.supersede(true);
+						this.#holdSuperseded(batch(), rawMessages, finalTurns, wip);
 						continue;
 					}
 					if (AIError.isUsageLimit(err)) {

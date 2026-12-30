@@ -701,6 +701,7 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
 	const error =
 		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	if (response.heldByModelCallGuard) AIError.markHeldModelCall(error);
 	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 

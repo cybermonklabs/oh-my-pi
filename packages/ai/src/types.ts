@@ -939,6 +939,8 @@ export interface StreamOptions {
 	 * send when the tunnel sends nothing. Throwing refuses that attempt.
 	 */
 	beforeHttpAttempt?: () => void;
+	/** The caller's router chose this call's model for it, so no model-call guard is asked (`addModelCallGuard`). */
+	routeChosen?: boolean;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -2034,6 +2036,11 @@ export interface AssistantMessage {
 	 * to history compaction without retry, fallback-model switch, or context promotion.
 	 */
 	errorRequiresCompaction?: boolean;
+	/**
+	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
+	 * judged it, whatever `errorMessage` says. Kept in the session file; read it through `AIError.isHeldModelCall`.
+	 */
+	heldByModelCallGuard?: true;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

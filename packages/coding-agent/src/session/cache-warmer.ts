@@ -1146,6 +1146,8 @@ export class CacheWarmer {
 		try {
 			stream = await this.#deps.stream(run.model, run.context, {
 				...options,
+				// The router chose the route for the run's request, not for a later refresh.
+				routeChosen: false,
 				signal: run.controller.signal,
 				// Once the provider slot is acquired, and in the transport fetch before every HTTP attempt: a refresh that
 				// waited past its entry's expiry floor is refused there and never sent. The provider builds that transport
