@@ -1357,7 +1357,9 @@ describe("history:// protocol", () => {
 		// This store holds the caller root but no caller worker.
 		const memory = new MemorySessionStorage();
 		memory.writeTextSync(rootFile, sessionJsonl("root-a"));
-		expect(await router.locate("history://Worker", { sessionFile: rootFile, sessionStorage: memory })).toBe(foreignFile);
+		expect(await router.locate("history://Worker", { sessionFile: rootFile, sessionStorage: memory })).toBe(
+			foreignFile,
+		);
 	});
 
 	it("rediscovers the caller roster for a history:// miss after a writer change in the caller tree", async () => {
@@ -1404,7 +1406,10 @@ describe("history:// protocol", () => {
 		await Bun.write(tmp.join("a", "main", "Lead", "Worker.md"), "caller output");
 		release();
 
-		const resource = await InternalUrlRouter.instance().resolve("agent://Worker", { sessionFile: rootFile, sessionStorage: storage });
+		const resource = await InternalUrlRouter.instance().resolve("agent://Worker", {
+			sessionFile: rootFile,
+			sessionStorage: storage,
+		});
 		expect(resourceText(resource)).toContain("caller output");
 		expect(registry.get("Lead")?.sessionFile).toBe(lead);
 	});
@@ -1806,7 +1811,10 @@ try {
 				}
 				await refreshOriginal();
 			});
-			const lookup = InternalUrlRouter.instance().resolve("history://Worker", { sessionFile: rootFile, sessionStorage: storage });
+			const lookup = InternalUrlRouter.instance().resolve("history://Worker", {
+				sessionFile: rootFile,
+				sessionStorage: storage,
+			});
 			try {
 				await Promise.race([
 					entered.promise,
@@ -1840,7 +1848,10 @@ try {
 				await storage.writeText(localWorker, sessionJsonl("worker-a"));
 				await storage.drain();
 				expect(
-					await InternalUrlRouter.instance().locate("history://Worker", { sessionFile: rootFile, sessionStorage: storage }),
+					await InternalUrlRouter.instance().locate("history://Worker", {
+						sessionFile: rootFile,
+						sessionStorage: storage,
+					}),
 				).toBe(localWorker);
 				const revision = settledRosterRevision(registry, rootFile);
 				expect(revision).toBeDefined();

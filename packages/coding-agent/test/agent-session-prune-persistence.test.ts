@@ -258,7 +258,6 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 	});
 
-
 	it("persists a prune in bytes that do not grow with the transcript", async () => {
 		const { session, sessionManager, storage } = setup();
 		const lateCallId = "call-late-useless";
@@ -282,7 +281,6 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(storage.bytesWritten).toBeLessThan(fs.statSync(sessionFile).size);
 		expect(await rebuiltResultText(sessionManager, lateCallId)).toBe(USELESS_NOTICE);
 	});
-
 
 	it("settles the run and keeps the result intact when persisting the prune delta fails", async () => {
 		const { session, sessionManager } = setup();
