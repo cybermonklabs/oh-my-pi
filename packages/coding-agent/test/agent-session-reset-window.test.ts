@@ -837,6 +837,30 @@ describe("AgentSession run starts inside a session reset", () => {
 		},
 	);
 
+	it.each(["a peer's message", "an extension's aside"])(
+		"answers %s beside a person's unsent follow-up when /new is refused",
+		async sender => {
+			const streaming = Promise.withResolvers<void>();
+			const { session, mock } = await createSession({ persisted: true, responses: [callUntilAborted(streaming)] });
+			const running = session.prompt("running task");
+			await streaming.promise;
+			await session.followUp("a person's follow-up");
+			if (sender === "a peer's message") {
+				await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: "Main", body: "ASKS", ts: Date.now() });
+			} else {
+				const aside = { customType: "note", content: "ASKS", display: true, attribution: "agent" } as const;
+				await session.sendCustomMessage(aside, { deliverAs: "aside", triggerTurn: true });
+			}
+			const { starting, held } = newSessionHeldBeforeReset(session, true);
+			held.open();
+			await expect(starting).rejects.toThrow("recorder drain failed");
+			await running;
+			await session.waitForIdle();
+
+			expect(mock.calls.filter(call => JSON.stringify(call.context.messages).includes("ASKS"))).not.toBeEmpty();
+		},
+	);
+
 	it("runs a prompt a session_clear handler sends after the boundary", async () => {
 		const failures: unknown[] = [];
 		const handler: { session?: AgentSession } = {};

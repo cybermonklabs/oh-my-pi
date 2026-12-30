@@ -10242,12 +10242,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeQueueDrainWaiters();
 		try {
 			// A session that could not be left keeps a person's queue unsent, as the abort left it. Nobody is there to
-			// send an agent's input, so a queue that holds one runs on.
+			// send an agent's input, so a queue that holds one, or that a peer's message waits beside, runs on.
 			const runsOn =
 				generation !== this.#resetWindowOpenGeneration ||
 				[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].some(
 					message => !isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message),
-				);
+				) ||
+				this.#irc.someWakeable(record => this.#strandedRecordWakes(record));
 			if (runsOn) this.#drainStrandedQueuedMessages();
 			else this.#resumeStrandedIrcAsides();
 		} catch (error) {
