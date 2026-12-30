@@ -22,6 +22,10 @@ import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { withEnv } from "./helpers";
 
+// The OpenAI chat transports (Responses, Completions) resend a 5xx with backoff for 15 s or more; they do not
+// resend a 400, so a send that a row does not expect fails at once.
+const refusedStatus = 400;
+
 const request = {
 	state: "Decide the request.",
 	questions: { urgent: { type: "noul", instructions: "Urgent?" } },
@@ -47,7 +51,7 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		const urls: string[] = [];
 		const fetch = async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		};
 		const result = await stream(
 			rootlessModel(api, "rootless-probe"),
@@ -167,7 +171,7 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		const urls: string[] = [];
 		const fetch = (async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		}) as typeof globalThis.fetch;
 		for (const baseUrl of ["", "   "]) {
 			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl };
@@ -209,7 +213,7 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 					const urls: string[] = [];
 					const fetch = (async (input: string | URL | Request) => {
 						urls.push(input instanceof Request ? input.url : String(input));
-						return new Response("{}", { status: 599 });
+						return new Response("{}", { status: refusedStatus });
 					}) as typeof globalThis.fetch;
 					const model = { ...rootlessModel(api, "openai"), baseUrl };
 					const failure = await send(model, { apiKey: "probe-key", fetch }).then(
@@ -236,7 +240,7 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 			const urls: string[] = [];
 			const fetch = (async (input: string | URL | Request) => {
 				urls.push(input instanceof Request ? input.url : String(input));
-				return new Response("{}", { status: 599 });
+				return new Response("{}", { status: refusedStatus });
 			}) as typeof globalThis.fetch;
 			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl: "   ", kind: "image" as const };
 			const failure = await generateImage(model, { prompt: "probe" }, { apiKey: "probe-key", fetch }).then(
