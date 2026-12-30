@@ -1070,6 +1070,69 @@ describe("the gate's late-note baseline and what it reads", () => {
 		});
 	}, 60_000);
 
+	test("--check reads a changelog missing on disk from HEAD: a late note there fails, a clean copy passes", async () => {
+		const otherPath = "packages/tui/CHANGELOG.md";
+		for (const [committedText, exitCode] of [
+			[withLateNote, 1],
+			[shipped, 0],
+		] as const) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				// Another changelog in the release stays on disk, so a run that skipped the missing one
+				// would read clean.
+				await Bun.write(path.join(repoRoot, otherPath), shipped);
+				await git("add", "-A");
+				await git("commit", "--amend", "--no-edit");
+				await git("tag", "-f", "v1.5.0");
+				if (committedText !== shipped) {
+					await Bun.write(file, committedText);
+					await git("commit", "-am", "a late note");
+				}
+				await fs.rm(file);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+
+				expect(checked.stdout).toContain(`Read from HEAD (missing in the working copy): ${changelogPath}`);
+				expect(checked.exitCode).toBe(exitCode);
+				expect(checked.stdout).toContain(
+					exitCode === 1 ? `  ${changelogPath}: 1 promoted item(s)` : "Changelogs already clean since v1.5.0.",
+				);
+			});
+		}
+	}, 60_000);
+
+	test("--check reads UNKNOWN, exit 2, when HEAD's copy cannot be read: a blob gone from the object store, no HEAD", async () => {
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await Bun.write(file, withLateNote);
+			await git("commit", "-am", "a late note");
+			const blob = (await git("rev-parse", `HEAD:${changelogPath}`)).text().trim();
+			await fs.rm(file);
+			await fs.rm(path.join(repoRoot, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+			// The instrument: git itself cannot read HEAD's copy.
+			expect((await gitWith(repoRoot, {}, "cat-file", "blob", `HEAD:${changelogPath}`)).exitCode).not.toBe(0);
+
+			const checked = await runFormatter(repoRoot, ["--check"]);
+
+			expect(checked.exitCode).toBe(2);
+			expect(checked.stdout).toMatch(
+				new RegExp(`^UNKNOWN: ${changelogPath}: late notes not read: its text could not be read: `, "m"),
+			);
+			expect(checked.stdout).not.toContain("already clean");
+		});
+		const unborn = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-parity-unborn-"));
+		try {
+			await gitWith(unborn, {}, "init", "-b", "main");
+			await Bun.write(path.join(unborn, changelogPath), withLateNote);
+			expect((await gitWith(unborn, {}, "rev-parse", "--verify", "HEAD")).exitCode).not.toBe(0);
+
+			const checked = await runFormatter(unborn, ["--check"]);
+
+			expect(checked.exitCode).toBe(2);
+			expect(checked.stdout).not.toContain("already clean");
+		} finally {
+			await fs.rm(unborn, { recursive: true, force: true });
+		}
+	}, 60_000);
+
 	test("no GIT_* variable changes which note the formatter promotes, in --check or write mode", async () => {
 		// A late note four lines above a typo fix: two hunks, and only the late note is promoted.
 		const lateAndTypo = shipped

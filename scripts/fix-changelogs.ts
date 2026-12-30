@@ -81,6 +81,11 @@ export interface RunChangelogFixerOptions {
 	 * first. Such a run never writes. The default reads the files on disk, which write mode rewrites.
 	 */
 	committed?: boolean;
+	/**
+	 * With the default read from disk: read a changelog HEAD holds that is missing on disk from HEAD's
+	 * blob, as `--check` does when a changelog on disk differs from HEAD. Such a run never writes.
+	 */
+	missingFromHead?: boolean;
 	/** Size ceiling override in bytes; defaults to {@link MAX_CHANGELOG_BYTES}. */
 	maxBytes?: number;
 }
@@ -108,6 +113,8 @@ export interface RunChangelogFixerResult {
 	 * disk, or is on disk only.
 	 */
 	differOnDisk: string[];
+	/** Under `missingFromHead`: each changelog read from HEAD's blob, as it is missing on disk. */
+	readFromHead: string[];
 	changedFiles: ChangedChangelogSummary[];
 }
 
@@ -1336,6 +1343,8 @@ async function baselineReleaseIdentities(repoRoot: string, since: string, baseli
  */
 interface ChangelogSource {
 	paths: string[];
+	/** Of {@link paths}, each read from HEAD's blob because it is missing on disk. */
+	readFromHead: string[];
 	read(changelogPath: string): Promise<string>;
 	tree(): Promise<string>;
 }
@@ -1359,27 +1368,46 @@ async function committedChangelogModes(repoRoot: string, rev: string): Promise<M
 async function committedChangelogs(repoRoot: string): Promise<ChangelogSource> {
 	return {
 		paths: [...(await committedChangelogModes(repoRoot, "HEAD")).keys()].sort(),
+		readFromHead: [],
 		read: changelogPath => git(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot),
 		tree: async () => "HEAD",
 	};
 }
 
-/** The changelogs on disk, which write mode rewrites, read through {@link treeOfChangelogsOnDisk}. */
-async function changelogsOnDisk(repoRoot: string): Promise<ChangelogSource> {
-	const paths = await changelogPaths(repoRoot);
+/**
+ * The changelogs on disk, which write mode rewrites, read through {@link treeOfChangelogsOnDisk}.
+ * Under `missingFromHead` (--check, when a changelog on disk differs from HEAD), a changelog HEAD
+ * holds that is missing on disk is read from HEAD's blob, so the working copy only adds what differs.
+ */
+async function changelogsOnDisk(repoRoot: string, missingFromHead = false): Promise<ChangelogSource> {
+	const onDisk = await changelogPaths(repoRoot);
+	const missing = missingFromHead
+		? [...(await committedChangelogModes(repoRoot, "HEAD")).keys()].filter(
+				changelogPath => !onDisk.includes(changelogPath),
+			)
+		: [];
 	return {
-		paths,
-		read: changelogPath => Bun.file(path.join(repoRoot, changelogPath)).text(),
-		tree: () => treeOfChangelogsOnDisk(repoRoot, paths),
+		paths: [...onDisk, ...missing].sort(),
+		readFromHead: missing,
+		read: changelogPath =>
+			missing.includes(changelogPath)
+				? git(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot)
+				: Bun.file(path.join(repoRoot, changelogPath)).text(),
+		tree: () => treeOfChangelogsOnDisk(repoRoot, onDisk, missing),
 	};
 }
 
 /**
  * HEAD's tree with each changelog in `paths` as its bytes on disk, unfiltered (`hash-object
- * --no-filters`), and without a changelog HEAD holds that is gone from disk. Built in a temporary
- * index; its objects are written to the repository.
+ * --no-filters`), with each changelog in `fromHead` as HEAD holds it, and without any other
+ * changelog HEAD holds that is gone from disk. Built in a temporary index; its objects are written
+ * to the repository.
  */
-async function treeOfChangelogsOnDisk(repoRoot: string, paths: readonly string[]): Promise<string> {
+async function treeOfChangelogsOnDisk(
+	repoRoot: string,
+	paths: readonly string[],
+	fromHead: readonly string[] = [],
+): Promise<string> {
 	const committed = await committedChangelogModes(repoRoot, "HEAD");
 	const blobs =
 		paths.length === 0
@@ -1399,7 +1427,7 @@ async function treeOfChangelogsOnDisk(repoRoot: string, paths: readonly string[]
 			(changelogPath, index) => `${committed.get(changelogPath) ?? "100644"} ${blobs[index]}\t${changelogPath}\n`,
 		),
 		...[...committed.keys()]
-			.filter(changelogPath => !paths.includes(changelogPath))
+			.filter(changelogPath => !paths.includes(changelogPath) && !fromHead.includes(changelogPath))
 			.map(gone => `0 ${absent}\t${gone}\n`),
 	];
 	const indexDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-index-"));
@@ -1417,7 +1445,9 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const baseline = await resolveSince(repoRoot, options.since);
 	const since = baseline.since;
-	const source = options.committed ? await committedChangelogs(repoRoot) : await changelogsOnDisk(repoRoot);
+	const source = options.committed
+		? await committedChangelogs(repoRoot)
+		: await changelogsOnDisk(repoRoot, options.missingFromHead === true);
 	const paths = source.paths;
 	// The late notes of each changelog are read against the baseline, or the changelog is unread: no
 	// baseline, no file at the baseline, or a diff git could not give.
@@ -1450,7 +1480,14 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 
 	for (const changelogPath of paths) {
 		const absolutePath = path.join(repoRoot, changelogPath);
-		const rawContent = await source.read(changelogPath);
+		let rawContent: string;
+		try {
+			rawContent = await source.read(changelogPath);
+		} catch (error) {
+			// Text that cannot be read (HEAD's blob absent from the object store) is no clean text.
+			unread.set(changelogPath, `its text could not be read: ${gitErrorLine(error)}`);
+			continue;
+		}
 		if (options.committed) {
 			const onDisk = Bun.file(absolutePath);
 			if (!(await onDisk.exists()) || (await onDisk.text()) !== rawContent) differOnDisk.push(changelogPath);
@@ -1528,7 +1565,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			collapsedReleases,
 		});
 
-		if (options.write !== false && !options.committed) {
+		if (options.write !== false && !options.committed && !options.missingFromHead) {
 			await Bun.write(absolutePath, finalContent);
 		}
 	}
@@ -1547,6 +1584,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			return reason === undefined ? [] : [{ path: changelogPath, reason }];
 		}),
 		differOnDisk,
+		readFromHead: source.readFromHead,
 		changedFiles,
 	};
 }
@@ -1637,8 +1675,9 @@ function usage(): string {
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
-		"  --check            Read the changelogs committed at HEAD (the files on disk instead when one",
-		"                     differs from HEAD) and write nothing; exit 1 if any would change.",
+		"  --check            Read the changelogs committed at HEAD (when one on disk differs from HEAD,",
+		"                     the files on disk, and HEAD's copy of one missing on disk) and write",
+		"                     nothing; exit 1 if any would change, 2 if one could not be read.",
 		"  --since <tag>      Compare changelog additions against this tag/commit instead of the baseline.",
 		"  --recover          Rebuild against historically released bullets from the baseline forward.",
 		`  --pin              Move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD, then exit.`,
@@ -1711,19 +1750,23 @@ async function main(): Promise<void> {
 		// --check reads the changelogs as HEAD holds them (a fresh checkout, as in CI, holds the same
 		// bytes). When a changelog on disk differs from HEAD (an edit not committed yet), the check
 		// reads the changelogs on disk instead, as write mode would edit them: through a tree of their
-		// bytes, never through git's view of the working tree, which a clean filter can change.
+		// bytes, never through git's view of the working tree, which a clean filter can change. A
+		// changelog missing on disk is still read, from HEAD's blob: the working copy only adds what
+		// differs.
 		let result = await runChangelogFixer({ ...runOptions, committed: cliOptions.mode === "check" });
 		const differOnDisk = result.differOnDisk;
-		if (differOnDisk.length > 0) result = await runChangelogFixer({ ...runOptions, write: false });
+		if (differOnDisk.length > 0) {
+			result = await runChangelogFixer({ ...runOptions, write: false, missingFromHead: true });
+		}
 		if (!cliOptions.recover) {
 			console.log(`Late-note baseline: ${result.since ?? "none"} (${result.baselineReason}).`);
 		}
 		// A verdict about text not committed says so, naming each changelog it read that way.
 		for (const changelogPath of differOnDisk) {
 			console.log(
-				result.paths.includes(changelogPath)
-					? `Read from the working copy (differs from HEAD): ${changelogPath}`
-					: `Not in the working copy (HEAD holds it), so not read: ${changelogPath}`,
+				result.readFromHead.includes(changelogPath)
+					? `Read from HEAD (missing in the working copy): ${changelogPath}`
+					: `Read from the working copy (differs from HEAD): ${changelogPath}`,
 			);
 		}
 		printSummary(result, cliOptions.mode, cliOptions.mode === "check" && differOnDisk.length === 0);
@@ -1737,8 +1780,10 @@ async function main(): Promise<void> {
 		// A changelog whose late notes were not read is never a clean end, in any mode.
 		if (result.unreadChangelogs.length > 0 || result.paths.length === 0) process.exit(2);
 	} catch (error) {
+		// A run that stops with an error (no HEAD to read, a git call that fails outside the
+		// per-changelog reads) read nothing it can vouch for: exit 2, as for an unread changelog.
 		console.error(error instanceof Error ? error.message : String(error));
-		process.exit(1);
+		process.exit(2);
 	}
 }
 
