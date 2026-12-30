@@ -1190,18 +1190,18 @@ describe.skipIf(process.platform !== "linux")(
 					console.log("READER-OWNERSHIP", state, JSON.stringify(observed));
 					expect(writersIntent, "control: the writer's intent was written").toEqual([name, String(writer.pid)]);
 					const quoted = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
-					// The notice names what each side records, so that a reader sees both readings.
-					const cannotTell = (records: string) =>
+					// The notice names the side that cannot be read: here the registration's, never the dead writer's.
+					const cannotTell = (reading: string) =>
 						new RegExp(
-							`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${records}, and the omp process that died was writing ${quoted(ownCheckout)}: `,
+							`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${reading} \\(.*\\), and the omp process that died was writing ${quoted(ownCheckout)}; it is left as it is`,
 						);
 					const unknown = expect.arrayContaining([
 						expect.stringMatching(
 							state === "the record of what is being written cannot be read"
 								? /^cannot read \S*omp-worktree-registrations\.intent, which names the worktree registrations omp processes are writing: /
 								: state === "its gitdir cannot be read"
-									? cannotTell("the checkout it records cannot be read")
-									: cannotTell(`it records the checkout ${quoted(alias)}`),
+									? cannotTell("its gitdir cannot be read")
+									: cannotTell(`the checkout it records, ${quoted(alias)}, cannot be read`),
 						),
 					]);
 					if (state === "control: its gitdir names another checkout") {
@@ -1365,6 +1365,149 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 					blocked: "ok",
 					next: "ok",
 				});
+			} finally {
+				await fs.writeFile(path.join(probe.state, "release"), "");
+				const deadline = Date.now() + 5_000;
+				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+			}
+		}, 60_000);
+	}
+});
+
+/**
+ * A registration is removed only on a reading that proves it the dead writer's. Git writes `<checkout>/.git` in a
+ * registration's `gitdir`, so one that holds a path with no parent, or one whose last part is not `.git`, proves
+ * nothing; a foreign checkout whose `.git` names the registration stands for whoever it may belong to. An intent written
+ * before omp recorded a checkout as git does names it as the start was given it, through a symlink: once that symlink
+ * is gone, nothing proves the two spellings one. The probe child makes `<iso>/a` and `<iso>/b` itself, so those rows
+ * move the writer's checkout to `<iso>/x`, which no later start makes, as a start makes only its own.
+ */
+describe.skipIf(process.platform !== "linux")("a dead omp writer's registration a start cannot prove its own", () => {
+	for (const state of [
+		"control: its gitdir names another checkout whose .git names the registration",
+		'its gitdir holds "/"',
+		'its gitdir holds "//"',
+		"its gitdir does not end in .git",
+		"control: an older intent names the checkout through a symlink that is there",
+		"an older intent names the checkout through a symlink that is gone",
+	] as const) {
+		it(`is left with its intent, and the start says so, unless ${state}`, async () => {
+			const older = state.includes("an older intent");
+			const probe = await makeRepo(older ? PAUSE_GIT_REAL : PAUSE_GIT);
+			const iso = path.join(root, "iso");
+			const isoReal = path.join(root, "iso-real");
+			if (older) {
+				await fs.mkdir(isoReal);
+				await fs.symlink(isoReal, iso, "dir");
+			}
+			const writer = spawnProbe(probe, "start", "a", {
+				PROBE_PARTIAL: "1",
+				PROBE_REPO: probe.repo,
+				PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+			});
+			let pidOfGit = 0;
+			try {
+				await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), writer);
+				pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+				const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+				const admin = path.join(probe.repo, ".git", "worktrees", name);
+				const gitdir = path.join(admin, "gitdir");
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const ownCheckout = path.dirname((await fs.readFile(gitdir, "utf8")).trim());
+				writer.process.kill("SIGKILL");
+				await writer.process.exited;
+				await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+				// A later add can reuse the name, so this file, not the name, says the original registration is there.
+				const original = path.join(admin, "original-registration");
+				await fs.writeFile(original, String(writer.pid));
+				const originalThere = async () => (await readIfExists(original)) === String(writer.pid);
+				let written = "";
+				let legacy = "";
+				let recorded = "";
+				if (older) {
+					// The registration as git writes it (the real path), and the intent as omp wrote it before it
+					// recorded a checkout so (the path it was given).
+					recorded = path.join(isoReal, "x", "m");
+					legacy = path.join(iso, "x", "m");
+					await fs.mkdir(recorded, { recursive: true });
+					expect(await fs.realpath(legacy), "control: the two spellings are one checkout").toBe(recorded);
+					await fs.writeFile(gitdir, `${path.join(recorded, ".git")}\n`);
+					const lines = (await fs.readFile(intentFile, "utf8")).split("\n");
+					lines[3] = legacy;
+					await fs.writeFile(intentFile, lines.join("\n"));
+					await fs.rm(recorded, { recursive: true });
+					if (state.endsWith("is gone")) await fs.rm(iso);
+					await expect(fs.stat(legacy), "control: the checkout is gone").rejects.toMatchObject({ code: "ENOENT" });
+				} else {
+					const foreign = path.join(root, "foreign");
+					await fs.mkdir(foreign);
+					await fs.writeFile(path.join(foreign, ".git"), `gitdir: ${admin}\n`);
+					expect(await fs.realpath(foreign), "control: the foreign checkout is another").not.toBe(
+						await fs.realpath(ownCheckout),
+					);
+					written = state.startsWith("control")
+						? path.join(foreign, ".git")
+						: state.endsWith('"/"')
+							? "/"
+							: state.endsWith('"//"')
+								? "//"
+								: path.join(ownCheckout, "not-dot-git");
+					await fs.writeFile(gitdir, `${written}\n`);
+				}
+				const intentBefore = await fs.readFile(intentFile, "utf8");
+				const writersRecord = intentBefore.split("\n").slice(0, 4);
+				const blocked = await spawnProbe(probe, "start", "b").done;
+				const afterBlocked = ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 4);
+				const observed = {
+					written,
+					writersRecord,
+					afterBlocked,
+					blocked: resultOf(blocked),
+					blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+					originalLeft: await originalThere(),
+				};
+				console.log("READER-PROVE", state, JSON.stringify(observed));
+				expect(writersRecord.slice(0, 2), "control: the writer's intent was written").toEqual([
+					name,
+					String(writer.pid),
+				]);
+				const quoted = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+				const cannotTell = new RegExp(
+					`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${
+						older
+							? `it records the checkout ${quoted(recorded)}, and the omp process that died was writing ${quoted(legacy)}; ${quoted(path.join(iso, "x"))}, on the way to the second, is gone`
+							: `its gitdir holds ${quoted(JSON.stringify(written))}, which names no checkout`
+					}`,
+				);
+				if (state === "control: its gitdir names another checkout whose .git names the registration") {
+					// Nothing of this intent's: the registration stays, and the intent that named only its name goes.
+					expect({
+						originalLeft: observed.originalLeft,
+						writerKept: afterBlocked[1] === String(writer.pid),
+					}).toEqual({
+						originalLeft: true,
+						writerKept: false,
+					});
+				} else if (state === "control: an older intent names the checkout through a symlink that is there") {
+					expect({ originalLeft: observed.originalLeft, blocked: observed.blocked }).toEqual({
+						originalLeft: false,
+						blocked: "ok",
+					});
+				} else {
+					expect({
+						originalLeft: observed.originalLeft,
+						afterBlocked,
+						blockedNotices: observed.blockedNotices,
+						blamesNoIntent: observed.blockedNotices.some(notice =>
+							notice.includes("no intent of an omp process that died names it"),
+						),
+					}).toEqual({
+						originalLeft: true,
+						afterBlocked: writersRecord,
+						blockedNotices: expect.arrayContaining([expect.stringMatching(cannotTell)]),
+						blamesNoIntent: false,
+					});
+				}
 			} finally {
 				await fs.writeFile(path.join(probe.state, "release"), "");
 				const deadline = Date.now() + 5_000;
