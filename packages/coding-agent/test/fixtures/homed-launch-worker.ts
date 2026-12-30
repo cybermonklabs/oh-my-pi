@@ -22,7 +22,12 @@ import { runSubprocess } from "../../src/task/executor";
 import { nativeWorkspace, runIsolatedSubprocess } from "../../src/task/isolation-runner";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
-import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
+import {
+	SUBAGENT_WORKER_RETIRE,
+	type SubagentWorkerInit,
+	type SubagentWorkerReady,
+	type WorkerThreadLink,
+} from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -266,6 +271,7 @@ function isFrame(value: unknown): value is RpcFrame {
 let frameHandler: ((frame: RpcFrame) => void) | undefined;
 
 port.on("message", (message: unknown) => {
+	if (message === SUBAGENT_WORKER_RETIRE) process.exit(0);
 	if (!frameHandler) {
 		if (!isInit(message)) return;
 		setCurrentThreadId(message.threadId);

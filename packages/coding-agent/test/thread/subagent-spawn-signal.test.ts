@@ -133,7 +133,7 @@ describe("prewarmSubagentWorker", () => {
 			await worker.ready;
 			expect(worker.runs).toBe(0);
 		} finally {
-			pool.dispose();
+			await pool.dispose();
 		}
 	});
 });
@@ -186,8 +186,8 @@ describe("AgentSession subagent worker prewarm", () => {
 			expect(prewarm.mock.calls).toEqual([[1], [2], [1], [2]]);
 		} finally {
 			await session.dispose();
+			await pool.dispose();
 			authStorage.close();
-			pool.dispose();
 		}
 	});
 });

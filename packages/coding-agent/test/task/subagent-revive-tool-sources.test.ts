@@ -816,7 +816,7 @@ describe("worker mode on, the subagent placed in a worker, its root restarted in
 
 	afterAll(async () => {
 		setSubagentWorkerPoolForTests(undefined);
-		pool?.dispose();
+		await pool?.dispose();
 		await process?.close();
 	}, 30_000);
 

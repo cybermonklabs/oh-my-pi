@@ -45,7 +45,7 @@ import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agen
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { __resetDirsFromEnvForTests, isRecord, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, isRecord, logger, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { restoringSessionManager } from "../helpers/restoring-session-manager";
@@ -970,7 +970,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const worker = pool.forThread(homeThread);
 		if (!worker) throw new Error(`No worker homes ${id}`);
 		worker.terminate("worker exited after the park");
-		await waitFor(() => pool?.forThread(homeThread)?.alive !== true);
+		await withTimeout(worker.ended, 5_000, `Worker ${worker.threadId} did not exit before cold IRC revival`);
 		// The live state at the revive: the role moved, the wake limit off.
 		settings.setModelRole("task", "fake/fake-model-2");
 		cfgTaskMaxRuntimeMs.override(settings, 0);
@@ -1000,7 +1000,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	afterAll(async () => {
 		await AgentLifecycleManager.global().dispose();
 		setSubagentWorkerPoolForTests(undefined);
-		pool?.dispose();
+		await pool?.dispose();
 		server?.stop(true);
 		await jobs?.dispose({ timeoutMs: 1_000 });
 		await rootSession?.dispose();

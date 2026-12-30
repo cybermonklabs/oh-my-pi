@@ -367,6 +367,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	readonly #importKey: symbol;
 	#nextId = 1;
 	#closed: string | undefined;
+	#requestStopReason: string | undefined;
 
 	readonly #exports = new Map<number, ExportEntry>();
 	readonly #imports = new Map<number, ImportEntry>();
@@ -444,7 +445,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return promise;
 	}
 
-	/** Fire-and-forget `method` on the other side. Dropped silently after close. */
+	/** Fire-and-forget `method` on the other side. Dropped silently once outbound requests stop. */
 	notify<K extends keyof Remote & string>(method: K, ...args: Remote[K]["args"]): void {
 		this.#notifyRaw(method, args);
 	}
@@ -477,10 +478,16 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return typedResult<Remote[K]["result"]>(this.#requestSync(method, args, timeoutMs));
 	}
 
+	/** Refuse new calls and notifications while continuing to dispatch inbound frames. */
+	stopRequests(reason: string): void {
+		this.#requestStopReason ??= reason;
+	}
+
 	/** Close the link: reject pending calls, drop handles, detach the endpoint. Idempotent. */
 	close(reason = "closed"): void {
 		if (this.#closed !== undefined) return;
 		this.#closed = reason;
+		this.stopRequests(reason);
 		this.#detach();
 		const error = RpcClosedError.forLink(this.name, reason);
 		for (const pending of this.#pending.values()) pending.reject(error);
@@ -494,8 +501,8 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#request(method: string, args: unknown[], settler: Settler, lossy = false): void {
-		if (this.#closed !== undefined) {
-			settler.reject(RpcClosedError.forLink(this.name, this.#closed));
+		if (this.#requestStopReason !== undefined) {
+			settler.reject(RpcClosedError.forLink(this.name, this.#requestStopReason));
 			return;
 		}
 		let encoded: unknown[];
@@ -517,7 +524,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#notifyRaw(method: string, args: unknown[], lossy = false): void {
-		if (this.#closed !== undefined) return;
+		if (this.#requestStopReason !== undefined) return;
 		const encoded = this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "note", m: method, a: encoded, raw: encoded === args });
 	}
@@ -525,7 +532,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	#requestSync(method: string, args: unknown[], timeoutMs: number, lossy = false): unknown {
 		const sync = this.#sync;
 		if (!sync) throw new Error(`RPC link ${this.name} has no sync channel`);
-		if (this.#closed !== undefined) throw RpcClosedError.forLink(this.name, this.#closed);
+		if (this.#requestStopReason !== undefined) throw RpcClosedError.forLink(this.name, this.#requestStopReason);
 		const id = this.#nextId++;
 		const encoded = this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "sync", id, m: method, a: encoded, raw: encoded === args });
