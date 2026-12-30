@@ -399,15 +399,19 @@ pub struct ShellOptions {
 	pub process:       Option<bool>,
 }
 
-impl From<ShellOptions> for CoreShellOptions {
-	fn from(value: ShellOptions) -> Self {
-		Self {
+impl TryFrom<ShellOptions> for CoreShellOptions {
+	type Error = Error;
+
+	/// Fails when the filesystem runtime cannot start
+	/// ([`task::filesystem_runtime`]).
+	fn try_from(value: ShellOptions) -> Result<Self> {
+		Ok(Self {
 			session_env:   value.session_env,
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
-			extras:        Some(task::filesystem_runtime()),
-		}
+			extras:        Some(task::filesystem_runtime()?),
+		})
 	}
 }
 
@@ -1011,16 +1015,20 @@ impl Shell {
 	///
 	/// The options set session-scoped environment variables and a snapshot path.
 	#[napi(constructor)]
-	pub fn new(options: Option<ShellOptions>) -> Self {
+	pub fn new(options: Option<ShellOptions>) -> Result<Self> {
+		// The filesystem runtime starts on first use; when it cannot (a refused
+		// thread start), the constructor throws and the next one tries again.
 		let inner = match options {
-			Some(options) if options.process == Some(true) => CoreShell::for_process(options.into()),
-			Some(options) => CoreShell::new(Some(options.into())),
+			Some(options) if options.process == Some(true) => {
+				CoreShell::for_process(options.try_into()?)
+			},
+			Some(options) => CoreShell::new(Some(options.try_into()?)),
 			None => CoreShell::new(Some(CoreShellOptions {
-				extras: Some(task::filesystem_runtime()),
+				extras: Some(task::filesystem_runtime()?),
 				..CoreShellOptions::default()
 			})),
 		};
-		Self { inner: Arc::new(inner) }
+		Ok(Self { inner: Arc::new(inner) })
 	}
 
 	/// A new shell with this one's options whose session starts from this
@@ -1274,7 +1282,7 @@ pub fn execute_shell<'env>(
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 ) -> Result<PromiseRaw<'env, ShellRunResult>> {
 	let cancel_token = task::CancelToken::new(options.timeout_ms, options.signal);
-	let exec_options = CoreShellExecuteOptions {
+	let mut exec_options = CoreShellExecuteOptions {
 		command:       options.command,
 		cwd:           options.cwd,
 		env:           options.env,
@@ -1283,9 +1291,13 @@ pub fn execute_shell<'env>(
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
 		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
-		extras:        Some(task::filesystem_runtime()),
+		extras:        None,
 	};
 	task::future(env, "shell.execute", async move {
+		// Looked up here, not on the JS thread above, so that a filesystem
+		// runtime that cannot start (a refused thread start) rejects this
+		// promise; the next call tries again.
+		exec_options.extras = Some(task::filesystem_runtime()?);
 		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
 		let mut result = core_execute_shell(exec_options, chunk_tx, cancel_token.into_core())
 			.await
@@ -1934,5 +1946,100 @@ mod tests {
 
 		assert!(result.timed_out);
 		assert_eq!(output.lines().filter(|line| *line == "x").count(), 5);
+	}
+
+	/// Make shells the way the JS thread does: napi runs a synchronous export
+	/// inside an `extern "C"` callback, which cannot unwind, so a panic in one
+	/// ends the process. `process_too` adds a shell of the process's own, made
+	/// only where it must fail before it starts.
+	#[cfg(target_os = "linux")]
+	extern "C" fn new_shells_on_the_js_thread(process_too: bool) {
+		let options = |process| super::ShellOptions {
+			session_env: None,
+			snapshot_path: None,
+			minimizer: None,
+			filesystem: None,
+			process,
+		};
+		let _ = super::Shell::new(None);
+		let _ = super::Shell::new(Some(options(None)));
+		if process_too {
+			let _ = super::Shell::new(Some(options(Some(true))));
+		}
+	}
+
+	/// A shell made on the JS thread while no thread can start throws rather
+	/// than end the process, and later shells work. The first shell starts the
+	/// filesystem runtime, and a refused start used to panic there.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_shell_made_while_no_thread_can_start_fails_without_ending_the_process() {
+		crate::testing::run_in_child(module_path!(), "refused_shell_start_child");
+	}
+
+	/// The body of the test above, in a child process: the limit is
+	/// process-wide, and the runtime must not exist yet.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn refused_shell_start_child() {
+		use crate::testing;
+
+		if !testing::is_child(module_path!(), "refused_shell_start_child") {
+			return;
+		}
+		eprintln!("CHILD: start");
+		let Some(previous) = testing::refuse_thread_starts() else {
+			return;
+		};
+		new_shells_on_the_js_thread(true);
+		testing::set_nproc_soft(previous);
+		new_shells_on_the_js_thread(false);
+		eprintln!("CHILD: done");
+	}
+
+	/// A shell made on the JS thread after a refused start of the filesystem
+	/// runtime elsewhere works once threads can start. As a `LazyLock`, the
+	/// refused start poisoned the runtime, and this constructor then panicked
+	/// on the JS thread and ended the process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_shell_made_after_a_refused_start_elsewhere_works() {
+		crate::testing::run_in_child(module_path!(), "shell_after_refused_start_child");
+	}
+
+	/// The body of the test above, in a child process: the limit is
+	/// process-wide, and the runtime must not exist yet.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn shell_after_refused_start_child() {
+		use std::panic::{AssertUnwindSafe, catch_unwind};
+
+		use crate::testing;
+
+		if !testing::is_child(module_path!(), "shell_after_refused_start_child") {
+			return;
+		}
+		eprintln!("CHILD: start");
+		let host = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let Some(previous) = testing::refuse_thread_starts() else {
+			return;
+		};
+		let refused = catch_unwind(AssertUnwindSafe(|| {
+			host.block_on(crate::task::on_filesystem_runtime("refused", async {}))
+		}));
+		testing::set_nproc_soft(previous);
+		eprintln!(
+			"the refused start {}",
+			if refused.is_ok() {
+				"returned"
+			} else {
+				"panicked"
+			}
+		);
+		new_shells_on_the_js_thread(false);
+		eprintln!("CHILD: done");
 	}
 }
