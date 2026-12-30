@@ -5055,6 +5055,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tools,
 			toolCommands,
 			hiddenSkillNames,
+			carriedRecalls = [],
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
@@ -5167,10 +5168,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
 					});
 			const appendParts: string[] = [];
-			// A recall the conversation already carries as a hidden message stays out of the rebuilt prompt.
-			const promptMemoryInstructions = hasSession
-				? withoutDeliveredRecalls(memoryInstructions, session.messages)
-				: memoryInstructions;
+			// A recall the conversation carries as a hidden message stays out of the rebuilt prompt.
+			const promptMemoryInstructions = withoutDeliveredRecalls(memoryInstructions, carriedRecalls);
 			if (promptMemoryInstructions) appendParts.push(promptMemoryInstructions);
 			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
 			// List each mounted MCP tool once. A routed tool that the command catalog
