@@ -1,5 +1,5 @@
 /**
- * Child process for test/task/finished-subagent-heap.test.ts. One root `AgentSession` with the `task` tool, its
+ * Child process for test/task/finished-subagent-heap-rows.ts. One root `AgentSession` with the `task` tool, its
  * model the test's Anthropic Messages stub (`argv[3]`, a models.yml), runs one prompt per batch (`argv[4]`, sizes
  * such as `20,60`); the stub answers each prompt with one batched task call of that many subagents. Every subagent
  * runs its turn as a background job (async execution is on, as by default), finishes, and parks through the idle

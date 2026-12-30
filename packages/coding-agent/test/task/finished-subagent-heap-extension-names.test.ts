@@ -1,9 +1,9 @@
 /**
- * The extension rows of finished-subagent-heap.test.ts measure each extension `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS`
- * names, each with the `skills/` directory beside it, and fail when the root did not load one. These rows run them in a
- * `bun test` of their own with two named extensions that would take one place in the agent dir: two files of one name
- * from two directories, the first of which throws as its module is evaluated; or two files of two names, each with a
- * `skills/` directory of its own beside it.
+ * The extension rows of finished-subagent-heap-extensions.test.ts measure each extension
+ * `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS` names, each with the `skills/` directory beside it, and fail when the root
+ * did not load one. These rows run them in a `bun test` of their own with two named extensions that would take one
+ * place in the agent dir: two files of one name from two directories, the first of which throws as its module is
+ * evaluated; or two files of two names, each with a `skills/` directory of its own beside it.
  */
 import { expect, it } from "bun:test";
 import * as path from "node:path";
@@ -53,11 +53,10 @@ it.each<{ name: string; stage: Stage }>([
 		for (const key of Object.keys(env)) {
 			if (key.startsWith("OMP_TEST_FINISHED_SUBAGENT_")) delete env[key];
 		}
-		const child = Bun.spawn([process.execPath, "test", "./test/task/finished-subagent-heap.test.ts"], {
+		const child = Bun.spawn([process.execPath, "test", "./test/task/finished-subagent-heap-extensions.test.ts"], {
 			cwd: packageDir,
 			env: {
 				...env,
-				OMP_TEST_FINISHED_SUBAGENT_ROWS: "extensions",
 				// Small batches: each row that does not refuse the pair still runs its probe to the end.
 				OMP_TEST_FINISHED_SUBAGENT_BATCHES: "2,4",
 				OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS: files.join(","),
