@@ -9,7 +9,7 @@
  * - The last-seen marker is a plain file in the agent dir.
  */
 
-import { describe, expect, test, vi } from "bun:test";
+import { afterAll, describe, expect, test, vi } from "bun:test";
 import { dlopen, FFIType } from "bun:ffi";
 import { Buffer } from "node:buffer";
 import type { PathLike } from "node:fs";
@@ -40,6 +40,44 @@ import {
 
 import { cfgStartupChangelogMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { CURRENT_SETUP_VERSION } from "@oh-my-pi/pi-tui/setup/setup-version";
+
+/** One signal this file sent to a process: through a pidfd, or to a number by `process.kill`. */
+interface PtySend {
+	readonly via: "pidfd" | "number";
+	readonly pid: number;
+	readonly signal: number | string | undefined;
+}
+
+/**
+ * Every signal this file sends, in order. The PTY teardown rows read this log
+ * rather than a spy: a spy sees only a name resolved while it is installed, so a
+ * `process.kill` bound before it, at module scope say, reaches a number unseen.
+ */
+const ptySends: PtySend[] = [];
+
+/**
+ * Pid numbers a row made up and answers for in /proc itself. A send to one is
+ * logged and goes no further: the kernel could hand that number to a real
+ * process while the row runs.
+ */
+const fixturePids = new Set<number>();
+
+// Wrapped before any line of this file can bind it, so a send to a number is
+// logged under whatever name it is later called by.
+const realProcessKill = process.kill;
+process.kill = ((pid: number, signal?: number | string) => {
+	ptySends.push({ via: "number", pid: Number(pid), signal });
+	if (fixturePids.has(Number(pid))) return true;
+	return realProcessKill.call(process, pid, signal);
+}) as typeof process.kill;
+afterAll(() => {
+	process.kill = realProcessKill;
+});
+
+/** The sends logged since `mark` to any of `pids`. */
+function sendsTo(pids: readonly number[], mark: number): PtySend[] {
+	return ptySends.slice(mark).filter(send => pids.includes(send.pid));
+}
 
 const CURRENT_VERSION = "2.0.0";
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..", "..");
@@ -73,7 +111,7 @@ const PTY_EXIT_BOUND_MS = 15_000;
 const PTY_SCOPE_LEARN_INTERVAL_MS = 250;
 /**
  * How long each teardown pass retries `pidfd_open` for a process of this spawn it
- * could not pin, before it signals that process's number instead.
+ * could not pin. One still unpinned after that is sent nothing, and reported.
  */
 const PTY_PIN_RETRY_MS = 500;
 /** How often it retries within that bound. */
@@ -663,7 +701,13 @@ interface PtyScan {
 	 * that this read could not place inside this spawn as they read now.
 	 */
 	readonly strangers: number[];
-	/** Live pids whose environment could not be read, so nothing says whose they are. */
+	/**
+	 * Live pids whose environment could not be read, but that this spawn's scope
+	 * places, or that an earlier scan read with the marker under the same start.
+	 * Nothing can be sent to them, as nothing can read their marker.
+	 */
+	readonly unreadPlaced: number[];
+	/** Live pids whose environment could not be read and that nothing places, so nothing says whose they are. */
 	readonly unread: number[];
 }
 
@@ -689,8 +733,19 @@ function sameReading(first: readonly string[], second: readonly string[]): boole
  * on its own marker, read again between two reads that agree, and only by what
  * links it to this spawn, never by the marker alone. One that fails that is a
  * stranger: named, and never signalled.
+ *
+ * A pid whose environment cannot be read is never pinned: nothing can read its
+ * marker. It is still this spawn's as far as anything can tell when the scope
+ * places it, or when an earlier scan read it with the marker under the same
+ * start, and the teardown fails on it; any other is only named.
  */
-async function pinOwned(pid: number, marker: string, scope: PtyScope, scan: PtyScan): Promise<void> {
+async function pinOwned(
+	pid: number,
+	marker: string,
+	scope: PtyScope,
+	scan: PtyScan,
+	seen: ReadonlyMap<number, string>,
+): Promise<void> {
 	const calls = libcPidfd();
 	const fd = calls ? calls.open(pid) : -1;
 	let kept = false;
@@ -699,7 +754,10 @@ async function pinOwned(pid: number, marker: string, scope: PtyScope, scan: PtyS
 		if (!liveFields(first)) return;
 		const entries = await readEnviron(pid);
 		if (entries === "unread") {
-			if (liveFields(await statFields(pid))) scan.unread.push(pid);
+			const now = await statFields(pid);
+			if (!liveFields(now)) return;
+			const placed = seen.get(pid) === String(now[19]) || (await linkedToScope(pid, now, scope));
+			(placed ? scan.unreadPlaced : scan.unread).push(pid);
 			return;
 		}
 		if (entries === "gone" || !carriesMarker(entries, marker)) return;
@@ -731,12 +789,19 @@ async function pinOwned(pid: number, marker: string, scope: PtyScope, scan: PtyS
 	}
 }
 
-/** One read of /proc: every process of this spawn, pinned where a descriptor could be had. */
-async function scanOwned(marker: string, scope: PtyScope): Promise<PtyScan> {
-	const scan: PtyScan = { owned: [], unpinned: [], strangers: [], unread: [] };
+/**
+ * One read of /proc: every process of this spawn, pinned where a descriptor
+ * could be had. `seen` holds the identities earlier scans read with the marker.
+ */
+async function scanOwned(
+	marker: string,
+	scope: PtyScope,
+	seen: ReadonlyMap<number, string> = new Map(),
+): Promise<PtyScan> {
+	const scan: PtyScan = { owned: [], unpinned: [], strangers: [], unreadPlaced: [], unread: [] };
 	for (const entry of await fs.readdir("/proc")) {
 		if (!/^\d+$/.test(entry)) continue;
-		await pinOwned(Number(entry), marker, scope, scan);
+		await pinOwned(Number(entry), marker, scope, scan, seen);
 	}
 	scan.owned.sort((left, right) => left.pid - right.pid);
 	scan.unpinned.sort((left, right) => left.pid - right.pid);
@@ -779,25 +844,14 @@ async function pinJudged(judged: PtyIdentity, marker: string): Promise<PtyProces
 	return undefined;
 }
 
-/** Sends `signal` to `pinned` through its descriptor, never to its number. */
-function signalPinned(pinned: PtyProcess, signal: number): void {
-	libcPidfd()?.send(pinned.fd, signal);
-}
-
 /**
- * Sends `signal` to `judged`'s number, for a process of this spawn no
- * descriptor pinned within a pass's retries.
- *
- * The start is read on both sides of the marker first, and the signal goes only
- * while both reads match the process the scan judged. That leaves the moment
- * between the second read and the send, which no read can close: a descriptor
- * closes it, and this runs only where none could be had.
+ * The one sender: `signal` to `pinned` through its descriptor, never to its
+ * number, and logged in {@link ptySends} first. Rows inject the descriptor
+ * calls through `pidfdCalls` and read the log.
  */
-async function signalCheckedNumber(judged: PtyIdentity, marker: string, signal: number): Promise<void> {
-	if (!(await stillNames(judged, marker))) return;
-	try {
-		process.kill(judged.pid, signal);
-	} catch {} // Gone since the second read.
+function signalPinned(pinned: Pick<PtyProcess, "pid" | "fd">, signal: number): void {
+	ptySends.push({ via: "pidfd", pid: pinned.pid, signal });
+	libcPidfd()?.send(pinned.fd, signal);
 }
 
 function closePins(pinned: readonly PtyProcess[]): void {
@@ -810,13 +864,19 @@ interface PtyTeardown {
 	/** Processes of this spawn still running when the teardown returned. */
 	readonly left: number[];
 	/**
-	 * Processes of this spawn no descriptor pinned within a pass's retries. Each
-	 * was signalled by its number instead, and only while its start read the same.
+	 * Processes of this spawn no descriptor pinned within a pass's retries. None
+	 * was sent anything; one still running at the end is in `left` too.
 	 */
 	readonly reported: number[];
+	/**
+	 * Live pids at the end whose environment could not be read, and that this
+	 * spawn's scope places, or that a scan read with the marker under the same
+	 * start. Sent nothing, as their marker cannot be read.
+	 */
+	readonly unreadPlaced: number[];
 	/** Numbers that changed hands while a scan read them, and that no scan placed. Never signalled. */
 	readonly strangers: number[];
-	/** Live pids whose environment could not be read: nothing says whether they were this spawn's. */
+	/** Live pids whose environment could not be read and that nothing places: most likely another user's. */
 	readonly unread: number[];
 }
 
@@ -828,9 +888,9 @@ interface PtyTeardown {
  * (`postmortem.ts`), while `proc.kill()` alone waits for nothing under
  * `script`. Each pass reads the marker again, so a process forked between the
  * passes is signalled too. A process of this spawn no descriptor pins is tried
- * again for {@link PTY_PIN_RETRY_MS} before the pass signals its number, so one
- * refused `pidfd_open` neither leaves it running nor sends to a number that a
- * descriptor could have covered.
+ * again for {@link PTY_PIN_RETRY_MS}. One still unpinned after that is sent
+ * nothing — a number names a process only until the kernel hands it on — and
+ * is reported, and in `left` while it runs.
  */
 async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTeardown> {
 	// The teardown is this scope's last reader: nothing it learns after this can
@@ -842,8 +902,12 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 	const note = (into: number[], pids: readonly number[]): void => {
 		for (const pid of pids) if (!into.includes(pid)) into.push(pid);
 	};
+	// The identities a scan read with the marker: a pid among them that turns
+	// unreadable later is still placed.
+	const seen = new Map<number, string>();
 	const rescan = async (): Promise<PtyScan> => {
-		const found = await scanOwned(marker, scope);
+		const found = await scanOwned(marker, scope, seen);
+		for (const entry of [...found.owned, ...found.unpinned]) seen.set(entry.pid, entry.start);
 		note(strangers, found.strangers);
 		note(unread, found.unread);
 		return found;
@@ -876,21 +940,22 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 			if (unpinned.length === 0 || Date.now() >= retryUntil) break;
 			await Bun.sleep(PTY_PIN_RETRY_INTERVAL_MS);
 		}
-		for (const judged of unpinned) {
-			note(reported, [judged.pid]);
-			await signalCheckedNumber(judged, marker, signal);
-		}
+		note(
+			reported,
+			unpinned.map(judged => judged.pid),
+		);
 		// Integration teardown: the event here is the kernel reaping a process in
 		// another session, which no fake clock produces.
-		const signalled: PtyIdentity[] = [...held, ...unpinned];
 		const deadline = Date.now() + graceMs;
-		while (Date.now() < deadline && (await stillRunning(signalled)).length > 0) await Bun.sleep(50);
+		while (Date.now() < deadline && (await stillRunning(held)).length > 0) await Bun.sleep(50);
 		closePins(held);
 		scan = await rescan();
 	}
-	const left = [...scan.owned, ...scan.unpinned].map(entry => entry.pid).sort((first, second) => first - second);
+	const byPid = (first: number, second: number): number => first - second;
+	const left = [...scan.owned, ...scan.unpinned].map(entry => entry.pid).sort(byPid);
+	const unreadPlaced = [...scan.unreadPlaced].sort(byPid);
 	closePins(scan.owned);
-	return { left, reported, strangers, unread };
+	return { left, reported, unreadPlaced, strangers, unread: unread.filter(pid => !unreadPlaced.includes(pid)) };
 }
 
 describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () => {
@@ -963,7 +1028,7 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 					let marker: string | undefined;
 					let exitedBeforeStop: boolean;
 					let settled: PtySettled = {
-						report: { left: [], reported: [], strangers: [], unread: [] },
+						report: { left: [], reported: [], unreadPlaced: [], strangers: [], unread: [] },
 						exitWait: "ended",
 					};
 					try {
@@ -997,20 +1062,9 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 					}
 
 					// The row for the leak: the teardown above returns only once every
-					// process it started is gone, so a `bun src/cli.ts` of this spawn can
-					// never outlive the test, and each went through a descriptor. A
-					// number that changed hands mid-read, or a pid it could not read, is
-					// named in the report and is no failure of this spawn's.
-					expect(settled.report).toEqual({
-						left: [],
-						reported: [],
-						strangers: expect.any(Array),
-						unread: expect.any(Array),
-					});
-					// With the tree gone, `script` has nothing left to wait for; a bound
-					// reached here is the teardown leaving something behind, and the
-					// report above says what.
-					expect(settled.exitWait).toBe("ended");
+					// process it started is gone, each through a descriptor, so a
+					// `bun src/cli.ts` of this spawn can never outlive the test unnamed.
+					assertPtySettled(settled, line => console.warn(line));
 					expect(exitedBeforeStop).toBe(false);
 
 					const [stdout, stderr] = await outputs;
@@ -1043,7 +1097,7 @@ async function pidsWithEnvEntry(entry: string): Promise<number[]> {
 
 /**
  * Ends every live process whose environment holds exactly `entry`, each through
- * its own descriptor.
+ * its own descriptor and the one sender.
  *
  * The rows' own cleanup: a pid read from /proc names a process only until the
  * kernel reaps it, so a signal sent to that number can reach whatever holds it
@@ -1057,7 +1111,7 @@ async function endPidsWithEnvEntry(entry: string): Promise<void> {
 		const fd = calls ? calls.open(pid) : -1;
 		if (fd < 0) continue;
 		try {
-			if ((await environEntries(pid))?.includes(entry)) calls?.send(fd, SIGKILL_NUMBER);
+			if ((await environEntries(pid))?.includes(entry)) signalPinned({ pid, fd }, SIGKILL_NUMBER);
 		} finally {
 			calls?.close(fd);
 		}
@@ -1089,6 +1143,32 @@ async function settlePtyTeardown(
 		Bun.sleep(boundMs).then(() => "bounded" as const),
 	]);
 	return { report, exitWait };
+}
+
+/**
+ * The smoke case's verdict on its own teardown.
+ *
+ * It fails on a process of this spawn left running, on one no descriptor could
+ * pin (each was sent nothing), on a live pid this spawn's scope places whose
+ * environment could not be read, and on a spawn that did not exit inside its
+ * bound. A number that changed hands mid-read is no failure of this spawn's;
+ * nor is a pid nothing places whose environment could not be read, most likely
+ * another user's, but `print` names those, so a pass says what it could not see.
+ */
+function assertPtySettled(settled: PtySettled, print: (line: string) => void): void {
+	const { unread } = settled.report;
+	if (unread.length > 0) print(`changelog PTY teardown could neither read nor place: ${unread.join(", ")}`);
+	expect(settled.report).toEqual({
+		left: [],
+		reported: [],
+		unreadPlaced: [],
+		strangers: expect.any(Array),
+		unread: expect.any(Array),
+	});
+	// With the tree gone, `script` has nothing left to wait for; a bound
+	// reached here is the teardown leaving something behind, and the report
+	// above says what.
+	expect(settled.exitWait).toBe("ended");
 }
 
 /** `setsid` keeps the bystander below off the pty, so the hangup cannot end it instead. */
@@ -1146,6 +1226,7 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown ownership", () => {
 			expect(await endPtyProcessTree(childMarker, scope)).toEqual({
 				left: [],
 				reported: [],
+				unreadPlaced: [],
 				strangers: [],
 				unread: expect.any(Array),
 			});
@@ -1167,64 +1248,90 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown ownership", () => {
 });
 
 describe.skipIf(process.platform !== "linux")("changelog PTY teardown pinning", () => {
-	test("signals an unpinnable pid's number only while its start reads the same", async () => {
-		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
-		// A pid number no process holds, so `pidfd_open` pins nothing, while the
-		// reads below answer as this spawn's `script` until its environment has
-		// been read twice: once by the scan that judges it, and once by the check
-		// before its number is signalled. From then on the number reads as
-		// another process, unmarked: a number checked once can belong to someone
-		// else by the time it is signalled.
-		const present = new Set(await fs.readdir("/proc"));
-		let absent = 900_000;
-		while (present.has(String(absent))) absent += 1;
-		let environReads = 0;
-		const handedOn = (): boolean => environReads >= 2;
-		const stat = (start: number, ppid: number, sid: number): string =>
-			`${absent} (pty-probe) S ${ppid} ${sid} ${sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
-		const realReaddir = fs.readdir;
-		const realReadFile = fs.readFile;
-		const readdir = vi.spyOn(fs, "readdir").mockImplementation((async (target: PathLike, options?: unknown) => {
-			const entries = (await realReaddir(target as never, options as never)) as unknown[];
-			return target === "/proc" ? [...entries, String(absent)] : entries;
-		}) as typeof fs.readdir);
-		const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike, options?: unknown) => {
-			if (target === `/proc/${absent}/environ`) {
-				const handed = handedOn();
-				environReads += 1;
-				return Buffer.from(handed ? "OTHER=1\0" : `${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
-			}
-			if (target === `/proc/${absent}/stat`) return handedOn() ? stat(201, 1, 7777) : stat(100, 1, absent);
-			return await realReadFile(target as never, options as never);
-		}) as typeof fs.readFile);
-		const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
-		try {
-			const scope: PtyScope = {
-				scriptPid: absent,
-				selfSid: "",
-				sessions: new Set(),
-				known: new Map(),
-				stop: async () => {},
-			};
-			const ended = await endPtyProcessTree(childMarker, scope);
+	for (const handedOn of [false, true]) {
+		const name = handedOn
+			? "sends nothing to a pid no descriptor pins, nor to the process that takes its number at its start tick"
+			: "sends nothing to a pid no descriptor pins, and leaves it in the report while it runs";
+		test(
+			name,
+			async () => {
+				const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+				// A pid number no process holds, which no descriptor pins, while the
+				// reads below answer as this spawn's `script`. In the handed-on arm,
+				// from its second environment read on the number reads as another
+				// process, unmarked and elsewhere, with the same start tick: the
+				// kernel can hand a reaped pid on within one tick, so a start that
+				// reads the same does not say the process is the same.
+				const present = new Set(await fs.readdir("/proc"));
+				let absent = 900_000;
+				while (present.has(String(absent))) absent += 1;
+				fixturePids.add(absent);
+				let environReads = 0;
+				let opens = 0;
+				const stranger = (): boolean => handedOn && environReads >= 2;
+				const stat = (ppid: number, sid: number): string =>
+					`${absent} (pty-probe) S ${ppid} ${sid} ${sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100`;
+				const readdir = vi
+					.spyOn(fs, "readdir")
+					.mockImplementation((async (): Promise<unknown[]> => [String(absent)]) as typeof fs.readdir);
+				const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike) => {
+					if (String(target) === `/proc/${absent}/environ`) {
+						const handed = stranger();
+						environReads += 1;
+						return Buffer.from(handed ? "OTHER=1\0" : `${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
+					}
+					if (String(target) === `/proc/${absent}/stat`) return stranger() ? stat(1, 7777) : stat(absent, absent);
+					throw Object.assign(new Error("not in this fixture"), { code: "ENOENT" });
+				}) as typeof fs.readFile);
+				const savedCalls = pidfdCalls;
+				pidfdCalls = {
+					open: () => {
+						opens += 1;
+						return -1;
+					},
+					send: () => {
+						throw new Error("no descriptor was opened");
+					},
+					close: () => {},
+				};
+				const mark = ptySends.length;
+				try {
+					const ended = await endPtyProcessTree(childMarker, {
+						scriptPid: absent,
+						selfSid: "4343",
+						sessions: new Set(),
+						known: new Map(),
+						stop: async () => {},
+					});
 
-			// Judged this spawn's and pinned by nothing, so it is reported; its
-			// start changed across the check, so its number was never signalled.
-			expect({
-				left: ended.left,
-				reported: ended.reported,
-				numericSends: kill.mock.calls.filter(call => Number(call[0]) === absent),
-			}).toEqual({ left: [], reported: [absent], numericSends: [] });
-			// Control: the reads the teardown made are the ones this row injected,
-			// past the one that hands the number on.
-			expect(readFile).toHaveBeenCalledWith(`/proc/${absent}/environ`);
-			expect(environReads).toBeGreaterThanOrEqual(2);
-		} finally {
-			kill.mockRestore();
-			readFile.mockRestore();
-			readdir.mockRestore();
-		}
-	}, 60_000);
+					// Judged this spawn's and pinned by nothing, so it is reported and
+					// sent nothing. While it stays, it is left; once its number reads
+					// as another process, that one is a stranger.
+					expect({
+						sends: sendsTo([absent], mark),
+						left: ended.left,
+						reported: ended.reported,
+						strangers: ended.strangers,
+					}).toEqual({
+						sends: [],
+						left: handedOn ? [] : [absent],
+						reported: [absent],
+						strangers: handedOn ? [absent] : [],
+					});
+					// Control: the open was refused, retried, and the number was read
+					// again after the retries.
+					expect(opens).toBeGreaterThan(1);
+					expect(environReads).toBeGreaterThanOrEqual(2);
+				} finally {
+					pidfdCalls = savedCalls;
+					fixturePids.delete(absent);
+					readFile.mockRestore();
+					readdir.mockRestore();
+				}
+			},
+			60_000,
+		);
+	}
 });
 
 describe.skipIf(!hasSetsid)("changelog PTY teardown reparenting", () => {
@@ -1264,6 +1371,7 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown reparenting", () => {
 			expect(await endPtyProcessTree(childMarker, scope)).toEqual({
 				left: [],
 				reported: [],
+				unreadPlaced: [],
 				strangers: [],
 				unread: expect.any(Array),
 			});
@@ -1339,7 +1447,7 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown report sco
 
 describe("changelog PTY teardown ordering", () => {
 	test("reports what it could not end before it waits for the spawn to exit", async () => {
-		const report: PtyTeardown = { left: [900_001], reported: [900_001], strangers: [], unread: [] };
+		const report: PtyTeardown = { left: [900_001], reported: [900_001], unreadPlaced: [], strangers: [], unread: [] };
 		let waited = false;
 		// A teardown that could not end the spawn below leaves it running, so it
 		// never exits: the report still has to reach the case.
@@ -1413,6 +1521,7 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown strays", () => {
 			expect(await endPtyProcessTree(childMarker, scope)).toEqual({
 				left: [],
 				reported: [],
+				unreadPlaced: [],
 				strangers: [],
 				unread: expect.any(Array),
 			});
@@ -1683,45 +1792,30 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown signal sends", () => {
 		const entry = `${PTY_CHILD_MARKER_VAR}=${childMarker}`;
 		// The rows' own cleanup, watched by its sends rather than by its text.
 		await withMarkedChild(childMarker, async () => {
-			const calls = libcPidfd();
-			// Control: with no descriptor calls there is nothing to watch, and this
-			// row says so rather than passing quietly.
-			expect(calls).not.toBeNull();
-			const send = vi.spyOn(calls as PidfdCalls, "send");
-			const kill = vi.spyOn(process, "kill");
-			try {
-				const marked = await pidsWithEnvEntry(entry);
-				expect(marked.length).toBeGreaterThanOrEqual(1);
+			// Control: with no descriptor calls there is nothing to send through,
+			// and this row says so rather than passing quietly.
+			expect(libcPidfd()).not.toBeNull();
+			const marked = await pidsWithEnvEntry(entry);
+			expect(marked.length).toBeGreaterThanOrEqual(1);
+			const mark = ptySends.length;
 
-				await endPidsWithEnvEntry(entry);
-				// Integration wait: the event is the kernel reaping a process in
-				// another session, which no fake clock produces.
-				const reaped = Date.now() + PTY_CHILD_KILL_GRACE_MS;
-				let left = await pidsWithEnvEntry(entry);
-				while (left.length > 0 && Date.now() < reaped) {
-					await Bun.sleep(50);
-					left = await pidsWithEnvEntry(entry);
-				}
-
-				// One reading of the whole cleanup, so a failure names every part:
-				// - `left`: it did end them, so a quiet spy below is a descriptor doing
-				//   the work rather than a cleanup that did nothing;
-				// - `descriptorSends`: each went through a descriptor. A cleanup that
-				//   ended them with none ended them some other way, under any name
-				//   and bound at any time;
-				// - `numericSends`: nothing reached one of those numbers through
-				//   `process.kill`. This spy sees a name resolved while it is
-				//   installed; one bound before it is caught by `descriptorSends`
-				//   alone.
-				expect({
-					left,
-					descriptorSends: send.mock.calls.length >= marked.length,
-					numericSends: kill.mock.calls.filter(call => marked.includes(Number(call[0]))),
-				}).toEqual({ left: [], descriptorSends: true, numericSends: [] });
-			} finally {
-				kill.mockRestore();
-				send.mockRestore();
+			await endPidsWithEnvEntry(entry);
+			// Integration wait: the event is the kernel reaping a process in
+			// another session, which no fake clock produces.
+			const reaped = Date.now() + PTY_CHILD_KILL_GRACE_MS;
+			let left = await pidsWithEnvEntry(entry);
+			while (left.length > 0 && Date.now() < reaped) {
+				await Bun.sleep(50);
+				left = await pidsWithEnvEntry(entry);
 			}
+
+			// One reading of the whole cleanup, so a failure names every part: it
+			// ended them, and each by one SIGKILL through its descriptor, with
+			// nothing sent to a number under any name, however bound.
+			expect({ left, sends: sendsTo(marked, mark) }).toEqual({
+				left: [],
+				sends: marked.map(pid => ({ via: "pidfd", pid, signal: SIGKILL_NUMBER })),
+			});
 		});
 	}, 60_000);
 });
@@ -1758,8 +1852,18 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown fixture cleanup", () => {
 	}, 60_000);
 });
 
+/** What the smoke case's verdict says on `report`: "passed", or the failure that names what it found. */
+function ptyVerdict(report: PtyTeardown): string {
+	try {
+		assertPtySettled({ report, exitWait: "ended" }, () => {});
+		return "passed";
+	} catch (error) {
+		return String(error);
+	}
+}
+
 describe.skipIf(!hasSetsid)("changelog PTY teardown pin retries", () => {
-	test("ends a child whose first descriptor open is refused through a later descriptor", async () => {
+	test("ends a child whose first descriptor open is refused through the descriptor a retry opens", async () => {
 		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
 		await withMarkedChild(childMarker, async child => {
 			const calls = libcPidfd();
@@ -1773,13 +1877,21 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown pin retries", () => {
 				opens += 1;
 				return opens === 1 ? -1 : realOpen(pid);
 			});
+			const mark = ptySends.length;
 			try {
 				const ended = await endPtyProcessTree(childMarker, await runnerScope());
-				// Gone, and pinned in the end: nothing fell back to its number.
-				expect({ alive: liveFields(await statFields(child)), left: ended.left, reported: ended.reported }).toEqual({
+				// Gone, by one SIGTERM through the descriptor the retry opened, and
+				// nothing sent to its number.
+				expect({
+					alive: liveFields(await statFields(child)),
+					left: ended.left,
+					reported: ended.reported,
+					sends: sendsTo([child], mark),
+				}).toEqual({
 					alive: false,
 					left: [],
 					reported: [],
+					sends: [{ via: "pidfd", pid: child, signal: SIGTERM_NUMBER }],
 				});
 				// Control: the refusal happened, and a later open is what pinned it.
 				expect(opens).toBeGreaterThanOrEqual(2);
@@ -1789,39 +1901,136 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown pin retries", () => {
 		});
 	}, 60_000);
 
-	test("ends a child no descriptor can pin by its number, checked against its start", async () => {
+	test("sends nothing to a child no descriptor can pin, and the smoke verdict names it", async () => {
 		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
 		await withMarkedChild(childMarker, async child => {
 			const calls = libcPidfd();
 			if (!calls) throw new Error("no pidfd calls on this host, so no open to refuse");
 			const realOpen = calls.open;
-			// Every open for the child is refused, so its number is all that is left.
+			// Every open for the child is refused, as on a host with no
+			// `pidfd_open`: its number is all that is left, and a number is not sent to.
 			const open = vi.spyOn(calls, "open").mockImplementation(pid => (pid === child ? -1 : realOpen(pid)));
-			const send = vi.spyOn(calls, "send");
-			const kill = vi.spyOn(process, "kill");
+			const mark = ptySends.length;
 			try {
 				const ended = await endPtyProcessTree(childMarker, await runnerScope());
-				// Gone after one checked SIGTERM to its number, and reported as
-				// signalled that way.
+				// Still running, reported and left, and sent nothing.
 				expect({
 					alive: liveFields(await statFields(child)),
 					left: ended.left,
 					reported: ended.reported,
-					descriptorSends: send.mock.calls.length,
-					numericSends: kill.mock.calls.filter(call => Number(call[0]) === child),
-				}).toEqual({
-					alive: false,
-					left: [],
-					reported: [child],
-					descriptorSends: 0,
-					numericSends: [[child, SIGTERM_NUMBER]],
-				});
+					sends: sendsTo([child], mark),
+				}).toEqual({ alive: true, left: [child], reported: [child], sends: [] });
+				// So the smoke case fails on it, and its failure names the pid.
+				expect(ptyVerdict(ended)).toContain(String(child));
 			} finally {
-				kill.mockRestore();
-				send.mockRestore();
 				open.mockRestore();
 			}
 		});
+	}, 60_000);
+});
+
+describe.skipIf(!hasSetsid)("changelog PTY teardown kill phase", () => {
+	test("ends a child that ignores SIGTERM by SIGKILL through its descriptor", async () => {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		const child = Bun.spawn(["setsid", "sh", "-c", "trap '' TERM; exec sleep 300"], {
+			stdout: "ignore",
+			stderr: "ignore",
+			env: { ...process.env, [PTY_CHILD_MARKER_VAR]: childMarker },
+		});
+		try {
+			// Integration setup: the events are `setsid` reaching its own session
+			// and the shell reaching its `exec`, which only /proc reports.
+			const deadline = Date.now() + 30_000;
+			let comm = "";
+			for (;;) {
+				const fields = await statFields(child.pid);
+				comm = (await fs.readFile(`/proc/${child.pid}/comm`, "utf8").catch(() => "")).trim();
+				if ((fields?.[3] === String(child.pid) && comm === "sleep") || Date.now() >= deadline) break;
+				await Bun.sleep(20);
+			}
+			const status = await fs.readFile(`/proc/${child.pid}/status`, "utf8");
+			const ignored = BigInt(`0x${/SigIgn:\s*([0-9a-f]+)/.exec(status)?.[1] ?? "0"}`);
+			// Control: the child is `sleep` in a session of its own and ignores
+			// SIGTERM, so only the teardown's SIGKILL phase can end it.
+			expect({ comm, ignoresTerm: ((ignored >> BigInt(SIGTERM_NUMBER - 1)) & 1n) === 1n }).toEqual({
+				comm: "sleep",
+				ignoresTerm: true,
+			});
+			const mark = ptySends.length;
+			const ended = await endPtyProcessTree(childMarker, await runnerScope());
+			expect({
+				alive: liveFields(await statFields(child.pid)),
+				left: ended.left,
+				reported: ended.reported,
+				sends: sendsTo([child.pid], mark),
+			}).toEqual({
+				alive: false,
+				left: [],
+				reported: [],
+				sends: [
+					{ via: "pidfd", pid: child.pid, signal: SIGTERM_NUMBER },
+					{ via: "pidfd", pid: child.pid, signal: SIGKILL_NUMBER },
+				],
+			});
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown strangers", () => {
+	test("names an unmarked replacement in the report and sends it nothing", async () => {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		// A pid number no process holds, below `script` with this spawn's marker
+		// until its environment has been read once; from then on another
+		// process, unmarked, holds the number.
+		const present = new Set(await fs.readdir("/proc"));
+		let handed = 900_000;
+		while (present.has(String(handed))) handed += 1;
+		fixturePids.add(handed);
+		const stat = (start: number): string =>
+			`${handed} (pty-probe) S ${process.pid} 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
+		let environReads = 0;
+		const realReaddir = fs.readdir;
+		const realReadFile = fs.readFile;
+		const readdir = vi.spyOn(fs, "readdir").mockImplementation((async (target: PathLike, options?: unknown) => {
+			const entries = (await realReaddir(target as never, options as never)) as unknown[];
+			return target === "/proc" ? [...entries, String(handed)] : entries;
+		}) as typeof fs.readdir);
+		const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike, options?: unknown) => {
+			const name = String(target);
+			if (name === `/proc/${handed}/environ`) {
+				environReads += 1;
+				return Buffer.from(
+					environReads === 1 ? `${PTY_CHILD_MARKER_VAR}=${childMarker}\0` : "REPLACEMENT=unmarked\0",
+				);
+			}
+			if (name === `/proc/${handed}/stat`) return stat(environReads === 0 ? 500 : 501);
+			return await realReadFile(target as never, options as never);
+		}) as typeof fs.readFile);
+		const mark = ptySends.length;
+		try {
+			const ended = await endPtyProcessTree(childMarker, {
+				scriptPid: process.pid,
+				selfSid: "4343",
+				sessions: new Set(),
+				known: new Map(),
+				stop: async () => {},
+			});
+			expect({
+				left: ended.left,
+				reported: ended.reported,
+				named: ended.strangers.includes(handed),
+				sends: sendsTo([handed], mark),
+			}).toEqual({ left: [], reported: [], named: true, sends: [] });
+			// Control: the replacement was judged on its second environment read.
+			expect(environReads).toBe(2);
+		} finally {
+			fixturePids.delete(handed);
+			readFile.mockRestore();
+			readdir.mockRestore();
+		}
 	}, 60_000);
 });
 
@@ -1831,32 +2040,29 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown signal path", () => {
 		// The smoke case's own teardown, watched by its sends: the case itself
 		// passes whichever way its children end.
 		await withMarkedChild(childMarker, async child => {
-			const calls = libcPidfd();
-			if (!calls) throw new Error("no pidfd calls on this host, so no descriptor to watch");
-			const send = vi.spyOn(calls, "send");
-			const kill = vi.spyOn(process, "kill");
-			try {
-				const ended = await endPtyProcessTree(childMarker, await runnerScope());
-				// One reading, as the signal-sends row reads the rows' cleanup: the
-				// child is gone, a descriptor did it, and nothing reached its
-				// number by a name resolved while the spy was installed.
-				expect({
-					alive: liveFields(await statFields(child)),
-					left: ended.left,
-					reported: ended.reported,
-					descriptorSends: send.mock.calls.length > 0,
-					numericSends: kill.mock.calls.filter(call => Number(call[0]) === child),
-				}).toEqual({ alive: false, left: [], reported: [], descriptorSends: true, numericSends: [] });
-			} finally {
-				kill.mockRestore();
-				send.mockRestore();
-			}
+			// Control: with no descriptor calls there is nothing to send through.
+			expect(libcPidfd()).not.toBeNull();
+			const mark = ptySends.length;
+			const ended = await endPtyProcessTree(childMarker, await runnerScope());
+			// One reading: the child is gone, by one SIGTERM through its
+			// descriptor, and nothing reached its number under any name.
+			expect({
+				alive: liveFields(await statFields(child)),
+				left: ended.left,
+				reported: ended.reported,
+				sends: sendsTo([child], mark),
+			}).toEqual({
+				alive: false,
+				left: [],
+				reported: [],
+				sends: [{ via: "pidfd", pid: child, signal: SIGTERM_NUMBER }],
+			});
 		});
 	}, 60_000);
 });
 
 describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread entries", () => {
-	test("names a live pid whose environment it cannot read, and not one that went", async () => {
+	test("names a live pid nothing places whose environment it cannot read, and not one that went", async () => {
 		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
 		// Two pid numbers no process holds. One reads as live and refuses its
 		// environment, as another user's process or one that is not dumpable
@@ -1894,19 +2100,296 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread ent
 		}) as typeof fs.readFile);
 		try {
 			const ended = await endPtyProcessTree(childMarker, await runnerScope());
-			// The refused one is named, since nothing says it was not this
-			// spawn's; the one that went is no finding.
+			// The refused one is named, though nothing places it in this spawn;
+			// the one that went is no finding.
 			expect({
 				left: ended.left,
 				reported: ended.reported,
+				unreadPlaced: ended.unreadPlaced,
 				refused: ended.unread.includes(refused),
 				went: ended.unread.includes(went),
-			}).toEqual({ left: [], reported: [], refused: true, went: false });
+			}).toEqual({ left: [], reported: [], unreadPlaced: [], refused: true, went: false });
 			// Control: both environments were read, so the one left out was judged.
 			expect(environReads).toEqual(expect.arrayContaining([refused, went]));
+			// The smoke verdict passes on it, and says what it could not read.
+			const printed: string[] = [];
+			assertPtySettled({ report: ended, exitWait: "ended" }, line => printed.push(line));
+			expect(printed.join("\n")).toContain(String(refused));
 		} finally {
 			readFile.mockRestore();
 			readdir.mockRestore();
 		}
 	}, 60_000);
+});
+
+describe.skipIf(!hasSetsid)("changelog PTY teardown unread child", () => {
+	for (const refuse of [false, true]) {
+		const name = refuse
+			? "sends nothing to a child below this runner whose environment it cannot read, and fails on it"
+			: "control: ends the same child when its environment reads";
+		test(
+			name,
+			async () => {
+				const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+				await withMarkedChild(childMarker, async child => {
+					const environ = `/proc/${child}/environ`;
+					const realReadFile = fs.readFile;
+					// Control: the child carries the marker, so only the refusal below
+					// hides it.
+					expect((await realReadFile(environ)).toString().split("\0")).toContain(
+						`${PTY_CHILD_MARKER_VAR}=${childMarker}`,
+					);
+					let reads = 0;
+					const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (
+						target: PathLike,
+						options?: unknown,
+					) => {
+						if (String(target) === environ) {
+							reads += 1;
+							if (refuse) throw Object.assign(new Error("EACCES: simulated"), { code: "EACCES" });
+						}
+						return await realReadFile(target as never, options as never);
+					}) as typeof fs.readFile);
+					const mark = ptySends.length;
+					try {
+						const ended = await endPtyProcessTree(childMarker, await runnerScope());
+						// Its parent chain reaches this scope's `script`, so it is placed
+						// though its marker cannot be read: sent nothing, and named.
+						expect({
+							alive: liveFields(await statFields(child)),
+							left: ended.left,
+							unreadPlaced: ended.unreadPlaced,
+							unread: ended.unread.includes(child),
+							sends: sendsTo([child], mark).map(send => send.via),
+						}).toEqual({
+							alive: refuse,
+							left: [],
+							unreadPlaced: refuse ? [child] : [],
+							unread: false,
+							sends: refuse ? [] : ["pidfd"],
+						});
+						expect(reads).toBeGreaterThan(0);
+						const verdict = ptyVerdict(ended);
+						if (refuse) expect(verdict).toContain(String(child));
+						else expect(verdict).toBe("passed");
+					} finally {
+						readFile.mockRestore();
+					}
+				});
+			},
+			60_000,
+		);
+	}
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread placement", () => {
+	/**
+	 * One teardown over a pid number no process holds, live in a session
+	 * nothing here learned, below pid 1. Its environment reads with this
+	 * spawn's marker `markedReads` times, and is refused after that.
+	 */
+	async function endUnreadable(
+		markedReads: number,
+		known: Map<number, string> | ((pid: number) => Map<number, string>),
+	): Promise<{ pid: number; ended: PtyTeardown; environReads: number; sends: PtySend[] }> {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		const present = new Set(await fs.readdir("/proc"));
+		let pid = 900_000;
+		while (present.has(String(pid))) pid += 1;
+		fixturePids.add(pid);
+		let environReads = 0;
+		const readdir = vi
+			.spyOn(fs, "readdir")
+			.mockImplementation((async (): Promise<unknown[]> => [String(pid)]) as typeof fs.readdir);
+		const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike) => {
+			if (String(target) === `/proc/${pid}/environ`) {
+				environReads += 1;
+				if (environReads <= markedReads) return Buffer.from(`${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
+				throw Object.assign(new Error("EACCES: simulated"), { code: "EACCES" });
+			}
+			if (String(target) === `/proc/${pid}/stat`) {
+				return `${pid} (pty-probe) S 1 7777 7777 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100`;
+			}
+			throw Object.assign(new Error("not in this fixture"), { code: "ENOENT" });
+		}) as typeof fs.readFile);
+		const savedCalls = pidfdCalls;
+		pidfdCalls = { open: () => -1, send: () => true, close: () => {} };
+		const mark = ptySends.length;
+		try {
+			const ended = await endPtyProcessTree(childMarker, {
+				scriptPid: process.pid,
+				selfSid: "4343",
+				sessions: new Set(),
+				known: typeof known === "function" ? known(pid) : known,
+				stop: async () => {},
+			});
+			return { pid, ended, environReads, sends: sendsTo([pid], mark) };
+		} finally {
+			pidfdCalls = savedCalls;
+			fixturePids.delete(pid);
+			readFile.mockRestore();
+			readdir.mockRestore();
+		}
+	}
+
+	test("fails on a pid a scan read with the marker once its environment turns unreadable", async () => {
+		const { pid, ended, environReads, sends } = await endUnreadable(1, new Map());
+		// Placed by its marker on the first scan and pinned by nothing, so
+		// reported; refused on the next, and still placed by what that scan read.
+		expect({ ...ended, sends }).toEqual({
+			left: [],
+			reported: [pid],
+			unreadPlaced: [pid],
+			strangers: [],
+			unread: [],
+			sends: [],
+		});
+		expect(environReads).toBe(2);
+		expect(ptyVerdict(ended)).toContain(String(pid));
+	}, 60_000);
+
+	for (const sameStart of [true, false]) {
+		const name = sameStart
+			? "fails on an unreadable pid the scope learned with the same start"
+			: "control: only names an unreadable pid the scope learned with another start";
+		test(
+			name,
+			async () => {
+				const { pid, ended, environReads, sends } = await endUnreadable(
+					0,
+					pid => new Map([[pid, sameStart ? "100" : "99"]]),
+				);
+				expect({ unreadPlaced: ended.unreadPlaced, unread: ended.unread, sends }).toEqual({
+					unreadPlaced: sameStart ? [pid] : [],
+					unread: sameStart ? [] : [pid],
+					sends: [],
+				});
+				expect(environReads).toBe(1);
+				expect(ptyVerdict(ended) === "passed").toBe(!sameStart);
+			},
+			60_000,
+		);
+	}
+});
+
+/**
+ * A child that answers SIGHUP and, with `0`, turns itself not dumpable once
+ * the scope has had time to learn it, so its environment refuses every reader
+ * but root from then on.
+ */
+const UNDUMPABLE_CHILD = `import { dlopen, FFIType } from "bun:ffi";
+const [pidFile, dumpable] = process.argv.slice(2);
+process.on("SIGHUP", () => {});
+await Bun.write(pidFile, String(process.pid));
+await Bun.sleep(1500);
+let rc = "skipped";
+if (dumpable === "0") {
+	const libc = dlopen("libc.so.6", {
+		prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+	});
+	rc = String(libc.symbols.prctl(4, 0n, 0n, 0n, 0n));
+}
+await Bun.write(pidFile + ".ready", rc);
+setInterval(() => {}, 1 << 30);
+`;
+
+describe.skipIf(!hasSetsid)("changelog PTY teardown undumpable child", () => {
+	for (const dumpable of [true, false]) {
+		const name = dumpable
+			? "control: ends a dumpable child of the spawn"
+			: "sends nothing to a child of the spawn that turned not dumpable, and fails on it";
+		test(
+			name,
+			async () => {
+				const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+				const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-changelog-undumpable-"));
+				const program = path.join(dir, "child.ts");
+				await Bun.write(program, UNDUMPABLE_CHILD);
+				const pidFile = path.join(dir, "pid");
+				const command =
+					`${JSON.stringify(process.execPath)} ${JSON.stringify(program)} ${JSON.stringify(pidFile)} ${dumpable ? 1 : 0}` +
+					" </dev/null >/dev/null 2>&1 & exec sleep 300";
+				const proc = Bun.spawn(["script", "-q", "-c", command, "/dev/null"], {
+					stdout: "ignore",
+					stderr: "ignore",
+					env: { ...process.env, [PTY_CHILD_MARKER_VAR]: childMarker },
+				});
+				let childPid = 0;
+				try {
+					const scope = await watchPtyScope(proc.pid, childMarker);
+					// Integration setup: the event is the child's own `prctl`, which
+					// only its ready file reports.
+					const deadline = Date.now() + 30_000;
+					while (Date.now() < deadline && !(await Bun.file(`${pidFile}.ready`).exists())) await Bun.sleep(50);
+					childPid = Number(await Bun.file(pidFile).text());
+					const prctl = await Bun.file(`${pidFile}.ready`).text();
+					// Genuine delay: one more learning pass after the change.
+					await Bun.sleep(600);
+					const environ = await fs.readFile(`/proc/${childPid}/environ`).then(
+						() => "read",
+						(error: unknown) => String((error as NodeJS.ErrnoException).code),
+					);
+					// Control: the scope learned the child, and its environment now
+					// reads as this arm intends.
+					expect({
+						known: scope.known.get(childPid) === String((await statFields(childPid))?.[19]),
+						environ,
+						prctl,
+					}).toEqual({ known: true, environ: dumpable ? "read" : "EACCES", prctl: dumpable ? "skipped" : "0" });
+
+					const mark = ptySends.length;
+					const ended = await endPtyProcessTree(childMarker, scope);
+					expect({
+						alive: liveFields(await statFields(childPid)),
+						left: ended.left,
+						reported: ended.reported,
+						unreadPlaced: ended.unreadPlaced,
+						sends: sendsTo([childPid], mark).map(send => send.via),
+					}).toEqual({
+						alive: !dumpable,
+						left: [],
+						reported: [],
+						unreadPlaced: dumpable ? [] : [childPid],
+						sends: dumpable ? ["pidfd"] : [],
+					});
+					const verdict = ptyVerdict(ended);
+					if (dumpable) expect(verdict).toBe("passed");
+					else expect(verdict).toContain(String(childPid));
+				} finally {
+					if (childPid > 0) {
+						const calls = libcPidfd();
+						const fd = calls ? calls.open(childPid) : -1;
+						if (fd >= 0) {
+							signalPinned({ pid: childPid, fd }, SIGKILL_NUMBER);
+							calls?.close(fd);
+						}
+					}
+					proc.kill("SIGKILL");
+					await proc.exited;
+					await fs.rm(dir, { recursive: true, force: true });
+				}
+			},
+			90_000,
+		);
+	}
+});
+
+describe("changelog PTY smoke verdict", () => {
+	const clean: PtyTeardown = { left: [], reported: [], unreadPlaced: [], strangers: [], unread: [] };
+
+	test("fails on an unreadable pid this spawn places, and names it", () => {
+		expect(ptyVerdict({ ...clean, unreadPlaced: [900_001] })).toContain("900001");
+		// Control: the same report without it passes.
+		expect(ptyVerdict(clean)).toBe("passed");
+	});
+
+	test("passes on an unreadable pid nothing places, and prints it", () => {
+		const printed: string[] = [];
+		assertPtySettled({ report: { ...clean, unread: [900_002] }, exitWait: "ended" }, line => printed.push(line));
+		expect(printed.join("\n")).toContain("900002");
+		// Control: with nothing unread it prints nothing.
+		const quiet: string[] = [];
+		assertPtySettled({ report: clean, exitWait: "ended" }, line => quiet.push(line));
+		expect(quiet).toEqual([]);
+	});
 });
