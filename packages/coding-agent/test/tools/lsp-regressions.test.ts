@@ -3972,7 +3972,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}
 
 		it("a write on disk is reported as made, and the server is told", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-disk-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-disk-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4007,7 +4007,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a bridge write is reported as made, and the server is told", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-bridge-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-bridge-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4042,7 +4042,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a delete is reported as made, and the server is told", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-delete-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-delete-");
 			try {
 				const target = path.join(tempDir.path(), "gone.ts");
 				await Bun.write(target, "export const a = 1;\n");
@@ -4077,7 +4077,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a bridge write the client refuses still fails, and the server is not told", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-refused-bridge-");
+			const tempDir = TempDir.createSync("omp-lsp-refused-bridge-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4108,7 +4108,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a server that stops reading delays an aborted edit only by the notice's own timeout", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-wedged-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-wedged-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4173,7 +4173,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}
 
 		it("a workspace edit is reported as made, and the server is told", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-workspace-edit-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-workspace-edit-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4204,7 +4204,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit whose call is aborted before it starts changes nothing", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-aborted-workspace-edit-");
+			const tempDir = TempDir.createSync("omp-lsp-aborted-workspace-edit-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4229,7 +4229,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a server that stops reading delays an aborted workspace edit only by the step's own timeout", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-workspace-edit-wedged-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-workspace-edit-wedged-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				await Bun.write(target, 'export const a = "old";\n');
@@ -4325,7 +4325,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action whose command the abort stops after its edit is reported as applied, naming the command", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-landed-code-action-");
+			const tempDir = TempDir.createSync("omp-lsp-landed-code-action-");
 			try {
 				// The abort lands while the server runs the command, after the edit has changed the file.
 				const { target, settled, controller } = await applyFixIt(tempDir.path(), fixItWithCommand, (_m, _s, c) =>
@@ -4345,7 +4345,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action with a command and no edit that the abort stops still ends as aborted, and says the server may still edit", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-aborted-command-action-");
+			const tempDir = TempDir.createSync("omp-lsp-aborted-command-action-");
 			try {
 				const { target, settled } = await applyFixIt(
 					tempDir.path(),
@@ -4369,7 +4369,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action whose command fails after its edit, with no abort, still reports the failure", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-failed-code-action-command-");
+			const tempDir = TempDir.createSync("omp-lsp-failed-code-action-command-");
 			try {
 				const { settled } = await applyFixIt(tempDir.path(), fixItWithCommand, (message, srv) =>
 					srv.send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "fix.it failed" } }),
@@ -4409,7 +4409,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action whose command has the server apply an edit, then the abort, reports that edit", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-command-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-command-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const { settled } = await applyFixIt(
@@ -4435,7 +4435,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a bare command that has the server apply an edit, then the abort, reports that edit", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-bare-command-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-bare-command-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const { settled } = await applyFixIt(
@@ -4457,7 +4457,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action with an edit and a command lists the edit its server applied to another file", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-second-file-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-second-file-");
 			try {
 				const other = path.join(tempDir.path(), "m.ts");
 				await Bun.write(other, 'export const m = "old";\n');
@@ -4479,7 +4479,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit with a live signal and no abort waits for a slow server, and does not stop it", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-slow-server-no-abort-");
+			const tempDir = TempDir.createSync("omp-lsp-slow-server-no-abort-");
 			let fakeClock: { mockRestore(): void } | undefined;
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
@@ -4533,7 +4533,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit aborted while the server is not reading is bounded from the abort", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-slow-server-then-abort-");
+			const tempDir = TempDir.createSync("omp-lsp-slow-server-then-abort-");
 			let fakeClock: { mockRestore(): void } | undefined;
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
@@ -4579,7 +4579,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit aborted while a step waits starts its bound at the abort, and the step gets it whole", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-bound-from-the-abort-");
+			const tempDir = TempDir.createSync("omp-lsp-bound-from-the-abort-");
 			let fakeClock: { mockRestore(): void } | undefined;
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
@@ -4641,7 +4641,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit whose refresh of one file fails still refreshes the other, and names the failure", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-one-refresh-fails-");
+			const tempDir = TempDir.createSync("omp-lsp-one-refresh-fails-");
 			try {
 				const first = path.join(tempDir.path(), "a.ts");
 				const second = path.join(tempDir.path(), "b.ts");
@@ -4695,7 +4695,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a workspace edit aborted while an earlier write is stuck bounds all its steps once, from the abort", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-one-bound-");
+			const tempDir = TempDir.createSync("omp-lsp-one-bound-");
 			let fakeClock: { mockRestore(): void } | undefined;
 			try {
 				const files = ["a.ts", "b.ts", "c.ts"].map(name => path.join(tempDir.path(), name));
@@ -4794,7 +4794,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a code action whose own edit fails partway, then the abort, names the change it made", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-own-edit-partway-abort-");
+			const tempDir = TempDir.createSync("omp-lsp-own-edit-partway-abort-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const dir = path.join(tempDir.path(), "dir.ts");
@@ -4818,7 +4818,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a command whose server edit fails partway, with no abort, lists the change it made", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-partway-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-partway-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const dir = path.join(tempDir.path(), "dir.ts");
@@ -4852,7 +4852,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a command whose server edit fails partway, then the abort, lists the change it made", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-partway-abort-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-partway-abort-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const dir = path.join(tempDir.path(), "dir.ts");
@@ -4875,7 +4875,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete that stops partway names what it removed, and tells the server", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-partial-recursive-delete-");
+			const tempDir = TempDir.createSync("omp-lsp-partial-recursive-delete-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const removed = [path.join(dir, "x1.ts"), path.join(dir, "sub", "s.ts")];
@@ -4981,7 +4981,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}
 
 		it("a recursive delete of a tree holding a link to its own directory deletes the tree", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-self-link-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-self-link-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				fs.mkdirSync(dir);
@@ -4999,7 +4999,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete of a tree holding two links to its own directory ends at once", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-two-self-links-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-two-self-links-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				fs.mkdirSync(dir);
@@ -5046,7 +5046,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}, 70_000);
 
 		it("a recursive delete that stops partway names a link it removed, and never the files behind it", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-partial-delete-outside-link-");
+			const tempDir = TempDir.createSync("omp-lsp-partial-delete-outside-link-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const file = path.join(dir, "a.ts");
@@ -5077,7 +5077,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		it.skipIf(asRoot)(
 			"a recursive delete whose tree holds a directory it cannot read removes nothing, and fails with the read's error",
 			async () => {
-				const tempDir = TempDir.createSync("@omp-lsp-delete-unreadable-dir-");
+				const tempDir = TempDir.createSync("omp-lsp-delete-unreadable-dir-");
 				const dir = path.join(tempDir.path(), "d");
 				const locked = path.join(dir, "locked");
 				try {
@@ -5105,7 +5105,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		);
 
 		it("a recursive delete that stops partway where entries have no type names what it removed, never through a link", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-partial-delete-untyped-");
+			const tempDir = TempDir.createSync("omp-lsp-partial-delete-untyped-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const removed = [path.join(dir, "sub", "s.ts"), path.join(dir, "out")];
@@ -5142,7 +5142,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		it.skipIf(asRoot)(
 			"a recursive delete that stops at a directory it cannot write names each listed path that is gone, and none that stays",
 			async () => {
-				const tempDir = TempDir.createSync("@omp-lsp-partial-delete-unwritable-");
+				const tempDir = TempDir.createSync("omp-lsp-partial-delete-unwritable-");
 				const dir = path.join(tempDir.path(), "d");
 				const readOnly = path.join(dir, "ro");
 				try {
@@ -5177,7 +5177,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		);
 
 		it("a recursive delete removes nothing outside the tree when another process swaps a listed directory for a link", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-swap-after-listing-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-swap-after-listing-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const sub = path.join(dir, "sub");
@@ -5202,7 +5202,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete never names the files behind a directory swapped for a link before the listing reads it", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-swap-before-read-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-swap-before-read-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const sub = path.join(dir, "sub");
@@ -5260,7 +5260,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}
 
 		it("a recursive delete never names the files behind a directory swapped for a link between its lstat and its read", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-swap-at-read-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-swap-at-read-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const sub = path.join(dir, "sub");
@@ -5301,7 +5301,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete stops listing at once behind an ancestor swapped for a link after it was read", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-swap-ancestor-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-swap-ancestor-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const a = path.join(dir, "a");
@@ -5341,7 +5341,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete skips a listed file that another writer removed", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-file-gone-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-file-gone-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const gone = path.join(dir, "a.ts");
@@ -5362,7 +5362,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete aborted while it lists the tree removes nothing", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-aborted-listing-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-aborted-listing-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const files = [path.join(dir, "a.ts"), path.join(dir, "sub", "s.ts")];
@@ -5386,7 +5386,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete aborted while it reads the last directory removes nothing", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-aborted-last-read-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-aborted-last-read-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const files = [path.join(dir, "a.ts"), path.join(dir, "b.ts")];
@@ -5408,7 +5408,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("an edit aborted while a recursive delete lists its tree, after an earlier change, runs to its end", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-aborted-after-change-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-aborted-after-change-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const [before, after] = [path.join(tempDir.path(), "c.ts"), path.join(tempDir.path(), "e.ts")];
@@ -5442,7 +5442,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("with ignoreIfNotExists, a recursive delete whose subdirectory another process removes still deletes the tree", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-subdir-gone-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-subdir-gone-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const sub = path.join(dir, "sub");
@@ -5468,7 +5468,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("with ignoreIfNotExists, a recursive delete of a tree that exists still fails when its rm fails with ENOENT", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-rm-enoent-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-rm-enoent-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const first = path.join(dir, "a.ts");
@@ -5504,7 +5504,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete that stops partway does not name a file added while it ran, and says so", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-delete-added-file-");
+			const tempDir = TempDir.createSync("omp-lsp-delete-added-file-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				const first = path.join(dir, "a.ts");
@@ -5534,7 +5534,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a recursive delete that stops partway after many files names 20, counts the rest, and tells the server of all", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-partial-delete-many-");
+			const tempDir = TempDir.createSync("omp-lsp-partial-delete-many-");
 			try {
 				const dir = path.join(tempDir.path(), "d");
 				fs.mkdirSync(dir);
@@ -5565,7 +5565,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a command whose server edit fails partway while the server stops reading still returns at the abort", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-server-edit-partway-stalled-");
+			const tempDir = TempDir.createSync("omp-lsp-server-edit-partway-stalled-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const dir = path.join(tempDir.path(), "dir.ts");
@@ -5632,7 +5632,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		}
 
 		it("a code action whose own edit fails partway past the deadline names the change, and asks to read the files", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-own-edit-partway-deadline-");
+			const tempDir = TempDir.createSync("omp-lsp-own-edit-partway-deadline-");
 			try {
 				const target = path.join(tempDir.path(), "n.ts");
 				const dir = path.join(tempDir.path(), "dir.ts");
@@ -5668,7 +5668,7 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		});
 
 		it("a command-only action past the deadline says the server may still edit, and does not suggest a retry", async () => {
-			const tempDir = TempDir.createSync("@omp-lsp-command-only-deadline-");
+			const tempDir = TempDir.createSync("omp-lsp-command-only-deadline-");
 			try {
 				let deadline: { fire(): void } | undefined;
 				// The deadline elapses when the command reaches the server, before anything changed.

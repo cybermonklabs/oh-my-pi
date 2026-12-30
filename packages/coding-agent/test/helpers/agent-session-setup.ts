@@ -155,25 +155,14 @@ export function sessionContextTokens(session: AgentSession, messages: readonly A
 	);
 }
 
-/**
- * A call of the session a settings reload may start, which {@link reloadOverlay} waits for: a rebuild, or the hold of a
- * change no rebuild takes.
- */
-export type OverlayRebuild =
-	| "refreshBaseSystemPrompt"
-	| "reconcileBuiltinTools"
-	| "refreshSkillsAndCommands"
-	| "holdToolDeclarationChange";
+/** A call of the session a settings reload may start, which {@link reloadOverlay} waits for: a rebuild. */
+export type OverlayRebuild = "proposeHeadRefresh" | "reconcileBuiltinTools" | "refreshSkillsAndCommands";
 
 /**
  * The calls of the session a reload that changes the prompt or the tools may start (a memory switch among them): the
- * prompt rebuild, the tool reconcile, and the hold of a change no rebuild takes.
+ * prompt rebuild and the tool reconcile.
  */
-export const RELOAD_CALLS: readonly OverlayRebuild[] = [
-	"refreshBaseSystemPrompt",
-	"reconcileBuiltinTools",
-	"holdToolDeclarationChange",
-];
+export const RELOAD_CALLS: readonly OverlayRebuild[] = ["proposeHeadRefresh", "reconcileBuiltinTools"];
 
 /** How {@link reloadOverlay} waits for the calls a reload starts. */
 export interface ReloadOverlayOptions {
@@ -193,7 +182,7 @@ export async function reloadOverlay(
 	{ session, settings, overlay }: OverlaySession,
 	content: string,
 	rebuilds: readonly OverlayRebuild[] = [
-		"refreshBaseSystemPrompt",
+		"proposeHeadRefresh",
 		"reconcileBuiltinTools",
 		"refreshSkillsAndCommands",
 	],

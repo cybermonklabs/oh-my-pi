@@ -792,7 +792,6 @@ function installColdReviver(run: KeptAliveRun, model: Model<Api>): { count: numb
 		modelRegistry: run.modelRegistry,
 		// A revive whose stored overlay does not restore builds on these.
 		settings: quietWorkerSettings({
-			"async.enabled": false,
 			"todo.enabled": false,
 			modelRoles: { default: "mock/mock-model" },
 		}),
@@ -990,7 +989,6 @@ function childModel(): ChildModel {
 	const settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,
 		"task.isolation.enabled": false,
-		"async.enabled": false,
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"todo.enabled": false,

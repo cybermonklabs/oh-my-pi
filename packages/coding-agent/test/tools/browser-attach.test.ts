@@ -257,7 +257,7 @@ async function copyBun(destination: string): Promise<string> {
  */
 async function spawnProfileHolder(options: { name?: string; argv0?: string; asUid?: number; port?: number } = {}) {
 	const { name = "chromium", asUid } = options;
-	const root = await TempDir.create("@omp-browser-lock-owner-");
+	const root = await TempDir.create("omp-browser-lock-owner-");
 	const cdp = options.port === undefined ? serveJson() : undefined;
 	const port = cdp?.port ?? options.port;
 	const launcher = await writeCompiledLauncher(root.join("chromium"));

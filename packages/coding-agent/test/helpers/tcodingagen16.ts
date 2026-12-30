@@ -11,12 +11,8 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-<<<<<<< HEAD
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
-||||||| 571236a1085b
-=======
 import type { InputOrigin } from "@oh-my-pi/pi-coding-agent/session/agent-session";
->>>>>>> 899836acd5f0
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";

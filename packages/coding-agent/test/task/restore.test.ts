@@ -430,7 +430,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	let keyUnresolvedMessages: Message[] = [];
 	beforeAll(async () => {
-		const dir = TempDir.createSync("@pi-restore-key-unresolved-turn-");
+		const dir = TempDir.createSync("pi-restore-key-unresolved-turn-");
 		try {
 			keyUnresolvedMessages = await keyUnresolvedTurn(dir.path());
 		} finally {
@@ -529,7 +529,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	/** A parent session that asked for work: its file, and the manager that writes it. */
 	function openParent(storage?: SessionStorage): { main: SessionManager; mainFile: string; cwd: string } {
-		tempDir = TempDir.createSync("@pi-restore-parent-waits-");
+		tempDir = TempDir.createSync("pi-restore-parent-waits-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
 		const now = Date.now();
@@ -1414,7 +1414,7 @@ describe("restoreSession (omp --restore)", () => {
 			// If this regresses for a legacy transcript that names its call only as `parentToolCallId`, each restored
 			// parent runs the cut-off call again and spawns a second copy of the child restore relaunched.
 			setSystemTime(new Date("2026-10-12T00:00:00Z"));
-			tempDir = TempDir.createSync("@pi-restore-continuing-");
+			tempDir = TempDir.createSync("pi-restore-continuing-");
 			const cwd = tempDir.path();
 			const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 			const mainFile = main.getSessionFile();
@@ -1461,13 +1461,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	it("restores legacy parentToolCallId-only transcripts with no saved spawning reply", async () => {
 		setSystemTime(new Date("2026-10-12T00:00:00Z"));
-<<<<<<< HEAD
-		tempDir = TempDir.createSync("pi-restore-continuing-");
-||||||| 571236a1085b
-		tempDir = TempDir.createSync("@pi-restore-continuing-");
-=======
-		tempDir = TempDir.createSync("@pi-restore-legacy-call-");
->>>>>>> 899836acd5f0
+		tempDir = TempDir.createSync("pi-restore-legacy-call-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
@@ -1796,7 +1790,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	it("row 8: relaunches a subagent whose turn ended because its key could not be resolved, even after a normal exit", async () => {
 		// If this regresses, the stranded subagent is never relaunched: its failed turn reads as final.
-		tempDir = TempDir.createSync("@pi-restore-key-unresolved-");
+		tempDir = TempDir.createSync("pi-restore-key-unresolved-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		recordSessionActivation(main);
@@ -1849,7 +1843,7 @@ describe("restoreSession (omp --restore)", () => {
 	it("row 8: judges each subagent by the branch its transcript selects, not by entries on other branches", async () => {
 		// If this regresses, a turn on an abandoned branch or behind a `/clear` is relaunched, or the selected
 		// branch's key-unresolved turn is not.
-		tempDir = TempDir.createSync("@pi-restore-branches-");
+		tempDir = TempDir.createSync("pi-restore-branches-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		recordSessionActivation(main);
@@ -1934,7 +1928,7 @@ describe("restoreSession (omp --restore)", () => {
 	it("relaunches a subagent of the parent's current conversation, not one of a branch it left or from before its /clear", async () => {
 		// If this regresses, `--restore` relaunches a subagent of work its parent left behind, and the parent
 		// receives a result for a job its current conversation never started.
-		tempDir = TempDir.createSync("@pi-restore-parent-conversation-");
+		tempDir = TempDir.createSync("pi-restore-parent-conversation-");
 		const cwd = tempDir.path();
 		const start = Date.parse("2026-11-17T12:00:00.000Z");
 		setSystemTime(new Date(start));

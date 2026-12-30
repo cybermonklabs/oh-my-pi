@@ -813,7 +813,7 @@ it("delivers a queued retain even when the session pointer clears before the flu
 });
 
 it("delivers a real Hindsight retry after new content without changing the answered system prompt", async () => {
-	using dir = TempDir.createSync("@hindsight-late-recall-");
+	using dir = TempDir.createSync("hindsight-late-recall-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 	const recall = vi
 		.spyOn(HindsightApi.prototype, "recall")
@@ -845,7 +845,7 @@ it("delivers a real Hindsight retry after new content without changing the answe
 		}));
 		await session.prompt("Where is the deploy host?");
 		await session.prompt("Try the memory server again.");
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("And now?");
 		const [first, second, third] = gateway.requests;
 		if (!first || !second || !third) throw new Error("Expected three requests");
@@ -864,7 +864,7 @@ it("delivers a real Hindsight retry after new content without changing the answe
 }, 30_000);
 
 it("tells the model to use only the memory tools the request offers", async () => {
-	using dir = TempDir.createSync("@hindsight-instruction-tools-");
+	using dir = TempDir.createSync("hindsight-instruction-tools-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 	vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
 	const gateway = mockGatewayFetch(turn => answer(turn));
@@ -919,7 +919,7 @@ it("tells the model to use only the memory tools the request offers", async () =
 }, 30_000);
 
 it("hands the advisor the memory the primary prompt carries, from one read of the session's state", async () => {
-	using dir = TempDir.createSync("@hindsight-advisor-snapshot-");
+	using dir = TempDir.createSync("hindsight-advisor-snapshot-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 	vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
 	const gateway = mockGatewayFetch(turn => answer(turn));
@@ -967,7 +967,7 @@ it("hands the advisor the memory the primary prompt carries, from one read of th
 			hindsight.mentalModelsSnippet = marker();
 			return instructions;
 		});
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		const decision = (text: string) => /Decision marker \d+\./.exec(text)?.[0];
 		const primary = decision(session.agent.state.systemPrompt.join("\n"));
 		expect(primary).toBeDefined();
@@ -987,7 +987,7 @@ it("hands the advisor the memory the primary prompt carries, from one read of th
 }, 30_000);
 
 it("keeps a newer failure paused after a stale first-turn success, then delivers recovery outside the cached prefix", async () => {
-	using dir = TempDir.createSync("@hindsight-cooldown-late-recall-");
+	using dir = TempDir.createSync("hindsight-cooldown-late-recall-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 	const failedAt = Date.parse("2026-01-01T00:00:00.000Z");
 	setSystemTime(failedAt);
@@ -1064,7 +1064,7 @@ it("keeps a newer failure paused after a stale first-turn success, then delivers
 
 		setSystemTime(failedAt + runtime.config.recallCooldownMs);
 		await session.prompt("Try the memory server after the pause.");
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("Keep using the recovered memory.");
 		expect(recall).toHaveBeenCalledTimes(3);
 		expect(gateway.requests).toHaveLength(4);

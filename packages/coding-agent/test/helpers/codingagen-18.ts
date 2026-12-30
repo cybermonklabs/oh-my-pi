@@ -3,6 +3,7 @@ import * as vm from "node:vm";
 import { $which, stringifyDeepJson, stringifyJsonIteratively } from "@oh-my-pi/pi-utils";
 import { type Document, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
+import { shortenEmbeddedPaths } from "../../../collab-web/src/tool-render/util";
 import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "../../src/eval/py/windows-interrupt";
 import { compactionEntryLabel } from "../../src/session/compaction/transcript-label";
 import { portableCompactionSymbols } from "../../src/session/compaction/portable-symbols";
@@ -184,13 +185,10 @@ export function renderExportViewer(
 		window,
 		document,
 		ompMarkdown: { Marked },
-<<<<<<< HEAD
 		ompCompactionEntryLabel: (entry: Parameters<typeof compactionEntryLabel>[0]) =>
 			compactionEntryLabel(entry, portableCompactionSymbols),
-||||||| 571236a1085b
-=======
 		ompJson: { stringifyJsonIteratively },
->>>>>>> 899836acd5f0
+		ompShortenEmbeddedPaths: shortenEmbeddedPaths,
 		hljs: { getLanguage: () => false, highlight: () => ({ value: "" }), highlightAuto: () => ({ value: "" }) },
 		URL,
 		URLSearchParams,

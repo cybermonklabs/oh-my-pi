@@ -1,11 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-<<<<<<< HEAD
 import * as path from "node:path";
-||||||| 571236a1085b
-=======
 import { requestOpenAiRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
->>>>>>> 899836acd5f0
 import {
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,

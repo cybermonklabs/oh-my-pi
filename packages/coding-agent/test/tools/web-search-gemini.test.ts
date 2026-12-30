@@ -1,11 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type AuthStorage, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-=======
 import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
->>>>>>> 899836acd5f0
+import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";

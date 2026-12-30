@@ -18,12 +18,8 @@ import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config
 import type { OutboxEvent } from "@oh-my-pi/pi-coding-agent/hindsight/outbox";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-<<<<<<< HEAD
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-||||||| 571236a1085b
-=======
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
->>>>>>> 899836acd5f0
+import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 import { assistantMessage } from "./hindsight-retain-harness";

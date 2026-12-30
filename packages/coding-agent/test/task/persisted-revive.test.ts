@@ -1783,13 +1783,13 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(rosterRecords(manager)).toBe(1);
 		// A rebuild that leaves the rest of the prompt unchanged keeps the roster, so it renders the same block.
 		registerPeer();
-		await spawned.session.refreshBaseSystemPrompt();
+		await spawned.session.proposeHeadRefresh();
 		expect(rosterRecords(manager)).toBe(1);
 		// A rebuild whose default blocks changed catches the roster up: a new block.
 		await spawned.session.setActiveToolsByName(["read"]);
 		expect(spawned.session.systemPrompt.join("\n")).toContain("`Peer`");
 		expect(rosterRecords(manager)).toBe(2);
-		await spawned.session.refreshBaseSystemPrompt();
+		await spawned.session.proposeHeadRefresh();
 		expect(rosterRecords(manager)).toBe(2);
 		// The warm revive renders a block the transcript already records.
 		const { live } = await parkAndRevive(subagentPrompt);

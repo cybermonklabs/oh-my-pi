@@ -944,7 +944,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 	beforeEach(async () => {
 		restoreDirs = __saveDirsForTests();
 		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-		temp = await TempDir.create("@omp-refused-isolated-launch-");
+		temp = await TempDir.create("omp-refused-isolated-launch-");
 		// The scratch dir is the home: project discovery walks up from the checkout and stops at os.homedir().
 		restoreEnvValue("HOME", temp.path());
 		vi.spyOn(os, "homedir").mockReturnValue(temp.path());

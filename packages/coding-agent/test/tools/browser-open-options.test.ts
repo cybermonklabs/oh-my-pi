@@ -20,12 +20,7 @@ import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/to
 import { closeOwnedPage, WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-<<<<<<< HEAD
-import { isEnoent } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-=======
-import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
+import { getPuppeteerDir, isEnoent } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { chromiumWithDepartedClient, targetIdOf } from "../helpers/departed-browser-target";
 import { rejectionOf } from "../helpers/rejection";
