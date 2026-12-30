@@ -14917,7 +14917,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}
 						options?.followUpBatch?.release();
 					},
-					() => this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration,
+					() => {
+						if (this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration) return true;
+						// The reply this prompt was set up or waited behind queues its notice only once it has settled.
+						const notices = this.#takeFallbackNotices();
+						nextTurnTake?.messages.push(...notices);
+						messages.push(...notices);
+						return false;
+					},
 				);
 				if (!started) return false;
 			} finally {

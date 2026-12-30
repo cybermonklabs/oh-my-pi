@@ -1437,7 +1437,8 @@ export class TurnRecovery {
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
 	 *  caller mark the exact moment its own run went live. `refuse` is asked before each claim:
-	 *  when it answers true no run starts. Resolves whether a run was claimed. */
+	 *  when it answers true no run starts, and what it adds to `messages` goes with that claim.
+	 *  Resolves whether a run was claimed. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
