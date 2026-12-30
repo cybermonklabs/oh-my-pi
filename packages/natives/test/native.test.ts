@@ -958,6 +958,253 @@ try {
 			expect((await run).cancelled).toBeTrue();
 		});
 
+		// A program whose `#!` interpreter is missing cannot start. The spawn says so, with the OS's reason, and the
+		// child writes nothing: it does not abort as a forked copy of this process that prints this process's crash
+		// report and dumps its core.
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"rejects a program whose #! interpreter is missing with the exec error",
+			async () => {
+				if (process.platform === "win32") {
+					return;
+				}
+				const scriptPath = path.join(testDir, "pty-missing-interpreter");
+				await Bun.write(scriptPath, "#!/nonexistent/interpreter\n");
+				await fs.chmod(scriptPath, 0o700);
+				const session = new PtySession();
+				let output = "";
+				const outcome = await session
+					.startArgv(
+						{ application: scriptPath, args: [], cwd: testDir, timeoutMs: 5_000, cols: 80, rows: 24 },
+						(_error, chunk) => {
+							output += chunk;
+						},
+					)
+					.then(
+						result => ({ result }),
+						(error: Error) => ({ error: error.message }),
+					);
+
+				expect(outcome).toEqual({ error: expect.stringContaining("No such file or directory") });
+				expect(output).toBe("");
+			},
+		);
+
+		// A descriptor this process holds without close-on-exec never reaches a PTY child, whatever its number: 192
+		// stays open above RLIMIT_NOFILE lowered to 128. The fixture refuses, with a seccomp filter, the syscalls of
+		// the ways before the one each case reads, and starts two children in one process. Where no descriptor list
+		// can be read, the child marks each number below the hard limit; a descriptor at or above a hard limit
+		// lowered after it was opened stays open, and the spawn warns of it once per process, and again for a later
+		// spawn under a lower hard limit: also when the child's report of the way it marked never arrives, and not
+		// before a write of the warning succeeds. `result` is what both children saw, or `<first> then <second>`
+		// where they differ; each warning is prefixed with the spawn marker before it (`spawn 1: `, `spawn 2: `). A
+		// warning stderr cannot take is kept and written once, late, when stderr takes it; no PTY call waits for it.
+		const countedWarning = /^pi-natives: warning: .* below the hard RLIMIT_NOFILE, \d+;/;
+		const openings = {
+			counted:
+				"a PTY child could not list its open descriptors \\(no close_range, no descriptor directory\\), so before " +
+				"the program started it closed only those",
+			"no-report":
+				"a PTY child sent no report of how it closed its inherited descriptors, so before the program started it " +
+				"may have closed only those",
+			unread:
+				"this process could not read a PTY child's report of how it closed its inherited descriptors \\(.+\\), so " +
+				"before the program started the child may have closed only those",
+		};
+		type Late = { late?: number; cause?: keyof typeof openings };
+		const warningText = (limit: number, { late = 0, cause = "counted" }: Late) =>
+			`pi-natives: warning: ${openings[cause]} below the hard RLIMIT_NOFILE, ${limit}; ` +
+			`any descriptor this process holds at or above ${limit} without close-on-exec may stay open in the ` +
+			"program\\. This warning is shown once per process, and again for a later spawn under a lower hard limit\\." +
+			(late === 0 ? "" : ` This warning is late: stderr could not take it when ${late} PTY spawns? returned\\.`);
+		// A warning line on this process's stderr after the marker of spawn `spawn` (a pattern: "1", "2", "[12]").
+		const warns = (spawn: string, limit: number, late: Late = {}) =>
+			expect.stringMatching(new RegExp(`^spawn ${spawn}: ${warningText(limit, late)}$`));
+		// A warning line on a pipe the fixture read.
+		const pipeWarns = (limit: number, late: Late = {}) =>
+			expect.stringMatching(new RegExp(`^${warningText(limit, late)}$`));
+		const inheritedDescriptors = async (
+			mode: string,
+		): Promise<{ result: string; warnings: string[]; extra?: Record<string, unknown> }> => {
+			const fixture = path.join(import.meta.dir, "fixtures", "pty-inherited-fds.ts");
+			const child = Bun.spawn([process.execPath, fixture, mode], {
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+			expect(code, `${mode}\n${stderr}\n${stdout}`).toBe(0);
+			const line = /^RESULTS:(.*)$/m.exec(stdout)?.[1];
+			const { first, second, ...extra } = line
+				? (JSON.parse(line) as { first: string; second: string } & Record<string, unknown>)
+				: { first: undefined, second: undefined };
+			const warnings: string[] = [];
+			let spawn = "before any spawn";
+			for (const text of stderr.split("\n")) {
+				const marker = /^SPAWN:(\d)$/.exec(text);
+				if (marker) spawn = `spawn ${marker[1]}`;
+				else if (countedWarning.test(text)) warnings.push(`${spawn}: ${text}`);
+			}
+			return {
+				result: !line ? `no result line: ${stdout}` : first === second ? first! : `${first} then ${second}`,
+				warnings,
+				...(Object.keys(extra).length > 0 ? { extra } : {}),
+			};
+		};
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"keeps inherited descriptors above the descriptor limit from a PTY child (close_range)",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				expect(await inheritedDescriptors("fast")).toEqual({ result: "FD_RESULT:", warnings: [] });
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"keeps inherited descriptors above the descriptor limit from a PTY child where close_range is refused (/proc/self/fd)",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				expect(await inheritedDescriptors("list")).toEqual({ result: "FD_RESULT:", warnings: [] });
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"keeps inherited descriptors above the soft limit from a PTY child where no descriptor list can be read (counted to the hard limit)",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				const { result, warnings } = await inheritedDescriptors("count");
+				expect(result).toBe("FD_RESULT:");
+				expect(warnings).toEqual([warns("1", 256)]);
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"warns once per process that a descriptor above a lowered hard limit stays open in a PTY child where no descriptor list can be read",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The stated limit: 48 is below the hard limit and closed, 192 is above it and stays open in both
+				// children, and the process says so once.
+				const { result, warnings } = await inheritedDescriptors("lowered");
+				expect(result).toBe("FD_RESULT:192,");
+				expect(warnings).toEqual([warns("1", 128)]);
+			},
+		);
+
+		for (const [mode, fault, cause] of [
+			["report-write-error", "the child's write of its report fails", "no-report"],
+			["report-read-error", "this process's read of the report fails", "unread"],
+		] as const) {
+			// Needs this PR's rust; PR CI loads the published natives leaf.
+			it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+				`warns once that a descriptor above a lowered hard limit may stay open when ${fault}`,
+				async () => {
+					if (process.platform !== "linux") {
+						return;
+					}
+					// A report this process did not read counts as a fallback that may have left one open.
+					expect(await inheritedDescriptors(mode)).toEqual({
+						result: "FD_RESULT:192,",
+						warnings: [warns("1", 128, { cause })],
+					});
+				},
+			);
+		}
+
+		for (const [mode, stderr] of [
+			["stderr-unwritable", "open read-only"],
+			["stderr-broken-pipe", "a pipe whose reader is gone"],
+		]) {
+			// Needs this PR's rust; PR CI loads the published natives leaf.
+			it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+				`writes the warning on the second spawn when stderr was ${stderr} during the first`,
+				async () => {
+					if (process.platform !== "linux") {
+						return;
+					}
+					// A failed write keeps the warning: it is written once, late, when stderr takes it again (by the
+					// thread that waits for stderr or by the second spawn, whichever is first).
+					expect(await inheritedDescriptors(mode)).toEqual({
+						result: "FD_RESULT:192,",
+						warnings: [warns("[12]", 128, { late: 1 })],
+					});
+				},
+			);
+		}
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"warns again, naming the lower limit, when a later counted spawn has a lower hard limit",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The first child counts to 256 and leaves nothing open; the second counts to 128 and leaves 192.
+				expect(await inheritedDescriptors("lower-again")).toEqual({
+					result: "FD_RESULT: then FD_RESULT:192,",
+					warnings: [warns("1", 256), warns("2", 128)],
+				});
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"returns each PTY call in time when stderr is a full pipe nobody reads, and writes the warning late once",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The first call's warning finds the pipe full; stderr is restored before the second call. Neither call
+				// waits for the pipe, the full pipe never gets the warning, and the restored stderr gets it once.
+				expect(await inheritedDescriptors("stderr-full")).toEqual({
+					result: "FD_RESULT:192,",
+					warnings: [warns("[12]", 128, { late: 1 })],
+					extra: { fullPipeWarned: false, firstInTime: true, secondInTime: true },
+				});
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"writes a warning the last PTY call could not write once its full stderr pipe drains, exactly once",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// Both calls find the pipe full and return; no later spawn comes. After the drain the pipe gets the
+				// warning once, naming the 2 calls that returned before it could be written.
+				expect(await inheritedDescriptors("stderr-drained")).toEqual({
+					result: "FD_RESULT:192,",
+					warnings: [],
+					extra: { pipeLines: [pipeWarns(128, { late: 2 })], firstInTime: true, secondInTime: true },
+				});
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"fails the PTY spawn when an inherited descriptor cannot be marked close-on-exec",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				const { result, warnings } = await inheritedDescriptors("mark-error");
+				expect(result).toMatch(/^SPAWN_ERROR:.*Operation not permitted/);
+				expect(warnings).toEqual([]);
+			},
+		);
+
 		// Needs this PR's rust; PR CI loads the published natives leaf.
 		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
 			"keeps a fast PTY child blocked while onChunk is stalled and still delivers every byte",

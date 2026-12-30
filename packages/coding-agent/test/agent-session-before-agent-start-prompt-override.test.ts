@@ -84,6 +84,7 @@ describe("AgentSession before_agent_start system prompt override", () => {
 				find: () => undefined,
 				getApiKey: async () => "test-key",
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 			} as never,
 			extensionRunner: {
 				emitBeforeAgentStart: async () => ({ systemPrompt: [OVERRIDE] }),

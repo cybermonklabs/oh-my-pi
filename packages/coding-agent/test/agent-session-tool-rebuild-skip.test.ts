@@ -195,6 +195,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				find: () => undefined,
 				getApiKey: async () => "test-key",
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,

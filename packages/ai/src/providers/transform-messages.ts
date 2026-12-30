@@ -768,10 +768,14 @@ export function dropsForeignThinking(
 	turn: Pick<AssistantMessage, "provider" | "api" | "model">,
 	model: CatalogPolicyInputs & { compat?: Model["compat"] },
 ): boolean {
+	return !isSameModelTurn(turn, model) && refusesForeignThinking(model);
+}
+
+/** Whether {@link dropsForeignThinking} drops the thinking of every turn that is not `model`'s own. */
+export function refusesForeignThinking(model: CatalogPolicyInputs & { compat?: Model["compat"] }): boolean {
 	if (model.api !== "devin-agent" && (DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) {
 		return false;
 	}
-	if (isSameModelTurn(turn, model)) return false;
 	const routes = model.compat !== undefined && "modelRouter" in model.compat && model.compat.modelRouter === true;
 	return routes || resolveCatalogPolicy(model).classifierCotExtraction === true;
 }
