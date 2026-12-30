@@ -395,8 +395,8 @@ struct Gen<'a> {
 	/// Pipe input the receiver delivered while the generator awaited a file list
 	/// without an output pass (see `await_list`); unread until the next refill.
 	delivered: VecDeque<Sibling>,
-	/// Tests only (`Options::receiver_starts_late`): until the first refill's output
-	/// pass, the receiver has forwarded nothing, whatever it delivered.
+	/// Tests only (`Options::receiver_starts_late`): until the first refill's
+	/// output pass, the receiver has forwarded nothing, whatever it delivered.
 	#[cfg(test)]
 	receiver_late: bool,
 	/// File-list segments the generator has read (upstream: lists it received).
@@ -994,8 +994,10 @@ impl<'a> Gen<'a> {
 	/// starts, and its receiver forwards them while the generator works through the
 	/// list before; the refill then finds them waiting and keeps the data back after
 	/// the messages, however this process's threads are scheduled. A pass that writes
-	/// regardless is not delayed, nor is the first refill of a receiver that starts late
-	/// (which finds nothing waiting).
+	/// regardless is not delayed.
+	///
+	/// Nor is the first refill of a receiver that starts late, which finds
+	/// nothing waiting.
 	fn await_list(&mut self) -> Result<(), RsyncError> {
 		if self.receiver_late()
 			|| !self.inbox.is_empty()

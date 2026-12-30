@@ -8064,18 +8064,19 @@ fn re_or_saved_re<'a>(
 	}
 }
 
-#[cfg(unix)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("sh");
-	c.arg("-c").arg(cmd);
-	// `stdout_held` captures the child's stdio instead of inheriting the TUI's.
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	// On Linux `sh` gets the OOM adjustment and the nice value of tool
-	// processes.
-	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
-	Ok(c)
-}
+	#[cfg(unix)]
+	fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
+		let mut c = ProcessCommand::new("sh");
+		c.arg("-c").arg(cmd);
+		// `stdout_held` captures the child's stdio instead of inheriting the
+		// TUI's.
+		c.current_dir(host.native_cwd()?);
+		c.env_clear().envs(host.env());
+		// On Linux `sh` gets the OOM adjustment and the nice value of tool
+		// processes.
+		crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
+		Ok(c)
+	}
 
 #[cfg(windows)]
 fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {

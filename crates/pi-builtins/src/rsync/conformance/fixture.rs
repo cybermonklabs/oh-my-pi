@@ -299,7 +299,7 @@ fn apply(w: &Path, tweak: &str) {
 			chmod(&j("dst/realsub"), 0o700);
 			symlink("realsub", j("dst/sub")).unwrap();
 			set_time(&j("dst/sub"), OLD, 0);
-		}
+		},
 		// A destination symlink to a directory outside the destination, with
 		// src/sub's mode (see `keepdir`).
 		"keepdir_out" => {

@@ -1386,8 +1386,9 @@ mod tests {
 	#[tokio::test]
 	async fn parses_output_field_lists_and_overrides() {
 		let argv = vec!["-o".to_string(), "pid:8=PROCESS,user,args=COMMAND".to_string()];
-		let ParsePsResult::Options(options) =
-			parse_ps_args(&argv, &ShellPaths::default()).await.expect("valid output fields")
+		let ParsePsResult::Options(options) = parse_ps_args(&argv, &ShellPaths::default())
+			.await
+			.expect("valid output fields")
 		else {
 			panic!("expected parsed options");
 		};
@@ -1421,8 +1422,9 @@ mod tests {
 	async fn dashed_r_sorts_by_cpu_while_bare_r_selects_running() {
 		for argv in [&["-Ao", "pid,comm", "-r"][..], &["-axr"][..]] {
 			let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
-			let ParsePsResult::Options(options) =
-				parse_ps_args(&argv, &ShellPaths::default()).await.expect("valid -r")
+			let ParsePsResult::Options(options) = parse_ps_args(&argv, &ShellPaths::default())
+				.await
+				.expect("valid -r")
 			else {
 				panic!("expected parsed options");
 			};

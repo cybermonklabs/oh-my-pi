@@ -769,7 +769,11 @@ impl AstGrep {
 				Ok(found) => candidates.extend(
 					found
 						.into_iter()
-						.filter(|candidate| self.lang.is_none_or(|lang| SupportLang::from_path(&candidate.path) == Some(lang)))
+						.filter(|candidate| {
+							self
+								.lang
+								.is_none_or(|lang| SupportLang::from_path(&candidate.path) == Some(lang))
+						})
 						.map(|mut candidate| {
 							candidate.display = display_path(operand, root_is_dir, &candidate);
 							candidate

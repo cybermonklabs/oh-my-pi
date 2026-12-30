@@ -30,19 +30,6 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
 	BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
 };
-use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
-	process::{Child, ChildStdout},
-	task::JoinHandle,
-};
-
-use crate::grep::{
-	RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
-	describe_search_error, exit_status, for_each_nonempty_match, line_text,
-};
-use crate::host::{AsyncUtility, Host, StdoutFile, forward_slash_display};
-use crate::stdio;
-
 use ignore::{
 	Match,
 	overrides::{Override, OverrideBuilder},
@@ -55,6 +42,20 @@ use pi_walker::{
 	ignore::{Match as RuleMatch, Rules},
 	walk,
 };
+use tokio::{
+	io::{AsyncReadExt, AsyncWriteExt},
+	process::{Child, ChildStdout},
+	task::JoinHandle,
+};
+
+use super::{
+	grep::{
+		RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run, describe_search_error,
+		exit_status, for_each_nonempty_match, line_text,
+	},
+	host::{AsyncUtility, Host, StdoutFile, forward_slash_display},
+};
+use crate::stdio;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1397,6 +1398,7 @@ struct Decompressor {
 
 impl Decompressor {
 	/// Spawns `command` with piped output and, when `piped_stdin`, a piped stdin to feed.
+	///
 	/// On Linux the decompressor gets the OOM adjustment and the nice value of
 	/// tool processes.
 	fn spawn(mut command: std::process::Command, piped_stdin: bool) -> io::Result<Self> {
@@ -2305,93 +2307,97 @@ impl AsyncUtility for Rg {
 
 	async fn run(self, host: &mut Host) -> i32 {
 		let cli = self;
-	let mut opts = search_options(&cli);
-	match parse_path_separator(cli.path_separator.as_deref()) {
-		Ok(separator) => opts.record.path_separator = separator,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "rg: {error}");
-			return 2;
-		},
-	}
-	if opts.json
-		&& (cli.files
-			|| cli.type_list
-			|| opts.count
-			|| opts.count_matches
-			|| opts.files_with_matches
-			|| opts.files_without_match
-			|| opts.quiet
-			|| cli.only_matching
-			|| cli.vimgrep)
-	{
-		let _ = writeln!(host.stderr, "rg: --json cannot be combined with summary modes");
-		return 2;
-	}
-	// Every mode writes through the async stdout sink. A raw writer over
-	// `host.stdout` blocks on a provider file (an engine pipe), which panics on
-	// a current-thread runtime. `--line-buffered` output is delivered after each
-	// file and each chunk of standard input, as grep's is, and whole, also to a
-	// regular file, which a 64 KiB batch would keep back.
-	if cli.line_buffered && !cli.no_line_buffered {
-		host.line_buffer_output();
-	}
-	let mut out = host.stdout_writer();
-	let (patterns, mut paths) = match resolve_patterns(host, &cli).await {
-		Ok(resolved) => resolved,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "{error}");
-			return 2;
-		},
-	};
-	if cli.type_list {
-		return match print_type_list(&cli, &mut out) {
-			Ok(()) => 0,
+		let mut opts = search_options(&cli);
+		match parse_path_separator(cli.path_separator.as_deref()) {
+			Ok(separator) => opts.record.path_separator = separator,
 			Err(error) => {
 				let _ = writeln!(host.stderr, "rg: {error}");
-				2
+				return 2;
+			},
+		}
+		if opts.json
+			&& (cli.files
+				|| cli.type_list
+				|| opts.count
+				|| opts.count_matches
+				|| opts.files_with_matches
+				|| opts.files_without_match
+				|| opts.quiet
+				|| cli.only_matching
+				|| cli.vimgrep)
+		{
+			let _ = writeln!(host.stderr, "rg: --json cannot be combined with summary modes");
+			return 2;
+		}
+		// Every mode writes through the async stdout sink. A raw writer over
+		// `host.stdout` blocks on a provider file (an engine pipe), which panics
+		// on a current-thread runtime. `--line-buffered` output is delivered
+		// after each file and each chunk of standard input, as grep's is, and
+		// whole, also to a regular file, which a 64 KiB batch would keep back.
+		if cli.line_buffered && !cli.no_line_buffered {
+			host.line_buffer_output();
+		}
+		let mut out = host.stdout_writer();
+		let (patterns, mut paths) = match resolve_patterns(host, &cli).await {
+			Ok(resolved) => resolved,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "{error}");
+				return 2;
 			},
 		};
+		if cli.type_list {
+			return match print_type_list(&cli, &mut out) {
+				Ok(()) => 0,
+				Err(error) => {
+					let _ = writeln!(host.stderr, "rg: {error}");
+					2
+				},
+			};
+		}
+		let pattern_stdin_consumed = cli.pattern_files.iter().any(|file| file == OsStr::new("-"));
+		default_paths(
+			&mut paths,
+			!cli.files && !pattern_stdin_consumed && host.stdin_is_search_input(),
+		);
+		opts.line_number = effective_line_number(&cli);
+		if cli.files {
+			// ripgrep ends each `--files` path with `\n` under --null-data too.
+			let record = RecordFormat { summary_term: b'\n', ..opts.record };
+			let outcome = list_files(host, &cli, &paths, &record, &mut out).await;
+			let _ = out.flush();
+			return exit_status(false, outcome.any_match, outcome.had_error);
+		}
+		if patterns.is_empty() {
+			return 1;
+		}
+		let matcher = match build_matcher(host, &patterns, &cli) {
+			Ok(matcher) => matcher,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "rg: {error}");
+				return 2;
+			},
+		};
+		match &matcher {
+			Engine::Rust(matcher) => {
+				execute_search(host, &cli, matcher, &paths, &opts, &mut out).await
+			},
+			Engine::Pcre(matcher) => {
+				execute_search(host, &cli, matcher, &paths, &opts, &mut out).await
+			},
+		}
 	}
-	let pattern_stdin_consumed = cli.pattern_files.iter().any(|file| file == OsStr::new("-"));
-	default_paths(
-		&mut paths,
-		!cli.files && !pattern_stdin_consumed && host.stdin_is_search_input(),
-	);
-	opts.line_number = effective_line_number(&cli);
-	if cli.files {
-		// ripgrep ends each `--files` path with `\n` under --null-data too.
-		let record = RecordFormat { summary_term: b'\n', ..opts.record };
-		let outcome = list_files(host, &cli, &paths, &record, &mut out).await;
-		let _ = out.flush();
-		return exit_status(false, outcome.any_match, outcome.had_error);
-	}
-	if patterns.is_empty() {
-		return 1;
-	}
-	let matcher = match build_matcher(host, &patterns, &cli) {
-		Ok(matcher) => matcher,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "rg: {error}");
-			return 2;
-		},
-	};
-	match &matcher {
-		Engine::Rust(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
-		Engine::Pcre(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
-	}
-}
 }
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::*;
+	#[cfg(unix)]
+	use crate::host::{SwapTree, tree_with_sparse_file};
 	use crate::{
 		host::{Host, run_async_util, run_caught_async},
 		openfile::OpenFile,
 	};
-	#[cfg(unix)]
-	use crate::host::{SwapTree, tree_with_sparse_file};
 
 	/// Failure mode: a decompressor rg starts, its child included, keeps Oh
 	/// My Pi's OOM adjustment, so the kernel, picking one process to kill for

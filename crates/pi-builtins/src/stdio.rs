@@ -613,6 +613,7 @@ mod descriptor {
 		/// The dup those writes use, made by the first one; a failed dup is
 		/// that write's error.
 		blocking:        std::sync::OnceLock<Arc<std::fs::File>>,
+
 		/// The reactor never reports this descriptor's end of input (a named
 		/// FIFO on an Apple platform); waits recheck it periodically.
 		eof_unreported: bool,

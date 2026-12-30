@@ -129,6 +129,7 @@ import re
 import stat
 import subprocess
 import sys
+import textwrap
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -2149,39 +2150,290 @@ def read_known_skips(path):
     return skips
 
 
-# A builtins-lint entry names a range of lines in a file, `<file>:<line>` or `<file>:<line>-<line>`,
-# not one finding: the row's failures are places, and a place moves whenever a line is added above
-# it. A fork place the range holds reads KNOWN with the entry's reason; the run still names it.
-BUILTINS_LINT_RANGE = re.compile(r"^(\S+?):(\d+)(?:-(\d+))?$")
-# A builtins-lint finding starts `<file>:<line>: ` (rustfmt) or `<file>:<line>:<column>: ` (clippy).
-BUILTINS_LINT_PLACE = re.compile(r"^(\S+?):(\d+)[:\s]")
+def lint_identity(finding):
+    """A builtins-lint finding's words without its line and column (finding_key): the identity of a
+    finding that covers no lines of its file (rustfmt's forbidden line endings, a placed
+    error[internal]). A finding that covers lines has rustfmt_identity or clippy_identity."""
+    return finding_key("builtins-lint", finding)
 
 
-def lint_range(row, test):
-    """A builtins-lint entry's range of lines, (the file, the first line, the last). None for any
-    other row, and for an entry of that row that names one finding whole."""
-    m = BUILTINS_LINT_RANGE.match(test) if row == "builtins-lint" else None
-    return (m.group(1), int(m.group(2)), int(m.group(3) or m.group(2))) if m else None
+# A builtins-lint identity holds whole lines and is one field of known-failures.txt: a tab in a line
+# is written ⇥, the lines of a run or a span are joined by ⏎ (rustfmt's -v end of a line) and a
+# finding's spans by ¦. No source file of the crate holds any of the three.
+LINT_TAB, LINT_EOL, LINT_SPAN = "⇥", " ⏎ ", " ¦ "
 
 
-def in_lint_range(rng, finding):
-    """Whether a builtins-lint finding is at a place the range holds."""
-    m = BUILTINS_LINT_PLACE.match(finding)
-    return bool(m) and m.group(1) == rng[0] and rng[1] <= int(m.group(2)) <= rng[2]
+def lint_line(text):
+    """One line of a builtins-lint identity, whole: its leading whitespace kept, a tab written ⇥."""
+    return text.replace("\t", LINT_TAB)
 
 
-def known_reason(known, row, who, unit, test):
+def rustfmt_identity(place):
+    """A rustfmt place's identity: its file and every line of its run, each `-` and `+` line whole
+    and in order, without the line it starts at. So a run that grew by a line, lost one, or holds a
+    line indented otherwise is another place, and the same run on lines that moved is the same. A
+    place with no run of lines (read_rustfmt) is lint_identity of its name."""
+    run = place.get("run") or ()
+    if run and isinstance(run[0], str) and run[0][:1] in ("-", "+"):
+        return f"{place['path']}: " + LINT_EOL.join(lint_line(b) for b in run)
+    return lint_identity(place["name"])
+
+
+def clippy_identity(finding, lines_of):
+    """A clippy finding's identity: its file, lint and message, and every line of each primary span
+    whole and in order (LINES_OF(path): that file's lines), without where it starts; a span in
+    another file names that file. So a span that covers another line, or a line indented otherwise,
+    is another finding, and the same finding on lines that moved is the same."""
+    spans = []
+    for path, first, last, _ in finding["spans"]:
+        src = lines_of(path)
+        text = LINT_EOL.join(lint_line(src[n - 1]) if 0 < n <= len(src) else "" for n in range(first, last + 1))
+        spans.append(text if path == finding["path"] else f"{path}: {text}")
+    return f"{finding['path']}: {finding['code']}: {finding['message']} ({LINT_SPAN.join(spans)})"
+
+
+def base_kept(hunks, first, last):
+    """Whether the fork's hunks of a file (read_fork_diff; None: a file it does not name) left the
+    base's lines FIRST..LAST as they are (a gap, LAST = FIRST - 1, where a run that only adds lines
+    goes: the line it goes before): no hunk removes one of them. Lines a hunk adds, removing none of
+    the base's, do not change them."""
+    return not any(b and a <= max(first, last) and first < a + b for a, b, _, _ in hunks or ())
+
+
+def base_site(hunks, first, last):
+    """The base's lines (first, last) for lines FIRST..LAST of a file of the tree, through the fork's
+    HUNKS of that file; None when the fork changed or added any of them, or they are not one stretch
+    at the base. A gap (LAST = FIRST - 1) is the base's gap before the base's line of the first line at
+    or after it that the fork left: lines the fork added or changed next to a gap (an insertion there)
+    leave a run that only adds lines where it was among the lines the fork left."""
+    if last < first:
+        n = first
+        while (m := base_line(hunks or (), n)) is None:
+            n += 1
+        return m, m - 1
+    lines = [base_line(hunks or (), n) for n in range(first, last + 1)]
+    if None in lines or lines != list(range(lines[0], lines[0] + len(lines))):
+        return None
+    return lines[0], lines[-1]
+
+
+RUST_LEX_STOP = re.compile(r"""[/"'{}]""")
+RUST_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+RUST_STRING_REST = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
+RUST_RAW_START = re.compile(r'[bc]?r(#*)"')
+
+
+def rust_raw_hashes(text, quote):
+    """The `#` count of the raw string literal whose opening `"` is at offset QUOTE of Rust source
+    TEXT: `r"…"`, `r#"…"#` with any number of `#` (rustc takes up to 255), and the byte and C forms
+    `br` and `cr`; None when the quote opens no raw string (no `r` before its `#`s, or an identifier
+    character before the `r` or its prefix, so the `r` ends a word)."""
+    j = quote
+    while j > 0 and text[j - 1] == "#":
+        j -= 1
+    hashes = quote - j
+    if j == 0 or text[j - 1] != "r":
+        return None
+    j -= 1
+    if j and text[j - 1] in "bc":
+        j -= 1
+    if j and (text[j - 1].isalnum() or text[j - 1] == "_"):
+        return None
+    return hashes
+
+
+def rust_blocks(text):
+    """The blocks open at the start of each line of Rust source TEXT, braces in comments, strings and
+    chars left out (as rust_literals reads them): [the lines of the `{` of each block open at the
+    start of line 1, line 2, ..., and at the end of the text], each a tuple from the outermost in.
+    None when the text cannot be read so: it ends inside a string or a block comment, a `}` closes no
+    block, or a block is still open at its end. Then which block a line is in is unknown, so no finding
+    in the file is shown to be in the base's block (the callers fail closed)."""
+    braces, i, n = [], 0, len(text)
+    while (m := RUST_LEX_STOP.search(text, i)) is not None:
+        i, c = m.start(), m.group(0)
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                return None
+        elif c == '"' and (hashes := rust_raw_hashes(text, i)) is not None:
+            j = text.find('"' + "#" * hashes, i + 1)
+            if j < 0:
+                return None
+            i = j + 1 + hashes
+        elif c == '"':
+            s = RUST_STRING_REST.match(text, i + 1)
+            if s is None:
+                return None
+            i = s.end()
+        elif c == "'":
+            s = RUST_CHAR.match(text, i)
+            i = i + 1 if s is None else s.end()
+        else:
+            if c in "{}":
+                braces.append((i, c))
+            i += 1
+    out, stack, line, at = [()], [], 1, 0
+    for off, c in braces:
+        for _ in range(text.count("\n", at, off)):
+            line += 1
+            out.append(tuple(stack))
+        at = off
+        if c == "{":
+            stack.append(line)
+        elif stack:
+            stack.pop()
+        else:
+            return None
+    if stack:
+        return None
+    for _ in range(text.count("\n", at)):
+        out.append(tuple(stack))
+    return out + [tuple(stack)]
+
+
+def same_blocks(hunks, tree_blocks, base_blocks, n, bn):
+    """Whether the blocks open at the end of line N of a file of the tree (0: before its line 1) are
+    the ones open at the end of the base's line BN, through the fork's HUNKS of that file and each
+    side's rust_blocks: as many on each side (none: top level), and at each depth the tree's `{` line
+    is the base's, left as it is (it maps there) or rewritten in place (one hunk of the fork's
+    replaced base lines that hold the base's `{` line with lines that hold the tree's). A `{` line the
+    fork added (a hunk that only adds lines) opens a block of the fork's: a run in it, at any depth
+    (an `unsafe` block git's diff pairs with the base's, in a function the fork added), is no run of
+    the base's."""
+    t = tree_blocks[min(max(n, 0), len(tree_blocks) - 1)]
+    b = base_blocks[min(max(bn, 0), len(base_blocks) - 1)]
+    if len(t) != len(b):
+        return False
+    for k, m in zip(t, b):
+        at = base_line(hunks or (), k)
+        if at is None:
+            if not any(gone and d and c <= k < c + d and a <= m < a + gone for a, gone, c, d in hunks or ()):
+                return False
+        elif at != m:
+            return False
+    return True
+
+
+def sites_in_base_blocks(blocks, fork, sites, at):
+    """Whether each site (path, first, last) of a finding of the tree is in the base's blocks at the
+    base's site AT it maps to (same_blocks at the start of its first line and at the end of its
+    last): True, False, or None when a file's blocks cannot be read (rust_blocks None, or a file that
+    cannot be read), which no caller reads as the base's."""
+    for (path, first, last), (_, bfirst, blast) in zip(sites, at):
+        tb, bb = blocks("tree", path), blocks("base", path)
+        if tb is None or bb is None:
+            return None
+        for n, bn in ((first - 1, bfirst - 1), (last, blast)):
+            if not same_blocks(fork.get(path), tb, bb, n, bn):
+                return False
+    return True
+
+
+def identity_at_base(mine, upstream, base, fork, blocks):
+    """The fork's findings (MINE, (name, identity, sites)) that are a finding of the upstream base, as
+    {name: identity} in MINE's order. A site is (path, first line, last line) of what a finding covers
+    (a rustfmt run that only adds lines: the gap before its line, last = first - 1), in the tree for
+    MINE and for UPSTREAM (the tree's upstream's own, (identity, sites)), in the base for BASE (the
+    base's findings, (identity, sites)); FORK is read_fork_diff's, and BLOCKS(side, path) is
+    rust_blocks of that file of the tree (side "tree") or of the base ("base"). A base finding is one
+    fork finding's at most, and only on lines the fork kept (base_kept): the finding with its
+    identity that the tree still reports there, at the lines that map to its lines (base_site:
+    unchanged lines that moved it, or an insertion next to it, leave it where it was). One of the
+    tree's upstream's own there is that finding. Else a fork finding there is, in the base finding's
+    own blocks: each block open at the start of its first line and at the end of its last opens on a
+    line the fork left, the line of the block open there at the base (a run among lines the fork
+    added maps to the base's gap after them, but one in a module, function or other block the fork
+    opened there is the fork's). A file whose blocks cannot be read (rust_blocks None) shows no
+    finding in it to be in the base's blocks: none there is at the base. A base finding the tree no
+    longer reports there (an insertion fixed it, or a skip attribute hid it) is no fork finding's,
+    wherever the same identity is. Nor is one on lines the fork rewrote or only removed: a fork
+    finding with its identity elsewhere is a copy the fork wrote, on lines it added. A fork finding
+    with no site (forbidden line endings, whose identity names only its file) is never at the base:
+    sort_rustfmt_places reads one as the fork's only when the base does not fail that file or a line
+    whose ending the tree forbids is no line of the base whose ending the base forbids, so the fork
+    wrote that ending or its newline_style forbids it (upstream's one fixed and another written
+    elsewhere in the file: the fork's change)."""
+    def opened(side, path, n):
+        got = blocks(side, path)
+        return got[min(max(n, 0), len(got) - 1)]
+
+    def mapped(sites):
+        out = []
+        for path, first, last in sites:
+            m = base_site(fork.get(path), first, last) if path in fork else None
+            if m is None:
+                return None
+            out.append((path, *m))
+        return tuple(out)
+
+    def own_blocks(sites, at):
+        for (path, first, last), (_, bfirst, blast) in zip(sites, at):
+            if blocks("tree", path) is None or blocks("base", path) is None:
+                return False
+            for n, bn in ((first - 1, bfirst - 1), (last, blast)):
+                if tuple(base_line(fork.get(path) or (), k) for k in opened("tree", path, n)) != opened("base", path, bn):
+                    return False
+        return True
+
+    kept = {}
+    for i, sites in base:
+        if all(base_kept(fork.get(p), f, l) for p, f, l in sites):
+            kept[(i, tuple(sites))] = kept.get((i, tuple(sites)), 0) + 1
+
+    def at_kept(i, sites, mine):
+        m = mapped(sites)
+        if m is None or not kept.get((i, m)) or (mine and not own_blocks(sites, m)):
+            return False
+        kept[(i, m)] -= 1
+        return True
+
+    for i, sites in upstream:
+        at_kept(i, sites, False)
+    return {n: i for n, i, sites in mine if sites and at_kept(i, sites, True)}
+
+
+def lint_blocks(tree, base_tree):
+    """identity_at_base's and the sorters' BLOCKS for a run under TREE beside the upstream base's under
+    BASE_TREE: rust_blocks of each file, read once; None for a file that cannot be read, or whose
+    blocks cannot be read."""
+    got = {}
+
+    def blocks(side, path):
+        if (side, path) not in got:
+            try:
+                with open(os.path.join(tree if side == "tree" else base_tree, path), encoding="utf-8", errors="replace") as fh:
+                    got[side, path] = rust_blocks(fh.read())
+            except OSError:
+                got[side, path] = None
+        return got[side, path]
+    return blocks
+
+
+def known_reason(known, row, who, unit, test, at_base=None):
     """The reason the known-failure list gives for a failure: its entry for the unit, else its entry
     for any unit of the row (`*`: a coding-agent shard is the files' sorted index mod 10, so a test
-    moves to another shard when a file is added before it), else, on the builtins-lint row, the
-    entry of this unit whose range of lines holds the finding's place. None when the list does not
-    name it."""
+    moves to another shard when a file is added before it). On the builtins-lint row an entry names a
+    finding's identity (rustfmt_identity, clippy_identity), never a place, and gives its reason only
+    to a fork finding that is a finding of the upstream base, still at its place (AT_BASE, the
+    unit's at_base, identity_at_base: {name: identity}): any other is NEW whatever the list says.
+    None when the list does not name it."""
+    if row == "builtins-lint":
+        ident = (at_base or {}).get(test)
+        return None if ident is None else known.get((row, who, unit, ident))
     why = known.get((row, who, unit, test))
     if why is None:
         why = known.get((row, who, "*", test))
-    if why is None and row == "builtins-lint":
-        why = next((w for (r, u, n, t), w in sorted(known.items())
-                    if (r, u, n) == (row, who, unit) and lint_range(r, t) and in_lint_range(lint_range(r, t), test)), None)
     return why
 
 
@@ -2231,8 +2483,8 @@ def absent_reading(entries, test, r):
 
 
 def rust_literals(text):
-    """The string literals of Rust source (plain, byte and raw), comments and chars left out:
-    [(offset, text)]."""
+    """The string literals of Rust source (plain, byte and raw: `r`, `br` and `cr` with any number of
+    `#`), comments and chars left out: [(offset, text)]."""
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
@@ -2248,10 +2500,9 @@ def rust_literals(text):
                     depth, i = depth - 1, i + 2
                 else:
                     i += 1
-        elif re.match(r'b?r#*"', text[i:i + 66]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            m = re.match(r'(b?r)(#*)"', text[i:])
-            close = '"' + m.group(2)
-            start = i + len(m.group(0))
+        elif (m := RUST_RAW_START.match(text, i)) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            close = '"' + m.group(1)
+            start = m.end()
             j = text.find(close, start)
             j = n if j < 0 else j
             out.append((i, text[start:j]))
@@ -2512,7 +2763,7 @@ def flaky_failed(result_path, known_path):
     r = json.load(open(result_path, encoding="utf-8"))
     known = read_known(known_path)
     return [f for f in r["failures"]
-            if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
+            if (known_reason(known, r["row"], r["who"], r["unit"], f, r.get("at_base")) or "").startswith("flaky: ")]
 
 
 def record_retry(result_path, test, report, shape, scope="whole-unit", runner="nextest", absent_dir=None):
@@ -3316,7 +3567,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             if unread_reading(r, row, f) == "UNKNOWN":
                 return None, f"UNKNOWN ({said})"
             return None, f"**NEW** (no known-failure entry names it, so no retry could make it KNOWN; {said})"
-        why = known_reason(known, row, r["who"], r["unit"], f)
+        why = known_reason(known, row, r["who"], r["unit"], f, r.get("at_base"))
         if why is None and row in BASE_COMPARED and base_index is not None and (row, r["unit"], f) in base_index:
             # The merge base with E9 fails this test too, so it is no finding of the tested commit.
             why = f"it fails at the merge base with E9 as well ({base_from})"
@@ -3780,24 +4031,31 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # neither: it stays, and so does a `*` entry while any unit of its row did not report. A flaky
     # entry (its reason starts `flaky: `) is not listed when its test passed. A `skips: ` entry is
     # listed when its test ran without skipping itself, or printed no skip line that starts so. A
-    # builtins-lint range is listed when no fork place of its unit is in it.
+    # builtins-lint entry names an identity (rustfmt_identity, clippy_identity): it is listed when no
+    # fork finding of its unit whose identity the upstream base has (the unit's at_base) has it.
     def entry_results(row, who, unit):
         if unit == "*":
             return [got.get(e) for e in exp if e[0] == row and e[2] == who], "its row"
         return [got.get((row, unit, who))], "its unit"
 
+    def live(r, row, test):
+        """Whether result r still holds the failure entry `test` names."""
+        if row == "builtins-lint":
+            return test in {i for f, i in (r.get("at_base") or {}).items() if f in r["failures"]}
+        return test in r["failures"]
+
     stale = []
     for (row, who, unit, test), why in sorted(known.items()):
         rs, where = entry_results(row, who, unit)
-        rng = lint_range(row, test)
-        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in r["failures"]
-                         or (rng and any(in_lint_range(rng, f) for f in r["failures"])) for r in rs):
+        if not rs or any(r is None or r["status"] == "UNKNOWN" or live(r, row, test) for r in rs):
             continue
         names = {n for r in rs for n, _ in r["tests"]}
         if test in names and why.startswith("flaky: "):
             continue
-        stale.append(f"- `{unit}` ({who}) `{test}`: " + ("passed" if test in names else f"holds no fork place of {where}" if rng
-                                                         else f"no longer in {where}") + f" (listed for: {why})")
+        stale.append(f"- `{unit}` ({who}) `{test}`: " + (
+            "passed" if test in names else
+            f"no fork finding of {where} whose identity the upstream base has has this identity" if row == "builtins-lint"
+            else f"no longer in {where}") + f" (listed for: {why})")
     for (row, who, unit, test), entries in sorted(skips.items()):
         rs, where = entry_results(row, who, unit)
         if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in r["failures"]
@@ -5078,7 +5336,12 @@ def selftest_body(d):
     check("rustfmt: the fork's lines mapped to the base's",
           [base_line([(10, 0, 11, 176), (300, 3, 475, 0), (500, 1, 673, 2)], n) for n in (10, 11, 186, 187, 475, 476, 672, 673, 675)],
           [10, None, None, 11, 299, 303, 499, None, 501])
-    open(os.path.join(fbase, "sdk", "w", "src", "a.rs"), "w").write("x\n")
+    # The sorters read each side's blocks (lint_blocks) of a file with a place: the tree's a.rs and
+    # lib.rs, like the base's, open none.
+    os.makedirs(os.path.join(ftree, "sdk", "w", "src"), exist_ok=True)
+    for root, body in ((fbase, "x\n"), (ftree, "x\n")):
+        open(os.path.join(root, "sdk", "w", "src", "a.rs"), "w").write(body)
+    open(os.path.join(ftree, "sdk", "w", "src", "lib.rs"), "w").write("[workspace]\n")
     shifted = diff(("sdk/w/src/a.rs", ["@@ -10,0 +11,176 @@"]))
     moved = wrap.replace("a.rs:476:", "a.rs:300:")
     at_base = roots + checked("sdk/w/src/a.rs", "sdk/w/src/lib.rs") + moved
@@ -5103,6 +5366,78 @@ def selftest_body(d):
     check("rustfmt: upstream's run fixed and the same run written on a fork line is a fork change's",
           (r["status"], r["failures"], r["upstream_places"]),
           ("FAIL", ["sdk/w/src/a.rs:600: // A comment past eighty columns, which 'rustfmt' wraps."], []))
+    # The builtins-lint row gives each fork place an identity (rustfmt_identity): every line of its run,
+    # removed and added, whole, its leading whitespace kept. A fork place is the base's only when it is
+    # a place of the base, still at its place (identity_at_base): on lines the fork kept, the place the
+    # tree still reports there, in the base place's own blocks; on lines the fork removed, none.
+    def frb(text, fork, base=at_base):
+        return parse_rustfmt("sdk/w/Cargo.toml", write("fmt.log", text), "1", 2, ftree, write("fmt-base.log", base.replace(ftree, fbase)),
+                             "1", fbase, bsha, write("fork.diff", fork), row="builtins-lint")
+
+    wrap_id = rustfmt_identity({"path": "sdk/w/src/a.rs", "run": ["-\t\t// A comment past eighty columns, which `rustfmt` wraps.",
+                                                                  "+\t\t// A comment past eighty columns, which `rustfmt`", "+\t\t// wraps."]})
+    check("builtins-lint identity: a rustfmt run whole, each line's leading whitespace written",
+          wrap_id, "sdk/w/src/a.rs: -⇥⇥// A comment past eighty columns, which `rustfmt` wraps. ⏎ +⇥⇥// A comment past eighty columns, "
+                   "which `rustfmt` ⏎ +⇥⇥// wraps.")
+    # A run that only adds lines goes in a gap, and lines the fork added in that gap push it on (cp.rs
+    # and rsync/log.rs at the E9 cut). Here the base adds `const STREAMED` before its line 301; the
+    # fork added 176 lines above and 3 in that gap, and the tree's run goes before the 3.
+    streamed = "\tconst STREAMED: u8 = 1;"
+    gap = f"Diff in {ftree}/sdk/w/src/a.rs:476:\n \t}};\n+{streamed}\n \tconst fn failed() {{}}\n"
+    gap_name, gap_id = f"sdk/w/src/a.rs:477: adds {streamed.strip()}", rustfmt_identity({"path": "sdk/w/src/a.rs", "run": ["+" + streamed]})
+    gap_base = roots + checked("sdk/w/src/a.rs", "sdk/w/src/lib.rs") + f"Diff in {ftree}/sdk/w/src/a.rs:300:\n \t}};\n+{streamed}\n \tfn f() {{}}\n"
+    pushed = diff(("sdk/w/src/a.rs", ["@@ -10,0 +11,176 @@", "@@ -300,0 +477,3 @@"]))
+    r = frb(roots + gap, pushed, gap_base)
+    check("builtins-lint rustfmt: a run that only adds lines, pushed on by lines the fork added in its gap, is the base's",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name], {gap_name: gap_id}))
+    # Its identity holds each added line whole: one more line, or a line indented otherwise, is
+    # another run, though it is in the base's gap.
+    r = frb(roots + gap.replace(f"+{streamed}\n", f"+{streamed}\n+\tconst X: u8 = 2;\n"), pushed, gap_base)
+    check("builtins-lint rustfmt: a run that adds one more line in the base's gap is not at the base",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name], {}))
+    r = frb(roots + gap.replace(f"+{streamed}", f"+\t{streamed}"), pushed, gap_base)
+    check("builtins-lint rustfmt: a run whose line is indented otherwise is not at the base, though its name is",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name], {}))
+    # Its control: a new place apart is a place the base lacks, the pushed run still the base's.
+    apart = f"Diff in {ftree}/sdk/w/src/a.rs:488:\n \t\ty();\n-\t\tlet  y = 1;\n+\t\tlet y = 1;\n \t\tz();\n"
+    r = frb(roots + gap + apart, pushed, gap_base)
+    check("builtins-lint rustfmt: the separate-line control: the new line apart is a place the base lacks, the run the base's",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name, "sdk/w/src/a.rs:489: let  y = 1;"], {gap_name: gap_id}))
+    # A hunk that replaces the line before the gap (grep.rs at the E9 cut replaced it with 85 lines,
+    # and the tree's run goes after the first of them) leaves the gap where it was, before the base's
+    # line the fork left: the run there is the base's. One that replaces the line after the gap, the
+    # line the run goes before, rewrote the base's place: the run is the fork's, though its lines
+    # are the base's run's and it is still where it was.
+    r = frb(roots + gap, diff(("sdk/w/src/a.rs", ["@@ -10,0 +11,176 @@", "@@ -300 +476,2 @@"])), gap_base)
+    check("builtins-lint rustfmt: the line before the gap replaced: the run after the fork's lines there is the base's",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name], {gap_name: gap_id}))
+    r = frb(roots + gap, diff(("sdk/w/src/a.rs", ["@@ -10,0 +11,176 @@", "@@ -301 +477,2 @@"])), gap_base)
+    check("builtins-lint rustfmt: the line after the gap replaced: not at the base, though the run is still where it was",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [gap_name], {}))
+    # The adjacent-line probe (a reader's, CFO-7r3: one more space in `let  dereference_to_compare` at
+    # cp.rs:2636 joined the comment's run above it): the run grew by a line the base never had. Its
+    # first line and so its name are the base's; its lines are not the base place's.
+    grown = wrap.replace("wraps.\n+", "wraps.\n-\t\tlet  y = 1;\n+").replace("+\t\t// wraps.\n", "+\t\t// wraps.\n+\t\tlet y = 1;\n")
+    r = frb(roots + grown, shifted)
+    check("builtins-lint rustfmt: the adjacent-line probe: a run that grew by a line is not at the base, though its name is",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", [wrapped], {}))
+    # The fork deleted upstream's run at the base's line 301 and wrote it on lines it added (its 477),
+    # a move or a copy: either way the tree's run is on the fork's lines, where formatting it changes
+    # no upstream line, so it is the fork's, and so is a second copy (a reader's probe M, CFO-7r5: a
+    # base run on lines the fork only removed gave its place to a fork copy anywhere in the file).
+    moved_fork = diff(("sdk/w/src/a.rs", ["@@ -300,3 +299,0 @@", "@@ -478,0 +476,3 @@"]))
+    r = frb(roots + wrap, moved_fork)
+    copy_name = wrapped.replace("a.rs:477:", "a.rs:600:")
+    r2 = frb(roots + wrap + wrap.replace("a.rs:476:", "a.rs:599:"),
+             diff(("sdk/w/src/a.rs", ["@@ -300,3 +299,0 @@", "@@ -478,0 +476,3 @@", "@@ -598,0 +599,3 @@"])))
+    check("builtins-lint rustfmt: upstream's run the fork deleted and wrote on lines it added is the fork's, and so is a second copy",
+          (r["status"], r["failures"], r["at_base"], r2["failures"], r2["at_base"]),
+          ("FAIL", [wrapped], {}, [wrapped, copy_name], {}))
+    # Case B (a reader's, CFO-7r3): the fork rewrote upstream's run in place at the base's line
+    # 301, so the tree no longer reports it there, and wrote the same run on lines it added.
+    r = frb(roots + wrap.replace("a.rs:476:", "a.rs:478:"), diff(("sdk/w/src/a.rs", ["@@ -301 +301 @@", "@@ -478,0 +479,3 @@"])))
+    check("builtins-lint rustfmt: case B: upstream's run fixed in place and the same run written elsewhere is not at the base",
+          (r["status"], r["failures"], r["at_base"]), ("FAIL", ["sdk/w/src/a.rs:479: // A comment past eighty columns, which 'rustfmt' wraps."], {}))
     r = fr(roots + wrap, 1, base=roots + checked("sdk/w/src/a.rs") + wrap.replace("eighty columns", "eighty-one columns"), bex="1")
     check("rustfmt: another run at the base's line is no match", (r["status"], r["upstream_places"]), ("FAIL", []))
     r = fr(roots + wrap, 1, base=roots + checked("sdk/w/src/lib.rs"), bex="0")
@@ -5130,6 +5465,22 @@ def selftest_body(d):
     r = fr(crlf_run(), 1, base=at_base_crlf, bex="1", fork=diff(("sdk/w/src/c.rs", ["@@ -1 +1 @@", "@@ -2 +2 @@"])))
     check("rustfmt: upstream's forbidden line ending fixed and another written: a fork change's", (r["status"], r["failures"]),
           ("FAIL", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"]))
+    # The builtins-lint row's KNOWN: a fork finding with no site is never at the base (a reader's
+    # newline-style probe, CFO-7r5). The base's only forbidden ending is its line 2; the fork fixed it
+    # and wrote one at its line 4. The finding is the fork's, and the base's finding with its identity
+    # gives it no place. The control: the fork left line 2 as it is, so the finding is upstream's own.
+    crlf_kept = {root: open(os.path.join(root, "sdk", "w", "src", "c.rs"), "rb").read() for root in (ftree, fbase)}
+    open(os.path.join(fbase, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\r\nc\nd\n")
+    open(os.path.join(ftree, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\nc\nd\r\n")
+    r = frb(crlf_run(), diff(("sdk/w/src/c.rs", ["@@ -2 +2 @@", "@@ -4 +4 @@"])), base=at_base_crlf)
+    open(os.path.join(ftree, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\r\nc\nd\n")
+    r0 = frb(crlf_run(), diff(("sdk/w/src/c.rs", [])), base=at_base_crlf)
+    check("builtins-lint rustfmt: upstream's only forbidden line ending fixed and another written: the fork's, not at the base",
+          (r["status"], r["failures"], r.get("at_base"), r0["status"], r0["upstream_places"]),
+          ("FAIL", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"], {},
+           "KNOWN", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"]))
+    for root, body in crlf_kept.items():
+        open(os.path.join(root, "sdk", "w", "src", "c.rs"), "wb").write(body)
     r = fr(roots + crlf, 1, base=at_base_crlf, bex="1")
     check("rustfmt: line endings in a file the tree's run named no config for are unsorted", (r["status"], r["unsorted_places"]),
           ("UNKNOWN", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style) (the tree's run named no config for "
@@ -5183,6 +5534,47 @@ def selftest_body(d):
     r = fr(roots + wrap, 1, base=at_base, bex="1", fork=diff(("sdk/w/src/lib.rs", []), only=True))
     check("rustfmt: a place in a file the fork's diff does not name is unsorted",
           (r["status"], r["unsorted_places"]), ("UNKNOWN", [wrapped + " (no diff of sdk/w/src/a.rs from the upstream base)"]))
+    # The fork's diff is git's minimal one (upstream-base.sh fork_diff, `git diff -U0 --minimal`). Past
+    # 256 steps of edit cost git's default diff cuts its search at the furthest path, which can pair
+    # lines the fork left with lines it added: in a composition with a member that added lines earlier
+    # in host.rs (0a8060a6), upstream's run in a struct literal after a destructure the fork wrote as a
+    # block read as the fork's. Generated here: 125 pairs of lines the fork swapped, that destructure
+    # and literal, then 260 more swapped pairs. The control: git's default diff of the same files
+    # removes the literal's first line, so the row can fail on this git.
+    fd_repo = tempfile.mkdtemp(prefix="fork-diff-", dir=d)
+    fd_fields = ["name", "argv", "env", "cwd", "stdio", "fds", "fs", "cancel", "commands", "reported_error"]
+    fd_name = "\t\t\tname: if name.is_empty() { default_name.to_string() } else { name },"
+
+    def fd_swapped(tag, n):
+        lines = [f"\tlet {tag}{i} = {i};" for i in range(2 * n)]
+        return lines, [lines[i ^ 1] for i in range(2 * n)]
+
+    def fd_literal(fork):
+        head = (["\t\tlet Self {"] + [f"\t\t\t{f}," for f in fd_fields + ["too_long"]] + ["\t\t} = self;"]) if fork else \
+            ["\t\tlet Self { " + ", ".join(fd_fields) + " } = self;"]
+        return head + ["\t\tOpened {", fd_name] + [f"\t\t\t{f}," for f in fd_fields[1:]] + (["\t\t\ttoo_long,"] if fork else []) + ["\t\t}"]
+
+    (fd_b1, fd_f1), (fd_b2, fd_f2) = fd_swapped("a", 125), fd_swapped("z", 260)
+    fd_base, fd_tree = fd_b1 + fd_literal(False) + fd_b2, fd_f1 + fd_literal(True) + fd_f2
+    fd_git = ["git", "-C", fd_repo, "-c", "user.name=selftest", "-c", "user.email=selftest@invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", fd_repo], check=True)
+    open(os.path.join(fd_repo, "x.rs"), "w").write("\n".join(fd_base) + "\n")
+    subprocess.run(fd_git + ["add", "x.rs"], check=True)
+    fd_sha = subprocess.run(fd_git + ["commit-tree", "-m", "base", subprocess.run(fd_git + ["write-tree"], capture_output=True, text=True,
+                                                                                   check=True).stdout.strip()],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    open(os.path.join(fd_repo, "x.rs"), "w").write("\n".join(fd_tree) + "\n")
+    fd_out = os.path.join(d, "fork-diff-minimal.diff")
+    fd_run = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1" && fork_diff "$2" "$3" "$4" "$5" x.rs', "fork-diff",
+                             os.path.join(os.path.dirname(os.path.abspath(__file__)), "upstream-base.sh"), fd_repo, fd_sha, fd_out,
+                             os.path.join(d, "fork-diff-minimal.log")], capture_output=True, text=True)
+    fd_default = write("fork-diff-default.diff", "### x.rs\n" + subprocess.run(fd_git + ["diff", "-U0", "--no-color", fd_sha, "--", "x.rs"],
+                                                                              capture_output=True, text=True).stdout)
+    fd_n = fd_base.index(fd_name) + 1
+    fd_got = (read_fork_diff(fd_out) or {}).get("x.rs")
+    check("rustfmt: the fork's diff is git's minimal one: upstream's line after lines a long default diff pairs wrongly stays the base's",
+          (fd_run.returncode, None if fd_got is None else base_kept(fd_got, fd_n, fd_n), base_kept(read_fork_diff(fd_default)["x.rs"], fd_n, fd_n)),
+          (0, True, False))
     # A run the base passes on lines the fork left, in a file with items rustfmt skips there: the
     # base's check did not read those items, so the run is unsorted, not the fork's.
     open(os.path.join(fbase, "sdk", "w", "src", "a.rs"), "w").write("#[rustfmt::skip]\nfn x() {}\n")
@@ -5409,7 +5801,86 @@ def selftest_body(d):
            ["crates/b/src/other.rs:2:1: clippy::x: m4 (o 2) (the upstream base's run did not lint crates/b/src/other.rs)"], bsha))
     check("builtins-lint clippy: the note counts each kind",
           r["note"], "8 finding(s) in 3 file(s), 3 file(s) linted: 6 a fork change's, 1 upstream's own (the same finding at the "
-                     "upstream base `9058ab9d2296` on the lines the fork left as they are), 1 unsorted")
+                     "upstream base `9058ab9d2296` on the lines the fork left as they are), 1 unsorted; 1 of the fork's a finding of "
+                     "the upstream base, still at its place")
+    # Of the fork's, the one whose column moved is the base's finding at its line 16, now 21 (its
+    # lint, message and the whole of its line, on a line the fork left). The one that spans fork lines
+    # is the Clippy collision: its first line and text are the base's line 9, where the base has the
+    # same lint and message, but its span runs over two lines the fork added (9 to 12, the base's 9 to
+    # 10), so it is no finding of the base's. The others the base lacks.
+    check("builtins-lint clippy: the fork's findings that are a finding of the base, still at its place",
+          r["at_base"], {bn(21, "clippy::x", "m2", 5): "crates/b/src/lib.rs: clippy::x: m2 (base 16)"})
+    # A pure insertion directly before the base's finding leaves it where it was: the tree still
+    # reports it at the line its line maps to, so the finding there is the base's (where the tree no
+    # longer reports it, as when a comment between two blank lines fixes rustfmt's run, it is no fork
+    # finding's: the insertion probes below).
+    r_touch = bc(tree_log[:2] + [f_moved_col], fork=write("b-fork-touch.diff", "### crates/b/src/lib.rs\n@@ -10,0 +11,4 @@\n@@ -15,0 +20 @@\n"
+                                                                                 "@@ -25,0 +31,2 @@\n### crates/b/src/other.rs\n"))
+    check("builtins-lint clippy: a pure insertion directly before the base's finding, still reported there: the base's",
+          (r_touch["failures"], r_touch["at_base"]), ([bn(21, "clippy::x", "m2", 5)], {bn(21, "clippy::x", "m2", 5): "crates/b/src/lib.rs: clippy::x: m2 (base 16)"}))
+    check("builtins-lint clippy: a span that covers more lines than the base's, from the same first line, is not at the base",
+          bn(9, "clippy::too_many_lines", "this function has too many lines") in r["failures"]
+          and bn(9, "clippy::too_many_lines", "this function has too many lines") not in r["at_base"], True)
+    # Its control: the same lint and message over a span whose every line is the base's span's, at
+    # other lines, has the base's identity; one whose second line differs, or is indented otherwise,
+    # has another.
+    span_src = {"crates/b/src/lib.rs": ["fn f() {", "\tx();", "}", "fn f() {", "\ty();", "}", "fn f() {", "  x();", "}"]}
+
+    def span_id(first, last):
+        return clippy_identity({"path": "crates/b/src/lib.rs", "code": "clippy::too_many_lines", "message": "m",
+                                "spans": [("crates/b/src/lib.rs", first, last, 1)]}, span_src.get)
+
+    def no_blocks(side, path):
+        """identity_at_base's BLOCKS for sites with no file behind them: no block opens anywhere."""
+        return [()]
+    check("builtins-lint clippy identity: a multi-line span whole, its lines' leading whitespace kept",
+          (span_id(4, 5) == span_id(1, 2), span_id(4, 5) == span_id(4, 6), span_id(1, 2) == span_id(7, 8), span_id(1, 2)),
+          (False, False, False, "crates/b/src/lib.rs: clippy::too_many_lines: m (fn f() { ⏎ ⇥x();)"))
+    check("builtins-lint clippy identity: the same span text that unchanged lines moved on is the same finding",
+          identity_at_base([("f", span_id(1, 3), (("crates/b/src/lib.rs", 16, 18),))], [], [(span_id(1, 3), (("crates/b/src/lib.rs", 11, 13),))],
+                           {"crates/b/src/lib.rs": [(0, 0, 1, 5)]}, no_blocks), {"f": span_id(1, 3)})
+    # A finding of the base is a fork finding's only in the base finding's own blocks: the base's
+    # `x();` in `fn f`, its column moved so that it is the fork's, inside a module the fork wrapped
+    # around `fn f` is not at the base, though its line maps there; in `fn f`, below a line the fork
+    # added there, it is.
+    blk = "crates/b/src/blk.rs"
+    open(os.path.join(bbase, blk), "w").write("fn f() {\n\tx();\n}\n")
+    blk_base, blk_name = [bart(bbase, "base-blk", ["crates/b/src/lib.rs", blk]), bmsg(blk, 2, "clippy::x", "m7", 2)], f"{blk}:3:5: clippy::x: m7 (x();)"
+    for label, text, hunks, want in (("in a module the fork opened around its function: not at the base", "mod m {\nfn f() {\n\tx();\n}\n}\n",
+                                      "@@ -0,0 +1 @@\n@@ -3,0 +5 @@\n", {}),
+                                     ("control: in its function, below a line the fork added there: the base's", "fn f() {\n\ty();\n\tx();\n}\n",
+                                      "@@ -1,0 +2 @@\n", {blk_name: f"{blk}: clippy::x: m7 (⇥x();)"})):
+        open(os.path.join(btree, blk), "w").write(text)
+        r_blk = bc([bart(btree, "tree-blk", every + [blk]), bmsg(blk, 3, "clippy::x", "m7", 5)], base_lines=blk_base,
+                   fork=write("b-fork-blk.diff", f"### {blk}\n{hunks}"))
+        check(f"builtins-lint clippy: the base's finding, its column moved, {label}", (r_blk["failures"], r_blk["at_base"]), ([blk_name], want))
+    for root in (btree, bbase):
+        os.remove(os.path.join(root, blk))
+    # The upstream path reads the blocks too (CFO-7r6 readers, the X5-tie): the base's finding in `fn
+    # f`, which the fork fixed there, on the same lines in a function `g` the fork added below it (git's
+    # diff pairs g's body with f's) is the fork's. Control: f's signature rewritten in place keeps the
+    # finding in its block, upstream's own. A file whose blocks cannot be read leaves it unsorted.
+    blk2, x5 = "crates/b/src/blk2.rs", "pub fn f() {\n\tlet a = 1;\n\tlet  bad = 2;\n\tlet c = 3;\n}\n"
+    open(os.path.join(bbase, blk2), "w").write(x5)
+    blk2_base, signed = [bart(bbase, "base-blk2", ["crates/b/src/lib.rs", blk2]), bmsg(blk2, 3, "clippy::x", "m8", 2)], x5.replace("f()", "f(x: u8)")
+    for label, text, hunks, line, want in (
+            ("the X5-tie, in a function the fork added below the base's: the fork's", x5.replace("  ", " ") + "\n" + x5.replace("fn f", "fn g"),
+             "@@ -1,0 +2,6 @@\n", 9, "FAIL"),
+            ("control: in its function, its signature rewritten in place: upstream's own", signed.replace("a = 1", "a = x"), "@@ -1,2 +1,2 @@\n", 3,
+             "KNOWN"),
+            ("in a file whose blocks cannot be read (a block left open): unsorted", signed.replace("a = 1", "a = x") + "fn broken() {\n",
+             "@@ -1,2 +1,2 @@\n@@ -5,0 +6 @@\n", 3, "UNKNOWN")):
+        open(os.path.join(btree, blk2), "w").write(text)
+        r_b2 = bc([bart(btree, "tree-blk2", every + [blk2]), bmsg(blk2, line, "clippy::x", "m8", 2)], base_lines=blk2_base,
+                  fork=write("b-fork-blk2.diff", f"### {blk2}\n{hunks}"))
+        b2_name = f"{blk2}:{line}:2: clippy::x: m8 (let  bad = 2;)"
+        check(f"builtins-lint clippy: the base's finding on the upstream path, {label}",
+              (r_b2["status"], r_b2["failures"], r_b2["upstream_places"], r_b2["unsorted_places"]),
+              {"FAIL": ("FAIL", [b2_name], [], []), "KNOWN": ("KNOWN", [], [b2_name], []),
+               "UNKNOWN": ("UNKNOWN", [], [], [f"{b2_name} (the blocks of its file could not be read (a literal or comment left open, or braces "
+                                               "that do not balance), so it is not shown to be in the base's block)"])}[want])
+    for root in (btree, bbase):
+        os.remove(os.path.join(root, blk2))
     check("builtins-lint clippy: the findings counted by lint and by file",
           (r["breakdown"]["by_lint"]["clippy::x"], r["breakdown"]["by_lint"]["clippy::doc_markdown"],
            r["breakdown"]["by_file"]["crates/b/src/lib.rs"], r["breakdown"]["by_file"]["crates/b/src/other.rs"]),
@@ -5469,13 +5940,13 @@ def selftest_body(d):
     check("builtins-lint clippy: a finding whose second primary span the base has elsewhere", r["status"], "FAIL")
     # A primary span can end before it starts (clippy::too_long_first_doc_paragraph at
     # crates/pi-builtins/src/lib.rs: line_start 18, line_end 5, in sami checks run 52438944073, where the
-    # unit crashed and read UNKNOWN): it is read as its first line, the line the base's findings are
-    # keyed by.
+    # unit crashed and read UNKNOWN): it is read over the lines it covers, from its lower line to its
+    # higher (lint_read orders the ends), as the base's findings are.
     def binv(start, end, code="clippy::too_long_first_doc_paragraph", msg="first doc comment paragraph is too long"):
         span = {"file_name": "crates/b/src/lib.rs", "line_start": start, "line_end": end, "column_start": 1, "is_primary": True}
         return json.dumps({"reason": "compiler-message", "message": {"level": "warning", "code": {"code": code}, "message": msg, "spans": [span]}})
 
-    r = bc(tree_log[:2] + [binv(20, 5)], base_lines=base_ok + [binv(15, 3)])
+    r = bc(tree_log[:2] + [binv(25, 18)], base_lines=base_ok + [binv(20, 13)])
     check("builtins-lint clippy: a primary span that ends before it starts, upstream's", (r["status"], len(r["upstream_places"])), ("KNOWN", 1))
     r = bc(tree_log[:2] + [binv(12, 5)], base_lines=base_ok)
     check("builtins-lint clippy: a primary span that ends before it starts, on a fork line", (r["status"], len(r["failures"])), ("FAIL", 1))
@@ -5484,6 +5955,31 @@ def selftest_body(d):
     r = bc(empty)
     check("builtins-lint clippy: dep-info that names no file of the crate", (r["status"], r["note"].startswith("exit 0, but no compiled")),
           ("UNKNOWN", True))
+    # A primary span can end before it starts (lint_read): it covers every line from the first to the
+    # last, in the tree and in the base. Over lines the fork left, at the base's lines, it is upstream's
+    # own; over a line the fork added, the fork's; its identity holds each of its lines. At 6481d0f3
+    # the sort raised IndexError, and the row read UNKNOWN.
+    def inverted(start, end):
+        span = {"file_name": "crates/b/src/lib.rs", "line_start": start, "line_end": end, "column_start": 1, "is_primary": True}
+        return json.dumps({"reason": "compiler-message", "message": {"level": "warning", "code": {"code": "clippy::too_long_first_doc_paragraph"},
+                                                                     "message": "first doc comment paragraph is too long", "spans": [span]}})
+
+    def bc_read(tree_lines, base_lines):
+        try:
+            got = bc(tree_lines, base_lines=base_lines)
+        except IndexError as e:
+            return f"IndexError: {e}"
+        return got["status"], got["failures"], got["upstream_places"]
+
+    doc_long = "clippy::too_long_first_doc_paragraph: first doc comment paragraph is too long"
+    check("builtins-lint clippy: a primary span that ends before it starts, over lines the fork left, at the base's: upstream's own",
+          bc_read(tree_log[:2] + [inverted(25, 18)], base_ok + [inverted(20, 13)]), ("KNOWN", [], [f"crates/b/src/lib.rs:18:1: {doc_long} (base 13)"]))
+    check("builtins-lint clippy: a primary span that ends before it starts, over lines the fork added: the fork's",
+          bc_read(tree_log[:2] + [inverted(12, 5)], base_ok), ("FAIL", [f"crates/b/src/lib.rs:5:1: {doc_long} (base 5)"], []))
+    inv = lint_read(write("inv.log", "\n".join(tree_log[:2] + [inverted(25, 18)]) + "\n"), btree, "crates/b")
+    check("builtins-lint clippy identity: a primary span that ends before it starts holds each of its lines",
+          [clippy_identity(f, lambda p: read_lines(os.path.join(btree, p))) for f in inv[0]],
+          [f"crates/b/src/lib.rs: {doc_long} (" + LINT_EOL.join(f"base {n}" for n in range(13, 21)) + ")"])
     # The lift reaches each rustfmt config rustfmt could take for the crate: `.rustfmt.toml` beside
     # `rustfmt.toml` (rustfmt reads it first; CiReview at b792893c: lifting rustfmt.toml alone left the
     # crate ignored, and the unit read PASS), and one above the crate, its patterns relative to it.
@@ -8821,10 +9317,11 @@ def selftest_body(d):
     clip_planted = f"{lib_rs}:256:43: clippy::redundant_static_lifetimes: constants have by default a 'static lifetime ({BUILTINS_LINT_PLANT_LINES[0]})"
     fmt_planted = f"{lib_rs}:258: {BUILTINS_LINT_PLANT_LINES[1]}"
 
-    def bl_result(unit, failures, known=(), mine_keys=(), known_keys=()):
+    def bl_result(unit, failures, known=(), mine_keys=(), known_keys=(), at_base=None):
         return dict(result("builtins-lint", unit, "runner", "FAIL" if failures else "KNOWN", "0", 1, 0, len(failures), failures=failures,
                            note=f"{len(failures)} a fork change's, {len(known)} upstream's own"),
-                    upstream_places=list(known), unsorted_places=[], upstream_base=bsha, breakdown=lint_breakdown(list(mine_keys), list(known_keys), []))
+                    upstream_places=list(known), unsorted_places=[], upstream_base=bsha, breakdown=lint_breakdown(list(mine_keys), list(known_keys), []),
+                    at_base=dict(at_base or {}))
 
     json.dump(bl_result("clippy", many + [clip_planted], ["k1", "k2"], [(rsync_a, "clippy::doc_markdown")] * 30
                         + [(lib_rs, "clippy::redundant_static_lifetimes")], [("crates/pi-builtins/src/cp.rs", "clippy::x")] * 2),
@@ -8848,36 +9345,410 @@ def selftest_body(d):
     rc, out = summary2(rows_env="builtins-lint")
     check("summary: a builtins-lint row whose findings are each upstream's own reads KNOWN",
           (f"| {bl_title} | **KNOWN** | 1 / 1 / 0 / 0 |" in out, rc), (True, 0))
-    # A builtins-lint entry names a range of lines of a file in one unit: a fork place in it reads
-    # KNOWN with its reason, and one a line past it NEW; a range that holds no fork place of its
-    # unit is listed for removal; an entry on the other unit holds none of this unit's places.
-    rm_rs = "crates/pi-builtins/src/rm.rs"
-    why_bl = "upstream block not rustfmt-formatted; formatting the fork line re-indents 3 upstream lines"
+    # A builtins-lint entry names a finding's identity (rustfmt_identity, clippy_identity: its file and
+    # every line of its run or spans, whole, no line or column) in one unit, and gives its reason only
+    # to a fork finding that is a finding of the upstream base, still at its place (the unit's
+    # at_base, {name: identity}: identity_at_base): a listed identity the base lacks is NEW, and so is a
+    # new finding where the list once named a range of lines. An entry that no such finding of its unit
+    # has is listed for removal; an entry on the other unit covers none of these.
+    rm_rs, grep_rs = "crates/pi-builtins/src/rm.rs", "crates/pi-builtins/src/grep.rs"
+    why_bl = "upstream's module is not rustfmt-formatted; formatting the fork line re-indents 3 upstream lines"
     known_bl = os.path.join(d, "known-bl.txt")
-    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{rm_rs}:100-200\t{why_bl}\n")
-    in_range, past_range = f"{rm_rs}:200: fn y(){{}}", f"{rm_rs}:201: fn z(){{}}"
-    json.dump(bl_result("rustfmt", [in_range], (), [(rm_rs, None)]), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+
+    def bl_id(path, *run):
+        return rustfmt_identity({"path": path, "run": list(run)})
+
+    def cl_id(code, msg, *lines):
+        return clippy_identity({"path": rm_rs, "code": code, "message": msg, "spans": [(rm_rs, 1, len(lines), 1)]}, lambda p: list(lines))
+
+    at_place, in_old_range = f"{rm_rs}:200: fn y(){{}}", f"{rm_rs}:150: fn z(){{}}"
+    y_id = bl_id(rm_rs, "-fn y(){}", "+fn y() {}")
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{y_id}\t{why_bl}\n")
+    json.dump(bl_result("rustfmt", [at_place], (), [(rm_rs, None)], at_base={at_place: y_id}), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
     rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
-    check("summary: a builtins-lint place inside a listed range reads KNOWN",
-          (f"| {bl_title} | **KNOWN** | 0 / 2 / 0 / 0 |" in out, f"FAILED `{in_range}`: KNOWN ({why_bl})" in out, rc), (True, True, 0))
-    json.dump(bl_result("rustfmt", [in_range, past_range], (), [(rm_rs, None)] * 2), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    check("summary: a builtins-lint finding whose identity the base has, listed by that identity, reads KNOWN",
+          (f"| {bl_title} | **KNOWN** | 0 / 2 / 0 / 0 |" in out, f"FAILED `{at_place}`: KNOWN ({why_bl})" in out, rc), (True, True, 0))
+    # Control C (a reader's, CFO-7r3): an identity the base lacks reads NEW, whatever the list says.
+    json.dump(bl_result("rustfmt", [at_place], (), [(rm_rs, None)]), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
     rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
-    check("summary: a builtins-lint place a line past a listed range is NEW",
-          (f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, f"FAILED `{past_range}`: **NEW**" in out,
-           f"FAILED `{in_range}`: KNOWN ({why_bl})" in out, rc), (True, True, True, 1))
+    check("summary: a listed builtins-lint identity the base lacks reads NEW",
+          (f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, f"FAILED `{at_place}`: **NEW**" in out, rc), (True, True, 1))
+    open(known_bl, "a").write(f"builtins-lint\trunner\trustfmt\t{rm_rs}:100-200\t{why_bl}\n")
+    json.dump(bl_result("rustfmt", [at_place, in_old_range], (), [(rm_rs, None)] * 2, at_base={at_place: y_id}),
+              open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a new builtins-lint finding inside a range of lines the list names reads NEW, the range listed for removal",
+          (f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, f"FAILED `{in_old_range}`: **NEW**" in out,
+           f"FAILED `{at_place}`: KNOWN ({why_bl})" in out,
+           f"- `rustfmt` (runner) `{rm_rs}:100-200`: no fork finding of its unit whose identity the upstream base has has this "
+           f"identity (listed for: {why_bl})" in out, rc), (True, True, True, True, 1))
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{y_id}\t{why_bl}\n")
+    # The fork added 12 lines above the base's line 200, so the base's run there is the tree's 212.
+    moved = f"{rm_rs}:212: fn y(){{}}"
+    shift12 = {rm_rs: [(10, 0, 11, 12)]}
+    at200, at212 = ((rm_rs, 200, 200),), ((rm_rs, 212, 212),)
+    check("builtins-lint identity: a run that unchanged lines moved on is the base's",
+          identity_at_base([(moved, y_id, at212)], [], [(y_id, at200)], shift12, no_blocks), {moved: y_id})
+    json.dump(bl_result("rustfmt", [moved], (), [(rm_rs, None)], at_base=identity_at_base([(moved, y_id, at212)], [], [(y_id, at200)], shift12, no_blocks)),
+              open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a builtins-lint finding on a run that unchanged lines moved, a place of the base, reads KNOWN by its entry",
+          (f"FAILED `{moved}`: KNOWN ({why_bl})" in out, rc), (True, 0))
+    # Where a finding is decides which base finding it can be. A base place on lines the fork kept that
+    # the tree no longer reports there gives nothing to the same run elsewhere (a reader's, CFO-7r4:
+    # the base's run vanished, and the same run elsewhere took its place): at a line that maps to
+    # another line of the base, on a line the fork added directly before it (case B, a reader's,
+    # CFO-7r3: an insertion fixed it), or with its line replaced.
+    check("builtins-lint identity: a base place the tree no longer reports gives nothing to the same run elsewhere",
+          (identity_at_base([(at_place, y_id, at200)], [], [(y_id, at200)], shift12, no_blocks),
+           identity_at_base([(moved, y_id, at212)], [], [(y_id, at200)], {rm_rs: [(10, 0, 11, 12), (199, 0, 212, 1)]}, no_blocks),
+           identity_at_base([(moved, y_id, at212)], [], [(y_id, at200)], {rm_rs: [(10, 0, 11, 12), (200, 1, 212, 1)]}, no_blocks)),
+          ({}, {}, {}))
+    # Case A (a reader's, CFO-7r3): each base place is one fork place's at most, and none the tree's
+    # upstream's own report. Here the base adds lines in the gap after its line 200, and the fork
+    # added 2 lines in that gap: a run before them and one after them both map to it.
+    gap12 = {rm_rs: [(10, 0, 11, 12), (200, 0, 213, 2)]}
+    before, after = ((rm_rs, 213, 212),), ((rm_rs, 215, 214),)
+    check("builtins-lint identity: case A: a base place is one fork place's at most, and not one the tree's upstream's own take",
+          (identity_at_base([("b", y_id, before), ("a", y_id, after)], [], [(y_id, ((rm_rs, 201, 200),))], gap12, no_blocks),
+           identity_at_base([("b", y_id, before)], [(y_id, after)], [(y_id, ((rm_rs, 201, 200),))], gap12, no_blocks)),
+          ({"b": y_id}, {}))
+    # An insertion directly before or after a base place, or further off, leaves it where it was: the
+    # tree's run at the line the base's 200 maps to (212, or 213 when the line goes in before it) is
+    # the base's.
+    check("builtins-lint identity: an insertion next to a base place leaves it where it was, the tree's run there the base's",
+          tuple(identity_at_base([(moved, y_id, ((rm_rs, 212 + (a < 200), 212 + (a < 200)),))], [], [(y_id, at200)],
+                                 {rm_rs: [(10, 0, 11, 12), (a, 0, a + 13, 1)]}, no_blocks) for a in (199, 200, 198)),
+          ({moved: y_id},) * 3)
+    check("builtins-lint identity: each line's text is compared whole (inner spaces, leading whitespace), a clippy lint and message too",
+          (identity_at_base([("s", bl_id(grep_rs, "-\tuse  parking_lot::Mutex;", "+\t\tuse parking_lot::Mutex;"), at200)], [],
+                            [(bl_id(grep_rs, "-\tuse parking_lot::Mutex;", "+\t\tuse parking_lot::Mutex;"), at200)], {rm_rs: []}, no_blocks),
+           identity_at_base([("w", bl_id(rm_rs, "-\tfn y(){}", "+\tfn y() {}"), at200)], [], [(bl_id(rm_rs, "-\t\tfn y(){}", "+\tfn y() {}"), at200)],
+                            {rm_rs: []}, no_blocks),
+           identity_at_base([("c", cl_id("clippy::x", "m", "a"), at200)], [], [(cl_id("clippy::y", "m", "a"), at200), (cl_id("clippy::x", "n", "a"), at200)],
+                            {rm_rs: []}, no_blocks),
+           identity_at_base([("c", cl_id("clippy::x", "m", "a"), at200)], [], [(cl_id("clippy::x", "m", "a"), at200)], {rm_rs: []}, no_blocks)),
+          ({}, {}, {}, {"c": cl_id("clippy::x", "m", "a")}))
     json.dump(dict(result("builtins-lint", "rustfmt", "runner", "PASS", "0", 1, 1), upstream_places=[], unsorted_places=[], upstream_base=""),
               open(os.path.join(res2, bl_files["rustfmt"]), "w"))
     rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
-    check("summary: a builtins-lint range that holds no fork place is listed for removal",
-          (f"- `rustfmt` (runner) `{rm_rs}:100-200`: holds no fork place of its unit (listed for: {why_bl})" in out, rc), (True, 1))
-    open(known_bl, "w").write(f"builtins-lint\trunner\tclippy\t{rm_rs}:100-200\t{why_bl}\n")
-    clippy_in = f"{rm_rs}:150:5: clippy::x: y"
-    json.dump(bl_result("clippy", [clippy_in], (), [(rm_rs, "clippy::x")]), open(os.path.join(res2, bl_files["clippy"]), "w"))
-    json.dump(bl_result("rustfmt", [in_range], (), [(rm_rs, None)]), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    check("summary: a builtins-lint identity no fork finding has is listed for removal",
+          (f"- `rustfmt` (runner) `{y_id}`: no fork finding of its unit whose identity the upstream base has has "
+           f"this identity (listed for: {why_bl})" in out, rc), (True, 1))
+    open(known_bl, "w").write(f"builtins-lint\trunner\tclippy\t{y_id}\t{why_bl}\n")
+    clippy_in = f"{rm_rs}:150:5: clippy::x: y (fn y(){{}})"
+    json.dump(bl_result("clippy", [clippy_in], (), [(rm_rs, "clippy::x")], at_base={clippy_in: cl_id("clippy::x", "y", "fn y(){}")}),
+              open(os.path.join(res2, bl_files["clippy"]), "w"))
+    json.dump(bl_result("rustfmt", [at_place], (), [(rm_rs, None)], at_base={at_place: y_id}), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
     rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
-    check("summary: a builtins-lint range holds places of its own unit only",
-          (f"`rustfmt` (runner): FAILED `{in_range}`: **NEW**" in out, f"`clippy` (runner): FAILED `{clippy_in}`: KNOWN ({why_bl})" in out,
-           f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, rc), (True, True, True, 1))
+    check("summary: a builtins-lint entry covers its own unit only",
+          (f"`rustfmt` (runner): FAILED `{at_place}`: **NEW**" in out, f"`clippy` (runner): FAILED `{clippy_in}`: **NEW**" in out,
+           f"| {bl_title} | **FAIL** | 0 / 0 / 2 / 0 |" in out, rc), (True, True, True, 1))
+    # The 117→118 replay: the fork's places each listed by an identity the base has read KNOWN; one
+    # more place, the base's `use parking_lot::Mutex;` run with two spaces in its line, which the base
+    # does not have, reads NEW and the summary fails.
+    listed = {f"{grep_rs}:{n}: fn g{n}(){{}}": bl_id(grep_rs, f"-fn g{n}(){{}}", f"+fn g{n}() {{}}") for n in (10, 20, 30)}
+    open(known_bl, "w").write("".join(f"builtins-lint\trunner\trustfmt\t{i}\t{why_bl}\n" for i in listed.values()))
+    json.dump(bl_result("clippy", [], ["k1"], (), [("crates/pi-builtins/src/cp.rs", "clippy::x")]), open(os.path.join(res2, bl_files["clippy"]), "w"))
+    json.dump(bl_result("rustfmt", list(listed), (), [(grep_rs, None)] * 3, at_base=listed), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc117, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    sol = f"{grep_rs}:2089: use  parking_lot::Mutex;"
+    json.dump(bl_result("rustfmt", list(listed) + [sol], (), [(grep_rs, None)] * 4,
+                        at_base=identity_at_base([(p, i, ((grep_rs, n, n),)) for (p, i), n in zip(listed.items(), (10, 20, 30))]
+                                                 + [(sol, bl_id(grep_rs, "-use  parking_lot::Mutex;", "+use parking_lot::Mutex;"), ((grep_rs, 2089, 2089),))],
+                                                 [], [(i, ((grep_rs, n, n),)) for i, n in zip(listed.values(), (10, 20, 30))]
+                                                 + [(bl_id(grep_rs, "-use parking_lot::Mutex;", "+use parking_lot::{Mutex};"), ((grep_rs, 2089, 2089),))],
+                                                 {grep_rs: []}, no_blocks)),
+              open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: the 117→118 replay: one more place, its identity not at the base, reads NEW and the summary exits 1",
+          (rc117, f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, f"FAILED `{sol}`: **NEW**" in out,
+           all(f"FAILED `{p}`: KNOWN ({why_bl})" in out for p in listed), rc), (0, True, True, True, 1))
+    # A reader's insertion probe (CFO-7r4): the base's run at its line 4 removes the second of two
+    # blank lines in `fn old`, and the fork adds a second blank line in `fn other`, after the base's
+    # line 10. A comment between the two blank lines of `fn old` (a pure insertion, -3,0) fixes the
+    # base's run and rewrites neither line: that run is gone, so it gives the new run nothing, which
+    # reads NEW and fails the summary, as in its two controls, where the base's run is still reported
+    # or its line is replaced.
+    def blank_run(at):
+        return f"Diff in {ftree}/sdk/w/src/a.rs:{at}:\n \tstep();\n \n-\n \tstep();\n"
+
+    def probe(runs, hunks, base_runs):
+        """frb of the tree's RUNS in sdk/w/src/a.rs, with the fork's HUNKS of it and the base's BASE_RUNS,
+        and the summary of that unit beside a clippy unit that is upstream's own: (result, exit, text)."""
+        r = frb(roots + runs, diff(("sdk/w/src/a.rs", hunks)), roots + checked("sdk/w/src/a.rs") + base_runs)
+        json.dump(bl_result("rustfmt", r["failures"], r["upstream_places"], [("sdk/w/src/a.rs", None)] * len(r["failures"]),
+                            [("sdk/w/src/a.rs", None)] * len(r["upstream_places"]), at_base=r["at_base"]),
+                  open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+        return (r, *summary2(rows_env="builtins-lint", known_path=known_bl))
+
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{rustfmt_identity({'path': 'sdk/w/src/a.rs', 'run': ['-']})}\t{why_bl}\n")
+    json.dump(bl_result("clippy", [], ["k1"], (), [("crates/pi-builtins/src/cp.rs", "clippy::x")]), open(os.path.join(res2, bl_files["clippy"]), "w"))
+    for label, runs, hunks, line in (("the base's run fixed by an insertion", blank_run(10), ["@@ -3,0 +4 @@", "@@ -10,0 +12 @@"], 12),
+                                     ("control: the base's run still reported", blank_run(2) + blank_run(9), ["@@ -10,0 +11 @@"], 11),
+                                     ("control: the base's run's line replaced", blank_run(9), ["@@ -4 +4 @@", "@@ -10,0 +11 @@"], 11)):
+        r, rc, out = probe(runs, hunks, blank_run(2))
+        name = f"sdk/w/src/a.rs:{line}: removes a blank line"
+        check(f"builtins-lint: a reader's insertion probe, {label}: the new run in `fn other` reads NEW, the summary exits 1",
+              (r["failures"], r["at_base"], f"FAILED `{name}`: **NEW**" in out, rc), ([name], {}, True, 1))
+    # Probe Q (a reader's, CFO-7r4: jq.rs at the E9 cut): the base removes a blank line at its line 4
+    # and at its 20. The fork added a module of its own after the base's line 4 (-4,0), so the tree no
+    # longer reports the run there, and wrote a doubled blank line in that module. The base has the
+    # run twice and the tree reports it once, as upstream's own, but the run on the fork's line is no
+    # place of the base's: NEW. Its control Q2, two such runs in the module: the second reads NEW.
+    q_base, q_hunks = blank_run(2) + blank_run(18), ["@@ -4,0 +5,10 @@"]
+    q_name = "sdk/w/src/a.rs:8: removes a blank line"
+    r, rc, out = probe(blank_run(6) + blank_run(28), q_hunks, q_base)
+    check("builtins-lint: probe Q, a run in the fork's module after the base's run it hides: NEW, the summary exits 1",
+          (r["failures"], r["upstream_places"], r["at_base"], f"FAILED `{q_name}`: **NEW**" in out, rc),
+          ([q_name], ["sdk/w/src/a.rs:30: removes a blank line"], {}, True, 1))
+    r, rc, out = probe(blank_run(6) + blank_run(10) + blank_run(28), q_hunks, q_base)
+    check("builtins-lint: probe Q's control Q2, two runs in the fork's module: the second reads NEW, the summary exits 1",
+          ("FAILED `sdk/w/src/a.rs:12: removes a blank line`: **NEW**" in out, rc), (True, 1))
+    # Probe P (a reader's, CFO-7r4: rsync/log.rs): the fork put `#[rustfmt::skip]` two lines above
+    # the base's run at its line 5 (-2,0), so the tree no longer reports that run, and wrote a copy of
+    # the item on lines it added: the copy's run reads NEW. Its controls, NEW too: the copy alone, the
+    # base's run still reported (C1), and the base's run formatted in place (C2).
+    def wrap_at(n):
+        return wrap.replace("a.rs:476:", f"a.rs:{n - 1}:")
+
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{wrap_id}\t{why_bl}\n")
+    for label, runs, hunks, line in (("probe P, the base's run hidden by an inserted skip attribute", wrap_at(13),
+                                      ["@@ -2,0 +3 @@", "@@ -10,0 +12,3 @@"], 13),
+                                     ("probe P's control C1, the base's run still reported", wrap_at(5) + wrap_at(12), ["@@ -10,0 +11,3 @@"], 12),
+                                     ("probe P's control C2, the base's run formatted in place", wrap_at(13),
+                                      ["@@ -5 +5,2 @@", "@@ -10,0 +12,3 @@"], 13)):
+        r, rc, out = probe(runs, hunks, wrap_at(5))
+        # Written out: `wrapped`, bound far above, may be bound again by code in between.
+        name = f"sdk/w/src/a.rs:{line}: // A comment past eighty columns, which 'rustfmt' wraps."
+        check(f"builtins-lint: {label}: the copy on the fork's lines reads NEW, the summary exits 1",
+              (r["failures"], r["at_base"], f"FAILED `{name}`: **NEW**" in out, rc), ([name], {}, True, 1))
+    # Probe M (a reader's, CFO-7r5: stdio.rs): the base's run at its line 5 is in a hunk that only
+    # removes lines, and the fork wrote a copy of it on lines it added (its 37): the copy is the
+    # fork's, NEW, though the list names the run. Its control M2, two copies: the second reads NEW.
+    copy_at = "sdk/w/src/a.rs:{}: // A comment past eighty columns, which 'rustfmt' wraps."
+    r, rc, out = probe(wrap_at(37), ["@@ -3,5 +2,0 @@", "@@ -40,0 +36,3 @@"], wrap_at(5))
+    check("builtins-lint: probe M, a copy of a base run on lines the fork only removed, on lines it added: NEW, the summary exits 1",
+          (r["failures"], r["at_base"], f"FAILED `{copy_at.format(37)}`: **NEW**" in out, rc), ([copy_at.format(37)], {}, True, 1))
+    r, rc, out = probe(wrap_at(37) + wrap_at(41), ["@@ -3,5 +2,0 @@", "@@ -40,0 +36,7 @@"], wrap_at(5))
+    check("builtins-lint: probe M's control M2, two copies: the second reads NEW, the summary exits 1",
+          (f"FAILED `{copy_at.format(41)}`: **NEW**" in out, rc), (True, 1))
+    # A run that only adds lines, among lines the fork added, maps to the base's gap after them, and is
+    # the base's run there only in that run's own blocks (identity_at_base). The base's probe.rs lacks a
+    # blank line between its two imports at top level, and the list names that run (`+`, one blank
+    # line added). A reader's probes (CFO-7r5, rustfmt's own runs): the fork's module between the two
+    # imports, whose own imports lack the blank line, reads NEW (valid-gap-insert); so does that
+    # module after them, the top-level blank line added (valid-gap-control); the module formatted
+    # reads PASS (valid-gap-clean-control). Another reader's (CFO-7r5): a function the fork opened
+    # there is a block of the fork's too. Controls: lines the fork added at top level, or in the
+    # base's function, after the gap leave the run the base's.
+    probe_rs, fixture = "sdk/w/src/probe.rs", "\nmod fixture {\n\tpub struct Things;\n}\n"
+    top = "pub use std::fmt;\npub use crate::fixture::Things;\n" + fixture
+    in_fn = "fn f() {\n\tuse std::fmt;\n\tuse crate::fixture::Things;\n}\n" + fixture
+    probe_id = rustfmt_identity({"path": probe_rs, "run": ["+"]})
+
+    def gap_run(at, before, after):
+        return f"Diff in {ftree}/{probe_rs}:{at - 1}:\n {before}\n+\n {after}\n"
+
+    def block_probe(base_text, base_run, tree_text, hunks, runs):
+        """The builtins-lint rustfmt unit of probe.rs (TREE_TEXT, its RUNS, the fork's HUNKS of it) beside
+        the base's (BASE_TEXT, BASE_RUN), and the summary of that unit beside a clippy unit that is
+        upstream's own: (result, exit, text)."""
+        open(os.path.join(fbase, probe_rs), "w").write(base_text)
+        open(os.path.join(ftree, probe_rs), "w").write(tree_text)
+        got = parse_rustfmt("sdk/w/Cargo.toml", write("fmt.log", roots + runs), "1" if runs else "0", 2, ftree,
+                            write("fmt-base.log", (roots + checked(probe_rs) + base_run).replace(ftree, fbase)), "1", fbase, bsha,
+                            write("fork.diff", f"### {probe_rs}\n" + "".join(f"{h}\n" for h in hunks)), row="builtins-lint")
+        unit = dict(result("builtins-lint", "rustfmt", "runner", "PASS", "0", 1, 1), upstream_places=[], unsorted_places=[], upstream_base="")
+        if got["status"] != "PASS":
+            unit = bl_result("rustfmt", got["failures"], got["upstream_places"], [(probe_rs, None)] * len(got["failures"]),
+                             [(probe_rs, None)] * len(got["upstream_places"]), at_base=got.get("at_base"))
+        json.dump(unit, open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+        return (got, *summary2(rows_env="builtins-lint", known_path=known_bl))
+
+    top_run = gap_run(2, "pub use std::fmt;", "pub use crate::fixture::Things;")
+    module = "pub mod added {\n\tpub use std::io;\n\tpub use crate::fixture::Things;\n}\n"
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{probe_id}\t{why_bl}\n")
+    for label, tree_text, hunks, line, inner in (
+            ("valid-gap-insert, a run in the fork's module between the base's two imports", "pub use std::fmt;\n\n" + module
+             + "\npub use crate::fixture::Things;\n" + fixture, ["@@ -1,0 +2,6 @@"], 5, "\tpub use"),
+            ("valid-gap-control, a run in the fork's module after them, the top-level blank line added",
+             "pub use std::fmt;\n\npub use crate::fixture::Things;\n\n" + module + fixture, ["@@ -1,0 +2 @@", "@@ -2,0 +4,5 @@"], 7, "\tpub use"),
+            ("a run in a function the fork opened between the base's two imports", "pub use std::fmt;\n\nfn added() {\n"
+             "\tuse std::io;\n\tuse crate::fixture::Things;\n}\n\npub use crate::fixture::Things;\n" + fixture, ["@@ -1,0 +2,6 @@"], 5, "\tuse")):
+        r, rc, out = block_probe(top, top_run, tree_text, hunks, gap_run(line, f"{inner} std::io;", f"{inner} crate::fixture::Things;"))
+        name = f"{probe_rs}:{line}: adds a blank line"
+        check(f"builtins-lint: {label}: NEW, the summary exits 1", (r["failures"], r["at_base"], f"FAILED `{name}`: **NEW**" in out, rc),
+              ([name], {}, True, 1))
+    for label, base_text, base_run, tree_text, hunks, runs, line in (
+            ("lines the fork added at top level after the gap", top, top_run, "pub use std::fmt;\npub use std::io;\npub use crate::fixture::Other;\n"
+             "pub use crate::fixture::Things;\n\nmod fixture {\n\tpub struct Other;\n\tpub struct Things;\n}\n", ["@@ -1,0 +2,2 @@", "@@ -4,0 +7 @@"],
+             gap_run(3, "pub use std::io;", "pub use crate::fixture::Other;"), 3),
+            ("lines the fork added in the base's function after the gap", in_fn, gap_run(3, "\tuse std::fmt;", "\tuse crate::fixture::Things;"),
+             "fn f() {\n\tuse std::fmt;\n\tuse std::io;\n\tuse crate::fixture::Other;\n\tuse crate::fixture::Things;\n}\n\nmod fixture {\n"
+             "\tpub struct Other;\n\tpub struct Things;\n}\n", ["@@ -2,0 +3,2 @@", "@@ -6,0 +9 @@"],
+             gap_run(4, "\tuse std::io;", "\tuse crate::fixture::Other;"), 4)):
+        r, rc, out = block_probe(base_text, base_run, tree_text, hunks, runs)
+        name = f"{probe_rs}:{line}: adds a blank line"
+        check(f"builtins-lint: the block rule's control, {label}: the run is the base's, KNOWN, the summary exits 0",
+              (r["failures"], r["at_base"], f"FAILED `{name}`: KNOWN ({why_bl})" in out, rc), ([name], {name: probe_id}, True, 0))
+    open(known_bl, "w").write("")
+    r, rc, out = block_probe(top, top_run, "pub use std::fmt;\n\npub mod added {\n\tpub use std::io;\n\n\tpub use crate::fixture::Things;\n}\n\n"
+                             "pub use crate::fixture::Things;\n" + fixture, ["@@ -1,0 +2,7 @@"], "")
+    check("builtins-lint: valid-gap-clean-control, the fork's module formatted: PASS, the summary exits 0", (r["status"], rc), ("PASS", 0))
+    # The block reader's scanner (CFO-7r6 readers): a raw string with any number of `#`s (rustc takes
+    # up to 255; a reader's probe has 66) and the C form `cr"C:\"` (another reader's) are read whole,
+    # so the braces after them count. Controls: 65 `#`s and `r"C:\"`. A text it cannot read (a string,
+    # raw string or block comment left open, a stray `}`, a block left open) gives None, and no
+    # finding in that file is shown to be in the base's block: the readers fail closed.
+    def raw_probe(hashes):
+        return f'pub const PROBE_TEXT: &str = r{"#" * hashes}"embedded quote: "  not a brace: {{"{"#" * hashes};\n'
+
+    raws = (("66 `#`s", raw_probe(66)), ("255 `#`s", raw_probe(255)), ('cr"C:\\" (the C form)', 'pub const PROBE: &core::ffi::CStr = cr"C:\\";\n'),
+            ("control, 65 `#`s", raw_probe(65)), ('control, r"C:\\"', 'pub const PROBE: &str = r"C:\\";\n'))
+    for label, prefix in raws:
+        check(f"rust_blocks: a raw string of {label}, then a function", rust_blocks(prefix + "\nfn f() {\n\tg();\n}\n"),
+              [(), (), (), (3,), (3,), (), ()])
+    check('rust_literals: raw strings of 66 and 255 `#`s and cr"C:\\", each whole', [lit for _, lit in rust_literals(raws[0][1] + raws[1][1] + raws[2][1])],
+          ['embedded quote: "  not a brace: {'] * 2 + ["C:\\"])
+    check('rust_literals: control, 64 `#`s and r"C:\\"', [lit for _, lit in rust_literals(raw_probe(64) + raws[4][1])],
+          ['embedded quote: "  not a brace: {', "C:\\"])
+    check("rust_blocks: fails closed on a string, raw string or block comment left open, a stray `}`, a block left open",
+          [rust_blocks(t) for t in ('fn f() {\n\tlet s = "open;\n}\n', 'fn f() {\n\tlet s = r#"open";\n}\n', "fn f() {\n\t/* shut */ /* open\n}\n",
+                                    "fn f() {\n}\n}\n", "fn f() {\n\tg();\n")], [None] * 5)
+    check("rust_blocks: control, each text closed",
+          [rust_blocks(t) for t in ('fn f() {\n\tlet s = "open";\n}\n', 'fn f() {\n\tlet s = r#"open"#;\n}\n', "fn f() {\n\t/* shut */ /* shut */\n}\n",
+                                    "fn f() {\n}\n", "fn f() {\n\tg();\n}\n")],
+          [[(), (1,), (1,), (), ()]] * 3 + [[(), (1,), (), ()], [(), (1,), (1,), (), ()]])
+    check("lint_blocks: a file that cannot be read has no blocks", lint_blocks(d, d)("tree", "absent.rs"), None)
+    # The at-base path: valid-gap-insert below each raw string is NEW (with the base's blocks misread,
+    # the fork's module is no block, and the run would be the base's); and so is the control of lines
+    # the fork added at top level in a file whose blocks cannot be read.
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{probe_id}\t{why_bl}\n")
+    for label, prefix in raws:
+        r, rc, out = block_probe(prefix + "\n" + top, gap_run(4, "pub use std::fmt;", "pub use crate::fixture::Things;"),
+                                 prefix + "\npub use std::fmt;\n\n" + module + "\npub use crate::fixture::Things;\n" + fixture, ["@@ -3,0 +4,6 @@"],
+                                 gap_run(7, "\tpub use std::io;", "\tpub use crate::fixture::Things;"))
+        name = f"{probe_rs}:7: adds a blank line"
+        check(f"builtins-lint: valid-gap-insert below a raw string of {label}: NEW, the summary exits 1",
+              (r["failures"], r.get("at_base"), f"FAILED `{name}`: **NEW**" in out, rc), ([name], {}, True, 1))
+    r, rc, out = block_probe(top, top_run, "pub use std::fmt;\npub use std::io;\npub use crate::fixture::Other;\npub use crate::fixture::Things;\n\n"
+                             "mod fixture {\n\tpub struct Other;\n\tpub struct Things;\n}\nfn broken() {\n", ["@@ -1,0 +2,2 @@", "@@ -4,0 +7 @@", "@@ -6,0 +11 @@"],
+                             gap_run(3, "pub use std::io;", "pub use crate::fixture::Other;"))
+    name = f"{probe_rs}:3: adds a blank line"
+    check("builtins-lint: lines the fork added at top level after the gap, in a file whose blocks cannot be read (a block left open): NEW, "
+          "the summary exits 1", (r["failures"], r.get("at_base"), f"FAILED `{name}`: **NEW**" in out, rc), ([name], {}, True, 1))
+
+    # The upstream path reads the blocks too (CFO-7r6 readers). A reader's ambiguous move: the fork moved
+    # twelve comment lines rustfmt wraps from `fn first` into `fn second`, and git's diff keeps them,
+    # pairing them with the base's lines in `fn first` (its hunks add `fn second`'s `{` line above
+    # them): the run is the fork's, NEW though the list names it. Its anchors-control, thirty lines
+    # between the two places, makes git's diff move the lines: the fork's at either head. The
+    # other reader's X5-tie: the base's run in `fn f`, which the fork fixed there, on the same
+    # lines in a function `g` the fork added below it (git pairs g's body with f's): NEW. Controls:
+    # f's signature rewritten in place, and a line the fork added in f before the run, keep the run in
+    # its block: upstream's own. A file whose blocks cannot be read leaves the run unsorted.
+    def fmt_run(at, before, minus, plus, after):
+        """A run in probe.rs as `rustfmt --check` prints it: its block's first line AT, the unchanged
+        lines BEFORE and AFTER, the lines it removes (MINUS) and writes (PLUS)."""
+        return (f"Diff in {ftree}/{probe_rs}:{at}:\n" + "".join(f" {x}\n" for x in before) + "".join(f"-{x}\n" for x in minus)
+                + "".join(f"+{x}\n" for x in plus) + "".join(f" {x}\n" for x in after))
+
+    def fmt_id(minus, plus):
+        return rustfmt_identity({"path": probe_rs, "run": [f"-{x}" for x in minus] + [f"+{x}" for x in plus]})
+
+    consts = "".join(f"const C{k:03}: u32 = {k};\n" for k in range(320))
+    items = [f"\t// Item {k:02}. This comment is intentionally longer than the configured width so rustfmt wraps it at its source location."
+             for k in range(12)]
+    wrapped = ["\t// " + w for w in textwrap.wrap(" ".join(x[4:] for x in items), 75)]
+    body, anchors = "".join(x + "\n" for x in items), [f"\tlet _anchor_{k} = {k};" for k in range(30)]
+    first, second, anchored = "\nfn first() -> u32 {\n", "\t1\n}\n\nfn second() -> u32 {\n", "".join(x + "\n" for x in anchors)
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{fmt_id(items, wrapped)}\t{why_bl}\n")
+    for label, base_text, tree_text, hunks, base_after, at, line in (
+            ("a reader's ambiguous move", consts + first + body + second + "\t2\n}\n", consts + first + second + body + "\t2\n}\n",
+             ["@@ -322,0 +323,4 @@", "@@ -335,4 +338,0 @@"], ["\t1", "}", ""], 324, 327),
+            ("its anchors-control, git's diff moving the lines", consts + first + body + anchored + second + "\t2\n}\n",
+             consts + first + anchored + second + body + "\t2\n}\n", ["@@ -323,12 +322,0 @@", "@@ -368,0 +357,12 @@"], anchors[:3], 354, 357)):
+        r, rc, out = block_probe(base_text, fmt_run(320, ["const C319: u32 = 319;", "", "fn first() -> u32 {"], items, wrapped, base_after),
+                                 tree_text, hunks, fmt_run(at, ["}", "", "fn second() -> u32 {"], items, wrapped, ["\t2", "}", ""]))
+        name = f"{probe_rs}:{line}: {items[0].strip()}"
+        check(f"builtins-lint: {label}: the fork's, NEW though the list names it, the summary exits 1",
+              (r["status"], r["failures"], r["upstream_places"], r.get("at_base"), f"FAILED `{name}`: **NEW**" in out, rc), ("FAIL", [name], [], {}, True, 1))
+    bad, good, x5_after, signed = ["\tlet  bad = 2;"], ["\tlet bad = 2;"], ["\tlet c = 3;", "}", ""], x5.replace("f()", "f(x: u8)").replace("a = 1", "a = x")
+    for label, tree_text, hunks, at, before, line, want in (
+            ("the X5-tie, in a function the fork added below the base's: the fork's, NEW though the list names it, the summary exits 1",
+             x5.replace("  ", " ") + "\n" + x5.replace("fn f", "fn g"), ["@@ -1,0 +2,6 @@"], 6, ["", "pub fn g() {", "\tlet a = 1;"], 9, "NEW"),
+            ("control: the function's signature rewritten in place: upstream's own, KNOWN, the summary exits 0", signed, ["@@ -1,2 +1,2 @@"], 1,
+             ["pub fn f(x: u8) {", "\tlet a = x;"], 3, "KNOWN"),
+            ("control: a line the fork added in the function before the run: upstream's own, KNOWN, the summary exits 0",
+             x5.replace("1;\n", "1;\n\tlet z = 0;\n"), ["@@ -2,0 +3 @@"], 1, ["pub fn f() {", "\tlet a = 1;", "\tlet z = 0;"], 4, "KNOWN"),
+            ("its signature rewritten in place in a file whose blocks cannot be read (a block left open): unsorted", signed + "fn broken() {\n",
+             ["@@ -1,2 +1,2 @@", "@@ -5,0 +6 @@"], 1, ["pub fn f(x: u8) {", "\tlet a = x;"], 3, "UNKNOWN")):
+        # The list names the run for the NEW row; for the others an entry no failure has would be stale.
+        open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{fmt_id(bad, good)}\t{why_bl}\n" if want == "NEW" else "")
+        r, rc, out = block_probe(x5, fmt_run(1, ["pub fn f() {", "\tlet a = 1;"], bad, good, x5_after), tree_text, hunks,
+                                 fmt_run(at, before, bad, good, x5_after))
+        name = f"{probe_rs}:{line}: let  bad = 2;"
+        got = (r["status"], r["failures"], r["upstream_places"], r["unsorted_places"])
+        if want == "UNKNOWN":
+            check(f"builtins-lint: the base's run on the upstream path, {label}", got,
+                  ("UNKNOWN", [], [], [f"{name} (the blocks of {probe_rs} could not be read (a literal or comment left open, or braces that do not "
+                                       "balance), so the run is not shown to be in the base's block)"]))
+        else:
+            check(f"builtins-lint: the base's run on the upstream path, {label}", (*got, f"FAILED `{name}`: **NEW**" in out, rc),
+                  ("FAIL", [name], [], [], True, 1) if want == "NEW" else ("KNOWN", [], [name], [], False, 0))
+    # The X5-tie one block deeper: in `g`, the run is in an `unsafe` block git's diff pairs with f's
+    # (its `{` line maps to f's), but the function around it is the fork's: NEW. Each block open there
+    # is compared, not only the innermost (a CI trial tree's iconv.rs: the base's `convert` body, its
+    # `unsafe` block, moved into the fork's `run`).
+    deep = "pub fn f() {\n\tlet a = 1;\n\tunsafe {\n\t\tlet  bad = 2;\n\t}\n\tlet c = 3;\n}\n"
+    deep_after, deep_bad, deep_good = ["\t}", "\tlet c = 3;", "}"], ["\t\tlet  bad = 2;"], ["\t\tlet bad = 2;"]
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{fmt_id(deep_bad, deep_good)}\t{why_bl}\n")
+    r, rc, out = block_probe(deep, fmt_run(1, ["pub fn f() {", "\tlet a = 1;", "\tunsafe {"], deep_bad, deep_good, deep_after),
+                             deep.replace("  ", " ") + "\n" + deep.replace("fn f", "fn g"), ["@@ -1,0 +2,8 @@"],
+                             fmt_run(9, ["pub fn g() {", "\tlet a = 1;", "\tunsafe {"], deep_bad, deep_good, deep_after))
+    name = f"{probe_rs}:12: let  bad = 2;"
+    check("builtins-lint: the base's run on the upstream path, the X5-tie in an `unsafe` block git pairs with the base's, in a function the "
+          "fork added: the fork's, NEW though the list names it, the summary exits 1",
+          (r["status"], r["failures"], r["upstream_places"], r.get("at_base"), f"FAILED `{name}`: **NEW**" in out, rc), ("FAIL", [name], [], {}, True, 1))
+    open(known_bl, "w").write("")
+    # The exception in crates/pi-builtins/src/rsync/conformance.rs (the owner's decision, CFO-7r7):
+    # rustfmt's run over upstream's five imports there (`use self::daemon::Daemon;`, `use
+    # self::normalize::normalize;`, `use self::snapshot::Snapshot;` and two `use crate::` lines) is the
+    # fork's once the fork changed the two `use crate::` lines, and only formatting it whole ends it:
+    # the three `use self::` lines merged as rustfmt writes them. rustfmt's own runs (nightly-2026-11-08,
+    # the lifted rustfmt.toml) of the file's imports in little: at f49d769f the run holds all five
+    # lines, the fork's, NEW; with only the fork's two lines formatted and upstream's three as they
+    # were (the planted control), a run over the three is the fork's too, since the base's run there is
+    # another, NEW; formatted whole (the head) no run is left there. The std imports' run, the base's,
+    # is upstream's own in each.
+    selfs, merged = ["use self::daemon::Daemon;", "use self::normalize::normalize;", "use self::snapshot::Snapshot;"], \
+        "use self::{daemon::Daemon, normalize::normalize, snapshot::Snapshot};"
+    crate_env, std_lines = ["use crate::{", "\thost::run_util_env,", "\trsync::{Rsync, generator},", "};"], ["use std::fs;", "use std::path::Path;"]
+    std_run = f"Diff in {ftree}/{probe_rs}:1:\n-use std::fs;\n-use std::path::Path;\n+use std::{{fs, path::Path}};\n \n"
+
+    def imports(*groups):
+        return "".join(x + "\n" for x in std_lines) + "\n" + "".join(x + "\n" for g in groups for x in g) + "\nconst RETRIES: usize = 8;\n"
+
+    base_imports = selfs + ["use crate::host::run_util;", "use crate::rsync::Rsync;"]
+    imports_base_run = (std_run + "".join(f"-{x}\n" for x in base_imports) + f"+{merged}\n+use crate::{{host::run_util, rsync::Rsync}};\n \n"
+                        " const RETRIES: usize = 8;\n \n")
+    std_name, self_name = f"{probe_rs}:1: use std::fs;", f"{probe_rs}:4: use self::daemon::Daemon;"
+    for label, tree_text, hunks, run, want in (
+            ("at f49d769f, the run over the five lines: NEW", imports(selfs, ["use crate::host::run_util_env;", "use crate::rsync::{Rsync, generator};"]),
+             ["@@ -7,2 +7,2 @@"], std_run + "".join(f"-{x}\n" for x in selfs) + "-use crate::host::run_util_env;\n-use crate::rsync::{Rsync, generator};\n"
+             + f"+{merged}\n" + "".join(f"+{x}\n" for x in crate_env) + " \n const RETRIES: usize = 8;\n \n", ([self_name], 1)),
+            ("the planted control, upstream's three lines as they were: NEW", imports(selfs, crate_env), ["@@ -7,2 +7,4 @@"],
+             std_run + "".join(f"-{x}\n" for x in selfs) + f"+{merged}\n use crate::{{\n \thost::run_util_env,\n \trsync::{{Rsync, generator}},\n", ([self_name], 1)),
+            ("the head, the run formatted whole: no place there", imports([merged], crate_env), ["@@ -4,5 +4,5 @@"],
+             std_run + f" {merged}\n use crate::{{\n", ([], 0))):
+        r, rc, out = block_probe(imports(base_imports), imports_base_run, tree_text, hunks, run)
+        check(f"builtins-lint: rsync/conformance.rs's imports in little, {label}",
+              (r["failures"], r["upstream_places"], r.get("at_base"), all(f"FAILED `{n}`: **NEW**" in out for n in want[0]), rc),
+              (want[0], [std_name], {} if want[0] else None, True, want[1]))
+    for root in (ftree, fbase):
+        os.remove(os.path.join(root, probe_rs))
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{wrap_id}\t{why_bl}\n")
     for u, f in bl_files.items():
         json.dump(result("builtins-lint", u, "runner", "PASS", "0", 1, 1), open(os.path.join(res2, f), "w"))
     # The clippy row: a crate that did not lint every unit names each one UNKNOWN beside the finding
@@ -10516,9 +11387,9 @@ def read_rustfmt(log, tree):
 def read_fork_diff(path):
     """rustfmt.sh's record of the fork's changes from the upstream base: for each file with places, a
     `### <path>` line (the path as rustfmt printed it, relative to the tree) and then the hunk headers
-    of `git diff -U0 <base> -- <that file>`. {file: [(base start, base count, tree start, tree
-    count), ...]}, or None when it cannot be read. A file with no hunk is the base's, unchanged; a
-    file it does not name was not read."""
+    of `git diff -U0 --minimal <base> -- <that file>` (upstream-base.sh fork_diff). {file: [(base
+    start, base count, tree start, tree count), ...]}, or None when it cannot be read. A file with no
+    hunk is the base's, unchanged; a file it does not name was not read."""
     lines = read_lines(path)
     if lines is None:
         return None
@@ -10581,13 +11452,18 @@ def newline_violations(root, path, config):
     return set(bad), style
 
 
-def sort_rustfmt_places(places, base_places, checked, fork, tree, base_tree, tree_checked):
+def sort_rustfmt_places(places, base_places, checked, fork, tree, base_tree, tree_checked, blocks):
     """Each place of the tree as upstream's own, the fork's, or unsorted, with the reason for an
     unsorted one: ([upstream's], [the fork's], [(place, why)]). A place in a file the base lacks is
     the fork's. Elsewhere its file must be one the base's run checked (CHECKED) and one the fork's
     diff names (FORK), or it is unsorted. A run is upstream's own when every line it rewrites is a
-    line of the base the fork left as it is, and the base has the same run at the line they map to;
-    a run on a line the fork changed or added is the fork's, and so is one on unchanged lines the
+    line of the base the fork left as it is, the base has the same run at the line they map to, and
+    the run is in that run's blocks (sites_in_base_blocks, BLOCKS as lint_blocks: each block open at
+    the start of its first line and at the end of its last is the base's there, at the same depth,
+    its `{` line left as it is or rewritten in place). So a run git's diff keeps while the fork moved
+    it, its lines paired with the base's run in another function, is the fork's when a block it is in
+    now, at any depth, is one the fork opened. A run whose file's blocks cannot be read is unsorted.
+    A run on a line the fork changed or added is the fork's, and so is one on unchanged lines the
     base does not fail (a fork change elsewhere, as in rustfmt.toml, brought it), unless the base's
     file has items rustfmt skips, which its check did not read: that run is unsorted. Forbidden line
     endings are upstream's own when the base fails them in that file and each line of the tree whose
@@ -10629,7 +11505,15 @@ def sort_rustfmt_places(places, base_places, checked, fork, tree, base_tree, tre
         if None in mapped or mapped != list(range(mapped[0], mapped[0] + len(mapped))):
             mine.append(p["name"])
         elif (path, mapped[0], p["run"]) in at_base:
-            upstream.append(p["name"])
+            inside = sites_in_base_blocks(blocks, fork, ((path, p["line"], p["line"] + p["removed"] - 1),),
+                                          ((path, mapped[0], mapped[0] + p["removed"] - 1),))
+            if inside:
+                upstream.append(p["name"])
+            elif inside is None:
+                unsorted.append((p["name"], f"the blocks of {path} could not be read (a literal or comment left open, or braces that "
+                                            "do not balance), so the run is not shown to be in the base's block"))
+            else:
+                mine.append(p["name"])
         elif RUSTFMT_SKIP.search(open(os.path.join(base_tree, path), "rb").read()):
             unsorted.append((p["name"], f"the upstream base's {path} has items rustfmt skips, which its check did not read"))
         else:
@@ -10708,12 +11592,24 @@ def parse_rustfmt(unit, log, exit_code, secs, tree, base_log="-", base_exit="-",
     if why:
         return r("UNKNOWN", unsorted=[(n, f"{at} could not be read: {why}") for n in names],
                  note=f"{found}, none sorted into upstream's own or the fork's: {at} could not be read ({why})")
-    upstream, mine, unsorted = sort_rustfmt_places(places, bgot[1], bgot[3], fork, tree, base_tree, tree_checked)
+    blocks = lint_blocks(tree, base_tree)
+    upstream, mine, unsorted = sort_rustfmt_places(places, bgot[1], bgot[3], fork, tree, base_tree, tree_checked, blocks)
     told = f"{len(mine)} a fork change's, {len(upstream)} upstream's own (the same run fails at {at} on the lines the fork left as they are)"
     if unsorted:
         told += f", {len(unsorted)} unsorted"
     if mine:
-        return r("FAIL", failures=mine, upstream=upstream, unsorted=unsorted, note=f"{found}: {told}")
+        res = r("FAIL", failures=mine, upstream=upstream, unsorted=unsorted, note=f"{found}: {told}")
+        if row == "builtins-lint":
+            # The fork's places that are a place of the base, still at its place (the tree reports it
+            # where its lines map, in its own blocks: identity_at_base, by rustfmt_identity and each
+            # place's lines): only these can read KNOWN, by an entry of the known-failure list naming that identity.
+            ident = {p["name"]: rustfmt_identity(p) for p in places}
+            site = {p["name"]: ((p["path"], p["line"], p["line"] + p["removed"] - 1),) if "line" in p else () for p in places}
+            base = [(rustfmt_identity(p), ((p["path"], p["line"], p["line"] + p["removed"] - 1),) if "line" in p else ()) for p in bgot[1]]
+            res["at_base"] = identity_at_base([(n, ident[n], site[n]) for n in mine], [(ident[n], site[n]) for n in upstream], base, fork,
+                                              blocks)
+            res["note"] += f"; {len(res['at_base'])} of the fork's a place of the upstream base, still at its place"
+        return res
     if unsorted:
         return r("UNKNOWN", upstream=upstream, unsorted=unsorted, note=f"{found}: {told}")
     return r("KNOWN", upstream=upstream, note=f"{found}, each upstream's own: the same run fails at {at} on the lines the fork left as they are")
@@ -10934,7 +11830,11 @@ def lint_read(log, tree, crate_dir):
         primary = [s for s in m.get("spans") or () if s.get("is_primary")]
         if level != "warning" or not code or not primary:
             continue
-        spans = tuple((rel(s["file_name"]), s["line_start"], s["line_end"], s["column_start"]) for s in primary)
+        # A primary span can end before it starts (clippy::too_long_first_doc_paragraph at lib.rs: line_start
+        # 18, line_end 5, in sami checks run 52438944073, where the unit raised IndexError and read
+        # UNKNOWN): its two ends ordered, it covers every line from the first to the last.
+        spans = tuple((rel(s["file_name"]), min(s["line_start"], s["line_end"]), max(s["line_start"], s["line_end"]), s["column_start"])
+                      for s in primary)
         key = (spans, code, m.get("message", ""))
         if spans[0][0].startswith(crate) and key not in seen:
             seen.add(key)
@@ -10943,20 +11843,23 @@ def lint_read(log, tree, crate_dir):
     return findings, errors, linted, unread
 
 
-def sort_lint_findings(findings, base_findings, base_linted, fork, base_tree):
+def sort_lint_findings(findings, base_findings, base_linted, fork, base_tree, blocks):
     """Each clippy finding of the tree as upstream's own, the fork's, or unsorted with the reason, as
     sort_rustfmt_places sorts rustfmt's places: ([upstream's], [the fork's], [(finding, why)]). A
     finding in a file the base lacks is the fork's. Elsewhere its file must be one the base's run
     linted (BASE_LINTED, from its dep-info) and one the fork's diff names (FORK), or it is unsorted.
     It is upstream's own when every line of each of its primary spans is a line of the base the fork
-    left as it is, and the base has the same finding (lint, message, each span's column) at the lines
-    they map to; one on a line the fork changed or added is the fork's, and so is one on unchanged
-    lines the base lacks (a fork change elsewhere, as in a type or a lint level, brought it). A
+    left as it is, the base has the same finding (lint, message, each span's column) at the lines
+    they map to, and each span is in that finding's blocks (sites_in_base_blocks, BLOCKS as
+    lint_blocks); one on a line the fork changed or added is the fork's, and so is one in a block the
+    fork opened, at any depth, and one on unchanged lines the base lacks (a fork change elsewhere, as
+    in a type or a lint level, brought it). One whose file's blocks cannot be read is unsorted. A
     primary span outside the crate is unsorted: the base's run is not read there."""
     at_base = {(tuple((p, line, col) for p, line, _, col in f["spans"]), f["code"], f["message"]) for f in base_findings}
     upstream, mine, unsorted = [], [], []
     for f in findings:
         mapped, fork_own, why = [], False, None
+        sites, at = [], []
         for path, first, last, col in f["spans"]:
             if not os.path.exists(os.path.join(base_tree, path)):
                 fork_own = True
@@ -10971,12 +11874,21 @@ def sort_lint_findings(findings, base_findings, base_linted, fork, base_tree):
                     fork_own = True
                 else:
                     mapped.append((path, lines[0], col))
+                    sites.append((path, first, last))
+                    at.append((path, lines[0], lines[-1]))
         if fork_own:
             mine.append(f)
         elif why:
             unsorted.append((f, why))
         elif (tuple(mapped), f["code"], f["message"]) in at_base:
-            upstream.append(f)
+            inside = sites_in_base_blocks(blocks, fork, sites, at)
+            if inside:
+                upstream.append(f)
+            elif inside is None:
+                unsorted.append((f, "the blocks of its file could not be read (a literal or comment left open, or braces that do "
+                                    "not balance), so it is not shown to be in the base's block"))
+            else:
+                mine.append(f)
         else:
             mine.append(f)
     return upstream, mine, unsorted
@@ -11013,12 +11925,18 @@ def parse_builtins_clippy(log, exit_code, secs, tree, crate_dir, base_log="-", b
     base did not lint. The result also counts the findings by lint and by file (breakdown)."""
     lines_of = {}
 
-    def name(f):
-        if f["path"] not in lines_of:
-            lines_of[f["path"]] = (read_lines(os.path.join(tree, f["path"])) or [])
-        src = lines_of[f["path"]]
-        text = src[f["line"] - 1].strip() if 0 < f["line"] <= len(src) else ""
+    def src(root, path):
+        if (root, path) not in lines_of:
+            lines_of[root, path] = (read_lines(os.path.join(root, path)) or [])
+        return lines_of[root, path]
+
+    def name(f, root=tree):
+        lines = src(root, f["path"])
+        text = lines[f["line"] - 1].strip() if 0 < f["line"] <= len(lines) else ""
         return (f"{f['path']}:{f['line']}:{f['col']}: {f['code']}: {f['message'][:200]}" + (f" ({text[:120]})" if text else "")).replace("`", "'")
+
+    def ident(f, root=tree):
+        return clippy_identity(f, lambda path: src(root, path))
 
     def r(status, mine=(), upstream=(), unsorted=(), note=""):
         res = result(row, "clippy", "runner", status, exit_code, secs, failed=len(mine), failures=[name(f) for f in mine], note=note)
@@ -11077,11 +11995,21 @@ def parse_builtins_clippy(log, exit_code, secs, tree, crate_dir, base_log="-", b
     if why:
         return r("UNKNOWN", unsorted=[(f, f"{at} could not be read") for f in findings],
                  note=f"{found}, none sorted into upstream's own or the fork's: {at} could not be read ({why})")
-    upstream, mine, unsorted = sort_lint_findings(findings, bgot[0], bgot[2], fork, base_tree)
+    blocks = lint_blocks(tree, base_tree)
+    upstream, mine, unsorted = sort_lint_findings(findings, bgot[0], bgot[2], fork, base_tree, blocks)
     told = f"{len(mine)} a fork change's, {len(upstream)} upstream's own (the same finding at {at} on the lines the fork left as they are)"
     if unsorted:
         told += f", {len(unsorted)} unsorted"
-    return r("FAIL" if mine else "UNKNOWN" if unsorted else "KNOWN", mine, upstream, unsorted, f"{found}: {told}")
+    res = r("FAIL" if mine else "UNKNOWN" if unsorted else "KNOWN", mine, upstream, unsorted, f"{found}: {told}")
+    if mine:
+        # The fork's findings that are a finding of the base, still at its place, as parse_rustfmt's.
+        def sites(f):
+            return tuple((p, first, last) for p, first, last, _ in f["spans"])
+        base = [(ident(f, base_tree), sites(f)) for f in bgot[0]]
+        res["at_base"] = identity_at_base([(name(f), ident(f), sites(f)) for f in mine], [(ident(f), sites(f)) for f in upstream], base, fork,
+                                          blocks)
+        res["note"] += f"; {len(res['at_base'])} of the fork's a finding of the upstream base, still at its place"
+    return res
 
 
 def parse_builtins_rustfmt(log, exit_code, secs, tree, crate_dir, base_log="-", base_exit="-", base_tree="-", base_sha="-",

@@ -1934,122 +1934,126 @@ impl AsyncUtility for Grep {
 		}));
 	}
 
-	let max_count = match resolve_max_count(&cli) {
-		Ok(max_count) => max_count,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	let rules = match build_path_rules(host, &cli, &matches).await {
-		Ok(rules) => rules,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	let matcher = match build_matcher(
-		host,
-		&patterns,
-		&cli,
-		resolve_match_mode(&matches),
-		resolve_ignore_case(&matches),
-	) {
-		Ok(matcher) => matcher,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	// A search that selects no record never writes to the file it reads, so
-	// that file is not its own output and the refusal below must stay off. An
-	// empty pattern file leaves nothing to match, and an inverted empty
-	// pattern matches every record and so selects none. `-x` and `-w`
-	// constrain the empty pattern, so they can still select records.
-	let zero_patterns = patterns.is_empty();
-	let inverted_empty_pattern = cli.invert
-		&& !cli.line_regexp
-		&& !cli.word
-		&& !zero_patterns
-		&& patterns.iter().all(|pattern| pattern.is_empty());
-	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
-	patterns.clear();
-
-	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
-	let suppress_context =
-		cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
-	let (before, after) = if suppress_context {
-		(0, 0)
-	} else {
-		resolve_context(&cli, &matches)
-	};
-	let prefix_filename = resolve_filename_prefix(&matches)
-		.unwrap_or(directory_action == DirectoryAction::Recurse || files.len() > 1);
-	// GNU grep refuses to search the file its own output lands in: the matches
-	// it writes would be read back and matched again, so the file grows
-	// without bound. It exempts the modes that write at most one line per file
-	// (`-q`, `-c`, `-l`, `-L`) and the bounded `-m1`, which stop before their
-	// output can feed back into the search, and the searches that select no
-	// record at all.
-	let refuse_output_file = !cli.quiet
-		&& !cli.count
-		&& !files_with_matches
-		&& !files_without_match
-		&& max_count.is_none_or(|count| count > 1)
-		&& !selects_no_record;
-	let opts = Options {
-		line_number: cli.line_number,
-		byte_offset: cli.byte_offset,
-		count: cli.count,
-		files_with_matches,
-		files_without_match,
-		only_matching: cli.only_matching,
-		before,
-		after,
-		no_messages: cli.no_messages,
-		quiet: cli.quiet,
-		prefix_filename,
-		initial_tab: cli.initial_tab,
-		record: RecordFormat {
-			path_separator: None,
-			null_paths:     cli.null_paths,
-			terminator:     if cli.null_data { b'\0' } else { b'\n' },
-			summary_term:   b'\n',
-		},
-		group_separator: resolve_group_separator(&cli, &matches),
-		line_buffered: cli.line_buffered,
-		binary_files: resolve_binary_files(&cli, &matches),
-		refuse_output_file,
-	};
-	let follow_links = resolve_follow_links(&cli, &matches);
-
-	match matcher {
-		Engine::Rust(matcher) => execute_search(
+		let max_count = match resolve_max_count(&cli) {
+			Ok(max_count) => max_count,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		let rules = match build_path_rules(host, &cli, &matches).await {
+			Ok(rules) => rules,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		let matcher = match build_matcher(
 			host,
+			&patterns,
 			&cli,
-			&matcher,
-			&files,
-			directory_action,
-			follow_links,
-			&rules,
-			&opts,
-			max_count,
-		)
-		.await,
-		Engine::Pcre(matcher) => execute_search(
-			host,
-			&cli,
-			&matcher,
-			&files,
-			directory_action,
-			follow_links,
-			&rules,
-			&opts,
-			max_count,
-		)
-		.await,
+			resolve_match_mode(&matches),
+			resolve_ignore_case(&matches),
+		) {
+			Ok(matcher) => matcher,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		// A search that selects no record never writes to the file it reads, so
+		// that file is not its own output and the refusal below must stay off. An
+		// empty pattern file leaves nothing to match, and an inverted empty
+		// pattern matches every record and so selects none. `-x` and `-w`
+		// constrain the empty pattern, so they can still select records.
+		let zero_patterns = patterns.is_empty();
+		let inverted_empty_pattern = cli.invert
+			&& !cli.line_regexp
+			&& !cli.word
+			&& !zero_patterns
+			&& patterns.iter().all(|pattern| pattern.is_empty());
+		let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
+		patterns.clear();
+
+		let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
+		let suppress_context =
+			cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
+		let (before, after) = if suppress_context {
+			(0, 0)
+		} else {
+			resolve_context(&cli, &matches)
+		};
+		let prefix_filename = resolve_filename_prefix(&matches)
+			.unwrap_or_else(|| directory_action == DirectoryAction::Recurse || files.len() > 1);
+		// GNU grep refuses to search the file its own output lands in: the
+		// matches it writes would be read back and matched again, so the file
+		// grows without bound. It exempts the modes that write at most one line
+		// per file (`-q`, `-c`, `-l`, `-L`) and the bounded `-m1`, which stop
+		// before their output can feed back into the search, and the searches
+		// that select no record at all.
+		let refuse_output_file = !cli.quiet
+			&& !cli.count
+			&& !files_with_matches
+			&& !files_without_match
+			&& max_count.is_none_or(|count| count > 1)
+			&& !selects_no_record;
+		let opts = Options {
+			line_number: cli.line_number,
+			byte_offset: cli.byte_offset,
+			count: cli.count,
+			files_with_matches,
+			files_without_match,
+			only_matching: cli.only_matching,
+			before,
+			after,
+			no_messages: cli.no_messages,
+			quiet: cli.quiet,
+			prefix_filename,
+			initial_tab: cli.initial_tab,
+			record: RecordFormat {
+				path_separator: None,
+				null_paths:     cli.null_paths,
+				terminator:     if cli.null_data { b'\0' } else { b'\n' },
+				summary_term:   b'\n',
+			},
+			group_separator: resolve_group_separator(&cli, &matches),
+			line_buffered: cli.line_buffered,
+			binary_files: resolve_binary_files(&cli, &matches),
+			refuse_output_file,
+		};
+		let follow_links = resolve_follow_links(&cli, &matches);
+
+		match matcher {
+			Engine::Rust(matcher) => {
+				execute_search(
+					host,
+					&cli,
+					&matcher,
+					&files,
+					directory_action,
+					follow_links,
+					&rules,
+					&opts,
+					max_count,
+				)
+				.await
+			},
+			Engine::Pcre(matcher) => {
+				execute_search(
+					host,
+					&cli,
+					&matcher,
+					&files,
+					directory_action,
+					follow_links,
+					&rules,
+					&opts,
+					max_count,
+				)
+				.await
+			},
+		}
 	}
-}
 }
 
 #[cfg(test)]

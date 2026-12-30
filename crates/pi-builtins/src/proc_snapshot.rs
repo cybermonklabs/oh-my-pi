@@ -2726,9 +2726,11 @@ mod tests {
 
 	/// Regression guard for the pid-recycling hazard: the chain comes from the
 	/// snapshot handed in, so a parent absent from it — exited, and its number free
-	/// for reuse — is never carried forward. Our real parent is alive and ours
-	/// to signal, though: missing from the snapshot, it was not read, so the
-	/// chain fails closed (on Unix, where `kill(pid, 0)` can tell).
+	/// for reuse — is never carried forward.
+	///
+	/// Our real parent is alive and ours to signal, though: missing from the
+	/// snapshot, it was not read, so the chain fails closed (on Unix, where
+	/// `kill(pid, 0)` can tell).
 	#[test]
 	fn a_departed_parent_leaves_no_stale_pid() {
 		let self_pid = i32::try_from(std::process::id()).expect("pid fits in i32");

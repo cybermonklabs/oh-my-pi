@@ -8,7 +8,6 @@ use crate::rsync::consts::{
 	CF_INC_RECURSE, CF_VARINT_FLIST_FLAGS, FLAG_IMPLIED_DIR, MIN_FILECNT_LOOKAHEAD,
 };
 use crate::rsync::filter::FilterConfig;
-use crate::rsync::log::LogConfig;
 use crate::rsync::mux::{IoCounters, MuxReader, ReadConfig, WriteConfig};
 use crate::rsync::options::Options;
 use crate::rsync::wire::Proto;
@@ -67,7 +66,7 @@ fn ctx_for(opts: Options, p: Proto, inc: bool, am_sender: bool, cwd: &Path) -> C
 	ctx.am_sender = am_sender;
 	ctx.cwd = cwd.to_path_buf();
 	let logged = LOGGED.with(Sink::clone);
-	ctx.logger = Logger::local(Box::new(logged.clone()), Box::new(logged), LogConfig::default());
+	ctx.logger = Logger::local(Box::new(logged.clone()), Box::new(logged), Default::default());
 	ctx
 }
 
@@ -112,7 +111,8 @@ fn scan(ctx: &Ctx, sources: &[&str], files_from: Option<&[u8]>) -> (Vec<u8>, Arc
 	(bytes, flists)
 }
 
-/// [`scan`] with sender filters, also returning the scanner (for transfer-time lookups).
+/// [`scan`] with sender filters, also returning the scanner (for transfer-time
+/// lookups).
 fn scan_with(
 	ctx: &Ctx,
 	sources: &[&str],

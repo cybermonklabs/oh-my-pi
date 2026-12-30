@@ -968,7 +968,10 @@ impl Tree {
 				err::looped()
 			});
 		}
-		self.inner.fs.set_permissions(&path, Permissions::from_mode(mode & 0o7777))
+		self
+			.inner
+			.fs
+			.set_permissions(&path, Permissions::from_mode(mode & 0o7777))
 	}
 
 	/// Changes owner and/or group (`None` keeps it); `follow` selects

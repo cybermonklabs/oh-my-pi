@@ -386,9 +386,9 @@ mod tests {
 	use pi_vfs::OpenOptions;
 
 	use super::{MultiWriter, NamedWriter, OutputErrorMode, Tee, Writer};
+	use crate::host::{Host, run_util};
 	#[cfg(unix)]
 	use crate::host::{SIGPIPE_EXIT_CODE, run_caught};
-	use crate::host::{Host, run_util};
 
 	struct BrokenPipe;
 

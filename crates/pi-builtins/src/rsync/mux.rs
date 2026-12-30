@@ -1996,7 +1996,6 @@ mod tests {
 
 	use super::*;
 	use crate::rsync::exit::RERR_SIGNAL;
-	use crate::rsync::transport::wait;
 	use crate::rsync::wire::wire_detail;
 
 	const P33: Proto = Proto::new(33, 0);
@@ -2377,6 +2376,8 @@ mod tests {
 
 	#[test]
 	fn message_after_unconsumed_data_waits_for_the_reader() {
+		use crate::rsync::transport::wait;
+
 		let mut stream = frame(MSG_DATA, b"xy");
 		stream.extend(frame(MSG_INFO, b"later\n"));
 		let total = stream.len() as u64;
@@ -2579,6 +2580,8 @@ mod tests {
 
 	#[test]
 	fn cancellation_interrupts_a_blocked_read() {
+		use crate::rsync::transport::wait;
+
 		let (mut r, _tx, cancel) = blocking_reader(None);
 		let flag = Arc::clone(&cancel);
 		let shared = Arc::clone(&r.shared);
@@ -2754,6 +2757,8 @@ mod tests {
 	/// for input as usual.
 	#[test]
 	fn idle_read_sends_segments_while_output_is_blocked() {
+		use crate::rsync::transport::wait;
+
 		/// A connection whose peer never reads: writes block until released.
 		struct Stuck(Arc<AtomicBool>);
 		impl Write for Stuck {

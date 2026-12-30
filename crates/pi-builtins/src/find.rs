@@ -5352,9 +5352,10 @@ async fn process_dir_walk_request(
 			while let Some(event) = tree.next().await {
 				match event {
 					pi_walker::walk::Event::Entry(entry) => {
-						let mut walk_entry =
+						let walk_entry =
 							WalkEntry::new(Arc::clone(&fs), entry.abs.to_path_buf(), entry.depth, config.follow)
 								.with_listed_type(entry.file_type);
+						let mut walk_entry = walk_entry;
 						// A native walk that follows no symlink below the root
 						// reaches its entries below the root's handle (`-delete`).
 						if let Some(root) = entry.root_dir.filter(|_| layer.is_native()) {

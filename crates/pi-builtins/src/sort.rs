@@ -1802,37 +1802,38 @@ pub fn ext_sort(
 		move || sorter(&recycled_receiver, &sorted_sender, &settings)
 	});
 
-	// Test if compression program exists and works, disable if not. The probe
-	// must resolve the program exactly as the real spawns will — against the
-	// shell's `PATH` and working directory, not the host process's — or a
-	// compressor installed only for the shell would be wrongly rejected.
-	let mut effective_settings = settings.clone();
-	if let Some(compress) = &settings.compress {
-		let probe = compress.env.command(&compress.prog).and_then(|mut probe| {
-			crate::host::tool_process(&mut probe, None, crate::host::ToolEnv::Cleared)
-				.stdin(std::process::Stdio::null())
-				.stdout(std::process::Stdio::null())
-				.stderr(std::process::Stdio::null())
-				.spawn()
-		});
-		match probe {
-			Ok(mut child) => {
-				// Kill the test process immediately, and reap it.
-				let _ = child.kill();
-				let _ = child.wait();
-			},
-			Err(err) => {
-				// Print the error and disable compression
-				let _ = writeln!(
-					stderr,
-					"sort: could not run compress program '{}': {}",
-					compress.prog,
-					strip_errno(&err)
-				);
-				effective_settings.compress = None;
-			},
-		}
-	}
+			// Test if compression program exists and works, disable if not. The
+			// probe must resolve the program exactly as the real spawns will —
+			// against the shell's `PATH` and working directory, not the host
+			// process's — or a compressor installed only for the shell would be
+			// wrongly rejected.
+			let mut effective_settings = settings.clone();
+			if let Some(compress) = &settings.compress {
+				let probe = compress.env.command(&compress.prog).and_then(|mut probe| {
+					crate::host::tool_process(&mut probe, None, crate::host::ToolEnv::Cleared)
+						.stdin(std::process::Stdio::null())
+						.stdout(std::process::Stdio::null())
+						.stderr(std::process::Stdio::null())
+						.spawn()
+				});
+				match probe {
+					Ok(mut child) => {
+						// Kill the test process immediately, and reap it.
+						let _ = child.kill();
+						let _ = child.wait();
+					},
+					Err(err) => {
+						// Print the error and disable compression
+						let _ = writeln!(
+							stderr,
+							"sort: could not run compress program '{}': {}",
+							compress.prog,
+							strip_errno(&err)
+						);
+						effective_settings.compress = None;
+					},
+				}
+			}
 
 	let result = if effective_settings.compress.is_some() {
 		reader_writer::<_, WriteableCompressedTmpFile>(

@@ -300,6 +300,7 @@ impl CopyDebug {
 		reflink:          OffloadReflinkDebug::Yes,
 		sparse_detection: SparseDebug::Unknown,
 	};
+
 	/// A copy that failed before it moved any data: GNU reports what it
 	/// never reached as unknown, and a refused clone as unsupported.
 	const fn failed(clone_refused: bool, reflink_mode: ReflinkMode) -> Self {
@@ -2086,7 +2087,9 @@ fn symlink_file(
 ) -> CopyResult<()> {
 	let filesystem = host.fs().clone();
 	let dest_fs = host.resolve(dest);
-	link_over(&filesystem, &dest_fs, replace, |at| filesystem.symlink_with(target, at, kind)).map_err(|e| {
+	let linked =
+		link_over(&filesystem, &dest_fs, replace, |at| filesystem.symlink_with(target, at, kind));
+	linked.map_err(|e| {
 		CpError::IoErrContext(
 			e,
 			format!("cannot create symbolic link {} to {}", dest.quote(), target.quote()),
@@ -2629,8 +2632,8 @@ fn is_forbidden_to_copy_to_same_file(
 ) -> bool {
 	let source_is_symlink = filesystem.is_symlink(source_fs);
 	let dest_is_symlink = filesystem.is_symlink(dest_fs);
-	// only disable dereference if both source and dest is symlink and dereference
-	// flag is disabled
+	// only disable dereference if both source and dest is symlink and
+	// dereference flag is disabled
 	let dereference_to_compare =
 		options.dereference(source_in_command_line) || (!source_is_symlink || !dest_is_symlink);
 	if !paths_refer_to_same_file(filesystem, source_fs, dest_fs, dereference_to_compare) {
@@ -3268,14 +3271,15 @@ fn handle_copy_mode(
 			} else {
 				source_fs
 			};
-			let replace =
-				options.unlink_after_failed_open() || matches!(options.overwrite, OverwriteMode::Interactive(_));
-			link_over(&filesystem, &dest_fs, replace, |at| filesystem.hard_link(&original, at)).map_err(|e| {
-				CpError::IoErrContext(
-					e,
-					format!("cannot create hard link {} to {}", dest.quote(), source.quote()),
-				)
-			})?;
+			let replace = options.unlink_after_failed_open()
+				|| matches!(options.overwrite, OverwriteMode::Interactive(_));
+			link_over(&filesystem, &dest_fs, replace, |at| filesystem.hard_link(&original, at))
+				.map_err(|e| {
+					CpError::IoErrContext(
+						e,
+						format!("cannot create hard link {} to {}", dest.quote(), source.quote()),
+					)
+				})?;
 		},
 		CopyMode::Copy => {
 			return copy_helper(host, state, source, dest, options, source_metadata, dest_metadata);
@@ -3415,6 +3419,7 @@ enum DestFate {
 struct DestFacts<'a> {
 	/// Whether it is a symlink; `None` looks.
 	symlink: Option<bool>,
+
 	/// Its permission bits, when this copy created it.
 	mode:                Option<u32>,
 	/// Its owner and group, when this copy created it and looked.
@@ -3849,9 +3854,7 @@ fn copy_file(
 	// `copy_attributes` sets after the owner (GNU's `copy_reg`); like GNU, an
 	// error setting it is not reported.
 	let mode_set_later = matches!(options.attributes.mode, Preserve::Yes { .. }) && !source_is_stream;
-	let kept = dest_metadata
-		.as_ref()
-		.filter(|_| fate == DestFate::Kept);
+	let kept = dest_metadata.as_ref().filter(|_| fate == DestFate::Kept);
 	let mut then_mode = None;
 	if copied_data && !mode_set_later && kept.is_none() {
 		let mode = new_dest_mode(&source_metadata, options, host.umask());
@@ -4058,7 +4061,7 @@ fn copy_helper(
 /// "Copies" a FIFO, socket, or device node by creating a new one with `mode`
 /// at `dest`; its contents are not copied (see `--copy-contents`).
 fn copy_special(
-	host: &Host,
+	host: &Host, // shared: the node is made through the host's filesystem
 	dest: &Path,
 	kind: NodeKind,
 	mode: u32,
@@ -4353,10 +4356,12 @@ fn copy_data(
 		// (see `Fs::with_creation_mask`), unless the parent directory has a
 		// default ACL; see the fstat below for when that matters.
 		Ok(file) if dest_metadata.is_none() && native => {
-			(file, DestFate::Created { mode: Some(create_mode & !host.umask()), owner: None, through: false })
+			let mode = Some(create_mode & !host.umask());
+			(file, DestFate::Created { mode, owner: None, through: false })
 		},
 		Ok(file) if dangling => {
-			(file, DestFate::Created { mode: native.then(|| create_mode & !host.umask()), owner: None, through: true })
+			let mode = native.then(|| create_mode & !host.umask());
+			(file, DestFate::Created { mode, owner: None, through: true })
 		},
 		Ok(file) => (file, DestFate::Kept),
 		// The exclusive create of a new destination met a name that appeared
@@ -5617,7 +5622,6 @@ mod tests {
 		assert!(dir.path().join("b").is_dir(), "the directory made at b stays");
 		assert_eq!(fs::read(dir.path().join("b~")).unwrap(), b"old", "b~ keeps the data");
 	}
-
 
 	/// A backup that leaves the destination's name in place, as GNU 9.4 and
 	/// 9.7 answer it as uid 1000 and as root: a copy backup (pi backs up by

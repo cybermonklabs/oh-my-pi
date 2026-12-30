@@ -1079,9 +1079,9 @@ mod tests {
 			std::fs::set_permissions(root.join("secrets"), std::fs::Permissions::from_mode(0o600)).unwrap();
 		}
 		let conf = format!(
-			"use chroot = no\naddress = 127.0.0.1\nmotd file = {r}/motd\npid file = {r}/pid\nlog file = {r}/log\n\
-			 [pub]\n\tpath = {r}/data\n\tcomment = Public stuff\n\
-			 [priv]\n\tpath = {r}/data\n\tauth users = alice\n\tsecrets file = {r}/secrets\n",
+			"use chroot = no\naddress = 127.0.0.1\nmotd file = {r}/motd\npid file = {r}/pid\nlog \
+			 file = {r}/log\n[pub]\n\tpath = {r}/data\n\tcomment = Public stuff\n[priv]\n\tpath = \
+			 {r}/data\n\tauth users = alice\n\tsecrets file = {r}/secrets\n",
 			r = root.display()
 		);
 		std::fs::write(root.join("rsyncd.conf"), conf).unwrap();

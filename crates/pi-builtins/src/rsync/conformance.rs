@@ -71,11 +71,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use self::daemon::Daemon;
-use self::normalize::normalize;
-use self::snapshot::Snapshot;
-use crate::host::run_util_env;
-use crate::rsync::{Rsync, generator};
+// One rustfmt run held upstream's `use self::daemon::Daemon;`,
+// `use self::normalize::normalize;`, `use self::snapshot::Snapshot;` and the
+// two `use crate::` lines the fork changed, so the run is the fork's. Only all
+// of it formatted ends it, which merges upstream's three lines as rustfmt does.
+use self::{daemon::Daemon, normalize::normalize, snapshot::Snapshot};
+use crate::{
+	host::run_util_env,
+	rsync::{Rsync, generator},
+};
 
 /// How many extra runs of ours a mismatch gets.
 const RETRIES: usize = 8;
@@ -233,7 +237,7 @@ struct Bench {
 	base: PathBuf,
 	reference: PathBuf,
 	mode: Mode,
-	locale: &'static str,
+	locale:    &'static str,
 }
 
 impl Bench {

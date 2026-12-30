@@ -1864,6 +1864,7 @@ pub struct ShellCommand {
 	cwd:   Option<PathBuf>,
 	stdin: Option<Fd>,
 	env:   Vec<EnvChange>,
+
 	too_long_as_error: bool,
 	refusal_as_error:  bool,
 }
@@ -3464,6 +3465,7 @@ pub struct Invocation {
 	/// Raised when the extra reports an error yet goes on (so a caller
 	/// minimizing output knows to keep it); `None` when nobody asks.
 	pub reported_error: Option<Arc<AtomicBool>>,
+
 	/// Set when the extra's caller retries a command line the system refuses
 	/// as too long (the extra runs as the command of `xargs` or `find -exec
 	/// … +`): an extra that has done nothing a retry would repeat when it
@@ -3546,6 +3548,7 @@ pub(crate) struct Opened {
 	pub cancel:         Option<CancellationToken>,
 	pub commands:       Option<Box<dyn CommandRunner>>,
 	pub reported_error: Option<Arc<AtomicBool>>,
+
 	pub too_long_to_caller: Option<Arc<AtomicI32>>,
 }
 
@@ -4391,17 +4394,21 @@ mod testing {
 
 	use parking_lot::Mutex;
 
-	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
-	use super::{Fd, Invocation};
-	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, HashMap, Host,
-		OpenFile, OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter,
-		Utility, Write, async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
-	};
 	#[cfg(all(target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
 	use super::run_async_utility;
 	#[cfg(all(target_os = "linux", feature = "util.cat"))]
 	use super::run_utility;
+	use super::{
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, HashMap, Host,
+		OpenFile, OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin,
+		StreamWriter, Utility, Write, async_out_for, io, openfile, output_handle, run_caught,
+		run_caught_async,
+	};
+	#[cfg(all(
+		target_os = "linux",
+		any(feature = "util.cat", feature = "util.rg", feature = "util.find")
+	))]
+	use super::{Fd, Invocation};
 
 	/// `command`, a [`super::ChildEnv::command`] whose arguments are final,
 	/// spawned as its callers spawn it and run to the end.
@@ -4921,10 +4928,10 @@ mod testing {
 				sigpipe,
 				commands:              None,
 				reported_error:        None,
-				too_long_to_caller:    None,
+				too_long_to_caller: None,
 				async_out,
 				stdin_source:          None,
-				whole_output:          false,
+				whole_output: false,
 			};
 			(host, capture)
 		}
@@ -6379,8 +6386,8 @@ mod testing {
 
 		use super::MemStream;
 		use crate::host::{
-			Arc, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, Host, OpenFile, Sigpipe, StreamWriter,
-			Write, async_out_for,
+			Arc, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, Host, OpenFile, Sigpipe,
+			StreamWriter, Write, async_out_for,
 		};
 
 		/// Writes a line to stdout and a note to stderr, knowing nothing of
