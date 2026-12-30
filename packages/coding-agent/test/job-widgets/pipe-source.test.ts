@@ -3,9 +3,11 @@ import * as os from "node:os";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { PipeStreams } from "@oh-my-pi/pi-natives";
 import { JobWidgetRuntime, PipeTextSources } from "../../src/job-widgets";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 
 describe("PipeTextSources", () => {
 	it("keeps a pipe carrying binary data out of the widget's lines and stage", async () => {
+		using _settings = await useInMemorySettings();
 		const streams = new PipeStreams();
 		const command = "printf 'compiled\\n' | cat; printf 'ustar\\0\\0\\0\\n\\377\\376\\n' | cat >/dev/null";
 		const result = await executeBash(command, { cwd: os.tmpdir(), timeout: 5000, streams });

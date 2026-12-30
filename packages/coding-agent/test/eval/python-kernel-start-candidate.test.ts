@@ -9,7 +9,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
-import { restoreEnvValue } from "../helpers/settings-test-state";
+import { restoreEnvValue, useInMemorySettings } from "../helpers/settings-test-state";
 import { createProductionChildEnv } from "../../../../scripts/test-env";
 
 // An activated venv or conda env outranks PATH (docs/environment-variables.md), so it would
@@ -88,6 +88,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		// must still take the first interpreter that runs, not the first one found: a `python` that
 		// cannot start (a version-manager shim with no version selected) ahead of a working `python3`.
 		it("starts the first Python candidate that runs, past a broken python first on PATH", async () => {
+			using _settings = await useInMemorySettings();
 			const broken = firstPython("echo 'no version is set for this python' >&2\nexit 1");
 			expect(enumeratePythonRuntimes(dir.path(), { PATH: process.env.PATH })[0]?.pythonPath).toBe(broken);
 
@@ -105,6 +106,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		}, 30_000);
 
 		it("stops probing for a candidate when the caller's signal aborts", async () => {
+			using _settings = await useInMemorySettings();
 			const started = dir.join("probe-started");
 			firstPython(`: > '${started}'\nexec sleep 600`);
 			const appeared = Promise.withResolvers<void>();
@@ -128,6 +130,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		});
 
 		it("stops probing for a candidate at the caller's deadline", async () => {
+			using _settings = await useInMemorySettings();
 			firstPython("exec sleep 600");
 
 			const error = await PythonKernel.start({ cwd: dir.path(), deadlineMs: Date.now() + 200 }).catch(e => e);

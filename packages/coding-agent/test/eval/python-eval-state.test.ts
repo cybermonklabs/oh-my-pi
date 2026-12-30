@@ -11,6 +11,7 @@ import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { formatEvalStateContext, getEvalState } from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 const OK_RESULT: KernelExecuteResult = {
 	status: "ok",
@@ -65,6 +66,8 @@ afterEach(async () => {
 });
 
 describe("python eval state reporting", () => {
+	scopeInMemorySettingsForSuite();
+
 	it("lists a retained Python kernel in the host registry across load, death, and replacement", async () => {
 		const cwd = path.resolve("/tmp/python-eval-state");
 		const session = toolSession("python-eval-state", cwd);

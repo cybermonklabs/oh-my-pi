@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { it as nodeIt, type TestOptions } from "node:test";
 import {
 	disposeAllKernelSessions,
 	executePython,
@@ -17,6 +18,7 @@ import { checkPythonKernelAvailability, PythonKernel } from "@oh-my-pi/pi-coding
 import type { PythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import { setSupersededKernelGraceMs } from "@oh-my-pi/pi-coding-agent/eval/superseded-reclaim";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
 const MATPLOTLIB_TEST_CWD = process.cwd();
@@ -29,7 +31,6 @@ async function workingPythonRuntime(cwd: string): Promise<PythonRuntime> {
 }
 
 async function hasModule(cwd: string, module: string): Promise<boolean> {
-	if (!SHOULD_RUN) return false;
 	try {
 		const runtime = await workingPythonRuntime(cwd);
 		const spawnEnv: Record<string, string> = {};
@@ -48,9 +49,15 @@ async function hasModule(cwd: string, module: string): Promise<boolean> {
 	}
 }
 
-const HAS_MATPLOTLIB = await hasModule(MATPLOTLIB_TEST_CWD, "matplotlib");
-const HAS_PANDAS = await hasModule(MATPLOTLIB_TEST_CWD, "pandas");
-const HAS_ENSUREPIP = await hasModule(MATPLOTLIB_TEST_CWD, "ensurepip");
+function itWithModule(module: string, name: string, run: () => Promise<void>, options: TestOptions = {}): void {
+	nodeIt(name, options, async context => {
+		if (!(await hasModule(MATPLOTLIB_TEST_CWD, module))) {
+			context.skip(`Python module ${module} is unavailable`);
+			return;
+		}
+		await run();
+	});
+}
 
 /** A venv like the ones `uv venv` makes: no pip installed. Returns its interpreter. */
 async function createPiplessVenv(dir: string): Promise<string> {
@@ -175,6 +182,8 @@ async function cancelInstall(kernel: PythonKernel, code: string): Promise<number
 }
 
 describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
+	scopeInMemorySettingsForSuite();
+
 	afterEach(async () => {
 		setSupersededKernelGraceMs();
 		await disposeAllKernelSessions();
@@ -482,7 +491,8 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it.skipIf(process.platform === "win32" || !HAS_ENSUREPIP)(
+	itWithModule(
+		"ensurepip",
 		"%pip bootstraps pip with ensurepip when the venv has no pip",
 		async () => {
 			using tempDir = TempDir.createSync("@python-runner-pip-ensurepip-");
@@ -499,7 +509,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 				await kernel.shutdown();
 			}
 		},
-		120_000,
+		{ skip: process.platform === "win32", timeout: 120_000 },
 	);
 
 	it.skipIf(process.platform === "win32")(
@@ -1261,7 +1271,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it.skipIf(!HAS_PANDAS)("prints a DataFrame as its text with a matching table view", async () => {
+	itWithModule("pandas", "prints a DataFrame as its text with a matching table view", async () => {
 		const kernel = await PythonKernel.start({ cwd: MATPLOTLIB_TEST_CWD });
 		try {
 			const result = await executePythonWithKernel(
@@ -1295,7 +1305,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it.skipIf(!HAS_PANDAS)("elides truncated DataFrame rows like pandas' own repr", async () => {
+	itWithModule("pandas", "elides truncated DataFrame rows like pandas' own repr", async () => {
 		const kernel = await PythonKernel.start({ cwd: MATPLOTLIB_TEST_CWD });
 		try {
 			const result = await executePythonWithKernel(
@@ -1322,7 +1332,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it.skipIf(!HAS_MATPLOTLIB)("captures a printed figure as a PNG before the figure is closed", async () => {
+	itWithModule("matplotlib", "captures a printed figure as a PNG before the figure is closed", async () => {
 		const kernel = await PythonKernel.start({ cwd: MATPLOTLIB_TEST_CWD });
 		try {
 			const result = await executePythonWithKernel(
@@ -1346,7 +1356,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it.skipIf(!HAS_MATPLOTLIB)("does not flush a second PNG for an echoed open figure", async () => {
+	itWithModule("matplotlib", "does not flush a second PNG for an echoed open figure", async () => {
 		const kernel = await PythonKernel.start({ cwd: MATPLOTLIB_TEST_CWD });
 		try {
 			const result = await executePythonWithKernel(

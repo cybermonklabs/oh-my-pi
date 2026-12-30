@@ -15,6 +15,7 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 import { cfgBrowserEnabled } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { useInMemorySettings } from "./helpers/settings-test-state";
 
 // Guards the SDK/session boundary: browser and computer stay outside the tool
 // registry while their eval preludes follow live, session-local settings.
@@ -161,6 +162,7 @@ describe("AgentSession eval preludes", () => {
 	});
 
 	it("exposes enabled host preludes to user-initiated Python cells", async () => {
+		using _settings = await useInMemorySettings();
 		const settings = Settings.isolated({
 			"browser.enabled": false,
 			"computer.enabled": true,

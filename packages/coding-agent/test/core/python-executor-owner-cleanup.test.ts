@@ -11,6 +11,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 const OK_RESULT: KernelExecuteResult = {
 	status: "ok",
@@ -50,6 +51,8 @@ afterEach(async () => {
 });
 
 describe("python executor owner cleanup", () => {
+	scopeInMemorySettingsForSuite();
+
 	it("keeps shared retained kernels alive until the last owner is disposed", async () => {
 		const kernel = new FakeKernel();
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });

@@ -114,18 +114,21 @@ async function snapshotDirenvWatches(encoded: string, envrcPath: string): Promis
 		if (!Array.isArray(decoded) || decoded.length === 0) return null;
 		const recorded: { path: string; modtime: number; exists: boolean }[] = [];
 		for (const watch of decoded) {
+			if (!watch || typeof watch !== "object") return null;
+			// Older direnv releases encoded the Go field names directly.
+			const watchedPath = watch.path ?? watch.Path;
+			const modtime = watch.modtime ?? watch.Modtime;
+			const exists = watch.exists ?? watch.Exists;
 			if (
-				!watch ||
-				typeof watch !== "object" ||
-				typeof watch.path !== "string" ||
-				!path.isAbsolute(watch.path) ||
-				typeof watch.modtime !== "number" ||
-				typeof watch.exists !== "boolean"
+				typeof watchedPath !== "string" ||
+				!path.isAbsolute(watchedPath) ||
+				typeof modtime !== "number" ||
+				typeof exists !== "boolean"
 			) {
 				return null;
 			}
 			// The caller captures .envrc before the export.
-			if (watch.path !== envrcPath) recorded.push(watch);
+			if (watchedPath !== envrcPath) recorded.push({ path: watchedPath, modtime, exists });
 		}
 		const watches = await Promise.all(recorded.map(watch => statDirenvWatch(watch.path)));
 		// A watched file edited while the export ran no longer matches the second

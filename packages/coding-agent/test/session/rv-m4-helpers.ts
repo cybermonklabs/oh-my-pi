@@ -22,6 +22,35 @@ export interface RvCounts {
 	statements: RvStatement[];
 }
 
+/**
+ * Throws unless `adminUrl` and `storeUrl` reach one database of one server. A name check cannot tell: a second
+ * server, a standby among them, can hold a database of the same name. An advisory lock can, since PostgreSQL keys it
+ * by database: while a transaction on `adminUrl` holds a random key, a session on `storeUrl` may take that key only
+ * if it is somewhere else.
+ */
+export async function expectSameDatabase(adminUrl: string, storeUrl: string): Promise<void> {
+	const keys = [...crypto.getRandomValues(new Int32Array(2))];
+	await using holder = new SQL(adminUrl, { max: 1 });
+	await using prober = new SQL(storeUrl, { max: 1 });
+	const elsewhere = await holder.begin(async tx => {
+		await tx.unsafe("SELECT pg_catalog.pg_advisory_xact_lock($1::int, $2::int)", keys);
+		const [row] = (await prober.unsafe(
+			"SELECT pg_catalog.pg_try_advisory_lock($1::int, $2::int) AS got",
+			keys,
+		)) as Array<{
+			got: boolean;
+		}>;
+		if (row?.got) await prober.unsafe("SELECT pg_catalog.pg_advisory_unlock($1::int, $2::int)", keys);
+		return row?.got === true;
+	});
+	if (elsewhere) {
+		throw new Error(
+			"OMP_TEST_SQL_POSTGRES_ADMIN_URL and OMP_TEST_SQL_POSTGRES_URL reach different databases: an advisory lock " +
+				"the admin URL held was free on the store URL",
+		);
+	}
+}
+
 const SSL_REQUEST = 80877103;
 const GSS_REQUEST = 80877104;
 const CANCEL_REQUEST = 80877102;
@@ -194,43 +223,69 @@ export async function openRvRig(
 ): Promise<RvRig> {
 	const ownDb = options.db === undefined;
 	const db = options.db ?? (await openLeaseDb("postgres", url));
-	const target = new URL(url);
-	const proxy = new RvProxy(target.hostname, Number(target.port || 5432));
-	await proxy.start();
-	const proxied = new URL(url);
-	proxied.hostname = "127.0.0.1";
-	proxied.port = String(proxy.port);
-	const client = new SQL(proxied.href, {
-		max: options.max ?? 1,
-		idleTimeout: options.idleTimeout ?? 0,
-		connection: options.connection,
-	});
-	const storage = await SqlSessionStorage.create({
-		client,
-		table: db.table,
-		leaseTable: db.leaseTable,
-		claims: options.claims ?? true,
-		lease: STILL,
-	});
-	await storage.refresh();
+	let proxy: RvProxy | undefined;
+	let client: InstanceType<typeof SQL> | undefined;
+	let storage: SqlSessionStorage | undefined;
+	/** Everything this rig owns, in the order it was taken; used by a failed open as well as by the disposer. */
+	const release = async () => {
+		try {
+			await storage?.drain().catch(() => undefined);
+			await client?.end().catch(() => undefined);
+			await proxy?.close();
+		} finally {
+			if (ownDb) {
+				try {
+					await db.sql(
+						`DROP FUNCTION IF EXISTS public.${db.table}_rvcount(), public.${db.table}_rvfail() CASCADE`,
+					);
+					await db.sql(`DROP SEQUENCE IF EXISTS public.${db.table}_rvseq`);
+				} finally {
+					await db[Symbol.asyncDispose]();
+				}
+			}
+		}
+	};
+	try {
+		const target = new URL(url);
+		proxy = new RvProxy(target.hostname, Number(target.port || 5432));
+		await proxy.start();
+		const proxied = new URL(url);
+		proxied.hostname = "127.0.0.1";
+		proxied.port = String(proxy.port);
+		client = new SQL(proxied.href, {
+			max: options.max ?? 1,
+			idleTimeout: options.idleTimeout ?? 0,
+			connection: options.connection,
+		});
+		storage = await SqlSessionStorage.create({
+			client,
+			table: db.table,
+			leaseTable: db.leaseTable,
+			claims: options.claims ?? true,
+			lease: STILL,
+		});
+		await storage.refresh();
+	} catch (err) {
+		// The open threw after a listener, a pool or an owned database already existed: a rig the caller never
+		// receives can dispose of nothing, so this leaves no listening proxy and no fixture behind.
+		await release().catch(() => undefined);
+		throw err;
+	}
+	const openProxy = proxy;
+	const openClient = client;
+	const openStorage = storage;
 	return {
 		db,
-		proxy,
-		storage,
-		client,
+		proxy: openProxy,
+		storage: openStorage,
+		client: openClient,
 		async measure(run) {
-			proxy.reset();
+			openProxy.reset();
 			await run();
-			return proxy.counts();
+			return openProxy.counts();
 		},
 		async [Symbol.asyncDispose]() {
-			try {
-				await storage.drain().catch(() => undefined);
-				await client.end().catch(() => undefined);
-				await proxy.close();
-			} finally {
-				if (ownDb) await db[Symbol.asyncDispose]();
-			}
+			await release();
 		},
 	};
 }
@@ -252,22 +307,24 @@ export async function snapshotOf(db: LeaseDb, file: string): Promise<string> {
  * parts, id and reference tables calls `nextval` of a sequence, and a sequence does not roll back.
  */
 export async function armRowCounter(db: LeaseDb): Promise<void> {
-	const seq = `${db.table}_rvseq`;
+	const seq = `public.${db.table}_rvseq`;
 	await db.sql(`CREATE SEQUENCE IF NOT EXISTS ${seq}`);
 	await db.sql(
-		`CREATE OR REPLACE FUNCTION ${db.table}_rvcount() RETURNS trigger LANGUAGE plpgsql AS ` +
-			`$f$BEGIN PERFORM pg_catalog.nextval('public.${seq}'); IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END$f$`,
+		`CREATE OR REPLACE FUNCTION public.${db.table}_rvcount() RETURNS trigger LANGUAGE plpgsql AS ` +
+			`$f$BEGIN PERFORM pg_catalog.nextval('${seq}'); IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END$f$`,
 	);
 	for (const t of [db.table, `${db.table}_parts`, `${db.table}_ids`, `${db.table}_refs`]) {
 		await db.sql(
-			`CREATE TRIGGER ${t}_rvtrig BEFORE INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION ${db.table}_rvcount()`,
+			`CREATE TRIGGER ${t}_rvtrig BEFORE INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION public.${db.table}_rvcount()`,
 		);
 	}
 }
 
 /** How many row writes the store attempted since {@link armRowCounter}, rolled back ones included. */
 export async function rowWrites(db: LeaseDb): Promise<number> {
-	const [row] = await db.sql(`SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS n FROM ${db.table}_rvseq`);
+	const [row] = await db.sql(
+		`SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS n FROM public.${db.table}_rvseq`,
+	);
 	return Number(row?.n ?? 0);
 }
 

@@ -207,8 +207,9 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
+		requireDetached?: boolean,
 	): boolean {
-		return this.#remote.callSync("attachSession", id, session, sessionFile, expected);
+		return this.#remote.callSync("attachSession", id, session, sessionFile, expected, requireDetached);
 	}
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {

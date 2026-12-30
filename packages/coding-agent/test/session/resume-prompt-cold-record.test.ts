@@ -85,13 +85,23 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
  */
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
+/**
+ * A digest as long as the stored one and different in every character. A stored digest is unpadded hex
+ * (`systemPromptDigest`), 1-16 characters, so a fixed replacement outgrows a short one and the damaged line no
+ * longer fits the original physical line.
+ */
+function otherDigest(data: unknown): string {
+	const digest = isRecord(data) && typeof data.digest === "string" ? data.digest : "";
+	return digest.replace(/./g, char => (char === "0" ? "1" : "0"));
+}
+
 /** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
 const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
 	"another entry id": entry => {
 		entry.id = "bad-id00";
 	},
 	"another stored digest": entry => {
-		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: "another-digest" };
+		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: otherDigest(entry.data) };
 	},
 	"actual blocks disagree with the digest": entry => {
 		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: ["unchecked blocks"] };

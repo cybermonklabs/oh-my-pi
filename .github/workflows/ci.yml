@@ -573,6 +573,10 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64-baseline linux-x64-modern
+         # 79 of this bucket's files hold a case gated on a test server's URL,
+         # and skipped themselves while no job set one (165 across the four
+         # coding-agent buckets; none in the other TS jobs' packages).
+         - uses: ./.github/actions/test-servers
          - name: Test coding-agent native/unit bucket
            env:
               OMP_TEST_CONCURRENCY: "4"
@@ -613,6 +617,8 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64-baseline linux-x64-modern
+         # 25 of this bucket's files hold a case gated on a test server's URL.
+         - uses: ./.github/actions/test-servers
          - name: Test coding-agent singleton/global-state bucket
            # Keep global Settings/env/fake-timer tests serial; native addon
            # artifacts are still available like every other coding-agent bucket.
@@ -649,6 +655,8 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64-baseline linux-x64-modern
+         # 3 of this bucket's files hold a case gated on a test server's URL.
+         - uses: ./.github/actions/test-servers
          - name: Test coding-agent UI/TUI bucket
            env:
               OMP_TEST_CONCURRENCY: "2"
@@ -666,6 +674,8 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64-baseline linux-x64-modern
+         # 58 of this bucket's files hold a case gated on a test server's URL.
+         - uses: ./.github/actions/test-servers
          - name: Test coding-agent runtime bucket
            # Runtime/session tests import native-backed barrels too; keep this
            # separate for concurrency, not as a native-free guardrail.

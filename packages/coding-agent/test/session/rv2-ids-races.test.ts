@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { mysqlTestClient } from "../helpers/sql-session-storage";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -71,7 +72,9 @@ async function hold(db: LeaseDb, query: string, values: unknown[]): Promise<() =
 	const locker = new SQL(db.dsn);
 	const locked = Promise.withResolvers<void>();
 	const unlock = Promise.withResolvers<void>();
-	const held = locker.transaction(async transaction => {
+	// The locker is a connection of its own: it takes the case's level too, so its row lock takes the gaps the
+	// case's stores see. At the server's default it would take different ones.
+	const held = mysqlTestClient(locker, db.isolation).transaction(async transaction => {
 		await transaction.unsafe(query, values);
 		locked.resolve();
 		await unlock.promise;
@@ -152,7 +155,7 @@ describe("two stores on one database", () => {
 	// The same on MariaDB, where the delete's lock of the directory's key range keeps the new file out until the
 	// delete commits (REPEATABLE READ): whatever the order, the rows and the files agree.
 	it.skipIf(!MYSQL_URL)("mysql: the same race leaves the rows and the files in step", async () => {
-		await using db = await openLeaseDb("mysql", MYSQL_URL!);
+		await using db = await openLeaseDb("mysql", MYSQL_URL!, { isolation: "REPEATABLE READ" });
 		const deleter = await db.open({ claims: false });
 		const creator = await db.open({ claims: false });
 		await deleter.writeText(P, header(ID_A) + turn("parent"));
@@ -178,80 +181,65 @@ describe("two stores on one database", () => {
 	it.skipIf(!MYSQL_URL)(
 		"mysql at READ COMMITTED: a file another store creates under a directory during its delete keeps its id row",
 		async () => {
-			await using db = await openLeaseDb("mysql", MYSQL_URL!);
-			const [before] = await db.sql("SELECT @@global.transaction_isolation AS level");
-			await db.sql("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED");
-			try {
-				const deleter = await db.open({ claims: false });
-				const creator = await db.open({ claims: false });
-				await deleter.writeText(P, header(ID_A) + turn("parent"));
-				await deleter.writeText(OLD, header(SUB) + turn("old subagent"));
-				await creator.refresh();
-				// The delete stops at its delete of the session file's own parts, after its statements on the directory.
-				const unlock = await hold(db, `SELECT path FROM ${db.table}_parts WHERE path = ? FOR UPDATE`, [P]);
-				const deleting = deleter.deleteSessionWithArtifacts(P);
-				// A real lock wait of the server: no event tells this client that the delete reached it.
-				await Bun.sleep(400);
-				const creating = creator.writeText(NEW, header(SUB2) + turn("new subagent"));
-				await Promise.race([creating, Bun.sleep(1500)]);
-				await unlock();
-				await deleting;
-				await creating.catch(() => undefined);
-				await deleter.drain();
-				await creator.drain().catch(() => undefined);
-				const { rows, files, stored } = await rowsAndFiles(db);
-				console.log("F1_MYSQL_RC", JSON.stringify({ paths: Object.keys(stored), rows, files }));
-				expect(rows).toEqual(files);
-			} finally {
-				await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
-			}
+			await using db = await openLeaseDb("mysql", MYSQL_URL!, { isolation: "READ COMMITTED" });
+			const deleter = await db.open({ claims: false });
+			const creator = await db.open({ claims: false });
+			await deleter.writeText(P, header(ID_A) + turn("parent"));
+			await deleter.writeText(OLD, header(SUB) + turn("old subagent"));
+			await creator.refresh();
+			// The delete stops at its delete of the session file's own parts, after its statements on the directory.
+			const unlock = await hold(db, `SELECT path FROM ${db.table}_parts WHERE path = ? FOR UPDATE`, [P]);
+			const deleting = deleter.deleteSessionWithArtifacts(P);
+			// A real lock wait of the server: no event tells this client that the delete reached it.
+			await Bun.sleep(400);
+			const creating = creator.writeText(NEW, header(SUB2) + turn("new subagent"));
+			await Promise.race([creating, Bun.sleep(1500)]);
+			await unlock();
+			await deleting;
+			await creating.catch(() => undefined);
+			await deleter.drain();
+			await creator.drain().catch(() => undefined);
+			const { rows, files, stored } = await rowsAndFiles(db);
+			console.log("F1_MYSQL_RC", JSON.stringify({ paths: Object.keys(stored), rows, files }));
+			expect(rows).toEqual(files);
 		},
 	);
 
 	it.skipIf(!MYSQL_URL)(
 		"mysql at READ COMMITTED: racing a directory delete with a new file under it, no lock held, keeps rows and files in step",
 		async () => {
-			await using db = await openLeaseDb("mysql", MYSQL_URL!);
-			const [before] = await db.sql("SELECT @@global.transaction_isolation AS level");
-			await db.sql("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED");
-			try {
-				const deleter = await db.open({ claims: false });
-				const creator = await db.open({ claims: false });
-				const rounds = 400;
-				let kept = 0;
-				let outOfStep = 0;
-				let first: unknown;
-				for (let round = 0; round < rounds; round++) {
-					const id = `01a1f6${String(round).padStart(2, "0").slice(-2)}-0000-7000-8000-${String(round).padStart(12, "0")}`;
-					const sub = `01a1f7${String(round).padStart(2, "0").slice(-2)}-0000-7000-8000-${String(round).padStart(12, "0")}`;
-					const session = `${DIR}/2026-12-05T00-00-00-001Z_${id}.jsonl`;
-					const child = `${session.slice(0, -6)}/New.jsonl`;
-					await deleter.writeText(session, header(id) + turn("parent"));
-					await deleter.writeText(`${session.slice(0, -6)}/Old.jsonl`, header(ID_B) + turn("old"));
-					const deleting = deleter.deleteSessionWithArtifacts(session).catch(() => undefined);
-					await Bun.sleep(round % 5);
-					await Promise.all([
-						deleting,
-						creator.writeText(child, header(sub) + turn("new")).catch(() => undefined),
-					]);
-					await creator.drain().catch(() => undefined);
-					const [fileRow] = await db.sql(`SELECT path FROM ${db.table} WHERE path = @1`, [child]);
-					const [idRow] = await db.sql(`SELECT session_id FROM ${db.table}_ids WHERE path = @1`, [child]);
-					const content = (await db.row(child))?.content;
-					if (fileRow) kept++;
-					if (fileRow && content === header(sub) + turn("new") && !idRow) {
-						outOfStep++;
-						first ??= { round, child };
-					}
-					await creator.refresh();
-					await deleter.refresh();
-					if (fileRow) await creator.unlink(child).catch(() => undefined);
+			await using db = await openLeaseDb("mysql", MYSQL_URL!, { isolation: "READ COMMITTED" });
+			const deleter = await db.open({ claims: false });
+			const creator = await db.open({ claims: false });
+			const rounds = 400;
+			let kept = 0;
+			let outOfStep = 0;
+			let first: unknown;
+			for (let round = 0; round < rounds; round++) {
+				const id = `01a1f6${String(round).padStart(2, "0").slice(-2)}-0000-7000-8000-${String(round).padStart(12, "0")}`;
+				const sub = `01a1f7${String(round).padStart(2, "0").slice(-2)}-0000-7000-8000-${String(round).padStart(12, "0")}`;
+				const session = `${DIR}/2026-12-05T00-00-00-001Z_${id}.jsonl`;
+				const child = `${session.slice(0, -6)}/New.jsonl`;
+				await deleter.writeText(session, header(id) + turn("parent"));
+				await deleter.writeText(`${session.slice(0, -6)}/Old.jsonl`, header(ID_B) + turn("old"));
+				const deleting = deleter.deleteSessionWithArtifacts(session).catch(() => undefined);
+				await Bun.sleep(round % 5);
+				await Promise.all([deleting, creator.writeText(child, header(sub) + turn("new")).catch(() => undefined)]);
+				await creator.drain().catch(() => undefined);
+				const [fileRow] = await db.sql(`SELECT path FROM ${db.table} WHERE path = @1`, [child]);
+				const [idRow] = await db.sql(`SELECT session_id FROM ${db.table}_ids WHERE path = @1`, [child]);
+				const content = (await db.row(child))?.content;
+				if (fileRow) kept++;
+				if (fileRow && content === header(sub) + turn("new") && !idRow) {
+					outOfStep++;
+					first ??= { round, child };
 				}
-				console.log("F1_MYSQL_RC_NATURAL", JSON.stringify({ rounds, kept, outOfStep, first }));
-				expect(outOfStep).toBe(0);
-			} finally {
-				await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
+				await creator.refresh();
+				await deleter.refresh();
+				if (fileRow) await creator.unlink(child).catch(() => undefined);
 			}
+			console.log("F1_MYSQL_RC_NATURAL", JSON.stringify({ rounds, kept, outOfStep, first }));
+			expect(outOfStep).toBe(0);
 		},
 		180_000,
 	);

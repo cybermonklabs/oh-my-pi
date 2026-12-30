@@ -1,7 +1,27 @@
-import { vi } from "bun:test";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterAll, beforeAll, vi } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { isTuiTight, setTuiTight } from "@oh-my-pi/pi-tui";
 import { __resetDirsFromEnvForTests, getAgentDir, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+
+/** Scope settings for tests whose entry points would otherwise open agent.db. */
+export async function useInMemorySettings(cwd?: string): Promise<Disposable> {
+	resetSettingsForTest();
+	using cleanup = new DisposableStack();
+	cleanup.defer(resetSettingsForTest);
+	await Settings.init({ cwd, agentDir: cwd, inMemory: true });
+	return cleanup.move();
+}
+
+export function scopeInMemorySettingsForSuite(): void {
+	let settings: Disposable | undefined;
+	beforeAll(async () => {
+		settings = await useInMemorySettings();
+	});
+	afterAll(() => {
+		settings?.[Symbol.dispose]();
+		settings = undefined;
+	});
+}
 
 export interface SettingsTestState {
 	agentDir: string;

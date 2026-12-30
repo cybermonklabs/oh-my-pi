@@ -465,8 +465,8 @@ const retryable = (adapter: string, mariadb: boolean, k: number): Error =>
 const DEL_CONFIGS = [
 	{ name: "pgc", adapter: "postgres" as const, url: PG, cIndex: true },
 	{ name: "pgn", adapter: "postgres" as const, url: PG, cIndex: false },
-	{ name: "my-rc", adapter: "mysql" as const, url: MY, isolation: "READ COMMITTED" },
-	{ name: "my-rr", adapter: "mysql" as const, url: MY, isolation: "REPEATABLE READ" },
+	{ name: "my-rc", adapter: "mysql" as const, url: MY, isolation: "READ COMMITTED" as const },
+	{ name: "my-rr", adapter: "mysql" as const, url: MY, isolation: "REPEATABLE READ" as const },
 	{ name: "sqlite", adapter: "sqlite" as const, url: "sqlite" },
 ].filter(c => !process.env.RV4_DEL || process.env.RV4_DEL.split(",").includes(c.name));
 
@@ -492,173 +492,162 @@ for (const config of DEL_CONFIGS) {
 	it.skipIf(!config.url || !on("del"))(
 		`DEL ${config.name}: a file another store writes during a delete is kept whole or deleted whole, and a delete run again removes every row, part, id row and reference`,
 		async () => {
-			await using db = await openLeaseDb(config.adapter, config.url as string);
-			let before: string | undefined;
-			if (config.adapter === "mysql" && "isolation" in config) {
-				const [row] = await db.sql("SELECT @@global.transaction_isolation AS level");
-				before = String(row?.level).replaceAll("-", " ");
-				await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${config.isolation}`);
-			}
+			await using db = await openLeaseDb(config.adapter, config.url as string, {
+				isolation: "isolation" in config ? config.isolation : undefined,
+			});
 			const tally: Record<string, Record<string, number>> = {};
 			const bad: string[] = [];
-			try {
-				await (await db.open({ claims: false })).drain();
-				if (config.adapter === "postgres" && config.cIndex === false) {
-					await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
-				}
-				const hooked = { current: undefined as Counting | undefined };
-				const deleter = await db.open({
-					claims: false,
-					wrap: client => {
-						hooked.current = counting(client);
-						return hooked.current.client;
-					},
-				});
-				const writer = await db.open({ claims: false });
-				const image = imageBytes(7);
-				const hash = sha256(image);
-				writer.blobTier.store(hash, image, "image/png");
-				deleter.blobTier.store(hash, image, "image/png");
-				await writer.drain();
-				await deleter.drain();
-				// A session no case deletes names the blob, so no delete of a case's last reference deletes the blob's row:
-				// the references table names only blobs the blob table holds.
-				await writer.writeText(`${DIR}/keeper.jsonl`, `${header(ID_F)}${turn(`blob:sha256:${hash} keep`)}`);
-				await writer.drain();
-				const kept = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [`${DIR}/keeper.jsonl`]);
-				expect(kept.map(row => String(row.sha256))).toEqual([hash]);
-				const counter = hooked.current as Counting;
-				const mariadb = db.server === "mariadb";
-				let caseNo = 0;
-				const activeScenarios =
-					config.adapter === "sqlite" ? SCENARIOS.filter(scenario => !scenario.includes("retry")) : SCENARIOS;
-				for (const scenario of activeScenarios) {
-					const counts: Record<string, number> = {};
-					tally[scenario] = counts;
-					// The statements of the delete with nothing injected (k = 0 is that dry run), then one case per statement.
-					let statements = 0;
-					let injectedRetries = 0;
-					for (let k = 0; k <= statements && k < 80; k++) {
-						caseNo++;
-						const dir = `${DIR}/c${caseNo}`;
-						const P = fileOf(1, ID_A, dir);
-						const stem = `${P.slice(0, -".jsonl".length)}/`;
-						const SUBF = `${stem}Sub.jsonl`;
-						const LATE = `${stem}Late.jsonl`;
-						const bodyA = `${header(ID_A)}${turn(`blob:sha256:${hash} a`)}`;
-						const bodyB = `${header(ID_B)}${turn(`blob:sha256:${hash} b`)}`;
-						const bodySub = `${header(SUB)}${turn(`blob:sha256:${hash} s`)}`;
-						const bodyLate = `${header(SUB2)}${turn(`blob:sha256:${hash} l`)}`;
-						await deleter.writeText(P, bodyA);
-						if (scenario.includes("dir")) await deleter.writeText(SUBF, bodySub);
-						await deleter.drain();
-						await writer.refresh();
-						if (scenario.includes("stale")) {
-							await writer.unlink(P);
+			await (await db.open({ claims: false })).drain();
+			if (config.adapter === "postgres" && config.cIndex === false) {
+				await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
+			}
+			const hooked = { current: undefined as Counting | undefined };
+			const deleter = await db.open({
+				claims: false,
+				wrap: client => {
+					hooked.current = counting(client);
+					return hooked.current.client;
+				},
+			});
+			const writer = await db.open({ claims: false });
+			const image = imageBytes(7);
+			const hash = sha256(image);
+			writer.blobTier.store(hash, image, "image/png");
+			deleter.blobTier.store(hash, image, "image/png");
+			await writer.drain();
+			await deleter.drain();
+			// A session no case deletes names the blob, so no delete of a case's last reference deletes the blob's row:
+			// the references table names only blobs the blob table holds.
+			await writer.writeText(`${DIR}/keeper.jsonl`, `${header(ID_F)}${turn(`blob:sha256:${hash} keep`)}`);
+			await writer.drain();
+			const kept = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [`${DIR}/keeper.jsonl`]);
+			expect(kept.map(row => String(row.sha256))).toEqual([hash]);
+			const counter = hooked.current as Counting;
+			const mariadb = db.server === "mariadb";
+			let caseNo = 0;
+			const activeScenarios =
+				config.adapter === "sqlite" ? SCENARIOS.filter(scenario => !scenario.includes("retry")) : SCENARIOS;
+			for (const scenario of activeScenarios) {
+				const counts: Record<string, number> = {};
+				tally[scenario] = counts;
+				// The statements of the delete with nothing injected (k = 0 is that dry run), then one case per statement.
+				let statements = 0;
+				let injectedRetries = 0;
+				for (let k = 0; k <= statements && k < 80; k++) {
+					caseNo++;
+					const dir = `${DIR}/c${caseNo}`;
+					const P = fileOf(1, ID_A, dir);
+					const stem = `${P.slice(0, -".jsonl".length)}/`;
+					const SUBF = `${stem}Sub.jsonl`;
+					const LATE = `${stem}Late.jsonl`;
+					const bodyA = `${header(ID_A)}${turn(`blob:sha256:${hash} a`)}`;
+					const bodyB = `${header(ID_B)}${turn(`blob:sha256:${hash} b`)}`;
+					const bodySub = `${header(SUB)}${turn(`blob:sha256:${hash} s`)}`;
+					const bodyLate = `${header(SUB2)}${turn(`blob:sha256:${hash} l`)}`;
+					await deleter.writeText(P, bodyA);
+					if (scenario.includes("dir")) await deleter.writeText(SUBF, bodySub);
+					await deleter.drain();
+					await writer.refresh();
+					if (scenario.includes("stale")) {
+						await writer.unlink(P);
+						await writer.drain();
+					}
+					let pending: Promise<string> | undefined;
+					const startWrite = async (file: string, body: string): Promise<void> => {
+						pending = (async () => {
+							await writer.writeText(file, body);
 							await writer.drain();
-						}
-						let pending: Promise<string> | undefined;
-						const startWrite = async (file: string, body: string): Promise<void> => {
-							pending = (async () => {
-								await writer.writeText(file, body);
-								await writer.drain();
-							})().then(
-								() => "ok",
-								err => `failed: ${String((err as Error).message).slice(0, 60)}`,
-							);
-							// This bounds a real concurrent SQL write that may be blocked by this delete's transaction.
-							// A fake clock cannot advance the database's lock waits; always cancel the losing timer.
-							const delay = Promise.withResolvers<void>();
-							const timer = setTimeout(delay.resolve, 300);
-							try {
-								await Promise.race([pending, delay.promise]);
-							} finally {
-								clearTimeout(timer);
-							}
-						};
-						// SQLite runs one writer at a time: another store's write lands only before the delete's transaction.
-						const sqliteInside = config.adapter === "sqlite" && k > 1;
-						counter.arm(k === 0 ? Number.MAX_SAFE_INTEGER : k, async (query, inWriteTransaction) => {
-							if (
-								scenario.startsWith("A") ||
-								scenario.startsWith("B") ||
-								scenario.startsWith("E") ||
-								scenario.startsWith("F")
-							) {
-								if (!sqliteInside) await startWrite(P, bodyB);
-							} else if (scenario.startsWith("D")) {
-								if (!sqliteInside) await startWrite(LATE, bodyLate);
-							}
-							if ((scenario.startsWith("B") || scenario.startsWith("C")) && config.adapter !== "sqlite") {
-								// Inject only within the write transaction the store promises to run again.
-								if (inWriteTransaction && /^(SELECT|DELETE|INSERT|UPDATE|WITH)\b/.test(query)) {
-									injectedRetries++;
-									throw retryable(config.adapter, mariadb, k);
-								}
-							}
-						});
-						let opError = "";
+						})().then(
+							() => "ok",
+							err => `failed: ${String((err as Error).message).slice(0, 60)}`,
+						);
+						// This bounds a real concurrent SQL write that may be blocked by this delete's transaction.
+						// A fake clock cannot advance the database's lock waits; always cancel the losing timer.
+						const delay = Promise.withResolvers<void>();
+						const timer = setTimeout(delay.resolve, 300);
 						try {
-							if (scenario.includes("dir")) await deleter.deleteSessionWithArtifacts(P);
-							else await deleter.unlink(P);
-							await deleter.drain();
-						} catch (err) {
-							opError = String((err as Error).message).slice(0, 80);
+							await Promise.race([pending, delay.promise]);
+						} finally {
+							clearTimeout(timer);
 						}
-						if (scenario.includes("retry") && opError) {
-							bad.push(
-								`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}): retry did not succeed: ${opError}`,
-							);
-						}
-						const sent = counter.disarm();
-						if (k === 0) statements = sent;
-						const wrote = pending ? await pending : "none";
-						const states: string[] = [];
+					};
+					// SQLite runs one writer at a time: another store's write lands only before the delete's transaction.
+					const sqliteInside = config.adapter === "sqlite" && k > 1;
+					counter.arm(k === 0 ? Number.MAX_SAFE_INTEGER : k, async (query, inWriteTransaction) => {
 						if (
 							scenario.startsWith("A") ||
 							scenario.startsWith("B") ||
 							scenario.startsWith("E") ||
 							scenario.startsWith("F")
 						) {
-							const p = await stateOf(db, P, wrote === "ok" ? bodyB : bodyA, wrote === "ok" ? ID_B : ID_A, hash);
-							states.push(`P ${p}`);
-							if (p.startsWith("PARTIAL"))
-								bad.push(
-									`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) write=${wrote} op=${opError}: P ${p}`,
-								);
-							if (wrote === "none" && !opError && p !== "gone" && !sqliteInside)
-								bad.push(`${scenario} k=${k}: the delete ran and P is ${p}`);
-						} else {
-							const p = await stateOf(db, P, bodyA, ID_A, hash);
-							states.push(`P ${p}`);
-							const expected = opError ? "whole" : "gone";
-							if (p !== expected)
-								bad.push(
-									`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) op=${opError}: P ${p}, expected ${expected}`,
-								);
-							if (scenario.includes("dir")) {
-								const s = await stateOf(db, SUBF, bodySub, SUB, hash);
-								if (s !== expected)
-									bad.push(`${scenario} k=${k} op=${opError}: Sub ${s}, expected ${expected}`);
-							}
-							if (scenario.startsWith("D")) {
-								const l = await stateOf(db, LATE, bodyLate, SUB2, hash);
-								states.push(`Late ${l}`);
-								if (l.startsWith("PARTIAL"))
-									bad.push(
-										`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) write=${wrote}: Late ${l}`,
-									);
+							if (!sqliteInside) await startWrite(P, bodyB);
+						} else if (scenario.startsWith("D")) {
+							if (!sqliteInside) await startWrite(LATE, bodyLate);
+						}
+						if ((scenario.startsWith("B") || scenario.startsWith("C")) && config.adapter !== "sqlite") {
+							// Inject only within the write transaction the store promises to run again.
+							if (inWriteTransaction && /^(SELECT|DELETE|INSERT|UPDATE|WITH)\b/.test(query)) {
+								injectedRetries++;
+								throw retryable(config.adapter, mariadb, k);
 							}
 						}
-						const key = `${states.join(", ")}${opError ? " (delete failed)" : ""}`;
-						counts[key] = (counts[key] ?? 0) + 1;
+					});
+					let opError = "";
+					try {
+						if (scenario.includes("dir")) await deleter.deleteSessionWithArtifacts(P);
+						else await deleter.unlink(P);
+						await deleter.drain();
+					} catch (err) {
+						opError = String((err as Error).message).slice(0, 80);
 					}
-					if (scenario.startsWith("C") && injectedRetries === 0) {
-						bad.push(`${scenario}: no retryable conflict was injected`);
+					if (scenario.includes("retry") && opError) {
+						bad.push(
+							`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}): retry did not succeed: ${opError}`,
+						);
 					}
+					const sent = counter.disarm();
+					if (k === 0) statements = sent;
+					const wrote = pending ? await pending : "none";
+					const states: string[] = [];
+					if (
+						scenario.startsWith("A") ||
+						scenario.startsWith("B") ||
+						scenario.startsWith("E") ||
+						scenario.startsWith("F")
+					) {
+						const p = await stateOf(db, P, wrote === "ok" ? bodyB : bodyA, wrote === "ok" ? ID_B : ID_A, hash);
+						states.push(`P ${p}`);
+						if (p.startsWith("PARTIAL"))
+							bad.push(
+								`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) write=${wrote} op=${opError}: P ${p}`,
+							);
+						if (wrote === "none" && !opError && p !== "gone" && !sqliteInside)
+							bad.push(`${scenario} k=${k}: the delete ran and P is ${p}`);
+					} else {
+						const p = await stateOf(db, P, bodyA, ID_A, hash);
+						states.push(`P ${p}`);
+						const expected = opError ? "whole" : "gone";
+						if (p !== expected)
+							bad.push(
+								`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) op=${opError}: P ${p}, expected ${expected}`,
+							);
+						if (scenario.includes("dir")) {
+							const s = await stateOf(db, SUBF, bodySub, SUB, hash);
+							if (s !== expected) bad.push(`${scenario} k=${k} op=${opError}: Sub ${s}, expected ${expected}`);
+						}
+						if (scenario.startsWith("D")) {
+							const l = await stateOf(db, LATE, bodyLate, SUB2, hash);
+							states.push(`Late ${l}`);
+							if (l.startsWith("PARTIAL"))
+								bad.push(`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) write=${wrote}: Late ${l}`);
+						}
+					}
+					const key = `${states.join(", ")}${opError ? " (delete failed)" : ""}`;
+					counts[key] = (counts[key] ?? 0) + 1;
 				}
-			} finally {
-				if (before) await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${before}`);
+				if (scenario.startsWith("C") && injectedRetries === 0) {
+					bad.push(`${scenario}: no retryable conflict was injected`);
+				}
 			}
 			console.log(
 				`DEL ${config.name} ${db.server} ${JSON.stringify({ tally, bad: bad.length, examples: bad.slice(0, 25) })}`,
