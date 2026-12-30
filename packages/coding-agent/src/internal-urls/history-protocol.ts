@@ -25,28 +25,12 @@
  *   compaction's first kept entry. Not gated on experimental context management.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-<<<<<<< HEAD
 import type { AssistantMessage, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-||||||| 571236a1085b
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-=======
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { prompt, stringifyDeepJson } from "@oh-my-pi/pi-utils";
->>>>>>> 0937feb22ad2
+import { isRecord, prompt, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
-<<<<<<< HEAD
-import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
-import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
-||||||| 571236a1085b
-import type { AgentRef } from "../registry/agent-registry";
-import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
-=======
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import {
 	callerArtifactDir,
@@ -59,7 +43,6 @@ import {
 	resolveRosterRoot,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
->>>>>>> 0937feb22ad2
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -83,8 +66,8 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
-<<<<<<< HEAD
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
+<<<<<<< HEAD
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 ||||||| 571236a1085b
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
@@ -605,7 +588,6 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 		lines.push(`From entry: ${entry.fromId}`, "", summaryText(entry.summary, includeThinking));
 		return;
 	}
-<<<<<<< HEAD
 	if (!includeThinking && entry.type === "custom_message" && entry.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
 		lines.push("[archived reasoning omitted]");
 		return;
@@ -614,30 +596,19 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 		// This diagnostic record stores even the private partial response that never became a message.
 		const data = isRecord(entry.data) ? entry.data : {};
 		lines.push(
-			jsonFence(
-				JSON.stringify(
-					{
-						customType: entry.customType,
-						provider: data.provider,
-						model: data.model,
-						stopType: data.stopType,
-						category: data.category,
-						requestId: data.requestId,
-						usage: data.usage,
-					},
-					null,
-					2,
-				),
-			),
+			entryJsonFence({
+				customType: entry.customType,
+				provider: data.provider,
+				model: data.model,
+				stopType: data.stopType,
+				category: data.category,
+				requestId: data.requestId,
+				usage: data.usage,
+			}),
 		);
 		return;
 	}
-	lines.push(jsonFence(JSON.stringify(entry, null, 2) ?? "null"));
-||||||| 571236a1085b
-	lines.push(jsonFence(JSON.stringify(entry, null, 2) ?? "null"));
-=======
 	lines.push(entryJsonFence(entry));
->>>>>>> 0937feb22ad2
 }
 
 /**
@@ -746,7 +717,7 @@ function appendArchivedArguments(lines: string[], args: ToolCall["arguments"]): 
 		const label = escapeHarnessTags(key);
 		const value = args[key];
 		const text = escapeHarnessTags(
-			typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value)),
+			typeof value === "string" ? value : (stringifyDeepJson(value, { space: 2 }) ?? String(value)),
 		);
 		if (text.includes("\n")) lines.push(`${label}:`, codeFence(text, typeof value === "string" ? "text" : "json"));
 		else lines.push(`${label}: ${text}`);
@@ -1110,9 +1081,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			};
 		}
 
+		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 <<<<<<< HEAD
 		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
-		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 ||||||| 571236a1085b
 		const { ref, visible, preferredArtifactDir } = await this.#lookup(agentId, context);
 =======
@@ -1143,38 +1114,16 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
 
-<<<<<<< HEAD
 		if (!ref.session && !ref.sessionFile) {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
+<<<<<<< HEAD
 			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader);
 			if (retained) return { ...retained, url: url.href };
 ||||||| 571236a1085b
-		const notes: string[] = [];
-		let messages: readonly AgentMessage[];
-		if (ref.session) {
-			messages = ref.session.messages;
-			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile);
-			notes.push(`Source: session file (read-only, ${ref.status})`);
-		} else {
-			// No live session and no retained sessionFile — try the disk scan before
-			// giving up, in case the transcript lingers under an artifacts dir.
 			const disk = await this.#resolveFromDisk(url, ref.id, preferredArtifactDir);
 			if (disk) return { ...disk, url: url.href };
 =======
-		const notes: string[] = [];
-		let messages: readonly AgentMessage[];
-		if (ref.session) {
-			messages = ref.session.messages;
-			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
-			notes.push(`Source: session file (read-only, ${ref.status})`);
-		} else {
-			// No live session and no retained sessionFile — try the disk scan before
-			// giving up, in case the transcript lingers under an artifacts dir.
 			const disk = await this.#findOnDisk(ref.id, storage, preferredArtifactDir);
 			if (disk) return this.#renderDiskTranscript(url, disk, storage);
 >>>>>>> 0937feb22ad2
