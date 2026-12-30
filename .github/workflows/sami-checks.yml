@@ -65,8 +65,9 @@
 #     own as soon as it ends. The summary has a row for each of the two jobs, read from that job's
 #     result; a drift fails rust_test's row.
 #   - macOS and Windows: platform-checks.yml (the fork's platform checks, a called workflow) builds
-#     pi-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest;
-#     the summary reads its own report (pc-report) as one unit per platform.
+#     the tests of pi-shell, pi-vfs and pi-walker once per platform on macos-15 and windows-2025 and
+#     runs them under nextest; the summary reads its own report (pc-report) as one unit per platform
+#     and crate.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A

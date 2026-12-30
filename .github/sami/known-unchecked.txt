@@ -1,0 +1,39 @@
+# Known-unchecked tests: each test that is UNCHECKED on a leg for a reason the leg cannot change,
+# with the leg and the reason. A test is UNCHECKED when it ran, checked nothing and said so: its own
+# thread's panic payload's first line starts `UNKNOWN:` (.github/sami/nextest_outcomes.py). That is
+# neither a pass nor a failure. A Rust test that cannot check what it is for on a leg panics so; it
+# never prints `UNKNOWN:` and returns, which would pass having checked nothing (sc.py skip-forms
+# fails on such a print). Where another leg can check the test, the reason names that leg.
+# Read by .github/sami-checks/sc.py (the summary) and .github/platform-checks/pc.py (the platform
+# report), both through .github/sami/known_unchecked.py, by one rule:
+# - an UNCHECKED test listed for its leg is reported with this reason (its unit reads KNOWN);
+# - an UNCHECKED test not listed for its leg fails the gate (its unit reads UNKNOWN, naming it);
+# - a listed test that passed on its leg, or that its leg no longer has, is reported as stale;
+# - a list that cannot be read (missing, a symbolic link, a malformed line, a repeated entry) stops
+#   the summary and the platform report, each naming this file.
+# One per line, tab-separated: <row> <user> <unit> <test> <reason>.
+# Rows and users as sc.py ROWS names them (set-runner, set-root, workspace, gv-set-uid1000, ...;
+# user runner or root, uid1000 on the gVisor rows), and on the platform rows macos, windows (and
+# ubuntu, for a dispatch of platform-checks.yml) with user runner (root for an ubuntu leg as root).
+# The unit is the row's unit: a binary of the pi-shell set, `*` (any unit of the row) on the rows
+# whose units are shards (ts-ca, workspace, the Rust rows: sc.py ANY_UNIT_ROWS), and on the
+# platform rows the crate of the test's binary (pi-shell, pi-vfs or pi-walker). The test is named as the row's results
+# name it: on the workspace and platform rows <binary>::<test path>, on the pi-shell set rows the
+# libtest name inside its binary.
+
+# The workspace rows (nextest, each test in a process of its own), as the runner's user: these need
+# root for what they check; the workspace root row checks it, and so does rust_test's run of each
+# alone as root (.github/sami/rust-test-root-alone.txt).
+workspace	runner	*	pi-vfs::dir_handle::tests::unix::chown_at_changes_the_entry_named	not root, so chown_at to other ids, and of a symlink itself, is not checked here; the workspace root row and rust_test's root-alone run check it
+workspace	runner	*	pi-vfs::dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode	not root, so no directory of another user can be put at the name and the second half is not checked here; the workspace root row and rust_test's root-alone run check it
+# The workspace rows as root: root's unlink of the sidecar does not fail, so the refusal this test
+# checks cannot happen; the workspace runner row checks it.
+workspace	root	*	pi-natives::ipc::unix::tests::remove_bind_lock_fails_and_reports_no_removal_when_the_sidecar_stays	as root the unlink of the sidecar does not fail, so no refusal is checked here; the workspace runner row checks it
+# The gVisor rows: gVisor has no /proc/sys/fs/protected_fifos, so no plain open is refused in a
+# sticky directory and there is nothing to compare with; the host set and lib4 rows check it
+# (host.sh sets fs.protected_fifos to 1), as user and root, and so do rust_test's sticky-directory
+# runs (rust-test.sh).
+gv-set-uid1000	uid1000	pi-shell	sys::fs::fifo::tests::an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is	gVisor has no /proc/sys/fs/protected_fifos, so nothing is refused to compare with; the host set-runner row checks it
+gv-set-root	root	pi-shell	sys::fs::fifo::tests::an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is	gVisor has no /proc/sys/fs/protected_fifos, so nothing is refused to compare with; the host set-root row checks it
+gv-lib4-uid1000	uid1000	pi-shell	sys::fs::fifo::tests::an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is	gVisor has no /proc/sys/fs/protected_fifos, so nothing is refused to compare with; the host lib4 row checks it
+gv-lib4-root	root	pi-shell	sys::fs::fifo::tests::an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is	gVisor has no /proc/sys/fs/protected_fifos, so nothing is refused to compare with; the host set-root row checks it as root

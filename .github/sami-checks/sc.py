@@ -16,9 +16,11 @@
   sc.py clippy-baseline LOG CRATE DIR METADATA   one crate's findings as clippy-baseline.txt lines (to regenerate it);
                                            a crate not linted whole keeps its baseline lines
   sc.py platforms PC OUT                   one result per platform from platform-checks' pc-report under PC
-  sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
+  sc.py summary RESULTS BUILD [KNOWN [KNOWN_UNCHECKED]]
+                                           the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
-                                           passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
+                                           passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read;
+                                           KNOWN_UNCHECKED is the known-unchecked list (default: .github/sami/known-unchecked.txt)
   sc.py unreadable-pass SUMMARY VERDICT WHY   a passing summary's report that could not be written (WHY): the verdict
                                            file and SUMMARY read UNKNOWN, and the new exit line on stdout
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
@@ -81,15 +83,20 @@ gives no verdict for, a memory bench that did not build, did not end on its own 
 target line, a subagent memory test that printed no result record of the row's measurement or
 whose record, exit and bun's summary disagree, and a unit the plan expects that no job reported, or that two jobs reported,
 are UNKNOWN, and so is every row they belong to unless another unit of it failed (a fault outranks
-a unit that could not be read). A test that passed after printing a skip marker, and a test whose
-every failed attempt ended with a panic whose payload begins `UNKNOWN:` on its first line (it ran
-and checked nothing, so it is no more a failure than a pass),
-compared nothing: it is counted apart, named, and its unit is UNKNOWN, unless each of its skip
-lines is a sub-case that partial-skips.txt lets that test skip and the entry's witness line is in
-its output (then it passes and is listed as partial), it passed as the other user, or
-known-failures.txt names each of its skip lines for that row and user (`skips: `; then it reads
-KNOWN). One attempt that genuinely failed makes the test a failure: that attempt is the only
-evidence there is, and a marker on a later payload line names nothing.
+a unit that could not be read). A test that passed after printing a skip marker compared nothing:
+it is counted apart, named, and its unit is UNKNOWN, unless each of its skip lines is a sub-case
+that partial-skips.txt lets that test skip and the entry's witness line is in its output (then it
+passes and is listed as partial), it passed as the other user, or known-failures.txt names each of
+its skip lines for that row and user (`skips: `; then it reads KNOWN). A test whose every failed
+attempt ended with a panic whose payload begins `UNKNOWN:` on its first line is UNCHECKED (it ran
+and checked nothing, so it is no more a failure than a pass): it is counted apart and named, and
+the known-unchecked list (.github/sami/known-unchecked.txt, read through .github/sami/
+known_unchecked.py, as pc.py reads it) alone answers for it: listed for its row, user and unit, it
+reads KNOWN with the list's reason; not listed, its unit reads UNKNOWN, which fails the gate; a
+pass as the other user covers no UNCHECKED test. A listed test that passed is reported as stale,
+and a list that cannot be read stops the summary, naming it. One attempt that genuinely failed
+makes the test a failure: that attempt is the only evidence there is, and a marker on a later
+payload line names nothing.
 A test that started and never ended is named. A failure with a `flaky: ` entry reads KNOWN
 only when the test passed in a retry of its whole unit in the same job (the unit's command again,
 at most twice; on the platform rows, nextest's own retry of the test's own process).
@@ -153,9 +160,12 @@ ORPHAN_CONTROL_TESTS = tuple(f"testkit::suites::orphan_jobs::{t}" for t in (
 # Seconds a pi-shell binary is assumed to take when the weights file does not name it.
 DEFAULT_WEIGHT = 5.0
 # The platform rows: platform-checks.yml, called on the candidate, tests these crates on these
-# platforms (the fork's hand-run platform rows: pi-shell, macOS and Windows).
+# platforms (the fork's hand-run platform rows were pi-shell's, on macOS and Windows; pi-vfs and
+# pi-walker hold tests that run only on Windows or macOS, which no other row runs). Each crate is a
+# unit of each platform row: a test is in the unit of its binary's crate (platform_crate).
 PLATFORMS = ("macos", "windows")
-PLATFORM_CRATES = "pi-shell"
+PLATFORM_UNITS = ("pi-shell", "pi-vfs", "pi-walker")
+PLATFORM_CRATES = ",".join(PLATFORM_UNITS)
 # Each platform's tests run in this many parallel legs, one nextest partition each (count:k/N).
 PLATFORM_PARTITIONS = 3
 # A failed platform test runs once more (nextest retries): one that then passes reads FLAKY, which
@@ -215,6 +225,27 @@ def _load_outcomes(path=OUTCOMES_AT):
 
 
 OUTCOMES = _load_outcomes()
+# The known-unchecked list: each test that is UNCHECKED on a leg (its own thread's panic payload's
+# first line starts `UNKNOWN:`), with the leg and the reason. One reader, .github/sami/
+# known_unchecked.py, which .github/platform-checks/pc.py loads too, so both read one list by one
+# rule: a listed UNCHECKED test is reported with its reason, an unlisted one fails the gate, a
+# listed test that passed is reported as stale, and a list that cannot be read stops the reader.
+KNOWN_UNCHECKED_AT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sami",
+                                  "known_unchecked.py")
+KNOWN_UNCHECKED = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sami",
+                               "known-unchecked.txt")
+
+
+def _load_known_unchecked(path=KNOWN_UNCHECKED_AT):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("known_unchecked", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+KU = _load_known_unchecked()
 
 
 def unchecked_payload(tag, type_, text, test_names=()):
@@ -247,8 +278,8 @@ ROWS = (
     ("TypeScript suites", "ts-small"),
     ("coding-agent --isolate", "ts-ca"),
     ("check:ts", "checkts"),
-    ("macOS: pi-shell, platform checks", "macos"),
-    ("Windows: pi-shell, platform checks", "windows"),
+    ("macOS: pi-shell, pi-vfs, pi-walker, platform checks", "macos"),
+    ("Windows: pi-shell, pi-vfs, pi-walker, platform checks", "windows"),
     ("clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
     ("skip prints the summary reads", "skipforms"),
     ("pi-shell set, gVisor (uid 1000)", "gv-set-uid1000"),
@@ -588,7 +619,7 @@ def cmd_shard(who, n, k, meta, weights_path):
 
 
 def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=0, failures=(), tests=(),
-           note="", self_skipped=(), partial=(), skip_lines=None, retries=None, unreadable=None):
+           note="", self_skipped=(), partial=(), skip_lines=None, retries=None, unreadable=None, unchecked=()):
     return {
         "row": row,
         "unit": unit,
@@ -600,6 +631,10 @@ def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=
         "failed": failed,
         "ignored": ignored,
         "self_skipped": list(self_skipped),
+        # The tests of self_skipped that are UNCHECKED: each failed attempt of theirs said, in its own
+        # thread's panic payload's first line, that it checked nothing. The known-unchecked list
+        # alone answers for these (the summary): no `skips: ` entry, and no pass as the other user.
+        "unchecked": list(unchecked),
         # Every skip line of each test in self_skipped, which known-failures.txt's `skips: ` entries
         # match: a test reads as a known skip only when each of its lines matches, so none is dropped.
         "skip_lines": {n: list(ls) for n, ls in (skip_lines or {}).items()},
@@ -701,8 +736,14 @@ def libtest_event(line):
 def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
-    `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later."""
+    `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later.
+    A failed test whose captured output's first panic is its own thread's, with `UNKNOWN:` as that
+    payload's first line (unchecked_payload, the shared table's rule), is UNCHECKED: it checked
+    nothing and said so, which is neither a pass nor a failure. It is counted apart (unchecked, and
+    among the self-skips, with that payload line as its skip line), never among the failures, and
+    the binary's exit and suite counts are read with it where libtest counts it, as failed."""
     started, ended, slow, times, failures, skipped, partial, skip_lines, oks = set(), set(), set(), {}, [], [], [], {}, set()
+    unchecked = []
     passed = failed = ignored = 0
     suite_end = None
     rules = partial_rules(partial_path)
@@ -737,8 +778,14 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
                 elif e == "ignored":
                     ignored += 1
                 else:
-                    failed += 1
-                    failures.append(name)
+                    said = unchecked_payload("failure", "", ev.get("stdout") or "", (name,))
+                    if said:
+                        unchecked.append(name)
+                        skipped.append(name)
+                        skip_lines[name] = [said]
+                    else:
+                        failed += 1
+                        failures.append(name)
                 if "exec_time" in ev:
                     times[name] = float(ev["exec_time"])
     try:
@@ -765,13 +812,15 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
             unmatched.append(nr)
     # A test that printed a skip marker is no pass on any path out of here, so it leaves `passed`
     # now and not at the verdict: every consumer then reads the same count. `ran_passed` keeps
-    # libtest's own count, which holds it, for the check against the suite event below.
+    # libtest's own count, which holds it, for the check against the suite event below. An
+    # UNCHECKED test was never in `passed`; libtest counted it failed, so `counted` holds it.
     ran_passed = passed
-    passed -= len(skipped)
+    passed -= len(skipped) - len(unchecked)
+    counted = failed + len(unchecked)
 
     def r(status, note=""):
         return result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
-                      partial, skip_lines)
+                      partial, skip_lines, unchecked=unchecked)
 
     if code not in (0, 101):
         note = f"exit {exit_code}: the binary did not finish"
@@ -782,11 +831,12 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
         return r("UNKNOWN", note)
     if suite_end is None:
         return r("UNKNOWN", "no suite result read (was it run with --format json?)")
-    if (suite_end.get("passed"), suite_end.get("failed")) != (ran_passed, failed):
+    if (suite_end.get("passed"), suite_end.get("failed")) != (ran_passed, counted):
         return r("UNKNOWN", f"the suite says passed={suite_end.get('passed')} failed={suite_end.get('failed')}, "
-                            f"the events {ran_passed} and {failed}")
-    if (code == 0) != (failed == 0):
-        return r("UNKNOWN", f"exit {exit_code} with {failed} failed")
+                            f"the events {ran_passed} and {counted}")
+    if (code == 0) != (counted == 0):
+        said = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
+        return r("UNKNOWN", f"exit {exit_code} with {counted} failed{said}")
     if unmatched and not failed:
         return r("UNKNOWN", "NOT-RUN line(s) that name no one passing test: " + ", ".join(unmatched[:10]))
     res = r("FAIL" if failed else "PASS")
@@ -1003,7 +1053,7 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
 
     def r(s, note=""):
         return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
-                      partial, skip_lines, retries, unreadable)
+                      partial, skip_lines, retries, unreadable, unchecked)
 
     if code not in ok_exits + fail_exits:
         return r("UNKNOWN", f"exit {exit_code}: the run did not finish")
@@ -1458,22 +1508,35 @@ def unread_said(test, text):
     return f"{os.path.basename(__file__)}: {what}: {test}: {text}"
 
 
+def platform_crate(name):
+    """The crate of a platform test or binary: the first part of its nextest binary id (a crate's
+    lib binary is named by the crate, each other binary `<crate>::<target>`)."""
+    return name.split("::", 1)[0]
+
+
 def platform_results(pc_dir, commit):
-    """One result per platform in PLATFORMS from the platform checks' own report (pc-report:
-    summary.md, verdicts.tsv, tests.tsv) and each leg's meta.env and JUnit report, all found
-    under pc_dir. The verdict is the report's own, for the head tree and the runner's user: PASS
-    reads PASS; FAIL, TIMEOUT and FLAKY read FAIL with each test that did not pass named; any
-    other verdict, a report of another commit, or a platform it gives no verdict for reads UNKNOWN.
-    An UNKNOWN names the head build's failure on that platform, when its build record
-    (pc-build-<platform>-head) shows one, with the first compiler error."""
+    """One result per platform in PLATFORMS and crate in PLATFORM_UNITS from the platform checks'
+    own report (pc-report: summary.md, verdicts.tsv, tests.tsv) and each leg's meta.env, list.json
+    and JUnit report, all found under pc_dir. The verdict is the report's own, for the head tree and
+    the runner's user, and covers every crate of the platform: PASS reads PASS; FAIL, TIMEOUT and
+    FLAKY read FAIL; KNOWN (each test that checked nothing is on the known-unchecked list, which
+    pc.py reads too) reads as a pass whose UNCHECKED tests the summary then reads against that list;
+    any other verdict, a report of another commit, or a platform it gives no verdict for reads
+    UNKNOWN in each crate's unit. Under a verdict it could read, a crate's unit is FAIL when a test
+    of that crate did not pass (each named), PASS when every test of it passed, and UNKNOWN when the
+    report holds no test of it (nothing of it was checked) or when a test of it has a shape no row
+    of the outcome table names and no failure of that crate can be read. A test tests.tsv reads
+    UNCHECKED is no failure: it is carried apart (unchecked, and among the self-skips, with the
+    payload lines its JUnit case said), so the summary's list answers for it. An UNKNOWN names the
+    head build's failure on that platform, when its build record (pc-build-<platform>-head) shows
+    one, with the first compiler error."""
     where = {}
     for dirpath, _, names in os.walk(pc_dir):
         for n in names:
             where.setdefault(n, []).append(os.path.join(dirpath, n))
-    unit = PLATFORM_CRATES
 
     def unknown(note):
-        return [result(p, unit, "runner", "UNKNOWN", "-", 0, note=note) for p in PLATFORMS]
+        return [result(p, c, "runner", "UNKNOWN", "-", 0, note=note) for p in PLATFORMS for c in PLATFORM_UNITS]
 
     if len(where.get("verdicts.tsv", ())) != 1:
         return unknown(f"the platform checks' report (pc-report) was not read: {len(where.get('verdicts.tsv', ()))} verdicts.tsv found")
@@ -1513,8 +1576,8 @@ def platform_results(pc_dir, commit):
         lines = [v.get("verdict", "") for v in verdicts if key(v)]
         if len(lines) != 1:
             bf = build_failure(p)
-            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
-                              f"for the head on {p}, not 1" + (f"; {bf}" if bf else "")))
+            out += [result(p, c, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
+                           f"for the head on {p}, not 1" + (f"; {bf}" if bf else "")) for c in PLATFORM_UNITS]
             continue
         line = lines[0]
         mine = [t for t in tests if key(t)]
@@ -1528,14 +1591,33 @@ def platform_results(pc_dir, commit):
         # `named` maps each failure as it is shown to the test's own key (binary::test), the key the
         # leg's JUnit report gives it: the verdict after a timeout's name is for display only, and
         # every lookup of what the reader read of that test goes through the test's own key.
-        bad, named = [], {}
+        bad, named, unchecked = [], {}, []
         for t in mine:
             v = t.get("verdict")
-            if v != "PASS":
+            if v == "UNCHECKED":
+                unchecked.append(f"{t.get('binary')}::{t.get('test')}")
+            elif v != "PASS":
                 shown = f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})")
                 bad.append(shown)
                 named[shown] = f"{t.get('binary')}::{t.get('test')}"
         times, retries, unrecorded, unnamed, unreadable, kinds, unread_legs = [], {}, [], [], {}, {}, 0
+        # The payload lines each JUnit case said it checked nothing with, per test: the self-skip
+        # lines the summary's known-unchecked list is matched against.
+        unknown_said = {}
+        # The ignored tests the filter selects, per crate, from each leg's own test list (nextest's
+        # list, as pc.py reads it): the verdict line counts them for the platform as a whole.
+        ignored = {}
+        for _, d in legs.get(p, ()):
+            try:
+                suites = json.load(open(os.path.join(d, "list.json"), encoding="utf-8")).get("rust-suites") or {}
+            except (OSError, ValueError, AttributeError):
+                continue
+            for binary, suite in suites.items():
+                cases = (suite or {}).get("testcases") or {}
+                items = cases.items() if isinstance(cases, dict) else ((c.get("name"), c) for c in cases)
+                for name, case in items:
+                    if case.get("ignored") and (case.get("filter-match") or {}).get("status") == "matches":
+                        ignored.setdefault(platform_crate(binary), set()).add(f"{binary}::{name}")
         for _, d in legs.get(p, ()):
             try:
                 cases = list(junit_cases(os.path.join(d, "junit.xml")))
@@ -1552,7 +1634,10 @@ def platform_results(pc_dir, commit):
                 said_skip = skip_reading(c[0], c[3], rules) if c[1] == "ok" else None
                 if said_skip and not said_skip[1]:
                     kinds[c[0]].add(SAID_NO_CHECK)
-                outcomes, first, elements, _, case_unnamed = c[4]
+                outcomes, first, elements, case_said, case_unnamed = c[4]
+                for s in case_said:
+                    if s not in unknown_said.setdefault(c[0], []):
+                        unknown_said[c[0]].append(s)
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
                 if len(outcomes) != elements:
@@ -1633,16 +1718,18 @@ def platform_results(pc_dir, commit):
                 named[n] = n
         secs = max((int(kv.get("run_seconds") or 0) for kv, _ in legs.get(p, ())), default=0)
         exit_code = ",".join(kv.get("run_exit", "?") for kv, _ in legs.get(p, ())) or "-"
-        ign = re.search(r"\bignored=(\d+)", line)
         # The report reads a leg that holds a shape no row names UNKNOWN over the verdict it counted
         # (pc.py leg_line). Where this reader names such shapes too, it weighs the counted verdict
         # below, as it weighs its own: a failure it can read outranks a test it cannot.
         word = line.split(" ", 1)[0]
         if word == "UNKNOWN" and unnamed and LEG_COUNTED in line:
             word = line.split(LEG_COUNTED, 1)[1].split(" ", 1)[0]
-        status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(word, "UNKNOWN")
+        status = {"PASS": "PASS", "KNOWN": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(word, "UNKNOWN")
         note = line if status == "UNKNOWN" else ""
-        if (status == "PASS" and (bad or not mine)) or (status == "FAIL" and not bad):
+        # A KNOWN verdict holds a test that checked nothing and PASS holds none: a report that says
+        # otherwise disagrees with its own test list.
+        if ((status == "PASS" and (bad or not mine or (word == "KNOWN") != bool(unchecked)))
+                or (status == "FAIL" and not bad)):
             status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
         # The report's line names tests its list did not select (pc.py classify); where this reader
         # did not read every leg report of the platform, the note says so. Each of those tests is
@@ -1725,32 +1812,55 @@ def platform_results(pc_dir, commit):
                 "`unreadable` names each)"])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        # The passed column counts every test a leg's JUnit report read as passed, placed or not
-        # (the note counts the ones it does not name), and no test that is a failure of the unit: a
-        # test no leg read here holds is in none, and a pass whose failure the line reads in a leg not
-        # read here is that failure.
-        passed_count = len(passed_here) - len(contradicted) + len([n for n in unplaced if n not in bad])
-        res = result(p, unit, "runner", status, exit_code, secs, passed_count,
-                     len(bad), int(ign.group(1)) if ign else 0, bad, times, note,
-                     retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
-                     unreadable=dict({f: unreadable[named[f]] for f in bad if unreadable.get(named[f])},
-                                     **{n: unreadable[n] for n in unplaced + unaccounted if n not in bad}))
-        if contradicted or unplaced_unnamed or unaccounted_failed:
-            res["contradicted"] = contradicted + unplaced_unnamed + unaccounted_failed
-        if unread:
-            res["unread"] = unread
-        # The listed tests no leg report read here holds: tests.tsv still says what each did, so a
-        # known-failure entry of one that passed reads "passed", as with its leg.
-        if listed - ran:
-            res["listed_unread"] = sorted(listed - ran)
-        out.append(res)
+        for c in PLATFORM_UNITS:
+            mine_c = [t for t in mine if platform_crate(t.get("binary") or "") == c]
+            bad_c = [f for f in bad if platform_crate(named[f]) == c]
+            unchecked_c = [n for n in unchecked if platform_crate(n) == c]
+            # The crate's tests its leg's JUnit report holds and the report's test list does not
+            # (above): one that did not pass is among its failures; one that passed is no pass
+            # either, so a crate that would read PASS with one reads UNKNOWN, naming it.
+            unplaced_c = [n for n in unplaced if platform_crate(n) == c]
+            unplaced_failed_c = [n for n in unplaced_failed if platform_crate(n) == c]
+            # The tests of this crate whose outcome no row names: under a verdict it could read, the
+            # crate reads UNKNOWN for them unless a failure of the crate can be read, which outranks
+            # them (the unit then fails, naming them), as the platform's verdict weighs them above.
+            unnamed_c = [u for u in dict.fromkeys(unnamed) if platform_crate(u) == c]
+            readable_c = [f for f in bad_c if not unreadable.get(named[f])]
+            told_c = f"{os.path.basename(__file__)}: a result this reader has no row for: " + "; ".join(unnamed_c)
+            status_c, note_c = status, note
+            if status in ("PASS", "FAIL"):
+                if not mine_c:
+                    status_c, note_c = "UNKNOWN", (f"the platform checks' report holds no test of {c} for the head on {p}, "
+                                                   f"so nothing of it was checked ({line})")
+                elif unnamed_c and not readable_c:
+                    status_c, note_c = "UNKNOWN", told_c
+                else:
+                    status_c, note_c = ("FAIL" if bad_c else "PASS"), (told_c if unnamed_c else "")
+                if unplaced_c:
+                    status_c = "UNKNOWN" if status_c == "PASS" else status_c
+                    note_c = "; ".join(([note_c] if note_c else []) + [
+                        f"{os.path.basename(__file__)}: the leg's JUnit report holds tests the platform report's test "
+                        "list does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in unplaced_c)])
+            res = result(p, c, "runner", status_c, exit_code, secs, len(mine_c) - len(bad_c) + len(unplaced_failed_c) - len(unchecked_c),
+                         len(bad_c),
+                         len(ignored.get(c, ())), bad_c, [x for x in times if platform_crate(x[0]) == c], note_c,
+                         self_skipped=unchecked_c,
+                         skip_lines={n: unknown_said.get(n) or [f"UNKNOWN: (the platform report reads {n} UNCHECKED)"] for n in unchecked_c},
+                         retries={f: retries[named[f]] for f in bad_c if retries.get(named[f])},
+                         unreadable=dict({f: unreadable[named[f]] for f in bad_c if unreadable.get(named[f])},
+                                         **{n: unreadable[n] for n in unplaced_c if n not in unplaced_failed}),
+                         unchecked=unchecked_c)
+            contradicted_c = [n for n in contradicted + unplaced_unnamed if platform_crate(n) == c]
+            if contradicted_c:
+                res["contradicted"] = contradicted_c
+            out.append(skip_verdict(res))
     return out
 
 
 def cmd_platforms(pc_dir, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", "")):
-        json.dump(r, open(os.path.join(out_dir, f"{r['row']}.json"), "w", encoding="utf-8"))
+        json.dump(r, open(os.path.join(out_dir, f"{r['row']}-{r['unit']}.json"), "w", encoding="utf-8"))
         print(f"PLATFORM {r['row']} {r['status']}: {r['passed']} passed, {r['failed']} not passed {r['note']}")
 
 
@@ -1796,7 +1906,8 @@ def expected_units(build_dir):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
-        exp.append((p, PLATFORM_CRATES, "runner"))
+        for c in PLATFORM_UNITS:
+            exp.append((p, c, "runner"))
     for c in CLIPPY_CRATES:
         exp.append(("clippy", c, "runner"))
     exp.append(("skipforms", "tree", "runner"))
@@ -1892,6 +2003,18 @@ def known_skip(skips, row, who, unit, test, lines):
     return "; ".join(used)
 
 
+def read_known_unchecked(path=None):
+    """The known-unchecked list (KNOWN_UNCHECKED unless PATH names another), read through its one
+    reader (KU, .github/sami/known_unchecked.py): (row, user, unit, test) -> reason, a unit of `*`
+    only on ANY_UNIT_ROWS. A list that cannot be read stops sc.py with a message naming it, which the
+    summary (summary_main) turns into its exit 2: without the list no UNCHECKED test can be read as
+    listed, and no stale entry can be named."""
+    try:
+        return KU.read(path or KNOWN_UNCHECKED, ANY_UNIT_ROWS)
+    except KU.Unreadable as e:
+        sys.exit(f"::error::{e}")
+
+
 def rust_literals(text):
     """The string literals of Rust source (plain, byte and raw), comments and chars left out:
     [(offset, text)]."""
@@ -1951,11 +2074,22 @@ PRINT_CALL = re.compile(r"\b(?:e?print(?:ln)?|writeln|write)!\s*\(")
 
 def printed(text, off):
     """Whether the literal at `off` is an argument of a print macro: eprintln!, println!, eprint!,
-    print!, or write!/writeln! to std::io::stderr() or stdout() (pi-shell's say_not_run)."""
+    print!, or write!/writeln! to std::io::stderr() or stdout() (pi-shell's say_not_run). A call
+    is open at `off` when no `)` between its `(` and the literal closes it: parentheses are counted
+    in order, outside string literals. Counting them in total read a literal after a closed print
+    and an open `panic!(` (one of each) as printed."""
     window = text[max(0, off - 400):off]
     for m in reversed(list(PRINT_CALL.finditer(window))):
-        inner = window[m.end():]
-        if inner.count("(") >= inner.count(")"):
+        inner = re.sub(r'"(?:\\.|[^"\\])*"', '""', window[m.end():])
+        depth = 0
+        for ch in inner:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+        else:
             return not m.group(0).startswith("write") or "stderr()" in inner or "stdout()" in inner
     return False
 
@@ -2009,10 +2143,33 @@ def skip_forms(tree, exceptions_path, partial_path=PARTIAL_SKIPS):
     return unread, stale, files_read
 
 
+def printed_unknown(tree):
+    """Each print of TREE/crates whose text starts `UNKNOWN:`: a test that prints it and returns
+    passes having checked nothing. A test that cannot check what it is for panics with that line
+    as its payload's first line instead (UNCHECKED, which the known-unchecked list answers for).
+    Returns ([`path:line: text`], the number of .rs files read)."""
+    found, files_read = [], 0
+    for dp, dirs, files in os.walk(os.path.join(tree, "crates")):
+        dirs[:] = sorted(d for d in dirs if d != "target")
+        for f in sorted(files):
+            if not f.endswith(".rs"):
+                continue
+            files_read += 1
+            p = os.path.join(dp, f)
+            text = open(p, encoding="utf-8", errors="replace").read()
+            for off, lit in rust_literals(text):
+                sample = literal_sample(lit).lstrip()
+                if sample.startswith("UNKNOWN:") and printed(text, off):
+                    found.append(f"{os.path.relpath(p, tree)}:{text.count(chr(10), 0, off) + 1}: {sample[:160]!r}")
+    return found, files_read
+
+
 def cmd_skip_forms(tree, exceptions_path):
     unread, stale, files_read = skip_forms(tree, exceptions_path)
     fails = [f"a skip print the summary does not read: {u}" for u in unread]
     fails += [f"an entry that names no printed literal of the tree any more: {s}" for s in stale]
+    fails += [f"a print of `UNKNOWN:`, which passes having checked nothing; panic with it as the payload's first "
+              f"line instead (UNCHECKED, .github/sami/known-unchecked.txt): {u}" for u in printed_unknown(tree)[0]]
     if fails:
         status, note = "FAIL", ""
     elif not files_read:
@@ -2133,7 +2290,10 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", runner="n
             if ev and ev.get("type") == "test" and ev.get("event") in ("ok", "failed"):
                 ran.add(ev.get("name"))
                 if ev.get("name") == test:
-                    outcome = "fail" if ev["event"] == "failed" else passed_attempt(ev.get("stdout"))
+                    # A failed attempt reads by the one rule for every attempt (failed_attempt): a
+                    # skip when its own thread's panic payload says first that it checked nothing.
+                    outcome = (failed_attempt("failure", "", ev.get("stdout") or "", (test,)) if ev["event"] == "failed"
+                               else passed_attempt(ev.get("stdout")))
     r = json.load(open(result_path, encoding="utf-8"))
     unit = {n for n, _ in r["tests"]} | set(r["failures"])
     of = len(unit)
@@ -2635,13 +2795,16 @@ def summary_rows():
     return rows
 
 
-def cmd_summary(results_dir, build_dir, known_path=None):
+def cmd_summary(results_dir, build_dir, known_path=None, known_unchecked_path=None):
     # A known-failure list the caller names and that is not there is a list the summary could not
     # read: without it every known failure would read NEW, and no stale entry could be listed.
     if known_path is not None and not os.path.isfile(known_path):
         sys.exit(f"::error::the known-failure list {known_path} is not a file, so no failure could be read as known")
     known = read_known(known_path)
     skips = read_known_skips(known_path)
+    # The known-unchecked list (KNOWN_UNCHECKED unless the caller names another), which alone answers
+    # for a test that is UNCHECKED: one it cannot read stops the summary here, naming it.
+    known_unchecked = read_known_unchecked(known_unchecked_path)
 
     def unread_reading(r, row, f):
         """The reading of failure f of result r when an attempt of its test carried a shape no row of
@@ -2746,9 +2909,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     lines.append("Report only: nothing here gates a release. A row passes when every unit in it was read and passed, "
                  "and reads KNOWN when its only failures are on the known-failure list. A unit is UNKNOWN when its "
                  "runner did not end normally (libtest 0/101, nextest 0/100, bun 0/1 with its summary line, clippy "
-                 "0/101), when a test checked nothing and said so (it printed a skip marker and passed, or its every "
-                 "failed attempt panicked with `UNKNOWN:` as the payload's first line) and passed as no other user "
-                 "(even when every "
+                 "0/101), when a test checked nothing and said so by printing a skip marker, passed, and passed as no "
+                 "other user, or when a test is UNCHECKED (its every failed attempt panicked with `UNKNOWN:` as the "
+                 "payload's first line) and .github/sami/known-unchecked.txt does not name it for its row and user "
+                 "(either even when every "
                  "failure of the unit is known), when a clean clippy crate's planted control was not caught, when "
                  "clippy did not lint a unit of its crate (each one named: a finding it read still fails it), when the "
                  "platform checks gave its platform no verdict, when cargo fmt listed no target root or rustfmt could "
@@ -2758,7 +2922,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "be read. A test whose only skip lines are sub-cases the partial-skip list names for "
                  "it, with that entry's witness line in its output, passes and is listed as partial. A self-skip the "
                  "known-failure list names (`skips: `, for that row and user) reads KNOWN; a failure with a `flaky: ` "
-                 "entry reads KNOWN only when a retry of the test in the same job passed. The summary exits 0 when "
+                 "entry reads KNOWN only when a retry of the test in the same job passed. An UNCHECKED test the "
+                 "known-unchecked list names reads KNOWN with its reason, and a listed test that passed is reported "
+                 "as stale, which is no fault. The summary exits 0 when "
                  "every row that ran passed, 1 when it found a fault (a row failed, a known-failure entry is to be "
                  "removed, or the run is planted), and 2 when a row is UNKNOWN and it found no fault: 2 says that "
                  "the run could not look, not that it found something.")
@@ -2780,28 +2946,44 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         rs = []
         for e in units:
             r = got.get(e)
-            unlisted = []
+            unlisted, unchecked_unlisted = [], []
             if r is None:
                 r = result(key, e[1], e[2], "UNKNOWN", "-", 0, note="no result: its job reported nothing (it failed before its upload, did not run, or its upload was planted away)")
             elif e in dup:
                 r = dict(r, status="UNKNOWN", note="two jobs reported this unit")
             else:
                 # A self-skip is covered when the same test passed as the other user on the same runtime, and known when
-                # each of its skip lines is a `skips: ` entry of this row and user.
+                # each of its skip lines is a `skips: ` entry of this row and user. An UNCHECKED test (its panic said it
+                # checked nothing) is neither: the known-unchecked list alone answers for it, by row, user and unit.
                 others = [w for w in (GV_WHO if runtime(key) == "gvisor" else SET_WHO) if w != r["who"]]
-                open_ = [s for s in r.get("self_skipped", []) if not any(s in passed_as.get((runtime(key), r["unit"], w), ()) for w in others)]
+                unchecked = r.get("unchecked", [])
+                printed_skips = [s for s in r.get("self_skipped", []) if s not in unchecked]
+                open_ = [s for s in printed_skips if not any(s in passed_as.get((runtime(key), r["unit"], w), ()) for w in others)]
                 listed = {}
                 for s in open_:
                     why = known_skip(skips, key, r["who"], r["unit"], s, r.get("skip_lines", {}).get(s))
                     if why is not None:
                         listed[s] = why
                 unlisted = [s for s in open_ if s not in listed]
-                r = dict(r, known_skips=listed)
+                unchecked_listed = {}
+                for s in unchecked:
+                    why = KU.reason(known_unchecked, key, r["who"], r["unit"], s)
+                    if why is not None:
+                        unchecked_listed[s] = why
+                unchecked_unlisted = [s for s in unchecked if s not in unchecked_listed]
+                r = dict(r, known_skips=listed, known_unchecked=unchecked_listed)
                 if r.get("skip_only") and r["status"] == "UNKNOWN":
-                    if unlisted:
-                        r["note"] = f"{len(unlisted)} test(s) skipped themselves here and passed as no other user: " + ", ".join(unlisted[:12])
-                    elif listed:
-                        r.update(status="KNOWN", note=f"{len(listed)} test(s) skipped themselves as the known-failure list says")
+                    if unlisted or unchecked_unlisted:
+                        r["note"] = "; ".join(
+                            ([f"{len(unchecked_unlisted)} test(s) checked nothing (UNCHECKED) and are not on the known-unchecked "
+                              "list for this row and user: " + ", ".join(unchecked_unlisted[:12])] if unchecked_unlisted else [])
+                            + ([f"{len(unlisted)} test(s) skipped themselves here and passed as no other user: "
+                                + ", ".join(unlisted[:12])] if unlisted else []))
+                    elif listed or unchecked_listed:
+                        r.update(status="KNOWN", note="; ".join(
+                            ([f"{len(listed)} test(s) skipped themselves as the known-failure list says"] if listed else [])
+                            + ([f"{len(unchecked_listed)} test(s) checked nothing as the known-unchecked list says"]
+                               if unchecked_listed else [])))
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
             # A unit that failed beside a test this reader could not read (a shape no row of the
@@ -2815,9 +2997,14 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                                    + "; ".join([unread_said(n, s) for n, s in (r.get("unreadable") or {}).items()]
                                                                + list(r.get("unread") or ())))
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
-            # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
+            # itself here, passed as no other user and is not a known skip makes it UNKNOWN, and so
+            # does an UNCHECKED test the known-unchecked list does not name.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
-                if unlisted:
+                if unchecked_unlisted:
+                    r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unchecked_unlisted)} test(s) checked "
+                                                       "nothing (UNCHECKED) and are not on the known-unchecked list for this "
+                                                       "row and user: " + ", ".join(unchecked_unlisted[:12]))
+                elif unlisted:
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here "
                                                        "and passed as no other user: " + ", ".join(unlisted[:12]))
                 elif r.get("not_linted"):
@@ -2893,6 +3080,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNSORTED `{f}`")
             more("UNSORTED", r.get("unsorted_places", []))
             for f in r.get("self_skipped", []):
+                if f in r.get("unchecked", []):
+                    why = r.get("known_unchecked", {}).get(f)
+                    first = (r.get("skip_lines", {}).get(f) or [""])[0]
+                    details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNCHECKED `{f}`: "
+                                   + (f"KNOWN ({why})" if why else "**not on the known-unchecked list**")
+                                   + (f"; it said `{first}`" if first else ""))
+                    continue
                 why = r.get("known_skips", {}).get(f)
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): SKIPPED ITSELF `{f}`" + (f": KNOWN ({why})" if why else ""))
             for f, n, why in r.get("partial", []):
@@ -3087,6 +3281,33 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         lines.append("")
         lines.extend(stale)
         lines.append("")
+    # A known-unchecked entry whose test passed on its leg, or that its unit (or, for `*`, its row) no
+    # longer has, is stale: it is reported here, by the list's rule, and changes no verdict. An entry
+    # whose unit did not report, read UNKNOWN for another reason, or failed it, is not judged; a test
+    # that is UNCHECKED there still needs it. A test that printed a skip line instead is no pass, and
+    # the entry, which is for an UNCHECKED test, is stale too.
+    unchecked_stale = []
+    for (row, who, unit, test), why in sorted(known_unchecked.items()):
+        rs, where = entry_results(row, who, unit)
+        if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in r["failures"]
+                         for r in rs):
+            continue
+        if any(test in r.get("unchecked", []) for r in rs):
+            continue
+        names = {n for r in rs for n, _ in r["tests"]}
+        if test not in names:
+            gone = f"no longer in {where}"
+        elif any(test in r.get("self_skipped", []) for r in rs):
+            gone = "printed a skip line, and is not UNCHECKED"
+        else:
+            gone = "passed"
+        unchecked_stale.append(f"{row} `{unit}` ({who}) `{test}`: {gone} (listed: {why})")
+    if unchecked_stale:
+        lines.append("### Known-unchecked entries that are stale (remove each from .github/sami/known-unchecked.txt; "
+                     "reported, not a fault)")
+        lines.append("")
+        lines.extend(f"- {s}" for s in unchecked_stale)
+        lines.append("")
     if details:
         lines.append("### Each failing test, each UNKNOWN and each partial pass")
         lines.append("")
@@ -3166,7 +3387,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
               # First seen at this cut: the list of entries, or the string UNKNOWN (never an empty list)
               # when the previous cut's report could not be read, first_seen_why saying why.
               "first_seen": seen_record, "first_seen_against": prev_from, "first_seen_why": prev_why,
-              "first_seen_not_compared": blind, "plant_first_seen": plant_seen}
+              "first_seen_not_compared": blind, "plant_first_seen": plant_seen,
+              # Each known-unchecked entry whose test passed or is gone: reported, not a fault.
+              "known_unchecked_stale": unchecked_stale}
     line = json.dumps(record, separators=(",", ":"))
     title_of = {k: t for t, k in ROWS + RUST_JOBS}
 
@@ -3345,6 +3568,24 @@ def selftest():
                 + json.dumps({"type": "suite", "event": "ok", "passed": 2, "failed": 0}) + "\n")
     r = parse_libtest(p, "0", 1, "set-runner", "x", "runner")
     check("libtest event after a child's unfinished line", (r["status"], r["passed"]), ("PASS", 2))
+    # libtest: a test whose own thread's panic says, on its payload's first line, that it checked
+    # nothing is UNCHECKED: carried apart for the known-unchecked list, never a failure and never a
+    # pass. Another thread's panic, or a payload whose first line says something else, is a failure.
+    said_none = "UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked"
+    u_f = {"type": "test", "event": "failed", "name": "b", "exec_time": 0.1,
+           "stdout": f"\nthread 'b' (7) panicked at crates/pi-vfs/src/fifo.rs:1:1:\n{said_none}\n"}
+    r = lt([s0, a_s, a_ok, b_s, u_f, end_f], 101)
+    check("libtest a test whose own panic says it checked nothing is UNCHECKED, not a failure",
+          (r["status"], r["passed"], r["failed"], r["failures"], r.get("unchecked"), r.get("skip_only"),
+           r["skip_lines"].get("b")), ("UNKNOWN", 1, 0, [], ["b"], True, [said_none]))
+    for label, text in (("another thread's", f"\nthread '<unnamed>' (8) panicked at src/lib.rs:1:1:\n{said_none}\n"),
+                        ("a payload whose first line is not the marker",
+                         f"\nthread 'b' (7) panicked at src/lib.rs:1:1:\nassertion failed\n{said_none}\n")):
+        r = lt([s0, a_s, a_ok, b_s, dict(u_f, stdout=text), end_f], 101)
+        check(f"libtest {label} UNKNOWN panic is a failure", (r["status"], r["failures"], r.get("unchecked")), ("FAIL", ["b"], []))
+    r = lt([s0, a_s, a_ok, b_s, u_f, end_f], 0)
+    check("libtest exit 0 beside an UNCHECKED test is UNKNOWN and counts no pass for it",
+          (r["status"], r["passed"], r.get("skip_only")), ("UNKNOWN", 1, None))
 
     ju = os.path.join(d, "j.xml")
     with open(ju, "w") as f:
@@ -4008,7 +4249,7 @@ def selftest():
                 manifest="/t/crates/pi-shell/Cargo.toml"), 0)
     check("clippy: another crate's warning, by its manifest, is not the crate's: PASS with its control caught", r["status"], "PASS")
 
-    # The platform rows: the platform checks' own report, read per platform.
+    # The platform rows: the platform checks' own report, read per platform, one unit per crate.
     commit = "c" * 40
     pc = os.path.join(d, "pc")
     rep = os.path.join(pc, "pc-report")
@@ -4023,19 +4264,93 @@ def selftest():
     write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
           "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
     write("pc/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=2220\n")
+
+    def pc_list(cases):
+        """The leg's nextest list: (binary, test, ignored) each, every one selected by the filter."""
+        suites = {}
+        for b, n, ign in cases:
+            suites.setdefault(b, {"testcases": {}})["testcases"][n] = {"ignored": ign, "filter-match": {"status": "matches"}}
+        write("pc/pc-results-macos-head-user-1/list.json", json.dumps({"rust-suites": suites}))
+
+    pc_list([("pi-shell", "a::x", False), ("pi-shell", "a::y", False), ("pi-shell", "a::slow", True)])
     pc_report(commit, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
-    got = {r["row"]: r for r in platform_results(pc, commit)}
+    got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+    check("platform results: one unit per platform and crate",
+          sorted(got), sorted((p, c) for p in PLATFORMS for c in PLATFORM_UNITS))
+    mac = got[("macos", "pi-shell")]
     check("platform timeout reads FAIL with its test named",
-          (got["macos"]["status"], got["macos"]["failures"], got["macos"]["passed"], got["macos"]["ignored"], got["macos"]["seconds"]),
+          (mac["status"], mac["failures"], mac["passed"], mac["ignored"], mac["seconds"]),
           ("FAIL", ["pi-shell::a::y (TIMEOUT)"], 1, 1, 2220.0))
-    check("platform the report gives no verdict for", got["windows"]["status"], "UNKNOWN")
-    # A platform whose head build failed: its UNKNOWN names the first compiler error.
+    # A crate the report holds no test of was not checked on that platform: UNKNOWN, named, beside
+    # the crate that failed; never a pass.
+    check("a platform crate the report holds no test of reads UNKNOWN, named",
+          (got[("macos", "pi-vfs")]["status"], got[("macos", "pi-vfs")]["note"].startswith(
+              "the platform checks' report holds no test of pi-vfs for the head on macos")), ("UNKNOWN", True))
+    check("platform the report gives no verdict for", {got[("windows", c)]["status"] for c in PLATFORM_UNITS}, {"UNKNOWN"})
+    # Each crate reads its own tests: a failure of pi-vfs fails its unit and leaves pi-shell's pass,
+    # and an ignored test counts for its own crate.
+    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+          "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-vfs\tb::y\tFAIL\t0/1\t0\t1\t0\t0\n"
+          "macos\thead\tuser\tpi-walker::walk\tc::z\tPASS\t1/1\t0\t0\t0\t0\n")
+    pc_list([("pi-shell", "a::x", False), ("pi-vfs", "b::y", False), ("pi-vfs", "b::slow", True), ("pi-walker::walk", "c::z", False)])
+    pc_report(commit, [("macos", "FAIL (1 failed: pi-vfs b::y) run=3 ignored=1")])
+    got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+    check("platform units per crate: pi-vfs fails, pi-shell and pi-walker pass, the ignored test is pi-vfs's",
+          [(got[("macos", c)]["status"], got[("macos", c)]["failures"], got[("macos", c)]["passed"], got[("macos", c)]["ignored"])
+           for c in PLATFORM_UNITS],
+          [("PASS", [], 1, 0), ("FAIL", ["pi-vfs::b::y"], 0, 1), ("PASS", [], 1, 0)])
+    # An UNCHECKED test is carried apart in its own crate's unit (the summary's list answers for it),
+    # under the report's KNOWN; a KNOWN with no UNCHECKED test, or a PASS with one, disagrees.
+    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+          "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-vfs\tb::y\tUNCHECKED\t0/1\t0\t0\t0\t0\n"
+          "macos\thead\tuser\tpi-walker\tc::z\tPASS\t1/1\t0\t0\t0\t0\n")
+    pc_report(commit, [("macos", "KNOWN (1 checked nothing, each on the known-unchecked list: pi-vfs b::y (r)) run=3 ignored=0")])
+    got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+    check("an UNCHECKED platform test under KNOWN is carried in its crate's unit, which the summary's list then reads",
+          [(got[("macos", c)]["status"], got[("macos", c)].get("unchecked"), bool(got[("macos", c)].get("skip_only")))
+           for c in PLATFORM_UNITS],
+          [("PASS", [], False), ("UNKNOWN", ["pi-vfs::b::y"], True), ("PASS", [], False)])
+    pc_report(commit, [("macos", "PASS (3 passed in 1 of 1 repeats) run=3 ignored=0")])
+    check("platform PASS beside an UNCHECKED test disagrees with its test list: every crate UNKNOWN",
+          {r["status"] for r in platform_results(pc, commit) if r["row"] == "macos"}, {"UNKNOWN"})
+    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+          "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-vfs\tb::y\tPASS\t1/1\t0\t0\t0\t0\n"
+          "macos\thead\tuser\tpi-walker\tc::z\tPASS\t1/1\t0\t0\t0\t0\n")
+    pc_report(commit, [("macos", "KNOWN (1 checked nothing, each on the known-unchecked list: pi-vfs b::y (r)) run=3 ignored=0")])
+    check("platform KNOWN with no UNCHECKED test disagrees with its test list: every crate UNKNOWN",
+          {r["status"] for r in platform_results(pc, commit) if r["row"] == "macos"}, {"UNKNOWN"})
+    pc_report(commit, [("macos", "PASS (3 passed in 1 of 1 repeats) run=3 ignored=0")])
+    check("  the control: the same list under PASS reads PASS in every crate",
+          {r["status"] for r in platform_results(pc, commit) if r["row"] == "macos"}, {"PASS"})
+    # A crate whose only failure has a shape no row names reads UNKNOWN, naming it, though a
+    # failure of another crate can be read: that failure outranks the shape in its own crate alone.
+    # Red before (the platform's FAIL given to each crate with a failure): pi-vfs read FAIL. The
+    # control: the same failure with no shape reads FAIL.
+    for shape, want in (("nextest_outcomes.py: no row names a <failure> of type 'test wat'", "UNKNOWN"), ("", "FAIL")):
+        write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\tshape\n"
+              "macos\thead\tuser\tpi-shell\ta::x\tFAIL\t0/1\t0\t1\t0\t0\t\nmacos\thead\tuser\tpi-vfs\tb::y\tFAIL\t0/1\t0\t1\t0\t0\t"
+              f"{shape}\nmacos\thead\tuser\tpi-walker\tc::z\tPASS\t1/1\t0\t0\t0\t0\t\n")
+        over = f"UNKNOWN (pc.py: a result this reader has no row for: pi-vfs::b::y: {shape}){LEG_COUNTED}" if shape else ""
+        pc_report(commit, [("macos", over + "FAIL (2 failed: pi-shell a::x, pi-vfs b::y) run=3 ignored=0")])
+        got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+        vfs = got[("macos", "pi-vfs")]
+        check("a platform crate whose only failure has a shape no row names reads UNKNOWN beside another crate's failure"
+              if shape else "  the control: the same failure with no shape reads FAIL",
+              [got[("macos", c)]["status"] for c in PLATFORM_UNITS] + [vfs["failures"], "pi-vfs::b::y: nextest_outcomes.py:" in vfs["note"]],
+              ["FAIL", want, "PASS", ["pi-vfs::b::y"], bool(shape)])
+    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+          "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
+    pc_list([("pi-shell", "a::x", False), ("pi-shell", "a::y", False), ("pi-shell", "a::slow", True)])
+    pc_report(commit, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
+    # A platform whose head build failed: its UNKNOWN names the first compiler error, in each crate's unit.
     os.makedirs(os.path.join(pc, "pc-build-windows-head"))
     write("pc/pc-build-windows-head/build.env", "sha=x\nexit=101\nseconds=898\n")
     write("pc/pc-build-windows-head/build-head.log", "   Compiling pi-shell v1.0.0\r\nerror[E0063]: missing field `on_busy`\r\n"
           "   --> crates\\pi-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11\r\nerror: could not compile `pi-shell`\r\n")
-    note = {r["row"]: r for r in platform_results(pc, commit)}["windows"]["note"]
-    check("platform build failure named", "failed (exit 101): error[E0063]: missing field `on_busy` at crates\\pi-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11" in note, True)
+    notes = [r["note"] for r in platform_results(pc, commit) if r["row"] == "windows"]
+    check("platform build failure named", [("failed (exit 101): error[E0063]: missing field `on_busy` at "
+                                            "crates\\pi-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11") in n for n in notes],
+          [True] * len(PLATFORM_UNITS))
     pc_report(commit, [("macos", "UNKNOWN (no test list: no archive) run=? ignored=?")])
     check("platform UNKNOWN verdict", platform_results(pc, commit)[0]["status"], "UNKNOWN")
     pc_report(commit, [("macos", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
@@ -4981,7 +5296,7 @@ def selftest():
     # The summary: a unit no job reported is UNKNOWN, and so is its row (the silent-shard control):
     # a pi-shell binary, a clippy crate, a platform, a cargo workspace of the rustfmt row and the memory bench.
     fmt_ws = rustfmt_workspaces() or ["Cargo.toml"]
-    silent = {("set-root", "pi-shell::zle_pty", "root"), ("clippy", "pi-vfs", "runner"), ("windows", PLATFORM_CRATES, "runner"),
+    silent = {("set-root", "pi-shell::zle_pty", "root"), ("clippy", "pi-vfs", "runner"), ("windows", PLATFORM_UNITS[0], "runner"),
               ("rustfmt", fmt_ws[-1], "runner"), ("membench", MEMBENCH_UNIT, "runner")}
     res = os.path.join(d, "res")
     build = os.path.join(d, "build")
@@ -5005,17 +5320,22 @@ def selftest():
 
     known_file = os.path.join(d, "known.txt")
     open(known_file, "w").write("# none\n")
+    # The fixture's own known-unchecked list, empty unless a case writes it: the tree's list names
+    # tests these fixtures do not hold.
+    ku_file = os.path.join(d, "known-unchecked.txt")
+    open(ku_file, "w").write("# none\n")
 
-    def summary(rust="rust_test=success rust_test_macos=success", cli=False):
+    def summary(rust="rust_test=success rust_test_macos=success", cli=False, ku=None):
         """cmd_summary on res, with rust as SC_RUST_TESTS (as sami-checks.yml always passes it), or without it for None;
-        with cli, as `sc.py summary` runs it (summary_main)."""
+        with cli, as `sc.py summary` runs it (summary_main); ku names the known-unchecked list (ku_file by default)."""
         kept = os.environ.pop("SC_RUST_TESTS", None)
         if rust is not None:
             os.environ["SC_RUST_TESTS"] = rust
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rc = summary_main([res, build, known_file]) if cli else cmd_summary(res, build, known_file)
+                rc = (summary_main([res, build, known_file, ku or ku_file]) if cli
+                      else cmd_summary(res, build, known_file, ku or ku_file))
         finally:
             os.environ.pop("SC_RUST_TESTS", None)
             if kept is not None:
@@ -5030,8 +5350,8 @@ def selftest():
     check("summary names the silent clippy crate UNKNOWN", "`pi-vfs` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent clippy crate",
           "| clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt) | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out, True)
-    check("summary row of the silent platform", "| Windows: pi-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, True)
-    check("summary row of a platform that reported", "| macOS: pi-shell, platform checks | **PASS** | 1 / 0 / 0 / 0 |" in out, True)
+    check("summary row of the silent platform", "| Windows: pi-shell, pi-vfs, pi-walker, platform checks | **UNKNOWN** | 2 / 0 / 0 / 1 |" in out, True)
+    check("summary row of a platform that reported", "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **PASS** | 3 / 0 / 0 / 0 |" in out, True)
     check("summary names the silent rustfmt workspace UNKNOWN", f"`{fmt_ws[-1]}` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent rustfmt workspace",
           f"| rustfmt: cargo fmt --check, per cargo workspace | **UNKNOWN** | {len(fmt_ws) - 1} / 0 / 0 / 1 |" in out, True)
@@ -5046,6 +5366,106 @@ def selftest():
         json.dump(result(row, unit, who, "PASS", 0, 1, passed=1), open(os.path.join(res, name), "w"))
     rc, _ = summary()
     check("summary exit when every unit passed", rc, 0)
+    # The known-unchecked list (.github/sami/known-unchecked.txt) alone answers for a test that is
+    # UNCHECKED (its own panic's first payload line starts `UNKNOWN:`): listed for its row and user
+    # it reads KNOWN with the list's reason; unlisted, its unit and row read UNKNOWN naming it (exit
+    # 2), also beside known failures and when the test passed as the other user; a listed test that
+    # passed is reported as stale, which changes no exit; a list that cannot be read stops the
+    # summary, naming it.
+    ws = sorted(k for k in paths if k[0] == "workspace" and k[2] == "runner")[0]
+    ws_title = next(t for t, k in ROWS if k == "workspace")
+    ws_passing = open(paths[ws]).read()
+    said_ku = "UNKNOWN: as the runner's user the chown is refused; nothing was checked"
+
+    def ws_unit(status="PASS", failures=(), unchecked=("w::u",)):
+        r = result(*ws, status, 100 if status == "FAIL" else 0, 1, passed=1, failed=len(failures), failures=list(failures),
+                   tests=[("w::t", 1.0)] + [(f, 1.0) for f in failures] + [(u, 1.0) for u in unchecked],
+                   self_skipped=list(unchecked), unchecked=list(unchecked), skip_lines={u: [said_ku] for u in unchecked})
+        json.dump(skip_verdict(r), open(paths[ws], "w"))
+
+    def ku(text):
+        p = os.path.join(d, f"ku-{abs(hash(text))}.txt")
+        open(p, "w").write(text)
+        return p
+
+    listed_ws = ku("workspace\trunner\t*\tw::u\tthe runner's user cannot chown; the root half checks it\n")
+    ws_unit()
+    rc, out = summary(ku=listed_ws)
+    check("summary: an UNCHECKED test on the known-unchecked list reads KNOWN with its reason, exit 0",
+          (rc, f"| {ws_title} | **KNOWN** |" in out,
+           f"UNCHECKED `w::u`: KNOWN (the runner's user cannot chown; the root half checks it); it said `{said_ku}`" in out),
+          (0, True, True))
+    rc, out = summary()
+    check("summary: an UNCHECKED test the list does not name reads UNKNOWN, named, exit 2",
+          (rc, f"| {ws_title} | **UNKNOWN** |" in out,
+           "1 test(s) checked nothing (UNCHECKED) and are not on the known-unchecked list for this row and user: w::u" in out,
+           "UNCHECKED `w::u`: **not on the known-unchecked list**" in out), (2, True, True, True))
+    rc, out = summary(ku=ku("workspace\troot\t*\tw::u\troot's reason\n"))
+    check("  an entry for the other user does not name it", (rc, f"| {ws_title} | **UNKNOWN** |" in out), (2, True))
+    rc, out = summary(ku=ku("set-runner\trunner\tpi-shell\tw::u\tanother row's reason\n"))
+    check("  nor does an entry for another row", (rc, f"| {ws_title} | **UNKNOWN** |" in out), (2, True))
+    open(known_file, "w").write("workspace\trunner\t*\tw::f\tthe host's own failure\n")
+    ws_unit("FAIL", ["w::f"])
+    rc, out = summary()
+    check("summary: an unlisted UNCHECKED test beside known failures reads UNKNOWN, not KNOWN",
+          (rc, "every failure is known, but 1 test(s) checked nothing (UNCHECKED) and are not on the known-unchecked list" in out),
+          (2, True))
+    rc, out = summary(ku=listed_ws)
+    check("  and with it listed, the unit reads KNOWN", (rc, f"| {ws_title} | **KNOWN** |" in out), (0, True))
+    open(known_file, "w").write("# none\n")
+    open(paths[ws], "w").write(ws_passing)
+    # The other user's pass covers a printed self-skip; it does not cover an UNCHECKED test.
+    sr = next(k for k in paths if k[0] == "set-runner" and k[1] == "pi-shell")
+    so = next(k for k in paths if k[0] == "set-root" and k[1] == "pi-shell")
+    sr_passing, so_passing = open(paths[sr]).read(), open(paths[so]).read()
+    json.dump(result(*so, "PASS", 0, 1, passed=2, tests=[("t", 1.0), ("q", 1.0)]), open(paths[so], "w"))
+    json.dump(skip_verdict(result(*sr, "PASS", 0, 1, passed=1, tests=[("t", 1.0), ("q", 1.0)], self_skipped=["q"],
+                                  unchecked=["q"], skip_lines={"q": [said_ku]})), open(paths[sr], "w"))
+    rc, out = summary()
+    check("summary: an UNCHECKED test that passed as the other user still needs the list", (rc, "| pi-shell set (runner) | **UNKNOWN** |" in out),
+          (2, True))
+    json.dump(skip_verdict(result(*sr, "PASS", 0, 1, passed=1, tests=[("t", 1.0), ("q", 1.0)], self_skipped=["q"],
+                                  skip_lines={"q": ["skipped: no zsh here"]})), open(paths[sr], "w"))
+    rc, out = summary()
+    check("  the control: the same test printing a skip line is covered by that pass", (rc, "| pi-shell set (runner) | **PASS** |" in out),
+          (0, True))
+    open(paths[sr], "w").write(sr_passing)
+    open(paths[so], "w").write(so_passing)
+    # A listed test that passed: the entry is stale, reported in its own section and in the
+    # verdict record, and the exit is unchanged. An entry whose unit did not report is not judged.
+    ws_unit(unchecked=())
+    verdict_file = os.path.join(d, "ku-verdict.json")
+    os.environ["SC_VERDICT"] = verdict_file
+    try:
+        rc, out = summary(ku=ku("workspace\trunner\t*\tw::t\tlisted, but it passes\n"
+                                "gv-set-root\troot\tpi-shell::no_such_binary\tgone::test\tits unit did not report\n"))
+        stale_record = json.load(open(verdict_file)).get("known_unchecked_stale")
+    finally:
+        os.environ.pop("SC_VERDICT", None)
+    check("summary: a listed test that passed is a stale entry, reported apart, the exit unchanged",
+          (rc, "### Known-unchecked entries that are stale" in out,
+           "- workspace `*` (runner) `w::t`: passed (listed: listed, but it passes)" in out, stale_record),
+          (0, True, True, ["workspace `*` (runner) `w::t`: passed (listed: listed, but it passes)"]))
+    rc, out = summary()
+    check("  the control: with no entry, no stale section", (rc, "Known-unchecked entries that are stale" in out), (0, False))
+    open(paths[ws], "w").write(ws_passing)
+    # A list the summary cannot read stops it before its verdict, naming the list (exit 2).
+    target = ku("# none\n")
+    link = os.path.join(d, "ku-link.txt")
+    os.symlink(target, link)
+    latin1 = os.path.join(d, "ku-latin1.txt")
+    open(latin1, "wb").write(b"workspace\trunner\t*\tw::u\tr\xe9\n")
+    for label, path in (("missing", os.path.join(d, "ku-absent.txt")), ("a symbolic link", link),
+                        ("four fields", ku("workspace\trunner\t*\tw::u\n")),
+                        ("a duplicate", ku("workspace\trunner\t*\tw::u\tr\nworkspace\trunner\t*\tw::u\tr\n")),
+                        ("`*` on a set row", ku("set-runner\trunner\t*\tw::u\tr\n")), ("not UTF-8", latin1)):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, out = summary(cli=True, ku=path)
+        check(f"summary: a known-unchecked list that cannot be read ({label}) stops it, exit 2, the list named",
+              (rc, path in err.getvalue(), "the summary stopped before its verdict" in err.getvalue()), (2, True, True))
+    rc, _ = summary(cli=True)
+    check("  the control: a list that reads lets the summary judge every row", rc, 0)
     # The summary's exit (SUMMARY_EXIT), each case planted on the passing results above: a row that
     # failed exits 1; a row that could not be read, with no fault, exits 2, never 1; both together exit
     # 1, also as two units of one row, which then reads FAIL; every row passing exits 0. Its first
@@ -5525,6 +5945,13 @@ def selftest():
                          'p: the host half is skipped: names do not fold\n</system-err></testcase></testsuite></testsuites>')
     check("record_retry of a retry that skipped itself", (record_retry(rj, "k", rl, "4 threads"),
           record_retry(rj, "p::t", jsk, "the unit")), ("skip", "skip"))
+    # A libtest retry that failed with its own thread's UNKNOWN panic checked nothing: `skip`; the
+    # same panic from another thread is a failure (the control).
+    open(rl, "w").write(ev("a", "ok") + ev("k", "failed", "\nthread 'k' (3) panicked at src/lib.rs:1:1:\nUNKNOWN: no FIFO here\n"))
+    k_own = record_retry(rj, "k", rl, "4 threads")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "failed", "\nthread '<unnamed>' (3) panicked at src/lib.rs:1:1:\nUNKNOWN: no FIFO here\n"))
+    check("record_retry of a libtest retry that checked nothing and said so, and of another thread's panic",
+          (k_own, record_retry(rj, "k", rl, "4 threads")), ("skip", "fail"))
     # The closed table where the script ran the retry itself: an outcome type no row of
     # .github/sami/nextest_outcomes.py names is read by neither rule, so the retry is `unknown`,
     # the record keeps the type, and the unit reads UNKNOWN naming this reader, the test and the
@@ -5710,18 +6137,22 @@ def selftest():
     for f in os.listdir(res):
         if json.load(open(os.path.join(res, f)))["row"] == "macos":
             os.remove(os.path.join(res, f))
-    json.dump(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+    # The platform's other crates pass, so the row reads as its pi-shell unit does.
+    for c in PLATFORM_UNITS[1:]:
+        json.dump(result("macos", c, "runner", "PASS", 0, 1, passed=1, tests=[(f"{c}::t", 1.0)]),
+                  open(os.path.join(res, f"macos-{c}.json"), "w"))
+    json.dump(result("macos", PLATFORM_UNITS[0], "runner", "FAIL", "100", 1, passed=1, failed=1,
                      failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0)]),
               open(os.path.join(res, "macos.json"), "w"))
     open(known_file, "w").write("macos\trunner\tpi-shell\tpi-shell::a::y\tmacOS's own bash\n"
                                 "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
     rc, out = summary()
-    check("a listed platform failure is KNOWN", ("| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), (True, 0))
-    json.dump(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+    check("a listed platform failure is KNOWN", ("| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **KNOWN** |" in out, rc), (True, 0))
+    json.dump(result("macos", PLATFORM_UNITS[0], "runner", "FAIL", "100", 1, passed=1, failed=1,
                      failures=["pi-shell::a::y (TIMEOUT)"], tests=[("pi-shell::a::x", 1.0)]),
               open(os.path.join(res, "macos.json"), "w"))
     rc, out = summary()
-    check("a platform timeout of a listed failure is NEW", ("| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), (True, 1))
+    check("a platform timeout of a listed failure is NEW", ("| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **FAIL** |" in out, rc), (True, 1))
     # A platform failure's retries are nextest's own, read from the head leg's JUnit report by the
     # shared reader: a flaky entry gives KNOWN only when a retry passed (<flakyFailure> then a pass);
     # failing every try (<rerunFailure>) reads NEW; a repeat that passed is not a retry and counts
@@ -5752,7 +6183,7 @@ def selftest():
                                        for n, x in extra) + '</testsuite>'
                              for i, c in enumerate(cases))
             write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
-        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
+        r = {(x["row"], x["unit"]): x for x in platform_results(os.path.join(d, name), commit)}[("macos", "pi-shell")]
         json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
 
@@ -5766,7 +6197,7 @@ def selftest():
     check("a platform test listed flaky that failed every retry is NEW",
           ([x["outcome"] for x in r["retries"].get(tn, [])], {x["scope"] for x in r["retries"].get(tn, [])},
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: fail (in its own process again" in out,
-           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+           "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **FAIL** |" in out, rc),
           (["fail", "fail"], {"own-process"}, True, True, 1))
     r, (rc, out) = platform_run("pcf2", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "1/2", [failed_twice, ""])
     check("a platform test listed flaky that passed only in another repeat is NEW",
@@ -5776,13 +6207,13 @@ def selftest():
           ([x["outcome"] for x in r["retries"].get(tn, [])],
            f"FAILED {t}: KNOWN (flaky: fails 1 of 2 upstream; it passed on retry 1 of 1, in its own process again: 1 of 2 tests, "
            "nextest's own retry 1 of 1; first failure: no end within 30s)" in out,
-           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc),
+           "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **KNOWN** |" in out, rc),
           (["pass"], True, True, 0))
     open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
     r, (rc, out) = platform_run("pcf4", "FLAKY (1 passed only on a retry: x) run=3 ignored=0", "FLAKY", "1/1", [flaky_pass])
     check("a platform test that passed only on its retry, with no entry, is NEW and flaky",
           (f"FAILED {t}: **NEW** (flaky, and not on the known-failure list: it passed on retry 1 of 1" in out,
-           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+           "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **FAIL** |" in out, rc),
           (True, True, 1))
     # The closed table on the platform retry path: a leg whose retry carries a type no row names
     # reads UNKNOWN, named by this reader, the test and the type, whatever the report's verdict
@@ -5794,7 +6225,7 @@ def selftest():
            r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: {tn}: "
                                 "nextest_outcomes.py:"), "test wat" in r["note"],
            "no row names a <rerunFailure> of type 'test wat'" in r["retries"][tn][0].get("unnamed", ""),
-           "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out,
+           "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **UNKNOWN** |" in out,
            "no row names a <rerunFailure> of type 'test wat'" in r.get("unreadable", {}).get(tn, "")),
           ("UNKNOWN", ["unknown"], True, True, True, True, True))
     # A test that timed out is shown with its verdict after its name, which no entry names; that
@@ -5832,7 +6263,7 @@ def selftest():
         check(f"a test the report's list counts as passed {label} reads UNKNOWN and is not counted as passed",
               (r["status"], r["passed"], r["failed"], r["failures"], said in r.get("unreadable", {}).get(tn, ""),
                "tests.tsv reads PASS" in r.get("unreadable", {}).get(tn, ""), f"FAILED {t}: UNKNOWN (" in out,
-               "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc),
+               "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **UNKNOWN** |" in out, rc),
               ("UNKNOWN", 1, 1, [tn], True, True, True, True, 2))
     r, (rc, out) = platform_run("pcf-listed-pass-agreed", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0", "PASS",
                                 "1/1", [""])
@@ -5863,7 +6294,7 @@ def selftest():
     check("a platform failure this reader can read beside a test of a type no row names: FAIL, naming that test",
           (r["status"], sorted(r["failures"]), sorted(r["unreadable"]),
            r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: {tn}: {wat_retry}"),
-           f"FAILED `{other_n}`: **NEW**" in out, "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+           f"FAILED `{other_n}`: **NEW**" in out, "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **FAIL** |" in out, rc),
           ("FAIL", sorted([tn, other_n]), [tn], True, True, True, 1))
     r, (rc, out) = platform_run("pcf-unnamed-alone-counted", over + "FAIL (1 failed: x) run=2 ignored=0", "FAIL", "0/1",
                                 [unnamed_retry])
@@ -6150,7 +6581,7 @@ def selftest():
     check("a platform test listed flaky whose passing retry skipped is NEW",
           ([x["outcome"] for x in r["retries"].get(tn, [])],
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: skip" in out,
-           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+           "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **FAIL** |" in out, rc),
           (["skip"], True, True, 1))
     # tests.tsv names each test's shape no row names (its `shape` column). Where the leg's own JUnit
     # report did not land (its download failed while the report's landed), that column is the
@@ -6189,7 +6620,7 @@ def selftest():
     check("a platform case with retry elements and no record", (r["status"], r["note"]),
           ("UNKNOWN", f"a flaky case has no recorded retry: {tn}"))
     os.remove(os.path.join(res, "macos.json"))
-    json.dump(result("macos", PLATFORM_CRATES, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "macos.json"), "w"))
+    json.dump(result("macos", PLATFORM_UNITS[0], "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "macos.json"), "w"))
     open(known_file, "w").write("# none\n")
     # A gVisor job that reports nothing: gv-builtins-root (its one unit), and the uid 1000 set shard
     # that holds the lib binary (its set unit and the lib row both come from that job).
@@ -6280,6 +6711,19 @@ def selftest():
     open(src, "a").write('fn u() { eprintln!("no check here, skipping quietly"); }\n')
     unread = skip_forms(tree, exf, pfs)[0]
     check("skip-forms catches a planted new form", unread, ["crates/c/src/lib.rs:10: 'no check here, skipping quietly'"])
+    # A print of `UNKNOWN:` passes having checked nothing: skip-forms fails it, naming the place. A
+    # panic with that payload (UNCHECKED) and a comment are no print.
+    unk = os.path.join(tree, "crates", "c", "src", "unk.rs")
+    open(unk, "w").write('fn t() {\n    eprintln!("UNKNOWN: no FIFO here; nothing was checked");\n    return;\n}\n'
+                         'fn p() {\n    panic!("UNKNOWN: a panic is no print");\n}\n'
+                         '// eprintln!("UNKNOWN: a comment is no print");\n')
+    check("printed_unknown names a printed UNKNOWN line, not a panic or a comment", printed_unknown(tree)[0],
+          ["crates/c/src/unk.rs:2: 'UNKNOWN: no FIFO here; nothing was checked'"])
+    check("  and skip-forms fails on it", [f for f in cmd_skip_forms(tree, exf)["failures"] if f.startswith("a print of `UNKNOWN:`")],
+          ["a print of `UNKNOWN:`, which passes having checked nothing; panic with it as the payload's first line instead "
+           "(UNCHECKED, .github/sami/known-unchecked.txt): crates/c/src/unk.rs:2: 'UNKNOWN: no FIFO here; nothing was checked'"])
+    os.remove(unk)
+    check("  the control: without it, nothing", printed_unknown(tree)[0], [])
     with open(os.path.join(rt, "sc-res-w", "logs", "set.log"), "w") as f:
         f.write(json.dumps({"type": "test", "event": "ok", "name": "q", "stdout": "no clone here, skipping quietly\n"}) + "\n")
     r = cmd_skip_lines(rt, exf)
@@ -7026,10 +7470,10 @@ def selftest():
     here3 = {set3: ["standing::t", "newly::t"], docs3: [planted3, link.format("a", 3372, 8, "Job::facts", "Job")],
              ca3[0]: ["moved::t"], ("changelog", "changelogs", "runner"): [log3.format(29, 1713), clog3.format(1)],
              bench3: [panic3.format(251, "every idle vproc frees its frame")],
-             ("macos", PLATFORM_CRATES, "runner"): ["pi-shell::slow::t (TIMEOUT)"], ("clippy", "pi-vfs", "runner"): [lint3.format(12, 5)],
+             ("macos", PLATFORM_UNITS[0], "runner"): ["pi-shell::slow::t (TIMEOUT)"], ("clippy", "pi-vfs", "runner"): [lint3.format(12, 5)],
              ("builtins-lint", "clippy", "runner"): ["crates/pi-builtins/src/a.rs:1:1: clippy::x: y", "crates/pi-builtins/src/a.rs:2:1: clippy::x: y"]}
     there3 = {set3: ["standing::t"], docs3: [link.format("a", 3370, 8, "Job::facts", "Job")], ca3[1]: ["moved::t"],
-              ("changelog", "changelogs", "runner"): [log3.format(28, 1719), clog3.format(0)], ("macos", PLATFORM_CRATES, "runner"): ["pi-shell::slow::t"],
+              ("changelog", "changelogs", "runner"): [log3.format(28, 1719), clog3.format(0)], ("macos", PLATFORM_UNITS[0], "runner"): ["pi-shell::slow::t"],
               ("clippy", "pi-vfs", "runner"): [lint3.format(10, 9)], bench3: [panic3.format(249, "the shell stays under its bound")]}
 
     def unit3(u, failures, passed=("t",)):
