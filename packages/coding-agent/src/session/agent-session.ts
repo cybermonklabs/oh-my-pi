@@ -7896,6 +7896,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
 			if (msg && fallbackAssistant) this.#recovery.noteLoopReply(msg, fallbackAssistant);
 			this.#lastAssistantMessage = undefined;
+			// The stop pass of a run that ends before the one at the bottom. As there, a wake source that resumes the run
+			// leaves the hooks to the loop that then ends it. Compaction may have replaced `activeMessages` meanwhile.
+			const endLoopAfterStopHooks = async (refused: boolean): Promise<void> => {
+				const continues =
+					!this.#wakeSources() && (await this.#emitSessionStopEvent(this.agent.state.messages, msg, refused));
+				endLoop(continues ? { continuing: true } : undefined);
+			};
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				logger.debug("agent_end maintenance routing", {
@@ -7903,7 +7910,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					goalModeEnabled: this.#goalModeState?.enabled === true,
 					goalStatus: this.#goalModeState?.goal.status,
 				});
-				endLoop();
+				await endLoopAfterStopHooks(true);
 				return;
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
@@ -8097,7 +8104,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
 					this.#recovery.resolveRetry();
-					endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+					if (compactionResult.continuationScheduled) endLoop({ continuing: true });
+					else {
+						// As below, a run that ends mid-tool-use takes no follow-up.
+						const midToolUse = msg.content.some(content => content.type === "toolCall");
+						await endLoopAfterStopHooks(midToolUse || !compactionResult.noMethodCompacted);
+					}
 					return;
 				}
 			}
@@ -8239,12 +8251,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop();
 				return;
 			}
-			// When compaction queued recovery or hit a deliberate dead-end, skip the
-			// rewind/todo/session_stop passes: any reminder or hook continuation we append
-			// here would race the retry, auto-continue prompt, queued-message drain, or
-			// the explicit pause that is preventing a compaction loop.
-			if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-				endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+			// When compaction queued recovery, skip the rewind/todo/session_stop passes: any reminder or hook
+			// continuation we append here would race the retry, auto-continue prompt or queued-message drain.
+			if (compactionResult.continuationScheduled) {
+				endLoop({ continuing: true });
+				return;
+			}
+			// Without the headroom to go on, the reminders are skipped too: they would undo the explicit pause that
+			// prevents a compaction loop.
+			if (compactionResult.automaticContinuationBlocked) {
+				await endLoopAfterStopHooks(!compactionResult.noMethodCompacted);
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
@@ -9122,10 +9138,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		ended?.resolve();
 	}
 
-	/** @returns true when a hidden session_stop continuation turn was scheduled. */
+	/**
+	 * `lastAssistantMessage` is the reply the run ended with, if it has one. `refused`: the run ends whatever the
+	 * handlers answer, so each of them runs and none can continue it.
+	 *
+	 * @returns true when a hidden session_stop continuation turn was scheduled.
+	 */
 	async #emitSessionStopEvent(
 		messages: AgentMessage[],
-		lastAssistantMessage = this.getLastAssistantMessage(),
+		lastAssistantMessage: AssistantMessage | undefined,
+		refused = false,
 	): Promise<boolean> {
 		if (this.#abortInProgress || this.#isDisposed || this.#activeAgentPromptGeneration !== this.#promptGeneration) {
 			this.#resetSessionStopContinuationState();
@@ -9135,16 +9157,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		const generation = this.#promptGeneration;
-		const result = await this.#extensionRunner.emitSessionStop({
-			messages,
-			turn_id: Math.max(0, this.#turnIndex - 1),
-			last_assistant_message: lastAssistantMessage,
-			session_id: this.sessionId,
-			session_file: this.sessionFile,
-			stop_hook_active: this.#sessionStopHookActive,
-			signal: this.#postPromptTasksAbortController.signal,
-		});
-		if (this.#promptGeneration !== generation || this.#abortInProgress || this.#isDisposed) {
+		const result = await this.#extensionRunner.emitSessionStop(
+			{
+				messages,
+				turn_id: Math.max(0, this.#turnIndex - 1),
+				last_assistant_message: lastAssistantMessage,
+				session_id: this.sessionId,
+				session_file: this.sessionFile,
+				stop_hook_active: this.#sessionStopHookActive,
+				signal: this.#postPromptTasksAbortController.signal,
+			},
+			{ runEveryHandler: refused },
+		);
+		if (refused || this.#promptGeneration !== generation || this.#abortInProgress || this.#isDisposed) {
 			this.#resetSessionStopContinuationState();
 			return false;
 		}
