@@ -68,6 +68,13 @@ impl OsPipe {
 		self.0.hold_writes(hold);
 	}
 
+	/// Tests: one more descriptor of our end, such as a process that another
+	/// thread forks holds until its exec.
+	#[cfg(all(test, target_os = "macos"))]
+	pub fn copy(&self) -> io::Result<fs::File> {
+		self.0.copy()
+	}
+
 	/// Ready once every byte accepted by [`OsPipe::poll_write`] is in the
 	/// pipe (Windows completes writes in the background; Unix writes are
 	/// immediate).
@@ -670,6 +677,12 @@ mod imp {
 			if !hold && let Some(waker) = self.held_waker.take() {
 				waker.wake();
 			}
+		}
+
+		/// See [`super::OsPipe::copy`].
+		#[cfg(all(test, target_os = "macos"))]
+		pub fn copy(&self) -> io::Result<fs::File> {
+			self.file.try_clone()
 		}
 
 		pub fn poll_write(&mut self, cx: &Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {

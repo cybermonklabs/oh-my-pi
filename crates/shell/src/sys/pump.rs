@@ -2051,6 +2051,13 @@ mod tests {
 	// once the byte is back its next wait is its read of the FIFO; it is
 	// asleep there once `ps` reads it as sleeping (`S`) in two looks 5 ms
 	// apart (a thread still in its write, or between the two calls, runs).
+	//
+	// The drain's read waits for that end of file: a copy of our write end
+	// keeps the FIFO's writer until it is closed, and a process that another
+	// test of this process forks (Bazel runs a crate's tests in one process)
+	// holds one until its exec. A single read said `WouldBlock` then, and the
+	// test failed (sami checks job 162891889966). Round 1 always meets such a
+	// copy, held for 20 ms.
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn a_child_that_missed_its_end_of_file_gets_it_from_the_next_kick() {
@@ -2131,17 +2138,46 @@ mod tests {
 			// The engine pipe's end of file: the pump closes its write end, the
 			// FIFO's only writer. No kick before the child runs again: the
 			// pump is not polled until then.
+			// Round 1: a copy of that write end is still open when the pump
+			// closes it.
+			let copy = (round == 1).then(|| {
+				let st = feed.state.lock();
+				let pipe = st.pipe.as_ref().expect("the pump's write end");
+				pipe.copy().expect("a copy of the write end")
+			});
 			drop(write);
 			feed.poll(&cx, &mut key);
 			assert!(feed.state.lock().pipe.is_none(), "the pump closed its write end");
 			let drain = feed.drain.as_ref().expect("a drain");
-			assert_eq!(
-				drain
-					.read_raw(&mut [0u8; 1])
-					.expect("a read through the drain"),
-				0,
-				"the drain's read took the end of file"
-			);
+			if let Some(copy) = copy {
+				assert_eq!(
+					drain.read_raw(&mut [0u8; 1]).map_err(|e| e.kind()),
+					Err(io::ErrorKind::WouldBlock),
+					"no end of file while a copy of the write end is open"
+				);
+				std::thread::spawn(move || {
+					std::thread::sleep(Duration::from_millis(20));
+					drop(copy);
+				});
+			}
+			// The end of file comes once the last copy is closed: read until
+			// then. The deadline only names a hang.
+			let hang = Instant::now() + Duration::from_secs(30);
+			let took = loop {
+				match drain.read_raw(&mut [0u8; 1]) {
+					Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+						assert!(
+							Instant::now() < hang,
+							"round {round}: a copy of the write end stayed open for 30 s"
+						);
+						std::thread::sleep(Duration::from_millis(1));
+					},
+					read => break read.expect("a read through the drain"),
+				}
+			};
+			assert_eq!(took, 0, "the drain's read took the end of file");
+			// The child's 10 s start here, not before that wait.
+			let deadline = Instant::now() + Duration::from_secs(10);
 			// SAFETY: as above.
 			assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0, "continue the child");
 			let status = loop {
