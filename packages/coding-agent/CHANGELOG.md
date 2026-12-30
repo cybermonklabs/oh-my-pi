@@ -27,6 +27,7 @@
 - A `tag` given to `pi.sendUserInput` stays on the message the input submits, through the queue, an interrupt and a saved session, so a bridge can match it on `message_start`. Tagged input is never handed back as editor text: Esc records it in the transcript, and Alt+Up and RPC `remove_queued_message` step over it ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Extensions can take tagged input back while it waits with `ctx.withdrawQueued(tags, { forInterrupt? })`, which also reports the tags a run had already taken ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Custom messages and custom transcript entries keep the caller's optional `tag` when a session is reopened ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`. The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own.
 
 ### Changed
 
@@ -160,42 +161,17 @@
 - Without a session file, evicting a kept-alive subagent's delivered result while a release of the subagent (or a park whose session a host then removed) still disposes its session no longer deletes the transcript that dispose writes; the temporary directory goes once that release has finished.
 - A subagent whose session cleanup outlived its run and then failed (the link to its worker closed) no longer leaves its temporary directory or its isolated worktree behind.
 - Fixed request output limits cut by the wrong amount for a model registered again under the same provider, API and id with other counting rules (another tokenizer family or another deployment), and for two models whose provider and id read alike when joined by a null character
-### Fixed
-
 - `omp ps restart` and `omp ps mode <name> detached` no longer start a second process of a service whose stop left the first one running. Such a service now stays `stopping` until its process exits, also when a terminal run stops waiting for it or a daemon handover could not kill it, instead of being recorded as exited; the session that started it is still told when it exits. The restart reports `Service <name> did not stop`, as a replacing open already did, and a refused move to detached keeps the service's settings.
 - When a service's process outlives the stop's wait, `omp ps stop`, `omp ps kill` and the `omp ps` board report `Still stopping <name>` instead of stopped, and the commands exit with status 1. A `proc://<service>/kill` write also says `Still stopping`, and `o2ctl services stop` exits with status 1.
-### Fixed
-
 - A subagent without a `yield` tool that goes idle with no final message is now asked for it up to two times, with its tools, and returns the answer it then gives, instead of ending with "Subagent ended without a final message". A rate-limited turn that the session's retry removed left exactly this end, and the parent re-dispatched work one message would have resumed. A run whose last turn failed or was stopped is not asked again. (INFRA-9191)
-### Fixed
-
 - A task whose subagent session is closed while the task still runs now ends, instead of prompting the closed session again and waiting on it forever.
-### Added
-
-- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`. The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own.
-### Fixed
-
 - Fixed a background job's live widget keeping the output of every job it ever read: a long `task` job's widget kept each finished child job's output (up to 256 Ki characters per job) after the job list dropped it, also for a subagent on a worker thread, and any line, key or capture a widget kept kept the whole text it was read with
-### Fixed
-
 - A shell command or eval cell whose job was cancelled, or an eval cell whose session stopped it, no longer moves to the background when its foreground wait ends: the call ends as aborted instead of reporting a background job.
-### Fixed
-
 - The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. An `agent://` message or model control discovers the sender's parked agents first (once per session tree) unless it names `all`, a registered agent that scan cannot replace (a live one, the main session or an advisor), or a spawn that has not started yet. So it reaches the agent the startup scan would have found: a parked agent with that exact id (also one named `parent`) before a live agent whose id matches only ignoring case or the parent alias, the tree's own parked agent rather than one another session tree registered under that id, and, for a subagent without its own transcript, the parked agents of the main session's tree.
-### Fixed
-
 - An asynchronous call across a worker thread link no longer waits forever when the handler on the other side throws or returns a value that cannot be read (for example, an error whose `message` getter throws), or when its first reply cannot be sent: the caller gets an error. Only when no fallback reply can be sent either does the caller still wait until the link closes.
-### Fixed
-
 - `/retry` and `omp --restore` no longer run a tool batch again unless every result confirms that its tool never ran: a failed or "outcome unknown" result does not prove the call had no effect.
-### Fixed
-
 - A subagent whose run finishes while it is being released no longer keeps the resources its run held (such as an isolation workspace): their release now runs at once.
-### Fixed
-
 - A tool that an extension registers from a `tool_call` or `context` handler is no longer lost for the rest of the session when the call or turn is aborted while the tool is being activated. Only the handler's timeout can cancel the activation.
-### Fixed
-
 - A prompt, a custom prompt, or a send with `triggerTurn` or `deliverAs: "aside"` made while the session's dispose is under way is dropped with no turn, and a session used again after its dispose ended takes new work as before.
 - Print mode no longer prints an earlier answer as the result of an input the session dropped: the run fails with the drop's error, unless a signal's teardown owns its exit.
 
