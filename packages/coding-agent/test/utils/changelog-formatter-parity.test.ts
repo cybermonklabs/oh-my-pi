@@ -848,6 +848,16 @@ async function runFormatter(repoRoot: string, args: readonly string[], extra: Re
 	return { exitCode, stdout, stderr };
 }
 
+/**
+ * Gives `file` a later mtime (same bytes), so that git reads it again, through any clean filter,
+ * rather than taking the index's copy of a file whose stat matches the index. Without it, git's
+ * view of a file committed in the same second differs from that of one committed earlier.
+ */
+async function restat(file: string) {
+	const later = new Date(Date.now() + 10_000);
+	await fs.utimes(file, later, later);
+}
+
 /** Git in `repoRoot` with `extra` in its environment and no user or system config; never throws. */
 async function gitWith(repoRoot: string, extra: Readonly<Record<string, string>>, ...args: string[]) {
 	return $`git ${args}`
@@ -1014,6 +1024,7 @@ describe("the gate's late-note baseline and what it reads", () => {
 				await Bun.write(file, withLateNote);
 				await git("commit", "-am", "a late note");
 				await filter(repoRoot, git);
+				await restat(file);
 				expect(seen((await git("diff", "--unified=0", "v1.5.0")).text())).toBe(true);
 
 				const checked = await runFormatter(repoRoot, ["--check"]);
@@ -1173,6 +1184,7 @@ describe("the gate's late-note baseline and what it reads", () => {
 			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
 				await Bun.write(file, lateAndTypo);
 				await git("commit", "-am", "a late note and a typo fix");
+				await restat(file);
 				const attributes = path.join(repoRoot, ".git", "env-attributes");
 				await Bun.write(attributes, "packages/*/CHANGELOG.md filter=fixture\n");
 				const extra = variables(attributes);
