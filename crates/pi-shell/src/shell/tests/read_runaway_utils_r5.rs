@@ -179,9 +179,6 @@ fn jq_timed(jq: &str) -> Measured {
 /// 64 KiB batches, not one write each.
 #[test]
 fn p3_control_jq_of_the_numbers_one_by_one_passes() {
-	if super::read_runaway_kit::skips_for_unoptimized_dependencies("jaq's parser") {
-		return;
-	}
 	super::read_runaway_kit::alone!();
 	let measured = jq_timed("jq -c . n | tail -n 1");
 	assert!(measured.grew < ONE_BY_ONE_MAX, "grew by {} MiB", measured.grew_mib());
@@ -201,9 +198,6 @@ fn p3_control_jq_of_the_numbers_one_by_one_passes() {
 /// pipe took half the control's time.
 #[test]
 fn p3_diagnostic_jq_of_the_numbers_to_a_file() {
-	if super::read_runaway_kit::skips_for_unoptimized_dependencies("jaq's parser") {
-		return;
-	}
 	super::read_runaway_kit::alone!();
 	jq_timed("jq -c . n > out");
 }

@@ -725,7 +725,10 @@ if [ -z "$only" ]; then
 	for i in "${!ignored_opt[@]}"; do
 		IFS=$'\t' read -r target name <<<"${ignored_opt[$i]}"
 		absent_entry "Ignored test in a -c opt build" "$sami/rust-test-ignored.txt" "$target" "$name" && continue
-		opt_flags=(--compilation_mode=opt --strategy=TestRunner=local --test_timeout=1200 --test_arg=--ignored --test_arg=--exact --test_arg="$name")
+		# .bazelrc gives the crates the workspace depends on opt-level 2 (cargo's
+		# dev profile) in every mode; a -c opt build gives them 3 again, as
+		# cargo's release profile does.
+		opt_flags=(--compilation_mode=opt --@rules_rust//rust/settings:experimental_per_crate_rustc_flag=external/@-Copt-level=3 --strategy=TestRunner=local --test_timeout=1200 --test_arg=--ignored --test_arg=--exact --test_arg="$name")
 		build_bep="$tmp/bep-ignored-opt-$i-build.json"
 		build_code=0
 		bazelisk --bazelrc="$OMP_BAZEL_RC" build --keep_going "${env_flags[@]}" --run_under="$tmpdir_under" "${json_flags[@]}" --build_event_json_file="$build_bep" "${opt_flags[@]}" -- "$target" || build_code=$?

@@ -453,10 +453,6 @@ const SUBSTITUTED_MAX: usize = 2 * INPUT_MAX;
 /// substitution builds, it doubles until the watchdog cancels it.
 #[test]
 fn sed_of_a_doubling_pattern_space_fails() {
-	if super::read_runaway_kit::skips_for_unoptimized_dependencies("the regex crate's match of `.*`")
-	{
-		return;
-	}
 	super::read_runaway_kit::alone!();
 	let measured = run_measured(
 		r#"PATH=/definitely-missing; echo x | sed ':a;s/.*/&&/;ba' > /dev/null; echo "status=$?""#,

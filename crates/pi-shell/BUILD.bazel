@@ -107,19 +107,7 @@ rust_test(
     crate = ":pi-shell",
     data = glob(["src/testkit/fixtures/**"]),
     edition = "2024",
-    env = select({
-        # Cargo.toml `[profile.dev.package."*"]` builds the crates the
-        # workspace depends on at opt-level 2; fastbuild builds them at 0.
-        # A read_runaway row whose run spends its time in such a crate
-        # (regex, jaq) then outlasts its bound, and skips itself here
-        # (read_runaway_kit.rs, skips_for_unoptimized_dependencies;
-        # .github/sami/rust-test-known-skips.txt).
-        "//bazel:fastbuild": {
-            "LIBTEST_BOUND_RUN_BUDGET": "400",
-            "PI_SHELL_TEST_DEPENDENCIES_UNOPTIMIZED": "1",
-        },
-        "//conditions:default": {"LIBTEST_BOUND_RUN_BUDGET": "400"},
-    }),
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "400"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = select({
         # Cargo.toml `[profile.dev.package.pi-shell]`: the bash engine's
@@ -232,8 +220,8 @@ _RUN_BUDGETS = {
 # binary's longest correct run and B its rows' bound (libtest-bound.py also
 # refuses a selected test whose bound is not below TEST_TIMEOUT). L is the
 # slow runner type's (AMD EPYC 7763, 4 CPUs), and run 52762063473 is this
-# build there (sami-checks, which builds the crates the shell depends on
-# unoptimized):
+# build there (sami-checks, which then built the crates the shell depends on
+# at opt-level 0; .bazelrc now builds them at 2, so these are upper bounds):
 #
 #   tests/<file>.rs           L (its run)              B        max(2L, L + B)
 #   process_input_tty         1251.2 s (52762063473)   1560 s   2811.2 s

@@ -362,15 +362,15 @@ threads-required = "num-test-threads"
 # 363 s on the AMD type (run 52674708802). The longest row, beside the
 # terminal rows and the other six with no cap (run 52663947032, AMD), took
 # 715.3 s (`a_refused_socket_s_inode_stays_pinned_and_its_peer_breaks`), the
-# others 556.7-674.3 s. In the gate's Bazel build, which builds the crates
-# the shell depends on unoptimized, on the AMD type, the three tail rows at
-# once ran past the 900 s they stopped themselves at then, and the pin and
-# limit binaries took 1045.8 s and 820.9 s (sami-checks run 52762063473). So
-# the tail and limit rows stop themselves at 1500 s (`KILL_AFTER`), as the
-# terminal rows do, and the bound of these rows is theirs, 26 periods of 60 s
-# (1,560 s). One override per row, because the gate's runner
-# (`libtest-bound.py`) reads a filter that names one test and refuses a
-# regular expression.
+# others 556.7-674.3 s. In the gate's Bazel build, which then built the crates
+# the shell depends on at opt-level 0 (`.bazelrc` now builds them at 2), on the
+# AMD type, the three tail rows at once ran past the 900 s they stopped
+# themselves at then, and the pin and limit binaries took 1045.8 s and 820.9 s
+# (sami-checks run 52762063473). So the tail and limit rows stop themselves at
+# 1500 s (`KILL_AFTER`), as the terminal rows do, and the bound of these rows
+# is theirs, 26 periods of 60 s (1,560 s). One override per row, because the
+# gate's runner (`libtest-bound.py`) reads a filter that names one test and
+# refuses a regular expression.
 [test-groups]
 pi-shell-tty-input = { max-threads = 2 }
 

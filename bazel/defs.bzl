@@ -38,6 +38,9 @@ def _addon_transition_impl(settings, attr):
         "@rules_rust//rust/settings:extra_rustc_flags": _ADDON_RUSTC_FLAGS + (
             _DARWIN_STRIP_FLAGS if "darwin" in str(attr.platform) else _STRIP_FLAGS
         ),
+        # .bazelrc sets the crates the workspace depends on to opt-level 2
+        # (Cargo's dev profile); the release profile builds them at 3.
+        "@rules_rust//rust/settings:experimental_per_crate_rustc_flag": [],
     }
 
 _addon_transition = transition(
@@ -49,6 +52,7 @@ _addon_transition = transition(
         "//command_line_option:features",
         "@rules_rust//rust/settings:lto",
         "@rules_rust//rust/settings:extra_rustc_flags",
+        "@rules_rust//rust/settings:experimental_per_crate_rustc_flag",
     ],
 )
 

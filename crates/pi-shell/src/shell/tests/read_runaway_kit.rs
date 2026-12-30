@@ -608,32 +608,6 @@ pub(super) fn on_gvisor() -> bool {
 	std::env::var_os("PI_VFS_TEST_KERNEL").is_some_and(|kernel| kernel == "gvisor")
 }
 
-/// Set (to `1`) by the Bazel target of these tests in its fastbuild
-/// configuration (`crates/pi-shell/BUILD.bazel`), which builds the crates
-/// this workspace depends on at opt-level 0, where cargo's dev profile builds
-/// them at 2 (Cargo.toml `[profile.dev.package."*"]`).
-const DEPENDENCIES_UNOPTIMIZED: &str = "PI_SHELL_TEST_DEPENDENCIES_UNOPTIMIZED";
-
-/// Whether the calling row skips itself because the crates this workspace
-/// depends on are built unoptimized ([`DEPENDENCIES_UNOPTIMIZED`]): a row
-/// whose run spends its time in such a crate (`what`) then outlasts the
-/// run's bound, though nothing is wrong. It prints the skip, which the
-/// gate's `rust_test` job reads and `.github/sami/rust-test-known-skips.txt`
-/// names. Called before [`alone`], so no process is started for it. The
-/// cargo rows (the gate's set rows and the platform checks) check it.
-pub(super) fn skips_for_unoptimized_dependencies(what: &str) -> bool {
-	let unoptimized = std::env::var_os(DEPENDENCIES_UNOPTIMIZED).is_some_and(|set| set == "1");
-	if unoptimized {
-		eprintln!(
-			"skipped: this build makes the crates the workspace depends on at opt-level 0 (cargo's \
-			 dev profile: 2), and this row's run spends its time in {what}: under Bazel's fastbuild \
-			 it took 99.5 to 101.8 s on the fast runner type (sami-checks run 52692432385) and past \
-			 the run's 120 s bound on the slow one (52762063473); the cargo rows check it"
-		);
-	}
-	unoptimized
-}
-
 /// Control of the memory rows: their growth ([`Growth`]) sees 128 MiB this
 /// process touches, where the peak resets ([`peak_resets`]) and where it
 /// does not. An instrument blind to a growth would pass every row that

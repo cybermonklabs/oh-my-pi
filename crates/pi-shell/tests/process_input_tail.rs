@@ -53,12 +53,13 @@ const PAST_LIMIT: usize = (256 << 20) + 1;
 /// do. A `read` of a pipe takes a byte per read (bash's `read` does too:
 /// nothing past the line may be taken), and 256 MiB that way took 337 s on
 /// the CI's ubuntu runner (`drain_cost`, run 52632721436). In the gate's
-/// Bazel build, which builds the crates the shell depends on unoptimized,
-/// three such rows at once on the slow runner type ran past the 900 s
-/// this bound was (sami-checks run 52762063473, where the pipe rows of
-/// `process_input_pin` took 1045.8 s as a binary). It is the terminal rows'
-/// bound (`tty_input_support`), and each row's nextest bound is past it
-/// (`.config/nextest.toml`), so a run that never ends fails here.
+/// Bazel build, which then built the crates the shell depends on at
+/// opt-level 0 (`.bazelrc` now builds them at 2), three such rows at once on
+/// the slow runner type ran past the 900 s this bound was (sami-checks run
+/// 52762063473, where the pipe rows of `process_input_pin` took 1045.8 s as
+/// a binary). It is the terminal rows' bound (`tty_input_support`), and each
+/// row's nextest bound is past it (`.config/nextest.toml`), so a run that
+/// never ends fails here.
 const KILL_AFTER: Duration = Duration::from_mins(25);
 
 /// What the shell says when it refuses an input.
