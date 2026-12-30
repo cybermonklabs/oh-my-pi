@@ -121,6 +121,20 @@ interface Spool {
 	updates: HeldUpdate[];
 }
 
+/**
+ * Removes a spool's directory. Deleting its one file and then the empty directory needs no file descriptor, as a
+ * recursive removal does: the write that delivers a spool can take the last one.
+ */
+function removeSpoolDir(dir: TempDir): void {
+	try {
+		fs.rmSync(dir.join("output"), { force: true });
+		fs.rmdirSync(dir.path());
+	} catch {
+		// Such as a transient Windows lock, which the recursive removal retries.
+		dir.removeSync();
+	}
+}
+
 /** Synchronous event producers spill to disk while the RPC reader applies backpressure. */
 export class RpcOutputWriter {
 	/** Oldest first: the pump reads the head, appends go to the tail. */
@@ -361,9 +375,8 @@ export class RpcOutputWriter {
 		try {
 			spool.fd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
 		} catch (error) {
-			// Without a descriptor left, the open can fail after it made the file, and a recursive removal fails too.
-			fs.rmSync(path, { force: true });
-			fs.rmdirSync(spool.dir.path());
+			// Without a descriptor left, the open can fail after it made the file.
+			removeSpoolDir(spool.dir);
 			throw error;
 		}
 		this.#spools.push(spool);
@@ -440,8 +453,9 @@ export class RpcOutputWriter {
 	#removeSpool(spool: Spool): void {
 		const index = this.#spools.indexOf(spool);
 		if (index < 0) return;
-		this.#spools.splice(index, 1);
+		// Listed until its files are gone: if removing them fails, the cleanup that the failure starts tries again.
 		this.#deleteSpool(spool);
+		this.#spools.splice(index, 1);
 	}
 
 	#removeSpools(): void {
@@ -461,7 +475,7 @@ export class RpcOutputWriter {
 		}
 		for (const spool of spools) {
 			try {
-				spool.dir.removeSync();
+				removeSpoolDir(spool.dir);
 			} catch (error) {
 				failure ??= error;
 			}
@@ -473,7 +487,8 @@ export class RpcOutputWriter {
 		try {
 			if (spool.fd !== undefined) fs.closeSync(spool.fd);
 		} finally {
-			spool.dir.removeSync();
+			spool.fd = undefined;
+			removeSpoolDir(spool.dir);
 		}
 	}
 

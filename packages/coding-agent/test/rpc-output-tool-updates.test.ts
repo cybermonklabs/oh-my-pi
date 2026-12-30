@@ -369,6 +369,60 @@ it.each(["before", "after"] as const)(
 	},
 );
 
+it.each([
+	["removes a delivered update's spool when the write that delivers it takes the last file descriptor", false],
+	["leaves no delivered update's spool behind when removing it fails while descriptors run out", true],
+] as const)("%s", async (_title, busy) => {
+	const spools = recordSpools();
+	const { sink, writer, errors, send, take, release } = connect();
+	send(start("a"));
+	send(update("a", 1));
+	const { openSync, closeSync, rmSync, rmdirSync } = fs;
+	const exhausted = Object.assign(new Error("too many open files"), { code: "EMFILE" });
+	// As when the reader's write takes the last descriptor: nothing that needs one works until a spool closes one.
+	let free = true;
+	const write = sink.write.bind(sink) as (...args: unknown[]) => boolean;
+	spyOn(sink, "write").mockImplementation((...args: unknown[]) => {
+		free = false;
+		return write(...args);
+	});
+	spyOn(fs, "closeSync").mockImplementation(fd => {
+		free = true;
+		closeSync(fd);
+	});
+	spyOn(fs, "openSync").mockImplementation((...args) => {
+		if (free) return openSync(...args);
+		closeSync(openSync(...args));
+		throw exhausted;
+	});
+	spyOn(fs, "rmSync").mockImplementation((path, options) => {
+		if (options?.recursive && !free) throw exhausted;
+		rmSync(path, options);
+	});
+	let fails = busy ? 1 : 0;
+	spyOn(fs, "rmdirSync").mockImplementation(path => {
+		if (fails-- > 0) throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+		rmdirSync(path);
+	});
+	await take();
+	release();
+	const closed = await writer.close().then(
+		() => "resolved",
+		(error: Error) => error.message,
+	);
+	const left = spools.map(spool => spool.path()).filter(dir => fs.existsSync(dir));
+	for (const dir of left) rmSync(dir, { recursive: true, force: true });
+	sink.destroy();
+	// A removal that fails stops the output, as any spool failure does; the cleanup after it removes the spool.
+	const failures = busy ? ["too many open files"] : [];
+	expect({ closed, errors: errors.map(error => error.message), spools: spools.length, left }).toEqual({
+		closed: busy ? "too many open files" : "resolved",
+		errors: failures,
+		spools: 2,
+		left: [],
+	});
+});
+
 it("finishes a chunked update the reader has begun before the newer one, then goes back to direct writes", async () => {
 	const spools = recordSpools();
 	const { writer, errors, send, take, release, received } = connect();
