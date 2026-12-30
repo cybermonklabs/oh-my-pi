@@ -37,6 +37,7 @@ import {
 	LEASE_BACKENDS,
 	type LeaseDb,
 	openLeaseDb,
+	postgresLogin,
 	ROW_LEASE_BACKENDS,
 	rejection,
 	reserveWrapped,
@@ -2565,8 +2566,9 @@ describe("session blobs in the SQL session storage", () => {
 					// A login with row access to the other tables, and only SELECT on the blob table.
 					const role = `blob_reader_${process.pid}`;
 					const others = `${db.table}, ${db.table}_parts, ${db.table}_refs, ${db.leaseTable}`;
-					await db.sql(`CREATE ROLE ${role} LOGIN`);
-					const client = new SQL(Object.assign(new URL(db.dsn), { username: role }).toString());
+					const login = postgresLogin(role, db.dsn);
+					await db.sql(login.create);
+					const client = new SQL(login.url);
 					try {
 						await db.sql(`GRANT USAGE ON SCHEMA public TO ${role}`);
 						await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${others} TO ${role}`);

@@ -4,11 +4,20 @@
  * unrelated session. `--resume X` and `--resume <first 8 characters of X>`, each with `OMP_SESSION_EXCLUSIVE` unset and
  * `1`, answer not found and write nothing. Each reads the id table once, by its index: an equality on `session_id` for
  * the whole id, a range for the prefix. The predicate is read in the statements the store sends and, on PostgreSQL, in
- * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, so only its own statements
- * count even when another client uses the same database. If the server evicts statistics while the lookup runs,
+ * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, granted only the fixture's tables,
+ * so only its own statements count even when another client uses the same database, and its cleanup touches no
+ * other client's table. A role belongs to the whole server. A login with CREATEROLE may create one, but PostgreSQL 16
+ * and later grant the creator only `ADMIN TRUE, INHERIT FALSE, SET FALSE` on it, which holds none of the role's
+ * privileges, so the creator's `DROP OWNED BY` is refused (42501). The role is therefore made and removed through
+ * `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, a superuser, and the grants and the extension, which belong to one database,
+ * go to the database the store writes in.
+ * If the server evicts statistics while the lookup runs,
  * only the server-side count is unavailable; the client recorder still asserts the predicate and count.
  * No header or slice outside the role's own directory is read: the table names none for the requested key.
- * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
+ * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database on a server that preloads
+ * `pg_stat_statements` (`shared_preload_libraries`; the test makes the extension in its database) and
+ * `OMP_TEST_SQL_POSTGRES_ADMIN_URL` names a superuser on that same database; without the admin URL the PostgreSQL
+ * leg skips with its reason.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -23,8 +32,9 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
+import { openLeaseDb, postgresLogin, reserveWrapped } from "./sql-session-lease-fixture";
 
 const X = "0a1b2c3d-6666-7000-8000-0000000000a1";
 const Y = "0e2f3a4b-7777-7000-8000-0000000000b2";
@@ -41,14 +51,19 @@ interface ServerStatement {
 	calls: number;
 }
 
-/** The statements on an id table in `db`'s database (PostgreSQL), by `queryid`, from `pg_stat_statements`. */
-async function idTableStatements(db: LeaseDb, role: string): Promise<Map<string, ServerStatement>> {
-	const rows = await db.sql(
+/**
+ * The statements on an id table in the store's database (PostgreSQL), by `queryid`, from `pg_stat_statements`,
+ * read through `stats`. `pg_stat_statements` shows another role's statement text only to a superuser or a member of
+ * `pg_read_all_stats`, and the store's login is neither, so this reads with the admin URL's superuser; the rows
+ * are still only the reader role's, by its oid.
+ */
+async function idTableStatements(stats: SQL, role: string): Promise<Map<string, ServerStatement>> {
+	const rows = (await stats.unsafe(
 		"SELECT queryid::text AS id, query, calls FROM pg_stat_statements " +
 			"WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
-			"AND userid = (SELECT oid FROM pg_roles WHERE rolname = @1)",
+			"AND userid = (SELECT oid FROM pg_roles WHERE rolname = $1)",
 		[role],
-	);
+	)) as Array<{ id: string; query: string; calls: number }>;
 	const statements = new Map<string, ServerStatement>();
 	for (const row of rows) {
 		const query = String(row.query);
@@ -60,8 +75,8 @@ async function idTableStatements(db: LeaseDb, role: string): Promise<Map<string,
 }
 
 /** How many times `pg_stat_statements` evicted entries to make room, from `pg_stat_statements_info`. */
-async function deallocations(db: LeaseDb): Promise<number> {
-	const [row] = await db.sql("SELECT dealloc FROM pg_stat_statements_info");
+async function deallocations(stats: SQL): Promise<number> {
+	const [row] = (await stats.unsafe("SELECT dealloc FROM pg_stat_statements_info")) as Array<{ dealloc: number }>;
 	return Number(row?.dealloc);
 }
 
@@ -95,13 +110,26 @@ function recording(client: SqlSessionStorageClient, statements: string[]): SqlSe
 	};
 }
 
+/** The superuser on the store's database: this leg makes and drops a login role of its own. */
+const PG_ADMIN = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? "";
+
 const backends = [
 	{ kind: "sqlite", url: "sqlite" },
 	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 ] as const;
 
 for (const backend of backends) {
-	describe.skipIf(!backend.url)(`--resume of a replaced file in another project's directory (${backend.kind})`, () => {
+	// A leg with a server but no admin URL skips, and says so: a role this leg cannot remove would stay on a shared
+	// server, and a run that silently dropped the PostgreSQL leg would report the same pass as a run that made it.
+	const noAdmin = backend.kind === "postgres" && !!backend.url && !PG_ADMIN;
+	if (noAdmin) {
+		console.log(
+			"RESUME_ELSEWHERE postgres skipped: set OMP_TEST_SQL_POSTGRES_ADMIN_URL, a superuser on the database " +
+				"OMP_TEST_SQL_POSTGRES_URL names, which makes and drops this leg's reader login",
+		);
+	}
+	const title = `--resume of a replaced file in another project's directory (${backend.kind})`;
+	describe.skipIf(!backend.url || noAdmin)(title, () => {
 		let cleanup: AsyncDisposableStack;
 		let temp: TempDir;
 		beforeEach(() => {
@@ -127,19 +155,42 @@ for (const backend of backends) {
 					const db = await openLeaseDb(backend.kind, backend.url ?? "");
 					const role = `m2b_statement_${crypto.randomUUID().replaceAll("-", "")}`;
 					let madeRole = false;
+					// The superuser that makes and drops `role` and reads its statistics. It is made inside the `try`,
+					// so a URL it cannot parse still reaches the fixture's disposal below.
+					let admin: SQL | undefined;
 					try {
-						if (db.adapter === "postgres") await db.sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+						if (db.adapter === "postgres") admin = new SQL(PG_ADMIN, { max: 1 });
 						const writer = await db.open({ claims: false });
 						let readerDsn: string | undefined;
-						if (db.adapter === "postgres") {
-							const secret = crypto.randomUUID();
-							await db.sql(`CREATE ROLE ${role} LOGIN PASSWORD '${secret}'`);
+						if (admin) {
+							// Nothing privileged runs until the admin login is shown to be a superuser on the store's own
+							// database, writable. A name check alone passes for two servers that hold databases of one
+							// name; the fixture's own table, made through the store's connection a moment ago, must be
+							// visible; and a physical standby, which replays that table too, is read-only.
+							const [who] = (await admin.unsafe(
+								"SELECT (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user) AS super, " +
+									"to_regclass($1) IS NOT NULL AS seen, " +
+									"current_setting('transaction_read_only') = 'off' AS writable",
+								[`public.${db.table}`],
+							)) as Array<{ super: boolean; seen: boolean; writable: boolean }>;
+							expect(who?.super).toBe(true);
+							expect(who?.seen).toBe(true);
+							expect(who?.writable).toBe(true);
+							// `pg_stat_statements` is no trusted extension: only a superuser may make it.
+							await admin.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+							const login = postgresLogin(role, db.dsn);
+							await admin.unsafe(login.create);
 							madeRole = true;
-							await db.sql(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${role}`);
-							const readerUrl = new URL(db.dsn);
-							readerUrl.username = role;
-							readerUrl.password = secret;
-							readerDsn = readerUrl.toString();
+							// The fixture's tables only. A grant on every table of a schema other test processes share,
+							// and the cleanup's DROP OWNED BY that revokes it, rewrite the catalog rows of tables they
+							// drop meanwhile, which PostgreSQL refuses ("tuple concurrently deleted").
+							const tables = await db.sql(
+								"SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables " +
+									"WHERE schemaname = 'public' AND (tablename = @1 OR starts_with(tablename, @2))",
+								[db.table, `${db.table}_`],
+							);
+							await db.sql(`GRANT ALL ON ${tables.map(table => String(table.name)).join(", ")} TO ${role}`);
+							readerDsn = login.url;
 						}
 						const statements: string[] = [];
 						const storage = await db.open({
@@ -180,8 +231,8 @@ for (const backend of backends) {
 						statements.length = 0;
 						// `dealloc` is read before the first read of the statements and after the second, so it counts
 						// every eviction between them.
-						const deallocBefore = db.adapter === "postgres" ? await deallocations(db) : undefined;
-						const serverBefore = db.adapter === "postgres" ? await idTableStatements(db, role) : undefined;
+						const deallocBefore = admin ? await deallocations(admin) : undefined;
+						const serverBefore = admin ? await idTableStatements(admin, role) : undefined;
 						if (exclusive) process.env.OMP_SESSION_EXCLUSIVE = exclusive;
 						else delete process.env.OMP_SESSION_EXCLUSIVE;
 						const arg = key === "whole" ? X : X.slice(0, 8);
@@ -194,8 +245,8 @@ for (const backend of backends) {
 							(error: unknown) => String(error),
 						);
 						const idStatements = statements.filter(query => query.includes(`${db.table}_ids`));
-						const serverAfter = serverBefore === undefined ? undefined : await idTableStatements(db, role);
-						const deallocAfter = serverBefore === undefined ? undefined : await deallocations(db);
+						const serverAfter = admin === undefined ? undefined : await idTableStatements(admin, role);
+						const deallocAfter = admin === undefined ? undefined : await deallocations(admin);
 						const evicted = deallocAfter !== deallocBefore;
 						// What ran on the server between the two reads of `pg_stat_statements`, when no eviction came
 						// between them.
@@ -243,11 +294,23 @@ for (const backend of backends) {
 						expect(outside).toEqual([]);
 						expect((await db.paths()).sort()).toEqual(stored.map(([file]) => file).sort());
 					} finally {
-						await db[Symbol.asyncDispose]();
-						if (madeRole) {
-							await using admin = await openLeaseDb("postgres", backend.url ?? "");
-							await admin.sql(`DROP OWNED BY ${role}`);
-							await admin.sql(`DROP ROLE ${role}`);
+						try {
+							await db[Symbol.asyncDispose]();
+						} finally {
+							if (admin) {
+								try {
+									// The role owns nothing, but it holds the grants above in this database, which
+									// `DROP ROLE` alone refuses to leave behind. Neither statement is swallowed, and
+									// both run even where the fixture's own disposal threw: a login left on a shared
+									// server is the leak this cleanup exists to prevent.
+									if (madeRole) {
+										await admin.unsafe(`DROP OWNED BY ${role}`);
+										await admin.unsafe(`DROP ROLE ${role}`);
+									}
+								} finally {
+									await admin.close({ timeout: 0 });
+								}
+							}
 						}
 					}
 				});

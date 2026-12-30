@@ -348,6 +348,33 @@ export async function cliDatabase(
 }
 
 /**
+ * A PostgreSQL login a test makes and then connects as: `create`, the statement that makes `role` a login with
+ * a new random password (followed by `attributes`, such as `SUPERUSER`), and `url`, which is `url` with that role
+ * and that password as its user and password. A URL that changes only the user name keeps the password of the
+ * login it was made from: a server that trusts every connection ignores it, but a server that asks for a
+ * password refuses it for the new login.
+ */
+export function postgresLogin(role: string, url: string, attributes = ""): { create: string; url: string } {
+	const password = crypto.randomUUID().replaceAll("-", "");
+	const login = new URL(url);
+	// Bun.SQL takes `user` and `password` in the query, in any letter case, over the user and password before the
+	// host, and a URL with no host (a Unix socket's) cannot hold a user and password there.
+	const credentials = Array.from(login.searchParams.keys()).filter(key => /^(user|password)$/i.test(key));
+	for (const key of credentials) login.searchParams.delete(key);
+	if (login.host) {
+		login.username = encodeURIComponent(role);
+		login.password = password;
+	} else {
+		login.searchParams.set("user", role);
+		login.searchParams.set("password", password);
+	}
+	return {
+		create: `CREATE ROLE "${role.replaceAll('"', '""')}" LOGIN PASSWORD '${password}'${attributes ? ` ${attributes}` : ""}`,
+		url: login.toString(),
+	};
+}
+
+/**
  * A stored session `id` for a CLI run in `dir`, written through `dsn`: the CLI's home, whose default model is a
  * loopback that fails any request (none at all with `model: false`), the session directory, the session's file,
  * and a DSN file naming `dsn`.

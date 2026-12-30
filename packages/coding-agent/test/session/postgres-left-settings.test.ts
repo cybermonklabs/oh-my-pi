@@ -65,7 +65,7 @@ import {
 	logPids,
 	reachesPostgresDirectly,
 } from "./postgres-left-settings-harness";
-import { rejection, until } from "./sql-session-lease-fixture";
+import { postgresLogin, rejection, until } from "./sql-session-lease-fixture";
 
 const STORE_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL;
@@ -1191,12 +1191,13 @@ describe("SQL session store under a session setting another client left on Postg
 			// The two read-only cases log in with every right the store's login has, so only the read-only default
 			// can stop the store's write: without the store's refusal its tables would land.
 			await make("read-only login", async () => {
-				await db.unsafe(`CREATE ROLE ${identifier(READ_ONLY_LOGIN)} LOGIN`);
+				const login = postgresLogin(READ_ONLY_LOGIN, STORE);
+				await db.unsafe(login.create);
 				// It inherits every right of the store's login, so it may create the store's tables where that login
 				// may: in a database that login owns, through pg_database_owner, which owns `public`.
 				await db.unsafe(`GRANT ${identifier(server.login)} TO ${identifier(READ_ONLY_LOGIN)} WITH INHERIT TRUE`);
 				await db.unsafe(`ALTER ROLE ${identifier(READ_ONLY_LOGIN)} SET default_transaction_read_only = on`);
-				return READ_ONLY_LOGIN;
+				return login.url;
 			});
 			await make("read-only database", async () => {
 				// Owned by the store's login, which may then create its tables in its `public`.
@@ -1365,16 +1366,8 @@ describe("SQL session store under a session setting another client left on Postg
 			test(
 				READ_ONLY_LOGIN_CASE,
 				async () => {
-					const login = need("read-only login");
-					await readOnlyDefault(
-						READ_ONLY_LOGIN_CASE,
-						store =>
-							withUrl(store, parsed => {
-								parsed.username = encodeURIComponent(login);
-								parsed.password = "";
-							}),
-						undefined,
-					);
+					const loginUrl = need("read-only login");
+					await readOnlyDefault(READ_ONLY_LOGIN_CASE, () => loginUrl, undefined);
 				},
 				CASE_TIMEOUT_MS,
 			);

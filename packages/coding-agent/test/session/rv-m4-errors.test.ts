@@ -5,7 +5,7 @@
  *
  * The read-only case creates a temporary superuser through `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, which
  * must reach the same PostgreSQL database as `OMP_TEST_SQL_POSTGRES_URL`. If the admin URL is unset,
- * the store URL must use a superuser. The store endpoint must let the temporary login connect without a password.
+ * the store URL must use a superuser. The temporary login connects with a password of its own.
  */
 import { afterEach, beforeEach, describe, it } from "bun:test";
 import * as path from "node:path";
@@ -13,7 +13,7 @@ import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { armRowCounter, expectSameDatabase, openRvRig, type RvRig, rowWrites, snapshotOf } from "./rv-m4-helpers";
-import { reserveWrapped, transcript } from "./sql-session-lease-fixture";
+import { postgresLogin, reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL ?? "";
 /** The login that makes and alters the read-only case's role: the admin URL's superuser, or the store's own. */
@@ -180,13 +180,11 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 		// The role and its settings must land on the server the store uses; a name match cannot show that.
 		await expectSameDatabase(ADMIN_ENV, URL_ENV);
 		await using admin = new SQL(ADMIN_ENV, { max: 1 });
-		await admin.unsafe(`CREATE ROLE ${role} LOGIN SUPERUSER`);
+		const login = postgresLogin(role, URL_ENV, "SUPERUSER");
+		await admin.unsafe(login.create);
 		try {
-			const url = new URL(URL_ENV);
-			url.username = role;
-			url.password = "";
 			{
-				await using rig = await openRvRig(url.href, { idleTimeout: 1 });
+				await using rig = await openRvRig(login.url, { idleTimeout: 1 });
 				const s = await claimed(rig);
 				await armRowCounter(rig.db);
 				await admin.unsafe(`ALTER ROLE ${role} SET default_transaction_read_only = on`);
@@ -196,7 +194,7 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 				print("read-only default (role)", r);
 			}
 			{
-				await using rig = await openRvRig(url.href);
+				await using rig = await openRvRig(login.url);
 				const s = await claimed(rig);
 				await armRowCounter(rig.db);
 				await rig.client.unsafe("SET default_transaction_read_only = on");
