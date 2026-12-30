@@ -24,6 +24,7 @@ import {
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
+import { fixtureName } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -210,11 +211,9 @@ async function storedDigest(storage: SqlSessionStorage, path: string): Promise<{
 	return { bytes, hash: hasher.digest("hex") };
 }
 
-let tableSeq = 0;
-
 /** One case's database: a fresh table, a long session stored in it, and the cleanup that drops them. */
 class Db {
-	readonly table = `omp_spool_streams_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_spool");
 	readonly client: SqlClient;
 	readonly cwd = TempDir.createSync("@omp-spool-streams-cwd-");
 	readonly #dir: TempDir | undefined;

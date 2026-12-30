@@ -19,12 +19,20 @@ import type {
 import { SQL } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { type LeaseDb, openLeaseDb, reserveWrapped, STILL, transcript, until } from "./sql-session-lease-fixture";
+import {
+	fixtureName,
+	type LeaseDb,
+	openLeaseDb,
+	reserveWrapped,
+	STILL,
+	transcript,
+	until,
+} from "./sql-session-lease-fixture";
 
 const SERVER_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a1f000-0000-7000-8000-0000000000e2";
 const PROCESS_SCRIPT = path.join(import.meta.dir, "sql-session-delete-staging-process.ts");
-const DATABASE = `omp_th_${process.pid}_${Date.now().toString(36)}`;
+const DATABASE = fixtureName("omp_th");
 
 /** Why the case cannot run on `SERVER_URL`'s server, or `undefined` when it can. */
 async function skipReason(): Promise<string | undefined> {
@@ -174,7 +182,7 @@ describe.skipIf(SKIP !== undefined)(
 	},
 );
 
-const ND_DATABASE = `omp_nd_${process.pid}_${Date.now().toString(36)}`;
+const ND_DATABASE = fixtureName("omp_nd");
 const ND_COLLATION = "path_ci";
 
 /** Why the nondeterministic-collation case cannot run on `SERVER_URL`'s server, or `undefined` when it can. */

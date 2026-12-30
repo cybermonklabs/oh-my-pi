@@ -24,6 +24,7 @@ import {
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { fixtureName } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -35,14 +36,12 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 	{ adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
 ];
 
-let tableSeq = 0;
-
 /**
  * One test's database: a fresh table name, and the releases that end each client it makes and drop the table, each
  * tried whatever the others did, their errors thrown together.
  */
 class Db implements AsyncDisposable {
-	readonly table = `omp_read_from_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_read_from");
 	readonly client: SqlClient;
 	readonly #cleanup = new AsyncDisposableStack();
 

@@ -21,7 +21,7 @@ import {
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 import { dropSessionStoreTables, openTestSqlClient, readStoredSession } from "../helpers/sql-session-storage";
-import { reserveWrapped } from "./sql-session-lease-fixture";
+import { fixtureName, reserveWrapped } from "./sql-session-lease-fixture";
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
@@ -29,7 +29,6 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 	{ adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
 ];
 
-let tableSeq = 0;
 const clients: SQL[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 let tempDir: TempDir | undefined;
@@ -56,7 +55,7 @@ function transcript(id: string): string {
 async function seed(adapter: SqlSessionStorageAdapter, url: string) {
 	tempDir = TempDir.createSync("@omp-sql-move-no-replace-");
 	setAgentDir(tempDir.join("agent"));
-	const table = `omp_mvnr_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	const table = fixtureName("omp_mvnr");
 	const databaseUrl = adapter === "sqlite" ? `sqlite:${tempDir.join("sessions.db")}` : url;
 	/**
 	 * A client of the shared database, as each omp process holds its own;

@@ -14,6 +14,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { Longest, recordMethod } from "./longest-value";
 import { dropSessionStoreTables, openTestSqlClient } from "./sql-session-storage";
+import { fixtureName } from "../session/sql-session-lease-fixture";
 
 /** The interface methods of a backend that {@link BackendWatch} wraps, where the backend has them. */
 const BACKEND_METHODS = [
@@ -131,11 +132,9 @@ export interface WatchedStore {
 	close(): Promise<void>;
 }
 
-let storeSeq = 0;
-
 /** A store on `kind` at `url` (any value for SQLite, whose database file is a fresh one), its backend watched by `watch`. */
 export async function openStore(kind: StoreKind, url: string, watch: BackendWatch): Promise<WatchedStore> {
-	const name = `omp_watched_store_${process.pid}_${Date.now().toString(36)}_${storeSeq++}`;
+	const name = fixtureName("omp_watched");
 	if (kind === "redis") {
 		const client = new RedisClient(url);
 		const prefix = `${name}:`;

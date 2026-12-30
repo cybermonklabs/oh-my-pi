@@ -23,6 +23,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { fixtureName } from "./sql-session-lease-fixture";
 
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
 const SKIP = MYSQL_URL ? undefined : "OMP_TEST_SQL_MYSQL_URL is not set";
@@ -195,7 +196,7 @@ describe.skipIf(SKIP !== undefined)(
 			async () => {
 				expect(SESSION.length).toBeGreaterThan(MYSQL_PATH_CHARS - STAGING_SUFFIX_CHARS);
 				expect(SESSION.length).toBeLessThanOrEqual(MYSQL_PATH_CHARS);
-				const table = `omp_mysql_long_path_${process.pid}_${Date.now().toString(36)}`;
+				const table = fixtureName("omp_long_path");
 				const client = new SQL(MYSQL_URL ?? "");
 				const cwd = TempDir.createSync("@omp-mysql-long-path-cwd-");
 				cleanups.push(async () => {

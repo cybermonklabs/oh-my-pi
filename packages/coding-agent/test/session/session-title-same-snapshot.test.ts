@@ -361,7 +361,7 @@ describe.skipIf(!REDIS_URL)("a Redis read takes the title with the bytes it read
 	let sequence = 0;
 	sameSnapshotCases(cleanup => {
 		const url = REDIS_URL ?? "";
-		const prefix = `omp-test:${process.pid}:${Date.now().toString(36)}:${sequence++}:`;
+		const prefix = `omp-test:${process.pid}:${Date.now().toString(36)}:${sequence++}:${crypto.randomUUID()}:`;
 		// Each client the case makes and the prefix's keys are released after it, each release tried whatever the
 		// others did. The keys' release is registered before any client the stores open, so it runs after they close,
 		// on a client of its own.

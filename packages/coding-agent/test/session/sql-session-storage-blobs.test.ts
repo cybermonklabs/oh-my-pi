@@ -7,6 +7,7 @@
  * table: their archive's text draws them again.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -2736,7 +2737,7 @@ describe("session blobs in the SQL session storage", () => {
 					await db.sql(`ALTER TABLE ${blobs} ADD PRIMARY KEY (sha256)`);
 
 					// A login with row access to the other tables, and only SELECT on the blob table.
-					const role = `blob_reader_${process.pid}`;
+					const role = `blob_reader_${process.pid}_${randomBytes(6).toString("hex")}`;
 					const others = `${db.table}, ${db.table}_parts, ${db.table}_refs, ${db.leaseTable}`;
 					await db.sql(`CREATE ROLE ${role} LOGIN`);
 					const client = new SQL(Object.assign(new URL(db.dsn), { username: role }).toString());

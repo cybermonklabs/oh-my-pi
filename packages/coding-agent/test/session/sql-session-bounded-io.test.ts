@@ -43,6 +43,7 @@ import {
 	readOnlyDefault,
 	readStoredSession,
 } from "../helpers/sql-session-storage";
+import { fixtureName } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -118,11 +119,9 @@ function expectBounded(longest: Longest): void {
 	});
 }
 
-let tableSeq = 0;
-
 /** One backend's database: a fresh table name, and the cleanup that drops it. */
 class Db implements AsyncDisposable {
-	readonly table = `omp_bounded_io_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_bounded");
 	readonly client: SqlClient;
 	readonly #dir: TempDir | undefined;
 
