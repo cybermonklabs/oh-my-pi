@@ -263,6 +263,9 @@ async function runPrintModeCore(
 				return state;
 			}
 		: undefined;
+	// Sends a `session_start` handler makes are awaited before the first prompt, as subagents do: a send
+	// that starts a turn would otherwise race that prompt, which then fails as busy.
+	let startupSends: Promise<unknown>[] | undefined = [];
 	// Set up extensions for print mode (no UI, no command context)
 	await initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
@@ -275,7 +278,12 @@ async function runPrintModeCore(
 			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
 		},
 		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+		trackExtensionSend: task => {
+			startupSends?.push(task.catch(() => {}));
+		},
 	});
+	while (startupSends.length > 0) await Promise.all(startupSends.splice(0));
+	startupSends = undefined;
 
 	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
 	// human can review the plan before it executes. Headless print mode has no
