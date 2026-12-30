@@ -326,7 +326,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// scoped-v4: rich rows that borrowed another provider's reasoning-effort
 			// pin from a bundled or models.dev reference.
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
-			return `litellm:scoped-v4:${Bun.hash(scope).toString(36)}`;
+			return `litellm:scoped-v6:${Bun.hash(scope).toString(36)}`;
 		}
 		case "gmi-cloud":
 		case "siliconflow":
