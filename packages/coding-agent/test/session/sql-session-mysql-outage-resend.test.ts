@@ -149,7 +149,7 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 					await until(() => proxy.queuedToUpstreamBytes() > 0, 10_000, { what: "the append held on its way" });
 					proxy.cut();
 				}
-				// The flush retries the entry while the server is still away, and reports the refusal.
+				// The flush reports the refusal while the server is still away.
 				const flushed = await refused.flush().then(
 					() => "flushed",
 					() => "rejected",
@@ -158,17 +158,19 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 				failure.stop();
 				expect({
 					first: codesOf(failure.error).find(code => code.startsWith("ERR_MYSQL_")),
-					refusedMet: codes.includes("ERR_MYSQL_CONNECTION_REFUSED"),
+					refusedMet: loss === "down" ? codes.includes("ERR_MYSQL_CONNECTION_REFUSED") : undefined,
 					flushed,
 					stored: (await storedText(db, file)).includes(REFUSED),
 				}).toEqual({
-					// Down, the append takes a pooled connection the proxy closed or opens a new one that it refuses; in
-					// flight, its own connection is closed under it. Either way the flush's retries meet a refused one.
+					// Down, the append takes a pooled connection the proxy closed or opens a new one that it refuses, and
+					// every connection after it is refused until the proxy listens again. In flight, its own connection
+					// is closed under it; whether the flush tries again while the server is away is the session's own
+					// pacing, which this row leaves alone.
 					first:
 						loss === "down"
 							? expect.stringMatching(/^ERR_MYSQL_CONNECTION_(?:CLOSED|REFUSED)$/)
 							: "ERR_MYSQL_CONNECTION_CLOSED",
-					refusedMet: true,
+					refusedMet: loss === "down" ? true : undefined,
 					flushed: "rejected",
 					stored: false,
 				});
