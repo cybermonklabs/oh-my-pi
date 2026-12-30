@@ -4535,8 +4535,10 @@ def selftest():
                    os.path.join(gv_tree, ".config"), os.path.join(gv_tree, ".github", "sami-checks"), gv_ws):
         os.makedirs(gv_dir)
     os.symlink(os.path.dirname(os.path.dirname(os.path.dirname(sc_self))), os.path.join(gv_ws, "tool"))
-    shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sc_self))), ".config", "nextest.toml"),
-                os.path.join(gv_tree, ".config"))
+    # The job that runs this selftest checks out .github alone, so the tree's .config is not here: the
+    # fake tree's nextest config holds only the default bound, which is all the runner reads from it.
+    open(os.path.join(gv_tree, ".config", "nextest.toml"), "w").write(
+        '[profile.default]\nslow-timeout = { period = "60s", terminate-after = 10 }\n')
     shutil.copy(os.path.join(os.path.dirname(sc_self), "known-failures.txt"),
                 os.path.join(gv_tree, ".github", "sami-checks"))
     for stub_name, stub_body in (("dmesg", 'echo "[    0.000000] Starting gVisor..."\n'),
