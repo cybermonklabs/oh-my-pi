@@ -264,7 +264,7 @@ describe("retry.fallbackReturn", () => {
 	])(
 		"with the release's settings, a cyber_policy refusal of a GPT session $label does not hold it on Claude",
 		async ({ refusedAt, before }) => {
-			const run = async (failure: MockResponse) => {
+			const run = async (failure: MockResponse, fallbackReturn = "compaction") => {
 				const grow: AgentTool = {
 					name: "grow",
 					label: "Grow",
@@ -275,7 +275,7 @@ describe("retry.fallbackReturn", () => {
 				const { live, requests } = detour(failure, {
 					model: rows.gpt,
 					chains: { [GPT_ROUTE]: [OPUS_ROUTE] },
-					settings: { "retry.fallbackReturnMaxTokens": 20_000 },
+					settings: { "retry.fallbackReturnMaxTokens": 20_000, "retry.fallbackReturn": fallbackReturn },
 					tools: [grow],
 					answer: (model, attempt) => {
 						const call: MockResponse = { content: [{ type: "toolCall", name: "grow", arguments: {} }] };
@@ -290,8 +290,11 @@ describe("retry.fallbackReturn", () => {
 				await turn(live, "third");
 				return routesOf(requests);
 			};
-			// GPT cools after its refusal, so Opus serves the rest of that run; the next prompt goes back to GPT.
-			expect(await run(CYBER_POLICY)).toEqual([...before, OPUS_ROUTE, OPUS_ROUTE, GPT_ROUTE]);
+			// A cyber_policy refusal takes no cooldown: Opus serves the refused turn, and the turn after it goes back to
+			// GPT, as under cooldown.
+			const today = await run(CYBER_POLICY, "cooldown");
+			expect(today).toEqual([...before, OPUS_ROUTE, GPT_ROUTE, GPT_ROUTE]);
+			expect(await run(CYBER_POLICY)).toEqual(today);
 			// Control: the same session after a rate limit stays, so the size alone would hold it.
 			expect(await run(RATE_LIMITED)).toEqual([...before, OPUS_ROUTE, OPUS_ROUTE, OPUS_ROUTE]);
 		},

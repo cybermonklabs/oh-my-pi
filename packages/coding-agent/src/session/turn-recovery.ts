@@ -3353,7 +3353,8 @@ export class TurnRecovery {
 	 * the transcript, so a resume, a fork and a revived subagent answer alike: the newest reply came from a fallback,
 	 * and since `requested` last answered there was no compaction `requested` reads, no `/clear` and no model
 	 * choice, or it failed again after it. The failure is the newest cooldown of `requested` recorded there
-	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
+	 * ({@link holdsFallback}), or its newest `cyber_policy` refusal there, which takes no cooldown and holds nothing;
+	 * with neither there, another session's cooldown of `requested` moved this one,
 	 * and that holds too, unless the router's newest move to a fallback there names another trigger than a failed or
 	 * cooling request (the usage check before a turn, a missing credential, the effort cap): those hold nothing. The
 	 * router's own records of its moves and returns ({@link isRouterModelChange}) are no
@@ -3465,6 +3466,8 @@ export class TurnRecovery {
 				message.model === requested.id
 			) {
 				failure ??= message.errorMessage;
+				// A `cyber_policy` refusal takes no cooldown (`#routeAfterFailure`): its reply is the only trace.
+				if (AIError.isCyberPolicyRefusal(message)) cause ??= "content refused";
 			}
 			if (message.role === "assistant" && message.stopReason !== "error") {
 				const { provider, model } = message;
