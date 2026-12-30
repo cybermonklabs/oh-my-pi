@@ -4,7 +4,12 @@ import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, Usage
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import {
+	providerPauseReason,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+	unregisterOAuthProviders,
+} from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
@@ -121,6 +126,7 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	commandFailureRetryAfterMs,
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
@@ -5708,6 +5714,28 @@ export class ModelRegistry {
 		return isCommandConfigValue(keyConfig);
 	}
 
+	/**
+	 * Whether a missing key for the provider means that its `!command` apiKey produced none, which a turn waits out
+	 * (`createTurnApiKeyResolver`). False for a provider that is turned off and for one that is asked without a key.
+	 */
+	retriesFailedCommandKey(provider: string): boolean {
+		return (
+			this.hasCommandBackedApiKey(provider) &&
+			!this.#isProviderDisabled(provider) &&
+			providerPauseReason(provider) === undefined &&
+			!getProviderDefinition(provider)?.allowsMissingApiKey
+		);
+	}
+
+	/**
+	 * What is left of the failure backoff of the provider's `!command` apiKey. A mirror asks its owner, whose thread
+	 * runs the command and keeps its failures.
+	 */
+	async commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
+		if (this.#owner) return this.#owner.commandKeyRetryAfterMs(provider);
+		return commandFailureRetryAfterMs(this.#customProviderApiKeys.get(provider));
+	}
+
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		return this.#discoverableProviders
@@ -6577,6 +6605,8 @@ function cooldownStands(existing: SelectorCooldown, written: SelectorCooldown): 
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
+	commandKeyRetryAfterMs(provider: string): Promise<number | undefined>;
 	/**
 	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
 	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).

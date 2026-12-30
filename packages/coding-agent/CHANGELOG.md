@@ -64,6 +64,7 @@
 - A provider's refusal that is also an account-policy denial goes on to the next model of `retry.fallbackChains` instead of ending the turn.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
+- A turn whose `!command` `apiKey` in `models.yml` produced no key waits out the command's 30-second backoff and runs it again, up to three times, instead of ending with `No API key found` and the advice to use `/login`. The error names the provider whose command failed, and a host can send the prompt again. With a model in `retry.fallbackChains` that has a key, the turn goes on there at once, as before.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.
 - `omp session unpack`, and resuming a session that moved to another machine, no longer create their session later after they failed on a full disk.
 - A long output saved after a session was moved, forked or resumed without its files no longer takes the name of an older one, so a link to the older output is not found instead of showing the new one. New names are long numbers, such as `local://1798414502811456.log`; the links of existing sessions still open.
