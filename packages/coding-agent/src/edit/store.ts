@@ -35,7 +35,7 @@ const SEEN_ROW_PREFIX = /^[ *]?(\d+)(?:-(\d+))?:/;
  * to be delivered, or were all hidden or cut, records this instead: provenance
  * present, no source line fully shown.
  */
-const NO_FULL_LINE = 0;
+export const NO_FULL_LINE = 0;
 
 /**
  * Snapshot a file a tool is about to show: `text`, or its content on disk. No line counts as seen until the rows are
