@@ -83,7 +83,17 @@ describe("SessionManager rewrite EPERM fallback", () => {
 describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 	it("discards the staged temp when commitGuard rejects on the direct rename path", async () => {
 		const target = path.join(dir, "session.jsonl");
-		await new FileSessionStorage().writeTextAtomic(target, "existing\n", { commitGuard: () => false });
+		let guardCalls = 0;
+		let stagedAtReject: string[] = [];
+		await new FileSessionStorage().writeTextAtomic(target, "existing\n", {
+			commitGuard: () => {
+				if (++guardCalls === 1) return true;
+				stagedAtReject = leftovers();
+				return false;
+			},
+		});
+		expect(guardCalls).toBe(2);
+		expect(stagedAtReject).toHaveLength(1);
 		expect(leftovers()).toEqual([]);
 		expect(fs.existsSync(target)).toBe(false);
 	});
