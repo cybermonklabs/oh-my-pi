@@ -349,4 +349,36 @@ describe("AgentSession terminal error persistence", () => {
 			await reopened.close();
 		}
 	});
+
+	// A failed turn whose write throws keeps its place past its writer: no writer removes it. The run's end does,
+	// once its messages are stored and nothing can still write the turn, so the session holds no place once idle.
+	it("drops the place of a failed turn whose write throws once its run is over", async () => {
+		const { session, sessionManager } = await createHarness([
+			{ content: [], stopReason: "error", errorMessage: terminalFailure },
+		]);
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		let refused = 0;
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+			if (message.role === "assistant" && message.stopReason === "error") {
+				refused++;
+				throw new Error("disk full");
+			}
+			return append(message);
+		});
+		let placesSeen = 0;
+		session.subscribe(() => {
+			placesSeen = Math.max(placesSeen, session.unwrittenEmptyTurnPlaceCount);
+		});
+		await session.prompt("Fail, and fail to write the failure");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		// The run's end retires its turns once the message writes before it are done, a promise reaction away.
+		for (let turn = 0; turn < 100 && session.unwrittenEmptyTurnPlaceCount > 0; turn++) await Promise.resolve();
+		expect({
+			refused,
+			placesSeen,
+			stored: persistedErrorTurns(sessionManager).length,
+			places: session.unwrittenEmptyTurnPlaceCount,
+		}).toEqual({ refused: 1, placesSeen: 1, stored: 0, places: 0 });
+	});
 });
