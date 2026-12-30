@@ -16,7 +16,16 @@
  *
  * Hosts drive the singleton {@link agentPauseGate} (e.g. the TUI `/pause`
  * command); library code only ever reads it.
+ *
+ * A request sent outside an agent loop — a session title, a side turn
+ * (`/btw`), a compaction summary, a judge question — never reaches those two
+ * boundaries, and a provider's own retry of a loop's request comes after them,
+ * so each carries {@link AgentPauseGate.dispatchHold} as its `beforeDispatch`
+ * instead, and the provider layer parks it there.
  */
+
+/** A `beforeDispatch` hook: a returned promise holds the attempt until it settles; a rejection refuses it. */
+export type DispatchHold = () => void | Promise<void>;
 
 /** Listener invoked with the new state on every pause/resume transition. */
 export type AgentPauseListener = (paused: boolean) => void;
@@ -117,6 +126,38 @@ export class AgentPauseGate {
 			} finally {
 				signal.removeEventListener("abort", onAbort);
 			}
+		}
+	}
+
+	/**
+	 * A `beforeDispatch` hook that parks each attempt while the gate is engaged and lets it go after resume.
+	 * `next` is the caller's own hook: it is asked when the gate is open, and asked again after every wait on
+	 * the gate. `signal` ends the wait, and the hook then rejects with its reason, so a cancelled request, or
+	 * one whose owner went away, fails instead of dispatching. With the gate open and `next` answering at once
+	 * the hook returns nothing, so a request is not delayed.
+	 */
+	dispatchHold(signal?: AbortSignal, next?: DispatchHold): DispatchHold {
+		return () => {
+			if (signal?.aborted) return Promise.reject(signal.reason);
+			if (this.#gate) return this.#holdUntilOpen(signal, next, undefined);
+			const pending = next?.();
+			return pending ? this.#holdUntilOpen(signal, next, pending) : undefined;
+		};
+	}
+
+	/** Waits out `pending` (what `next` returned), then the gate, asking `next` again after each wait on the gate. */
+	async #holdUntilOpen(
+		signal: AbortSignal | undefined,
+		next: DispatchHold | undefined,
+		pending: Promise<void> | void,
+	): Promise<void> {
+		for (;;) {
+			if (pending) await pending;
+			signal?.throwIfAborted();
+			if (!this.#gate) return;
+			await this.waitUntilResumed(signal);
+			signal?.throwIfAborted();
+			pending = next?.();
 		}
 	}
 

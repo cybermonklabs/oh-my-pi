@@ -90,7 +90,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
- * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt,
+ * and a returned promise holds it until it settles (a rejection refuses it).
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
@@ -101,10 +102,51 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * on auth retries, so without the stamp each entry point would add another
  * layer (three PI_REQ_DEBUG dumps for one request).
  */
+/** The provider slot a request holds while it sends: a held attempt gives it up and takes it again before it is sent. */
+export interface HeldDispatchSlot {
+	/** Gives the slot up; the returned function takes it again (it rejects when the request aborts first). */
+	yield(): () => Promise<void>;
+}
+
+/** Each request's slot, by the request's `beforeDispatch` hook; a hook two requests share at once gives none up. */
+const heldDispatchSlots = new WeakMap<object, { slot: HeldDispatchSlot | undefined; requests: number }>();
+
+/**
+ * Lets an attempt that `beforeDispatch` holds give up `slot` while it waits, so requests that share the slot keep
+ * going while a paused request's provider retry waits. Returns the undo, called when the request ends.
+ */
+export function bindHeldDispatchSlot(
+	beforeDispatch: (() => void | Promise<void>) | undefined,
+	slot: HeldDispatchSlot,
+): () => void {
+	if (!beforeDispatch) return () => {};
+	const entry = heldDispatchSlots.get(beforeDispatch);
+	if (entry) {
+		entry.requests++;
+		entry.slot = undefined;
+	} else {
+		heldDispatchSlots.set(beforeDispatch, { slot, requests: 1 });
+	}
+	return () => {
+		const current = heldDispatchSlots.get(beforeDispatch);
+		if (current && --current.requests === 0) heldDispatchSlots.delete(beforeDispatch);
+	};
+}
+
+/** Awaits `beforeDispatch` for one attempt; a held attempt waits without the provider slot its request holds. */
+async function awaitBeforeDispatch(beforeDispatch: (() => void | Promise<void>) | undefined): Promise<void> {
+	const held = beforeDispatch?.();
+	if (!held) return;
+	const entry = beforeDispatch ? heldDispatchSlots.get(beforeDispatch) : undefined;
+	const takeAgain = entry?.requests === 1 ? entry.slot?.yield() : undefined;
+	await held;
+	await takeAgain?.();
+}
+
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
-	beforeDispatch?: () => void,
+	beforeDispatch?: () => void | Promise<void>,
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
@@ -132,7 +174,8 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
-		beforeDispatch?.();
+		await awaitBeforeDispatch(beforeDispatch);
+		signal?.throwIfAborted();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}
@@ -183,15 +226,22 @@ export function resetDispatchOriginsForTesting(): void {
 	dispatchOrigins.clear();
 }
 
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
+/**
+ * Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. The
+ * request's `beforeDispatch` runs before each HTTP attempt, so a provider's own retries wait on it too.
+ */
+export function withTransportFetch<
+	T extends {
+		fetch?: FetchImpl;
+		deltaTunnel?: boolean;
+		sessionId?: string;
+		beforeDispatch?: () => void | Promise<void>;
+	},
+>(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
-		undefined,
+		options.beforeDispatch,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 	);
 	return fetch === options.fetch ? options : { ...options, fetch };

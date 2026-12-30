@@ -12,6 +12,7 @@
 ### Fixed
 
 - `compact()` ends with a `NativeCompactionError` when OpenAI refuses the history with `cyber_policy`. Before, it sent the same history over the other protocol, to `remoteEndpoint` or to a local summary.
+- `/pause` holds every request the agent loop sends until resume, including a provider's retries of a failed request sent over HTTP (not over a WebSocket); a held request that its run aborts is never sent. `SummaryOptions.beforeDispatch` holds remote compaction requests the same way.
 - `Tokenizer.countsAlike` now also compares the model's identity (API, provider and id), which decides which turns a model that filters reasoning history takes for its own, and its deployment (an Anthropic `officialEndpoint` or prefix-bound thinking), which decides whether another Claude model's signed thinking can be replayed natively (the request may still drop it, for example after a history rewrite). Two identities never compare equal unless all three fields are equal, whatever characters a provider or id holds. `Agent.setModel` and every caller that keeps a Tokenizer while `countsAlike` holds counted a model that differs only there with the rules of the model before it
 - Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
 - `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.

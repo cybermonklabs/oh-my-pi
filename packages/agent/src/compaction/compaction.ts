@@ -726,6 +726,12 @@ export interface SummaryOptions {
 	remoteSystemPrompt?: string[];
 	initiatorOverride?: MessageAttribution;
 	metadata?: Record<string, unknown>;
+	/**
+	 * Awaited before each remote compaction request (a compaction endpoint, OpenAI Responses compaction, each V2
+	 * attempt), retries included: a returned promise holds the request until it settles, and a rejection refuses
+	 * it. Requests sent through `completeImpl` are held by that transport instead.
+	 */
+	beforeDispatch?: () => void | Promise<void>;
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
@@ -1082,7 +1088,13 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					onPayload: options.onPayload,
+					beforeDispatch: options.beforeDispatch,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
@@ -2378,6 +2390,7 @@ export async function compact(
 				key =>
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
+						beforeDispatch: summaryOptions.beforeDispatch,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2453,6 +2466,7 @@ export async function compact(
 				key =>
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
+						beforeDispatch: summaryOptions.beforeDispatch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,

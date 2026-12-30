@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.

@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	agentPauseGate,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -3022,9 +3023,14 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
+						// /pause holds the remote compaction requests, which bypass `completeImpl`.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						// The default transport, wrapped so every provider attempt is journaled and held while paused.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
+							const message = await completeSimple(requestModel, requestContext, {
+								...requestOptions,
+								beforeDispatch: agentPauseGate.dispatchHold(signal, requestOptions?.beforeDispatch),
+							});
 							journal?.(message);
 							return message;
 						},

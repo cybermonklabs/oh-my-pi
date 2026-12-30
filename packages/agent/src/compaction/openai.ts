@@ -1110,6 +1110,8 @@ export async function requestOpenAiRemoteCompaction(
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
+		/** See `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: () => void | Promise<void>;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = await withResolvedHeaders(model, signal);
@@ -1227,6 +1229,7 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
+	await opts?.beforeDispatch?.();
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
@@ -1308,6 +1311,8 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		/** See `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: () => void | Promise<void>;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1342,6 +1347,7 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
+	await opts?.beforeDispatch?.();
 	const response = await (opts?.fetch ?? fetch)(endpoint, {
 		method: "POST",
 		headers,

@@ -568,7 +568,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders),
+			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload, request);
@@ -637,6 +637,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
@@ -651,6 +652,9 @@ export class NativeJudge implements Judge {
 		};
 		if (this.provider === "github-copilot") applyCopilotIdentity(headers, requestHeaders);
 		for (let attempt = 0; ; attempt++) {
+			signal?.throwIfAborted();
+			// Each attempt, retries included, waits on the caller's hold (a process pause) before it is sent.
+			await hold?.();
 			signal?.throwIfAborted();
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;

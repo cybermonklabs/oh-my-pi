@@ -5,6 +5,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -467,6 +468,8 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							// A title is sent outside the agent loop: /pause parks it until resume.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							oneOff: true,
 						},
 					);

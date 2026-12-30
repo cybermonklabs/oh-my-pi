@@ -101,7 +101,7 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { bindHeldDispatchSlot, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -377,8 +377,9 @@ function withProviderInFlightLimit<
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
-		options?.beforeDispatch?.();
-		return healLeakedThinking(model, context, dispatch(false));
+		const held = options?.beforeDispatch?.();
+		const start = () => healLeakedThinking(model, context, dispatch(false));
+		return held ? dispatchAfterHold(held, start) : start();
 	}
 	const sharedScope =
 		policy?.maxInFlight !== undefined
@@ -392,12 +393,31 @@ function withProviderInFlightLimit<
 			release?.();
 			release = undefined;
 		};
+		let unbindSlot: (() => void) | undefined;
 		try {
 			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			options?.beforeDispatch?.();
+			const held = options?.beforeDispatch?.();
+			if (held) {
+				// A held dispatch waits without its slot, so requests that share the slot keep going.
+				releaseOnce();
+				await held;
+				release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+				if (options?.signal?.aborted) {
+					throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
+				}
+			}
+			// A provider retry held in the transport fetch gives up the slot the same way.
+			unbindSlot = bindHeldDispatchSlot(options?.beforeDispatch, {
+				yield: () => {
+					releaseOnce();
+					return async () => {
+						release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+					};
+				},
+			});
 			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -422,6 +442,39 @@ function withProviderInFlightLimit<
 			}
 		} catch (error) {
 			releaseOnce();
+			if (!outer.done) outer.fail(error);
+		} finally {
+			unbindSlot?.();
+		}
+	})();
+	return outer;
+}
+
+/**
+ * Starts `start` once `held` (what a `beforeDispatch` hook returned) settles, relaying its events. A rejected
+ * hold fails the stream with its reason, and nothing is sent.
+ */
+function dispatchAfterHold(held: Promise<void>, start: () => AssistantMessageEventStream): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	void (async () => {
+		try {
+			await held;
+			const inner = start();
+			let terminalEvent: AssistantMessageEvent | undefined;
+			for await (const event of inner) {
+				if (event.type === "done" || event.type === "error") {
+					terminalEvent = event;
+					break;
+				}
+				outer.push(event);
+				if (outer.done) return;
+			}
+			const result = await inner.result();
+			if (!outer.done) {
+				if (terminalEvent) outer.push(terminalEvent);
+				else outer.end(result);
+			}
+		} catch (error) {
 			if (!outer.done) outer.fail(error);
 		}
 	})();
@@ -1253,15 +1306,17 @@ function streamSimpleRoute<TApi extends Api>(
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
-		requestOptions.beforeDispatch?.();
-		return healLeakedThinking(
-			model,
-			context,
-			streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
-				...requestOptions,
-				apiKey,
-			}),
-		);
+		const held = requestOptions.beforeDispatch?.();
+		const start = () =>
+			healLeakedThinking(
+				model,
+				context,
+				streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
+					...requestOptions,
+					apiKey,
+				}),
+			);
+		return held ? dispatchAfterHold(held, start) : start();
 	}
 
 	// Kimi Code managed endpoint (`kimi-code-endpoint` axis) - route to the
