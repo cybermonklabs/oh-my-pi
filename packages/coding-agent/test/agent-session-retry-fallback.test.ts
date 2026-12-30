@@ -98,14 +98,8 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-<<<<<<< HEAD
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
-=======
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
->>>>>>> 899836acd5f0
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -124,17 +118,6 @@ const POOL_WITH_HEALTHY_SIBLING: ModelUsageHealth = {
 /** Usage health with one unselected account inside reserve. */
 function reserveUsage(): ModelUsageHealth {
 	return { state: "reserve", accounts: [account(1, "reserve", { remainingFraction: 0.05 })] };
-}
-
-function emptyUsage(): AssistantMessage["usage"] {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
 }
 
 /** Stubs pooled usage health: anthropic reports `anthropic()`; every other provider is healthy with no accounts. */
@@ -456,7 +439,7 @@ async function primedFallback(
 	const fallback = setup.fallback ?? HAIKU;
 	const run: FallbackRun = h.fallback({
 		chains: [fallback],
-		settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1, ...setup.settings },
+		settings: { "retry.maxRetries": 1, ...setup.settings },
 		agent: { state: { tools: setup.tools ?? [] } },
 		session: { toolRegistry: registryOf(setup.tools ?? []) },
 		respond: (model, { attempt }) => {
@@ -1336,25 +1319,14 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Force a fallback that keeps the edit mode");
 
 		expect(sel(session.model!)).toBe(MINI);
-<<<<<<< HEAD
 		expect(stats.rebuilds).toBe(1);
 		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${MINI}`]]);
 		// A deliberate switch onto the model the head was already folded for keeps that head.
-||||||| 571236a1085b
-		expect(stats.rebuilds).toBe(0);
-		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${SONNET}`]]);
-		// A deliberate switch after the hop compares against the model the prompt describes, so it
-		// still renders the fallback's policy.
-=======
-		expect(stats.rebuilds).toBe(0);
-		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${SONNET}`]]);
-		// Selecting the serving fallback keeps the prompt; moving requests to another model renders its policy.
->>>>>>> 899836acd5f0
 		await session.setModel(bundled(MINI));
-		expect(stats.rebuilds).toBe(0);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${SONNET}`]);
-		await session.setModel(bundled(GPT4O));
 		expect(stats.rebuilds).toBe(1);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${MINI}`]);
+		await session.setModel(bundled(GPT4O));
+		expect(stats.rebuilds).toBe(2);
 		expect(session.agent.state.systemPrompt).toEqual([`model:${GPT4O}`]);
 	});
 
@@ -3083,26 +3055,16 @@ describe("AgentSession retry fallback", () => {
 			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2_000);
 			await turn(session, "review after primary cooldown expires");
 
-<<<<<<< HEAD
-			const restored = compatible ? primary : fallback;
-			expect(advisor.requested).toEqual([sel(primary), sel(fallback), sel(restored)]);
-			expect(advisorAgent.requireModel().id).toBe(restored.id);
-||||||| 571236a1085b
-			const restored = compatible ? primary : fallback;
-			expect(advisor.requested).toEqual([sel(primary), sel(fallback), sel(restored)]);
-			expect(advisorAgent.state.model.id).toBe(restored.id);
-=======
 			// The first batch after the requested model's cooldown goes back to it, a foreign one too: it gets a
 			// context it reads, without the native history it cannot replay; a compatible one replays that history.
 			expect(advisor.requested).toEqual([sel(primary), sel(fallback), sel(primary)]);
-			expect(advisorAgent.state.model.id).toBe(primary.id);
+			expect(advisorAgent.requireModel().id).toBe(primary.id);
 			if (!compatible) {
 				const sent = JSON.stringify(advisor.contexts.at(-1)!.messages);
 				expect(sent).not.toContain("native-advisor-transition-state");
 				expect(sent).toContain("review after primary cooldown expires");
 				return;
 			}
->>>>>>> 899836acd5f0
 			expectSingleNativeReplay(advisorAgent, advisor.contexts.at(-1)!);
 		},
 	);
@@ -4806,15 +4768,8 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-<<<<<<< HEAD
-		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
-||||||| 571236a1085b
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
-=======
 		// An abort closes the saga; an extension-started turn, after the requested model's refusal cooldown
 		// ends, starts a fresh refusal walk on it and gives each model its own two unchanged resends.
->>>>>>> 899836acd5f0
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
@@ -5269,7 +5224,6 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
-<<<<<<< HEAD
 	it.each([
 		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
 		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
@@ -5278,7 +5232,7 @@ describe("AgentSession retry fallback", () => {
 		const { tool, moves } = clockTool(advance);
 		const { session, requested, contexts, events } = h.fallback({
 			chains: [MINI],
-			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			settings: { "retry.maxRetries": 1 },
 			agent: { state: { tools: [tool] } },
 			session: { toolRegistry: registryOf([tool]) },
 			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
@@ -5301,7 +5255,7 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested } = h.fallback({
 			model: windowed(MINI),
 			chains: [GPT4O],
-			settings: { ...COMPACTING, ...COOLDOWN_REVERT },
+			settings: { ...COMPACTING },
 			agent: { state: { tools: [tool] } },
 			session: { toolRegistry: registryOf([tool]) },
 			respond: { [MINI]: [RATE_LIMITED], [GPT4O]: [{ content: [BIG_TEXT, waitCall(240)] }] },
@@ -5412,7 +5366,7 @@ describe("AgentSession retry fallback", () => {
 		const run: FallbackRun = h.fallback({
 			model: windowed(MINI),
 			chains: [GPT4O],
-			settings: { ...COMPACTING, ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			settings: { ...COMPACTING, "retry.maxRetries": 1 },
 			respond: (model, { attempt }) => {
 				if (sel(model) === MINI) return attempt === 0 ? RATE_LIMITED : { content: ["done"] };
 				if (attempt === 1) {
@@ -5439,7 +5393,7 @@ describe("AgentSession retry fallback", () => {
 			const { tool } = clockTool(advance);
 			const run = h.fallback({
 				chains: [MINI],
-				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+				settings: { "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
 				session: { toolRegistry: registryOf([tool]) },
 				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
@@ -5510,7 +5464,7 @@ describe("AgentSession retry fallback", () => {
 			const { tool } = clockTool(advance);
 			const run = h.fallback({
 				chains: [MINI],
-				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+				settings: { "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
 				session: { toolRegistry: registryOf([tool]) },
 				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
@@ -5551,42 +5505,6 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it.each([false, true])(
-		"disableModelFallback=%p gates context promotion, usage-aware fallback and retry fallback",
-		async disableModelFallback => {
-			const windowed = await useWindowedRegistry(h);
-			const promotion = h.fallback({
-				model: windowed(MINI),
-				settings: COMPACTING,
-				session: { disableModelFallback },
-			});
-			promotion.session.agent.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: BIG_TEXT }],
-				timestamp: Date.now(),
-			});
-			await turn(promotion.session);
-			expect(promotion.requested).toContain(disableModelFallback ? MINI : GPT4O);
-			expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
-||||||| 571236a1085b
-	it.each([false, true])(
-		"disableModelFallback=%p gates context promotion, usage-aware fallback and retry fallback",
-		async disableModelFallback => {
-			const windowed = await useWindowedRegistry(h);
-			const promotion = h.fallback({
-				model: windowed(MINI),
-				settings: COMPACTING,
-				session: { disableModelFallback },
-			});
-			promotion.session.agent.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: BIG_TEXT }],
-				timestamp: Date.now(),
-			});
-			await turn(promotion.session);
-			expect(promotion.requested).toContain(disableModelFallback ? MINI : GPT4O);
-			expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
-=======
 	it.each([false, true])("disableModelFallback=%p gates context promotion", async disableModelFallback => {
 		const windowed = await useWindowedRegistry(h);
 		const promotion = h.fallback({
@@ -5603,7 +5521,6 @@ describe("AgentSession retry fallback", () => {
 		expect(promotion.requested).toContain(disableModelFallback ? MINI : GPT4O);
 		expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
 	});
->>>>>>> 899836acd5f0
 
 	// A `cyber_policy` refusal that also reads as a context overflow is never replayed: the refusal guard refuses the
 	// send to the promoted OpenAI model, so the larger model's handler never runs. An ordinary overflow still promotes
@@ -6192,7 +6109,6 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
-<<<<<<< HEAD
 	it("stops counting pass list prices when the active Stencil model moves to the free pool", async () => {
 		const spec = {
 			provider: "stencil",
@@ -6273,8 +6189,8 @@ describe("AgentSession retry fallback", () => {
 		});
 		await session.runEphemeralTurn({ promptText: "Question?" });
 		expect(session.model?.input).toEqual(["text", "image"]);
-||||||| 571236a1085b
-=======
+	});
+
 	/** A registry for a gateway that lists `rows`, with no list stored: its models have the catalog's description. */
 	async function gatewayRegistry(dir: TempDir, rows: Record<string, unknown>[]): Promise<ModelRegistry> {
 		const gateway = "https://gateway.example/v1";
@@ -6577,7 +6493,6 @@ describe("AgentSession retry fallback", () => {
 				vi.useRealTimers();
 			}
 		});
->>>>>>> 899836acd5f0
 	});
 
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
@@ -7066,7 +6981,7 @@ describe("AgentSession retry fallback", () => {
 		const advance = frozenClock();
 		const { session, requested } = h.fallback({
 			chains: [HAIKU],
-			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			settings: { "retry.maxRetries": 1 },
 			respond: (model, { attempt }) =>
 				sel(model) === SONNET && attempt === 0 ? RATE_LIMITED : { content: ["answer"] },
 		});
@@ -7097,26 +7012,6 @@ describe("AgentSession retry fallback", () => {
 		depleted = "";
 		await turn(session, "Return to this session's model");
 		expect(requested).toEqual([MINI, HAIKU, MINI]);
-	});
-
-	it("keeps a usage fallback under the never revert policy", async () => {
-		const advance = frozenClock();
-		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
-		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
-			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
-		);
-		const { session, requested } = h.fallback({
-			chains: [MINI],
-			settings: { ...USAGE_AWARE, "retry.fallbackRevertPolicy": "never" },
-		});
-
-		await turn(session, "Work on the fallback");
-		expect(session.preferredModel).toEqual({ selector: SONNET, returns: false, resetsAt: undefined });
-		advance(60 * 60_000);
-		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
-		await turn(session, "Stay on the fallback");
-
-		expect(requested).toEqual([MINI, MINI]);
 	});
 
 	// A thinking-loop abort is a same-model resample signal, not a provider failure. It must not walk
