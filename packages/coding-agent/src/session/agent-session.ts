@@ -941,6 +941,14 @@ interface SessionTransitionTurn {
  * body a transition's entry point is about to run, so a transition started from inside one queues
  * among that one's own instead of behind it.
  */
+/** A submission {@link AgentSession} admitted, while its work runs. */
+interface SubmissionAdmission {
+	/** Its work has returned or thrown. */
+	settled: boolean;
+	/** Its prompt brackets that now wait on a retry saga alone. */
+	waitersOnRetry: number;
+}
+
 const sessionTransitionTurnScope = new AsyncLocalStorage<{
 	readonly turns: ReadonlyMap<object, SessionTransitionTurn>;
 	readonly body?: { readonly session: object; entered: boolean };
@@ -2329,6 +2337,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
 	#promptInFlightCount = 0;
+	/**
+	 * The prompt brackets parked on an open retry saga in {@link #waitForPostPromptRecovery}, each with the in-flight
+	 * epoch its bracket began in: an abort resets {@link #promptInFlightCount} and moves the epoch on, so a bracket begun
+	 * before it is not one counted now. Read by {@link #noTurnBoundaryComing}.
+	 */
+	readonly #bracketsWaitingOnRetry = new Set<{ epoch: number }>();
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
 	/**
@@ -2372,6 +2386,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Dispatches preparing a run of their own. */
 	readonly #pendingRunSetups = new Set<PromptDispatchOutcome>();
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
+	/** The admission whose work runs in this async context. */
+	readonly #admissionScope = new AsyncLocalStorage<SubmissionAdmission>();
+	/** Admissions whose prompt bracket waits on a retry saga alone: {@link #admittedInputGoesFirst}. */
+	readonly #admissionsWaitingOnRetry = new Set<SubmissionAdmission>();
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
 	#promptGeneration = 0;
@@ -2705,6 +2723,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#resumeStrandedIrcAsides();
 	}
 
+	/**
+	 * Whether a turn boundary will come to take an IRC record queued now. A streaming run, a prompt's setup, a
+	 * continuation, maintenance, an abort, a TTSR resume or a transition each reach one. A prompt bracket left open
+	 * only by retry sagas that nothing will close does not: the session reads as busy for good, and a record queued for
+	 * its boundary would wait forever. Then the record starts a turn instead. A session that reads as busy with no
+	 * bracket open is streaming, or a host reports it busy, and either reaches a boundary.
+	 */
+	#ircTurnInFlight(): boolean {
+		if (!this.isStreaming) return false;
+		if (this.#promptInFlightCount === 0 || !this.#noTurnBoundaryComing()) return true;
+		logger.debug("IRC records start a turn: no turn boundary will come", {
+			brackets: this.#promptInFlightCount,
+		});
+		return false;
+	}
+
+	/**
+	 * Every open prompt bracket, if any, waits on a retry saga, and nothing else is running, due or unwinding that
+	 * reaches a boundary or rechecks the records.
+	 *
+	 * Each thing that does is counted here once: a scheduled continuation, an `agent_end` maintenance pass and a TTSR
+	 * continuation are tracked post-prompt tasks while they are due or run; an abort and an interrupt-and-send each hold
+	 * an unwind. A session transition or a history rewrite reaches no boundary of its own: a wake started while one runs
+	 * waits it out, as at any other time.
+	 */
+	#noTurnBoundaryComing(): boolean {
+		let waiting = 0;
+		for (const waiter of this.#bracketsWaitingOnRetry) if (waiter.epoch === this.#inFlightEpoch) waiting++;
+		return (
+			waiting >= this.#promptInFlightCount &&
+			!this.agent.state.isStreaming &&
+			this.#postPromptTasks.size === 0 &&
+			this.#abortUnwinds.size === 0
+		);
+	}
+
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
@@ -2712,7 +2766,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
 		try {
-			if (this.#queueDrainPauseDepth > 0 || this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
+			// Records first: the in-flight check logs when it lets them start a turn.
+			if (this.#queueDrainPauseDepth > 0 || this.#isDisposed || !this.#irc.hasPending() || this.#ircTurnInFlight()) {
 				return;
 			}
 			// A pooled yield contract means a pool turn owns this worker (installed,
@@ -2959,7 +3014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #closeIdleDeliveryWindow(): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
-		if (this.#hasAdmittedRunSubmission()) {
+		if (this.#admittedInputGoesFirst) {
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
 			void this.#waitForAdmittedRunSubmissions().then(() => {
 				this.#resumeStrandedIrcAsides();
@@ -3059,7 +3114,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Withdrawal may remove the entire group during either wait.
 					if (this.#isDisposed || wakeRecords.length === 0) return;
 					this.#parkedIrcWakes.delete(wakeRecords);
-					if (this.#hasAdmittedRunSubmission()) {
+					if (this.#admittedInputGoesFirst) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
 						this.#irc.queueAside(wakeRecords);
@@ -3221,7 +3276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				releaseOpeners?.();
 				dispatched();
 				try {
-					await this.#waitForPostPromptRecovery(generation);
+					await this.#waitForPostPromptRecovery(generation, { bracketEpoch: inFlightEpoch });
 				} catch (error) {
 					turnError ??= error;
 					logger.warn("IRC wake turn recovery failed", { error: String(error) });
@@ -3594,7 +3649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			isDisposed: () => this.#isDisposed,
 			// A run the window is stopping takes no more messages: one queued behind it would go with the queues.
-			isStreaming: () => this.isStreaming && this.#resetWindowDepth === 0,
+			isStreaming: () => this.#ircTurnInFlight() && this.#resetWindowDepth === 0,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
@@ -5710,6 +5765,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admittedRunSubmissionsSettled.promise;
 	}
 
+	/**
+	 * Whether held IRC wakes wait for admitted input, whose prompt takes them along. Of the admissions that can resume
+	 * this run ({@link #hasAdmittedRunSubmission}), one whose prompt bracket waits on a retry saga alone reaches no turn
+	 * boundary until the saga settles, which may be never (#noTurnBoundaryComing): held records do not wait for it. An
+	 * aside admission settles before its send can start a turn, so no admission is counted twice.
+	 */
+	get #admittedInputGoesFirst(): boolean {
+		return this.#admittedSubmissionCount > this.#inactiveAsideAdmissionCount() + this.#admissionsWaitingOnRetry.size;
+	}
+
 	/** A send waiting for startup extensions is re-bound to its destination generation at dispatch. */
 	#admitTurnRequestingAside(): TurnRequestingAsideAdmission {
 		const admission: TurnRequestingAsideAdmission = {
@@ -5788,10 +5853,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<T> {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
+		const admission: SubmissionAdmission = { settled: false, waitersOnRetry: 0 };
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
-			return await this.#inLogContext(work);
+			return await this.#admissionScope.run(admission, () => this.#inLogContext(work));
 		} finally {
+			admission.settled = true;
+			this.#admissionsWaitingOnRetry.delete(admission);
 			if (outcome) this.#pendingRunSetups.delete(outcome);
 			// Remove the aside from the inactive count before removing its matching submission.
 			asideAdmission?.settle();
@@ -7980,6 +8048,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
 					this.#scheduleRunCheck();
+					// A record held for this task's boundary waits on nothing now if every open bracket waits on a saga.
+					// With no bracket open the session settles, and its settle drain takes the records.
+					if (this.#promptInFlightCount > 0 && this.#noTurnBoundaryComing()) this.#resumeStrandedIrcAsides();
 				}
 			});
 	}
@@ -8356,7 +8427,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and fire-and-forget `agent.continue()` may still be streaming after
 	 * the TTSR resume gate resolves.
 	 */
-	async #waitForPostPromptRecovery(generation?: number): Promise<void> {
+	async #waitForPostPromptRecovery(generation?: number, options?: { bracketEpoch?: number }): Promise<void> {
 		while (true) {
 			// An abort bumps #promptGeneration. When this wait runs on behalf of a
 			// specific prompt turn, stop as soon as that turn has been superseded:
@@ -8365,7 +8436,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (generation !== undefined && this.#promptGeneration !== generation) return;
 			const retryPromise = this.#recovery.retryPromise;
 			if (retryPromise) {
-				await retryPromise;
+				if (options?.bracketEpoch === undefined) {
+					await retryPromise;
+					continue;
+				}
+				// The caller's prompt bracket now waits on the saga alone. If nothing else will reach a turn boundary, a
+				// record held for one never moves (#noTurnBoundaryComing): recheck the held records now.
+				const waiter = { epoch: options.bracketEpoch };
+				// An admitted submission waiting here no longer goes first (#admittedInputGoesFirst). Work started
+				// from its context after it settled is not its own.
+				const admission = this.#admissionScope.getStore();
+				const admissionWaits = admission !== undefined && !admission.settled;
+				this.#bracketsWaitingOnRetry.add(waiter);
+				if (admissionWaits) {
+					admission.waitersOnRetry++;
+					this.#admissionsWaitingOnRetry.add(admission);
+				}
+				try {
+					// A wake started from here is not the admission's work.
+					this.#admissionScope.exit(() => this.#resumeStrandedIrcAsides());
+					await retryPromise;
+				} finally {
+					this.#bracketsWaitingOnRetry.delete(waiter);
+					if (admissionWaits && --admission.waitersOnRetry === 0) this.#admissionsWaitingOnRetry.delete(admission);
+				}
 				continue;
 			}
 			const ttsrResumeGate = this.#ttsr.resumeGate;
@@ -11932,6 +12026,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#trackPostPromptTask(task);
 	}
 
+	/**
+	 * In tests: the bookkeeping held IRC wakes read ({@link #admittedInputGoesFirst}, {@link #noTurnBoundaryComing}), and
+	 * whether the caller's async context runs inside an admitted submission's work.
+	 */
+	admissionStateForTests(): {
+		admitted: number;
+		admissionsWaitingOnRetry: number;
+		bracketsWaitingOnRetry: number;
+		inAdmission: boolean;
+	} {
+		if (!isBunTestRuntime()) throw new Error("admissionStateForTests is test-only");
+		return {
+			admitted: this.#admittedSubmissionCount,
+			admissionsWaitingOnRetry: this.#admissionsWaitingOnRetry.size,
+			bracketsWaitingOnRetry: this.#bracketsWaitingOnRetry.size,
+			inAdmission: this.#admissionScope.getStore() !== undefined,
+		};
+	}
+
 	/** All messages including custom types like BashExecutionMessage */
 	get messages(): AgentMessage[] {
 		return this.agent.state.messages;
@@ -14734,7 +14847,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#stats.setPendingSnapshot(undefined);
 			}
 			if (!options?.skipPostPromptRecoveryWait) {
-				await this.#waitForPostPromptRecovery(generation);
+				await this.#waitForPostPromptRecovery(generation, { bracketEpoch: inFlightEpoch });
 			}
 			return true;
 		} finally {
@@ -15962,7 +16075,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompt must keep parking through it — waking on this claim
 			// would admit them into a run whose output the client drops.
 			await run;
-			await this.#waitForPostPromptRecovery();
+			await this.#waitForPostPromptRecovery(undefined, { bracketEpoch: inFlightEpoch });
 			return true;
 		} catch (error) {
 			turnError = error;
