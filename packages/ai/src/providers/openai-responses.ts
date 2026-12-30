@@ -2204,9 +2204,11 @@ export function buildParams(
 /**
  * Keep the request-level effort byte-stable across a conversation and carry
  * later changes as `configuration_update` items (GPT-6 family, standard
- * reasoning mode). Requires a routing session id and provider session state to
- * remember the baseline; without them every request stands alone and sends its
- * own effort.
+ * reasoning mode). A model that reads its input append-only
+ * ({@link isAppendOnlyModel}) and takes no such item keeps the baseline until a
+ * compaction rewrites the history. Requires a routing session id and provider
+ * session state to remember the baseline; without them every request stands
+ * alone and sends its own effort.
  */
 function applyResponsesStableEffort(
 	model: Model<"openai-responses">,
@@ -2215,7 +2217,8 @@ function applyResponsesStableEffort(
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 ): void {
-	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+	const updates = model.compat.supportsConfigurationUpdate === true && model.reasoningMode !== "pro";
+	if ((!updates && !isAppendOnlyModel(model)) || !providerSessionState) return;
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
@@ -2244,7 +2247,7 @@ function applyResponsesStableEffort(
 	);
 	params.reasoning = {
 		...reasoning,
-		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
+		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options), updates),
 	};
 }
 

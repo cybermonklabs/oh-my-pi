@@ -132,6 +132,27 @@ describe("planStableOpenAIEffort", () => {
 		expect(compacted).toHaveLength(2);
 		expect(state.baseEffort).toBe("high");
 	});
+
+	it("keeps the baseline without configuration_update until the history under it is rewritten", () => {
+		const state = createOpenAIEffortControlState<string>("session");
+		expect(planStableOpenAIEffort(state, [user("one")], "high", undefined, false)).toBe("high");
+
+		// The change waits: no update item, and the request-level effort stays.
+		const changed = [user("one"), assistant("msg_1", "a"), user("two")];
+		expect(planStableOpenAIEffort(state, changed, "low", undefined, false)).toBe("high");
+		expect(changed).toHaveLength(3);
+		const later = [user("one"), assistant("msg_1", "a"), user("two"), assistant("msg_2", "b"), user("three")];
+		expect(planStableOpenAIEffort(state, later, "low", undefined, false)).toBe("high");
+		expect(later).toHaveLength(5);
+		expect(state.transitions).toEqual([]);
+
+		// A compaction rewrote the history under the baseline: the next request runs at its own effort.
+		const compacted = [{ type: "compaction", encrypted_content: "fixture" }, user("four")];
+		expect(planStableOpenAIEffort(state, compacted, "low", undefined, false)).toBe("low");
+		expect(compacted).toHaveLength(2);
+		const after = [{ type: "compaction", encrypted_content: "fixture" }, user("four"), assistant("msg_4", "d")];
+		expect(planStableOpenAIEffort(state, [...after, user("five")], "high", undefined, false)).toBe("low");
+	});
 });
 
 describe("openai-codex configuration_update", () => {

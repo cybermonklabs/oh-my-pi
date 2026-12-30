@@ -42,6 +42,12 @@ interface EffortTransition<TEffort extends string> {
 export interface OpenAIEffortControlState<TEffort extends string = string> {
 	sessionId: string;
 	baseEffort?: TEffort;
+	/**
+	 * Where a conversation that sends no `configuration_update` items set its baseline: the
+	 * request's input length and the fingerprint of its last item. A history rewritten there
+	 * (a compaction) drops the baseline.
+	 */
+	baseAnchor?: Omit<EffortTransition<TEffort>, "effort">;
 	currentEffort?: TEffort;
 	transitions: EffortTransition<TEffort>[];
 	/** Efforts rejected by the endpoint and remapped via reasoning-effort fallback. */
@@ -134,6 +140,7 @@ function effortControlAnchor(input: readonly AnchorableItem[], index: number): s
 
 function resetOpenAIEffortControlState(state: OpenAIEffortControlState<string>): void {
 	state.baseEffort = undefined;
+	state.baseAnchor = undefined;
 	state.currentEffort = undefined;
 	state.transitions = [];
 }
@@ -177,13 +184,14 @@ export function applyEffortFallbackToControlState<TEffort extends string>(
 /**
  * Discard the baseline when the request no longer continues the conversation
  * it was captured for: a wire history that shrank or was rewritten under a
- * recorded transition (compaction, branch switch, `/clear`). The next request
- * re-baselines from its own effort, which is what the API asks for after
- * compaction anyway.
+ * recorded transition or the base anchor (compaction, branch switch, `/clear`).
+ * The next request re-baselines from its own effort, which is what the API
+ * asks for after compaction anyway.
  */
 function syncOpenAIEffortControlState(state: OpenAIEffortControlState<string>, input: readonly AnchorableItem[]): void {
-	for (const transition of state.transitions) {
-		if (transition.index > input.length || transition.anchor !== effortControlAnchor(input, transition.index)) {
+	const anchors = state.baseAnchor ? [state.baseAnchor, ...state.transitions] : state.transitions;
+	for (const anchor of anchors) {
+		if (anchor.index > input.length || anchor.anchor !== effortControlAnchor(input, anchor.index)) {
 			resetOpenAIEffortControlState(state);
 			return;
 		}
@@ -200,12 +208,18 @@ function syncOpenAIEffortControlState(state: OpenAIEffortControlState<string>, i
  * baseline exists, where the change rides an update and keeps the cached
  * prefix; a request that sets the baseline runs at `requested`. Returns the
  * effort to send at the request level (the baseline).
+ *
+ * Without `updates` (an endpoint that takes no `configuration_update` item, for
+ * a model whose prefix binds the request-level effort) a change waits: every
+ * request sends the baseline until the history is rewritten under its base
+ * anchor, and the next request re-baselines at its own effort.
  */
 export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort extends string>(
 	state: OpenAIEffortControlState<TEffort>,
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	updates = true,
 ): TEffort {
 	syncOpenAIEffortControlState(state, input);
 	const effectiveRequested = state.fallbackEfforts?.[requested] ?? requested;
@@ -213,8 +227,10 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	if (state.baseEffort === undefined) {
 		state.baseEffort = effectiveRequested;
 		state.currentEffort = effectiveRequested;
+		if (!updates) state.baseAnchor = { index: input.length, anchor: effortControlAnchor(input, input.length) };
 		return effectiveRequested;
 	}
+	if (!updates) return state.baseEffort;
 	const effort = effectiveMinimized ?? effectiveRequested;
 	if (state.currentEffort !== effort) {
 		const last = input[input.length - 1];
