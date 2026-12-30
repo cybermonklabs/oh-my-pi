@@ -21,7 +21,15 @@ import {
 	sameIdentity,
 	verifyEstablishedLease,
 } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
+import {
+	describeRefusal,
+	errorCode,
+	ioRefusal,
+	isRefusal,
+	JournalNsUsageError,
+	type NsRefusal,
+	type Unknown,
+} from "./errors";
 import { journalNsHooks } from "./hooks";
 import {
 	asciiFold,
@@ -290,7 +298,7 @@ export function resolveDirectory(dir: string, purpose: "read" | "mutate"): Direc
 	const ancestor = readyAncestor(abs, refusal);
 	if (isRefusal(ancestor)) return ancestor;
 	const found = protectedEntry(abs);
-	if (isRefusal(found)) return initRefusal(abs, `the directory cannot be listed (${found.kind})`);
+	if (isRefusal(found)) return initRefusal(abs, `the directory cannot be listed (${describeRefusal(found)})`);
 	if (found !== undefined) return initRefusal(abs, `the uninitialized directory holds the protected entry ${found}`);
 	const gateOnly = ref(true);
 	gateOnlyAncestors.set(gateOnly, ancestor);
@@ -316,7 +324,7 @@ function recheckGateOnly(ref: DirectoryRef, domains: ReadonlyMap<string, GatedDo
 		return refusal("the gate-only directory's ready ancestor changed");
 	}
 	const found = protectedEntry(ref.path);
-	if (isRefusal(found)) return refusal(`the gate-only directory cannot be listed (${found.kind})`);
+	if (isRefusal(found)) return refusal(`the gate-only directory cannot be listed (${describeRefusal(found)})`);
 	if (found !== undefined) return refusal(`the gate-only directory now holds the protected entry ${found}`);
 	return undefined;
 }

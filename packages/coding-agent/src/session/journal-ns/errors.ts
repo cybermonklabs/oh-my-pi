@@ -88,14 +88,36 @@ export function ioRefusal(path: string, error: unknown): NsRefusal {
 }
 
 /**
- * A refusal as one diagnostic line: its kind, its path, its reason, and an I/O error's code and message. A refusal
- * another one wraps keeps its errno this way, not only its kind.
+ * A refusal as one diagnostic line: its kind, where (its path, or a domain's directory), its reason, and every other
+ * field its kind carries (an I/O error's code and message, a protected entry's kind, a pending tree intent's operation
+ * and directories, a recovery's evidence, the command that reruns an initialization, an unknown answer's scope). A
+ * refusal another one wraps keeps its errno and its evidence this way, not only its kind.
  */
 export function describeRefusal(refusal: NsRefusal | Unknown): string {
+	const where = "path" in refusal ? refusal.path : "dir" in refusal ? refusal.dir : undefined;
+	const at = where === undefined ? "" : ` at ${where}`;
 	const reason = "reason" in refusal ? `: ${refusal.reason}` : "";
-	const at = "path" in refusal ? ` at ${refusal.path}` : "";
-	const io = refusal.kind === "io" ? `: ${refusal.code} ${refusal.message}` : "";
-	return `${refusal.kind}${at}${reason}${io}`;
+	return `${refusal.kind}${at}${reason}${detailOf(refusal)}`;
+}
+
+/** The fields of a refusal that {@link describeRefusal} prints after its reason. */
+function detailOf(refusal: NsRefusal | Unknown): string {
+	switch (refusal.kind) {
+		case "io":
+			return `: ${refusal.code} ${refusal.message}`;
+		case "protected":
+			return `: a protected ${refusal.entry} entry`;
+		case "pending-tree-intent":
+			return `: tree intent ${refusal.operationId} over ${refusal.dirs.join(", ")}`;
+		case "needs-recovery":
+			return refusal.evidence.length > 0 ? ` (evidence: ${refusal.evidence.join(", ")})` : "";
+		case "lock-domain-unavailable":
+			return refusal.rerun ? ` (rerun: ${refusal.rerun})` : "";
+		case "unknown":
+			return refusal.scope ? ` (scope: ${refusal.scope})` : "";
+		default:
+			return "";
+	}
 }
 
 /** The errno-style `code` of a thrown error, if it has one. */

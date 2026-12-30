@@ -30,6 +30,7 @@ import {
 	type Installation,
 	isCommittedMoveSource,
 	newId,
+	refusedWriteReason,
 	type WriteExtent,
 	type WriteIntent,
 	writeDecision,
@@ -44,7 +45,7 @@ import {
 	sameIdentity,
 	type SlotRecord,
 } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import {
 	ambientGateToken,
 	domainUnderGate,
@@ -59,7 +60,15 @@ import {
 import { headerSessionId } from "./header";
 import { journalNsHooks } from "./hooks";
 import { type FileIdentity, journalNsNative } from "./native";
-import { type ByteProof, extendProof, PROOF_BLOCK_BYTES, ProofBuilder, proofOfFile, readAt, sameProof } from "./proof";
+import {
+	type ByteProof,
+	extendProof,
+	PROOF_BLOCK_BYTES,
+	ProofBuilder,
+	proofOrRefusal,
+	readAt,
+	sameProof,
+} from "./proof";
 import { holdsReservation, type IdReservation } from "./reservation";
 import { acquireSlotLease, type SlotLease } from "./slots";
 import { checkSealedStage, type SealedStage } from "./stage";
@@ -432,13 +441,8 @@ export async function prepareWriterBinding(input: {
 	if ("kind" in pinned) return unknownAsRecovery(pinned, family.path);
 	let keep = false;
 	try {
-		let proof: ByteProof | undefined;
-		try {
-			proof = await proofOfFile(pinned.fd, pinned.version.length);
-		} catch {
-			proof = undefined;
-		}
-		if (!proof || !sameProof(proof, pinned.version)) {
+		const proof = await proofOrRefusal(pinned.fd, pinned.version.length, family.path);
+		if (isRefusal(proof) || !sameProof(proof, pinned.version)) {
 			// A record that moved during the stream is a protocol write (an edit by the lease holder), not one
 			// outside the protocol: the preparation is stale, never needs-recovery.
 			const still = await withGatesRetrying(routeTargets(route), gates => {
@@ -448,7 +452,10 @@ export async function prepareWriterBinding(input: {
 			});
 			if (isRefusal(still)) return still;
 			if (!still) return changed(family.path, "decision-moved: the record moved while the binding was proved");
-			return needsRecovery(family.path, "the journal's bytes are not its confirmed version", [family.path]);
+			const why = isRefusal(proof)
+				? `the journal's bytes could not be read as its confirmed version (${describeRefusal(proof)})`
+				: "the journal's bytes are not its confirmed version";
+			return needsRecovery(family.path, why, [family.path]);
 		}
 		const header = headerSessionId(pinned.fd, pinned.version.length, family.path, "journal");
 		if (isRefusal(header)) return header;
@@ -743,24 +750,35 @@ function readExtent(fd: number, offset: number, length: number): Uint8Array | un
 	return bytes;
 }
 
-/** After the write: the file is `size` long and its changed extent holds exactly the intended bytes. */
-function spanHolds(fd: number, extent: WriteExtent, size: number): boolean {
+/**
+ * After the write: the file is `size` long and its changed extent holds exactly the intended bytes. A read that throws
+ * is its refusal at `file`, so the caller can name it.
+ */
+function spanHolds(fd: number, file: string, extent: WriteExtent, size: number): boolean | NsRefusal {
 	try {
 		if (Number(fs.fstatSync(fd, { bigint: true }).size) !== size) return false;
 		const bytes = readExtent(fd, extent.offset, extent.length);
 		return bytes !== undefined && sha256(bytes) === extent.digest;
-	} catch {
-		return false;
+	} catch (error) {
+		return ioRefusal(file, error);
 	}
 }
 
-/** After a rollback: the file is the predecessor's length again and ends in its confirmed last block. */
-function rolledBack(fd: number, offset: number, predecessor: ByteProof): boolean {
+/**
+ * After a rollback: the file is the predecessor's length again and ends in its confirmed last block. A read that
+ * throws is its refusal at `file`.
+ */
+function rolledBack(fd: number, file: string, offset: number, predecessor: ByteProof): boolean | NsRefusal {
 	try {
 		return Number(fs.fstatSync(fd, { bigint: true }).size) === offset && readTail(fd, predecessor) !== undefined;
-	} catch {
-		return false;
+	} catch (error) {
+		return ioRefusal(file, error);
 	}
+}
+
+/** ` (<refusal>)` for a check that could not read the file, else nothing. */
+function unreadNote(held: boolean | NsRefusal): string {
+	return isRefusal(held) ? ` (${describeRefusal(held)})` : "";
 }
 
 type WriteOutcome =
@@ -818,19 +836,30 @@ function settleWrite(
 		intent.operationId,
 	);
 	if (isRefusal(settled)) {
-		return needsRecovery(family.path, `the ${intent.kind} is not settled (${settled.kind})`, checked.evidence);
+		const why = refusedWriteReason(checked.domain, checked.slot, pending, intent.operationId, settled, {
+			subject: `the ${intent.kind}`,
+			done: "settled",
+			step: "settle",
+			notInstalled: `the ${intent.kind} is not settled (${describeRefusal(settled)})`,
+		});
+		return needsRecovery(family.path, why, checked.evidence);
 	}
 	state.receipt = bindingReceiptOf(family, settled);
 	return settled;
 }
 
-/** Cancel a write whose bytes were rolled back; the binding's receipt reads the new revision. */
+/**
+ * Cancel a write that failed with `failed` and whose bytes were rolled back; the binding's receipt reads the new
+ * revision. Returns `failed`, or `needs-recovery` naming both errors when the cancellation itself is refused, with the
+ * record read back: a cancellation installed before its flush failed is cancelled with its durability not confirmed.
+ */
 function cancelWrite(
 	state: WriterState,
 	checked: CheckedWrite,
 	pending: DecisionRecord,
 	intent: WriteIntent,
-): NsRefusal | undefined {
+	failed: NsRefusal,
+): NsRefusal {
 	const cancelled = writeDecision(
 		checked.domain,
 		checked.slot,
@@ -839,14 +868,18 @@ function cancelWrite(
 		intent.operationId,
 	);
 	if (isRefusal(cancelled)) {
-		return needsRecovery(
-			state.route.family.path,
-			`the rolled-back ${intent.kind} is not cancelled`,
-			checked.evidence,
-		);
+		const after = `the ${intent.kind} failed (${describeRefusal(failed)})`;
+		const why = refusedWriteReason(checked.domain, checked.slot, pending, intent.operationId, cancelled, {
+			subject: `the rolled-back ${intent.kind}`,
+			done: "cancelled",
+			step: "cancellation",
+			notInstalled: `the rolled-back ${intent.kind} is not cancelled (${describeRefusal(cancelled)}) after ${after}`,
+			after,
+		});
+		return needsRecovery(state.route.family.path, why, checked.evidence);
 	}
 	state.receipt = bindingReceiptOf(state.route.family, cancelled);
-	return undefined;
+	return failed;
 }
 
 function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array): MutationReceipt | NsRefusal {
@@ -876,6 +909,8 @@ function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array
 		return needsRecovery(family.path, reason, checked.evidence);
 	}
 	if (outcome.kind === "failed") {
+		const failed = ioRefusal(family.path, outcome.error);
+		const appendFailed = `the append failed (${describeRefusal(failed)})`;
 		// Roll back only this append's own bytes, through its descriptor, under the same gate: every byte beyond the
 		// predecessor must be a prefix of them, else another writer's bytes are there and the slot needs recovery. A
 		// descriptor that fails here leaves the append pending: that is `needs-recovery` too, never an exception.
@@ -883,27 +918,28 @@ function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array
 			const beyond = Number(fs.fstatSync(fd, { bigint: true }).size) - offset;
 			const found = beyond >= 0 && beyond <= bytes.length ? readExtent(fd, offset, beyond) : undefined;
 			if (!found || !Buffer.from(found).equals(Buffer.from(bytes.subarray(0, beyond)))) {
-				return needsRecovery(family.path, "bytes beyond the failed append are not its own", checked.evidence);
+				const why = `${appendFailed}, and bytes beyond the failed append are not its own`;
+				return needsRecovery(family.path, why, checked.evidence);
 			}
 			fs.ftruncateSync(fd, offset);
 			fs.fsyncSync(fd);
 		} catch (error) {
-			return needsRecovery(
-				family.path,
-				`the failed append was not rolled back (${errorCode(error) ?? "error"})`,
-				checked.evidence,
-			);
+			const why = `${appendFailed} and was not rolled back (${describeRefusal(ioRefusal(family.path, error))})`;
+			return needsRecovery(family.path, why, checked.evidence);
 		}
-		if (!rolledBack(fd, offset, predecessor)) {
-			return needsRecovery(family.path, "the failed append's rollback could not be verified", checked.evidence);
+		const back = rolledBack(fd, family.path, offset, predecessor);
+		if (back !== true) {
+			const why = `${appendFailed}, and its rollback could not be verified${unreadNote(back)}`;
+			return needsRecovery(family.path, why, checked.evidence);
 		}
-		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, outcome.error);
+		return cancelWrite(state, checked, pending, intent, failed);
 	}
 	journalNsHooks().afterWriteBytes?.(family.path);
-	if (!spanHolds(fd, intent.extent!, intent.successor.length)) {
+	const held = spanHolds(fd, family.path, intent.extent!, intent.successor.length);
+	if (held !== true) {
 		return needsRecovery(
 			family.path,
-			"the appended bytes could not be verified; the append stays pending",
+			`the appended bytes could not be verified${unreadNote(held)}; the append stays pending`,
 			checked.evidence,
 		);
 	}
@@ -1037,18 +1073,30 @@ function titleUnderGate(
 		);
 	}
 	if (outcome.kind === "failed") {
+		const failed = ioRefusal(family.path, outcome.error);
+		const editFailed = `the title edit failed (${describeRefusal(failed)})`;
 		// Put back only the title bytes this edit replaced, through its descriptor.
 		const restored = writeExtent(fd, previousBytes, edit.offset);
-		const back =
-			restored.kind === "written" && spanHolds(fd, { ...extent, digest: proofs.previous }, predecessor.length);
-		if (!back) return needsRecovery(family.path, "the failed title edit was not rolled back", checked.evidence);
-		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, outcome.error);
+		if (restored.kind !== "written") {
+			const how =
+				restored.kind === "failed"
+					? describeRefusal(ioRefusal(family.path, restored.error))
+					: `a short write of ${restored.written} of ${previousBytes.length} bytes`;
+			return needsRecovery(family.path, `${editFailed} and was not rolled back (${how})`, checked.evidence);
+		}
+		const back = spanHolds(fd, family.path, { ...extent, digest: proofs.previous }, predecessor.length);
+		if (back !== true) {
+			const why = `${editFailed}, and its rollback could not be verified${unreadNote(back)}`;
+			return needsRecovery(family.path, why, checked.evidence);
+		}
+		return cancelWrite(state, checked, pending, intent, failed);
 	}
 	journalNsHooks().afterWriteBytes?.(family.path);
-	if (!spanHolds(fd, extent, predecessor.length)) {
+	const held = spanHolds(fd, family.path, extent, predecessor.length);
+	if (held !== true) {
 		return needsRecovery(
 			family.path,
-			"the title bytes could not be verified; the edit stays pending",
+			`the title bytes could not be verified${unreadNote(held)}; the edit stays pending`,
 			checked.evidence,
 		);
 	}
@@ -1094,12 +1142,21 @@ export function updateTitleOwned(
  * Rename the sealed successor `from` onto the binding's own name `to`. Where the host refuses a rename onto a name a
  * process still holds open ({@link renameNeedsClosedTarget}), the binding's descriptor is closed first and the
  * predecessor is pinned again when the rename throws, so a replacement that did not run leaves the binding as it was.
- * The caller closes the descriptor the binding keeps here when the replacement settles.
+ * The caller closes the descriptor the binding keeps here when the replacement settles. A rename that throws is
+ * returned as its error, with the refusal of the predecessor's new pin when that fails too.
  */
-function replaceHeldName(state: WriterState, from: string, to: string): void {
+function replaceHeldName(
+	state: WriterState,
+	from: string,
+	to: string,
+): { readonly error: unknown; readonly repin?: NsRefusal } | undefined {
 	if (!renameNeedsClosedTarget()) {
-		renameOverSealed(from, to);
-		return;
+		try {
+			renameOverSealed(from, to);
+		} catch (error) {
+			return { error };
+		}
+		return undefined;
 	}
 	const held = state.fd;
 	state.fd = undefined;
@@ -1108,9 +1165,11 @@ function replaceHeldName(state: WriterState, from: string, to: string): void {
 		renameOverSealed(from, to);
 	} catch (error) {
 		const again = pinWritable(to, state.identity);
-		if (!isRefusal(again)) state.fd = again;
-		throw error;
+		if (isRefusal(again)) return { error, repin: again };
+		state.fd = again;
+		return { error };
 	}
+	return undefined;
 }
 
 /**
@@ -1171,18 +1230,18 @@ export function replaceOwned(
 	// read-only attribute refuses a rename onto a sealed name; the same host also refuses a rename onto a name this
 	// process still holds open, so the binding's own descriptor is closed across the rename and pinned again when the
 	// rename does not happen.
-	try {
-		replaceHeldName(state, stage.file, family.path);
-	} catch (error) {
+	const refused = replaceHeldName(state, stage.file, family.path);
+	if (refused) {
+		const failed = ioRefusal(family.path, refused.error);
 		if (state.fd === undefined) {
 			releaseState(state);
-			return needsRecovery(
-				family.path,
-				"the replacement did not run and the binding could not hold its predecessor again",
-				checked.evidence,
-			);
+			const repin = refused.repin ? ` (${describeRefusal(refused.repin)})` : "";
+			const why =
+				`the replacement did not run (${describeRefusal(failed)}) and the binding could not hold its ` +
+				`predecessor again${repin}`;
+			return needsRecovery(family.path, why, checked.evidence);
 		}
-		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, error);
+		return cancelWrite(state, checked, pending, intent, failed);
 	}
 	journalNsHooks().afterRename?.(family.path);
 	const installed = journalNsNative().identity(family.path, false);
@@ -1198,8 +1257,15 @@ export function replaceOwned(
 		operationId,
 		journalNsHooks().afterDecisionCommit,
 	);
-	if (isRefusal(settled))
-		return needsRecovery(family.path, `the replacement is not settled (${settled.kind})`, checked.evidence);
+	if (isRefusal(settled)) {
+		const why = refusedWriteReason(checked.domain, checked.slot, pending, operationId, settled, {
+			subject: "the replacement",
+			done: "settled",
+			step: "settle",
+			notInstalled: `the replacement is not settled (${describeRefusal(settled)})`,
+		});
+		return needsRecovery(family.path, why, checked.evidence);
+	}
 	// Old descriptors are invalidated: the binding's descriptor moves to the successor.
 	const old = state.fd;
 	state.fd = undefined;
@@ -1209,9 +1275,8 @@ export function replaceOwned(
 	const fd = pinWritable(family.path, successor.identity);
 	if (isRefusal(fd)) {
 		releaseState(state);
-		return needsRecovery(family.path, `the replacement settled but the binding could not pin it (${fd.kind})`, [
-			family.path,
-		]);
+		const why = `the replacement settled but the binding could not pin it (${describeRefusal(fd)})`;
+		return needsRecovery(family.path, why, [family.path]);
 	}
 	state.fd = fd;
 	return state.receipt;
@@ -1340,22 +1405,26 @@ export async function snapshotReadOnly(
 	if (pinned.incomplete !== undefined) return { kind: "incomplete", reason: pinned.incomplete };
 	let keep = false;
 	try {
-		let proof: ByteProof | undefined;
-		try {
-			proof = await proofOfFile(pinned.fd, pinned.version.length);
-		} catch {
-			proof = undefined;
-		}
+		const proof = await proofOrRefusal(pinned.fd, pinned.version.length, family.path);
 		journalNsHooks().afterSnapshotRead?.(family.path);
-		if (!proof || !sameProof(proof, pinned.version)) {
+		if (isRefusal(proof)) {
+			return {
+				kind: "incomplete",
+				reason: `the file could not be read as the recorded version (${describeRefusal(proof)})`,
+			};
+		}
+		if (!sameProof(proof, pinned.version)) {
 			return { kind: "incomplete", reason: "the file's bytes are not the recorded version" };
 		}
 		const still = await withGatesRetrying([family], gates => {
 			const found = decisionUnderGate(gates, family);
-			if (found === undefined || isRefusal(found)) return false;
+			if (found === undefined) return false;
+			if (isRefusal(found)) return found;
 			return found.record.decisionId === pinned.decisionId && found.record.revision === pinned.revision;
 		});
-		if (still !== true) return { kind: "incomplete", reason: "the version moved during the read" };
+		if (isRefusal(still)) return still;
+		if (typeof still === "object") return unknownAsRecovery(still, family.path);
+		if (!still) return { kind: "incomplete", reason: "the version moved during the read" };
 		keep = true;
 		let released = false;
 		return {

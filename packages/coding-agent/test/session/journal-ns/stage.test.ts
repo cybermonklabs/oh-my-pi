@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import {
 	createStage,
 	isRefusal,
@@ -21,9 +22,11 @@ import {
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
+import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { renameNeedsClosedTarget, renameOverSealed, sealedMode } from "../../../src/session/journal-ns/domain";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
 import {
+	failGatePrimitive,
 	mutableFamily,
 	reserved,
 	sessionHeader,
@@ -192,6 +195,50 @@ describe("journal-ns private stages", () => {
 		releaseStage(stage);
 	});
 
+	it("a directory that cannot be opened for its reap is kept with the open's error", async () => {
+		const dir = path.resolve(scratch.dir);
+		let faults = 0;
+		__setJournalNsNativeForTests({
+			openDirectory: target => {
+				if (faults === 0 && path.resolve(target) === dir) {
+					faults++;
+					throw Object.assign(new Error("the fixture's directory open failed"), { code: "EIO" });
+				}
+				return defaultJournalNsNative.openDirectory(target);
+			},
+		});
+		let report: Awaited<ReturnType<typeof reapAbandonedStages>>;
+		try {
+			report = await reapAbandonedStages(dir);
+		} finally {
+			__setJournalNsNativeForTests(undefined);
+		}
+		expect({ faults, report }).toEqual({
+			faults: 1,
+			report: {
+				reaped: [],
+				kept: [
+					{ path: dir, reason: `the directory refused: io at ${dir}: EIO the fixture's directory open failed` },
+				],
+			},
+		});
+	});
+
+	it("a directory whose gate cannot be taken for its reap is kept with the gate's refusal", async () => {
+		const dir = path.resolve(scratch.dir);
+		const seam = failGatePrimitive("ENOLCK");
+		let report: Awaited<ReturnType<typeof reapAbandonedStages>>;
+		try {
+			report = await reapAbandonedStages(dir);
+		} finally {
+			seam.restore();
+		}
+		expect(report).toEqual({
+			reaped: [],
+			kept: [{ path: dir, reason: expect.stringMatching(/^the directory refused: unsupported at .*: .*ENOLCK/) }],
+		});
+	});
+
 	it("mkdir uses the requested mode and no chmod follows", () => {
 		const previous = process.umask(0o022);
 		const chmodSync = spyOn(fs, "chmodSync");
@@ -227,6 +274,35 @@ describe("journal-ns private stages", () => {
 		releaseStage(viaAsync);
 		releaseStage(viaSync);
 	});
+
+	for (const valid of [true, false]) {
+		it(
+			valid
+				? "control: a stage of valid gzip seals with its decoded proof"
+				: "a stage that cannot be decoded as gzip is changed naming the decoder's error",
+			async () => {
+				const plain = Buffer.from(sessionHeader("gz"));
+				const stage = stageIn(scratch.dir);
+				const file = stagePathOf(stage);
+				fs.writeSync(stage.fd, valid ? gzipSync(plain) : plain);
+				let result: SealedStage | NsRefusal;
+				try {
+					result = await sealStage(stage, { decode: "gzip" });
+				} finally {
+					releaseStage(stage);
+				}
+				if (valid) {
+					expect(sealed(result).decodedProof).toEqual(proofOfBytes(plain));
+					return;
+				}
+				expect(result).toEqual({
+					kind: "changed",
+					path: file,
+					reason: expect.stringMatching(/^the stage could not be decoded as gzip \(io at .*: Z_[A-Z_]+ .+\)$/),
+				});
+			},
+		);
+	}
 
 	it("reads the sealed mode its host keeps, and a writable one as changed", () => {
 		// A publication checks the sealed stage is still read-only. POSIX hosts keep the exact mode sealing set.

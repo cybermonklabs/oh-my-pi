@@ -3,18 +3,21 @@
  * `test/helpers/journal-ns-tree-rows.ts` (records, admission, capture and retention, coverage, payment, retarget, fork,
  * mark retirement and exact spend), key identity, and the file adapter's multi-scope intent recovery.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	admitProducer,
 	appendOwned,
 	beginTreeOperation,
 	bindWriter,
 	checkCoverage,
 	classifySlotScope,
 	commitJournalMutation,
+	createInitializedDirectory,
+	type FamilyRef,
 	type GateToken,
 	isRefusal,
 	JournalNsUsageError,
@@ -47,7 +50,11 @@ import {
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
-import { journalNsNative } from "../../../src/session/journal-ns/native";
+import {
+	__setJournalNsNativeForTests,
+	defaultJournalNsNative,
+	journalNsNative,
+} from "../../../src/session/journal-ns/native";
 import { heldCaptureToken } from "../../../src/session/journal-ns/tree/ops";
 import { __setTreeStoreFaultForTests, adapterOf } from "../../../src/session/journal-ns/tree/store";
 import { FileSessionStorage, MemorySessionStorage } from "../../../src/session/session-storage";
@@ -1264,4 +1271,424 @@ describe("journal-ns tree ledger on file: a root's artifact directory replaced b
 			scratch.remove();
 		}
 	});
+});
+
+/** A path argument of an `fs` call, resolved; anything else (a descriptor) is undefined. */
+function pathArg(value: unknown): string | undefined {
+	return typeof value === "string" || value instanceof URL || Buffer.isBuffer(value)
+		? path.resolve(value.toString())
+		: undefined;
+}
+
+/**
+ * Spy on `fs[method]`: the `nth` call `matches` accepts throws EIO with `message` (a message that does not name the
+ * code); every other call runs.
+ */
+function failNthCall(
+	method: "openSync" | "readdirSync" | "lstatSync" | "renameSync",
+	nth: number,
+	matches: (args: unknown[]) => boolean,
+	message: string,
+): { readonly faults: () => number; restore(): void } {
+	const real = Reflect.get(fs, method) as (...args: unknown[]) => unknown;
+	let seen = 0;
+	let faults = 0;
+	const spy = spyOn(fs, method).mockImplementation(((...args: unknown[]) => {
+		if (faults === 0 && matches(args) && ++seen === nth) {
+			faults++;
+			throw Object.assign(new Error(message), { code: "EIO" });
+		}
+		return Reflect.apply(real, fs, args);
+	}) as never);
+	return { faults: () => faults, restore: () => spy.mockRestore() };
+}
+
+describe("journal-ns tree ledger on file: a refusal inside a scope read keeps its error", () => {
+	let scratch: ReturnType<typeof tmpDomain>;
+	beforeEach(() => {
+		scratch = tmpDomain();
+	});
+	afterEach(() => {
+		__setJournalNsHooksForTests(undefined);
+		__setJournalNsNativeForTests(undefined);
+		scratch.remove();
+	});
+
+	/** A read-only open of `file`: the allocation log's read under a gate. */
+	const readOnlyOpenOf =
+		(file: string) =>
+		(args: unknown[]): boolean =>
+			pathArg(args[0]) === file &&
+			typeof args[1] === "number" &&
+			(args[1] & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+
+	/** `tree.jsonl` published, its artifact directory `tree/` initialized, and the family of `tree/kid.jsonl`. */
+	function managedFamily(): FamilyRef {
+		const id = randomUUID();
+		publishJournal(path.join(scratch.dir, "tree.jsonl"), id, sessionHeader(id));
+		const artifacts = createInitializedDirectory(path.join(scratch.dir, "tree"), "sessions");
+		if (isRefusal(artifacts)) throw new Error(JSON.stringify(artifacts));
+		const family = resolveFamily(path.join(scratch.dir, "tree", "kid.jsonl"), "mutate");
+		if (isRefusal(family)) throw new Error(JSON.stringify(family));
+		return family;
+	}
+
+	// The parent's allocation log is opened first by the route walk, then by the tree ID read of the scope it found.
+	for (const [open, what] of [
+		[1, "the route walk"],
+		[2, "the tree ID read"],
+	] as const) {
+		it(`a parent domain that ${what} cannot read names the error in the scope's unknown`, () => {
+			const family = managedFamily();
+			const parent = fs.realpathSync(scratch.dir);
+			const seam = failNthCall(
+				"openSync",
+				open,
+				readOnlyOpenOf(path.join(parent, ".omp-ns", "allocations")),
+				"the fixture's open failed",
+			);
+			let scope: unknown;
+			try {
+				scope = classifySlotScope(family);
+			} finally {
+				seam.restore();
+			}
+			expect({ faults: seam.faults(), scope }).toEqual({
+				faults: 1,
+				scope: {
+					kind: "unknown",
+					reason: `the domain of ${parent} cannot be read (lock-domain-unavailable at ${parent}: the allocation log cannot be opened: EIO)`,
+					scope: open === 1 ? family.dir : path.join(parent, "tree.jsonl"),
+				},
+			});
+		});
+	}
+
+	/** A tree record at `root.jsonl` and its binding. */
+	async function rootBinding(): Promise<{ rootKey: string; binding: TreeBinding }> {
+		const store = treeStoreFor(new FileSessionStorage());
+		if (isRefusal(store)) throw new Error(JSON.stringify(store));
+		const rootKey = path.join(scratch.dir, "root.jsonl");
+		const rootSession = randomUUID();
+		const receipt = publishJournal(rootKey, rootSession, sessionHeader(rootSession) + record("a"));
+		const binding = ok(
+			await beginTreeOperation(store, {
+				rootKey,
+				rootIncarnation: receipt.incarnation!,
+				operationId: randomUUID(),
+				kind: "carry",
+				scopes: [],
+			}),
+		) as TreeBinding;
+		return { rootKey, binding };
+	}
+
+	it("a scope directory that cannot be listed names the error in the scope's unknown", async () => {
+		const { binding } = await rootBinding();
+		const artifacts = path.join(scratch.dir, "root");
+		fs.mkdirSync(artifacts);
+		const seam = failNthCall(
+			"readdirSync",
+			1,
+			args =>
+				pathArg(args[0]) === artifacts &&
+				typeof args[1] === "object" &&
+				args[1] !== null &&
+				"withFileTypes" in args[1] &&
+				args[1].withFileTypes === true,
+			"the fixture's listing failed",
+		);
+		let certificate: unknown;
+		try {
+			certificate = await readTreeScope(binding, { dirs: [artifacts] });
+		} finally {
+			seam.restore();
+		}
+		expect({ faults: seam.faults(), certificate }).toEqual({
+			faults: 1,
+			certificate: {
+				kind: "unknown",
+				reason: `the scope ${artifacts} could not be listed (io at ${artifacts}: EIO the fixture's listing failed)`,
+				scope: artifacts,
+			},
+		});
+	});
+
+	it("an exact key that cannot be read names the error in the scope's unknown", async () => {
+		const { binding } = await rootBinding();
+		const key = path.join(scratch.dir, "x.jsonl");
+		const seam = failNthCall(
+			"lstatSync",
+			1,
+			args =>
+				pathArg(args[0]) === key &&
+				typeof args[1] === "object" &&
+				args[1] !== null &&
+				"bigint" in args[1] &&
+				args[1].bigint === true,
+			"the fixture's read failed",
+		);
+		let certificate: unknown;
+		try {
+			certificate = await readTreeScope(binding, { exactKeys: [key] });
+		} finally {
+			seam.restore();
+		}
+		expect({ faults: seam.faults(), certificate }).toEqual({
+			faults: 1,
+			certificate: {
+				kind: "unknown",
+				reason: `${key} could not be read (io at ${key}: EIO the fixture's read failed)`,
+				scope: key,
+			},
+		});
+	});
+
+	it("a tree record read the store refused names the refusal's path and error in the scope's unknown", async () => {
+		const { rootKey, binding } = await rootBinding();
+		const dir = path.resolve(scratch.dir);
+		let faults = 0;
+		__setJournalNsNativeForTests({
+			openDirectory: target => {
+				if (faults === 0 && path.resolve(target) === dir) {
+					faults++;
+					throw Object.assign(new Error("the fixture's directory open failed"), { code: "EIO" });
+				}
+				return defaultJournalNsNative.openDirectory(target);
+			},
+		});
+		let certificate: unknown;
+		try {
+			certificate = await readTreeScope(binding, { exactKeys: [rootKey] });
+		} finally {
+			__setJournalNsNativeForTests(undefined);
+		}
+		expect({ faults, certificate }).toEqual({
+			faults: 1,
+			certificate: {
+				kind: "unknown",
+				reason: `io at ${dir}: EIO the fixture's directory open failed`,
+				scope: rootKey,
+			},
+		});
+	});
+});
+
+describe("journal-ns tree ledger on file: a child mark that cannot be written", () => {
+	let fx: TreeFixture;
+	beforeEach(() => {
+		fx = fileFixture();
+	});
+	afterEach(async () => {
+		__setJournalNsHooksForTests(undefined);
+		await fx.remove();
+	});
+
+	it("a seal whose child mark write fails rolls back and names the write's error", async () => {
+		const tree = await grandchildTree(fx);
+		const decisions = [stem(tree.rootKey), stem(tree.childKey)].map(dir =>
+			path.resolve(fs.realpathSync(dir), ".omp-ns", "decisions"),
+		);
+		let armed = false;
+		__setJournalNsHooksForTests({
+			treeStep: step => {
+				if (step === "intent-copy") armed = true;
+			},
+		});
+		const binding = bound(await resolveTreeBinding(fx.store, tree.rootKey));
+		const seam = failNthCall(
+			"renameSync",
+			1,
+			args => {
+				const to = pathArg(args[1]);
+				return armed && to !== undefined && decisions.includes(path.dirname(to));
+			},
+			"the fixture's write failed",
+		);
+		let sealed: unknown;
+		try {
+			sealed = await sealSourceScope(binding, 1);
+		} finally {
+			seam.restore();
+			__setJournalNsHooksForTests(undefined);
+		}
+		expect({ faults: seam.faults(), sealed }).toMatchObject({
+			faults: 1,
+			sealed: {
+				kind: "changed",
+				reason: expect.stringMatching(
+					/^a child record could not be marked \(io at .*: EIO the fixture's write failed\)$/,
+				),
+			},
+		});
+		for (const dir of tree.dirs) expect({ dir, copies: intentCopies(dir) }).toEqual({ dir, copies: [] });
+		expect(slotRecord(tree.grandchildKey).pendingTreeIntent).toBeUndefined();
+		expect(slotRecord(tree.childKey).pendingTreeIntent).toBeUndefined();
+		const after = bound(await resolveTreeBinding(fx.store, tree.rootKey));
+		expect(after.record.epochs.find(entry => entry.epoch === 1)?.state).toBe("open");
+	});
+
+	// The second child's mark fails (EDQUOT) after the first child was marked; the rollback then clears the first mark.
+	// When that rename fails too (ENOSPC), the answer names both errors, the mark's first, and the record each hit.
+	for (const rollbackFails of [false, true]) {
+		it(
+			rollbackFails
+				? "a failed mark whose rollback also fails is needs-recovery naming both errors, the mark's first"
+				: "control: a failed mark whose rollback clears the earlier mark is changed naming the mark's error",
+			async () => {
+				const tree = await grandchildTree(fx);
+				const decisions = [stem(tree.rootKey), stem(tree.childKey)].map(dir =>
+					path.resolve(fs.realpathSync(dir), ".omp-ns", "decisions"),
+				);
+				const binding = bound(await resolveTreeBinding(fx.store, tree.rootKey));
+				let armed = false;
+				__setJournalNsHooksForTests({
+					treeStep: step => {
+						if (step === "intent-copy") armed = true;
+					},
+				});
+				const realRename = fs.renameSync.bind(fs);
+				const marked: string[] = [];
+				let markFailedAt: string | undefined;
+				let rollbackFailedAt: string | undefined;
+				const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+					const file = path.resolve(to.toString());
+					if (armed && decisions.includes(path.dirname(file))) {
+						const next = JSON.parse(fs.readFileSync(from, "utf8")) as { pendingTreeIntent?: unknown };
+						if (next.pendingTreeIntent && marked.length === 1 && !markFailedAt) {
+							markFailedAt = file;
+							throw Object.assign(new Error("the second child mark failed"), { code: "EDQUOT" });
+						}
+						if (next.pendingTreeIntent) marked.push(file);
+						if (rollbackFails && markFailedAt && file === marked[0] && !next.pendingTreeIntent) {
+							rollbackFailedAt = file;
+							throw Object.assign(new Error("the earlier mark's rollback failed"), { code: "ENOSPC" });
+						}
+					}
+					return realRename(from, to);
+				});
+				let sealed: unknown;
+				try {
+					sealed = await sealSourceScope(binding, 1);
+				} finally {
+					rename.mockRestore();
+					__setJournalNsHooksForTests(undefined);
+				}
+				expect({ marked: marked.length, failed: markFailedAt !== undefined && markFailedAt !== marked[0] }).toEqual(
+					{
+						marked: 1,
+						failed: true,
+					},
+				);
+				const first = JSON.parse(fs.readFileSync(marked[0]!, "utf8")) as { pendingTreeIntent?: unknown };
+				const mark = `io at ${markFailedAt}: EDQUOT the second child mark failed`;
+				if (!rollbackFails) {
+					expect({ rollbackFailedAt, firstMark: first.pendingTreeIntent, sealed }).toMatchObject({
+						rollbackFailedAt: undefined,
+						firstMark: undefined,
+						sealed: { kind: "changed", reason: `a child record could not be marked (${mark})` },
+					});
+					return;
+				}
+				const rollback = `io at ${marked[0]}: ENOSPC the earlier mark's rollback failed`;
+				expect({ rollbackFailedAt, firstMarked: first.pendingTreeIntent !== undefined, sealed }).toMatchObject({
+					rollbackFailedAt: marked[0],
+					firstMarked: true,
+					sealed: {
+						kind: "needs-recovery",
+						reason: expect.stringContaining(
+							`a child record could not be marked (${mark}), and the rollback of its prepared intent failed (${rollback})`,
+						),
+					},
+				});
+				// The intent is left prepared for its next resolution, which the copies still name.
+				expect(tree.dirs.some(dir => intentCopies(dir).length > 0)).toBe(true);
+			},
+		);
+	}
+});
+
+describe("journal-ns tree ledger on file: a child directory that cannot be read is its refusal, never nothing", () => {
+	let fx: TreeFixture;
+	beforeEach(() => {
+		fx = fileFixture();
+	});
+	afterEach(async () => {
+		__setJournalNsNativeForTests(undefined);
+		await fx.remove();
+	});
+
+	/** The first open of `dir` that `frame` makes through `inspectDirectory` throws EIO. */
+	function failInspection(dir: string, frame: string): { faults(): number } {
+		let faults = 0;
+		__setJournalNsNativeForTests({
+			openDirectory: target => {
+				const stack = new Error().stack ?? "";
+				if (
+					faults === 0 &&
+					path.resolve(target) === dir &&
+					stack.includes("inspectDirectory") &&
+					stack.includes(frame)
+				) {
+					faults++;
+					throw Object.assign(new Error("the fixture's directory open failed"), { code: "EIO" });
+				}
+				return defaultJournalNsNative.openDirectory(target);
+			},
+		});
+		return { faults: () => faults };
+	}
+
+	/** A root journal with a ready artifact directory, and the key of a child slot in it. */
+	async function rootWithChildSlot(): Promise<{ childKey: string; dir: string }> {
+		const rootKey = fx.key("root.jsonl");
+		await fx.put(rootKey, header(randomUUID()));
+		await fx.nest(rootKey);
+		const childKey = path.join(stem(rootKey), "kid.jsonl");
+		return { childKey, dir: path.resolve(stem(rootKey)) };
+	}
+
+	for (const fail of [false, true]) {
+		it(
+			fail
+				? "an admission whose child directory cannot be inspected returns the open's error"
+				: "control: an admission whose child directory can be inspected is admitted",
+			async () => {
+				const { childKey, dir } = await rootWithChildSlot();
+				const seam = fail ? failInspection(dir, "locateChild") : undefined;
+				const admitted = await admitProducer(fx.scopeOf(childKey) as ManagedChild, { producerId: "p1" });
+				__setJournalNsNativeForTests(undefined);
+				if (!seam) {
+					expect(admitted.kind).toBe("admitted");
+					return;
+				}
+				expect({ faults: seam.faults(), admitted }).toEqual({
+					faults: 1,
+					admitted: { kind: "io", path: dir, code: "EIO", message: "the fixture's directory open failed" },
+				});
+			},
+		);
+	}
+
+	for (const fail of [false, true]) {
+		it(
+			fail
+				? "a capability read whose child directory cannot be inspected returns the open's error"
+				: "control: a capability read of a child slot with no capability is nothing",
+			async () => {
+				const { childKey, dir } = await rootWithChildSlot();
+				const adapter = adapterOf(fx.store);
+				if (isRefusal(adapter)) throw new Error("the file store has no adapter");
+				const seam = fail ? failInspection(dir, "readCapability") : undefined;
+				const capability = await adapter.readCapability(childKey);
+				__setJournalNsNativeForTests(undefined);
+				expect({ faults: seam?.faults() ?? 0, capability }).toEqual({
+					faults: fail ? 1 : 0,
+					capability: fail
+						? { kind: "io", path: dir, code: "EIO", message: "the fixture's directory open failed" }
+						: undefined,
+				});
+			},
+		);
+	}
 });

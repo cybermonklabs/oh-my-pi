@@ -14,7 +14,7 @@ import {
 	isIdentity,
 	type SlotRecord,
 } from "./domain";
-import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
 import { nsPath } from "./names";
 import type { FileIdentity } from "./native";
 import type { ByteProof } from "./proof";
@@ -547,6 +547,81 @@ export function writeDecision(
 	}
 	afterCommit?.(file);
 	return next;
+}
+
+/** What a refused {@link writeDecision} left on disk, read back under the same gate. */
+export type RefusedWrite =
+	| { readonly kind: "installed"; readonly record: DecisionRecord }
+	| { readonly kind: "not-installed" }
+	| { readonly kind: "unread"; readonly refusal: NsRefusal };
+
+/**
+ * Read back the record after a refused {@link writeDecision} of `current` by `operationId`, under the same gate. The
+ * write renames and then flushes, so its refusal can come after its successor is installed. `installed`: the record is
+ * that successor (the same decision, the next revision, the same operation), so the write took effect and only its
+ * durability is not confirmed. `not-installed`: the record is another one, so the write did not take effect.
+ * `unread`: the record cannot be read back, so the write may or may not have taken effect.
+ */
+export function readBackRefusedWrite(
+	domain: GatedDomain,
+	slot: SlotRecord,
+	current: DecisionRecord,
+	operationId: string,
+): RefusedWrite {
+	const record = readDecision(domain, slot);
+	if (isRefusal(record)) return { kind: "unread", refusal: record };
+	const own =
+		record.decisionId === current.decisionId &&
+		record.revision === current.revision + 1 &&
+		record.operationId === operationId;
+	return own ? { kind: "installed", record } : { kind: "not-installed" };
+}
+
+/** The words for a refused record write: what it is, what it makes of its subject, and what it followed. */
+export interface RefusedWriteWords {
+	/** The subject of the write, as the reason starts: "the publication". */
+	readonly subject: string;
+	/** What the write makes of the subject when it takes effect: "settled", "cancelled". */
+	readonly done: string;
+	/** The write itself: "settle", "cancellation". */
+	readonly step: string;
+	/** The reason when the write did not take effect. */
+	readonly notInstalled: string;
+	/** The failure the write followed, if any: "the publication was refused (...)". */
+	readonly after?: string;
+}
+
+/**
+ * The reason of a refused {@link writeDecision} of `current` by `operationId`, from the record read back
+ * ({@link readBackRefusedWrite}): `notInstalled` when the write did not take effect; that the subject is `done` with
+ * the write's durability not confirmed when it took effect; that the subject may not be `done` when the record cannot
+ * be read back. Each one names the write's error, and the read's error where there is one.
+ */
+export function refusedWriteReason(
+	domain: GatedDomain,
+	slot: SlotRecord,
+	current: DecisionRecord,
+	operationId: string,
+	refused: NsRefusal,
+	words: RefusedWriteWords,
+): string {
+	const left = readBackRefusedWrite(domain, slot, current, operationId);
+	const failed = describeRefusal(refused);
+	switch (left.kind) {
+		case "not-installed":
+			return words.notInstalled;
+		case "installed":
+			return (
+				`${words.subject} is ${words.done} (its record at ${decisionPath(domain.dir, slot)} reads ` +
+				`${left.record.disposition}), but the ${words.step}'s durability is not confirmed (${failed}): ` +
+				`flush ${nsPath(domain.dir, "decisions")} again${words.after ? `; ${words.after}` : ""}`
+			);
+		case "unread":
+			return (
+				`${words.subject} may not be ${words.done}: its ${words.step} failed (${failed}) and its record could ` +
+				`not be read back (${describeRefusal(left.refusal)})${words.after ? ` after ${words.after}` : ""}`
+			);
+	}
 }
 
 /** The body of a record (what an update replaces). */

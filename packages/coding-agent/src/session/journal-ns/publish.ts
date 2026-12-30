@@ -11,6 +11,7 @@ import {
 	allocateSlot,
 	bodyOf,
 	type CreateIntent,
+	type DecisionBody,
 	type DecisionRecord,
 	type Installation,
 	type InstallationKind,
@@ -20,6 +21,7 @@ import {
 	moveRedirectOf,
 	newId,
 	readDecision,
+	refusedWriteReason,
 	writeDecision,
 } from "./decision-record";
 import {
@@ -263,7 +265,8 @@ function checkVacantStem(target: FamilyRef): NsRefusal | undefined {
 		} catch (error) {
 			if (dir === artifact && errorCode(error) === "ENOENT") return undefined;
 			if (dir === artifact && errorCode(error) === "ENOTDIR") return undefined;
-			return needsRecovery(artifact, "the artifact directory of a vacant stem cannot be listed", [dir]);
+			const why = `the artifact directory of a vacant stem cannot be listed (${describeRefusal(ioRefusal(dir, error))})`;
+			return needsRecovery(artifact, why, [dir]);
 		}
 		let policy: NamePolicy | undefined;
 		if (dir === artifact) {
@@ -572,6 +575,54 @@ function kernelPublish(state: StageState, sealed: SealedStage, target: string): 
 	return undefined;
 }
 
+/**
+ * A publication the kernel refused (`published`) whose create intent `pending` could not be cancelled (`cancelled`).
+ * The record is read back ({@link refusedWriteReason}): a cancellation installed before its flush failed is cancelled
+ * with its durability not confirmed; one that did not take effect leaves the intent pending; one whose record cannot
+ * be read back may leave it pending. Each answer is `needs-recovery` and names every error.
+ */
+function cancelRefusedPublication(
+	domain: GatedDomain,
+	slot: SlotRecord,
+	pending: DecisionRecord,
+	target: string,
+	cancelled: NsRefusal,
+	published: NsRefusal,
+): NsRefusal {
+	const refused = `the publication was refused (${describeRefusal(published)})`;
+	const why = refusedWriteReason(domain, slot, pending, pending.operationId, cancelled, {
+		subject: "the refused publication's intent",
+		done: "cancelled",
+		step: "cancellation",
+		notInstalled: `the refused publication's intent was not cancelled (${describeRefusal(cancelled)}) after ${refused}`,
+		after: refused,
+	});
+	return needsRecovery(target, why, [target]);
+}
+
+/**
+ * The settle of a publication whose create intent `pending` is recorded and whose name is published: `active` at the
+ * next revision, or `needs-recovery` at `target` when the write is refused, with the record read back
+ * ({@link refusedWriteReason}).
+ */
+function settlePublication(
+	domain: GatedDomain,
+	slot: SlotRecord,
+	pending: DecisionRecord,
+	body: DecisionBody,
+	target: string,
+): DecisionRecord | NsRefusal {
+	const settled = writeDecision(domain, slot, pending, body, pending.operationId);
+	if (!isRefusal(settled)) return settled;
+	const why = refusedWriteReason(domain, slot, pending, pending.operationId, settled, {
+		subject: "the publication",
+		done: "settled",
+		step: "settle",
+		notInstalled: `the publication is not settled (${describeRefusal(settled)})`,
+	});
+	return needsRecovery(target, why, [target]);
+}
+
 /** After the kernel publication: the name holds the sealed stage's file, as a single-link regular file. */
 function verifyPublished(target: string, sealed: SealedStage): boolean {
 	const found = journalNsNative().identity(target, false);
@@ -698,7 +749,8 @@ function publishSlot(
 	}
 	if (published) {
 		const cancelled = writeDecision(domain, slot, pending, cancelledBody(pending, createIntent), operationId);
-		return fail(isRefusal(cancelled) ? cancelled : published);
+		if (!isRefusal(cancelled)) return fail(published);
+		return fail(cancelRefusedPublication(domain, slot, pending, target.path, cancelled, published));
 	}
 	journalNsHooks().afterRename?.(target.path);
 	if (!verifyPublished(target.path, stage)) {
@@ -708,18 +760,14 @@ function publishSlot(
 			]),
 		);
 	}
-	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
-	if (isRefusal(settled)) {
-		const why = `the publication is not settled (${describeRefusal(settled)})`;
-		return fail(needsRecovery(target.path, why, [target.path]));
-	}
+	const settled = settlePublication(domain, slot, pending, settledBody(pending, createIntent), target.path);
+	if (isRefusal(settled)) return fail(settled);
 	if (!lease) return receiptOf(target, settled);
 	// The journal is settled: a bind failure keeps the name and reports it, never removes it.
 	const writer = bindPublished(gates, target, lease, settled);
 	if (isRefusal(writer)) {
-		return fail(
-			needsRecovery(target.path, `the journal was published but not bound (${writer.kind})`, [target.path]),
-		);
+		const why = `the journal was published but not bound (${describeRefusal(writer)})`;
+		return fail(needsRecovery(target.path, why, [target.path]));
 	}
 	return receiptOf(target, settled, writer);
 }
@@ -817,6 +865,8 @@ export interface MovePublication {
 	readonly record: DecisionRecord;
 	/** False when the stage's private link could not be removed: the destination stays a sealed snapshot. */
 	readonly singleLink: boolean;
+	/** Why the stage's private link could not be removed, when its removal threw. */
+	readonly privateLinkKept?: NsRefusal;
 }
 
 /**
@@ -893,15 +943,18 @@ export function publishMoveStage(
 	if (isRefusal(pending)) return pending;
 	journalNsHooks().afterIntent?.(target.path);
 	let singleLink = true;
+	let privateLinkKept: NsRefusal | undefined;
 	try {
 		const published = kernelPublish(state, sealed, target.path);
 		if (published) {
 			const cancelled = writeDecision(domain, slot, pending, cancelledBody(pending, createIntent), operationId);
-			return isRefusal(cancelled) ? cancelled : published;
+			if (!isRefusal(cancelled)) return published;
+			return cancelRefusedPublication(domain, slot, pending, target.path, cancelled, published);
 		}
-	} catch {
+	} catch (error) {
 		// The public link is made and the stage's private link stays: a sealed snapshot, not a write-ready journal.
 		singleLink = false;
+		privateLinkKept = ioRefusal(state.file, error);
 	}
 	journalNsHooks().afterRename?.(target.path);
 	const found = journalNsNative().identity(target.path, false);
@@ -913,11 +966,14 @@ export function publishMoveStage(
 		);
 	}
 	if (singleLink && !verifyPublished(target.path, sealed)) singleLink = false;
-	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
-	if (isRefusal(settled)) {
-		return needsRecovery(target.path, `the publication is not settled (${describeRefusal(settled)})`, [target.path]);
-	}
-	return { receipt: receiptOf(target, settled), record: settled, singleLink };
+	const settled = settlePublication(domain, slot, pending, settledBody(pending, createIntent), target.path);
+	if (isRefusal(settled)) return settled;
+	return {
+		receipt: receiptOf(target, settled),
+		record: settled,
+		singleLink,
+		...(privateLinkKept ? { privateLinkKept } : {}),
+	};
 }
 
 /**
@@ -981,19 +1037,28 @@ type RecoverStep =
  * Whether the move a destination record carries committed, under the gates of both slots. The source record is the
  * move's commit point (design M.3): `destination-active` on either record is committed (the destination is marked so
  * only after the source), `source-active` on either is cancelled with the source left the writable journal, and a
- * source still `prepared`, or no longer carrying this move, decides nothing.
+ * source still `prepared`, or no longer carrying this move, decides nothing. A source that cannot be resolved or read
+ * is `needs-recovery` naming its error: its record was never read, so it decides nothing either.
  */
 function moveOutcomeUnderGate(
 	gates: GateToken,
+	target: FamilyRef,
 	move: MoveRecord,
-): "committed" | "cancelled" | "undecided" | Extract<RecoverStep, { readonly kind: "widen" }> {
+): "committed" | "cancelled" | "undecided" | Extract<RecoverStep, { readonly kind: "widen" }> | NsRefusal {
 	if (move.phase === "destination-active") return "committed";
 	if (move.phase === "source-active") return "cancelled";
+	const unread = (refusal: NsRefusal): NsRefusal =>
+		needsRecovery(
+			target.path,
+			`the move's outcome cannot be read: its source record could not be read (${describeRefusal(refusal)})`,
+			[target.path, move.source.path],
+		);
 	const source = resolveFamily(move.source.path, "mutate");
-	if (isRefusal(source)) return "undecided";
+	if (isRefusal(source)) return unread(source);
 	if (!gateCovers(gates, source)) return { kind: "widen", targets: [source] };
 	const found = decisionUnderGate(gates, source);
-	const atSource = found === undefined || isRefusal(found) ? undefined : found.record.move;
+	if (isRefusal(found)) return unread(found);
+	const atSource = found?.record.move;
 	if (atSource?.operationId !== move.operationId || atSource.role !== "source") return "undecided";
 	if (atSource.phase === "destination-active") return "committed";
 	if (atSource.phase === "source-active") return "cancelled";
@@ -1047,7 +1112,8 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
 		}
 		if (move.role !== "destination")
 			return changed(target.path, "this slot is the move's source, not its destination");
-		const outcome = moveOutcomeUnderGate(gates, move);
+		const outcome = moveOutcomeUnderGate(gates, target, move);
+		if (isRefusal(outcome)) return outcome;
 		if (typeof outcome === "object") return outcome;
 		if (outcome === "cancelled") {
 			return changed(target.path, "the move was cancelled: the source stayed the writable journal");
@@ -1100,7 +1166,7 @@ export async function recoverPublishReceipt(
 		const step = gated;
 		const { pinned } = step;
 		try {
-			const proof = await proveCandidate(pinned);
+			const proof = await proveCandidate(pinned, target.path);
 			const outcome = await withGatesRetrying([target], (gates): PublishReceipt | NsRefusal | "settled" => {
 				if (step.kind === "settle") {
 					const settled = settlePinnedCreate(gates, target, pinned, proof);
@@ -1109,7 +1175,13 @@ export async function recoverPublishReceipt(
 				const found = revalidatePinned(gates, target, pinned);
 				if (isRefusal(found)) return found;
 				const installed = found.record.installation!;
-				if (!proof || !sameProof(proof, installed.proof)) {
+				if (isRefusal(proof)) {
+					return changed(
+						target.path,
+						`the installed bytes could not be read as the recorded proof (${describeRefusal(proof)})`,
+					);
+				}
+				if (!sameProof(proof, installed.proof)) {
 					return changed(target.path, "the installed bytes differ from the recorded proof");
 				}
 				return receiptOf(target, found.record);

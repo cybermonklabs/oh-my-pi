@@ -301,7 +301,10 @@ function withdrawUnsettledCopy(family: FamilyRef, record: DecisionRecord, notes:
 			const after = nameState(family.path);
 			if (isRefusal(after) || after.present) {
 				const failed = describe(ioRefusal(family.path, error));
-				notes.push(`the move's intent stays on ${family.path}: its unsettled copy was not removed (${failed})`);
+				const unread = isRefusal(after) ? `, and the name could not be read after it (${describe(after)})` : "";
+				notes.push(
+					`the move's intent stays on ${family.path}: its unsettled copy was not removed (${failed})${unread}`,
+				);
 				return undefined;
 			}
 		}
@@ -440,14 +443,17 @@ function commitUnderGate(
 	const found = lstatOf(destination.path);
 	const regular =
 		found !== undefined &&
+		!isRefusal(found) &&
 		found.isFile() &&
 		found.nlink === 1n &&
 		sameIdentity(identityOfStat(found), sealed.identity);
 	if (!published.singleLink || !regular || !lease.held) {
 		const notes = finishSourceActive(gates, state, destination, moveId);
+		const kept = published.privateLinkKept ? ` (${describe(published.privateLinkKept)})` : "";
+		const unread = isRefusal(found) ? ` (${describe(found)})` : "";
 		const why = published.singleLink
-			? "the destination is not a single-link regular file with its lease held"
-			: "the stage's private link could not be removed: the destination is a sealed snapshot";
+			? `the destination is not a single-link regular file with its lease held${unread}`
+			: `the stage's private link could not be removed${kept}: the destination is a sealed snapshot`;
 		return {
 			kind: "published-read-only",
 			receipt: published.receipt,
@@ -560,12 +566,12 @@ function commitUnderGate(
 	};
 }
 
-/** The destination name's `lstat`, for the single-link check after publication. */
-function lstatOf(file: string): fs.BigIntStats | undefined {
+/** The destination name's `lstat`, for the single-link check after publication; a failed `lstat` is its refusal. */
+function lstatOf(file: string): fs.BigIntStats | undefined | NsRefusal {
 	try {
 		return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-	} catch {
-		return undefined;
+	} catch (error) {
+		return ioRefusal(file, error);
 	}
 }
 
@@ -629,6 +635,14 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	}
 	const { lease } = prepared;
 	let rebinding: ProducerCapability | undefined;
+	// A refusal before destination-active cancels the prepared rebind: the source capability stays admitted. A
+	// cancellation that is refused leaves the rebind prepared, and the move says so with the refusal.
+	const abandonRebind = async (): Promise<readonly string[]> => {
+		if (!rebinding) return [];
+		const abandoned = await abandonProducerRebind(rebinding, moveId);
+		if (abandoned.kind === "abandoned") return [];
+		return [`the move's prepared producer rebind stays: its cancellation was refused (${describe(abandoned)})`];
+	};
 	const abandon = async (refusal: NsRefusal | Unknown, stage?: SealedStage): Promise<MoveSettlement> => {
 		const cancelled = await withGatesRetrying(targets, gates => cancelUnderGate(gates, state, destination, moveId));
 		const notes = Array.isArray(cancelled)
@@ -637,11 +651,10 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 					`any intent of this move stays on ${source.path} and ${destination.path}: ` +
 						`its cancellation could not take their gates (${describe(cancelled)})`,
 				];
-		// A refusal before destination-active cancels the prepared rebind: the source capability stays admitted.
-		if (rebinding) await abandonProducerRebind(rebinding, moveId);
+		const rebindNotes = await abandonRebind();
 		if (stage) releaseStage(stage);
 		lease.release();
-		return refused(refusal, notes);
+		return refused(refusal, [...notes, ...rebindNotes]);
 	};
 	if (rebindAtCommit && scope.kind === "managed-child") {
 		const preparation = await prepareProducerRebind(rebindAtCommit, scope, moveId);
@@ -673,14 +686,13 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 		commitUnderGate(gates, writer, state, destination, moveId, sealed, lease, hooks, admission),
 	);
 	if (isRefusal(committed) || committed.kind === "unknown") return abandon(committed, sealed);
-	if (rebinding && (committed.kind === "refused" || committed.kind === "published-read-only")) {
-		await abandonProducerRebind(rebinding, moveId);
-	}
+	const rebindNotes =
+		committed.kind === "refused" || committed.kind === "published-read-only" ? await abandonRebind() : [];
 	switch (committed.kind) {
 		case "refused":
 			releaseStage(sealed);
 			lease.release();
-			return refused(committed.refusal, committed.notes);
+			return refused(committed.refusal, [...committed.notes, ...rebindNotes]);
 		case "published-read-only":
 			// A refused private-link cleanup keeps the stage's reservation, so stage GC never reclaims that link.
 			if (!committed.privateLinkKept) releaseStage(sealed);
@@ -689,7 +701,7 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 				sourceReceipt: state.receipt,
 				destinationReceipt: committed.receipt,
 				retained: [destination.path],
-				diagnostics: committed.diagnostics,
+				diagnostics: [...committed.diagnostics, ...rebindNotes],
 			});
 		case "unresolved":
 			releaseStage(sealed);

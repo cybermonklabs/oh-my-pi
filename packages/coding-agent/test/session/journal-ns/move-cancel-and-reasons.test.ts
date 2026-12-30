@@ -11,6 +11,8 @@
  *   directories read idle, and the same move can be retried.
  * - A replay of a committed move that is refused gives the true reason: the journal grew after its installation, or
  *   the slot holds no move record.
+ * - A wrapped refusal is described with every field its kind carries, so the outer reason keeps the inner one's
+ *   error, evidence, rerun command or scope.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -35,7 +37,9 @@ import {
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
 import * as domainModule from "../../../src/session/journal-ns/domain";
+import { describeRefusal } from "../../../src/session/journal-ns/errors";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
+import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import {
 	decisionRecordOf,
 	mutableFamily,
@@ -279,9 +283,7 @@ it("a cancellation that cannot read the source record back says any intent of th
 			sourceRecord: phaseOf(sourceDecision),
 			sourceDir: liveness(path.dirname(source)),
 			notes: notes.length,
-			stays: /^any intent of this move stays on .*a\.jsonl: its cancellation could not read the record \(.*: the decision record of slot .* is unreadable \(EIO\)\)$/.test(
-				notes[0] ?? "",
-			),
+			stays: notes[0],
 		}).toEqual({
 			faults: [1, 1],
 			disposition: "refused",
@@ -289,7 +291,9 @@ it("a cancellation that cannot read the source record back says any intent of th
 			sourceRecord: "active/prepared",
 			sourceDir: "live a.jsonl:pending-intent",
 			notes: 1,
-			stays: true,
+			stays: expect.stringMatching(
+				/^any intent of this move stays on .*a\.jsonl: its cancellation could not read the record \(.*: the decision record of slot .* is unreadable \(EIO\)( \(evidence: [^()]*\))?\)$/,
+			),
 		});
 	});
 });
@@ -331,11 +335,14 @@ it("a refused snapshot settlement names its error inside the move's refusal", as
 		expect({
 			faults,
 			disposition: moved.disposition,
-			settle:
-				/^needs-recovery at .*b\.jsonl: the publication is not settled \(io at .*: ENOSPC snapshot settle failed\)$/.test(
-					moved.diagnostics[0] ?? "",
-				),
-		}).toEqual({ faults: 1, disposition: "refused", settle: true });
+			settle: moved.diagnostics[0],
+		}).toEqual({
+			faults: 1,
+			disposition: "refused",
+			settle: expect.stringMatching(
+				/^needs-recovery at .*b\.jsonl: the publication is not settled \(io at .*: ENOSPC snapshot settle failed\)( \(evidence: [^()]*\))?$/,
+			),
+		});
 	});
 });
 
@@ -406,22 +413,97 @@ it("a destination copy that never settled is withdrawn: the name is free, both d
 	});
 });
 
+/**
+ * How a refused record write fails in the rows below: `rename` (EIO, it did not take effect: the control, with the
+ * reason it always had), `flush` (the flush of `decisions` after its rename fails with ENOSPC: it is installed with its
+ * durability not confirmed), or `unread` (its rename fails with EIO and the record's next read fails with EIO too).
+ */
+const RECORD_FAULTS = ["rename", "flush", "unread"] as const;
+type RecordFault = (typeof RECORD_FAULTS)[number];
+const FLUSHED = String.raw`\(io at .*decisions.*: ENOSPC the fixture's flush failed\): flush .*decisions again`;
+const UNREAD = String.raw`\(io at .*: EIO the fixture's write failed\) and its record could not be read back \(needs-recovery at .*: the decision record of slot .* is unreadable \(EIO\)( \(evidence: [^()]*\))?\)`;
+
+/**
+ * Refuse the first write into `decisions` that `targeted(from, to)` picks, as `mode` says, while `body` runs. The
+ * count is every fault that fired: 1, or 2 for `unread`.
+ */
+async function refusedRecordWrite<T>(
+	decisions: string,
+	targeted: (from: fs.PathLike, to: fs.PathLike) => boolean,
+	mode: RecordFault,
+	body: () => T | Promise<T>,
+): Promise<{ value: T; faults: number }> {
+	const realRename = fs.renameSync.bind(fs);
+	const realFlush = domainModule.fsyncDirectory;
+	const realReadFile = fs.readFileSync.bind(fs);
+	const inDecisions = (file: string) => path.resolve(path.dirname(file)) === path.resolve(decisions);
+	let faults = 0;
+	let fired = false;
+	let flushNext = false;
+	let readNext: string | undefined;
+	const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (!fired && inDecisions(to.toString()) && targeted(from, to)) {
+			fired = true;
+			if (mode === "flush") {
+				flushNext = true;
+			} else {
+				faults++;
+				if (mode === "unread") readNext = path.resolve(to.toString());
+				throw eio();
+			}
+		}
+		return realRename(from, to);
+	});
+	const flush = spyOn(domainModule, "fsyncDirectory").mockImplementation(dir => {
+		if (flushNext && path.resolve(dir) === path.resolve(decisions)) {
+			flushNext = false;
+			faults++;
+			throw fault("ENOSPC", "the fixture's flush failed");
+		}
+		realFlush(dir);
+	});
+	const read = spyOn(fs, "readFileSync").mockImplementation(((where: fs.PathOrFileDescriptor, options?: unknown) => {
+		if (readNext !== undefined && path.resolve(where.toString()) === readNext) {
+			readNext = undefined;
+			faults++;
+			throw fault("EIO", "the fixture's read failed");
+		}
+		return realReadFile(where, options as BufferEncoding);
+	}) as typeof fs.readFileSync);
+	try {
+		return { value: await body(), faults };
+	} finally {
+		rename.mockRestore();
+		flush.mockRestore();
+		read.mockRestore();
+	}
+}
+
 for (const step of ["cancel", "settle"] as const) {
-	it(
-		step === "cancel"
-			? "a source retirement whose unlink and cancellation both fail names both errors"
-			: "a source retirement whose settle write fails names its error",
-		async () => {
+	for (const mode of RECORD_FAULTS) {
+		const title = {
+			cancel: {
+				rename: "a source retirement whose unlink and cancellation both fail names both errors",
+				flush: "a source retirement whose cancellation renamed but did not flush says it is cancelled with durability not confirmed",
+				unread:
+					"a source retirement whose cancelled record cannot be read back says it may not be cancelled, with every error",
+			},
+			settle: {
+				rename: "a source retirement whose settle write fails names its error",
+				flush: "a source retirement whose settle renamed but did not flush says it is settled with durability not confirmed",
+				unread:
+					"a source retirement whose settled record cannot be read back says it may not be settled, with both errors",
+			},
+		}[step][mode];
+		it(title, async () => {
 			await moveFixture(async ({ source, destination, writer, held }) => {
 				const sourceDecision = decisionOf(source);
-				const realRename = fs.renameSync.bind(fs);
-				let armed = step === "settle";
-				let faults = 0;
+				let unlinkDenied = false;
 				if (step === "cancel") {
 					__setJournalNsHooksForTests({
 						retireUnlink: target => {
 							if (target === source) {
-								armed = true;
+								unlinkDenied = true;
 								throw fault("EPERM", "the fixture's unlink was denied");
 							}
 						},
@@ -429,85 +511,107 @@ for (const step of ["cancel", "settle"] as const) {
 				}
 				// cancel: the first write on the source record after the denied unlink (the retirement's cancellation);
 				// settle: the write that settles the retirement `retired`.
-				const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-					if (armed && faults === 0 && to.toString() === sourceDecision) {
-						if (step === "cancel" || stagedRecord(from).disposition === "retired") {
-							faults++;
-							throw eio();
-						}
-					}
-					return realRename(from, to);
-				});
 				let moved: MoveSettlement;
+				let faults: number;
 				try {
-					moved = await moveOwnedNoReplace({
-						writer,
-						reservation: held,
-						destination,
-						drainAtSource: async () => {},
-					});
+					({ value: moved, faults } = await refusedRecordWrite(
+						path.dirname(sourceDecision),
+						(from, to) =>
+							path.resolve(to.toString()) === path.resolve(sourceDecision) &&
+							(step === "cancel" ? unlinkDenied : stagedRecord(from).disposition === "retired"),
+						mode,
+						() => moveOwnedNoReplace({ writer, reservation: held, destination, drainAtSource: async () => {} }),
+					));
 				} finally {
-					rename.mockRestore();
 					__setJournalNsHooksForTests(undefined);
 				}
 				release(moved, writer);
-				const said = moved.diagnostics.join(" | ");
-				const named =
-					step === "cancel"
-						? /the source was not retired \(needs-recovery at .*a\.jsonl: the failed retirement was not cancelled \(io at .*: EIO the fixture's write failed\) after its unlink failed \(io at .*a\.jsonl: EPERM the fixture's unlink was denied\)\)/
-						: /the source was not retired \(needs-recovery at .*a\.jsonl: the retirement is not settled \(io at .*: EIO the fixture's write failed\)\)/;
-				expect({ faults, disposition: moved.disposition, named: named.test(said) }).toEqual({
-					faults: 1,
+				const unlinkFailed = String.raw`its unlink failed \(io at .*a\.jsonl: EPERM the fixture's unlink was denied\)`;
+				const reason = {
+					cancel: {
+						rename: String.raw`the failed retirement was not cancelled \(io at .*: EIO the fixture's write failed\) after ${unlinkFailed}`,
+						flush: String.raw`the failed retirement is cancelled \(its record at .*decisions.* reads [a-z-]+\), but the cancellation's durability is not confirmed ${FLUSHED}; ${unlinkFailed}`,
+						unread: String.raw`the failed retirement may not be cancelled: its cancellation failed ${UNREAD} after ${unlinkFailed}`,
+					},
+					settle: {
+						rename: String.raw`the retirement is not settled \(io at .*: EIO the fixture's write failed\)`,
+						flush: String.raw`the retirement is settled \(its record at .*decisions.* reads retired\), but the settle's durability is not confirmed ${FLUSHED}`,
+						unread: String.raw`the retirement may not be settled: its settle failed ${UNREAD}`,
+					},
+				}[step][mode];
+				const named = new RegExp(
+					String.raw`the source was not retired \(needs-recovery at .*a\.jsonl: ${reason}( \(evidence: [^()]*\))?\)`,
+				);
+				expect({ faults, disposition: moved.disposition, said: moved.diagnostics.join(" | ") }).toEqual({
+					faults: mode === "unread" ? 2 : 1,
 					disposition: "moved-source-retained",
-					named: true,
+					said: expect.stringMatching(named),
 				});
 			});
+		});
+	}
+}
+
+for (const mode of RECORD_FAULTS) {
+	it(
+		{
+			rename: "a refused settle of a journal publication names its error",
+			flush: "a journal publication whose settle renamed but did not flush says it is settled with durability not confirmed",
+			unread:
+				"a journal publication whose settled record cannot be read back says it may not be settled, with both errors",
+		}[mode],
+		async () => {
+			const scratch = tmpDomain();
+			const file = path.join(scratch.dir, "p.jsonl");
+			const id = crypto.randomUUID();
+			const held = reserved(id);
+			const target = mutableFamily(file);
+			const stage = sealedStage(target, sessionHeader(id));
+			const decisions = path.resolve(scratch.dir, ".omp-ns", "decisions");
+			try {
+				// The write that settles the publication `active`, after its create intent and the kernel publication.
+				const { value: published, faults } = await refusedRecordWrite(
+					decisions,
+					from => {
+						const staged = stagedRecord(from);
+						return staged.disposition === "active" && staged.intent === undefined;
+					},
+					mode,
+					() =>
+						tryWithGates([target], gates =>
+							publishAbsent(gates, target, stage, {
+								kind: "journal",
+								reason: "create",
+								sessionId: id,
+								reservation: held,
+							}),
+						),
+				);
+				const said = {
+					rename: String.raw`the publication is not settled \(io at .*: EIO the fixture's write failed\)`,
+					flush: String.raw`the publication is settled \(its record at .*decisions.* reads active\), but the settle's durability is not confirmed ${FLUSHED}`,
+					unread: String.raw`the publication may not be settled: its settle failed ${UNREAD}`,
+				}[mode];
+				expect({
+					faults,
+					kind: isRefusal(published) ? published.kind : "receipt",
+					reason: isRefusal(published) && "reason" in published ? published.reason : undefined,
+					// No failure after the kernel publication removes the public name.
+					name: fs.existsSync(file),
+				}).toEqual({
+					faults: mode === "unread" ? 2 : 1,
+					kind: "needs-recovery",
+					reason: expect.stringMatching(new RegExp(`^${said}$`)),
+					name: true,
+				});
+			} finally {
+				releaseStage(stage);
+				held.release();
+				scratch.remove();
+			}
 		},
 	);
 }
-
-it("a refused settle of a journal publication names its error", async () => {
-	const scratch = tmpDomain();
-	const file = path.join(scratch.dir, "p.jsonl");
-	const id = crypto.randomUUID();
-	const held = reserved(id);
-	const target = mutableFamily(file);
-	const stage = sealedStage(target, sessionHeader(id));
-	const decisions = path.resolve(scratch.dir, ".omp-ns", "decisions");
-	const realRename = fs.renameSync.bind(fs);
-	let faults = 0;
-	// The write that settles the publication `active`, after its create intent and the kernel publication.
-	const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-		if (faults === 0 && path.resolve(path.dirname(to.toString())) === decisions) {
-			const staged = stagedRecord(from);
-			if (staged.disposition === "active" && staged.intent === undefined) {
-				faults++;
-				throw eio();
-			}
-		}
-		return realRename(from, to);
-	});
-	try {
-		const published = tryWithGates([target], gates =>
-			publishAbsent(gates, target, stage, { kind: "journal", reason: "create", sessionId: id, reservation: held }),
-		);
-		expect({
-			faults,
-			kind: isRefusal(published) ? published.kind : "receipt",
-			named:
-				isRefusal(published) &&
-				"reason" in published &&
-				/^the publication is not settled \(io at .*: EIO the fixture's write failed\)$/.test(published.reason),
-			// No failure after the kernel publication removes the public name.
-			name: fs.existsSync(file),
-		}).toEqual({ faults: 1, kind: "needs-recovery", named: true, name: true });
-	} finally {
-		rename.mockRestore();
-		releaseStage(stage);
-		held.release();
-		scratch.remove();
-	}
-});
 
 it("a committed move's replay after an append says the journal grew after its installation", async () => {
 	await moveFixture(async ({ destination, id, writer, held, initial }) => {
@@ -671,4 +775,316 @@ it("a refused retained mark on the source is named with its error", async () => 
 			),
 		}).toEqual({ faults: 1, disposition: "moved-source-retained", named: true });
 	});
+});
+
+/**
+ * Run `body` while the kernel publication at `target` fails with ENOSPC and the cancellation of the create intent
+ * after it fails: by default its rename in `decisions` (EIO, the cancellation did not take effect); with `"flush"`, the
+ * flush of `decisions` after its rename (ENOSPC, the cancellation is installed but its durability is not confirmed);
+ * with `"unread"`, its rename (EIO) and then the record's next read (EIO), so what it left cannot be read back.
+ */
+async function refusedPublication<T>(
+	target: string,
+	decisions: string,
+	body: () => T | Promise<T>,
+	cancelFault: RecordFault = "rename",
+) {
+	const realRename = fs.renameSync.bind(fs);
+	const realFlush = domainModule.fsyncDirectory;
+	const realReadFile = fs.readFileSync.bind(fs);
+	let refused = false;
+	let faults = 0;
+	let readNext: string | undefined;
+	__setJournalNsNativeForTests({
+		renameNoReplace: (from, to) => {
+			if (path.resolve(to) === path.resolve(target)) {
+				refused = true;
+				throw fault("ENOSPC", "the fixture's publication failed");
+			}
+			defaultJournalNsNative.renameNoReplace(from, to);
+		},
+	});
+	const inDecisions = (file: string) => path.resolve(file) === path.resolve(decisions);
+	const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (cancelFault !== "flush" && refused && faults === 0 && inDecisions(path.dirname(to.toString()))) {
+			faults++;
+			if (cancelFault === "unread") readNext = path.resolve(to.toString());
+			throw eio();
+		}
+		return realRename(from, to);
+	});
+	const flush = spyOn(domainModule, "fsyncDirectory").mockImplementation(dir => {
+		if (cancelFault === "flush" && refused && faults === 0 && inDecisions(dir)) {
+			faults++;
+			throw fault("ENOSPC", "the fixture's flush failed");
+		}
+		realFlush(dir);
+	});
+	const read = spyOn(fs, "readFileSync").mockImplementation(((where: fs.PathOrFileDescriptor, options?: unknown) => {
+		if (readNext !== undefined && path.resolve(where.toString()) === readNext) {
+			readNext = undefined;
+			faults++;
+			throw fault("EIO", "the fixture's read failed");
+		}
+		return realReadFile(where, options as BufferEncoding);
+	}) as typeof fs.readFileSync);
+	try {
+		return { value: await body(), refused, faults };
+	} finally {
+		rename.mockRestore();
+		flush.mockRestore();
+		read.mockRestore();
+		__setJournalNsNativeForTests(undefined);
+	}
+}
+
+// A diagnostic that describes the refusal ends with its evidence; the reason itself ends where the pattern does.
+const NOT_CANCELLED =
+	/the refused publication's intent was not cancelled \(io at .*: EIO the fixture's write failed\) after the publication was refused \(io at .*\.jsonl: ENOSPC the fixture's publication failed\)( \(evidence: [^()]*\))?$/;
+const CANCELLED_UNCONFIRMED =
+	/the refused publication's intent is cancelled \(its record at .*decisions.* reads vacant\), but the cancellation's durability is not confirmed \(io at .*decisions.*: ENOSPC the fixture's flush failed\): flush .*decisions again; the publication was refused \(io at .*\.jsonl: ENOSPC the fixture's publication failed\)( \(evidence: [^()]*\))?$/;
+const MAY_NOT_BE_CANCELLED = new RegExp(
+	String.raw`the refused publication's intent may not be cancelled: its cancellation failed ${UNREAD} after the publication was refused \(io at .*\.jsonl: ENOSPC the fixture's publication failed\)( \(evidence: [^()]*\))?$`,
+);
+
+it("a refused publication whose cancellation is refused names both errors", async () => {
+	const scratch = tmpDomain();
+	const file = path.join(scratch.dir, "q.jsonl");
+	const id = crypto.randomUUID();
+	const held = reserved(id);
+	const target = mutableFamily(file);
+	const stage = sealedStage(target, sessionHeader(id));
+	try {
+		const { value, refused, faults } = await refusedPublication(
+			file,
+			path.join(scratch.dir, ".omp-ns", "decisions"),
+			() =>
+				tryWithGates([target], gates =>
+					publishAbsent(gates, target, stage, {
+						kind: "journal",
+						reason: "create",
+						sessionId: id,
+						reservation: held,
+					}),
+				),
+		);
+		expect({
+			refused,
+			faults,
+			kind: isRefusal(value) ? value.kind : "receipt",
+			named: isRefusal(value) && "reason" in value && NOT_CANCELLED.test(value.reason),
+			reason: isRefusal(value) && "reason" in value ? value.reason : undefined,
+			name: fs.existsSync(file),
+			record: phaseOf(decisionOf(file)),
+		}).toMatchObject({
+			refused: true,
+			faults: 1,
+			kind: "needs-recovery",
+			named: true,
+			name: false,
+			record: "create-pending/no move",
+		});
+	} finally {
+		releaseStage(stage);
+		held.release();
+		scratch.remove();
+	}
+});
+
+it("a move whose refused destination publication cannot be cancelled names both errors", async () => {
+	await moveFixture(async ({ destination, writer, held }) => {
+		const {
+			value: moved,
+			refused,
+			faults,
+		} = await refusedPublication(destination, path.join(path.dirname(destination), ".omp-ns", "decisions"), () =>
+			moveOwnedNoReplace({ writer, reservation: held, destination, drainAtSource: async () => {} }),
+		);
+		release(moved, writer);
+		expect({
+			refused,
+			faults,
+			disposition: moved.disposition,
+			named: moved.diagnostics.some(said => NOT_CANCELLED.test(said)),
+			said: moved.diagnostics,
+		}).toMatchObject({ refused: true, faults: 1, disposition: "refused", named: true });
+	});
+});
+
+for (const cancelFault of RECORD_FAULTS) {
+	const installed = cancelFault === "flush";
+	it(
+		{
+			rename:
+				"control: a refused publication whose cancellation rename is refused says the intent was not cancelled",
+			flush: "a refused publication whose cancellation renamed but did not flush says it is cancelled with durability not confirmed",
+			unread:
+				"a refused publication whose cancelled record cannot be read back says the intent may not be cancelled, with every error",
+		}[cancelFault],
+		async () => {
+			const scratch = tmpDomain();
+			const file = path.join(scratch.dir, "q.jsonl");
+			const id = crypto.randomUUID();
+			const held = reserved(id);
+			const target = mutableFamily(file);
+			const stage = sealedStage(target, sessionHeader(id));
+			try {
+				const { value, refused, faults } = await refusedPublication(
+					file,
+					path.join(scratch.dir, ".omp-ns", "decisions"),
+					() =>
+						tryWithGates([target], gates =>
+							publishAbsent(gates, target, stage, {
+								kind: "journal",
+								reason: "create",
+								sessionId: id,
+								reservation: held,
+							}),
+						),
+					cancelFault,
+				);
+				const reason = isRefusal(value) && "reason" in value ? value.reason : JSON.stringify(value);
+				expect({
+					refused,
+					faults,
+					kind: isRefusal(value) ? value.kind : "receipt",
+					named: { rename: NOT_CANCELLED, flush: CANCELLED_UNCONFIRMED, unread: MAY_NOT_BE_CANCELLED }[
+						cancelFault
+					].test(reason),
+					saysNotCancelled: reason.includes("not cancelled"),
+					reason,
+					name: fs.existsSync(file),
+					record: phaseOf(decisionOf(file)),
+				}).toMatchObject({
+					refused: true,
+					faults: cancelFault === "unread" ? 2 : 1,
+					kind: "needs-recovery",
+					named: true,
+					saysNotCancelled: cancelFault === "rename",
+					name: false,
+					record: installed ? "vacant/no move" : "create-pending/no move",
+				});
+			} finally {
+				releaseStage(stage);
+				held.release();
+				scratch.remove();
+			}
+		},
+	);
+}
+
+it("a move whose refused destination publication's cancellation did not flush says it is cancelled, not 'not cancelled'", async () => {
+	await moveFixture(async ({ destination, writer, held }) => {
+		const {
+			value: moved,
+			refused,
+			faults,
+		} = await refusedPublication(
+			destination,
+			path.join(path.dirname(destination), ".omp-ns", "decisions"),
+			() => moveOwnedNoReplace({ writer, reservation: held, destination, drainAtSource: async () => {} }),
+			"flush",
+		);
+		release(moved, writer);
+		expect({
+			refused,
+			faults,
+			disposition: moved.disposition,
+			named: moved.diagnostics.some(said => CANCELLED_UNCONFIRMED.test(said)),
+			saysNotCancelled: moved.diagnostics.some(said => said.includes("not cancelled")),
+			said: moved.diagnostics,
+		}).toMatchObject({ refused: true, faults: 1, disposition: "refused", named: true, saysNotCancelled: false });
+	});
+});
+
+it("an unsettled copy whose removal is denied and whose name cannot then be read names both errors", async () => {
+	await moveFixture(async ({ destination, writer, held }) => {
+		const realLstat = fs.lstatSync.bind(fs);
+		let denied = false;
+		let readFaults = 0;
+		const unlink = spyOn(domainModule, "unlinkSealed").mockImplementation(file => {
+			if (path.resolve(file) !== path.resolve(destination)) throw new Error(`unexpected unlink of ${file}`);
+			denied = true;
+			throw fault("EPERM", "the fixture's unlink was denied");
+		});
+		const lstat = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+			if (
+				denied &&
+				readFaults === 0 &&
+				options?.bigint &&
+				path.resolve(file.toString()) === path.resolve(destination)
+			) {
+				readFaults++;
+				throw fault("EIO", "the fixture's read failed");
+			}
+			return Reflect.apply(realLstat, fs, [file, options]);
+		}) as typeof fs.lstatSync);
+		let result: { moved: MoveSettlement; faults: number };
+		try {
+			result = await unsettledMove(destination, () =>
+				moveOwnedNoReplace({ writer, reservation: held, destination, drainAtSource: async () => {} }),
+			);
+		} finally {
+			lstat.mockRestore();
+			unlink.mockRestore();
+		}
+		const { moved, faults } = result;
+		release(moved, writer);
+		const note =
+			/^the move's intent stays on .*b\.jsonl: its unsettled copy was not removed \(io at .*b\.jsonl: EPERM the fixture's unlink was denied\), and the name could not be read after it \(io at .*b\.jsonl: EIO the fixture's read failed\)$/;
+		expect({
+			faults,
+			denied,
+			readFaults,
+			disposition: moved.disposition,
+			named: moved.diagnostics.some(said => note.test(said)),
+			said: moved.diagnostics,
+		}).toMatchObject({ faults: 1, denied: true, readFaults: 1, disposition: "refused", named: true });
+	});
+});
+
+it("describeRefusal prints every field of each refusal kind", () => {
+	const cases: [Parameters<typeof describeRefusal>[0], string][] = [
+		[{ kind: "busy", path: "/d/a.jsonl" }, "busy at /d/a.jsonl"],
+		[
+			{ kind: "pending-tree-intent", path: "/d/a.jsonl", operationId: "op-1", dirs: ["/d", "/e"] },
+			"pending-tree-intent at /d/a.jsonl: tree intent op-1 over /d, /e",
+		],
+		[
+			{
+				kind: "lock-domain-unavailable",
+				dir: "/d",
+				reason: "the registry is unreadable: EIO",
+				rerun: "omp ns init /d",
+			},
+			"lock-domain-unavailable at /d: the registry is unreadable: EIO (rerun: omp ns init /d)",
+		],
+		[
+			{ kind: "lock-domain-unavailable", dir: "/d", reason: "the directory is initializing" },
+			"lock-domain-unavailable at /d: the directory is initializing",
+		],
+		[{ kind: "unsupported", path: "/d/a", reason: "why" }, "unsupported at /d/a: why"],
+		[{ kind: "occupied", path: "/d/a.jsonl" }, "occupied at /d/a.jsonl"],
+		[{ kind: "changed", path: "/d/a.jsonl", reason: "why" }, "changed at /d/a.jsonl: why"],
+		[
+			{ kind: "needs-recovery", path: "/d/a.jsonl", reason: "why", evidence: ["/d/a.jsonl", "/d/.omp-ns/x"] },
+			"needs-recovery at /d/a.jsonl: why (evidence: /d/a.jsonl, /d/.omp-ns/x)",
+		],
+		[
+			{ kind: "needs-recovery", path: "/d/a.jsonl", reason: "why", evidence: [] },
+			"needs-recovery at /d/a.jsonl: why",
+		],
+		[
+			{ kind: "protected", path: "/d/.omp-ns", entry: "ns-metadata" },
+			"protected at /d/.omp-ns: a protected ns-metadata entry",
+		],
+		[{ kind: "not-admitted", path: "/d/a.jsonl", reason: "revoked" }, "not-admitted at /d/a.jsonl: revoked"],
+		[
+			{ kind: "io", path: "/d/a.jsonl", code: "EIO", message: "the read failed" },
+			"io at /d/a.jsonl: EIO the read failed",
+		],
+		[{ kind: "unknown", reason: "why", scope: "/d/tree.jsonl" }, "unknown: why (scope: /d/tree.jsonl)"],
+		[{ kind: "unknown", reason: "why" }, "unknown: why"],
+	];
+	expect(cases.map(([refusal]) => describeRefusal(refusal))).toEqual(cases.map(([, text]) => text));
 });

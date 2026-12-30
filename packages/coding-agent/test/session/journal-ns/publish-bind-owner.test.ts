@@ -2,7 +2,7 @@
  * `publishAbsent` with `bind: "owner"` (D.4, N1): a reservation binds one family, so binding owner for a session
  * this process already binds at another name refuses `occupied` before any write, and no second name exists.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -12,6 +12,7 @@ import {
 	isRefusal,
 	type NsRefusal,
 	proofOfBytes,
+	type PublishReceipt,
 	publishAbsent,
 	releaseStage,
 	releaseWriter,
@@ -127,5 +128,46 @@ ns.tryWithGates([fam], gates => ns.publishAbsent(gates, fam, sealed, { kind: "jo
 		const writer = await bound(file, sessionId);
 		ok(appendOwned(writer, Buffer.from(message(1))));
 		expect(fs.readFileSync(file, "utf8")).toBe(sessionHeader(sessionId) + message(1));
+	});
+
+	it("an owner publication that settled but cannot bind names the bind's error and keeps the name", () => {
+		const sessionId = randomUUID();
+		const b = path.join(scratch.dir, "unbound.jsonl");
+		let published = false;
+		__setJournalNsHooksForTests({
+			afterRename: () => {
+				published = true;
+			},
+		});
+		// After the kernel publication, the binding's first open of the name (its pin) fails.
+		const realOpen = fs.openSync.bind(fs);
+		let faults = 0;
+		const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (published && faults === 0 && path.resolve(target.toString()) === path.resolve(b)) {
+				faults++;
+				throw Object.assign(new Error("the fixture's open failed"), { code: "EIO" });
+			}
+			return Reflect.apply(realOpen, fs, [target, ...rest]);
+		}) as typeof fs.openSync);
+		let result: PublishReceipt | NsRefusal;
+		try {
+			result = publishOwner(b, sessionId);
+		} finally {
+			open.mockRestore();
+		}
+		if (!isRefusal(result) && result.writer) cleanups.push(() => releaseWriter(result.writer!));
+		expect({
+			faults,
+			kind: isRefusal(result) ? result.kind : "receipt",
+			reason: isRefusal(result) && "reason" in result ? result.reason : undefined,
+			name: fs.existsSync(b),
+		}).toEqual({
+			faults: 1,
+			kind: "needs-recovery",
+			reason: expect.stringMatching(
+				/^the journal was published but not bound \(io at .*unbound\.jsonl: EIO the fixture's open failed\)$/,
+			),
+			name: true,
+		});
 	});
 });

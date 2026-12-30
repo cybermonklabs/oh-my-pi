@@ -20,12 +20,12 @@ import {
 	writeDecision,
 } from "./decision-record";
 import { identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
-import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
+import { describeRefusal, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
 import { domainUnderGate, type FamilyRef, type GateToken, gateCovers, resolveFamily, withGatesRetrying } from "./gates";
 import { journalNsHooks } from "./hooks";
 import { settleCommittedMove } from "./move";
 import type { FileIdentity } from "./native";
-import { type ByteProof, proofOfFile, sameProof } from "./proof";
+import { type ByteProof, proofOrRefusal, sameProof } from "./proof";
 import { probeSlotLease } from "./slots";
 
 export interface BindingReceipt {
@@ -161,13 +161,9 @@ export function pinCandidate(
 	return { kind: "pinned", fd, identity, length, decisionId: record.decisionId, revision: record.revision };
 }
 
-/** The proof of a pinned candidate, streamed outside every gate; a short read is `undefined`. */
-export async function proveCandidate(pinned: PinnedCandidate): Promise<ByteProof | undefined> {
-	try {
-		return await proofOfFile(pinned.fd, pinned.length);
-	} catch {
-		return undefined;
-	}
+/** The proof of a pinned candidate at `file`, streamed outside every gate; a failed or short read is its refusal. */
+export function proveCandidate(pinned: PinnedCandidate, file: string): Promise<ByteProof | NsRefusal> {
+	return proofOrRefusal(pinned.fd, pinned.length, file);
 }
 
 /** Under the gate again: the record and the name are still what was pinned. */
@@ -226,18 +222,24 @@ export function settlePinnedCreate(
 	gates: GateToken,
 	family: FamilyRef,
 	pinned: PinnedCandidate,
-	proof: ByteProof | undefined,
+	proof: ByteProof | NsRefusal,
 ): DecisionRecord | NsRefusal {
 	const found = revalidatePinned(gates, family, pinned);
 	if (isRefusal(found)) return found;
 	const { slot, record } = found;
 	const intent = record.intent;
 	const domain = domainUnderGate(gates, family);
-	if (!intent || !proof || !sameProof(proof, intent.installation.proof)) {
-		return needsRecovery(family.path, "the file at the name has the successor's identity but not its bytes", [
+	const evidence = [family.path, decisionPath(domain.dir, slot)];
+	if (isRefusal(proof)) {
+		const why = `the file at the name has the successor's identity, but its bytes could not be read (${describeRefusal(proof)})`;
+		return needsRecovery(family.path, why, evidence);
+	}
+	if (!intent || !sameProof(proof, intent.installation.proof)) {
+		return needsRecovery(
 			family.path,
-			decisionPath(domain.dir, slot),
-		]);
+			"the file at the name has the successor's identity but not its bytes",
+			evidence,
+		);
 	}
 	return writeDecision(domain, slot, record, settledBody(record, intent), intent.operationId);
 }
@@ -301,7 +303,7 @@ export function settlePinnedWrite(
 	gates: GateToken,
 	family: FamilyRef,
 	pinned: PinnedCandidate,
-	proof: ByteProof | undefined,
+	proof: ByteProof | NsRefusal,
 ): DecisionRecord | NsRefusal {
 	const found = revalidatePinned(gates, family, pinned);
 	if (isRefusal(found)) return found;
@@ -309,7 +311,14 @@ export function settlePinnedWrite(
 	const write = record.write;
 	const domain = domainUnderGate(gates, family);
 	const evidence = [family.path, decisionPath(domain.dir, slot)];
-	if (!write || !proof) return needsRecovery(family.path, "the pending write's file could not be proved", evidence);
+	if (isRefusal(proof)) {
+		return needsRecovery(
+			family.path,
+			`the pending write's file could not be proved (${describeRefusal(proof)})`,
+			evidence,
+		);
+	}
+	if (!write) return needsRecovery(family.path, "the pending write's file could not be proved", evidence);
 	const installed = record.installation!.identity;
 	const successorFile = write.installation?.identity ?? installed;
 	if (sameProof(proof, write.successor) && sameIdentity(pinned.identity, successorFile)) {
@@ -415,20 +424,28 @@ function stepPendingRetire(
 	}
 	if (retired.reason === "archive") {
 		const copy = retired.archive;
-		const archive = copy ? resolveFamily(copy.path, "mutate") : undefined;
-		if (!copy || !archive || isRefusal(archive)) {
+		if (!copy) {
 			return needsRecovery(family.path, "the archive copy of a pending retirement cannot be resolved", evidence);
+		}
+		const archive = resolveFamily(copy.path, "mutate");
+		if (isRefusal(archive)) {
+			const why = `the archive copy of a pending retirement cannot be resolved (${describeRefusal(archive)})`;
+			return needsRecovery(family.path, why, evidence);
 		}
 		if (!gateCovers(gates, archive)) return { kind: "widen", targets: [archive] };
 		const found = decisionUnderGate(gates, archive);
-		const kept = found === undefined || isRefusal(found) ? undefined : found.record.installation;
+		if (isRefusal(found)) {
+			const why = `the record of the archive copy that justified the retirement cannot be read (${describeRefusal(found)})`;
+			return needsRecovery(family.path, why, evidence);
+		}
 		const at = nameState(copy.path);
+		if (isRefusal(at)) {
+			const why = `the archive copy that justified the retirement cannot be read (${describeRefusal(at)})`;
+			return needsRecovery(family.path, why, evidence);
+		}
+		const kept = found?.record.installation;
 		const holds =
-			kept !== undefined &&
-			kept.id === copy.installation &&
-			!isRefusal(at) &&
-			at.present &&
-			sameIdentity(at.identity, kept.identity);
+			kept !== undefined && kept.id === copy.installation && at.present && sameIdentity(at.identity, kept.identity);
 		if (!holds) {
 			return needsRecovery(family.path, "the archive copy that justified the retirement no longer holds", evidence);
 		}
@@ -447,7 +464,9 @@ function stepPendingRetire(
  * A move's record on a destination slot (design M.3 recovery). A reservation whose move never published (vacant or
  * retired, the name absent) and whose slot lease is free is cleared; a held lease is the live move (`busy`). A sealed
  * snapshot of a move whose source record committed `destination-active` (the source record is the commit point) is
- * rolled forward to the active destination binding, under the source's gate too. `undefined`: nothing to resolve.
+ * rolled forward to the active destination binding, under the source's gate too. A source that cannot be resolved or
+ * read decides nothing, so the snapshot is `needs-recovery` naming the error, never a plain read-only copy.
+ * `undefined`: nothing to resolve.
  */
 function stepMoveDestination(
 	gates: GateToken,
@@ -468,13 +487,20 @@ function stepMoveDestination(
 		return isRefusal(cleared) ? cleared : settledResolution(family, cleared, slot, domain.dir);
 	}
 	if (record.disposition !== "read-only") return undefined;
+	const evidence = [family.path, move.source.path];
 	const source = resolveFamily(move.source.path, "mutate");
-	if (isRefusal(source)) return undefined;
+	if (isRefusal(source)) {
+		const why = `the source of the move that published this snapshot cannot be resolved (${describeRefusal(source)})`;
+		return needsRecovery(family.path, why, evidence);
+	}
 	if (!gateCovers(gates, source)) return { kind: "widen", targets: [source] };
 	const found = decisionUnderGate(gates, source);
+	if (isRefusal(found)) {
+		const why = `the source record of the move that published this snapshot cannot be read (${describeRefusal(found)})`;
+		return needsRecovery(family.path, why, evidence);
+	}
 	const committed =
 		found !== undefined &&
-		!isRefusal(found) &&
 		found.record.move?.operationId === move.operationId &&
 		found.record.move.role === "source" &&
 		found.record.move.phase === "destination-active";
@@ -537,7 +563,11 @@ function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 async function afterCommittedMove(family: FamilyRef, resolution: BindingResolution): Promise<BindingResolution> {
 	if (isRefusal(resolution)) return resolution;
 	const current = await withGatesRetrying([family], gates => decisionUnderGate(gates, family));
-	const move = current === undefined || isRefusal(current) || "kind" in current ? undefined : current.record.move;
+	if (current !== undefined && "kind" in current) {
+		const why = `the record could not be read again to settle a committed move's tree ledger handoff (${describeRefusal(current)})`;
+		return needsRecovery(family.path, why, [family.path]);
+	}
+	const move = current?.record.move;
 	if (move?.phase !== "destination-active") return resolution;
 	const owed = await settleCommittedMove(move);
 	if (!owed) return resolution;
@@ -573,7 +603,7 @@ export async function resolveBinding(family: FamilyRef): Promise<BindingResoluti
 	if (step.kind === "unknown") return unknownAsRecovery(step, family.path);
 	if (step.kind === "done") return step.moved ? afterCommittedMove(family, step.resolution) : step.resolution;
 	try {
-		const proof = await proveCandidate(step);
+		const proof = await proveCandidate(step, family.path);
 		const settled = await withGatesRetrying([family], (gates): BindingResolution => {
 			const record =
 				step.purpose === "write"

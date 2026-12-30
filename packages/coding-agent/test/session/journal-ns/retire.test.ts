@@ -17,6 +17,7 @@ import {
 	handOverWriter,
 	isRefusal,
 	JournalNsUsageError,
+	NS_DIR,
 	type NsRefusal,
 	type ProducerCapability,
 	type PublishReceipt,
@@ -46,6 +47,7 @@ import {
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { classifyNameUnder } from "../../../src/session/journal-ns/names";
+import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import {
 	decisionRecordOf,
 	mutableFamily,
@@ -72,6 +74,57 @@ function ok<T extends object>(value: T | NsRefusal | Unknown): T {
 
 function errno(code: string): Error {
 	return Object.assign(new Error(code), { code });
+}
+
+/** The error a fault injection raises, as the file system raises one; its message does not name its code. */
+function fault(code: string, what: string): Error {
+	return Object.assign(new Error(`the fixture's ${what} failed`), { code });
+}
+
+/** A refusal's kind and reason, or `retired`. */
+function refusalOf(value: unknown): { kind: string; reason?: string } {
+	if (!isRefusal(value)) return { kind: "retired" };
+	return { kind: value.kind, reason: "reason" in value ? String(value.reason) : undefined };
+}
+
+/**
+ * Spy on `fs[method]`: the first call whose resolved path and options `matches` accepts throws EIO ("the fixture's
+ * read failed"); every other call runs.
+ */
+function failFirstCall(
+	method: "readFileSync" | "lstatSync",
+	matches: (file: string, options: unknown) => boolean,
+): { readonly faults: () => number; restore(): void } {
+	const real = Reflect.get(fs, method) as (...args: unknown[]) => unknown;
+	let faults = 0;
+	const spy = spyOn(fs, method).mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
+		if (faults === 0 && typeof file !== "number" && matches(path.resolve(file.toString()), options)) {
+			faults++;
+			throw fault("EIO", "read");
+		}
+		return Reflect.apply(real, fs, [file, options]);
+	}) as never);
+	return { faults: () => faults, restore: () => spy.mockRestore() };
+}
+
+/** `nameState`'s stat: a `bigint` lstat. */
+function isBigintStat(options: unknown): boolean {
+	return typeof options === "object" && options !== null && "bigint" in options && options.bigint === true;
+}
+
+/** The native seam: the first open of `dir` while `armed()` is true throws EIO ("the fixture's directory open failed"). */
+function failDirectoryOpen(dir: string, armed: () => boolean): { readonly faults: () => number; restore(): void } {
+	let faults = 0;
+	__setJournalNsNativeForTests({
+		openDirectory: target => {
+			if (faults === 0 && armed() && path.resolve(target) === path.resolve(dir)) {
+				faults++;
+				throw fault("EIO", "directory open");
+			}
+			return defaultJournalNsNative.openDirectory(target);
+		},
+	});
+	return { faults: () => faults, restore: () => __setJournalNsNativeForTests(undefined) };
 }
 
 /** The reason of a `changed` refusal; anything else fails the row. */
@@ -502,6 +555,193 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			}).toEqual({ result: "io", disposition: "active", retired: undefined, bytes: initial });
 			expect(await resolveBinding(mutableFamily(file))).toMatchObject({ kind: "active" });
 		});
+
+		it("a pending retirement whose name cannot be read names the error", async () => {
+			const { file, sessionId } = live(path.join(scratch.dir, "unread-pending.jsonl"));
+			const selection = ok(await selectForDelete(file, sessionId));
+			const writer = await bound(file, sessionId, "maintenance");
+			let pending = false;
+			__setJournalNsHooksForTests({
+				afterRetireIntent: () => {
+					pending = true;
+				},
+			});
+			const seam = failFirstCall(
+				"lstatSync",
+				(target, options) => pending && target === file && isBigintStat(options),
+			);
+			let result: unknown;
+			try {
+				result = tryWithGates([mutableFamily(file)], gates =>
+					retireOwned(gates, writer, { kind: "delete", selection }),
+				);
+			} finally {
+				seam.restore();
+			}
+			expect({ faults: seam.faults(), refused: refusalOf(result), exists: fs.existsSync(file) }).toEqual({
+				faults: 1,
+				refused: {
+					kind: "needs-recovery",
+					reason: expect.stringMatching(
+						/^the name of a pending retirement cannot be read \(io at .*unread-pending\.jsonl: EIO the fixture's read failed\)$/,
+					),
+				},
+				exists: true,
+			});
+		});
+
+		it("a denied unlink whose name then cannot be read names both errors", async () => {
+			const { file, sessionId } = live(path.join(scratch.dir, "unread-after.jsonl"));
+			const selection = ok(await selectForDelete(file, sessionId));
+			const writer = await bound(file, sessionId, "maintenance");
+			let denied = false;
+			__setJournalNsHooksForTests({
+				retireUnlink: target => {
+					if (target !== file) return;
+					denied = true;
+					throw fault("EPERM", "unlink");
+				},
+			});
+			const seam = failFirstCall(
+				"lstatSync",
+				(target, options) => denied && target === file && isBigintStat(options),
+			);
+			let result: unknown;
+			try {
+				result = tryWithGates([mutableFamily(file)], gates =>
+					retireOwned(gates, writer, { kind: "delete", selection }),
+				);
+			} finally {
+				seam.restore();
+			}
+			expect({ faults: seam.faults(), refused: refusalOf(result) }).toEqual({
+				faults: 1,
+				refused: {
+					kind: "needs-recovery",
+					reason: expect.stringMatching(
+						/^the name of a failed retirement cannot be read \(io at .*unread-after\.jsonl: EIO the fixture's read failed\) after its unlink failed \(io at .*unread-after\.jsonl: EPERM the fixture's unlink failed\)$/,
+					),
+				},
+			});
+		});
+
+		for (const replaced of [false, true]) {
+			it(
+				replaced
+					? "a denied unlink whose name then holds another file names the unlink's error"
+					: "control: a denied unlink whose name still holds the bound file returns the unlink's io refusal",
+				async () => {
+					const name = replaced ? "replaced-after.jsonl" : "kept-after.jsonl";
+					const { file, sessionId } = live(path.join(scratch.dir, name));
+					const selection = ok(await selectForDelete(file, sessionId));
+					const writer = await bound(file, sessionId, "maintenance");
+					__setJournalNsHooksForTests({
+						retireUnlink: target => {
+							if (target !== file) return;
+							if (replaced) {
+								// Another process moved the bound file aside and put another file at the name before the
+								// unlink failed. A rename onto the name itself is refused while this process holds it open
+								// on some hosts (renameNeedsClosedTarget), so the bound file moves away first.
+								const other = `${file}.other`;
+								fs.writeFileSync(other, "another file\n");
+								fs.renameSync(file, `${file}.aside`);
+								fs.renameSync(other, file);
+							}
+							throw fault("EPERM", "unlink");
+						},
+					});
+					let result: unknown;
+					try {
+						result = tryWithGates([mutableFamily(file)], gates =>
+							retireOwned(gates, writer, { kind: "delete", selection }),
+						);
+					} finally {
+						__setJournalNsHooksForTests(undefined);
+					}
+					if (!replaced) {
+						expect({ result, disposition: recordOf(file).disposition }).toMatchObject({
+							result: { kind: "io", code: "EPERM", message: "the fixture's unlink failed" },
+							disposition: "active",
+						});
+						return;
+					}
+					expect({ refused: refusalOf(result), disposition: recordOf(file).disposition }).toEqual({
+						refused: {
+							kind: "needs-recovery",
+							reason: expect.stringMatching(
+								/^the name of a failed retirement holds another file after its unlink failed \(io at .*replaced-after\.jsonl: EPERM the fixture's unlink failed\)$/,
+							),
+						},
+						disposition: "retire-pending",
+					});
+				},
+			);
+		}
+
+		for (const unreadable of ["record", "name"] as const) {
+			it(`a move cleanup whose destination ${unreadable} cannot be read names the error`, async () => {
+				const source = live(path.join(scratch.dir, "moved.jsonl"));
+				const target = scratch.domain("target").dir;
+				const destination = path.join(target, "moved.jsonl");
+				publishJournal(destination, source.sessionId, source.initial);
+				const writer = await bound(source.file, source.sessionId, "owner");
+				const before = recordOf(source.file);
+				const move: Omit<MoveRecord, "role" | "phase"> = {
+					operationId: randomUUID(),
+					sessionId: source.sessionId,
+					source: {
+						path: source.file,
+						slotKey: source.family.slotKey,
+						incarnation: before.incarnation!,
+						installation: before.installation!.id,
+						version: before.version!,
+					},
+					destination: { path: destination, slotKey: mutableFamily(destination).slotKey },
+				};
+				// The committed move, carried by both records.
+				rewriteRecord(mutableFamily(source.file), record => ({
+					...record,
+					move: { ...move, role: "source", phase: "destination-active" },
+				}));
+				rewriteRecord(mutableFamily(destination), record => ({
+					...record,
+					move: { ...move, role: "destination", phase: "destination-active" },
+				}));
+				const resolved = await resolveBinding(mutableFamily(destination));
+				if (resolved.kind !== "active") throw new Error(JSON.stringify(resolved));
+				const decision = path.resolve(decisionRecordOf(target, "moved.jsonl").file);
+				let armed = false;
+				const seam =
+					unreadable === "record"
+						? failFirstCall("readFileSync", file => armed && file === decision)
+						: failFirstCall(
+								"lstatSync",
+								(file, options) => armed && file === path.resolve(destination) && isBigintStat(options),
+							);
+				let result: unknown;
+				try {
+					result = tryWithGates([source.family, resolved.receipt.family], gates => {
+						armed = true;
+						try {
+							return retireOwned(gates, writer, { kind: "move-cleanup", destination: resolved.receipt });
+						} finally {
+							armed = false;
+						}
+					});
+				} finally {
+					seam.restore();
+				}
+				const reason =
+					unreadable === "record"
+						? /^the move destination's record cannot be read \(needs-recovery at .*: the decision record of slot moved\.jsonl is unreadable \(EIO\) \(evidence: [^()]+\)\)$/
+						: /^the move destination cannot be read \(io at .*moved\.jsonl: EIO the fixture's read failed\)$/;
+				expect({ faults: seam.faults(), refused: refusalOf(result), exists: fs.existsSync(source.file) }).toEqual({
+					faults: 1,
+					refused: { kind: "changed", reason: expect.stringMatching(reason) },
+					exists: true,
+				});
+			});
+		}
 	});
 
 	describe("archive retirement completeness", () => {
@@ -789,6 +1029,248 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			expect(await retireRoot(root.file, root.sessionId, archived, [])).toMatchObject({ reason: "archive" });
 			expect(fs.existsSync(root.file)).toBe(false);
 		});
+
+		/** `retireRoot`, with `armed.on` true only inside the retirement's own commit. */
+		async function retireRootArmed(
+			root: Live,
+			archived: PublishReceipt,
+			children: PublishReceipt[],
+			armed: { on: boolean },
+		) {
+			const writer = await bound(root.file, root.sessionId, "maintenance");
+			const result = tryWithGates(rootGates(root.file, archived), gates => {
+				armed.on = true;
+				try {
+					return retireOwned(gates, writer, { kind: "archive", archive: archived, children });
+				} finally {
+					armed.on = false;
+				}
+			});
+			releaseWriter(writer);
+			return result;
+		}
+
+		/** A live root `tree.jsonl` with an initialized artifact directory, and its archive. */
+		async function archivedRoot(): Promise<{ root: Live; archived: PublishReceipt }> {
+			const root = live(path.join(scratch.dir, "tree.jsonl"));
+			const artifacts = createInitializedDirectory(path.join(scratch.dir, "tree"), "sessions");
+			if (isRefusal(artifacts)) throw new Error(JSON.stringify(artifacts));
+			return { root, archived: await archiveRoot(root.file, archive) };
+		}
+
+		it("an archive copy whose directory cannot be opened names the error in the retirement's refusal", async () => {
+			const { root, archived } = await archivedRoot();
+			const armed = { on: false };
+			const seam = failDirectoryOpen(archive, () => armed.on);
+			let result: unknown;
+			try {
+				result = await retireRootArmed(root, archived, [], armed);
+			} finally {
+				seam.restore();
+			}
+			expect({ faults: seam.faults(), refused: refusalOf(result) }).toEqual({
+				faults: 1,
+				refused: {
+					kind: "changed",
+					reason: expect.stringMatching(
+						/^child-not-archived: .*tree\.jsonl\.gz \(io at .*archive: EIO the fixture's directory open failed\)$/,
+					),
+				},
+			});
+			expect(fs.existsSync(root.file)).toBe(true);
+		});
+
+		for (const fail of [false, true]) {
+			it(
+				fail
+					? "an artifact directory that cannot be resolved names the error with the raw journal it holds"
+					: "control: a raw journal in a resolvable artifact directory is child-unverified alone",
+				async () => {
+					const { root, archived } = await archivedRoot();
+					const artifact = path.join(scratch.dir, "tree");
+					fs.writeFileSync(path.join(artifact, "kid.jsonl"), sessionHeader(randomUUID()));
+					const armed = { on: false };
+					const seam = fail ? failDirectoryOpen(artifact, () => armed.on) : undefined;
+					let result: unknown;
+					try {
+						result = await retireRootArmed(root, archived, [], armed);
+					} finally {
+						seam?.restore();
+					}
+					expect({ faults: seam?.faults() ?? 0, refused: refusalOf(result) }).toEqual({
+						faults: fail ? 1 : 0,
+						refused: {
+							kind: "changed",
+							reason: expect.stringMatching(
+								fail
+									? /^child-unverified: .*tree[/\\]kid\.jsonl \(io at .*tree: EIO the fixture's directory open failed\)$/
+									: /^child-unverified: .*tree[/\\]kid\.jsonl$/,
+							),
+						},
+					});
+					expect(fs.existsSync(root.file)).toBe(true);
+				},
+			);
+		}
+
+		for (const policy of ["exact", "ascii-fold"] as const) {
+			it(
+				policy === "ascii-fold"
+					? "a child name that selects no slot under the artifact directory's policy names why"
+					: "control: the same child name under an exact policy is child-unverified alone",
+				async () => {
+					const { root, archived } = await archivedRoot();
+					const artifact = path.join(scratch.dir, "tree");
+					const registry = path.join(artifact, NS_DIR, "registry");
+					const fields = JSON.parse(fs.readFileSync(registry, "utf8"));
+					fs.writeFileSync(registry, `${JSON.stringify({ ...fields, namePolicy: policy })}\n`);
+					// A DOS short-name spelling: a folding volume could alias it to another name.
+					fs.writeFileSync(path.join(artifact, "kid~1.jsonl"), sessionHeader(randomUUID()));
+					const result = await retireRootArmed(root, archived, [], { on: false });
+					expect(refusalOf(result)).toEqual({
+						kind: "changed",
+						reason: expect.stringMatching(
+							policy === "ascii-fold"
+								? /^child-unverified: (.*kid~1\.jsonl) \(unsupported at \1: a DOS short-name spelling\)$/
+								: /^child-unverified: .*kid~1\.jsonl$/,
+						),
+					});
+					expect(fs.existsSync(root.file)).toBe(true);
+				},
+			);
+		}
+
+		for (const unreadable of ["record", "name"] as const) {
+			it(`an archive copy whose ${unreadable} cannot be read names the error in the retirement's refusal`, async () => {
+				const { root, archived } = await archivedRoot();
+				const armed = { on: false };
+				const decision = path.resolve(decisionRecordOf(archive, path.basename(archived.path)).file);
+				const seam =
+					unreadable === "record"
+						? failFirstCall("readFileSync", file => armed.on && file === decision)
+						: failFirstCall(
+								"lstatSync",
+								(file, options) => armed.on && file === path.resolve(archived.path) && isBigintStat(options),
+							);
+				let result: unknown;
+				try {
+					result = await retireRootArmed(root, archived, [], armed);
+				} finally {
+					seam.restore();
+				}
+				const reason =
+					unreadable === "record"
+						? /^child-not-archived: .*tree\.jsonl\.gz: its decision record cannot be read \(needs-recovery at .*: the decision record of slot .* is unreadable \(EIO\) \(evidence: [^()]+\)\)$/
+						: /^child-not-archived: .*tree\.jsonl\.gz cannot be read \(io at .*tree\.jsonl\.gz: EIO the fixture's read failed\)$/;
+				expect({ faults: seam.faults(), refused: refusalOf(result) }).toEqual({
+					faults: 1,
+					refused: { kind: "changed", reason: expect.stringMatching(reason) },
+				});
+				expect(fs.existsSync(root.file)).toBe(true);
+			});
+		}
+
+		// A child's record is read twice: once from the artifact directory's allocations, once for its name in a listing.
+		for (const [read, kind, reason] of [
+			[
+				1,
+				"needs-recovery",
+				/^a child decision record is unreadable \(needs-recovery at .*: the decision record of slot kid\.jsonl is unreadable \(EIO\) \(evidence: [^()]+\)\)$/,
+			],
+			[
+				2,
+				"changed",
+				/^child-unverified: .*kid\.jsonl \(needs-recovery at .*: the decision record of slot kid\.jsonl is unreadable \(EIO\) \(evidence: [^()]+\)\)$/,
+			],
+		] as const) {
+			it(`a child decision record that cannot be read at read ${read} names the error in the root's refusal`, async () => {
+				const { root, children } = await tree(["kid.jsonl"]);
+				const archived = await archiveRoot(root.file, archive);
+				const copy = await archiveChild(children[0]!.file, archived);
+				const armed = { on: false };
+				const decision = path.resolve(decisionRecordOf(path.join(scratch.dir, "tree"), "kid.jsonl").file);
+				let reads = 0;
+				const seam = failFirstCall("readFileSync", file => armed.on && file === decision && ++reads === read);
+				let result: unknown;
+				try {
+					result = await retireRootArmed(root, archived, [copy], armed);
+				} finally {
+					seam.restore();
+				}
+				expect({ faults: seam.faults(), refused: refusalOf(result) }).toEqual({
+					faults: 1,
+					refused: { kind, reason: expect.stringMatching(reason) },
+				});
+				expect(fs.existsSync(root.file)).toBe(true);
+			});
+		}
+
+		// A retirement stopped after its unlink stays `retire-pending`; its resolution checks the archive copy again.
+		for (const [unreadable, reason] of [
+			[
+				"directory",
+				/^the archive copy of a pending retirement cannot be resolved \(io at .*archive: EIO the fixture's directory open failed\)$/,
+			],
+			[
+				"record",
+				/^the record of the archive copy that justified the retirement cannot be read \(needs-recovery at .*: the decision record of slot .* is unreadable \(EIO\) \(evidence: [^()]+\)\)$/,
+			],
+			[
+				"name",
+				/^the archive copy that justified the retirement cannot be read \(io at .*tree\.jsonl\.gz: EIO the fixture's read failed\)$/,
+			],
+		] as const) {
+			it(`a pending archive retirement whose copy's ${unreadable} cannot be read names the error`, async () => {
+				const { root, archived } = await archivedRoot();
+				__setJournalNsHooksForTests({
+					afterRetireUnlink: target => {
+						if (target === root.file) throw new Error("stopped after the unlink");
+					},
+				});
+				const writer = await bound(root.file, root.sessionId, "maintenance");
+				let stopped = "";
+				try {
+					tryWithGates(rootGates(root.file, archived), gates =>
+						retireOwned(gates, writer, { kind: "archive", archive: archived, children: [] }),
+					);
+				} catch (error) {
+					stopped = String(error);
+				} finally {
+					__setJournalNsHooksForTests(undefined);
+					releaseWriter(writer);
+				}
+				const armed = { on: true };
+				const decision = path.resolve(decisionRecordOf(archive, path.basename(archived.path)).file);
+				// The widened gate reads the archive record first for its marks; the resolution's own read is the second.
+				let reads = 0;
+				const seam =
+					unreadable === "directory"
+						? failDirectoryOpen(archive, () => armed.on)
+						: unreadable === "record"
+							? failFirstCall("readFileSync", file => file === decision && ++reads === 2)
+							: failFirstCall(
+									"lstatSync",
+									(file, options) => file === path.resolve(archived.path) && isBigintStat(options),
+								);
+				let resolution: unknown;
+				try {
+					resolution = await resolveBinding(mutableFamily(root.file));
+				} finally {
+					seam.restore();
+				}
+				expect({
+					stopped,
+					pending: recordOf(root.file).disposition,
+					faults: seam.faults(),
+					refused: refusalOf(resolution),
+				}).toEqual({
+					stopped: expect.stringContaining("stopped after the unlink"),
+					pending: "retire-pending",
+					faults: 1,
+					refused: { kind: "needs-recovery", reason: expect.stringMatching(reason) },
+				});
+			});
+		}
 	});
 
 	describe("lifecycle marks", () => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -42,6 +42,7 @@ import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hoo
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import type { IdReservation } from "../../../src/session/journal-ns/reservation";
 import { abandonProducerRebind, prepareProducerRebind } from "../../../src/session/journal-ns/tree/ops";
+import { __setTreeStoreFaultForTests } from "../../../src/session/journal-ns/tree/store";
 import { FileSessionStorage } from "../../../src/session/session-storage";
 import {
 	decisionRecordOf,
@@ -321,6 +322,10 @@ describe("journal-ns move", () => {
 		expect(settled).toMatchObject({ disposition: "published-read-only", binding: writer, retained: [destination] });
 		expect(settled.destinationReceipt?.path).toBe(destination);
 		expect(fs.statSync(destination).nlink).toBe(2);
+		// The move says why the private link stayed: the unlink's own error.
+		expect(settled.diagnostics[0]).toMatch(
+			/^the stage's private link could not be removed \(io at .*: EPERM EPERM\): the destination is a sealed snapshot$/,
+		);
 		expect(fs.readFileSync(destination, "utf8")).toBe(initial);
 		__setJournalNsHooksForTests(undefined);
 		__setJournalNsNativeForTests(undefined);
@@ -336,6 +341,55 @@ describe("journal-ns move", () => {
 			kind: "changed",
 		});
 	});
+
+	for (const unreadable of [false, true]) {
+		it(
+			unreadable
+				? "a destination whose lstat fails after publication is published read-only naming the lstat's error"
+				: "control: a destination whose lstat succeeds after publication moves",
+			async () => {
+				const { file, sessionId } = live(path.join(scratch.dir, "a.jsonl"));
+				const destination = path.join(other, "b.jsonl");
+				const held = reservation(sessionId);
+				const writer = await bound(file, sessionId, held);
+				let published = false;
+				let faults = 0;
+				const realLstat = fs.lstatSync.bind(fs);
+				const lstat = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: unknown) => {
+					if (unreadable && published && faults === 0 && path.resolve(target.toString()) === destination) {
+						faults++;
+						throw Object.assign(new Error("the fixture's lstat failed"), { code: "EIO" });
+					}
+					return realLstat(target, options as fs.StatSyncOptions);
+				}) as typeof fs.lstatSync);
+				let settled: MoveSettlement;
+				try {
+					settled = await move(writer, destination, held, {
+						afterPublish: () => {
+							published = true;
+						},
+					});
+				} finally {
+					lstat.mockRestore();
+				}
+				if (!unreadable) {
+					expect({ published, disposition: settled.disposition }).toEqual({
+						published: true,
+						disposition: "moved",
+					});
+					return;
+				}
+				expect({ faults, disposition: settled.disposition, why: settled.diagnostics[0] }).toEqual({
+					faults: 1,
+					disposition: "published-read-only",
+					why: expect.stringMatching(
+						/^the destination is not a single-link regular file with its lease held \(io at .*b\.jsonl: EIO the fixture's lstat failed\)$/,
+					),
+				});
+				ok(appendOwned(writer, bytes(message(2))));
+			},
+		);
+	}
 
 	it("a denied source unlink returns moved-source-retained with the destination binding", async () => {
 		const { file, sessionId, initial } = live(path.join(scratch.dir, "a.jsonl"));
@@ -915,6 +969,56 @@ say({ settled: settled.disposition });`);
 			expect(fs.readFileSync(source.key, "utf8")).toBe(source.initial + message(2));
 			expect(fs.readFileSync(destination, "utf8")).toBe("foreign\n");
 		});
+
+		for (const refuseAbandon of [false, true]) {
+			it(
+				refuseAbandon
+					? "a pre-commit refusal whose rebind cancellation is refused says the rebind stays, with the refusal"
+					: "control: a pre-commit refusal cancels the prepared rebind and says nothing of it",
+				async () => {
+					const { rootKey } = await treeRoot(scratch.dir, "root");
+					const source = await liveChild(path.join(scratch.dir, "root", "c1.jsonl"), "p1");
+					const destination = path.join(scratch.dir, "root", "c2.jsonl");
+					// The drain fails after the rebind was prepared; from then on the tree store confirms no commit.
+					let drained = false;
+					__setTreeStoreFaultForTests({ write: () => refuseAbandon && drained });
+					let settled: MoveSettlement;
+					try {
+						settled = await move(
+							source.writer,
+							destination,
+							source.held,
+							undefined,
+							async () => {
+								drained = true;
+								throw Object.assign(new Error("the fixture's drain failed"), { code: "EIO" });
+							},
+							{ rebindAtCommit: source.capability },
+						);
+					} finally {
+						__setTreeStoreFaultForTests(undefined);
+					}
+					const rebindNotes = settled.diagnostics.filter(said => said.includes("producer rebind"));
+					const states = (await producers(rootKey)).map(({ child, state }) => [child, state]);
+					if (!refuseAbandon) {
+						expect({ disposition: settled.disposition, rebindNotes, states }).toEqual({
+							disposition: "refused",
+							rebindNotes: [],
+							states: [["c1.jsonl", "admitted"]],
+						});
+						return;
+					}
+					expect({ disposition: settled.disposition, rebindNotes }).toEqual({
+						disposition: "refused",
+						rebindNotes: [
+							expect.stringMatching(
+								/^the move's prepared producer rebind stays: its cancellation was refused \(unknown: the tree commit \S+ was not confirmed( \(scope: [^()]*\))?\)$/,
+							),
+						],
+					});
+				},
+			);
+		}
 
 		it("destination-active activates the destination and revokes the source in one commit", async () => {
 			const { rootKey } = await treeRoot(scratch.dir, "root");

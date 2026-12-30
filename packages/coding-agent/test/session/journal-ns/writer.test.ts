@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,6 +25,7 @@ import {
 	type PublishReceipt,
 	publishAbsent,
 	recordBackupRecovery,
+	recoverPublishReceipt,
 	registerFirstInstallation,
 	releaseStage,
 	releaseWriter,
@@ -46,7 +47,7 @@ import {
 	readDecision,
 	writeDecision,
 } from "../../../src/session/journal-ns/decision-record";
-import { renameNeedsClosedTarget } from "../../../src/session/journal-ns/domain";
+import * as domainModule from "../../../src/session/journal-ns/domain";
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { NS_DIR, nsPath } from "../../../src/session/journal-ns/names";
@@ -102,6 +103,25 @@ function changedReason(value: unknown): string {
 /** A title slot line (256 bytes) holding `title`. */
 function titleSlot(title: string): string {
 	return serializeTitleSlot({ title, source: "user", updatedAt: new Date(0).toISOString() });
+}
+
+/** How a refused record write fails: its rename, its flush after the rename, or its rename and the read back. */
+type RecordFault = "rename" | "flush" | "unread";
+
+/** Fail the next positioned read (`fs.read`, which every proof streams through) with EIO, until `restore()`. */
+function failNextRead(): { faults(): number; restore(): void } {
+	const realRead = fs.read;
+	let faults = 0;
+	const spy = spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+		const callback = args[args.length - 1] as (error: Error | null, bytesRead: number) => void;
+		if (faults === 0) {
+			faults++;
+			queueMicrotask(() => callback(Object.assign(new Error("the fixture's read failed"), { code: "EIO" }), 0));
+			return;
+		}
+		return Reflect.apply(realRead, fs, args);
+	}) as unknown as typeof fs.read);
+	return { faults: () => faults, restore: () => spy.mockRestore() };
 }
 
 describe("journal-ns writers", () => {
@@ -491,6 +511,746 @@ ns.appendOwned(writer, Buffer.from(${JSON.stringify(message(2))}));`,
 			expect(fs.readFileSync(file, "utf8")).toBe(successor + message(10));
 		});
 
+		/** The error a fault injection raises, as the file system raises one; its message does not name its code. */
+		function fault(code: string, what: string): Error {
+			return Object.assign(new Error(`the fixture's ${what} failed`), { code });
+		}
+
+		/** A refusal's kind and reason, or `receipt`. */
+		function refusalOf(value: unknown): { kind: string; reason?: string } {
+			if (!isRefusal(value)) return { kind: "receipt" };
+			return { kind: value.kind, reason: "reason" in value ? String(value.reason) : undefined };
+		}
+
+		/**
+		 * Run `body` while the first write of `file`'s decision record after `armed()` turns true is refused. `rename`:
+		 * its rename fails with EIO, so it does not take effect. `flush`: the flush of `decisions` after its rename fails
+		 * with ENOSPC, so it is installed with its durability not confirmed. `unread`: its rename fails with EIO and the
+		 * record's next read fails with EIO too, so what it left cannot be read back.
+		 */
+		function failingRecordWrite<T>(
+			file: string,
+			armed: () => boolean,
+			body: () => T,
+			mode: RecordFault = "rename",
+		): { value: T; faults: number } {
+			const target = path.resolve(decisionRecordOf(path.dirname(file), path.basename(file)).file);
+			const realRename = fs.renameSync.bind(fs);
+			const realFlush = domainModule.fsyncDirectory;
+			const realReadFile = fs.readFileSync.bind(fs);
+			let faults = 0;
+			let flushNext = false;
+			let readNext = false;
+			const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+				if (faults === 0 && !flushNext && armed() && path.resolve(to.toString()) === target) {
+					if (mode === "flush") {
+						flushNext = true;
+					} else {
+						faults++;
+						readNext = mode === "unread";
+						throw fault("EIO", "record write");
+					}
+				}
+				return realRename(from, to);
+			});
+			const flush = spyOn(domainModule, "fsyncDirectory").mockImplementation(dir => {
+				if (flushNext && path.resolve(dir) === path.dirname(target)) {
+					flushNext = false;
+					faults++;
+					throw fault("ENOSPC", "flush");
+				}
+				realFlush(dir);
+			});
+			const read = spyOn(fs, "readFileSync").mockImplementation(((
+				where: fs.PathOrFileDescriptor,
+				options?: unknown,
+			) => {
+				if (readNext && path.resolve(where.toString()) === target) {
+					readNext = false;
+					faults++;
+					throw fault("EIO", "record read");
+				}
+				return realReadFile(where, options as BufferEncoding);
+			}) as typeof fs.readFileSync);
+			try {
+				const value = body();
+				return { value, faults };
+			} finally {
+				rename.mockRestore();
+				flush.mockRestore();
+				read.mockRestore();
+			}
+		}
+
+		// What a refused record write left: the control (`rename`, it did not take effect) keeps the reason it had; one
+		// installed before its flush failed is done with its durability not confirmed; one that cannot be read back may
+		// not be done. Each names every error.
+		const RECORD_FAULTS = ["rename", "flush", "unread"] as const;
+		const FLUSHED = String.raw`\(io at .*decisions.*: ENOSPC the fixture's flush failed\): flush .*decisions again`;
+		const UNREAD = String.raw`\(io at .*: EIO the fixture's record write failed\) and its record could not be read back \(needs-recovery at .*: the decision record of slot .* is unreadable \(EIO\)( \(evidence: [^()]*\))?\)`;
+		const expectedFaults = (mode: RecordFault) => (mode === "unread" ? 2 : 1);
+
+		for (const mode of RECORD_FAULTS) {
+			const name = `settle-append-${mode}.jsonl`;
+			it(
+				mode === "rename"
+					? "a refused settle of an append names its error"
+					: mode === "flush"
+						? "an append settle that renamed but did not flush says the append is settled with durability not confirmed"
+						: "an append settle whose record cannot be read back says the append may not be settled, with both errors",
+				async () => {
+					const { file, sessionId } = live(name);
+					const writer = await bound(file, sessionId);
+					let written = false;
+					__setJournalNsHooksForTests({
+						afterWriteBytes: () => {
+							written = true;
+						},
+					});
+					const { value, faults } = failingRecordWrite(
+						file,
+						() => written,
+						() => appendOwned(writer, bytes(message(2))),
+						mode,
+					);
+					const said = {
+						rename: String.raw`the append is not settled \(io at .*: EIO the fixture's record write failed\)`,
+						flush: String.raw`the append is settled \(its record at .*decisions.* reads active\), but the settle's durability is not confirmed ${FLUSHED}`,
+						unread: String.raw`the append may not be settled: its settle failed ${UNREAD}`,
+					}[mode];
+					expect({ faults, ...refusalOf(value) }).toEqual({
+						faults: expectedFaults(mode),
+						kind: "needs-recovery",
+						reason: expect.stringMatching(new RegExp(`^${said}$`)),
+					});
+				},
+			);
+		}
+
+		for (const mode of RECORD_FAULTS) {
+			const name = `cancel-append-${mode}.jsonl`;
+			it(
+				mode === "rename"
+					? "a rolled-back append whose cancellation is refused names both errors"
+					: mode === "flush"
+						? "a rolled-back append whose cancellation renamed but did not flush says it is cancelled with durability not confirmed"
+						: "a rolled-back append whose cancelled record cannot be read back says it may not be cancelled, with every error",
+				async () => {
+					const { file, sessionId } = live(name);
+					const writer = await bound(file, sessionId);
+					let failed = false;
+					__setJournalNsHooksForTests({
+						journalWrite: () => {
+							failed = true;
+							throw fault("ENOSPC", "append");
+						},
+					});
+					const { value, faults } = failingRecordWrite(
+						file,
+						() => failed,
+						() => appendOwned(writer, bytes(message(2))),
+						mode,
+					);
+					const appendFailed = String.raw`the append failed \(io at .*cancel-append-${mode}\.jsonl: ENOSPC the fixture's append failed\)`;
+					const said = {
+						rename: String.raw`the rolled-back append is not cancelled \(io at .*: EIO the fixture's record write failed\) after ${appendFailed}`,
+						flush: String.raw`the rolled-back append is cancelled \(its record at .*decisions.* reads active\), but the cancellation's durability is not confirmed ${FLUSHED}; ${appendFailed}`,
+						unread: String.raw`the rolled-back append may not be cancelled: its cancellation failed ${UNREAD} after ${appendFailed}`,
+					}[mode];
+					expect({ faults, ...refusalOf(value) }).toEqual({
+						faults: expectedFaults(mode),
+						kind: "needs-recovery",
+						reason: expect.stringMatching(new RegExp(`^${said}$`)),
+					});
+				},
+			);
+		}
+
+		for (const mode of RECORD_FAULTS) {
+			const name = `settle-replace-${mode}.jsonl`;
+			it(
+				mode === "rename"
+					? "a refused settle of a replacement names its error"
+					: mode === "flush"
+						? "a replacement settle that renamed but did not flush says the replacement is settled with durability not confirmed"
+						: "a replacement settle whose record cannot be read back says it may not be settled, with both errors",
+				async () => {
+					const { file, sessionId, family } = live(name);
+					const writer = await bound(file, sessionId);
+					const sealed = sealedStage(family, sessionHeader(sessionId) + message(9));
+					cleanups.push(() => releaseStage(sealed));
+					let renamed = false;
+					__setJournalNsHooksForTests({
+						afterRename: () => {
+							renamed = true;
+						},
+					});
+					const { value, faults } = failingRecordWrite(
+						file,
+						() => renamed,
+						() => tryWithGates([family], gates => replaceOwned(gates, writer, sealed, writer.receipt.version)),
+						mode,
+					);
+					const said = {
+						rename: String.raw`the replacement is not settled \(io at .*: EIO the fixture's record write failed\)`,
+						flush: String.raw`the replacement is settled \(its record at .*decisions.* reads active\), but the settle's durability is not confirmed ${FLUSHED}`,
+						unread: String.raw`the replacement may not be settled: its settle failed ${UNREAD}`,
+					}[mode];
+					expect({ faults, ...refusalOf(value) }).toEqual({
+						faults: expectedFaults(mode),
+						kind: "needs-recovery",
+						reason: expect.stringMatching(new RegExp(`^${said}$`)),
+					});
+				},
+			);
+		}
+
+		it("a replacement that settled but cannot be pinned names the pin's error", async () => {
+			const { file, sessionId, family } = live("pin-replace.jsonl");
+			const writer = await bound(file, sessionId);
+			const sealed = sealedStage(family, sessionHeader(sessionId) + message(9));
+			cleanups.push(() => releaseStage(sealed));
+			let settled = false;
+			__setJournalNsHooksForTests({
+				afterDecisionCommit: () => {
+					settled = true;
+				},
+			});
+			const realOpen = fs.openSync.bind(fs);
+			let faults = 0;
+			const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+				if (settled && faults === 0 && path.resolve(target.toString()) === family.path) {
+					faults++;
+					throw fault("EIO", "open");
+				}
+				return Reflect.apply(realOpen, fs, [target, ...rest]);
+			}) as typeof fs.openSync);
+			let value: unknown;
+			try {
+				value = tryWithGates([family], gates => replaceOwned(gates, writer, sealed, writer.receipt.version));
+			} finally {
+				open.mockRestore();
+			}
+			expect({ faults, ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the replacement settled but the binding could not pin it \(io at .*pin-replace\.jsonl: EIO the fixture's open failed\)$/,
+				),
+			});
+		});
+
+		/** An append whose write puts down 5 bytes (`junk` instead of its own, when given) and then fails with EIO. */
+		function failingAppend(junk?: string) {
+			__setJournalNsHooksForTests({
+				journalWrite: (fd, buffer, offset, _length, position) => {
+					if (junk === undefined) fs.writeSync(fd, buffer, offset, 5, position);
+					else fs.writeSync(fd, Buffer.from(junk), 0, junk.length, position);
+					throw fault("EIO", "append");
+				},
+			});
+		}
+
+		it("a failed append whose bytes beyond the predecessor are not its own names the append's error", async () => {
+			const { file, sessionId, initial } = live("not-own.jsonl");
+			const writer = await bound(file, sessionId);
+			failingAppend("XXXXX");
+			const value = appendOwned(writer, bytes(message(2)));
+			__setJournalNsHooksForTests(undefined);
+			expect(refusalOf(value)).toEqual({
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the append failed \(io at .*not-own\.jsonl: EIO the fixture's append failed\), and bytes beyond the failed append are not its own$/,
+				),
+			});
+			// Another writer's bytes are never truncated.
+			expect(fs.readFileSync(file, "utf8")).toBe(`${initial}XXXXX`);
+		});
+
+		it("a failed append whose rollback cannot truncate names both errors, the append's first", async () => {
+			const { file, sessionId } = live("truncate.jsonl");
+			const writer = await bound(file, sessionId);
+			failingAppend();
+			const truncate = spyOn(fs, "ftruncateSync").mockImplementation(() => {
+				throw fault("ENOSPC", "truncate");
+			});
+			let value: unknown;
+			try {
+				value = appendOwned(writer, bytes(message(2)));
+			} finally {
+				truncate.mockRestore();
+				__setJournalNsHooksForTests(undefined);
+			}
+			expect(refusalOf(value)).toEqual({
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the append failed \(io at .*truncate\.jsonl: EIO the fixture's append failed\) and was not rolled back \(io at .*truncate\.jsonl: ENOSPC the fixture's truncate failed\)$/,
+				),
+			});
+		});
+
+		/** Fail the first `fstat` after `armed()` turns true with EIO while `body` runs. */
+		function failingStat<T>(armed: () => boolean, body: () => T): { value: T; faults: number } {
+			const realFstat = fs.fstatSync.bind(fs);
+			let faults = 0;
+			const fstat = spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatSyncOptions) => {
+				if (faults === 0 && armed()) {
+					faults++;
+					throw fault("EIO", "stat");
+				}
+				return realFstat(fd, options);
+			}) as typeof fs.fstatSync);
+			try {
+				return { value: body(), faults };
+			} finally {
+				fstat.mockRestore();
+			}
+		}
+
+		it("a failed append whose rollback cannot be verified names the append's error and the read's", async () => {
+			const { file, sessionId } = live("unverified.jsonl");
+			const writer = await bound(file, sessionId);
+			failingAppend();
+			const realTruncate = fs.ftruncateSync.bind(fs);
+			let truncated = false;
+			const truncate = spyOn(fs, "ftruncateSync").mockImplementation((fd, length) => {
+				realTruncate(fd, length);
+				truncated = true;
+			});
+			let outcome: { value: unknown; faults: number };
+			try {
+				outcome = failingStat(
+					() => truncated,
+					() => appendOwned(writer, bytes(message(2))),
+				);
+			} finally {
+				truncate.mockRestore();
+				__setJournalNsHooksForTests(undefined);
+			}
+			expect({ faults: outcome.faults, ...refusalOf(outcome.value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the append failed \(io at .*unverified\.jsonl: EIO the fixture's append failed\), and its rollback could not be verified \(io at .*unverified\.jsonl: EIO the fixture's stat failed\)$/,
+				),
+			});
+		});
+
+		it("appended bytes whose verification read fails stay pending and name the read's error", async () => {
+			const { file, sessionId } = live("verify-read.jsonl");
+			const writer = await bound(file, sessionId);
+			let written = false;
+			__setJournalNsHooksForTests({
+				afterWriteBytes: () => {
+					written = true;
+				},
+			});
+			const { value, faults } = failingStat(
+				() => written,
+				() => appendOwned(writer, bytes(message(2))),
+			);
+			__setJournalNsHooksForTests(undefined);
+			expect({ faults, ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the appended bytes could not be verified \(io at .*verify-read\.jsonl: EIO the fixture's stat failed\); the append stays pending$/,
+				),
+			});
+		});
+
+		for (const restoreFails of [false, true]) {
+			it(
+				restoreFails
+					? "a title edit whose write and rollback both fail names both errors, the write's first"
+					: "control: a title edit whose write fails and rolls back returns the write's io refusal",
+				async () => {
+					const name = restoreFails ? "title-unrestored.jsonl" : "title-restored.jsonl";
+					const { file, sessionId } = live(name, id => titleSlot("old") + sessionHeader(id) + message(1));
+					const writer = await bound(file, sessionId);
+					let calls = 0;
+					__setJournalNsHooksForTests({
+						journalWrite: (fd, buffer, offset, length, position) => {
+							calls++;
+							if (calls === 1) throw fault("EIO", "title write");
+							if (calls === 2 && restoreFails) throw fault("ENOSPC", "restore");
+							return fs.writeSync(fd, buffer, offset, length, position);
+						},
+					});
+					const value = updateTitleOwned(writer, { offset: 0, bytes: bytes(titleSlot("new")) });
+					__setJournalNsHooksForTests(undefined);
+					if (!restoreFails) {
+						expect({ calls, value }).toMatchObject({
+							calls: 2,
+							value: { kind: "io", code: "EIO", message: "the fixture's title write failed" },
+						});
+						return;
+					}
+					expect({ calls, ...refusalOf(value) }).toEqual({
+						calls: 2,
+						kind: "needs-recovery",
+						reason: expect.stringMatching(
+							/^the title edit failed \(io at .*title-unrestored\.jsonl: EIO the fixture's title write failed\) and was not rolled back \(io at .*title-unrestored\.jsonl: ENOSPC the fixture's restore failed\)$/,
+						),
+					});
+				},
+			);
+		}
+
+		/** A live journal that starts with a title slot. */
+		function titled(id: string): string {
+			return titleSlot("old") + sessionHeader(id) + message(1);
+		}
+
+		it("a title edit whose rollback cannot be verified names the write's error and the read's", async () => {
+			const { file, sessionId } = live("title-unverified.jsonl", titled);
+			const writer = await bound(file, sessionId);
+			let calls = 0;
+			__setJournalNsHooksForTests({
+				journalWrite: (fd, buffer, offset, length, position) => {
+					calls++;
+					if (calls === 1) throw fault("EIO", "title write");
+					return fs.writeSync(fd, buffer, offset, length, position);
+				},
+			});
+			const { value, faults } = failingStat(
+				() => calls === 2,
+				() => updateTitleOwned(writer, { offset: 0, bytes: bytes(titleSlot("new")) }),
+			);
+			__setJournalNsHooksForTests(undefined);
+			expect({ calls, faults, ...refusalOf(value) }).toEqual({
+				calls: 2,
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the title edit failed \(io at .*title-unverified\.jsonl: EIO the fixture's title write failed\), and its rollback could not be verified \(io at .*title-unverified\.jsonl: EIO the fixture's stat failed\)$/,
+				),
+			});
+		});
+
+		it("title bytes whose verification read fails stay pending and name the read's error", async () => {
+			const { file, sessionId } = live("title-verify.jsonl", titled);
+			const writer = await bound(file, sessionId);
+			let written = false;
+			__setJournalNsHooksForTests({
+				afterWriteBytes: () => {
+					written = true;
+				},
+			});
+			const { value, faults } = failingStat(
+				() => written,
+				() => updateTitleOwned(writer, { offset: 0, bytes: bytes(titleSlot("new")) }),
+			);
+			__setJournalNsHooksForTests(undefined);
+			expect({ faults, ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the title bytes could not be verified \(io at .*title-verify\.jsonl: EIO the fixture's stat failed\); the edit stays pending$/,
+				),
+			});
+		});
+
+		for (const unlisted of [false, true]) {
+			it(
+				unlisted
+					? "a first publication whose vacant stem cannot be listed names the listing's error"
+					: "control: a first publication beside an empty artifact directory publishes",
+				async () => {
+					const sessionId = randomUUID();
+					const name = unlisted ? "stem-unlisted" : "stem-listed";
+					const family = mutableFamily(path.join(scratch.dir, `${name}.jsonl`));
+					const artifact = path.join(scratch.dir, name);
+					fs.mkdirSync(artifact);
+					const reservation = reserved(sessionId);
+					cleanups.push(() => reservation.release());
+					const sealed = sealedStage(family, sessionHeader(sessionId));
+					cleanups.push(() => releaseStage(sealed));
+					const realReaddir = fs.readdirSync.bind(fs);
+					let faults = 0;
+					const readdir = spyOn(fs, "readdirSync").mockImplementation(((
+						target: fs.PathLike,
+						options?: unknown,
+					) => {
+						if (unlisted && faults === 0 && path.resolve(target.toString()) === path.resolve(artifact)) {
+							faults++;
+							throw Object.assign(new Error("the fixture's listing failed"), { code: "EACCES" });
+						}
+						return realReaddir(target, options as { withFileTypes: true });
+					}) as typeof fs.readdirSync);
+					let value: unknown;
+					try {
+						value = tryWithGates([family], gates =>
+							publishAbsent(gates, family, sealed, {
+								kind: "journal",
+								sessionId,
+								reservation,
+								reason: "create",
+							}),
+						);
+					} finally {
+						readdir.mockRestore();
+					}
+					if (!unlisted) {
+						expect(isRefusal(value) ? value : "published").toBe("published");
+						return;
+					}
+					expect({ faults, ...refusalOf(value), exists: fs.existsSync(family.path) }).toEqual({
+						faults: 1,
+						kind: "needs-recovery",
+						reason: expect.stringMatching(
+							/^the artifact directory of a vacant stem cannot be listed \(io at .*stem-unlisted: EACCES the fixture's listing failed\)$/,
+						),
+						exists: false,
+					});
+				},
+			);
+		}
+
+		// The host rule of a name a process holds open (Windows), taken here: the binding closes its descriptor for the
+		// rename and pins the predecessor again when the rename fails.
+		for (const repinFails of [false, true]) {
+			it(
+				repinFails
+					? "a replacement whose rename fails and whose predecessor cannot be pinned again names both errors"
+					: "control: a replacement whose rename fails and whose predecessor is pinned again returns the rename's io refusal",
+				async () => {
+					const name = repinFails ? "replace-unpinned.jsonl" : "replace-repinned.jsonl";
+					const { file, sessionId, family, initial } = live(name);
+					const writer = await bound(file, sessionId);
+					const sealed = sealedStage(family, sessionHeader(sessionId) + message(9));
+					cleanups.push(() => releaseStage(sealed));
+					const closed = spyOn(domainModule, "renameNeedsClosedTarget").mockReturnValue(true);
+					const realRename = fs.renameSync.bind(fs);
+					let renameFaults = 0;
+					const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+						if (renameFaults === 0 && path.resolve(to.toString()) === family.path) {
+							renameFaults++;
+							throw fault("EPERM", "rename");
+						}
+						return realRename(from, to);
+					});
+					const realOpen = fs.openSync.bind(fs);
+					let openFaults = 0;
+					const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+						if (
+							repinFails &&
+							renameFaults === 1 &&
+							openFaults === 0 &&
+							path.resolve(target.toString()) === family.path
+						) {
+							openFaults++;
+							throw fault("EIO", "open");
+						}
+						return Reflect.apply(realOpen, fs, [target, ...rest]);
+					}) as typeof fs.openSync);
+					let value: unknown;
+					try {
+						value = tryWithGates([family], gates => replaceOwned(gates, writer, sealed, writer.receipt.version));
+					} finally {
+						closed.mockRestore();
+						rename.mockRestore();
+						open.mockRestore();
+					}
+					expect(fs.readFileSync(file, "utf8")).toBe(initial);
+					if (!repinFails) {
+						expect({ renameFaults, value }).toMatchObject({
+							renameFaults: 1,
+							value: { kind: "io", code: "EPERM", message: "the fixture's rename failed" },
+						});
+						ok(appendOwned(writer, bytes(message(2))));
+						return;
+					}
+					expect({ renameFaults, openFaults, ...refusalOf(value) }).toEqual({
+						renameFaults: 1,
+						openFaults: 1,
+						kind: "needs-recovery",
+						reason: expect.stringMatching(
+							/^the replacement did not run \(io at .*replace-unpinned\.jsonl: EPERM the fixture's rename failed\) and the binding could not hold its predecessor again \(io at .*replace-unpinned\.jsonl: EIO the fixture's open failed\)$/,
+						),
+					});
+				},
+			);
+		}
+
+		for (const failRead of [false, true]) {
+			it(
+				failRead
+					? "a read-only snapshot whose read fails is incomplete naming the read's error"
+					: "control: with no fault the read-only snapshot is stable",
+				async () => {
+					const { file } = live(failRead ? "snap-unread.jsonl" : "snap-read.jsonl");
+					const read = failRead ? failNextRead() : undefined;
+					let value: Awaited<ReturnType<typeof snapshotReadOnly>>;
+					try {
+						value = await snapshotReadOnly(file);
+					} finally {
+						read?.restore();
+					}
+					if (!isRefusal(value) && value.kind === "stable") value.snapshot.release();
+					if (!read) {
+						expect(value.kind).toBe("stable");
+						return;
+					}
+					expect({ faults: read.faults(), value }).toEqual({
+						faults: 1,
+						value: {
+							kind: "incomplete",
+							reason: expect.stringMatching(
+								/^the file could not be read as the recorded version \(io at .*snap-unread\.jsonl: EIO the fixture's read failed\)$/,
+							),
+						},
+					});
+				},
+			);
+		}
+
+		// The check after the stream reads the record twice: the gate's read of the slot's marks, then the body's own.
+		for (const [read, what] of [
+			[1, "the gate's mark read"],
+			[2, "the check's own read"],
+		] as const) {
+			it(`a read-only snapshot whose record cannot be read again at ${what} returns that refusal, not a moved version`, async () => {
+				const name = `snap-reread-${read}.jsonl`;
+				const { file } = live(name);
+				const decision = path.resolve(decisionRecordOf(scratch.dir, name).file);
+				const realReadFile = fs.readFileSync.bind(fs);
+				let armed = false;
+				let reads = 0;
+				let faults = 0;
+				__setJournalNsHooksForTests({
+					afterSnapshotRead: () => {
+						armed = true;
+					},
+				});
+				const spy = spyOn(fs, "readFileSync").mockImplementation(((
+					target: fs.PathOrFileDescriptor,
+					options?: unknown,
+				) => {
+					if (armed && path.resolve(target.toString()) === decision && ++reads === read) {
+						faults++;
+						throw fault("EIO", "record read");
+					}
+					return realReadFile(target, options as BufferEncoding);
+				}) as typeof fs.readFileSync);
+				let value: Awaited<ReturnType<typeof snapshotReadOnly>>;
+				try {
+					value = await snapshotReadOnly(file);
+				} finally {
+					spy.mockRestore();
+					__setJournalNsHooksForTests(undefined);
+				}
+				expect({ faults, value }).toMatchObject({
+					faults: 1,
+					value: {
+						kind: "needs-recovery",
+						reason: `the decision record of slot ${name} is unreadable (EIO)`,
+					},
+				});
+			});
+		}
+
+		it("a binding preparation whose proof read fails names the read's error", async () => {
+			const { file, sessionId } = live("prepare-read.jsonl");
+			const read = failNextRead();
+			let value: Awaited<ReturnType<typeof prepareWriterBinding>>;
+			try {
+				value = await prepareWriterBinding({ path: file, sessionId, mode: "owner" });
+			} finally {
+				read.restore();
+			}
+			if (!isRefusal(value)) value.release();
+			expect({ faults: read.faults(), ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the journal's bytes could not be read as its confirmed version \(io at .*prepare-read\.jsonl: EIO the fixture's read failed\)$/,
+				),
+			});
+		});
+
+		it("a pending append whose file cannot be read for its proof names the read's error", async () => {
+			const { file, sessionId, family } = live("pending-read.jsonl");
+			const writer = await bound(file, sessionId);
+			// Every byte lands but the write reports one short: the append stays pending at its successor's length.
+			__setJournalNsHooksForTests({
+				journalWrite: (fd, buffer, offset, length, position) => {
+					fs.writeSync(fd, buffer, offset, length, position);
+					return length - 1;
+				},
+			});
+			expect(appendOwned(writer, bytes(message(2)))).toMatchObject({ kind: "needs-recovery" });
+			__setJournalNsHooksForTests(undefined);
+			const read = failNextRead();
+			let value: Awaited<ReturnType<typeof resolveBinding>>;
+			try {
+				value = await resolveBinding(family);
+			} finally {
+				read.restore();
+			}
+			expect({ faults: read.faults(), ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the pending write's file could not be proved \(io at .*pending-read\.jsonl: EIO the fixture's read failed\)$/,
+				),
+			});
+		});
+
+		it("an interrupted publication whose file cannot be read for its proof names the read's error", async () => {
+			const sessionId = randomUUID();
+			const family = mutableFamily(path.join(scratch.dir, "create-read.jsonl"));
+			const reservation = reserved(sessionId);
+			cleanups.push(() => reservation.release());
+			const sealed = sealedStage(family, sessionHeader(sessionId));
+			cleanups.push(() => releaseStage(sealed));
+			// The process stops after the kernel publication, before the record settles.
+			__setJournalNsHooksForTests({
+				afterRename: () => {
+					throw new Error("the fixture stops after the publication");
+				},
+			});
+			expect(() =>
+				tryWithGates([family], gates =>
+					publishAbsent(gates, family, sealed, { kind: "journal", sessionId, reservation, reason: "create" }),
+				),
+			).toThrow("the fixture stops after the publication");
+			__setJournalNsHooksForTests(undefined);
+			expect(recordOf(family.path).disposition).toBe("create-pending");
+			const read = failNextRead();
+			let value: Awaited<ReturnType<typeof resolveBinding>>;
+			try {
+				value = await resolveBinding(family);
+			} finally {
+				read.restore();
+			}
+			expect({ faults: read.faults(), ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "needs-recovery",
+				reason: expect.stringMatching(
+					/^the file at the name has the successor's identity, but its bytes could not be read \(io at .*create-read\.jsonl: EIO the fixture's read failed\)$/,
+				),
+			});
+		});
+
+		it("a replay whose installed bytes cannot be read names the read's error", async () => {
+			const { sessionId, family } = live("replay-read.jsonl");
+			const read = failNextRead();
+			let value: Awaited<ReturnType<typeof recoverPublishReceipt>>;
+			try {
+				value = await recoverPublishReceipt(family, { kind: "journal", sessionId });
+			} finally {
+				read.restore();
+			}
+			expect({ faults: read.faults(), ...refusalOf(value) }).toEqual({
+				faults: 1,
+				kind: "changed",
+				reason: expect.stringMatching(
+					/^the installed bytes could not be read as the recorded proof \(io at .*replay-read\.jsonl: EIO the fixture's read failed\)$/,
+				),
+			});
+		});
+
 		it("a stop before replacement, after replacement before settlement, and after the decision commit before acknowledgement each resume at the current binding", async () => {
 			const cases = [
 				{ hook: "afterWritePending", settled: false },
@@ -543,7 +1303,7 @@ ns.tryWithGates([fam], gates => ns.replaceOwned(gates, writer, sealed, writer.re
 			cleanups.push(() => releaseStage(sealed));
 			const replace = () =>
 				tryWithGates([family], gates => replaceOwned(gates, second, sealed, second.receipt.version));
-			if (renameNeedsClosedTarget()) {
+			if (domainModule.renameNeedsClosedTarget()) {
 				// The host claims the name while any process holds a descriptor on it: the replacement is refused until
 				// this raw descriptor is closed, so no descriptor opened before a replacement reaches past it here.
 				expect(replace()).toMatchObject({ kind: "io", path: file, code: "EPERM" });
@@ -683,7 +1443,7 @@ try {
 }`) as [{ replaced: boolean; code?: string }];
 			// A host that keeps a name claimed by every open descriptor refuses the replacement while this process
 			// holds the journal bound, so there the file still holds the bound version and the append runs.
-			expect(outcome.replaced).toBe(!renameNeedsClosedTarget());
+			expect(outcome.replaced).toBe(!domainModule.renameNeedsClosedTarget());
 			if (!outcome.replaced) {
 				expect(outcome.code).toBe("EPERM");
 				expect([fs.readFileSync(file, "utf8"), recordText(file)]).toEqual(before);
@@ -931,6 +1691,75 @@ ns.updateTitleOwned(writer, { offset: 0, bytes: Buffer.from(${JSON.stringify(tit
 			]);
 			expect(listed[0]!.proof).toEqual(proofOf(text));
 			expect(fs.existsSync(primary)).toBe(false);
+		});
+
+		for (const fail of ["none", "open", "read"] as const) {
+			it(
+				fail === "none"
+					? "control: with no fault every candidate is listed and none is refused"
+					: fail === "open"
+						? "a candidate that cannot be opened is listed as refused with its error"
+						: "a candidate that cannot be read in full is listed as refused with its error",
+				async () => {
+					const { primary, backup } = await renamedToBackup(`refused-${fail}.jsonl`);
+					const second = `${primary}.2.bak`;
+					fs.copyFileSync(backup, second);
+					const realOpen = fs.openSync.bind(fs);
+					let openFaults = 0;
+					const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+						if (fail === "open" && openFaults === 0 && path.resolve(target.toString()) === second) {
+							openFaults++;
+							throw Object.assign(new Error("the fixture's open was denied"), { code: "EACCES" });
+						}
+						return Reflect.apply(realOpen, fs, [target, ...rest]);
+					}) as typeof fs.openSync);
+					const read = fail === "read" ? failNextRead() : undefined;
+					let listed: Awaited<ReturnType<typeof admitBackupRecovery>>;
+					try {
+						listed = await admitBackupRecovery(primary);
+					} finally {
+						open.mockRestore();
+						read?.restore();
+					}
+					const { candidates: found, refused } = ok(listed);
+					const paths = found.map(candidate => candidate.path);
+					if (fail === "none") {
+						expect(paths).toEqual([backup, second]);
+						return;
+					}
+					expect({ faults: openFaults + (read?.faults() ?? 0), paths, refused }).toEqual({
+						faults: 1,
+						paths: fail === "open" ? [backup] : [second],
+						refused: [
+							fail === "open"
+								? { kind: "io", path: second, code: "EACCES", message: "the fixture's open was denied" }
+								: { kind: "io", path: backup, code: "EIO", message: "the fixture's read failed" },
+						],
+					});
+				},
+			);
+		}
+
+		it("recordBackupRecovery of a backup that cannot be read in full names the read's error", async () => {
+			const { primary, backup } = await renamedToBackup("record-read.jsonl");
+			const read = failNextRead();
+			let value: Awaited<ReturnType<typeof recordBackupRecovery>>;
+			try {
+				value = await recordBackupRecovery(migration(), primary, backup);
+			} finally {
+				read.restore();
+			}
+			expect({ faults: read.faults(), value }).toEqual({
+				faults: 1,
+				value: {
+					kind: "changed",
+					path: backup,
+					reason: expect.stringMatching(
+						/^the backup could not be read in full \(io at .*record-read\.jsonl\.1\.bak: EIO the fixture's read failed\)$/,
+					),
+				},
+			});
+			expect(recordOf(primary).recovery).toBeUndefined();
 		});
 
 		it("a primary renamed to a .bak name is unproven and backup-recovery refuses it", async () => {

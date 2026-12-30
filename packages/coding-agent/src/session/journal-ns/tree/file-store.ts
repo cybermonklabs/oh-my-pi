@@ -30,7 +30,15 @@ import {
 	sameIdentity,
 	sealedMode,
 } from "../domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
+import {
+	describeRefusal,
+	errorCode,
+	ioRefusal,
+	isRefusal,
+	JournalNsUsageError,
+	type NsRefusal,
+	type Unknown,
+} from "../errors";
 import {
 	ambientGateToken,
 	type DirectoryRef,
@@ -557,14 +565,23 @@ function locateTree(rootKey: string): { dir: string; name: string; ref: Director
 	return isRefusal(ref) ? ref : { dir, name: path.basename(rootKey), ref };
 }
 
-/** A child slot's directory, when it is a ready domain that can hold the slot's record; else nothing to fence. */
-function locateChild(childKey: string, next: CapabilityState): LocatedChild | undefined {
+/**
+ * A child slot's directory, when it is a ready domain that can hold the slot's record; nothing to fence when the
+ * directory is missing or is not a ready domain. A directory that cannot be read is its refusal, never "nothing".
+ */
+function locateChild(childKey: string, next: CapabilityState): LocatedChild | undefined | NsRefusal {
 	const dir = path.dirname(childKey);
 	const status = inspectDirectory(dir);
-	if (isRefusal(status) || status.state !== "ready") return undefined;
+	if (isRefusal(status)) return missingDirectory(status) ? undefined : status;
+	if (status.state !== "ready") return undefined;
 	const ref = scopeRef(dir);
-	if (isRefusal(ref)) return undefined;
+	if (isRefusal(ref)) return ref;
 	return { childKey, dir, name: path.basename(childKey), ref, next };
+}
+
+/** An `io` refusal that says the directory is not there (ENOENT, ENOTDIR): the answer, not a failure. */
+function missingDirectory(refusal: NsRefusal): boolean {
+	return refusal.kind === "io" && (refusal.code === "ENOENT" || refusal.code === "ENOTDIR");
 }
 
 /**
@@ -703,13 +720,13 @@ function commitIntent(
 	for (const child of children) {
 		const domain = domainOf(gates, identityOfDir(prepared, child.dir));
 		const slot = slotOf(domain, child.name);
-		if (isRefusal(slot) || !slot) return rollbackOrRefuse(gates, prepared, child.childKey);
+		if (isRefusal(slot)) return rollbackOrRefuse(gates, prepared, child.childKey, slot);
+		if (!slot) return rollbackOrRefuse(gates, prepared, child.childKey);
 		const record = readDecision(domain, slot);
-		if (isRefusal(record) || record.revision !== child.expected) {
-			return rollbackOrRefuse(gates, prepared, child.childKey);
-		}
+		if (isRefusal(record)) return rollbackOrRefuse(gates, prepared, child.childKey, record);
+		if (record.revision !== child.expected) return rollbackOrRefuse(gates, prepared, child.childKey);
 		const written = writeDecision(domain, slot, record, { ...bodyOf(record), pendingTreeIntent: mark }, operationId);
-		if (isRefusal(written)) return rollbackOrRefuse(gates, prepared, child.childKey);
+		if (isRefusal(written)) return rollbackOrRefuse(gates, prepared, child.childKey, written);
 	}
 	if (children.length > 0) step("intent-marks", innermost);
 	const committed: IntentCopy = { ...prepared, state: "committed" };
@@ -721,9 +738,28 @@ function commitIntent(
 	return "committed";
 }
 
-function rollbackOrRefuse(gates: GateToken, copy: IntentCopy, childKey: string): NsRefusal {
-	const refusal = rollbackIntent(gates, copy);
-	return refusal ?? changed(childKey, "a child record moved before its mark");
+/**
+ * Roll back a prepared intent whose child mark could not be written: the child's record moved, or `cause` refused
+ * (named with its error). A rollback that fails too is `needs-recovery` naming both errors, the mark's first: the
+ * intent is left prepared, and its next resolution rolls it back.
+ */
+function rollbackOrRefuse(gates: GateToken, copy: IntentCopy, childKey: string, cause?: NsRefusal): NsRefusal {
+	const why = cause
+		? `a child record could not be marked (${describeRefusal(cause)})`
+		: "a child record moved before its mark";
+	let rollback: NsRefusal | undefined;
+	try {
+		rollback = rollbackIntent(gates, copy);
+	} catch (error) {
+		rollback = ioRefusal(copy.innermost, error);
+	}
+	if (!rollback) return changed(childKey, why);
+	return needsRecovery(
+		childKey,
+		`${why}, and the rollback of its prepared intent failed (${describeRefusal(rollback)}): the intent ` +
+			`${copy.innermost} is left prepared, and its next resolution rolls it back`,
+		[copy.innermost],
+	);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -781,7 +817,9 @@ function routeChain(dir: string, identity: FileIdentity): RouteScope[] | NsRefus
 			);
 		}
 		const domain = readDomainUnderGate(parent, parentIdentity);
-		if (isRefusal(domain)) return unknown(`the domain of ${parent} cannot be read (${domain.kind})`, dir);
+		if (isRefusal(domain)) {
+			return unknown(`the domain of ${parent} cannot be read (${describeRefusal(domain)})`, dir);
+		}
 		const name = owningSlotName(domain, path.basename(current));
 		if (!name) return chain;
 		chain.push({ rootKey: path.join(parent, name), dir: parent, identity: parentIdentity, name });
@@ -802,9 +840,11 @@ function familyKey(family: FamilyRef): string | NsRefusal {
 /** The tree ID a scope's record names, read without a gate (a candidate list, never authority). */
 function treeIdOf(scope: RouteScope): string | undefined | Unknown {
 	const domain = readDomainUnderGate(scope.dir, scope.identity);
-	if (isRefusal(domain)) return unknown(`the domain of ${scope.dir} cannot be read`, scope.rootKey);
+	if (isRefusal(domain)) {
+		return unknown(`the domain of ${scope.dir} cannot be read (${describeRefusal(domain)})`, scope.rootKey);
+	}
 	const slot = slotOf(domain, scope.name);
-	if (isRefusal(slot)) return unknown(slot.kind, scope.rootKey);
+	if (isRefusal(slot)) return unknown(describeRefusal(slot), scope.rootKey);
 	if (!slot) return undefined;
 	const record = readRecordAt(domain, slot, scope.rootKey);
 	return isUnknown(record) ? record : record?.treeId;
@@ -1048,6 +1088,7 @@ async function commit(change: TreeChange): Promise<"committed" | NsRefusal | Unk
 	const children: LocatedChild[] = [];
 	for (const capability of change.capabilities ?? []) {
 		const located = locateChild(capability.childKey, capability.next);
+		if (isRefusal(located)) return located;
 		if (located) children.push(located);
 	}
 	const unpublished: LocatedUnpublished[] = [];
@@ -1112,7 +1153,8 @@ async function readCapability(childKey: string): Promise<CapabilityState | undef
 	const family = resolveFamily(childKey, "read");
 	if (isRefusal(family)) return family;
 	const status = inspectDirectory(family.dir);
-	if (isRefusal(status) || status.state !== "ready") return undefined;
+	if (isRefusal(status)) return missingDirectory(status) ? undefined : status;
+	if (status.state !== "ready") return undefined;
 	return withGatesRetrying([family], gates => {
 		const found = decisionUnderGate(gates, family);
 		if (isRefusal(found)) return found;
@@ -1345,11 +1387,11 @@ async function listMembers(request: {
 			continue;
 		}
 		const refusal = walkMembers(dir, members, unreadable);
-		if (refusal) return unknown(`the scope ${dir} could not be listed (${refusal.kind})`, dir);
+		if (refusal) return unknown(`the scope ${dir} could not be listed (${describeRefusal(refusal)})`, dir);
 	}
 	for (const key of request.exactKeys) {
 		const name = nameState(key);
-		if (isRefusal(name)) return unknown(`${key} could not be read`, key);
+		if (isRefusal(name)) return unknown(`${key} could not be read (${describeRefusal(name)})`, key);
 		if (!name.present || members.some(member => member.key === key)) continue;
 		const kind = classifyNameUnder(path.basename(key), "exact", []).kind;
 		const sessionId = sessionIdOf(key);

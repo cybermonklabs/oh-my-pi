@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -30,6 +30,25 @@ import {
 	type TmpDomain,
 	tmpDomain,
 } from "../../helpers/journal-ns";
+
+/**
+ * Spy on `fs.readdirSync`: while `armed()` is true, the first typed listing of `dir` throws EIO ("the fixture's listing
+ * failed"); every other call runs.
+ */
+function failListing(dir: string, armed: () => boolean): { readonly faults: () => number; restore(): void } {
+	const real = Reflect.get(fs, "readdirSync") as (...args: unknown[]) => unknown;
+	let faults = 0;
+	const spy = spyOn(fs, "readdirSync").mockImplementation(((target: fs.PathLike, options?: unknown) => {
+		const typed =
+			typeof options === "object" && options !== null && "withFileTypes" in options && options.withFileTypes;
+		if (faults === 0 && typed && armed() && path.resolve(target.toString()) === path.resolve(dir)) {
+			faults++;
+			throw Object.assign(new Error("the fixture's listing failed"), { code: "EIO" });
+		}
+		return Reflect.apply(real, fs, [target, options]);
+	}) as never);
+	return { faults: () => faults, restore: () => spy.mockRestore() };
+}
 
 function family(target: string): FamilyRef {
 	const resolved = resolveFamily(target, "mutate");
@@ -451,6 +470,61 @@ say(ns.isRefusal(ref) ? ref : ns.tryWithGates([ref], () => "ran"));`);
 		// The gate was released: the same directory's own gate is free for another target.
 		fs.unlinkSync(path.join(sub, "late.jsonl"));
 		expect(tryWithGates([ref], () => "ran")).toBe("ran");
+	});
+
+	it("a gate-only directory that cannot be listed at resolution names the error", () => {
+		const sub = path.join(scratch.dir, "a");
+		fs.mkdirSync(sub);
+		const seam = failListing(sub, () => true);
+		let resolved: unknown;
+		try {
+			resolved = resolveDirectory(sub, "mutate");
+		} finally {
+			seam.restore();
+		}
+		expect({ faults: seam.faults(), resolved }).toEqual({
+			faults: 1,
+			resolved: {
+				kind: "lock-domain-unavailable",
+				dir: sub,
+				reason: `the directory cannot be listed (io at ${sub}: EIO the fixture's listing failed)`,
+				rerun: `omp session init-file-storage --apply --session-dir ${sub}`,
+			},
+		});
+	});
+
+	it("a gate-only directory that cannot be listed at its recheck names the error and the commit never runs", () => {
+		const sub = path.join(scratch.dir, "a");
+		fs.mkdirSync(sub);
+		const ref = directoryRef(sub);
+		expect(ref.gateOnly).toBe(true);
+		let armed = false;
+		__setJournalNsHooksForTests({
+			gatedStep: step => {
+				if (step === "gate-only-recheck") armed = true;
+			},
+		});
+		const seam = failListing(sub, () => armed);
+		let ran = false;
+		let result: unknown;
+		try {
+			result = tryWithGates([ref], () => {
+				ran = true;
+			});
+		} finally {
+			seam.restore();
+			__setJournalNsHooksForTests(undefined);
+		}
+		expect({ faults: seam.faults(), ran, result }).toEqual({
+			faults: 1,
+			ran: false,
+			result: {
+				kind: "lock-domain-unavailable",
+				dir: sub,
+				reason: `the gate-only directory cannot be listed (io at ${sub}: EIO the fixture's listing failed)`,
+				rerun: `omp session init-file-storage --apply --session-dir ${sub}`,
+			},
+		});
 	});
 
 	it("the gate-only recheck runs after the ready views, against the gated ancestor view", () => {

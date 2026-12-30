@@ -30,7 +30,7 @@ import {
 	sameIdentity,
 	unavailable,
 } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { pauseSync, resolveFamily } from "./gates";
 import { headerSessionId } from "./header";
 import { journalNsHooks } from "./hooks";
@@ -410,7 +410,10 @@ export async function initializeExistingDirectory(
 				if (entry === "leaf-link") return [];
 				if (entry !== "not-a-link") return [entry];
 				const key = slotKeyFor(name, namePolicy, file);
-				if (!isRefusal(key) && domain.slots.has(key)) return [];
+				if (isRefusal(key)) {
+					return [{ path: file, reason: `a journal whose name selects no slot (${describeRefusal(key)})` }];
+				}
+				if (domain.slots.has(key)) return [];
 				return [{ path: file, reason: "a journal outside the completed inventory" }];
 			});
 		});
@@ -442,11 +445,12 @@ export async function initializeExistingDirectory(
 		}
 		const sessionId = legacySessionId(file);
 		if (isRefusal(sessionId)) {
-			blocked.push({ path: file, reason: "reason" in sessionId ? sessionId.reason : sessionId.kind });
+			blocked.push({ path: file, reason: "reason" in sessionId ? sessionId.reason : describeRefusal(sessionId) });
 			continue;
 		}
 		const receipt = await registerFirstInstallation(migration, file, sessionId);
-		if (isRefusal(receipt)) blocked.push({ path: file, reason: "reason" in receipt ? receipt.reason : receipt.kind });
+		if (isRefusal(receipt))
+			blocked.push({ path: file, reason: "reason" in receipt ? receipt.reason : describeRefusal(receipt) });
 		else registered.push(file);
 	}
 	if (blocked.length > 0) return { dir: abs, state: "initializing", registered, blocked };

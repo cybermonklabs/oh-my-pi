@@ -7,7 +7,7 @@
 import { IndexedSessionStorage } from "../../indexed-session-storage";
 import { FileSessionStorage, MemorySessionStorage, type SessionStorage } from "../../session-storage";
 import type { RetireRecord } from "../decision-record";
-import { isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
+import { describeRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
 import type { FamilyRef } from "../gates";
 import { journalNsHooks } from "../hooks";
 import { type ByteProof, proofOfBytes, sameProof } from "../proof";
@@ -80,9 +80,9 @@ function adapterFor(store: TreeStore): TreeAdapter {
 	return adapter;
 }
 
+/** A refusal as `unknown`: its kind, path, reason and an I/O error's code and message stay in the reason. */
 function asUnknown(refusal: NsRefusal, scope?: string): Unknown {
-	const reason = "reason" in refusal ? `${refusal.kind}: ${refusal.reason}` : refusal.kind;
-	return unknown(reason, scope ?? ("path" in refusal ? refusal.path : refusal.dir));
+	return unknown(describeRefusal(refusal), scope ?? ("path" in refusal ? refusal.path : refusal.dir));
 }
 
 function isStale(value: unknown): boolean {

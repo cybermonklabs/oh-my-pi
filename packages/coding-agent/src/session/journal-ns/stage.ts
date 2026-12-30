@@ -13,7 +13,7 @@ import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { createExclusive, identityOfStat, O_NOFOLLOW, rerunCommand, sameIdentity, sealedMode } from "./domain";
-import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { type FamilyRef, resolveDirectory, tryWithGatesSync, withGatesRetrying } from "./gates";
 import { journalNsHooks } from "./hooks";
 import { nsPath } from "./names";
@@ -244,8 +244,11 @@ async function* positionedChunks(fd: number, length: number): AsyncGenerator<Uin
 	}
 }
 
-/** The proof of the gunzipped bytes of `fd`'s first `length` bytes; `undefined` when they are not valid gzip. */
-async function decodedProofOf(fd: number, length: number): Promise<ByteProof | undefined> {
+/**
+ * The proof of the gunzipped bytes of `fd`'s first `length` bytes; a decode that throws (bytes that are not valid gzip,
+ * or a read that fails) is its error, as the `io` refusal at `file`.
+ */
+async function decodedProofOf(fd: number, length: number, file: string): Promise<ByteProof | NsRefusal> {
 	const builder = ProofBuilder.start();
 	const sink = new Writable({
 		write(chunk: Uint8Array, _encoding, done) {
@@ -255,8 +258,8 @@ async function decodedProofOf(fd: number, length: number): Promise<ByteProof | u
 	});
 	try {
 		await pipeline(positionedChunks(fd, length), journalNsHooks().gunzip?.() ?? createGunzip(), sink);
-	} catch {
-		return undefined;
+	} catch (error) {
+		return ioRefusal(file, error);
 	}
 	return builder.finish();
 }
@@ -277,8 +280,11 @@ export async function sealStage(
 	const readFd = pin(stage, identity);
 	if (isRefusal(readFd)) return readFd;
 	if (options?.decode !== "gzip") return issueSealed(stage, { __brand: "SealedStage", identity, proof });
-	const decodedProof = await decodedProofOf(readFd, length);
-	if (!decodedProof) return { kind: "changed", path: state.file, reason: "the stage is not valid gzip" };
+	const decodedProof = await decodedProofOf(readFd, length, state.file);
+	if (isRefusal(decodedProof)) {
+		const why = `the stage could not be decoded as gzip (${describeRefusal(decodedProof)})`;
+		return { kind: "changed", path: state.file, reason: why };
+	}
 	return issueSealed(stage, { __brand: "SealedStage", identity, proof, decodedProof });
 }
 
@@ -384,9 +390,11 @@ function reapUnderGate(dir: string, dirIdentity: FileIdentity): ReapReport {
 export async function reapAbandonedStages(dir: string): Promise<ReapReport> {
 	const abs = path.resolve(dir);
 	const ref = resolveDirectory(abs, "mutate");
-	if (isRefusal(ref)) return { reaped: [], kept: [{ path: abs, reason: `the directory refused: ${ref.kind}` }] };
+	if (isRefusal(ref)) {
+		return { reaped: [], kept: [{ path: abs, reason: `the directory refused: ${describeRefusal(ref)}` }] };
+	}
 	if (ref.gateOnly) return { reaped: [], kept: [] };
 	const outcome = await withGatesRetrying([ref], () => reapUnderGate(ref.path, ref.dirIdentity));
 	if ("reaped" in outcome) return outcome;
-	return { reaped: [], kept: [{ path: abs, reason: `the directory refused: ${outcome.kind}` }] };
+	return { reaped: [], kept: [{ path: abs, reason: `the directory refused: ${describeRefusal(outcome)}` }] };
 }

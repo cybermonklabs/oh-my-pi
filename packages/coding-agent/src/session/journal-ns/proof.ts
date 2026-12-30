@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { JournalNsUsageError } from "./errors";
+import { ioRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 
 /**
  * `blocks`: hex of c(n) over the n complete 64 KiB blocks (c0 = 32 zero bytes, ck = sha256(c(k-1) || block k));
@@ -115,6 +115,18 @@ export async function proofOfFile(fd: number, length: number): Promise<ByteProof
 		position += got;
 	}
 	return builder.finish();
+}
+
+/**
+ * {@link proofOfFile} of `file`'s descriptor `fd`, with a read that throws as its `io` refusal at `file` (a file shorter
+ * than `length` is code `ESHORTREAD`), so a caller that cannot prove the bytes says why.
+ */
+export async function proofOrRefusal(fd: number, length: number, file: string): Promise<ByteProof | NsRefusal> {
+	try {
+		return await proofOfFile(fd, length);
+	} catch (error) {
+		return ioRefusal(file, error);
+	}
 }
 
 /** {@link proofOfFile} with synchronous positioned reads, for synchronous callers outside the gate. */

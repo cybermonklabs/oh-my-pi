@@ -671,3 +671,188 @@ it("a replay that names the move at its retained source is refused: the move's r
 		});
 	});
 });
+
+/** A move whose decision writes after its publication fail, each named `role:phase` (as {@link ENDINGS} names them). */
+async function endedMove(
+	source: string,
+	destination: string,
+	writer: WriterBinding,
+	held: IdReservation,
+	fail: readonly string[],
+): Promise<{ moved: MoveSettlement; fired: string[] }> {
+	const sourceDecision = decisionRecordOf(path.dirname(source), mutableFamily(source).slotKey).file;
+	const decisionDirs: Record<string, string> = {
+		[path.resolve(path.dirname(sourceDecision))]: "source",
+		[path.resolve(path.dirname(destination), ".omp-ns", "decisions")]: "destination",
+	};
+	const realRename = fs.renameSync.bind(fs);
+	const fired: string[] = [];
+	let armed = false;
+	const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		const side = decisionDirs[path.resolve(path.dirname(to.toString()))];
+		if (armed && side) {
+			const staged = JSON.parse(fs.readFileSync(from, "utf8")) as { move?: { role?: string; phase?: string } };
+			const write = `${staged.move?.role}:${staged.move?.phase}`;
+			if (side === staged.move?.role && fail.includes(write) && !fired.includes(write)) {
+				fired.push(write);
+				throw eio();
+			}
+		}
+		return realRename(from, to);
+	});
+	try {
+		const moved = await moveOwnedNoReplace({
+			writer,
+			reservation: held,
+			destination,
+			drainAtSource: async () => {},
+			hooks: { beforeActivate: () => void (armed = true) },
+		});
+		return { moved, fired };
+	} finally {
+		rename.mockRestore();
+	}
+}
+
+/**
+ * Fail reads of the decision record `file` with EIO while `mode` is on: only the reads whose call stack holds the
+ * function `frame`, or every read (a control that the answer can name the error at all).
+ */
+function readFault(file: string, frame: string) {
+	const realRead = fs.readFileSync.bind(fs);
+	const limit = Error.stackTraceLimit;
+	Error.stackTraceLimit = 200;
+	const state = { mode: "off" as "off" | "frame" | "all", fired: 0 };
+	const spy = spyOn(fs, "readFileSync").mockImplementation(((target: fs.PathOrFileDescriptor, options?: unknown) => {
+		if (state.mode !== "off" && path.resolve(target.toString()) === path.resolve(file)) {
+			if (state.mode === "all" || (new Error().stack ?? "").includes(frame)) {
+				state.fired++;
+				throw Object.assign(new Error("the fixture's read failed"), { code: "EIO" });
+			}
+		}
+		return realRead(target, options as BufferEncoding);
+	}) as typeof fs.readFileSync);
+	return {
+		state,
+		restore: () => {
+			spy.mockRestore();
+			Error.stackTraceLimit = limit;
+		},
+	};
+}
+
+/** How a wrapper names a decision record read that `readFault` failed: the record's needs-recovery with the code. */
+function unreadable(slotKey: string): string {
+	return `the decision record of slot ${slotKey} is unreadable (EIO)`;
+}
+
+// The move's outcome on a replay is read from the source record. A source read that fails inside that check is
+// needs-recovery naming the read's error; the records were never read, so it says neither "committed" nor "cancelled".
+for (const mode of ["off", "frame"] as const) {
+	it(
+		mode === "frame"
+			? "a replay whose source record read fails inside the move's outcome check names the read's error"
+			: "control: the same replay with no fault reads that the records decide neither",
+		async () => {
+			await moveFixture(async ({ source, destination, id, held, writer }) => {
+				const neither = ["source:destination-active", "destination:source-active", "source:source-active"];
+				const { moved, fired } = await endedMove(source, destination, writer, held, neither);
+				const receipt = moved.destinationReceipt;
+				if (!receipt?.incarnation) throw new Error("UNKNOWN: the move reported no destination receipt");
+				const sourceDecision = decisionRecordOf(path.dirname(source), mutableFamily(source).slotKey).file;
+				const fail = readFault(sourceDecision, "moveOutcomeUnderGate");
+				fail.state.mode = mode;
+				let value: Awaited<ReturnType<typeof recoverPublishReceipt>>;
+				try {
+					value = await recoverPublishReceipt(mutableFamily(destination), {
+						kind: "journal",
+						sessionId: id,
+						installedProof: receipt.proof,
+						incarnation: receipt.incarnation,
+						move: moved.moveId,
+					});
+				} finally {
+					fail.restore();
+				}
+				if (moved.binding !== "unresolved" && moved.binding !== writer) releaseWriter(moved.binding);
+				const read = replayRead(value);
+				const named =
+					read.startsWith(
+						"needs-recovery: the move's outcome cannot be read: its source record could not be read (needs-recovery at ",
+					) && read.includes(unreadable("a.jsonl"));
+				expect({ fired, faults: fail.state.fired, read, named }).toMatchObject({
+					fired: neither,
+					faults: mode === "frame" ? 1 : 0,
+					...(mode === "frame"
+						? { named: true }
+						: { read: "needs-recovery: the move's records show it neither committed nor cancelled" }),
+				});
+			});
+		},
+	);
+}
+
+// A committed move whose destination record was not activated is rolled forward by the destination's lookup, which
+// reads the source record (the commit point) and then reads the destination record again to settle the tree ledger's
+// half. Either read failing is needs-recovery naming its error: never a plain read-only snapshot, never a silent skip.
+for (const row of [
+	{ name: "control: with no fault the lookup rolls the destination forward to active", frame: "", file: "source" },
+	{
+		name: "a committed move's destination lookup whose source record read fails names the error",
+		frame: "stepMoveDestination",
+		file: "source",
+	},
+	{
+		name: "a committed move's destination lookup whose record cannot be read again names the error",
+		frame: "afterCommittedMove",
+		file: "destination",
+	},
+] as const) {
+	it(row.name, async () => {
+		await moveFixture(async ({ source, destination, held, writer }) => {
+			const { moved, fired } = await endedMove(source, destination, writer, held, [
+				"destination:destination-active",
+			]);
+			const decisions = {
+				source: decisionRecordOf(path.dirname(source), mutableFamily(source).slotKey).file,
+				destination: decisionRecordOf(path.dirname(destination), mutableFamily(destination).slotKey).file,
+			};
+			const before = { source: phaseOf(decisions.source), destination: phaseOf(decisions.destination) };
+			const fail = readFault(decisions[row.file], row.frame || "never a frame");
+			fail.state.mode = row.frame ? "frame" : "off";
+			let value: Awaited<ReturnType<typeof resolveBinding>>;
+			try {
+				value = await resolveBinding(mutableFamily(destination));
+			} finally {
+				fail.restore();
+			}
+			if (moved.binding !== "unresolved" && moved.binding !== writer) releaseWriter(moved.binding);
+			const said = isRefusal(value) ? `${value.kind}: ${"reason" in value ? value.reason : ""}` : value.kind;
+			const expected = {
+				"": { prefix: "active", inner: "" },
+				stepMoveDestination: {
+					prefix:
+						"needs-recovery: the source record of the move that published this snapshot cannot be read (needs-recovery at ",
+					inner: unreadable("a.jsonl"),
+				},
+				afterCommittedMove: {
+					prefix:
+						"needs-recovery: the record could not be read again to settle a committed move's tree ledger handoff (needs-recovery at ",
+					inner: unreadable("b.jsonl"),
+				},
+			}[row.frame];
+			expect({
+				fired,
+				before,
+				faults: fail.state.fired,
+				named: said.startsWith(expected.prefix) && said.includes(expected.inner),
+				said,
+			}).toMatchObject({
+				fired: ["destination:destination-active"],
+				before: { source: "read-only/destination-active", destination: "read-only/prepared" },
+				faults: row.frame ? 1 : 0,
+				named: true,
+			});
+		});
+	});
+}

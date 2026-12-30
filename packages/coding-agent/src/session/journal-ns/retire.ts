@@ -15,6 +15,7 @@ import {
 	isCommittedMoveSource,
 	newId,
 	readDecision,
+	refusedWriteReason,
 	type RetireRecord,
 	retiredFrom,
 	writeDecision,
@@ -130,13 +131,17 @@ function copyProblem(
 	member: { readonly artifact: string; readonly destination: PublishReceipt } | undefined,
 ): string | undefined {
 	const family = resolveFamily(receipt.path, "read");
-	if (isRefusal(family)) return `child-not-archived: ${receipt.path} (${family.kind})`;
+	if (isRefusal(family)) return `child-not-archived: ${receipt.path} (${describeRefusal(family)})`;
 	requireCovered(gates, family, receipt.path);
 	const found = decisionUnderGate(gates, family);
-	if (found === undefined || isRefusal(found)) return `child-not-archived: ${receipt.path} has no installation record`;
+	if (found === undefined) return `child-not-archived: ${receipt.path} has no installation record`;
+	if (isRefusal(found)) {
+		return `child-not-archived: ${receipt.path}: its decision record cannot be read (${describeRefusal(found)})`;
+	}
 	const installed = found.record.installation;
 	const name = nameState(receipt.path);
-	if (isRefusal(name) || !name.present || !installed || installed.id !== receipt.installation) {
+	if (isRefusal(name)) return `child-not-archived: ${receipt.path} cannot be read (${describeRefusal(name)})`;
+	if (!name.present || !installed || installed.id !== receipt.installation) {
 		return `child-not-archived: ${receipt.path} no longer holds the receipt's installation`;
 	}
 	if (!sameIdentity(name.identity, installed.identity) || !sameIdentity(name.identity, receipt.identity)) {
@@ -190,18 +195,23 @@ function childrenProblem(
 	}
 	if (isRefusal(ref) || ref.gateOnly) {
 		// No registry (an uninitialized directory, gate-only under a ready domain): any journal in it has no record that
-		// could prove its version or its copy, and its ordinary output is no child.
+		// could prove its version or its copy, and its ordinary output is no child. A directory that cannot be resolved
+		// at all says why.
 		if (!isRefusal(ref)) requireCovered(gates, ref, artifact);
 		const raw = entries.filter(name => classifyNameUnder(name, "exact", []).kind === "journal").sort();
-		return raw.length === 0 ? undefined : changed(family.path, `child-unverified: ${path.join(artifact, raw[0]!)}`);
+		if (raw.length === 0) return undefined;
+		const why = isRefusal(ref) ? ` (${describeRefusal(ref)})` : "";
+		return changed(family.path, `child-unverified: ${path.join(artifact, raw[0]!)}${why}`);
 	}
 	requireCovered(gates, ref, artifact);
 	const domain = domainUnderGate(gates, ref);
 	for (const slot of [...domain.slots.values()].sort((a, b) => a.seq - b.seq)) {
 		const record = readDecision(domain, slot);
 		const evidence = [artifact, decisionPath(domain.dir, slot)];
-		if (isRefusal(record))
-			return needsRecovery(artifact, `a child decision record is unreadable (${record.kind})`, evidence);
+		if (isRefusal(record)) {
+			const why = `a child decision record is unreadable (${describeRefusal(record)})`;
+			return needsRecovery(artifact, why, evidence);
+		}
 		if (record.installation && record.installation.kind !== "journal") continue;
 		const entry = path.join(artifact, slot.slotKey);
 		if (record.write || record.pendingTreeIntent)
@@ -237,12 +247,13 @@ function childrenProblem(
 	const { namePolicy, customJournals } = domain.registry;
 	for (const name of entries.sort()) {
 		if (classifyNameUnder(name, namePolicy, customJournals).kind !== "journal") continue;
-		const key = slotKeyFor(name, namePolicy);
-		const slot = isRefusal(key) ? undefined : domain.slots.get(key);
+		const entry = path.join(artifact, name);
+		const key = slotKeyFor(name, namePolicy, entry);
+		if (isRefusal(key)) return changed(family.path, `child-unverified: ${entry} (${describeRefusal(key)})`);
+		const slot = domain.slots.get(key);
 		const record = slot ? readDecision(domain, slot) : undefined;
-		if (!record || isRefusal(record) || record.disposition !== "active") {
-			return changed(family.path, `child-unverified: ${path.join(artifact, name)}`);
-		}
+		if (isRefusal(record)) return changed(family.path, `child-unverified: ${entry} (${describeRefusal(record)})`);
+		if (!record || record.disposition !== "active") return changed(family.path, `child-unverified: ${entry}`);
 	}
 	return undefined;
 }
@@ -287,9 +298,14 @@ function reasonProblem(
 				return changed(family.path, "no committed move of this journal names that destination");
 			}
 			const found = decisionUnderGate(gates, destination.family);
-			if (found === undefined || isRefusal(found)) return changed(family.path, "the move destination has no record");
+			if (found === undefined) return changed(family.path, "the move destination has no record");
+			if (isRefusal(found)) {
+				return changed(family.path, `the move destination's record cannot be read (${describeRefusal(found)})`);
+			}
 			const target = found.record;
 			const name = nameState(destination.family.path);
+			if (isRefusal(name))
+				return changed(family.path, `the move destination cannot be read (${describeRefusal(name)})`);
 			const verified =
 				target.disposition === "active" &&
 				target.move?.operationId === move.operationId &&
@@ -298,7 +314,6 @@ function reasonProblem(
 				target.incarnation === destination.incarnation &&
 				target.installation?.id === destination.installation &&
 				target.sessionId === record.sessionId &&
-				!isRefusal(name) &&
 				name.present &&
 				sameIdentity(name.identity, target.installation.identity) &&
 				sameIdentity(name.identity, destination.identity) &&
@@ -358,7 +373,11 @@ function retireState(
 	if (isRefusal(pending)) return refuse(pending);
 	journalNsHooks().afterRetireIntent?.(family.path);
 	const name = nameState(family.path);
-	if (isRefusal(name) || !name.present || !sameIdentity(name.identity, state.identity)) {
+	if (isRefusal(name)) {
+		const why = `the name of a pending retirement cannot be read (${describeRefusal(name)})`;
+		return refuse(needsRecovery(family.path, why, evidence));
+	}
+	if (!name.present || !sameIdentity(name.identity, state.identity)) {
 		return refuse(needsRecovery(family.path, "the name of a pending retirement holds another file", evidence));
 	}
 	try {
@@ -370,9 +389,17 @@ function retireState(
 		// to the previous disposition. An absent name means it did (a directory flush that failed after it, a retried
 		// unlink's ENOENT): the retirement settles below. Another file, or a name that cannot be read, stays pending.
 		const after = nameState(family.path);
-		if (isRefusal(after) || after.present) {
-			if (isRefusal(after) || !after.regular || !sameIdentity(after.identity, state.identity)) {
-				return refuse(needsRecovery(family.path, "the name of a failed retirement holds another file", evidence));
+		if (isRefusal(after)) {
+			const why =
+				`the name of a failed retirement cannot be read (${describeRefusal(after)}) ` +
+				`after its unlink failed (${describeRefusal(ioRefusal(family.path, error))})`;
+			return refuse(needsRecovery(family.path, why, evidence));
+		}
+		if (after.present) {
+			const failed = ioRefusal(family.path, error);
+			if (!after.regular || !sameIdentity(after.identity, state.identity)) {
+				const why = `the name of a failed retirement holds another file after its unlink failed (${describeRefusal(failed)})`;
+				return refuse(needsRecovery(family.path, why, evidence));
 			}
 			const cancelled = writeDecision(
 				domain,
@@ -381,12 +408,17 @@ function retireState(
 				{ ...bodyOf(pending), disposition: retiredFrom(pending), retired: undefined },
 				operationId,
 			);
-			const failed = ioRefusal(family.path, error);
 			if (!isRefusal(cancelled)) return refuse(failed);
-			// Both errors, with their codes: the unlink that failed and the cancellation that failed after it.
-			const why =
-				`the failed retirement was not cancelled (${describeRefusal(cancelled)}) ` +
-				`after its unlink failed (${describeRefusal(failed)})`;
+			// Both errors, with their codes: the unlink that failed and the cancellation that failed after it. The
+			// record is read back: a cancellation installed before its flush failed is cancelled, not "not cancelled".
+			const unlinkFailed = `its unlink failed (${describeRefusal(failed)})`;
+			const why = refusedWriteReason(domain, slot, pending, operationId, cancelled, {
+				subject: "the failed retirement",
+				done: "cancelled",
+				step: "cancellation",
+				notInstalled: `the failed retirement was not cancelled (${describeRefusal(cancelled)}) after ${unlinkFailed}`,
+				after: unlinkFailed,
+			});
 			return refuse(needsRecovery(family.path, why, evidence));
 		}
 	}
@@ -400,10 +432,13 @@ function retireState(
 		journalNsHooks().afterDecisionCommit,
 	);
 	if (isRefusal(settled)) {
-		return {
-			unlinked: true,
-			result: needsRecovery(family.path, `the retirement is not settled (${describeRefusal(settled)})`, evidence),
-		};
+		const why = refusedWriteReason(domain, slot, pending, operationId, settled, {
+			subject: "the retirement",
+			done: "settled",
+			step: "settle",
+			notInstalled: `the retirement is not settled (${describeRefusal(settled)})`,
+		});
+		return { unlinked: true, result: needsRecovery(family.path, why, evidence) };
 	}
 	return { unlinked: true, result: retired };
 }

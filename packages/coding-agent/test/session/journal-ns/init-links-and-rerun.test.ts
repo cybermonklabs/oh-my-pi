@@ -293,6 +293,35 @@ say("finished");`);
 		expect(named).toContain(path.join(dir, "b.jsonl"));
 	});
 
+	for (const namePolicy of ["exact", "ascii-fold"] as const) {
+		it(
+			namePolicy === "ascii-fold"
+				? "a rerun names why a journal whose name selects no slot under the directory's policy is blocked"
+				: "control: a rerun reports the same raw journal under an exact policy as outside the inventory",
+			async () => {
+				const dir = legacy(`rerun-${namePolicy}`, { "a.jsonl": sessionHeader(randomUUID()) });
+				expect(ok(await initializeExistingDirectory(dir, "sessions", migration())).state).toBe("ready");
+				releaseMigrations();
+				const registry = nsPath(dir, "registry");
+				const fields = JSON.parse(fs.readFileSync(registry, "utf8"));
+				fs.writeFileSync(registry, `${JSON.stringify({ ...fields, namePolicy })}\n`);
+				// A DOS short-name spelling, written raw: a folding volume could alias it to another name.
+				const file = path.join(dir, "b~1.jsonl");
+				fs.writeFileSync(file, sessionHeader(randomUUID()));
+				const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+				expect(report.blocked).toEqual([
+					{
+						path: file,
+						reason:
+							namePolicy === "ascii-fold"
+								? `a journal whose name selects no slot (unsupported at ${file}: a DOS short-name spelling)`
+								: "a journal outside the completed inventory",
+					},
+				]);
+			},
+		);
+	}
+
 	it("a dangling or circular journal link added after ready is reported by the rerun", async () => {
 		const a = randomUUID();
 		const dir = legacy("rerun-dangling", { "a.jsonl": sessionHeader(a) });
@@ -337,4 +366,42 @@ say("finished");`);
 			race.restore();
 		}
 	});
+
+	// A legacy journal is opened read-only twice: for its header's session ID, then to pin it for its registration.
+	for (const [open, what] of [
+		[1, "its session ID"],
+		[2, "its pin"],
+	] as const) {
+		it(`a legacy journal that cannot be opened for ${what} is blocked with the open's error`, async () => {
+			const a = randomUUID();
+			const dir = legacy(`unopened-${open}`, { "a.jsonl": sessionHeader(a) });
+			const file = path.join(dir, "a.jsonl");
+			const realOpen = fs.openSync;
+			let opens = 0;
+			let faults = 0;
+			const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+				const flags = rest[0];
+				const readOnly = typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+				if (faults === 0 && readOnly && path.resolve(target.toString()) === file && ++opens === open) {
+					faults++;
+					throw Object.assign(new Error("the fixture's open failed"), { code: "EIO" });
+				}
+				return Reflect.apply(realOpen, fs, [target, ...rest]);
+			}) as typeof fs.openSync);
+			let report: Awaited<ReturnType<typeof initializeExistingDirectory>>;
+			try {
+				report = await initializeExistingDirectory(dir, "sessions", migration());
+			} finally {
+				spy.mockRestore();
+			}
+			expect({ faults, report }).toMatchObject({
+				faults: 1,
+				report: {
+					state: "initializing",
+					registered: [],
+					blocked: [{ path: file, reason: `io at ${file}: EIO the fixture's open failed` }],
+				},
+			});
+		});
+	}
 });

@@ -18,11 +18,11 @@ import {
 	writeDecision,
 } from "./decision-record";
 import { identityOfStat, O_NOFOLLOW, sameIdentity } from "./domain";
-import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { describeRefusal, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { domainUnderGate, type FamilyRef, type GateToken, resolveFamily, withGatesRetrying } from "./gates";
 import { asciiFold, classifyNameUnder } from "./names";
 import type { FileIdentity } from "./native";
-import { type ByteProof, proofOfFile, sameProof } from "./proof";
+import { type ByteProof, proofOrRefusal, sameProof } from "./proof";
 import type { BackupCandidate } from "./publish";
 import { isLiveMigration, type OfflineMigration } from "./reservation";
 import { probeSlotLease } from "./slots";
@@ -55,12 +55,9 @@ function pinFile(file: string): PinnedFile | NsRefusal {
 	return { path: file, fd, identity: identityOfStat(stat), length: Number(stat.size) };
 }
 
-async function proofOf(pinned: PinnedFile): Promise<ByteProof | undefined> {
-	try {
-		return await proofOfFile(pinned.fd, pinned.length);
-	} catch {
-		return undefined;
-	}
+/** The proof of a pinned candidate, streamed outside the gate; a failed or short read is its refusal. */
+function proofOf(pinned: PinnedFile): Promise<ByteProof | NsRefusal> {
+	return proofOrRefusal(pinned.fd, pinned.length, pinned.path);
 }
 
 /**
@@ -162,7 +159,8 @@ export async function recordBackupRecovery(
 	if (isRefusal(pinned)) return pinned;
 	try {
 		const proof = await proofOf(pinned);
-		if (!proof) return changed(backupPath, "the backup could not be read in full");
+		if (isRefusal(proof))
+			return changed(backupPath, `the backup could not be read in full (${describeRefusal(proof)})`);
 		const recorded = await withGatesRetrying([family], gates => recordUnderGate(gates, family, pinned, proof));
 		if (isRefusal(recorded)) return recorded;
 		return recorded.kind === "unknown" ? unknownAsRecovery(recorded, family.path) : recorded;
@@ -171,11 +169,17 @@ export async function recordBackupRecovery(
 	}
 }
 
-/** Under the primary's gate: its slot's recovery record and every candidate, pinned. */
+/** Under the primary's gate: its slot's recovery record and every candidate, pinned or refused with its error. */
 function candidatesUnderGate(
 	gates: GateToken,
 	family: FamilyRef,
-): { readonly recovery?: DecisionRecord["recovery"]; readonly pinned: readonly PinnedFile[] } | NsRefusal {
+):
+	| {
+			readonly recovery?: DecisionRecord["recovery"];
+			readonly pinned: readonly PinnedFile[];
+			readonly refused: readonly NsRefusal[];
+	  }
+	| NsRefusal {
 	const record = primaryUnderGate(gates, family);
 	if (isRefusal(record)) return record;
 	const { registry } = domainUnderGate(gates, family);
@@ -195,32 +199,40 @@ function candidatesUnderGate(
 	const recovery = record?.recovery;
 	if (recovery) paths.add(recovery.backup.path);
 	const pinned: PinnedFile[] = [];
+	const refused: NsRefusal[] = [];
 	for (const file of [...paths].sort()) {
 		const pin = pinFile(file);
-		if (!isRefusal(pin)) pinned.push(pin);
+		if (isRefusal(pin)) refused.push(pin);
+		else pinned.push(pin);
 	}
-	return { recovery, pinned };
+	return { recovery, pinned, refused };
 }
 
 /**
  * B: under the primary's gate, with the primary absent and its slot lease free, lists every backup candidate of
  * this primary (its rewrite backups and the file a recovery record names) with its identity, exact proof and
  * provenance. "recorded" exactly when the slot's unsettled recovery record names the candidate and its identity and
- * proof still equal the recorded ones; everything else is "unproven". Promotes nothing.
+ * proof still equal the recorded ones; everything else is "unproven". A candidate that cannot be opened, is not a
+ * regular file, or cannot be read in full is listed in `refused` as its refusal (at the candidate's path), never
+ * left out. Promotes nothing.
  */
 export async function admitBackupRecovery(
 	primary: string,
-): Promise<{ kind: "candidates"; candidates: readonly BackupCandidate[] } | NsRefusal> {
+): Promise<{ kind: "candidates"; candidates: readonly BackupCandidate[]; refused: readonly NsRefusal[] } | NsRefusal> {
 	const family = resolveFamily(primary, "mutate");
 	if (isRefusal(family)) return family;
 	const listed = await withGatesRetrying([family], gates => candidatesUnderGate(gates, family));
 	if (isRefusal(listed)) return listed;
 	if ("kind" in listed) return unknownAsRecovery(listed, family.path);
 	const candidates: BackupCandidate[] = [];
+	const refused = [...listed.refused];
 	try {
 		for (const pin of listed.pinned) {
 			const proof = await proofOf(pin);
-			if (!proof) continue;
+			if (isRefusal(proof)) {
+				refused.push(proof);
+				continue;
+			}
 			const recovery = listed.recovery;
 			const recorded =
 				recovery !== undefined &&
@@ -237,5 +249,5 @@ export async function admitBackupRecovery(
 	} finally {
 		for (const pin of listed.pinned) fs.closeSync(pin.fd);
 	}
-	return { kind: "candidates", candidates };
+	return { kind: "candidates", candidates, refused };
 }
