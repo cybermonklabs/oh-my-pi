@@ -335,7 +335,7 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 		expect(result.got).toBe("aaaaaaaa-0000-7000-8000-000000000001");
 	}, 60_000);
 
-	it("falls back when another transaction holds the session row FOR KEY SHARE (a MultiXact xmax)", async () => {
+	it("gives the header's id when another transaction holds the session row FOR KEY SHARE (a MultiXact xmax)", async () => {
 		await using rig = await openRvRig(URL_ENV, { claims: false });
 		const file = path.join(rig.db.dir.path(), "sessions", "-multi-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
 		const writer = rig.storage.openWriter(file);
