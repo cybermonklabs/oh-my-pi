@@ -466,6 +466,21 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 		}
 		replace("readChunks", observedRead);
 	}
+	// A resume's read from a cut: its start record gives the head, and its bytes, from `fromByte` on, are classified as
+	// `readChunks` classifies a window that starts there.
+	const withHead = storage.readChunksWithHead;
+	if (withHead && !wrappedReads.has(withHead))
+		replace("readChunksWithHead", function (this: SessionStorage, file: string, fromByte: number, headBytes: number) {
+			const read = (): AsyncIterable<SessionStorageChunk> => withHead.call(this, file, fromByte, headBytes);
+			if (!enabled() || reads.getStore()?.storage === this) return read();
+			const scope = startRead(this, file, windowOperation(fromByte, undefined), fromByte);
+			try {
+				return observedChunks(scope, reads.run(scope, read), fromByte);
+			} catch (error) {
+				endRead(scope, 0, fromByte);
+				throw error;
+			}
+		});
 	const dispose = () => {
 		for (const undo of restore.reverse()) undo();
 		installedStorage.delete(storage);

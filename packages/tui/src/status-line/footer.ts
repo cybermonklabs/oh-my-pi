@@ -4,6 +4,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Component, padding, truncateToWidth, visibleWidth } from "../index";
 import { formatNumber, getProjectDir } from "@oh-my-pi/pi-utils";
 import { theme } from "../theme";
+import { NO_USAGE_STATISTICS, readSessionHistory } from "./host";
 import type { FooterHost, FooterSession } from "./host";
 import { shortenPath } from "../render/render-utils";
 import { sanitizeStatusText } from "../chrome/shared";
@@ -179,8 +180,14 @@ export class FooterComponent implements Component {
 		// Cumulative usage: the session manager's running rollup spans every entry
 		// in the session (so it survives compaction) and already folds in the usage
 		// completed `task` tool results carry, which is where subagent spend lands.
-		const { input, output, cacheRead, cacheWrite, cost, premiumRequests } =
-			this.session.sessionManager.getUsageStatistics();
+		// Every render's read of what the session's history answers goes through readSessionHistory (status-line/host).
+		const sessionManager = this.session.sessionManager;
+		const { input, output, cacheRead, cacheWrite, cost, premiumRequests } = readSessionHistory(
+			sessionManager,
+			"usage",
+			() => sessionManager.getUsageStatistics(),
+			NO_USAGE_STATISTICS,
+		);
 		const segs: NativeNode[] = [];
 		const seg = (key: string, props: TspProps<"seg">): void => {
 			segs.push(node("seg", { role: `omp.footer.${key}`, ...props }, undefined, key));
@@ -201,7 +208,12 @@ export class FooterComponent implements Component {
 		const usingSubscription = state.model ? this.session.modelRegistry.isUsingSubscription(state.model) : false;
 		const billing = formatBillingSummary({ cost, usingSubscription, premiumRequests, fractionDigits: 3 }, theme);
 		if (billing) seg("cost", { side: "left", priority: 3, spans: [span(billing, "dim")] });
-		const contextUsage = this.session.getContextUsage();
+		const contextUsage = readSessionHistory(
+			sessionManager,
+			"context",
+			() => this.session.getContextUsage(),
+			undefined,
+		);
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextPercent = contextWindow > 0 ? (contextUsage?.percent ?? 0) : null;
 		const level =
@@ -248,7 +260,9 @@ export class FooterComponent implements Component {
 		// spans every entry in the session and folds in the usage completed `task`
 		// tool results carry (subagent spend). Context usage below is a separate
 		// question and stays window-scoped on purpose. Destructured straight off the
-		// rollup: a repaint must not allocate a second copy of these six fields.
+		// rollup: a repaint must not allocate a second copy of these six fields. Every render's read of what the
+		// session's history answers goes through readSessionHistory (status-line/host).
+		const sessionManager = this.session.sessionManager;
 		const {
 			input: totalInput,
 			output: totalOutput,
@@ -256,10 +270,15 @@ export class FooterComponent implements Component {
 			cacheWrite: totalCacheWrite,
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
-		} = this.session.sessionManager.getUsageStatistics();
+		} = readSessionHistory(sessionManager, "usage", () => sessionManager.getUsageStatistics(), NO_USAGE_STATISTICS);
 		// Calculate context usage from session (handles compaction correctly).
 		// After compaction, tokens are unknown until the next LLM response.
-		const contextUsage = this.session.getContextUsage();
+		const contextUsage = readSessionHistory(
+			sessionManager,
+			"context",
+			() => this.session.getContextUsage(),
+			undefined,
+		);
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextTokens = contextUsage?.tokens ?? 0;
 		const contextPercentValue = contextWindow > 0 ? (contextUsage?.percent ?? 0) : null;

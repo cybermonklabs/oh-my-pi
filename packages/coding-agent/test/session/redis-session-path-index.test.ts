@@ -36,12 +36,16 @@ const bodyOf = (id: string, text: string) =>
 		},
 	)}\n`;
 const fileOf = (dir: string, n: number) => `${dir}/2026-12-05T00-00-00-${String(n).padStart(3, "0")}Z_${idOf(n)}.jsonl`;
-/** The scripts the base build sends; any other script is a command the base does not send. */
+/**
+ * The scripts the base build sends; any other script is a command the base does not send. `OMP_READ_COVER` is the
+ * adoption check of a switch or an open, on the base's keys alone, which a build without the index sends as well.
+ */
 const BASE_SCRIPTS = new Set([
 	"OMP_READ_FULL",
 	"OMP_READ_SLICES",
 	"OMP_READ_FROM",
 	"OMP_READ_WINDOW",
+	"OMP_READ_COVER",
 	"OMP_CHECK_WINDOWS",
 	"OMP_WRITE_FULL",
 	"OMP_STAGE_PART",

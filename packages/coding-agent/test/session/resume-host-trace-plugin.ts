@@ -17,7 +17,9 @@ const PRE_HOOK_ADMISSION = [
 	"\t\tif (",
 	"\t\t\tSESSION_IDENTITY_EVENTS[event.type] &&",
 	"\t\t\tthis.sessionManager.isHistoryLoaded?.() === false &&",
-	"\t\t\textensions.some(ext => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size)",
+	"\t\t\textensions.some(",
+	"\t\t\t\text => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size && !ext.readsNoSessionHistory,",
+	"\t\t\t)",
 	"\t\t) {",
 	'\t\t\tawait this.sessionManager.loadHistory("extension hook without a reducer");',
 	"\t\t}",
@@ -58,8 +60,8 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			);
 			code = replaceOne(
 				code,
-				"\t\t\t\thead: probed.head,\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\treturn manager;\n\t}",
-				"\t\t\t\thead: probed.head,\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\tbindResumeHostManager(manager, filePath);\n\t\treturn manager;\n\t}",
+				"\t\t\t\topened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\treturn manager;\n\t}",
+				"\t\t\t\topened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\tbindResumeHostManager(manager, filePath);\n\t\treturn manager;\n\t}",
 				file,
 			);
 			const imports = ["instrumentResumeHostStorage", "bindResumeHostManager", "installResumeHostManager"];
@@ -84,6 +86,8 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 				"\t\t\t\t(path, fromByte) => this.#readChunks(path, fromByte),",
 				"\t\t\t\t(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),",
 				"\t\t\t);",
+				"\t\t\tthis.readChunksWithHead = (path, fromByte, headBytes) =>",
+				"\t\t\t\tthis.#readStoredChunks(path, fromByte, undefined, byteLimit(headBytes));",
 				"\t\t}",
 			].join("\n");
 			const code = replaceOne(source, before, `${before}\n\t\tinstrumentResumeHostStorage(this);`, file);
@@ -185,11 +189,12 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 				"})) as ChunksStartRow[];\n\t\tresumeHostPartRows(path, 0, 0);",
 				file,
 			);
-			// A limited page gets the part that holds its limit as the bytes before it (`cut`): count what came back.
+			// A page returns each part's bytes within it (`bytes`), a slice of the part or all of it, or on PostgreSQL a
+			// part it holds whole as its text (`content`): count what came back.
 			code = replaceOne(
 				code,
-				"this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
-				'this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, parts.length, parts.reduce((sum, part) => sum + (part.cut?.byteLength ?? Buffer.byteLength(part.content!, "utf8")), 0));',
+				"this.#readChunksOne(pass, this.#q.readParts, { path, first, from, reach, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
+				'this.#readChunksOne(pass, this.#q.readParts, { path, first, from, reach, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, slices.length, slices.reduce((sum, slice) => sum + (slice.bytes?.byteLength ?? Buffer.byteLength(slice.content ?? "")), 0));',
 				file,
 			);
 			return `import { resumeHostPartRows } from ${helper};\n${code}`;

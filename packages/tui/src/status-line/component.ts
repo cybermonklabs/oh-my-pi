@@ -22,6 +22,7 @@ import {
 	visibleWidth,
 } from "../index";
 import { adjustHsv, formatNumber, getProjectDir, hexToRgb, logger, rgbToHex } from "@oh-my-pi/pi-utils";
+import { NO_USAGE_STATISTICS, readSessionHistory, sessionHistoryKey } from "./host";
 import type {
 	ActiveRepoContext,
 	StatusAccountIdentity as OAuthAccountIdentity,
@@ -441,6 +442,12 @@ interface ContextUsageMemo {
 	systemPromptRef: readonly string[] | undefined;
 	toolsRef: readonly any[] | undefined;
 	skillsRef: readonly any[] | undefined;
+	/** The session could not answer (its history is being read whole): the answer stood in, and is read again. */
+	standIn: boolean;
+	/** The journal whose entries the answer read ({@link sessionHistoryKey}); undefined where the session names none. */
+	historyJournal: object | undefined;
+	/** Those entries: the journal's read and body revisions and the active leaf; undefined where unknown. */
+	historyState: string | undefined;
 }
 
 /**
@@ -501,6 +508,9 @@ class StatusLineExternalInputs {
 	compactionSpeculation: unknown = undefined;
 	/** The freshest running job widget's view (stable identity while its data is unchanged). */
 	jobWidgetRef: unknown = undefined;
+	/** The journal and the entries the bar's history reads answer for ({@link sessionHistoryKey}, context use). */
+	historyJournal: object | undefined = undefined;
+	historyState: string | undefined = undefined;
 }
 
 interface CachedStatusLine {
@@ -2644,9 +2654,19 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const tokenizer = this.session.agent?.tokenizer;
 		const skills = this.session.skills;
 
+		// What the answer is of: the journal, its entries and the branch. A cached answer stands only for the same ones,
+		// so a switch, a new cut read or a branch change is read again; a session that names none of them while it is
+		// without its history keeps no answer at all.
+		const sessionManager = this.session.sessionManager;
+		const history = sessionHistoryKey(sessionManager, "context");
+		const historyKnown = history !== undefined || sessionManager?.isHistoryLoaded?.() !== false;
 		const cache = this.#contextUsageCache;
 		if (
 			cache &&
+			!cache.standIn &&
+			historyKnown &&
+			cache.historyJournal === history?.journal &&
+			cache.historyState === history?.state &&
 			cache.messagesRef === messages &&
 			cache.length === length &&
 			cache.lastFingerprint === lastFingerprint &&
@@ -2663,7 +2683,19 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			return { usedTokens: cache.usedTokens, contextWindow: cache.contextWindow };
 		}
 
-		const usage = typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined;
+		// Every render's read of what the session's history answers goes through readSessionHistory (status-line/host).
+		let answered = false;
+		const usage = readSessionHistory(
+			sessionManager,
+			"context",
+			() => {
+				const read =
+					typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined;
+				answered = true;
+				return read;
+			},
+			undefined,
+		);
 		const usedTokens = usage?.tokens ?? 0;
 		const contextWindow = usage?.contextWindow ?? modelContextWindow;
 		this.#contextUsageCache = {
@@ -2682,6 +2714,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			systemPromptRef: systemPrompt,
 			toolsRef: tools,
 			skillsRef: skills,
+			standIn: !answered,
+			historyJournal: history?.journal,
+			historyState: history?.state,
 		};
 		return { usedTokens, contextWindow };
 	}
@@ -2701,18 +2736,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.refreshUsageInBackground();
 
 		// Get usage statistics
-		const aggregateUsageStats = this.session.sessionManager?.getUsageStatistics() ?? {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			orchestrationInput: 0,
-			orchestrationOutput: 0,
-			orchestrationCacheRead: 0,
-			premiumRequests: 0,
-			cost: 0,
-		};
+		const sessionManager = this.session.sessionManager;
+		const aggregateUsageStats = readSessionHistory(
+			sessionManager,
+			"usage",
+			() => sessionManager?.getUsageStatistics() ?? NO_USAGE_STATISTICS,
+			NO_USAGE_STATISTICS,
+		);
 		const usageStats = {
 			...aggregateUsageStats,
 			tokensPerSecond: this.#getTokensPerSecond(),
@@ -2760,7 +2790,12 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const turnElapsedMs = this.getTurnElapsedMs();
 		const promptCache =
 			settings.leftSegments.includes("cache") || settings.rightSegments.includes("cache")
-				? this.session.getPromptCacheStatus?.(nowMs, breakdown.usedTokens)
+				? readSessionHistory(
+						sessionManager,
+						"prompt cache",
+						() => this.session.getPromptCacheStatus?.(nowMs, breakdown.usedTokens),
+						undefined,
+					)
 				: undefined;
 		this.#syncPromptCacheTimer(promptCache, nowMs);
 		return {
@@ -2974,6 +3009,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				: undefined;
 		target.compactionSpeculation = this.session.compactionSpeculation;
 		target.jobWidgetRef = this.#latestJobWidget()?.view;
+		// A bar drawn from another journal's history, other entries or another branch is drawn again.
+		const history = sessionHistoryKey(this.session.sessionManager, "context");
+		target.historyJournal = history?.journal;
+		target.historyState = history?.state;
 	}
 
 	/** The running job widget that saw data last; the ANSI jobs segment appends its glance. */
@@ -3034,7 +3073,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			left.isFastModeActive === right.isFastModeActive &&
 			left.anthropicSlowModeLabel === right.anthropicSlowModeLabel &&
 			left.compactionSpeculation === right.compactionSpeculation &&
-			left.jobWidgetRef === right.jobWidgetRef
+			left.jobWidgetRef === right.jobWidgetRef &&
+			left.historyJournal === right.historyJournal &&
+			left.historyState === right.historyState
 		);
 	}
 
