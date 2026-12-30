@@ -1642,6 +1642,26 @@ describe("retry.fallbackReturn: where a held session compacts", () => {
 		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
 	});
 
+	it("compaction: a held session resumed over the same transcript writes its handoff on Opus when the fallback has no key", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first);
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		const keys = vi
+			.spyOn(rows.registry, "getApiKey")
+			.mockImplementation(async (...args: Parameters<typeof getApiKey>) =>
+				args[0].provider === "openai" ? undefined : getApiKey(...args),
+			);
+		try {
+			// The mock's reply is no handoff document, so the handoff fails after its request; it must not fail before.
+			const { error } = await settle(second.live.compact(undefined, { mode: "handoff" }));
+			expect(String(error ?? "")).not.toContain("No API key");
+		} finally {
+			keys.mockRestore();
+		}
+		expect(routesOf(second.requests.filter(request => request.by === "side"))).toEqual([OPUS_ROUTE]);
+	});
+
 	it.each([
 		{ label: "small instructions: returns", focus: "small focus", want: OPUS_ROUTE },
 		{

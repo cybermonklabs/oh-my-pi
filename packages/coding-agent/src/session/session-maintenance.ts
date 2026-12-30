@@ -2321,9 +2321,10 @@ export class SessionMaintenance {
 				) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
+				const held = this.#heldHandoffModel(options?.internalGuidance ?? customInstructions);
 				const document = await this.#host.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
-					// A held session's handoff is written by its fallback, as its summary is.
-					model: this.#heldHandoffModel(options?.internalGuidance ?? customInstructions) ?? activeModel,
+					// A held session's handoff is written by its fallback, as its summary is, when that fallback has a key.
+					model: (held && (await this.#withKey(held))) ?? activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
 				});
@@ -5301,6 +5302,20 @@ export class SessionMaintenance {
 		]);
 	}
 
+	/**
+	 * `model` when it has a key, else undefined: a held session's handoff then goes to the serving model, as a summary
+	 * passes over a candidate without a key.
+	 */
+	async #withKey(model: Model): Promise<Model | undefined> {
+		try {
+			return (await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId())) ? model : undefined;
+		} catch (error) {
+			// A session restricted to an OAuth account pool throws for a provider its accounts cannot serve.
+			if (error instanceof AIError.MissingApiKeyError) return undefined;
+			throw error;
+		}
+	}
+
 	resolveCompactionModelCandidates(
 		preferredModel: Model | null | undefined,
 		availableModels: Model[],
@@ -7968,8 +7983,9 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: string | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				// A held session's handoff is written by its fallback, as its summary is.
-				const model = this.#heldHandoffModel(AUTO_HANDOFF_THRESHOLD_FOCUS) ?? this.#model;
+				// A held session's handoff is written by its fallback, as its summary is, when that fallback has a key.
+				const held = this.#heldHandoffModel(AUTO_HANDOFF_THRESHOLD_FOCUS);
+				const model = (held && (await this.#withKey(held))) ?? this.#model;
 				if (!model) throw new Error("No model selected for handoff");
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
