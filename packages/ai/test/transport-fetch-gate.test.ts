@@ -1,4 +1,5 @@
 import { expect, it, mock } from "bun:test";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { lastDispatchOrigin, transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { modelFixture } from "./helpers/uai9";
 
@@ -94,11 +95,12 @@ it.each([
 	const steps: string[] = [];
 	const pause = Promise.withResolvers<void>();
 	const { model } = transportFixture(`held-${refuses}`, () => {});
+	const send: FetchImpl = async () => {
+		steps.push("send");
+		return new Response("ok");
+	};
 	const { fetch } = withTransportFetch(model, {
-		fetch: mock(async () => {
-			steps.push("send");
-			return new Response("ok");
-		}),
+		fetch: send,
 		beforeDispatch: () => {
 			steps.push("hold");
 			return pause.promise;
