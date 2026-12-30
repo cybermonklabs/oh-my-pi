@@ -1419,6 +1419,27 @@ describe("input that a cut turn leaves to the model", () => {
 		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "BESIDE")])).toEqual([[1, 1]]);
 	});
 
+	it.each(["kept out of context", "from before a /clear"] as const)(
+		"stays verbatim through a compaction when a row %s stands before it",
+		async row => {
+			await using rig = await Rig.open("succeeds");
+			if (row === "kept out of context") {
+				rig.manager.appendCustomMessageEntry("probe", "ROW", true, undefined, "user", undefined, true);
+			} else {
+				rig.manager.appendMessage({ role: "user", content: "ROW", timestamp: Date.now() });
+				rig.manager.appendResetBoundary();
+				rig.session.agent.replaceMessages(rig.manager.buildSessionContext().messages);
+			}
+			const unsubscribe = rig.session.subscribe(event => {
+				if (event.type !== "message_end" || event.message.role !== "user") return;
+				unsubscribe();
+				rig.record(`BESIDE ${FILLER}`);
+			});
+			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"));
+			expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "ROW")])).toEqual([[1, 0]]);
+		},
+	);
+
 	it.each([
 		{ by: "/new", moment: "its credential is awaited" },
 		{ by: "a session switch", moment: "its credential is awaited" },
@@ -1464,6 +1485,42 @@ describe("input that a transition, a second compaction or the end of the session
 		expect(rig.session.isDisposed).toBe(true);
 		expect(rig.requests).toEqual([]);
 	});
+
+	// Disposal waits only so long for a turn's setup. If this regresses, a slow hook lets the turn go out after the
+	// session gave up the values that its secrets mask.
+	it("is not sent when the session closed while a hook held the turn that a failed compaction resumed", async () => {
+		const secret = `artificial-test-value-${crypto.randomUUID()}`;
+		const release = Promise.withResolvers<void>();
+		let hold = false;
+		const extension: ExtensionFactory = api => {
+			api.on("before_agent_start", async () => {
+				if (hold) await release.promise;
+				return {
+					message: {
+						customType: "workspace-status",
+						content: `STATUS ${secret}`,
+						display: false,
+						attribution: "agent",
+					},
+				};
+			});
+		};
+		await using rig = await Rig.open("fails", { extension });
+		await rig.session.registerNamedSecret("example", secret, { ephemeral: true });
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			by: async () => {
+				hold = true;
+				try {
+					await rig.session.compact();
+				} finally {
+					await rig.session.dispose();
+					release.resolve();
+				}
+			},
+		});
+		await rig.session.waitForIdle();
+		expect(rig.requests).toEqual([]);
+	}, 30_000);
 
 	it("takes no extension context with it to the model once the session is disposed during the summary", async () => {
 		const secret = `artificial-test-value-${crypto.randomUUID()}`;

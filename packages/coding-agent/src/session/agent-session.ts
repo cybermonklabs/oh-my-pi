@@ -9990,6 +9990,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeStateListeners.clear();
 		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
+		// A turn still in its setup would go out after this with the values that the secrets mask.
+		this.#promptSetupAbortController?.abort();
 		this.#secrets.dispose();
 
 		// Event handlers can reopen the append writer while they persist their

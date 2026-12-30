@@ -563,9 +563,11 @@ function firstUnansweredInput(branch: readonly SessionEntry[]): string | undefin
 			if (keptFrom < 0) break;
 			continue;
 		}
+		if (entry.type === "reset_boundary") break;
 		if (entry.type === "message" && entry.message.role === "assistant") break;
-		if (entry.type === "custom_message") first = entry.id;
-		else if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "developer"))
+		if (entry.type === "custom_message") {
+			if (!entry.excludeFromContext) first = entry.id;
+		} else if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "developer"))
 			first = entry.id;
 		if (i === keptFrom) break;
 	}
