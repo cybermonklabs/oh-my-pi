@@ -120,7 +120,7 @@ import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { EntryPatch } from "./entry-patches";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import { DISCARDED_ENTRY_BRANCH_MARKER, type SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
 	type LastMessage,
@@ -984,20 +984,43 @@ export class RecoveryJournal {
 	 * stays after the turn, as the live context holds them: in one step the leaf moves back to the entry before the
 	 * first such message, the turn is appended, and each row from that message on is copied back after it, as
 	 * {@link moveLeaf} keeps later rows. With no such message, or `after` not on the branch read, the turn is appended.
+	 *
+	 * A refused append of the turn, or of a copy, throws with the branch as it ended before the step: the leaf moves
+	 * back to that end, so the rows stored after `after` stay on the branch. A reload builds the branch from the last
+	 * row in the file, so when the step wrote a row before the refusal (the turn, or some of the copies), the move
+	 * back is recorded by a metadata-only marker that discards the turn ({@link SessionManager.discardEntryDurably}
+	 * writes the same kind), and the turn stays off the branch.
 	 */
 	appendTurnAt(guard: JournalGuard, message: AssistantMessage, after: string | undefined): boolean {
 		return this.#row(guard, () => {
+			const manager = this.#host.sessionManager;
 			// `after` was read in this process: the part of the branch the manager holds has it, as in moveLeaf.
-			const branch = this.#host.sessionManager.getLoadedBranch();
+			const branch = manager.getLoadedBranch();
 			const at = after === undefined ? -1 : branch.findLastIndex(entry => entry.id === after);
 			const first = at < 0 ? -1 : branch.findIndex((entry, index) => index > at && lastMessageOf(entry));
 			if (first < 0) {
 				this.#host.appendSessionMessage(message);
 				return;
 			}
-			this.#moveLeaf(branch[first - 1]!.id);
-			this.#host.appendSessionMessage(message);
-			this.#host.sessionManager.appendEntryCopies(branch.slice(first));
+			const end = branch[branch.length - 1]!.id;
+			const parent = branch[first - 1]!.id;
+			this.#moveLeaf(parent);
+			let turnEntry: string | null = null;
+			try {
+				this.#host.appendSessionMessage(message);
+				turnEntry = manager.getLeafId();
+				manager.appendEntryCopies(branch.slice(first));
+			} catch (error) {
+				const written = manager.getLeafId();
+				this.#moveLeaf(end);
+				if (written !== parent) {
+					manager.branchWithSummary(end, "", {
+						kind: DISCARDED_ENTRY_BRANCH_MARKER,
+						discardedEntryId: turnEntry ?? written,
+					});
+				}
+				throw error;
+			}
 		});
 	}
 
