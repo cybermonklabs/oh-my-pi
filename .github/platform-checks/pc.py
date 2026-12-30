@@ -331,6 +331,23 @@ NAMESPACE_TESTS = {
 }
 
 
+def reach_doubt(reach, recorded):
+    """Why a `reaches` line stands for nothing, or "" when it stands. It must name the sha256 the build
+    recorded (meta.env's obash_sha256) and a descriptor route: leg.sh hands the probe that record,
+    so a line that names no digest, another digest, or the path as its route, or that has no
+    recorded digest beside it, is no reading of the obash this job built."""
+    if not re.fullmatch(r"[0-9a-f]{64}", recorded):
+        return "there is no recorded sha256 to compare it with"
+    m = re.search(r": sha256 ([0-9a-f]{64}) \(run by ([^)]*)\)", reach)
+    if not m:
+        return "it names no sha256 and no route"
+    if m.group(1) != recorded:
+        return f"it names sha256 {m.group(1)}, and the build recorded {recorded}"
+    if m.group(2) not in ("descriptor by execveat", "descriptor by /proc"):
+        return f"it ran by {m.group(2)}, which does not tie the program that ran to the digest"
+    return ""
+
+
 def reach_refusal(meta, runnable):
     """(why one leg's passes stand for nothing, the tests that covers), or ("", ()) when they stand.
 
@@ -343,13 +360,16 @@ def reach_refusal(meta, runnable):
     if not needs:
         return "", ()
     reach = meta.get("reach", "")
-    if reach.startswith("reaches "):
-        return "", ()
     # The digest the build job recorded (build.env's obash_sha256, carried to the leg in the
     # archive) is named here: a leg with no recorded digest is the case the probe refuses, and
     # the reader of the report should see which of the two it was.
     recorded = meta.get("obash_sha256", "")
     said = f"the build recorded sha256 {recorded}" if recorded else "the build recorded no obash digest"
+    if reach.startswith("reaches "):
+        doubt = reach_doubt(reach, recorded)
+        if not doubt:
+            return "", ()
+        said = f"{said}; the success line is no reading: {doubt}"
     return (f"{len(needs)} test(s) of this leg need a user namespace ({', '.join(n for _, n in needs[:3])}) and it "
             f"was not read, so a test that returns early without one still reads as a pass: {said}; "
             f"REACH {reach or 'no reach line in its meta.env'}"), tuple(needs)
@@ -963,7 +983,8 @@ def classifier_selftest():
         # that ran obash, and a leg that selected no such test, each leave the passes a PASS.
         passed = [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")]
         ns = set(NAMESPACE_TESTS)
-        reached = {"platform": "ubuntu", "reach": 'reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'}
+        reached = {"platform": "ubuntu", "obash_sha256": "b" * 64,
+                   "reach": f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by descriptor by execveat), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]"}
         refused = {"platform": "ubuntu",
                    "reach": "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"}
 
@@ -998,6 +1019,28 @@ def classifier_selftest():
                                **refusal({"platform": "ubuntu", "obash_sha256": "a" * 64,
                                           "reach": "does not reach /p/target/debug/obash: exit 126"},
                                          {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))[0], None)))
+        # A success line stands only beside the digest the build recorded, and only when it names
+        # that digest and a descriptor route (reach_doubt). The first row is the control.
+        zmw_only = {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}
+        for label, meta_, want in (
+                ("a success line naming the recorded sha256 and a descriptor route passes (the control)",
+                 dict(reached), "PASS ("),
+                ("a success line with no recorded sha256 beside it is UNKNOWN",
+                 {k: v for k, v in reached.items() if k != "obash_sha256"}, "UNKNOWN (1 test(s)"),
+                ("a success line beside an empty recorded sha256 is UNKNOWN", dict(reached, obash_sha256=""),
+                 "UNKNOWN (1 test(s)"),
+                ("a success line naming another sha256 than the recorded one is UNKNOWN",
+                 dict(reached, obash_sha256="c" * 64), "UNKNOWN (1 test(s)"),
+                ("a success line naming no sha256 is UNKNOWN",
+                 dict(reached, reach='reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'),
+                 "UNKNOWN (1 test(s)"),
+                ("a success line run by name is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "name")), "UNKNOWN (1 test(s)")):
+            rows.append((label, want, classify(r, ig, reports(passed), 1, **refusal(meta_, zmw_only))))
+        rows.append(("  the UNKNOWN names both digests",
+                     "the build recorded sha256 " + "c" * 64 + "; the success line is no reading: it names sha256 "
+                     + "b" * 64 + ", and the build recorded " + "c" * 64,
+                     (reach_refusal(dict(reached, obash_sha256="c" * 64), zmw_only)[0].partition("pass: ")[2], None)))
         rows.append(("a probe that ran and did not reach obash is UNKNOWN too",
                      "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not "
                      "read, so a test that returns early without one still reads as a pass: the build recorded no obash "
@@ -1240,7 +1283,7 @@ def refusal_selftest():
     52524952572 is the live case: `ubuntu head user` UNKNOWN with three rows reading PASS 1/1)."""
     head, base, plant, planted = "1" * 40, "2" * 40, "3" * 40, "4" * 40
     binary, name = sorted(NAMESPACE_TESTS)[0]
-    reached = 'reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'
+    reached = f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by descriptor by execveat), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]"
     refused = "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"
     listing = json.dumps({"rust-suites": {binary: {"testcases": {
         name: {"ignored": False, "filter-match": {"status": "matches"}}}}}})
@@ -1254,7 +1297,7 @@ def refusal_selftest():
                 d = root / "results" / f"pc-results-ubuntu-{tree}-user-1-a1"
                 d.mkdir(parents=True)
                 (d / "meta.env").write_text(f"platform=ubuntu\ntree={tree}\nwho=user\nleg=1\noffset=0\ncount=1\n"
-                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nreach={reach}\n", encoding="utf-8")
+                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nobash_sha256={'b' * 64}\nreach={reach}\n", encoding="utf-8")
                 (d / "list.json").write_text(listing, encoding="utf-8")
                 (d / "junit.xml").write_bytes(_junit([[(binary, name, status)]]))
                 if tree != "plant":
@@ -1319,7 +1362,7 @@ def refusal_selftest():
                 d = root / "results" / f"pc-results-ubuntu-head-user-{i}-a1"
                 d.mkdir(parents=True)
                 (d / "meta.env").write_text(f"platform=ubuntu\ntree=head\nwho=user\nleg={i}\noffset={i - 1}\ncount=1\n"
-                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nreach={reach}\n", encoding="utf-8")
+                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nobash_sha256={'b' * 64}\nreach={reach}\n", encoding="utf-8")
                 (d / "list.json").write_text(listing, encoding="utf-8")
                 (d / "junit.xml").write_bytes(_junit([[(binary, name, status)]]))
                 legs.append({"platform": "ubuntu", "runner": "ubuntu-24", "tree": "head", "build": "head",
@@ -1552,8 +1595,21 @@ def archive_selftest():
     return bad
 
 
+def probe_selftest():
+    """reach-probe.py's own rows (its --selftest): four rows, none red."""
+    p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "reach-probe.py"), "--selftest"],
+                       capture_output=True, text=True, timeout=300)
+    print(p.stdout + p.stderr, end="")
+    rows = p.stdout.count(" reach-probe: ")
+    if p.returncode != 0 or rows != 4:
+        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 4")
+        return 1
+    return 0
+
+
 def selftest():
     bad = classifier_selftest()
+    bad = probe_selftest() or bad
     bad = attempts_selftest() or bad
     bad = archive_selftest() or bad
     bad = refusal_selftest() or bad

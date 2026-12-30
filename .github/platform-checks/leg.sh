@@ -91,8 +91,9 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		d=$(dirname "$d")
 	done
 	# The probe (reach-probe.py beside this script, the same text as the gVisor rows') opens the
-	# binary once without following a link, hashes that one descriptor and runs it through
-	# /proc/self/fd, so the digest it reports is the digest of what ran. It reads "reaches" only
+	# binary once without following a link, hashes that one descriptor and runs that descriptor
+	# (execveat, else /proc/<pid>/fd/N, never the path), so the digest it reports is the digest
+	# of what ran; the file must hash the same after the run. It reads "reaches" only
 	# when the file is the one this job recorded after the build (sha256) and its answer to
 	# obash's own --supported flag decodes whole, as JSON, into a list of feature names holding
 	# job-control. Weaker readings each let something else through: a version line is printed by
@@ -101,7 +102,7 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 	# executable, may still fail to run (a file whose interpreter is missing exits 127);
 	# `timeout` alone did not say so, because its execvp falls back to /bin/sh where execve gives
 	# ENOEXEC, so an empty mode-0755 obash exited 0 through that shell and read "reaches". The
-	# probe's own bound ends a program that ignores TERM. Anything else is no reading of the path
+	# probe's own bound (SIGKILL at 20 s) ends a program that ignores TERM. Anything else is no reading of the path
 	# and reads UNKNOWN: an archive of another crate carries no obash, and GitHub's runner user
 	# cannot write /proc/self/uid_map, so the user legs read UNKNOWN there. A leg that selected
 	# a test needing such a namespace does not pass on that reading: pc.py (NAMESPACE_TESTS)
