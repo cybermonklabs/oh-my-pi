@@ -20,6 +20,7 @@ import {
 	appendDocumentId,
 	appendOperationId,
 	appendRequestText,
+	carriedPositions,
 	cutParts,
 	findAppendState,
 	findUnfinishedClaim,
@@ -92,6 +93,13 @@ interface RetainOwnership {
 	signal?: AbortSignal;
 }
 
+/** A session the retainer saw its manager hold, with the entry list that a fork or a switch replaces and leaves as it was. */
+interface SeenSession {
+	headerId: string;
+	sessionFile: string | undefined;
+	entries: readonly SessionEntry[];
+}
+
 /**
  * How the bank answered one write: `sent` (accepted), `conflict` (409: its operation id is in use,
  * nothing was written), `no-text` (400 on an append to a bank that keeps no document text) or
@@ -132,6 +140,15 @@ function retentionEntries(sessionManager: SessionManager): readonly SessionEntry
 	return start === 0 ? entries : entries.slice(start);
 }
 
+/** The session `sessionManager` holds now; undefined when it holds none with a header. */
+function seenSession(sessionManager: SessionManager | undefined): SeenSession | undefined {
+	if (!sessionManager) return undefined;
+	const headerId = sessionManager.getHeader?.()?.id;
+	const entries = sessionManager.getEntriesView?.();
+	if (!headerId || !entries) return undefined;
+	return { headerId, sessionFile: sessionManager.getSessionFile?.(), entries };
+}
+
 /**
  * The append-mode retains of one Hindsight session state. A document's first write, a write after
  * `/memory enqueue` or after the client lost track of what the document holds (`replaceNext`), and
@@ -157,11 +174,43 @@ export class HindsightAppendRetainer {
 	#heldForced = false;
 	#heldOwnership?: Omit<RetainOwnership, "signal">;
 	#disposed = false;
+	/** The session {@link noteSession} saw last. */
+	#seen?: SeenSession;
 
 	/** `requestRetain` queues a retain of the state, as a turn end or `/memory enqueue` does. */
 	constructor(host: AppendRetainHost, requestRetain: (kind: "auto" | "forced") => void) {
 		this.#host = host;
 		this.#requestRetain = requestRetain;
+		this.#seen = seenSession(host.session?.sessionManager);
+	}
+
+	/**
+	 * Notes the session the manager holds now. When it is a fork or a branch of the session noted
+	 * before (a new header whose `parentSession` names that session's file, or neither has a file),
+	 * writes into the copy the markers that {@link carriedPositions} names, read from the source's
+	 * entries as the fork left them. AgentSession reaches this through
+	 * `HindsightSessionState.setSessionId` right after each branch; each retain and turn end also calls it.
+	 */
+	noteSession(): void {
+		const sessionManager = this.#host.session?.sessionManager;
+		const seen = this.#seen;
+		const now = seenSession(sessionManager);
+		this.#seen = now;
+		if (!sessionManager || !seen || !now || this.#host.config.retainMode !== "append") return;
+		if (now.headerId === seen.headerId || now.entries === seen.entries) return;
+		if (sessionManager.getHeader()?.parentSession !== seen.sessionFile) return;
+		for (const { scope, lastEntryId } of carriedPositions(now.entries, seen.entries)) {
+			persistAppendMarker(sessionManager, {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				lastEntryCodes: toCodes(lastEntryId),
+				documentCodes: toCodes(appendDocumentId(now.headerId, scope)),
+				lastOperationCodes: [],
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+			});
+		}
 	}
 
 	/**
@@ -176,6 +225,7 @@ export class HindsightAppendRetainer {
 		signal?: AbortSignal,
 	): Promise<number | undefined> {
 		const { config, bankId } = this.#host;
+		this.noteSession();
 		const forced = kind === "forced";
 		const sessionManager = this.#host.session.sessionManager;
 		const ownership = this.#ownership(sessionManager, signal);
@@ -334,6 +384,7 @@ export class HindsightAppendRetainer {
 	/** Stops the held retry; a later retain sends nothing more for a held session. */
 	dispose(): void {
 		this.#disposed = true;
+		this.#seen = undefined;
 		this.#clearHeld();
 	}
 

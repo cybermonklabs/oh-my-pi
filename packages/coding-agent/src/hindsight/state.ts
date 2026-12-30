@@ -530,6 +530,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		// AgentSession rekeys right after a fork or a branch: the copy takes its source's append position.
+		this.#appendRetainer.noteSession();
 	}
 
 	resetConversationTracking(): void {
@@ -541,6 +543,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
+		this.#appendRetainer.noteSession();
 	}
 
 	/**
@@ -1133,6 +1136,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// a yielded pause is the model finishing its turn while such work keeps the run
 			// open. Non-yielded pauses continue the model's own work (retry, compaction).
 			if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+				this.#appendRetainer.noteSession();
 				void this.#requestRetain("auto");
 				// Drain any queued tool-initiated retain calls now that the turn
 				// is settled. The queue is also debounced/size-bounded, but

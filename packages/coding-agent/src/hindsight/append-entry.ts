@@ -314,6 +314,80 @@ export function newestClaim(entries: readonly SessionEntry[], scope: string): st
 	return undefined;
 }
 
+/** Each scope that an append marker, an append claim or a `last-turn` marker of an earlier release names, and whether a marker names it. */
+function positionScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
+	const scopes = new Map<string, boolean>();
+	for (const entry of entries) {
+		if (entry.type !== "custom") continue;
+		const data = entry.data;
+		if (entry.customType === HINDSIGHT_APPEND_ENTRY_TYPE && isHindsightAppendEntryData(data)) {
+			scopes.set(fromCodes(data.scopeCodes), true);
+		} else if (entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE && isHindsightAppendPendingEntryData(data)) {
+			const scope = fromCodes(data.scopeCodes);
+			if (!scopes.has(scope)) scopes.set(scope, false);
+		} else if (
+			entry.customType === HINDSIGHT_RETAIN_ENTRY_TYPE &&
+			isRecord(data) &&
+			data.version === 1 &&
+			typeof data.scope === "string" &&
+			typeof data.lastEntryId === "string"
+		) {
+			scopes.set(isCodes(data.scopeCodes) ? fromCodes(data.scopeCodes) : data.scope, true);
+		}
+	}
+	return scopes;
+}
+
+/** A marker a fork's copy needs: the position of `scope` at `lastEntryId`, or at the copy's start for `""`. */
+export interface CarriedPosition {
+	scope: string;
+	lastEntryId: string;
+}
+
+/**
+ * The markers that `copy`, a fork or branch of `source`, needs so that it sends nothing that its
+ * source sent or claimed. A copy starts with the source's entries from the start to the fork
+ * point, and the marker of the fork point's own write is a child of that entry, so the copy does
+ * not hold it. Per scope: a marker at the newest copied message at or before the source's
+ * position or its unfinished claim's last entry, when the copy's own position is older; or a start
+ * marker when the source has a position but the copy holds no message before it. Either marker
+ * also ends each claim that the copy took from its source unfinished: the source's next retain
+ * sends that claim again to the source's document, so the copy must not.
+ */
+export function carriedPositions(copy: readonly SessionEntry[], source: readonly SessionEntry[]): CarriedPosition[] {
+	const scopes = positionScopes(source);
+	if (scopes.size === 0) return [];
+	const sourceIndex = new Map(source.map((entry, index) => [entry.id, index]));
+	// The copied messages: the copy's leading entries that the source holds. A copy adds its own after them.
+	const held: Array<{ entryId: string; index: number }> = [];
+	for (const entry of copy) {
+		const index = sourceIndex.get(entry.id);
+		if (index === undefined) break;
+		if (entry.type === "message") held.push({ entryId: entry.id, index });
+	}
+	if (held.length === 0) return [];
+	const carried: CarriedPosition[] = [];
+	for (const [scope, hasMarker] of scopes) {
+		const unfinished = findUnfinishedClaim(source, scope);
+		const furthest = Math.max(
+			retainedPosition(source, scope).index,
+			unfinished ? (sourceIndex.get(unfinished.lastEntryId) ?? -1) : -1,
+		);
+		const done = held.findLast(record => record.index <= furthest);
+		const own = retainedPosition(copy, scope);
+		if (done) {
+			// The copy's own position in the source's order; one at an entry that the copy added is newer.
+			const ownIndex = own.index === -1 ? -1 : (sourceIndex.get(copy[own.index].id) ?? Number.POSITIVE_INFINITY);
+			if (ownIndex < done.index || (ownIndex === done.index && findUnfinishedClaim(copy, scope))) {
+				carried.push({ scope, lastEntryId: done.entryId });
+			}
+		} else if ((hasMarker || unfinished) && own.index === -1 && !own.start) {
+			carried.push({ scope, lastEntryId: "" });
+		}
+	}
+	return carried;
+}
+
 /**
  * The document of a session's append retains to `scope`: the session header id (stable over
  * `/clear`, a resume and a switch back; a fork mints its own) and the first 32 hex digits of the
