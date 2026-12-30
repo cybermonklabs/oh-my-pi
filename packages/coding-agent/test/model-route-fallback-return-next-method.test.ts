@@ -17,6 +17,7 @@ import {
 	routesOf,
 	seedTurns,
 	settle,
+	SOL_ROUTE,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
@@ -340,3 +341,62 @@ it.each(["shake", "snapcompact", "no-reduction"])(
 	},
 	25_000,
 );
+
+it("a native failure from before the switch to Opus does not end the hold of the background handoff", async () => {
+	const run = async (fallbackReturn: string) => {
+		let maintenance: SessionMaintenance | undefined;
+		const check = SessionMaintenance.prototype.checkCompaction;
+		const capture = spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(function (
+			this: SessionMaintenance,
+			...args
+		) {
+			maintenance = this;
+			return check.apply(this, args);
+		});
+		const compact = spyOn(compaction, "compact").mockRejectedValue(NATIVE_FAILED());
+		try {
+			const { live, requests } = detour({
+				model: rows.sol,
+				chains: { [OPUS_ROUTE]: [SOL_ROUTE] },
+				seed: sessionManager => seedTurns(sessionManager, rows.sol, 8),
+				settings: {
+					"retry.fallbackReturn": fallbackReturn,
+					"retry.fallbackReturnMaxTokens": 0,
+					"retry.maxDelayMs": 5,
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": true,
+					"compaction.midTurnEnabled": false,
+					"compaction.autoContinue": false,
+					"compaction.methodOrder": ["remote", "handoff"],
+					"compaction.thresholdTokens": 400_000,
+				},
+				answer: (model, attempt) =>
+					routeOf(model) === OPUS_ROUTE && attempt === 1 ? RATE_LIMITED : { content: ["## Goal\nShort summary"] },
+			});
+			// GPT is the requested model: its background native compaction runs and fails for good.
+			await turn(live, "first, on GPT");
+			if (!maintenance) throw new Error("no maintenance captured");
+			maintenance.maybeStartSpeculativeCompaction(390_000, 922_000);
+			await maintenance.speculationCompletion;
+			expect(compact.mock.calls.map(([, model]) => routeOf(model))).toEqual([SOL_ROUTE]);
+			// The user switches to Opus, which cannot read GPT's native result: `remote` leaves the method order.
+			await live.setModel(rows.opus);
+			await turn(live, "second, refused by Opus");
+			expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+			pastCooldown(OPUS_ROUTE);
+			expect(rows.isCooling(OPUS_ROUTE)).toBe(false);
+			maintenance.maybeStartSpeculativeCompaction(390_000, 922_000);
+			await maintenance.speculationCompletion;
+			expect(maintenance.speculationState).toBe("armed");
+			expect(compact).toHaveBeenCalledTimes(1);
+			return requests.filter(request => request.by === "side").map(request => request.route);
+		} finally {
+			capture.mockRestore();
+			compact.mockRestore();
+			rows.registry.clearSuppressedSelectors();
+		}
+	};
+	// Opus could serve the handoff; only the hold keeps it, and the whole context, on GPT.
+	expect(await run("cooldown")).toEqual([OPUS_ROUTE]);
+	expect(await run("compaction")).toEqual([SOL_ROUTE]);
+}, 25_000);

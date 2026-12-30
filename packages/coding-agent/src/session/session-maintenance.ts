@@ -2859,7 +2859,12 @@ export class SessionMaintenance {
 		if (!preparation) return clear();
 		const signal = run.controller.signal;
 		// `remote` was passed over because its native attempt failed for good this cycle: route as after a failed call.
-		const afterFailedRequest = method !== "remote" && this.#nativeSpeculationFailed(model);
+		// With `remote` out of the method order (a route of the session cannot read its result), it was not passed over
+		// for that failure, which an earlier requested model's cycle may have left behind.
+		const afterFailedRequest =
+			method !== "remote" &&
+			resolveCompactionMethodOrder(settings.methodOrder).includes("remote") &&
+			this.#nativeSpeculationFailed(model);
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
 			const generated = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
