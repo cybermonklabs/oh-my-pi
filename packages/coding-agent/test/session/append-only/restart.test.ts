@@ -10,10 +10,12 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTodoEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { answer as messagesAnswer, textOf } from "../../helpers/anthropic-gateway";
 import { responsesTextAnswer } from "../../helpers/openai-gateway";
 import {
+	APPEND_ONLY_TARGETS,
 	call,
 	changePersonality,
 	committedHeadEntries,
@@ -81,6 +83,8 @@ for (const kind of ["lapse", "appended-text", "setting", "held-due"] as const) {
 	});
 }
 
+const additions = (body: WireRequest) => body.input?.filter(item => item.type === "additional_tools");
+
 for (const kind of ["tool-added", "tool-removed", "declaration-changed"] as const) {
 	inventory(`restart-${kind}`, () => {
 		const original = lookupTool();
@@ -113,11 +117,82 @@ for (const kind of ["tool-added", "tool-removed", "declaration-changed"] as cons
 				const [first, before, after] = logical(requests);
 				expectPrefix({ ...before!, tools: first!.tools }, after!);
 				expectAddedTool(first!, before!, kind === "tool-added" ? original.name : added.name);
-				const additions = (body: WireRequest) => body.input?.filter(item => item.type === "additional_tools");
 				expect(additions(after!), "additional tool declarations at restart").toEqual(additions(before!));
 			},
 		};
 	});
+}
+
+/**
+ * A tool an `additional_tools` item added stays where it was sent after a restart: the restarted session starts
+ * with it ("by-settings"), gets it back only after its first request ("not-yet-back"), or gets it back with a new
+ * description ("defined-anew"), which goes by value at the end of `input`.
+ */
+for (const kind of ["by-settings", "not-yet-back", "defined-anew"] as const) {
+	const redefined = { ...lookupTool(), description: "Find a record by its new key." };
+	inventory(
+		`restart-carried-tool-${kind}`,
+		() => ({
+			count: kind === "defined-anew" ? 3 : 4,
+			options:
+				kind === "by-settings"
+					? { toolNames: undefined, settings: Settings.isolated({ ...defaultSettings, "todo.enabled": false }) }
+					: {},
+			async drive({ session, settings, setClock }) {
+				await session.prompt("First turn.");
+				if (kind === "by-settings") {
+					cfgTodoEnabled.override(settings, true);
+					// As in tools.test.ts: one microtask turn lets the settings listeners start before this reconcile.
+					await Promise.resolve();
+					await session.reconcileBuiltinTools();
+					await session.prompt("After enabling the todo tool.");
+					setClock(7);
+					await session.prompt("After the hold deadline.");
+					return;
+				}
+				await session.refreshRpcHostTools([lookupTool()]);
+				await session.prompt("After adding the tool.");
+			},
+			restarts: [
+				{
+					options:
+						kind === "by-settings"
+							? {
+									toolNames: undefined,
+									settings: Settings.isolated({ ...defaultSettings, "todo.enabled": true }),
+								}
+							: {},
+					async drive({ session }) {
+						if (kind === "defined-anew") await session.refreshRpcHostTools([redefined]);
+						await session.prompt("After restarting.");
+						if (kind !== "not-yet-back") return;
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("After the tool is back.");
+					},
+				},
+			],
+			assert(requests) {
+				const sent = logical(requests);
+				const carried = sent.findIndex(request => additions(request)?.length);
+				expect(carried, "an item added the tool before the restart").toBeGreaterThan(0);
+				const before = sent[carried]!;
+				const restarted = kind === "by-settings" ? sent.slice(3) : sent.slice(2);
+				for (const [index, after] of restarted.entries()) {
+					if (kind === "defined-anew") {
+						expect(
+							additions(after)?.slice(additions(before)!.length),
+							"the new description goes by value",
+						).toMatchObject([{ tools: [{ name: redefined.name, description: redefined.description }] }]);
+					} else {
+						expect(additions(after), `additional tool declarations ${index + 1} after the restart`).toEqual(
+							additions(before),
+						);
+					}
+				}
+			},
+		}),
+		APPEND_ONLY_TARGETS,
+	);
 }
 
 /** Rewrites the session file to its header and messages: a transcript from a release that wrote no head. */
