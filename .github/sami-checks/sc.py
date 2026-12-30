@@ -5466,6 +5466,63 @@ def selftest():
     check("a gVisor unit whose log cannot be read says its absence records are unread",
           (gv_nolog["status"], bool(gv_nolog.get("absent_unread")), host_nolog["status"], bool(host_nolog.get("absent_unread"))),
           ("UNKNOWN", True, "UNKNOWN", False))
+    # The command lines gvisor-run.sh calls pass --absent on: `sc.py libtest`, `gv-control`,
+    # `nextest` and `retried`, each run as the runner runs it. The rows above call the parsers
+    # themselves, so an arm that dropped the directory still passed them. On a gVisor row a run
+    # that names no records is unread, so each arm reads PASS (or `pass`) only when it hands the
+    # directory on: with --absent and no record, PASS; with records that hold the test, its pass
+    # is a skip; without --absent, UNKNOWN (or `fail`), the control that the flag decides it.
+    sc_self = os.path.abspath(__file__)
+
+    def arm(*args):
+        """What one command line printed: a unit's status, self-skips and absent_unread, or a retry's outcome."""
+        proc = subprocess.run([sys.executable, sc_self, *args], capture_output=True, text=True)
+        if proc.returncode:
+            return ("exit", proc.returncode, proc.stderr.strip()[-200:])
+        if not proc.stdout.startswith("{"):
+            return proc.stdout.strip()
+        r = json.loads(proc.stdout)
+        return (r["status"], r["self_skipped"], bool(r.get("absent_unread")))
+
+    def own(r):
+        return (r["status"], r["self_skipped"], bool(r.get("absent_unread")))
+
+    olog = os.path.join(rt, "orphan.log")
+    open(olog, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        [{"type": "suite", "event": "started", "test_count": len(ORPHAN_CONTROL_TESTS)}]
+        + [e for t in ORPHAN_CONTROL_TESTS for e in ({"type": "test", "event": "started", "name": t},
+                                                    {"type": "test", "event": "ok", "name": t, "exec_time": 0.1})]
+        + [{"type": "suite", "event": "ok", "passed": len(ORPHAN_CONTROL_TESTS), "failed": 0, "ignored": 0,
+            "measured": 0, "filtered_out": 0}])))
+    junit_ro = os.path.join(rt, "ro.junit.xml")
+    open(junit_ro, "w").write('<testsuites><testsuite name="pi-builtins" tests="1">'
+                              '<testcase classname="pi-builtins" name="x::ro" time="1.0"/></testsuite></testsuites>')
+    lib = [rlog, "0", "1", "gv-set-root", "pi-shell::x", "root"]
+    ctl = [olog, "0", "1", "gv-orphan-root", "testkit::suites::orphan_jobs", "root"]
+    nxa = [junit_ro, "0", "1", "gv-builtins-root", "pi-builtins", "root"]
+    arms_got, arms_want = {}, {}
+    for where, flag in (("no record", ["--absent", empty_records]), ("records hold the test", ["--absent", held]),
+                        ("no --absent (the control)", [])):
+        kw = {"absent_dir": flag[1]} if flag else {}
+        arms_got[f"libtest, {where}"] = arm("libtest", *lib, *flag)
+        arms_want[f"libtest, {where}"] = own(parse_libtest(*lib, **kw))
+        arms_got[f"gv-control, {where}"] = arm("gv-control", *ctl, *flag)
+        arms_want[f"gv-control, {where}"] = own(gv_control(*ctl, **kw))
+        arms_got[f"nextest, {where}"] = arm("nextest", *nxa, *flag)
+        arms_want[f"nextest, {where}"] = own(parse_junit(*nxa, (0,), (100,), **kw))
+        for how, rpath in (("arm", os.path.join(rt, "arm-retry.json")), ("own", os.path.join(rt, "own-retry.json"))):
+            json.dump(result("gv-set-root", "pi-shell::x", "root", "FAIL", 101, 1, failed=1,
+                             tests=[("ro", 1.0)], failures=["ro"]), open(rpath, "w"))
+        arms_got[f"retried, {where}"] = arm("retried", os.path.join(rt, "arm-retry.json"), "ro", rlog,
+                                            "the binary again, as root", *flag)
+        arms_want[f"retried, {where}"] = record_retry(os.path.join(rt, "own-retry.json"), "ro", rlog,
+                                                      "the binary again, as root", **kw)
+    check("the libtest, gv-control, nextest and retried command lines pass --absent on", arms_got, arms_want)
+    check("  the control: the flag decides it (no record PASS and pass, records skip, no flag UNKNOWN and fail)",
+          {k: (v[0] if isinstance(v, tuple) else v) for k, v in arms_want.items() if k.startswith(("libtest", "retried"))},
+          {"libtest, no record": "PASS", "retried, no record": "pass", "libtest, records hold the test": "UNKNOWN",
+           "retried, records hold the test": "skip", "libtest, no --absent (the control)": "UNKNOWN",
+           "retried, no --absent (the control)": "fail"})
     shutil.rmtree(rt, ignore_errors=True)
     # A unit two jobs reported is rejected, and neither of its records lends a pass: with a
     # uid 1000 pass beside a uid 1000 self-skip of the same test, the pass used to cover root's
