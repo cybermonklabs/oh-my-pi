@@ -482,9 +482,11 @@ test("every error the store authors is a StoreError, so none loses its message t
 	// reach StoreError. FenceLockRefused uses the second form, so this must see it.
 	expect(source.match(/new Error\(\s*[`"]SqlSessionStorage:/g) ?? []).toEqual([]);
 	// Bounded so the span cannot run from one class into a later class's `super`, which would report a
-	// class that does not author the message at all.
+	// class that does not author the message at all: an exported class starts a new span too.
 	const supers = [
-		...source.matchAll(/class (\w+) extends (\w+) \{(?:(?!\nclass )[\s\S])*?super\(\s*[`"]SqlSessionStorage:/g),
+		...source.matchAll(
+			/class (\w+) extends (\w+) \{(?:(?!\n(?:export )?(?:abstract )?class )[\s\S])*?super\(\s*[`"]SqlSessionStorage:/g,
+		),
 	];
 	// A control: the subclass form exists in the file, so this list is matched against something.
 	expect(supers.length).toBeGreaterThan(0);

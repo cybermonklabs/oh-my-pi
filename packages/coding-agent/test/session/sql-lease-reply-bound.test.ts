@@ -6,14 +6,20 @@
  * its COMMIT's answer; a lease check's covers its statements. On PostgreSQL the store closes the connection of the
  * attempt it gave up on, so the server ends that attempt's transaction and its locks. Each case has a control where
  * the answer is not kept: it shows the statement is the one the case means, and the write lands.
+ *
+ * A lease check of claims the store holds that the bound gave up on had sent no write, so the store sends the write
+ * once more on a new connection: a stall on every connection fails the write within two bounds and keeps the lease,
+ * and a stall on the first connection alone lands the write once. A write whose COMMIT was sent is never sent again
+ * on its own: a read of the database decides it.
  */
 import { expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type {
-	SqlSessionStorage,
-	SqlSessionStorageClient,
-	SqlSessionStorageTransaction,
+import {
+	LEASE_REPLY_BOUND_MS,
+	type SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -38,16 +44,30 @@ const SETTLE_BY_MS = 7_500;
  */
 const UNCONFIRMED_SETTLE_BY_MS = SETTLE_BY_MS + 2_500;
 
+/**
+ * The longest a write waits for a lease check that stalls on every connection, from its first check's answer: the
+ * bound of that attempt and of the one the store sends once more on a new connection. The slack is the timers' and
+ * the closes' own time on a loaded machine; a third attempt would add a whole bound.
+ */
+const TWO_BOUNDS_MS = 2 * LEASE_REPLY_BOUND_MS;
+const TWO_BOUNDS_SLACK_MS = 750;
+
 /** A statement a case keeps the answer of: its text, its values, and what its connection sent before it. */
 type Target = (query: string, values: readonly unknown[] | undefined, before: readonly string[]) => boolean;
 
 /** The kept answer of a case, and what the store's client did around it. */
 class Hold {
 	armed = false;
+	/** Keep the answer of every statement the case names, on every connection, not only the first one's. */
+	every = false;
+	/** With {@link every}, how many answers the case keeps at most: the statements past them run as they are. */
+	keepAtMost = Number.POSITIVE_INFINITY;
 	matched = false;
 	matchedAt = Number.POSITIVE_INFINITY;
-	/** PostgreSQL: the server process of the kept statement's connection. */
-	backendPid = 0;
+	/** How many answers the case kept: one for each attempt of the write that reached the statement. */
+	kept = 0;
+	/** PostgreSQL: the server process of each kept statement's connection. */
+	readonly backendPids: number[] = [];
 	/** Connections and transactions of the store's client still open: the attempt left ends with them. */
 	open = 0;
 	/** When each lease insert was sent, once armed. */
@@ -67,12 +87,18 @@ class Hold {
 		return query.includes(this.db.leaseTable) && /INSERT INTO/i.test(query);
 	}
 
+	/** Whether the case still keeps the answer of a statement it names. */
+	get keeping(): boolean {
+		return this.armed && (this.every ? this.kept < this.keepAtMost : !this.matched);
+	}
+
 	async #keep(executor: SqlSessionStorageTransaction): Promise<void> {
 		this.matched = true;
-		this.matchedAt = performance.now();
+		this.kept++;
+		this.matchedAt = Math.min(this.matchedAt, performance.now());
 		if (this.db.adapter === "postgres") {
 			const [row] = (await executor.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{ pid: number }>;
-			this.backendPid = Number(row?.pid);
+			this.backendPids.push(Number(row?.pid));
 		}
 		this.reached.resolve();
 		if (this.blocked) await this.go.promise;
@@ -85,7 +111,7 @@ class Hold {
 				const before = [...sent];
 				sent.push(query);
 				const result = await target.unsafe(query, values);
-				if (this.armed && !this.matched && this.target(query, values as unknown[] | undefined, before)) {
+				if (this.keeping && this.target(query, values as unknown[] | undefined, before)) {
 					await this.#keep(target);
 				}
 				return result;
@@ -102,7 +128,7 @@ class Hold {
 				try {
 					const sent: string[] = [];
 					const result = await client.transaction(connection => work(this.executor(connection, sent)));
-					if (this.armed && !this.matched && this.transactionTarget?.(sent)) await this.#keep(client);
+					if (this.keeping && this.transactionTarget?.(sent)) await this.#keep(client);
 					return result;
 				} finally {
 					this.open--;
@@ -140,13 +166,19 @@ class Hold {
 		};
 	}
 
-	/** PostgreSQL: the kept connection's server process's state, `null` once it is gone; read for up to a second. */
+	/**
+	 * PostgreSQL: the state of a kept connection's server process that is still there, `null` once every one is
+	 * gone; read for up to a second.
+	 */
 	async backendGone(): Promise<string | null> {
 		if (this.db.adapter !== "postgres") return null;
-		const state = async () =>
-			((await this.db.sql("SELECT state FROM pg_stat_activity WHERE pid = @1", [this.backendPid]))[0]?.state as
-				| string
-				| undefined) ?? null;
+		const state = async () => {
+			for (const pid of this.backendPids) {
+				const [row] = await this.db.sql("SELECT state FROM pg_stat_activity WHERE pid = @1", [pid]);
+				if (row) return `${pid}: ${String(row.state)}`;
+			}
+			return null;
+		};
 		const until = performance.now() + 1_000;
 		let now = await state();
 		while (now !== null && performance.now() < until) {
@@ -166,12 +198,17 @@ interface Session {
 	notices: Array<{ name: string; at: number }>;
 }
 
-async function openSession(
+/** What a case wraps the store's client in: a {@link Hold}, or a {@link CommitLoss}. */
+interface ClientWrap {
+	wrap(client: SqlSessionStorageClient): SqlSessionStorageClient;
+}
+
+async function openSession<H extends ClientWrap>(
 	cleanup: AsyncDisposableStack,
 	adapter: "postgres" | "mysql",
 	url: string,
-	hold: (db: LeaseDb) => Hold,
-): Promise<Session & { hold: Hold }> {
+	hold: (db: LeaseDb) => H,
+): Promise<Session & { hold: H }> {
 	const temp = TempDir.createSync("@omp-lease-reply-bound-");
 	cleanup.defer(() => temp.removeSync());
 	useAgentDir(cleanup, temp.join("agent"));
@@ -218,8 +255,15 @@ function phaseHold(db: LeaseDb, phase: Phase, blocked: boolean, file: () => stri
 				(query, _values, before) => /^COMMIT\b/.test(query) && before.some(insert),
 				sent => db.adapter === "mysql" && sent.some(insert),
 			);
-		case "fence":
-			return new Hold(db, blocked, query => isFence(db, query));
+		case "fence": {
+			// The stall holds on every connection the batch's write uses: the attempt the store sends once more stalls
+			// as the first did. A third would not stall, and would land the batch. The removal of the batch's staged
+			// parts after its failure runs a lease check of its own, which is not held.
+			const hold = new Hold(db, blocked, query => isFence(db, query));
+			hold.every = true;
+			hold.keepAtMost = 2;
+			return hold;
+		}
 	}
 }
 
@@ -236,9 +280,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						? "session claim's header read"
 						: "session claim's COMMIT";
 		for (const blocked of [false, true]) {
-			const name = blocked
-				? `fails a batch with a persistence error, and writes nothing, when the answer of its ${what} stalls (${adapter})`
-				: `control: a batch whose ${what} answers persists (${adapter})`;
+			const name = !blocked
+				? `control: a batch whose ${what} answers persists (${adapter})`
+				: phase === "fence"
+					? `fails a batch with a persistence error, writes nothing and keeps the lease, within two bounds, when the answer of its ${what} stalls on every connection (${adapter})`
+					: `fails a batch with a persistence error, and writes nothing, when the answer of its ${what} stalls (${adapter})`;
 			it.skipIf(!url)(
 				name,
 				async () => {
@@ -250,7 +296,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const session = await openSession(cleanup, dialect, url ?? "", db =>
 						phaseHold(db, phase, blocked, () => file),
 					);
-					const { db, manager, hold, notices } = session;
+					const { db, manager, hold, notices, store } = session;
 					file = session.file;
 					const settleBy =
 						dialect === "mysql" && (phase === "claim" || phase === "claim COMMIT")
@@ -265,6 +311,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							(error: Error) => `rejected: ${error.name}`,
 						);
 					let settledMs = Number.POSITIVE_INFINITY;
+					let settledAt = Number.POSITIVE_INFINITY;
 					let backendAfter: string | null = null;
 					let insertsBeforeNotice = 0;
 					try {
@@ -276,7 +323,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						]);
 						if (blocked) {
 							await Promise.race([batch, Bun.sleep(settleBy + 1_000)]);
-							settledMs = performance.now() - started;
+							settledAt = performance.now();
+							settledMs = settledAt - started;
 							backendAfter = await hold.backendGone();
 							const noticed = notices[0]?.at ?? Number.POSITIVE_INFINITY;
 							insertsBeforeNotice = hold.inserts.filter(at => at > hold.matchedAt && at < noticed).length;
@@ -311,10 +359,248 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						stored: false,
 						backendAfter: null,
 					});
+					if (phase !== "fence") return;
+					// The store sent the write once more on a new connection, whose check stalled too, and no third time;
+					// the claim it holds stays held.
+					const sessionId = manager.getSessionId();
+					const waitedMs = settledAt - hold.matchedAt;
+					expect({
+						attempts: hold.kept,
+						withinTwoBounds:
+							waitedMs <= TWO_BOUNDS_MS + TWO_BOUNDS_SLACK_MS
+								? "within two bounds"
+								: `${Math.round(waitedMs)} ms`,
+						leaseRows: (await db.leases(sessionId)).length,
+						claimLost: store.sessionClaimLost?.(sessionId),
+					}).toEqual({ attempts: 2, withinTwoBounds: "within two bounds", leaseRows: 1, claimLost: false });
 				},
 				35_000,
 			);
 		}
+	}
+}
+
+/** The entry the once-only cases count in the stored session. */
+const ONCE_MARKER = "lease reply entry kept once";
+
+function occurrences(text: string, part: string): number {
+	return text.split(part).length - 1;
+}
+
+/** The code each driver gives a connection that closed before its answer came. */
+const LOST = { postgres: "ERR_POSTGRES_CONNECTION_CLOSED", mysql: "ERR_MYSQL_CONNECTION_CLOSED" } as const;
+
+/**
+ * Loses the answer of the batch's `COMMIT` once armed: the server runs it, and the store hears that its connection
+ * closed. The batch's transaction is the one that moves its staged parts into the session (`UPDATE ..._parts SET
+ * path =`). Where the write runs on a reserved connection (PostgreSQL, and MySQL and MariaDB on a client that
+ * reserves one) the `COMMIT` is the store's own statement; in the driver's transaction the answer of the whole
+ * transaction is lost. It also counts the store's sends of a write of the session: each one checks the session
+ * row's size under its lock first (`SELECT byte_len ... FOR UPDATE`), also a send that fails after that check.
+ */
+class CommitLoss implements ClientWrap {
+	armed = false;
+	/** Lose the answer of the next such `COMMIT`, once. */
+	lose = false;
+	lostAt: number | undefined;
+	/** How many transactions checked the session row's size under its lock, since the case last reset the count. */
+	sends = 0;
+
+	constructor(readonly db: LeaseDb) {}
+
+	#sizeCheck(query: string): boolean {
+		return (
+			query.startsWith("SELECT byte_len FROM ") &&
+			new RegExp(`\\b${this.db.table}\\b`).test(query) &&
+			query.endsWith(" FOR UPDATE")
+		);
+	}
+
+	#swap(query: string): boolean {
+		return /^UPDATE\s/i.test(query) && query.includes(`${this.db.table}_parts`) && / SET path = /i.test(query);
+	}
+
+	#lost(): never {
+		this.lostAt = performance.now();
+		throw Object.assign(new Error("the batch's COMMIT answer was lost"), {
+			code: LOST[this.db.adapter as "postgres" | "mysql"],
+		});
+	}
+
+	#executor(
+		target: SqlSessionStorageTransaction,
+		state: { swapped: boolean; checked: boolean },
+	): SqlSessionStorageTransaction {
+		return {
+			unsafe: async (query, values) => {
+				if (this.armed && !state.checked && this.#sizeCheck(query)) {
+					state.checked = true;
+					this.sends++;
+				}
+				const result = await target.unsafe(query, values);
+				if (!state.swapped && this.#swap(query)) state.swapped = true;
+				if (this.lose && state.swapped && query === "COMMIT" && this.lostAt === undefined) this.#lost();
+				return result;
+			},
+		};
+	}
+
+	wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
+		return {
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			end: () => client.end?.() ?? Promise.resolve(),
+			transaction: async work => {
+				const state = { swapped: false, checked: false };
+				const result = await client.transaction(transaction => work(this.#executor(transaction, state)));
+				if (this.lose && state.swapped && this.lostAt === undefined) this.#lost();
+				return result;
+			},
+			reserve: async () => {
+				const reserve = client.reserve?.bind(client);
+				if (!reserve) throw new Error("UNKNOWN: the client has no reserve()");
+				const connection = await reserve();
+				return {
+					...this.#executor(connection, { swapped: false, checked: false }),
+					release: () => connection.release(),
+					close: () => connection.close(),
+				};
+			},
+		};
+	}
+}
+
+// A lease check that stalls on the first connection alone. The store gives up on that attempt at the bound, before
+// it sent the write, and sends the write once more on a new connection, where the check answers: the batch lands
+// once. The kept answer is let go only after that, and the attempt it belongs to sends nothing more.
+for (const { adapter, url } of LEASE_BACKENDS) {
+	if (adapter === "sqlite") continue;
+	const dialect = adapter as "postgres" | "mysql";
+	it.skipIf(!url)(
+		`lands a batch once on a new connection when the answer of its session lease check stalls on its first connection alone (${adapter})`,
+		async () => {
+			// If this regresses, a batch the server would take fails with a persistence error because one connection
+			// stalled, or the attempt the store gave up on lands it a second time.
+			await using cleanup = new AsyncDisposableStack();
+			const session = await openSession(
+				cleanup,
+				dialect,
+				url ?? "",
+				db => new Hold(db, true, query => isFence(db, query)),
+			);
+			const { db, manager, hold, notices, store, file } = session;
+			hold.armed = true;
+			const batch = manager
+				.appendEntriesAtomically(() => manager.appendMessage(userTurn(ONCE_MARKER)))
+				.then(
+					() => "persisted",
+					(error: Error) => `rejected: ${error.name}`,
+				);
+			let result = "pending";
+			let backendAfter: string | null = null;
+			try {
+				await Promise.race([
+					hold.reached.promise,
+					batch.then(outcome => {
+						throw new Error(`UNKNOWN: the batch ${outcome} before its session lease check ran`);
+					}),
+				]);
+				result = await Promise.race([batch, Bun.sleep(SETTLE_BY_MS + 1_000).then(() => "pending")]);
+				backendAfter = await hold.backendGone();
+			} finally {
+				hold.go.resolve();
+			}
+			await batch;
+			await until(() => hold.open === 0, 10_000, { what: "the store's connections to go back" });
+			const sessionId = manager.getSessionId();
+			expect({
+				result,
+				attempts: hold.kept,
+				stored: occurrences((await db.row(file))?.content ?? "", ONCE_MARKER),
+				reported: notices.length,
+				backendAfter,
+				leaseRows: (await db.leases(sessionId)).length,
+				claimLost: store.sessionClaimLost?.(sessionId),
+			}).toEqual({
+				result: "persisted",
+				attempts: 1,
+				stored: 1,
+				reported: 0,
+				backendAfter: null,
+				leaseRows: 1,
+				claimLost: false,
+			});
+		},
+		35_000,
+	);
+}
+
+// A batch whose COMMIT was sent and whose answer was lost has an unknown outcome: the store never sends that write
+// again on its own, and a read of the database decides it. The batch committed, so it is kept, once, and the store
+// sent it as it sends any batch: as many transactions checked the session's size as for a batch whose answers came,
+// which the case counts first. A second send of the batch would check it once more, even where it then fails on the
+// size the first send left. The control loses no answer.
+for (const { adapter, url } of LEASE_BACKENDS) {
+	if (adapter === "sqlite") continue;
+	const dialect = adapter as "postgres" | "mysql";
+	for (const lose of [false, true]) {
+		it.skipIf(!url)(
+			lose
+				? `reads back a batch whose COMMIT's answer was lost after its session lease check answered, sends it no second time and keeps it once (${adapter})`
+				: `control: a batch whose COMMIT answers is sent once and kept once (${adapter})`,
+			async () => {
+				// If this regresses, the store sends a batch whose COMMIT it already sent once more without reading the
+				// database: the session holds the batch twice, or the second attempt fails on what the first committed.
+				await using cleanup = new AsyncDisposableStack();
+				const session = await openSession(cleanup, dialect, url ?? "", db => new CommitLoss(db));
+				const { db, manager, hold, notices, file } = session;
+				const batch = (marker: string): Promise<string> =>
+					Promise.race([
+						manager
+							.appendEntriesAtomically(() => manager.appendMessage(userTurn(marker)))
+							.then(
+								() => "persisted",
+								(error: Error) => `rejected: ${error.name}`,
+							),
+						Bun.sleep(SETTLE_BY_MS + 1_000).then(() => "pending"),
+					]);
+				hold.armed = true;
+				// The session's first batch also publishes what came before it: the count is taken on the batch after it.
+				for (const marker of ["the session's first batch", "a batch whose answers come"]) {
+					hold.sends = 0;
+					if ((await batch(marker)) !== "persisted") throw new Error(`UNKNOWN: ${marker} did not persist`);
+				}
+				const perBatch = hold.sends;
+				if (perBatch === 0) throw new Error("UNKNOWN: no transaction checked the session's size for a batch");
+				hold.sends = 0;
+				hold.lose = lose;
+				const result = await batch(ONCE_MARKER);
+				if (lose && hold.lostAt === undefined) throw new Error("UNKNOWN: the batch's COMMIT answer was not lost");
+				hold.armed = false;
+				const sent = hold.sends === perBatch ? "as any batch" : `${hold.sends} sends for ${perBatch}`;
+				const inMemory = manager.getEntries().filter(entry => JSON.stringify(entry).includes(ONCE_MARKER)).length;
+				const stored = occurrences((await db.row(file))?.content ?? "", ONCE_MARKER);
+				manager.appendMessage(userTurn("the turn after the batch"));
+				await manager.flush();
+				const storedAfterNextWrite = occurrences((await db.row(file))?.content ?? "", ONCE_MARKER);
+				expect({
+					result,
+					sent,
+					inMemory,
+					stored,
+					storedAfterNextWrite,
+					reported: notices.length,
+				}).toEqual({
+					result: "persisted",
+					sent: "as any batch",
+					inMemory: 1,
+					stored: 1,
+					storedAfterNextWrite: 1,
+					reported: 0,
+				});
+			},
+			35_000,
+		);
 	}
 }
 
@@ -343,18 +629,18 @@ for (const [kind, write] of Object.entries(FENCED_WRITES)) {
 	for (const blocked of [false, true]) {
 		it.skipIf(!postgresUrl)(
 			blocked
-				? `closes the PostgreSQL connection of ${kind}'s lease check that stalls, fails it with a persistence error, and writes nothing`
+				? `closes the PostgreSQL connection of each attempt of ${kind} whose lease check stalls on every connection, fails it with a persistence error within two bounds, writes nothing and keeps the lease`
 				: `control: ${kind} whose lease check answers lands (postgres)`,
 			async () => {
 				// If this regresses, the write's attempt the store gave up on keeps its server process in its
 				// transaction, holding the lease row FOR SHARE, so no other process can take the session over.
 				await using cleanup = new AsyncDisposableStack();
-				const session = await openSession(
-					cleanup,
-					"postgres",
-					postgresUrl ?? "",
-					db => new Hold(db, blocked, query => isFence(db, query)),
-				);
+				const session = await openSession(cleanup, "postgres", postgresUrl ?? "", db => {
+					// The stall holds on every connection: the attempt the store sends once more stalls too.
+					const hold = new Hold(db, blocked, query => isFence(db, query));
+					hold.every = true;
+					return hold;
+				});
 				const { db, store, file, hold, manager } = session;
 				// The session's file is in the store, under this store's claim, so each write runs its lease check.
 				await manager.ensureOnDisk();
@@ -369,6 +655,7 @@ for (const [kind, write] of Object.entries(FENCED_WRITES)) {
 					(error: Error) => `rejected: ${error.message}`,
 				);
 				let settledMs = Number.POSITIVE_INFINITY;
+				let settledAt = Number.POSITIVE_INFINITY;
 				let backendAfter: string | null = null;
 				try {
 					await Promise.race([
@@ -379,7 +666,8 @@ for (const [kind, write] of Object.entries(FENCED_WRITES)) {
 					]);
 					if (blocked) {
 						await Promise.race([result, Bun.sleep(SETTLE_BY_MS + 1_000)]);
-						settledMs = performance.now() - started;
+						settledAt = performance.now();
+						settledMs = settledAt - started;
 						backendAfter = await hold.backendGone();
 					}
 				} finally {
@@ -392,12 +680,31 @@ for (const [kind, write] of Object.entries(FENCED_WRITES)) {
 					expect({ outcome, changed: after !== before }).toEqual({ outcome: "landed", changed: true });
 					return;
 				}
+				const sessionId = manager.getSessionId();
+				const waitedMs = settledAt - hold.matchedAt;
+				// A rename's destination names another session id (its stem ends in `-moved`), which this store holds no
+				// claim on: a lease check that covers it has one attempt.
+				const attempts = kind === "a rename" ? 1 : 2;
 				expect({
 					settled: settledMs <= SETTLE_BY_MS ? "within the bound" : `${Math.round(settledMs)} ms`,
 					outcome: outcome.includes("did not answer within its bound") ? "a store outage" : outcome,
 					backendAfter,
 					changed: after !== before,
-				}).toEqual({ settled: "within the bound", outcome: "a store outage", backendAfter: null, changed: false });
+					attempts: hold.kept,
+					withinTwoBounds:
+						waitedMs <= TWO_BOUNDS_MS + TWO_BOUNDS_SLACK_MS ? "within two bounds" : `${Math.round(waitedMs)} ms`,
+					leaseRows: (await db.leases(sessionId)).length,
+					claimLost: store.sessionClaimLost?.(sessionId),
+				}).toEqual({
+					settled: "within the bound",
+					outcome: "a store outage",
+					backendAfter: null,
+					changed: false,
+					attempts,
+					withinTwoBounds: "within two bounds",
+					leaseRows: 1,
+					claimLost: false,
+				});
 			},
 			35_000,
 		);

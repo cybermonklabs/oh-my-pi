@@ -1826,8 +1826,9 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				expect(await dead.acquireSessionClaim?.(ID, file)).toBeFunction();
 				await db.ageLease(ID, STILL.expiryMs + 60_000);
 				let gate: GatedClient | undefined;
+				// A claim sends its values in its statements' text (`_utf8mb4 X'…'`), so the driver prepares none of them.
 				const lockRead = new RegExp(
-					`^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = \\? FOR UPDATE`,
+					`^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = (?:\\?|_utf8mb4 X'[0-9a-f]*') FOR UPDATE`,
 				);
 				const first = await db.open({
 					lease: STILL,

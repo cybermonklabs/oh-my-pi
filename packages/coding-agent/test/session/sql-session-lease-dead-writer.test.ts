@@ -326,7 +326,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				// deployed two: not a case about the pool width.
 				poolMax: 8,
 				wrap: client => {
-					gate = gatedClient(client, fence);
+					// The stall holds the append's first connection, past the lease's expiry: the store gives up on that
+					// attempt at its bound and sends the append once more on a new connection, which does not stall.
+					gate = gatedClient(client, fence, "after", { once: true });
 					return gate.client;
 				},
 			});
@@ -357,7 +359,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 					holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
 				}).toEqual({ claim: null, writeFailed: false, holderKept: true });
 				// The server ended the stalled append for idleness before its COMMIT, so nothing of it committed; the
-				// store re-ran it from its opening on a new connection and it landed. A later append lands after it.
+				// store gave up on that attempt at its bound and sent the append once more, from its opening, on a new
+				// connection, where it landed. A later append lands after it.
 				await append(holder, file, "later append");
 				const row = await db.row(file);
 				expect(row?.content).toContain('"id":"stalled append"');

@@ -5365,13 +5365,18 @@ export class SessionManager {
 	}
 
 	/**
-	 * Drains the writer and waits for the confirmations of the appends it took, so a claim released next covers every
-	 * write made under it, as {@link close} waits before its claim goes. A write made during the wait adds its own
-	 * confirmation, which the next pass waits for: at most GAP_DRAIN_PASSES passes.
+	 * Drains the writer, the store's queue of the session file and the confirmations of the appends it took, so a
+	 * claim released next covers every write made under it, as {@link close} waits before its claim goes. A write
+	 * made during the wait adds its own confirmation, which the next pass waits for: at most GAP_DRAIN_PASSES passes.
 	 */
 	async #drainWrites(): Promise<void> {
 		for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
 			await this.#drainAndCloseWriter();
+			// A publish a key-indexed store only queued (`defersSyncPublish`), such as the one that writes the entries
+			// that waited for the store's load, is no append of the writer's. A drain of the store waits for one path's
+			// queue alone, so no later drain of the session switched to waits for it: wait for it here. Its failure is
+			// reported where its confirmation lands (#confirmDeferredPublish).
+			if (this.#sessionFile) await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 			if (this.#pendingAppendConfirmations.size === 0) return;
 			await Promise.all(this.#pendingAppendConfirmations);
 		}
