@@ -284,6 +284,31 @@ describe("hindsight.retainMode: append", () => {
 		expect(forkWrites[0].transcript).toContain("question in fork");
 		expect(forkWrites[0].transcript).not.toContain("question one");
 	});
+
+	it("the first write holds the messages before the first counted user turn", async () => {
+		omp = new AppendProcess(dir);
+		// Not a counted user turn: it holds no letter or digit, so its retain waits.
+		await omp.turn("?");
+		expect(omp.bank.retains).toHaveLength(0);
+		await omp.turn("question one");
+
+		expect(omp.bank.retains).toHaveLength(1);
+		expect(omp.bank.retains[0].transcript).toContain("reply to ?");
+		expect(omp.bank.retains[0].transcript).toContain("question one");
+	});
+
+	it("with no position and more user turns than the cadence, the first write starts at the cadence's oldest turn", async () => {
+		omp = new AppendProcess(dir, { "hindsight.retainEveryNTurns": 2 });
+		omp.turnBelowCadence("question one");
+		omp.turnBelowCadence("question two");
+		omp.turnBelowCadence("question three");
+		await omp.turn("question four");
+
+		const [first] = omp.bank.retains;
+		expect(first.transcript).toContain("question three");
+		expect(first.transcript).toContain("question four");
+		expect(first.transcript).not.toContain("question two");
+	});
 });
 
 describe("the append mode's settings and hindsight.recallReferenceKeys", () => {

@@ -570,10 +570,11 @@ export function nextAppendWindow(
 	let seen = 0;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		if (!isUserTurn(entries[index])) continue;
+		// A user turn before the last `everyNTurns`: the window starts at the oldest of those. Tool
+		// results are still read from the session's start, so a call before the window finds its result.
+		if (seen >= everyNTurns) return extractAppendRecords(entries, start, options, 0);
+		seen++;
 		start = index;
-		if (++seen >= everyNTurns) break;
 	}
-	if (seen < everyNTurns) start = 0;
-	// Tool results are read from the session's start, so a call before the window still finds its result.
-	return extractAppendRecords(entries, start, options, 0);
+	return extractAppendRecords(entries, 0, options);
 }
