@@ -15158,6 +15158,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#tools.takeMcpInstructionsNotice()
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
+			const taskAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeTaskAgentNotice() : undefined;
+			const perCallModelNotice = isUserQueuedMessage(message) ? this.#tools.takePerCallModelNotice() : undefined;
 			// Changed rules may not wait for a person, as tool and skill notices do: every turn start tells them.
 			const promptChangeNotice = this.#tools.takePromptChangeNotice();
 			// After the prompt change notice: a skill list that notice holds is not told again.
@@ -15178,6 +15180,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				evalPreludeNotice ||
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
+				taskAgentNotice ||
+				perCallModelNotice ||
 				skillNotice ||
 				promptChangeNotice ||
 				recoveryNotice ||
@@ -15191,6 +15195,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
+					...(taskAgentNotice ? [taskAgentNotice] : []),
+					...(perCallModelNotice ? [perCallModelNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
 					...(recoveryNotice ? [recoveryNotice] : []),
