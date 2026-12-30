@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
@@ -11,7 +12,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { recordSessionActivation, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -57,6 +58,47 @@ async function writeSubagent(
 		parentToolCallId,
 	});
 	for (const message of messages) manager.appendMessage(message);
+	await manager.close();
+	return file;
+}
+
+/** Bytes this process has read through read system calls so far (Linux `rchar`); undefined where none is reported. */
+function bytesReadSoFar(): number | undefined {
+	try {
+		const match = /^rchar: (\d+)$/m.exec(fs.readFileSync("/proc/self/io", "utf8"));
+		return match ? Number(match[1]) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Writes subagent `id`'s transcript of `turns` finished turns, each prompt `promptChars` long, ending as a run
+ * that its session closed does: its answer, then a normal exit record.
+ */
+async function writeFinishedSubagent(
+	mainFile: string,
+	cwd: string,
+	id: string,
+	turns: number,
+	promptChars: number,
+): Promise<string> {
+	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
+	const manager = await SessionManager.open(file, undefined, undefined, {
+		initialCwd: cwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
+	manager.appendSessionInit({ systemPrompt: ["sub prompt"], task: `${id} task`, tools: ["read", "yield"] });
+	for (let turn = 0; turn < turns; turn++) {
+		manager.appendMessage({ role: "user", content: `${turn} ${"x".repeat(promptChars)}`, timestamp: Date.now() });
+		manager.appendMessage(assistant({}));
+	}
+	manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+		reason: "dispose",
+		kind: "normal",
+		recordedAt: new Date().toISOString(),
+	});
 	await manager.close();
 	return file;
 }
@@ -388,5 +430,95 @@ describe("restoreSession (omp --restore)", () => {
 		} as unknown as AgentSession;
 
 		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+	});
+
+	describe("on a session with many finished subagents", () => {
+		const finishedCount = 24;
+		const turns = 64;
+		const promptChars = 16 * 1024;
+		/** Per finished subagent, at most this much may be read, whatever the size of its transcript. */
+		const perFinishedBound = 128 * 1024;
+
+		/** Restores a session holding the subagent "Cut" (cut off mid-turn) and `finishedCount` finished ones. */
+		async function restoreAndCount(
+			cut: Message[],
+		): Promise<{ read: number; finishedBytes: number; cutBytes: number }> {
+			setSystemTime(new Date("2026-10-09T00:00:00Z"));
+			tempDir = TempDir.createSync("pi-restore-bounded-");
+			const cwd = tempDir.path();
+			const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+			recordSessionActivation(main);
+			setSystemTime();
+			main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+			const mainFile = main.getSessionFile();
+			if (!mainFile) throw new Error("Expected a persisted session file");
+			const cutFile = await writeSubagent(mainFile, cwd, "Cut", cut);
+			let finishedBytes = 0;
+			for (let index = 0; index < finishedCount; index++) {
+				const id = `Done${index}`;
+				ids.push(id);
+				const file = await writeFinishedSubagent(mainFile, cwd, id, turns, promptChars);
+				finishedBytes += fs.statSync(file).size;
+			}
+			recordSessionActivation(main);
+			await main.ensureOnDisk();
+			await main.close();
+			const active = await SessionManager.open(mainFile);
+			manager = new AsyncJobManager({});
+			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(
+				taskResult("Cut", "Cut", { agentSource: "user", task: "Cut task", output: "done" }),
+			);
+			const session = {
+				sessionManager: active,
+				asyncJobManager: manager,
+				settings: Settings.isolated(),
+				restoreInterruptedTurn: async () => true,
+			} as unknown as AgentSession;
+
+			const before = bytesReadSoFar();
+			const outcome = await restoreSession(session);
+			const after = bytesReadSoFar();
+			if (before === undefined || after === undefined) throw new Error("Expected /proc/self/io to report rchar");
+			expect(outcome).toEqual({ turn: true, subagents: ["Cut"] });
+			await manager.getJob("Cut")!.promise;
+			await active.close();
+			return { read: after - before, finishedBytes, cutBytes: fs.statSync(cutFile).size };
+		}
+
+		it.skipIf(bytesReadSoFar() === undefined)(
+			"reads a bounded tail of each finished subagent's transcript, not the whole transcript",
+			async () => {
+				// If this regresses, `/restart` of a session with thousands of subagents parses every transcript
+				// whole at once (gigabytes), and the restoring process can be killed for lack of memory.
+				const { read, finishedBytes } = await restoreAndCount(cutOff);
+				expect(finishedBytes).toBeGreaterThan(finishedCount * turns * promptChars);
+				expect(read, `restore read ${read} bytes; finished transcripts hold ${finishedBytes}`).toBeLessThan(
+					finishedCount * perFinishedBound,
+				);
+			},
+			120_000,
+		);
+
+		it.skipIf(bytesReadSoFar() === undefined)(
+			"counts the whole read of a large transcript a restore must parse (the byte count's control)",
+			async () => {
+				// The cut-off subagent's transcript is read whole. It holds twice what the finished ones may cost in
+				// all, so the count reaches its size only if it holds that whole read.
+				const cutChars = 2 * finishedCount * perFinishedBound;
+				const bigCut: Message[] = [];
+				for (let turn = 0; turn * promptChars < cutChars; turn++) {
+					bigCut.push({ role: "user", content: `${turn} ${"x".repeat(promptChars)}`, timestamp: Date.now() });
+					bigCut.push(assistant({}));
+				}
+				bigCut.push(...cutOff);
+				const { read, cutBytes } = await restoreAndCount(bigCut);
+				expect(cutBytes).toBeGreaterThan(cutChars);
+				expect(read, `restore read ${read} bytes; the cut-off transcript holds ${cutBytes}`).toBeGreaterThanOrEqual(
+					cutBytes,
+				);
+			},
+			120_000,
+		);
 	});
 });
