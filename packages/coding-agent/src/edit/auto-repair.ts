@@ -15,17 +15,9 @@
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
-=======
-import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
-import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { probeModelApiKey } from "../config/model-registry";
 import { resolveRoleSelection } from "../config/model-resolver";
@@ -438,16 +430,12 @@ export async function attemptEditAutoRepair(options: {
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
 						signal,
-<<<<<<< HEAD
 						oneOff: true,
-||||||| 571236a1085b
-=======
 						// Each attempt holds at the provider boundary too: a pause
 						// engaged once the budget runs still sends nothing, and a
 						// pause that outlasts the budget skips the repair, leaving
 						// the edit with its parse warning, as any slow repair does.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
->>>>>>> 899836acd5f0
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);

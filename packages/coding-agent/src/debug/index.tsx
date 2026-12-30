@@ -76,69 +76,6 @@ export interface DebugHost {
 	showCommandReport(options: { title: string; body: () => JSXNode }): void;
 }
 
-<<<<<<< HEAD
-||||||| 571236a1085b
-const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
-
-/** Debug menu options. */
-const DEBUG_MENU_ITEMS = [
-	{ id: "open-artifacts", label: "Open: artifact folder", detail: "Open session artifacts in file manager" },
-	{ id: "performance", label: "Report: performance issue", detail: "Profile CPU, reproduce, then bundle" },
-	{ id: "work", label: "Profile: work scheduling", detail: "Open flamegraph of last 30s" },
-	{ id: "dump", label: "Report: dump session", detail: "Create report bundle immediately" },
-	{ id: "memory", label: "Report: memory issue", detail: "Memory statistics + bundle" },
-	{ id: "logs", label: "View: recent logs", detail: "Show last 50 log entries" },
-	{ id: "system", label: "View: system info", detail: "Show environment details" },
-	{ id: "terminal", label: "View: terminal state", detail: "Subprotocols, geometry, scrollback strategy" },
-	{ id: "protocols", label: "Test: terminal protocols", detail: "Styling, links, text sizing, graphics, notify" },
-	{ id: "raw-sse", label: "View: raw SSE stream", detail: "Show live provider SSE frames" },
-	{
-		id: "remote-debugger",
-		label: "Start: JS remote debugger",
-		detail: "Expose JavaScriptCore inspector socket (experimental)",
-	},
-	{ id: "transcript", label: "Export: TUI transcript", detail: "Write visible TUI conversation to a temp txt" },
-	{
-		id: "clear-cache",
-		label: "Clear: artifact cache",
-		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
-	},
-] as const;
-
-type DebugAction = (typeof DEBUG_MENU_ITEMS)[number]["id"];
-
-=======
-/** Outputs last modified more than this many days ago appear in the preview and clear. */
-const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
-
-/** Debug menu options. */
-const DEBUG_MENU_ITEMS = [
-	{ id: "open-artifacts", label: "Open: artifact folder", detail: "Open session artifacts in file manager" },
-	{ id: "performance", label: "Report: performance issue", detail: "Profile CPU, reproduce, then bundle" },
-	{ id: "work", label: "Profile: work scheduling", detail: "Open flamegraph of last 30s" },
-	{ id: "dump", label: "Report: dump session", detail: "Create report bundle immediately" },
-	{ id: "memory", label: "Report: memory issue", detail: "Memory statistics + bundle" },
-	{ id: "logs", label: "View: recent logs", detail: "Show last 50 log entries" },
-	{ id: "system", label: "View: system info", detail: "Show environment details" },
-	{ id: "terminal", label: "View: terminal state", detail: "Subprotocols, geometry, scrollback strategy" },
-	{ id: "protocols", label: "Test: terminal protocols", detail: "Styling, links, text sizing, graphics, notify" },
-	{ id: "raw-sse", label: "View: raw SSE stream", detail: "Show live provider SSE frames" },
-	{
-		id: "remote-debugger",
-		label: "Start: JS remote debugger",
-		detail: "Expose JavaScriptCore inspector socket (experimental)",
-	},
-	{ id: "transcript", label: "Export: TUI transcript", detail: "Write visible TUI conversation to a temp txt" },
-	{
-		id: "clear-cache",
-		label: "Clear: artifact cache",
-		detail: `Remove saved tool outputs last modified more than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days ago`,
-	},
-] as const;
-
-type DebugAction = (typeof DEBUG_MENU_ITEMS)[number]["id"];
-
->>>>>>> 899836acd5f0
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /** A transcript block of styled lines. */
@@ -334,14 +271,8 @@ export class DebugTools {
 			const result = await this.#working("Generating report…", async () => {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
-<<<<<<< HEAD
 					sessionFile: await this.#viewSessionFile(),
-||||||| 571236a1085b
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-=======
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-					storage: this.#host.sessionManager.getStorage(),
->>>>>>> 899836acd5f0
+					storage: this.#host.viewSession.sessionManager.getStorage?.(),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					cpuProfile,
@@ -374,14 +305,8 @@ export class DebugTools {
 		try {
 			const result = await this.#working("Creating report bundle…", async () =>
 				createReportBundle({
-<<<<<<< HEAD
 					sessionFile: await this.#viewSessionFile(),
-||||||| 571236a1085b
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-=======
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-					storage: this.#host.sessionManager.getStorage(),
->>>>>>> 899836acd5f0
+					storage: this.#host.viewSession.sessionManager.getStorage?.(),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 				}),
@@ -398,14 +323,8 @@ export class DebugTools {
 				const memoryStats = collectMemoryStats();
 				setLabel("Creating report bundle…");
 				return createReportBundle({
-<<<<<<< HEAD
 					sessionFile: await this.#viewSessionFile(),
-||||||| 571236a1085b
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-=======
-					sessionFile: this.#host.sessionManager.getSessionFile(),
-					storage: this.#host.sessionManager.getStorage(),
->>>>>>> 899836acd5f0
+					storage: this.#host.viewSession.sessionManager.getStorage?.(),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					memoryStats,

@@ -4,7 +4,7 @@
  * so the slash command lists them without loading the tools.
  */
 
-/** Days of disuse after which `/debug clear-cache` removes a session's saved tool outputs. */
+/** Outputs last modified more than this many days ago appear in the preview and clear (`/debug clear-cache`). */
 export const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
 
 /**
@@ -78,7 +78,7 @@ export const DEBUG_TOOLS = [
 	{
 		id: "clear-cache",
 		label: "Clear: artifact cache",
-		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
+		detail: `Remove saved tool outputs last modified more than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days ago`,
 		icon: "eraser",
 	},
 ] as const;

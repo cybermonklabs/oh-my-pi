@@ -25,10 +25,7 @@ import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { loadSessionFile, readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
-<<<<<<< HEAD
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
-||||||| 571236a1085b
-=======
 import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
@@ -39,7 +36,6 @@ import {
 	type SessionStorage,
 } from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
->>>>>>> 0937feb22ad2
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
 
@@ -146,7 +142,6 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		files.push("config.json");
 	}
 
-<<<<<<< HEAD
 	// Every agent's state, latest request and raw provider SSE capture
 	if (options.agents && options.agents.length > 0) {
 		data["agents.md"] = formatAgentSnapshots(options.agents);
@@ -157,16 +152,6 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 			data[name] = agent.rawSse;
 			files.push(name);
 		}
-||||||| 571236a1085b
-	// Recent raw provider SSE diagnostics
-	if (options.rawSseText && options.rawSseText.trim().length > 0) {
-		data["raw-sse.txt"] = options.rawSseText;
-		files.push("raw-sse.txt");
-=======
-	if (options.rawSseText && options.rawSseText.trim().length > 0) {
-		data["raw-sse.txt"] = options.rawSseText;
-		files.push("raw-sse.txt");
->>>>>>> 0937feb22ad2
 	}
 
 	if (options.sessionFile) {
@@ -528,17 +513,7 @@ interface SpillDir {
 
 /**
  * The session folder is a spill root, and so is each child directory beside a regular transcript that subagent
-<<<<<<< HEAD
  * discovery reads (`isSubSessionTranscriptName` with the default scope).
- * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
-||||||| 571236a1085b
- * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
- * whose name holds `.bak` makes no spill root.
- * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
-=======
- * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
- * whose name holds `.bak` makes no spill root.
->>>>>>> 0937feb22ad2
  * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
  * volume, can share the folder with the session's `local://` root.
