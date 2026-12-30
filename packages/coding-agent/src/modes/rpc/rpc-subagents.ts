@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { applyEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
@@ -188,7 +189,7 @@ export class RpcSubagentRegistry {
 	}
 
 	#notifyChange(): void {
-		for (const listener of this.#changeListeners) listener();
+		notifyObservers(this.#changeListeners, listener => listener(), "RPC subagent roster observer failed");
 	}
 
 	setSubscriptionLevel(level: RpcSubagentSubscriptionLevel): void {

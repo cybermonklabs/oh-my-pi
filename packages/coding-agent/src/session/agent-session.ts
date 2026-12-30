@@ -139,6 +139,7 @@ import {
 	withTimeout,
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { sameItems } from "@oh-my-pi/pi-tui/native/memo";
@@ -19710,7 +19711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifyIrcWakeHolds(): void {
-		for (const listener of this.#ircWakeHoldListeners) listener();
+		notifyObservers(this.#ircWakeHoldListeners, listener => listener(), "IRC wake hold observer failed");
 	}
 
 	/**
