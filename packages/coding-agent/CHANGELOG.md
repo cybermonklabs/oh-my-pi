@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Loading a large legacy Pi extension no longer keeps about 8 bytes of parser memory per source character (27 MiB for a 3.5 MB bundle) until omp exits.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
