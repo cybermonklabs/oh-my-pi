@@ -1,0 +1,19 @@
+# #[ignore]d tests that are a child process's entry point, for the rust_test
+# job in .github/workflows/sami-rust-test.yml: another test of the same binary
+# starts the binary again with `--ignored --exact <name>`, so they run inside
+# that test, and not as tests of their own. The job fails for an #[ignore]d
+# test that no invocation runs and no list names, and for a line here that
+# names no such test.
+# Each line names the tests that start the child, so that a rename shows: the
+# job fails when one of them is no test of the binary, since the child would
+# then run nowhere and nothing would say so.
+# One per line: <bazel test target> <libtest test name>  <parent>[ and <parent>...]: <reason>
+# (each <parent> the full libtest name of a test of the same binary).
+//crates/builtins:builtins_test proc_snapshot::tests::sleeper  proc_snapshot::tests::leaves_unrelated_processes_out_of_the_chain: the child it spawns, a process outside the chain
+//crates/builtins:builtins_test proc_snapshot::tests::walk_from_a_process_named_p_377q  proc_snapshot::tests::an_ancestor_whose_name_is_no_utf8_is_walked: the process whose name is no UTF-8 that it walks from
+//crates/natives:pi_natives_test ps::tests::sleeper  ps::tests::env_scan_reports_tagged_processes_with_kind_and_command and ps::tests::process_info_reports_live_pids_only and ps::tests::family_kill_does_not_signal_a_root_the_scan_cannot_read and ps::tests::family_kill_reports_signal_failure_before_scan_failure_and_attempts_other_members and ps::tests::family_kill_spares_hangup_ignoring_members_and_their_descendants and ps::tests::output_files_name_a_regular_stdout_only: the tagged process they start, this binary again with 'ps::tests::sleeper <role> --exact --ignored' (Tagged::sleeper, ps.rs:672, or the shell of ps.rs:857); #[ignore = "a child process of the tests above; idles only when they spawn it"] (ps.rs:609)
+//crates/shell:shell_test proctree::tests::a_thread_that_forked_a_sleep  proctree::tests::a_thread_that_left_before_its_children_were_read_loses_no_child: the child whose thread forks a sleep
+//crates/shell:shell_test proctree::tests::mark_never_read_with_no_descriptor_left  proctree::tests::a_boot_id_that_cannot_be_read_never_changes_a_mark: a mark in a process with no descriptor left
+//crates/shell:shell_test proctree::tests::mark_read_again_with_no_descriptor_left  proctree::tests::a_boot_id_that_cannot_be_read_never_changes_a_mark: a mark read again in a process with no descriptor left
+//crates/shell:shell_test session::tests::signal_target_with_no_descriptor_left  session::tests::signals_are_refused_while_the_ancestors_cannot_be_read: a signal target in a process with no descriptor left
+//crates/shell:shell_test shell::tests::process_test_sleeper  shell::tests::process_control::pgrep_matches_name_and_pkills_signal_probe and shell::tests::process_control::pkill_queue_option_consumes_its_value and shell::tests::process_control::pgrep_reads_pidfile_from_standard_input and shell::tests::process_control::pgrep_requires_an_externally_locked_pidfile and shell::tests::process_control::pkill_signals_every_matching_process and shell::tests::process_control::pidwait_returns_after_the_matching_process_exits: the sleeping process they match, started through process_test_child (shell/tests/mod.rs:361); pkill_interactive_prompt_honors_cancellation starts it too, on macOS only (process_control.rs:88)

@@ -1,0 +1,9 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+probe[skip] no device
+(pass) reads the device [13.65ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [38.00ms]
