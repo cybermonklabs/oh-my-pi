@@ -368,6 +368,116 @@ describe("GPT-5.6+ prompt cache head", () => {
 	});
 });
 
+describe("OpenAI Responses caller-owned input", () => {
+	const callerInput = () => [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "first" }] },
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "second" }] },
+	];
+	const explicit = { promptCache: { mode: "explicit" as const } };
+
+	it("sends breakpoints for an extraBody input without writing them into the caller's items", async () => {
+		const input = callerInput();
+
+		const { body } = await capture({ ...explicit, extraBody: { input } }, { model: gpt56Model });
+
+		expect(JSON.stringify(body.input)).toContain("prompt_cache_breakpoint");
+		expect(input).toStrictEqual(callerInput());
+	});
+
+	it("sends no breakpoint when a later uncached request reuses the same extraBody input", async () => {
+		const extraBody = { input: callerInput() };
+		await capture({ ...explicit, extraBody }, { model: gpt56Model });
+
+		const { body } = await capture({ cacheRetention: "none", extraBody }, { model: gpt56Model });
+
+		expect(body.input).toEqual(callerInput());
+		expect(JSON.stringify(body.input)).not.toContain("prompt_cache_breakpoint");
+	});
+
+	it("closes the GPT-5.6+ cache head on the wire without writing it into the caller's items", () => {
+		const input = callerInput();
+
+		const { params } = buildParams(
+			gpt56Model,
+			{ systemPrompt: ["static prompt"], messages: [{ role: "user", content: "go", timestamp: 0 }] },
+			{ extraBody: { input } },
+			undefined,
+		);
+
+		expect(JSON.stringify(params.input)).toContain("prompt_cache_breakpoint");
+		expect(input).toStrictEqual(callerInput());
+	});
+
+	it.each<[string, (sent: unknown[]) => unknown[]]>([
+		["its own", sent => Object.assign(callerInput(), { toJSON: () => sent })],
+		[
+			"an inherited",
+			sent =>
+				Object.setPrototypeOf(callerInput(), Object.assign(Object.create(Array.prototype), { toJSON: () => sent })),
+		],
+	])("sends an extraBody input with %s toJSON as that toJSON returns it", async (_name, make) => {
+		const input = make(callerInput());
+
+		const { body } = await capture({ ...explicit, extraBody: { input } }, { model: gpt56Model });
+
+		expect(body.input).toEqual(callerInput());
+	});
+
+	it.each<[string, () => unknown[]]>([
+		["a toJSON that is not a function", () => Object.assign(callerInput(), { toJSON: undefined })],
+		["a slice that is not a function", () => Object.assign(callerInput(), { slice: "not a function" })],
+		[
+			"a slice that returns the array itself",
+			() => {
+				const input = callerInput();
+				return Object.assign(input, { slice: () => input });
+			},
+		],
+	])("keeps breakpoints out of an extraBody input with %s", async (_name, make) => {
+		const input = make();
+		const extraBody = { input };
+		await capture({ ...explicit, extraBody }, { model: gpt56Model });
+
+		const { body } = await capture({ cacheRetention: "none", extraBody }, { model: gpt56Model });
+
+		expect(JSON.stringify(body.input)).not.toContain("prompt_cache_breakpoint");
+		expect([...input]).toStrictEqual(callerInput());
+	});
+
+	it("reads an extraBody input getter once, as the merge does", async () => {
+		let reads = 0;
+		const extraBody = {
+			get input() {
+				reads++;
+				return reads === 1 ? callerInput() : [];
+			},
+		};
+
+		const { body } = await capture({ cacheRetention: "none", extraBody }, { model: gpt56Model });
+
+		expect(reads).toBe(1);
+		expect(body.input).toEqual(callerInput());
+	});
+
+	it.each<[string, () => Record<string, unknown>]>([
+		["an inherited", () => Object.create({ input: callerInput() })],
+		["a non-enumerable", () => Object.defineProperty({}, "input", { value: callerInput(), enumerable: false })],
+	])("does not send %s extraBody input, as the merge does not", async (_name, make) => {
+		const { body } = await capture({ cacheRetention: "none", extraBody: make() }, { model: gpt56Model });
+
+		expect(JSON.stringify(body.input)).not.toContain('"first"');
+	});
+
+	it("sends the reasoning-off juice item when extraBody supplies no input", async () => {
+		const { body } = await capture(
+			{ forceReasoningOff: true, cacheRetention: "none", extraBody: { metadata: { source: "caller" } } },
+			{ model: gpt56Model },
+		);
+
+		expect(JSON.stringify(body.input)).toContain("# Juice:");
+	});
+});
+
 describe("openai-responses cache affinity", () => {
 	it.each([
 		["sets routing headers and cache key from sessionId", { sessionId: "session-123" }, "session-123", "session-123"],

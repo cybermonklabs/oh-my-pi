@@ -969,9 +969,22 @@ export interface OpenAIExtraBodyOptions {
 }
 
 /**
- * Merge a compat/options `extraBody` blob into the request params. An encoded
- * Venice disable signal takes precedence over static `venice_parameters`, so
- * an explicit per-turn Thinking Off selection cannot be re-enabled by config.
+ * Merge a compat/options `extraBody` blob into the request params. The
+ * prompt-cache step writes marked items into the request's `input`
+ * (Responses) and `messages` (Chat Completions) arrays, and the blob belongs
+ * to the caller or the model config, which later requests merge again. So
+ * when the blob supplies one of these arrays, the request gets a copy of it,
+ * made element by element from the value `Object.assign` wrote. An array with
+ * a callable `toJSON` is kept as given, because a copy would serialize
+ * differently, so it is still marked in place. Because the request holds a
+ * copy, a write into the blob's array while the request is being built (from
+ * `onPayload`, say) no longer reaches the request. Every other value
+ * is merged as given: the reasoning-effort fallback writes the effort it
+ * retries with into a configured `reasoning` or `chat_template_kwargs` object,
+ * so a later request that merges the same object sends that effort first. An
+ * encoded Venice disable signal takes precedence over static
+ * `venice_parameters`, so an explicit per-turn Thinking Off selection cannot be
+ * re-enabled by config.
  * When `dropThinkingWhenReasoningEffort` is set and `reasoning_effort` is
  * present, delete the conflicting `thinking` toggle (Fireworks rejects both).
  */
@@ -983,6 +996,17 @@ export function applyOpenAIExtraBody<P extends object>(
 	if (!extraBody) return;
 	const encodedVeniceParameters = params.venice_parameters;
 	Object.assign(params, extraBody);
+	for (const key of ["input", "messages"]) {
+		// Object.assign copies only own enumerable keys, reading each once.
+		if (!Object.prototype.propertyIsEnumerable.call(extraBody, key)) continue;
+		const items: unknown = Reflect.get(params, key);
+		if (!Array.isArray(items) || typeof Reflect.get(items, "toJSON") === "function") continue;
+		Reflect.set(
+			params,
+			key,
+			Array.from({ length: items.length }, (_, index) => items[index]),
+		);
+	}
 	if (encodedVeniceParameters?.disable_thinking === true) {
 		const configuredVeniceParameters = extraBody.venice_parameters;
 		params.venice_parameters = {
