@@ -182,12 +182,25 @@ function removeEmptyVersionEntries(content: string): string {
 /**
  * Renames each changelog's `[Unreleased]` section to `version` when it has content, and adds an
  * empty `[Unreleased]` heading below `# Changelog`, with the line break that follows that line: the
- * formatter keeps a changelog's CRLF line breaks (scripts/fix-changelogs.ts).
+ * formatter keeps a changelog's CRLF line breaks (scripts/fix-changelogs.ts). Each changelog in
+ * `unread` (the formatter's UNKNOWN changelogs; the release passes them all) is skipped, with a
+ * warning that names it and the formatter's reason: the step neither reads nor writes it.
  */
-async function updateChangelogsForRelease(version: string): Promise<void> {
+async function updateChangelogsForRelease(
+	version: string,
+	unread: readonly { path: string; reason: string }[] = [],
+): Promise<void> {
 	const date = new Date().toISOString().split("T")[0];
+	const unreadReasons = new Map(unread.map(({ path, reason }) => [path, reason]));
 
 	for await (const changelog of changelogGlob.scan(".")) {
+		const unreadReason = unreadReasons.get(changelog.replaceAll("\\", "/"));
+		if (unreadReason !== undefined) {
+			console.warn(
+				`  WARNING: skipping ${changelog}: the changelog fixer could not read it (${unreadReason}), so the release leaves it as it is; release its [Unreleased] notes by hand`,
+			);
+			continue;
+		}
 		let content = await Bun.file(changelog).text();
 
 		if (!content.includes("## [Unreleased]")) {
@@ -440,7 +453,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		for (const unread of fixResult.unreadChangelogs) {
 			console.warn(`  UNKNOWN: ${unread.path}: late notes not read: ${unread.reason}.`);
 		}
-		await updateChangelogsForRelease(version);
+		await updateChangelogsForRelease(version, fixResult.unreadChangelogs);
 		console.log();
 	}
 
