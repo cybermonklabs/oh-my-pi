@@ -90,17 +90,45 @@ export interface MCPFetchInit {
 }
 
 /**
+ * The request that opens a server's use in each era: `initialize` of a handshake-era server, `server/discover` of a
+ * 2026-07-28 server, which sends no `initialize`. The error names what the request does.
+ */
+const OPENING_REQUESTS: Record<string, string> = { initialize: "initialization", "server/discover": "discovery" };
+
+/**
  * Where to send the requests after `response`, which followed any redirect:
  * tool calls never follow one, so they go straight to a same-origin target.
- * Another origin is never learned, and `initialize` refuses it outright,
- * since every tool call of that session would meet the redirect.
+ * Another origin is never learned, and the opening request of either era
+ * ({@link OPENING_REQUESTS}) refuses it outright, since every tool call to
+ * that server would meet the redirect.
  */
 export async function learnedMCPEndpoint(endpoint: string, response: Response, method: string): Promise<string> {
 	if (!response.url || response.url === endpoint) return endpoint;
 	if (new URL(response.url).origin === new URL(endpoint).origin) return response.url;
-	if (method !== "initialize") return endpoint;
+	if (!Object.hasOwn(OPENING_REQUESTS, method)) return endpoint;
 	await response.body?.cancel();
-	throw new Error("MCP initialization redirected to another origin; configure the final endpoint directly.");
+	throw new Error(
+		`MCP ${OPENING_REQUESTS[method]} redirected to another origin; configure the final endpoint directly.`,
+	);
+}
+
+/**
+ * `body` for an error message, followed by where a 3xx `response` that was not followed points:
+ * `(redirect to <origin><path>; configure the final endpoint directly)`, so the operator can configure that endpoint.
+ * Any other response leaves `body` as it is. A relative `Location` resolves against `requested`, the URL the request
+ * went to. Query and fragment are left out: they can carry credentials.
+ */
+export function withRedirectNote(body: string, response: Response, requested: string): string {
+	const location = REDIRECT_STATUSES[response.status] ? response.headers.get("Location") : null;
+	if (!location) return body;
+	let target: URL;
+	try {
+		target = new URL(location, response.url || requested);
+	} catch {
+		return body;
+	}
+	const note = `(redirect to ${target.origin}${target.pathname}; configure the final endpoint directly)`;
+	return body ? `${body} ${note}` : note;
 }
 
 /**

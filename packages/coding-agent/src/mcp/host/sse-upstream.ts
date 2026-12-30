@@ -15,7 +15,7 @@ import { routeProgressNotification, withProgressToken } from "../progress";
 import { RequestIdAllocator } from "../request-id";
 import type { MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
-import { learnedMCPEndpoint, mcpFetch } from "./header-policy";
+import { learnedMCPEndpoint, mcpFetch, withRedirectNote } from "./header-policy";
 import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
 
 interface PendingRequest {
@@ -270,7 +270,7 @@ export class SseUpstream implements MCPTransport {
 					transport: "http",
 					stage: "receive",
 					failure: "http_status",
-					message: `HTTP ${status}: ${await response.text()}`,
+					message: `HTTP ${status}: ${withRedirectNote(await response.text(), response, endpoint)}`,
 					retryable: status === 404 || status === 502 || status === 503,
 					code: status,
 				});

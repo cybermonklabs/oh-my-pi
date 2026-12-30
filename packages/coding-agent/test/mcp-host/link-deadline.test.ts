@@ -214,6 +214,32 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(second.sent.filter(entry => entry.method === "tools/list")).toHaveLength(1);
 	});
 
+	it("labels a tool call whose deadline ends while it waits for a re-attach as never sent, and does not send it", async () => {
+		vi.useFakeTimers();
+		const link = await connected(150);
+		const unit = Promise.withResolvers<void>();
+		host.attachGate = unit.promise;
+		host.tunnel.drop();
+
+		const expired = rejectionOf(link.request("tools/call", { name: "a" }));
+		vi.advanceTimersByTime(150);
+		expect(await expired).toMatchObject({
+			failure: "timeout",
+			requestSent: false,
+			message: "Request timeout after 150ms",
+		});
+
+		// The re-attach completes for the next request, and the expired call reaches neither tunnel.
+		vi.useRealTimers();
+		host.attachGate = undefined;
+		unit.resolve();
+		const second = await host.attached(2);
+		const after = link.request("tools/list");
+		second.push({ id: (await second.next("tools/list")).id, result: { tools: [] } });
+		expect(await after).toEqual({ tools: [] });
+		expect(host.tunnels.flatMap(tunnel => tunnel.sent).map(entry => entry.method)).not.toContain("tools/call");
+	});
+
 	it("stops waiting for refreshed credentials when the caller gives up", async () => {
 		const link = await connected();
 		link.onAuthError = () => new Promise(() => {});

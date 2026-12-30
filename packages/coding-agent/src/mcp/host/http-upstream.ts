@@ -28,7 +28,7 @@ import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
-import { learnedMCPEndpoint, type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
+import { learnedMCPEndpoint, type MCPFetchInit, mcpFetch, withoutHeader, withRedirectNote } from "./header-policy";
 import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
@@ -579,7 +579,8 @@ export class HttpUpstream implements MCPTransport {
 	/**
 	 * The error for a non-2xx POST response. The message keeps the
 	 * `HTTP <status>: <body> [WWW-Authenticate: …; Mcp-Auth-Server: …]` form
-	 * OAuth discovery parses.
+	 * OAuth discovery parses. A redirect that ends here, as every redirect of
+	 * a tool call does, names its target ({@link withRedirectNote}).
 	 *
 	 * A modern server reports protocol errors (header mismatch, unsupported
 	 * version, unknown method) as a JSON-RPC error body under a 4xx status:
@@ -602,7 +603,7 @@ export class HttpUpstream implements MCPTransport {
 			transport: "http",
 			stage: "receive",
 			failure: "http_status",
-			message: `HTTP ${status}: ${text}${suffix}`,
+			message: `HTTP ${status}: ${withRedirectNote(text, response, this.#endpointUrl ?? this.#spec.url)}${suffix}`,
 			retryable: status === 404 || status === 502 || status === 503,
 			code: status,
 			traceId,

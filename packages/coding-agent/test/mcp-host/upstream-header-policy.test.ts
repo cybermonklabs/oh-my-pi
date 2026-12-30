@@ -53,8 +53,12 @@ async function methodOf(request: Request): Promise<string> {
 	return body && typeof body === "object" && "method" in body && typeof body.method === "string" ? body.method : "";
 }
 
-async function connected(url: string, overrides: Partial<McpRemoteSpec> = {}): Promise<HttpUpstream> {
-	const upstream = new HttpUpstream({ ...httpSpec(url), ...overrides }, "legacy");
+async function connected(
+	url: string,
+	overrides: Partial<McpRemoteSpec> = {},
+	era: "legacy" | "modern" = "legacy",
+): Promise<HttpUpstream> {
+	const upstream = new HttpUpstream({ ...httpSpec(url), ...overrides }, era);
 	upstreams.push(upstream);
 	await upstream.connect();
 	return upstream;
@@ -190,6 +194,7 @@ describe("header policy of a remote MCP upstream", () => {
 				failure: "http_status",
 				code: 307,
 				requestSent: true,
+				message: `HTTP 307: (redirect to http://127.0.0.1:${server.port}/mcp2; configure the final endpoint directly)`,
 			});
 			expect(received).toEqual(["/mcp tools/call"]);
 		},
@@ -235,5 +240,39 @@ describe("header policy of a remote MCP upstream", () => {
 		});
 		// The other origin saw the initialization, which the redirect forwarded without the configured header.
 		expect(observed).toEqual([{ method: "initialize", tenant: null }]);
+	});
+
+	it("refuses a discovery a redirect moved to another origin: a 2026-07-28 server opens with it, not with initialize", async () => {
+		const observed: string[] = [];
+		const target = serve(async request => {
+			observed.push(await methodOf(request));
+			return rpcResult(request);
+		});
+		const origin = serve(
+			async () => new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${target.port}/mcp` } }),
+		);
+		const upstream = await connected(`http://127.0.0.1:${origin.port}/mcp`, {}, "modern");
+
+		expect(await rejectionOf(upstream.request("server/discover", {}))).toMatchObject({
+			message: expect.stringContaining("MCP discovery redirected to another origin"),
+		});
+		expect(observed).toEqual(["server/discover"]);
+	});
+
+	it("learns a same-origin endpoint at a 2026-07-28 server's discovery and sends tool calls there directly", async () => {
+		const received: string[] = [];
+		const server = serve(async (request, self) => {
+			const { pathname } = new URL(request.url);
+			received.push(`${pathname} ${await methodOf(request)}`);
+			if (pathname === "/mcp") {
+				return new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${self.port}/mcp2` } });
+			}
+			return rpcResult(request);
+		});
+		const upstream = await connected(`http://127.0.0.1:${server.port}/mcp`, {}, "modern");
+
+		await upstream.request("server/discover", {});
+		expect(await upstream.request<unknown>("tools/call", { name: "write" })).toEqual({ ok: true });
+		expect(received).toEqual(["/mcp server/discover", "/mcp2 server/discover", "/mcp2 tools/call"]);
 	});
 });
