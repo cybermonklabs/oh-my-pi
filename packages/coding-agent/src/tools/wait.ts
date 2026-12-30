@@ -6,7 +6,7 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, MAX_TIMER_DELAY_MS, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -88,6 +88,15 @@ const RECENTLY_EVICTED_SHOWN = 3;
 function waitTopMs(entry: PromptCacheEntry | undefined): number {
 	if (!entry) return WAIT_TOP_MIN_MS;
 	return Math.min(Math.max(entry.ttlMs - WAIT_CACHE_MARGIN_MS, WAIT_TOP_MIN_MS), WAIT_TOP_MAX_MS);
+}
+
+/**
+ * How long a wait on an agent's own jobs blocks with nothing new when the agent has nothing else to
+ * do: the `wait.idleTimeout` duration, the ladder's top window, or no limit (undefined).
+ */
+export function jobWaitLimitMs(idleTimeout: WaitIdleTimeout, entry: PromptCacheEntry | undefined): number | undefined {
+	if (idleTimeout === "none") return undefined;
+	return idleTimeout === "ladder" ? waitTopMs(entry) : Math.min(idleTimeout, MAX_TIMER_DELAY_MS);
 }
 
 /** Back-to-back waits that each elapsed with nothing new. */

@@ -145,7 +145,9 @@ import {
 	type OutputValidator,
 	summarizeValidationFailure,
 } from "../tools/output-schema-validator";
+import { type WaitIdleTimeout, waitIdleTimeout } from "../tools/settings";
 import { ToolAbortError } from "../tools/tool-errors";
+import { jobWaitLimitMs } from "../tools/wait";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -3133,7 +3135,7 @@ function formatJobList(jobs: readonly { id: string; label?: string }[]): string 
 }
 
 /** `task.pendingJobs` as one run applies it; see {@link pendingJobsPolicy}. */
-type PendingJobsPolicy = { mode: "block" } | { mode: "handoff"; parentId: string };
+type PendingJobsPolicy = { mode: "block"; idleTimeout: WaitIdleTimeout } | { mode: "handoff"; parentId: string };
 
 /**
  * How a run treats background jobs still running when it pauses (`task.pendingJobs`): `handoff`
@@ -3146,7 +3148,7 @@ function pendingJobsPolicy(
 	isolated: boolean,
 ): PendingJobsPolicy | undefined {
 	const mode = cfgTaskPendingJobs.get(settings);
-	if (mode === "block") return { mode };
+	if (mode === "block") return { mode, idleTimeout: waitIdleTimeout.get(settings) };
 	return parentId === undefined || isolated ? undefined : { mode, parentId };
 }
 
@@ -3197,8 +3199,8 @@ async function driveSessionToResult(
 		stepReports?: StepReportRoute;
 		/**
 		 * `task.pendingJobs` as the run applies it. `handoff` passes the bash jobs still running at a
-		 * finish to `parentId`; `block` answers every turn end that leaves owned jobs running with a
-		 * reminder. Unset, a paused run waits for its jobs.
+		 * finish to `parentId`; `block` reminds the model of owned jobs a turn end leaves running, then
+		 * waits for them. Unset, a paused run waits for its jobs.
 		 */
 		pendingJobs?: PendingJobsPolicy;
 	} = {},
@@ -3367,8 +3369,11 @@ async function driveSessionToResult(
 		// and are reaped at teardown.
 		//
 		// `task.pendingJobs` decides what a paused run does about its own
-		// running jobs. `block` answers every pause with a reminder until they
-		// settle. `handoff` passes its bash jobs to the parent once the run
+		// running jobs. `block` answers a pause with one reminder that names
+		// them, then waits without a request: a model that answers with text would
+		// otherwise spend its budget on reminders and end without the results. It
+		// reminds again once that wait took as long as a `wait` may, and of a job
+		// started since. `handoff` passes its bash jobs to the parent once the run
 		// finished (a yield, or any turn end without `yield`), so the result
 		// returns now; eval cells and child agents cannot outlive the session
 		// and still hold the run. Before blocking on running jobs after a
@@ -3405,8 +3410,52 @@ async function driveSessionToResult(
 				void runEnd?.catch(() => {});
 			}
 		};
+		/**
+		 * Waits until the run is over and none of the jobs in `known` still runs, but for `limitMs` at most
+		 * and only until one of its turns leaves a job running that is not in `known`, or was stopped for the
+		 * request budget with no yield: the final report is due then, whatever still runs. A job that does not
+		 * hold the run (an observed one, `holdsRun: false`) still runs when the run ends, or when no run is
+		 * open at all: then the wait goes on until that job settles.
+		 */
+		const waitForJobs = async (known: ReadonlySet<string>, limitMs: number | undefined): Promise<void> => {
+			const { promise: interrupted, resolve: interrupt } = Promise.withResolvers<void>();
+			const timer = limitMs === undefined ? undefined : setTimeout(interrupt, limitMs);
+			const onTurnEnd = () => {
+				const reportDue = monitor.budgetStopRequested() && !monitor.yieldCalled();
+				if (reportDue || session.getAsyncJobSnapshot?.()?.running.some(job => !known.has(job.id))) interrupt();
+			};
+			const endIfSettled = () => {
+				const named = session.getAsyncJobSnapshot?.()?.running.some(job => known.has(job.id));
+				if (!session.isRunActive && !named) interrupt();
+			};
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "agent_pause") onTurnEnd();
+			});
+			const unsubscribeRun = session.subscribeRunState(state => {
+				if (state !== "idle") return;
+				onTurnEnd();
+				endIfSettled();
+			});
+			const unsubscribeJobs = session.asyncJobManager?.onJobsChanged(endIfSettled, [...known]);
+			let runEnd: Promise<void> | undefined;
+			try {
+				runEnd = session.waitForRunEnd().then(endIfSettled);
+				endIfSettled();
+				await awaitAbortable(interrupted);
+			} finally {
+				clearTimeout(timer);
+				unsubscribe();
+				unsubscribeRun();
+				unsubscribeJobs?.();
+				void runEnd?.catch(() => {});
+			}
+			// A message or a job's result may have started a turn just before the limit: let it end.
+			await awaitAbortable(session.waitForIdle());
+		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
+			/** Jobs the latest `block` reminder named, until the wait after it is over. */
+			let remindedJobs = new Set<string>();
 			while (!abortSignal.aborted) {
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
@@ -3424,6 +3473,12 @@ async function driveSessionToResult(
 				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
 					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
+						if (running.every(job => remindedJobs.has(job.id))) {
+							await waitForJobs(remindedJobs, jobWaitLimitMs(pendingJobs.idleTimeout, session.promptCacheEntry));
+							remindedJobs.clear();
+							continue;
+						}
+						remindedJobs = new Set(running.map(job => job.id));
 						const reminder = prompt.render(subagentJobsBlockTemplate, {
 							count: running.length,
 							multiple: running.length > 1,

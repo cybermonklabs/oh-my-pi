@@ -607,7 +607,7 @@ export const cfgTaskPendingJobs = register({
 				value: "block",
 				label: "Block",
 				description:
-					"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them",
+					"Hold the subagent while any job runs: one reminder to wait on its jobs or cancel them, then no request until they settle, or another reminder each time Wait Idle Timeout passes",
 			},
 		],
 	},
