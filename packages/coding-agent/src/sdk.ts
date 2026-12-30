@@ -220,6 +220,7 @@ import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
+import { keepMnemopiEmbedClient, mnemopiEmbedClient } from "./mnemopi/embed-client";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
@@ -233,6 +234,7 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./registry/agent-registry";
+import { setProcessExitTeardown, setSessionClose } from "./registry/session-close";
 import {
 	deobfuscateToolArguments,
 	type NamedSecretEntry,
@@ -2191,6 +2193,35 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+}
+
+/**
+ * Drops the connections of the process-wide model clients, as the process exit does: every request still in flight
+ * fails. The embedding client is terminated directly: `shutdownMnemopiEmbedClient` leaves it up inside a session's close.
+ */
+async function releaseProcessModelClients(): Promise<void> {
+	try {
+		await shutdownTinyTitleClient();
+	} catch (error) {
+		logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+	}
+	try {
+		await mnemopiEmbedClient.terminate();
+	} catch (error) {
+		logger.warn("Session dispose: embedding client shutdown failed", { error: String(error) });
+	}
+}
+
+/**
+ * The process exit's teardown of process-wide state, the global agent lifecycle and then the model clients, for a host
+ * whose sessions all closed before it ended (`runProcessExitTeardown`).
+ */
+async function tearDownProcessState(): Promise<void> {
+	try {
+		await AgentLifecycleManager.global().dispose();
+	} finally {
+		await releaseProcessModelClients();
+	}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
@@ -7157,18 +7188,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			let tinyClientReleased = false;
-			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+			let modelClientsReleased = false;
+			// `processExit`: the dispose of a session that binds process state, unless it closes the session while the
+			// process goes on serving other sessions (`closeSession`). Only the process exit tears process-wide state down.
+			const endSession = async (processExit: boolean, disposeOptions?: AgentSessionDisposeOptions) => {
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
 					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+						// The global agent lifecycle (park timers, adopted subagent sessions,
+						// revivers) holds every session's agents. The process exit tears it
+						// down while shared resources (kernels, MCP, LSP) are still live.
+						// Subagent disposal must NOT touch the global lifecycle.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -7180,23 +7213,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						// A helper session ends before its host, whose subagents must stay.
+						// A helper session ends before its host, and a closed session before the others the process
+						// serves: their subagents must stay.
 						const lifecycle = AgentLifecycleManager.global();
-						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
+						await (processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
 					}
 					await originalDispose(disposeOptions);
 				} finally {
-					// The tiny-model client is a process singleton shared by every session.
-					// Only the session that owns process state drops its connections, once:
-					// that fails every request still in flight, and a repeat dispose must not
-					// cancel requests other sessions made since.
-					if (bindsProcessState && !tinyClientReleased) {
-						tinyClientReleased = true;
-						try {
-							await shutdownTinyTitleClient();
-						} catch (error) {
-							logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
-						}
+					// The model clients are process singletons shared by every session. Only the
+					// process exit drops their connections, once: that fails every request still
+					// in flight, and a repeat dispose must not cancel requests other sessions made
+					// since. After a close the session's own dispose is done and left the
+					// embedding client up, so the exit drops both clients itself.
+					if (processExit && !modelClientsReleased) {
+						modelClientsReleased = true;
+						setProcessExitTeardown(undefined);
+						await releaseProcessModelClients();
 					}
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled();
@@ -7217,6 +7249,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					unregisterMcpPostmortem = undefined;
 				}
 			};
+			session.dispose = disposeOptions => endSession(bindsProcessState, disposeOptions);
+			setSessionClose(session, async disposeOptions => {
+				try {
+					// The session's own dispose would also drop the process's embedding client, which the others still use.
+					return await keepMnemopiEmbedClient(() => endSession(false, disposeOptions));
+				} finally {
+					// A close leaves the process-wide state up, so the process exit's teardown is due until a process-exit
+					// dispose runs it; a host whose sessions all close runs it when it ends (`runProcessExitTeardown`).
+					// Due once the close is done: an exit that ran while it closed came before what the close's own dispose
+					// opened since (an embedding tunnel).
+					if (bindsProcessState) setProcessExitTeardown(tearDownProcessState);
+				}
+			});
 		}
 
 		const prewarmModel = session.model;

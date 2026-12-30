@@ -117,6 +117,7 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
+import { closeSession } from "./registry/session-close";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
@@ -679,7 +680,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
 			if (apiKey && !nextOptions.model) bindApiKey(nextSession.model?.provider, apiKey);
 		} catch (error) {
-			await nextSession.dispose();
+			// The server goes on serving its other sessions.
+			await closeSession(nextSession);
 			throw error;
 		}
 		nextSession.setScopedModelsRefresher(async () => {
