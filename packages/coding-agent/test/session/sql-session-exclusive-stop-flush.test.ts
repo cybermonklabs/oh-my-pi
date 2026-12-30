@@ -728,6 +728,32 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}
 	});
 
+	describe.skipIf(!url)(`a session another process took over, whose subagent writes first (${adapter})`, () => {
+		it("ends the process under OMP_SESSION_EXCLUSIVE=1, naming the session", async () => {
+			using _exclusive = exclusive();
+			using stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+			const storage = await db.open({ lease: STILL });
+			using hold = holdClaimRelease(storage);
+			const file = sessionFile(db);
+			const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.writeText(child, subagentHeader());
+			await storage.drain();
+			await resume(storage, file);
+			const subagent = await SessionManager.open(child, undefined, storage, { suppressBreadcrumb: true });
+			subagent.appendMessage(assistantTurn("the subagent's stored answer"));
+			await subagent.flush();
+			const release = await takeOver(db, file);
+			subagent.appendMessage(userTurn("the subagent's late turn"));
+			await outcome(subagent.flush());
+			await until(() => hold.reached, 15_000, { what: "the stop to reach its release of the store's claims" });
+			const stops = stderr.mock.calls.flatMap(([chunk]) => /^Session \S+ stops \(\S+\)/.exec(String(chunk)) ?? []);
+			expect(stops).toEqual([`Session ${ID} stops (open-elsewhere)`]);
+			release();
+		}, 30_000);
+	});
+
 	describe.skipIf(!url)(`AgentSession.switchSession after an OMP_SESSION_EXCLUSIVE=1 stop (${adapter})`, () => {
 		it("keeps the turn the stop left unsaved, so flush, flushSync and close reject with the stop", async () => {
 			// If this fails, the switch's rollback puts back the manager's state from before the turn: the turn is

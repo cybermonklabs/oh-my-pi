@@ -52,6 +52,7 @@
 
 - `omp session unpack`, and resuming a session that moved to another machine, no longer create their session later after they failed on a full disk.
 - A long output saved after a session was moved, forked or resumed without its files no longer takes the name of an older one, so a link to the older output is not found instead of showing the new one. New names are long numbers, such as `local://1798414502811456.log`; the links of existing sessions still open.
+- With `OMP_SESSION_EXCLUSIVE=1`, a subagent that closes while the session store does not answer no longer ends the process. Its transcript is stored in a file beside its own once the store answers.
 - Turns that a compaction kept, or that were made while it ran, are no longer left out of the next request and the next summary when a stored line before the compaction is damaged.
 - The HTML export (`/export`, `omp --export`) shows the images of subagent transcripts, which came out as broken pictures. Images that a transcript holds by reference are read in, and nothing is written back to the session store.
 - `/share` and `omp share` replace held secrets in every field of a session that its viewer does not link by, the workspace path and a provider's reason for rewriting the input among them. The session store keeps those fields as they are.
