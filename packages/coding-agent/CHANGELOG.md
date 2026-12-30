@@ -159,6 +159,7 @@
 - An isolated kept-alive subagent whose release starts before its run's end capture (its session disposed itself before or during that capture) now captures the run's patch first; the release removed the worktree that capture reads.
 - Without a session file, evicting a kept-alive subagent's delivered result while a release of the subagent (or a park whose session a host then removed) still disposes its session no longer deletes the transcript that dispose writes; the temporary directory goes once that release has finished.
 - A subagent whose session cleanup outlived its run and then failed (the link to its worker closed) no longer leaves its temporary directory or its isolated worktree behind.
+- Fixed request output limits cut by the wrong amount for a model registered again under the same provider, API and id with other counting rules (another tokenizer family or another deployment), and for two models whose provider and id read alike when joined by a null character
 
 ## [19.9.0] - 2026-12-29
 
