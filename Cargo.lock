@@ -6049,6 +6049,7 @@ dependencies = [
  "xxhash-rust",
  "zbus 5.19.0",
  "zstd",
+ "zune-jpeg",
 ]
 
 [[package]]

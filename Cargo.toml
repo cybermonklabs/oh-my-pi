@@ -425,6 +425,9 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false }
 png = "0.18"
 tiny-skia = "0.12"
+# The JPEG decoder stencil-image uses, read again in strict mode so a cut-off
+# or corrupt JPEG fails `encodeSixel` instead of decoding past the break.
+zune-jpeg = "0.5.15"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Markup Conversion

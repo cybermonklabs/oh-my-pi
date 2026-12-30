@@ -45,6 +45,7 @@ stencil-sixel.workspace = true
 stencil-syntax.workspace = true
 tiny-skia.workspace = true
 xutf.workspace = true
+zune-jpeg.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 aho-corasick.workspace = true
