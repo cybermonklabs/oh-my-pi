@@ -4625,6 +4625,16 @@ export class TurnRecovery {
 		const conversation = expandLeftOutTurns(messages);
 		const turnEnd = retryableAssistantTurnEnd(conversation);
 		if (turnEnd !== undefined) {
+			// A later failure the context dropped (a request too large) is the last one all the same: the failed turn the
+			// context ends in came before it, and stays.
+			const latest = this.#retryableStoredAssistantTurn(this.#retryTranscript());
+			const branch = this.#host.sessionManager.getBranchView();
+			const latestId = latest && this.#assistantBranchEntry(branch, latest)?.id;
+			const isLatestDropped = branch.some(entry => {
+				const mark = retryReplacedTurn(entry);
+				return mark?.dropped === true && mark.entryId === latestId;
+			});
+			if (latest && isLatestDropped) return { replaced: latest };
 			const replayStart = replayTools ? toolReplayStart(conversation) : undefined;
 			return {
 				replayStart: replayStart === undefined ? undefined : indexBeforeExpansion(messages, replayStart),

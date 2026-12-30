@@ -5,7 +5,7 @@
 ### Fixed
 
 - After a reopen, `/resume` or a compaction, the model is sent a failed or stopped turn exactly as the live session sent it: text, tool calls, results and effort changes that later requests carried stay, and a turn that Retry, an automatic retry or a rule interrupt removed stays out. The provider's prompt cache keeps working across the reopen.
-- Retry removes only the failure it retries. An earlier failed reply and the messages after it stay in the conversation, and Retry picks the same turn before and after a reopen.
+- Retry removes only the failure it retries. An earlier failed reply and the messages after it stay in the conversation, and Retry picks the same turn before and after a reopen, unless the provider refused the last request.
 - A reply cut off mid-stream that omp continued stays in the model's history after a reopen, together with the hidden reminder that continued it.
 - A tool call that an automatic retry kept stays in the conversation when the next attempt fails too.
 - When a provider uses the id of a failed tool call again, the later call keeps its result after a reopen.

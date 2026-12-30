@@ -1146,6 +1146,19 @@ describe("Retry decides the same live and after a reopen", () => {
 				expect(repliesOf(request)).not.toContain(TWO[1]);
 			},
 		],
+		[
+			"keeping a failed tool turn when the request after it was too large",
+			{
+				reply: turn =>
+					turn === 1 ? failsAtTool(turn, "toolu_failed") : turn === 2 ? payloadTooLarge() : undefined,
+				live: async (session, requests) => {
+					await session.prompt("Prompt whose tool turn fails");
+					await sendCard(session, "Card whose request is too large.");
+					expect(requests).toHaveLength(2);
+				},
+			},
+			request => expect(toolResultOf(request, "toolu_failed")).toBeDefined(),
+		],
 		...(["keep", "discard"] as const).map(
 			(mode): [string, Omit<Scenario, "reopened">, (request: MessagesRequest) => void] => [
 				`after a ${mode}-mode rule interrupt whose continuation never went out`,
