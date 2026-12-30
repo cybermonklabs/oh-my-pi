@@ -20,6 +20,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
+import { setNativeLogFile } from "@oh-my-pi/pi-natives/log-file";
 import { getLogPath, getLogsDir, localDay } from "./dirs";
 import {
 	appendLogRecord,
@@ -580,8 +581,13 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		maxBytes: 10 * 1024 * 1024,
 		maxFiles: 5,
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
-		// Keep the stderr guard's fd 2 on the file this sink is writing.
-		onRotate: setStderrRedirectTarget,
+		// Keep the stderr guard's fd 2, and the addon's own records (the PTY
+		// descriptor warning), on the file this sink is writing: it calls this
+		// for each part it opens, the first and the one after each rotation.
+		onRotate: filePath => {
+			setStderrRedirectTarget(filePath);
+			nameNativeLogFile(filePath);
+		},
 		// A reader who holds one part must be able to reach the next: the part
 		// that fills ends by naming its successor, the successor begins by
 		// naming it. Without them a rotated file reads as a process that went
@@ -591,6 +597,15 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		// part left says which parts are gone, as the shared sweep does.
 		retentionRecord: removed => retentionGapRecord(process.pid, removed),
 	});
+}
+
+/** Name the log part the addon writes its own records to; none when `filePath` is absent. Never throws. */
+function nameNativeLogFile(filePath: string | undefined): void {
+	try {
+		setNativeLogFile(filePath);
+	} catch {
+		// Naming the part for the addon must never break logging.
+	}
 }
 
 const LOG_LEVEL_RANK: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, debug: 3 };
@@ -737,6 +752,8 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
 	const previousTransports = activeTransports;
 	activeTransports = { file: undefined, console: false, fileLevelRank: previousTransports.fileLevelRank };
 	previousTransports.file?.close();
+	// The closed sink's last write may have opened its part: unname it after.
+	nameNativeLogFile(undefined);
 	activeTransports = buildTransports(opts);
 }
 

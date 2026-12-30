@@ -1,10 +1,12 @@
 import { loadNative, missingNativeClass, missingNativeExport } from "./loader-state.js";
 import { adaptDesktopSession } from "./desktop-adapter.js";
+import { adoptNativeLogFile } from "./log-file.js";
 
 /**
  * Native addon entrypoint.
  *
- * Hand-written surface area: one `loadNative()` call. Everything else in
+ * Hand-written surface area: one `loadNative()` call, whose addon gets the
+ * omp log file the logger named (`./log-file.js`). Everything else in
  * this file (the surface-area `export const` block between MARKER_START
  * and MARKER_END) is rewritten by `packages/natives/scripts/gen-enums.ts`
  * after `napi build` regenerates `index.d.ts`.
@@ -21,6 +23,7 @@ import { adaptDesktopSession } from "./desktop-adapter.js";
  */
 
 const nativeBindings = loadNative();
+adoptNativeLogFile(nativeBindings);
 // --- generated native exports (do not edit) ---
 // classes
 export const AudioCapture = nativeBindings.AudioCapture ?? missingNativeClass("AudioCapture");
@@ -141,6 +144,7 @@ export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missi
 export const runShellMain = nativeBindings.runShellMain ?? missingNativeExport("runShellMain");
 export const search = nativeBindings.search ?? missingNativeExport("search");
 export const setHangulCompatJamoWidthOverride = nativeBindings.setHangulCompatJamoWidthOverride ?? missingNativeExport("setHangulCompatJamoWidthOverride");
+export const setNativeLogFile = nativeBindings.setNativeLogFile ?? missingNativeExport("setNativeLogFile");
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
 export const snapcompactSupportedChars = nativeBindings.snapcompactSupportedChars ?? missingNativeExport("snapcompactSupportedChars");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
