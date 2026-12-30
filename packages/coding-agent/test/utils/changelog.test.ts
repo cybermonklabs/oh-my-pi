@@ -11,8 +11,9 @@
 
 import { afterAll, describe, expect, test, vi } from "bun:test";
 import { dlopen, FFIType } from "bun:ffi";
+import type { Subprocess } from "bun";
 import { Buffer } from "node:buffer";
-import type { PathLike } from "node:fs";
+import { type PathLike, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -41,9 +42,14 @@ import {
 import { cfgStartupChangelogMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { CURRENT_SETUP_VERSION } from "@oh-my-pi/pi-tui/setup/setup-version";
 
-/** One signal this file sent to a process: through a pidfd, or to a number by `process.kill`. */
+/**
+ * One signal this file sent to a process, or a handle's `.kill()` it did not
+ * send: through a pidfd; to a number by `process.kill`; for a handle whose pidfd
+ * could not be taken in its spawn's turn (`unpinned`, not sent); or for a handle
+ * spawned around this file's wrapper (`unwrapped`, not sent).
+ */
 interface PtySend {
-	readonly via: "pidfd" | "number";
+	readonly via: "pidfd" | "number" | "unpinned" | "unwrapped";
 	readonly pid: number;
 	readonly signal: number | string | undefined;
 }
@@ -72,6 +78,104 @@ process.kill = ((pid: number, signal?: number | string) => {
 }) as typeof process.kill;
 afterAll(() => {
 	process.kill = realProcessKill;
+});
+
+/** A handle's child, held by the pidfd taken in the turn its spawn returned, and the calls that took it. */
+interface HandlePin {
+	readonly pid: number;
+	readonly fd: number;
+	readonly calls: PidfdCalls;
+}
+
+/** Each handle this file spawned: its pin, or `null` where no pidfd could be taken in time. */
+const handlePins = new WeakMap<object, HandlePin | null>();
+
+/** `/proc/<pid>/stat` after the comm field, read in this turn. */
+function statFieldsNow(pid: number): string[] | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Takes a pidfd for `handle`'s child in the turn its spawn returned.
+ *
+ * Bun reaps an exited child only when its event loop runs, not while this turn
+ * holds the thread (the handle pins row measures it), so here the number still
+ * names this file's own child, exited or not, and `pidfd_open` pins that child.
+ * The parent is read after the open as a check: a number handed on before the
+ * open reads another parent, since nothing else here spawns in this turn, and
+ * its descriptor is not kept.
+ */
+function pinHandle(handle: Subprocess): void {
+	const calls = libcPidfd();
+	const fd = calls ? calls.open(handle.pid) : -1;
+	if (calls && fd >= 0 && statFieldsNow(handle.pid)?.[1] === String(process.pid)) {
+		handlePins.set(handle, { pid: handle.pid, fd, calls });
+		const close = (): void => calls.close(fd);
+		void handle.exited.then(close, close);
+		return;
+	}
+	if (calls && fd >= 0) calls.close(fd);
+	handlePins.set(handle, null);
+}
+
+/**
+ * `.kill()` for every handle: through the pidfd its spawn took, and logged.
+ *
+ * A handle with no pidfd is sent nothing, as a number is not sent to; the log
+ * says so, and says when a handle was spawned around the wrapper. Once Bun has
+ * reaped the child, its own `.kill()` sends nothing either.
+ */
+function killThroughPin(this: Subprocess, signal?: number | NodeJS.Signals): void {
+	const number = typeof signal === "number" ? signal : (os.constants.signals[signal ?? "SIGTERM"] ?? SIGTERM_NUMBER);
+	const pin = handlePins.get(this);
+	if (pin === undefined) {
+		ptySends.push({ via: "unwrapped", pid: this.pid, signal: number });
+		return;
+	}
+	if (this.exitCode !== null || this.signalCode !== null) return;
+	if (pin === null) {
+		ptySends.push({ via: "unpinned", pid: this.pid, signal: number });
+		return;
+	}
+	signalPinned(pin, number, pin.calls);
+}
+
+/** The handle prototypes whose `.kill()` this file replaced, with the one each had. */
+const handleKills = new Map<{ kill: unknown }, unknown>();
+
+function wrapHandleKill(handle: object): void {
+	const prototype = Object.getPrototypeOf(handle) as { kill: unknown };
+	if (handleKills.has(prototype)) return;
+	handleKills.set(prototype, prototype.kill);
+	prototype.kill = killThroughPin;
+}
+
+// Every handle this file spawns is pinned in the turn its spawn returns, and its
+// `.kill()` goes through that pin; set before any line of this file spawns.
+const realSpawn = Bun.spawn;
+Bun.spawn = ((...args: unknown[]) => {
+	const handle = (realSpawn as (...spawnArgs: unknown[]) => Subprocess).apply(Bun, args);
+	pinHandle(handle);
+	wrapHandleKill(handle);
+	return handle;
+}) as typeof Bun.spawn;
+if (process.platform === "linux") {
+	// The prototype is wrapped now too, so a handle spawned around the wrapper
+	// meets it however early it is killed.
+	try {
+		const probe = realSpawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		wrapHandleKill(probe);
+		await probe.exited;
+	} catch {} // No `true` here: the first spawn below wraps the prototype.
+}
+afterAll(() => {
+	Bun.spawn = realSpawn;
+	for (const [prototype, kill] of handleKills) prototype.kill = kill;
 });
 
 /** The sends logged since `mark` to any of `pids`. */
@@ -847,11 +951,16 @@ async function pinJudged(judged: PtyIdentity, marker: string): Promise<PtyProces
 /**
  * The one sender: `signal` to `pinned` through its descriptor, never to its
  * number, and logged in {@link ptySends} first. Rows inject the descriptor
- * calls through `pidfdCalls` and read the log.
+ * calls through `pidfdCalls` and read the log; a handle's pin brings the calls
+ * that opened it.
  */
-function signalPinned(pinned: Pick<PtyProcess, "pid" | "fd">, signal: number): void {
+function signalPinned(
+	pinned: Pick<PtyProcess, "pid" | "fd">,
+	signal: number,
+	calls: PidfdCalls | null = libcPidfd(),
+): void {
 	ptySends.push({ via: "pidfd", pid: pinned.pid, signal });
-	libcPidfd()?.send(pinned.fd, signal);
+	calls?.send(pinned.fd, signal);
 }
 
 function closePins(pinned: readonly PtyProcess[]): void {
@@ -1828,10 +1937,10 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown fixture cleanup", () => {
 		let aliveInSetup = false;
 		const savedPidfdCalls = pidfdCalls;
 		try {
-			// As on a host whose libc has no pidfd calls, which the signal rows
-			// look up first.
-			pidfdCalls = null;
 			const failure = await withMarkedChild(childMarker, async child => {
+				// As on a host whose libc has no pidfd calls, which the signal rows
+				// look up first. The child's handle took its pidfd at the spawn.
+				pidfdCalls = null;
 				started = child;
 				aliveInSetup = liveFields(await statFields(child));
 				if (!libcPidfd()) throw new Error("no pidfd calls");
@@ -2275,9 +2384,11 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread pla
 /**
  * A child that answers SIGHUP and, with `0`, turns itself not dumpable once
  * the scope has had time to learn it, so its environment refuses every reader
- * but root from then on.
+ * but root from then on. Its ready file is renamed into place, so a reader
+ * that sees it also reads its text.
  */
 const UNDUMPABLE_CHILD = `import { dlopen, FFIType } from "bun:ffi";
+import { renameSync } from "node:fs";
 const [pidFile, dumpable] = process.argv.slice(2);
 process.on("SIGHUP", () => {});
 await Bun.write(pidFile, String(process.pid));
@@ -2289,7 +2400,8 @@ if (dumpable === "0") {
 	});
 	rc = String(libc.symbols.prctl(4, 0n, 0n, 0n, 0n));
 }
-await Bun.write(pidFile + ".ready", rc);
+await Bun.write(pidFile + ".ready.tmp", rc);
+renameSync(pidFile + ".ready.tmp", pidFile + ".ready");
 setInterval(() => {}, 1 << 30);
 `;
 
@@ -2391,5 +2503,109 @@ describe("changelog PTY smoke verdict", () => {
 		const quiet: string[] = [];
 		assertPtySettled({ report: clean, exitWait: "ended" }, line => quiet.push(line));
 		expect(quiet).toEqual([]);
+	});
+});
+
+/**
+ * The rows' own end for a handle's child: while Bun has not reaped it, a fresh
+ * pidfd still names it, and SIGKILL goes through that.
+ */
+async function endHandle(handle: Subprocess): Promise<void> {
+	if (handle.exitCode === null && handle.signalCode === null) {
+		const calls = libcPidfd();
+		const fd = calls ? calls.open(handle.pid) : -1;
+		if (fd >= 0) {
+			signalPinned({ pid: handle.pid, fd }, SIGKILL_NUMBER, calls);
+			calls?.close(fd);
+		}
+	}
+	await handle.exited;
+}
+
+describe.skipIf(process.platform !== "linux")("changelog PTY handle sends", () => {
+	test("pins a handle's child before Bun can reap it, and sends its kill through that pidfd", async () => {
+		// Control: with no descriptor calls nothing could be pinned.
+		expect(libcPidfd()).not.toBeNull();
+		const child = Bun.spawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		// Holds the thread until the child has exited, and a while after. Bun
+		// reaps on its event loop, so for as long as one turn runs the child
+		// stays unreaped, a zombie below this runner: as it was in the turn its
+		// spawn returned, when its handle took the pidfd.
+		const exitedBy = Date.now() + 2_000;
+		while (Date.now() < exitedBy && statFieldsNow(child.pid)?.[0] !== "Z") {
+			// The measurement is that this turn holds the thread.
+		}
+		const exited = statFieldsNow(child.pid)?.slice(0, 2);
+		const heldUntil = Date.now() + 300;
+		while (Date.now() < heldUntil) {
+			// As above.
+		}
+		const held = statFieldsNow(child.pid)?.slice(0, 2);
+		const mark = ptySends.length;
+		child.kill();
+		await child.exited;
+		expect({ exited, held, sends: sendsTo([child.pid], mark) }).toEqual({
+			exited: ["Z", String(process.pid)],
+			held: ["Z", String(process.pid)],
+			sends: [{ via: "pidfd", pid: child.pid, signal: SIGTERM_NUMBER }],
+		});
+		// Control: once the event loop ran, Bun reaped it, and this reading sees that.
+		expect(statFieldsNow(child.pid)?.[1]).not.toBe(String(process.pid));
+	}, 30_000);
+
+	test("ends a handle's running child by its kill, through the pidfd its spawn took", async () => {
+		const child = Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		const mark = ptySends.length;
+		try {
+			child.kill();
+			const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(5_000).then(() => false)]);
+			expect({ ended, signal: child.signalCode, sends: sendsTo([child.pid], mark) }).toEqual({
+				ended: true,
+				signal: "SIGTERM",
+				sends: [{ via: "pidfd", pid: child.pid, signal: SIGTERM_NUMBER }],
+			});
+		} finally {
+			await endHandle(child);
+		}
+	}, 30_000);
+
+	test("sends nothing for a handle whose pidfd its spawn could not take, and logs that", async () => {
+		const calls = libcPidfd();
+		expect(calls).not.toBeNull();
+		const child = (() => {
+			pidfdCalls = {
+				open: () => -1,
+				send: () => {
+					throw new Error("no descriptor was opened");
+				},
+				close: () => {},
+			};
+			try {
+				return Bun.spawn(["sleep", "300"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+			} finally {
+				pidfdCalls = calls;
+			}
+		})();
+		const mark = ptySends.length;
+		try {
+			child.kill();
+			// Genuine delay: a kill that was not made has no event to await.
+			const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(500).then(() => false)]);
+			expect({ ended, sends: sendsTo([child.pid], mark) }).toEqual({
+				ended: false,
+				sends: [{ via: "unpinned", pid: child.pid, signal: SIGTERM_NUMBER }],
+			});
+		} finally {
+			await endHandle(child);
+		}
+	}, 30_000);
+});
+
+describe("changelog PTY send log", () => {
+	// Last in the file: it reads what every row above sent.
+	test("no send in this file reached a number or went around the handle wrapper", () => {
+		expect(ptySends.filter(send => send.via === "number" || send.via === "unwrapped")).toEqual([]);
+		// Control: on Linux the rows above sent through pidfds, so the log was live.
+		if (hasSetsid) expect(ptySends.some(send => send.via === "pidfd")).toBe(true);
 	});
 });
