@@ -77,20 +77,10 @@ function formatMs(ms: number): string {
 export async function runRenderCommand(args: RenderCommandArgs): Promise<number> {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
-<<<<<<< HEAD
-||||||| 571236a1085b
-	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
-	// teardown has no leftovers of its own to reap.
-	cfgBashReapBackground.override(settings, false);
-=======
-	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
-	// teardown has no leftovers of its own to reap.
-	cfgBashReapBackground.override(settings, false);
 	// The whole thread is printed from the transcript's blocks: none may leave for scrollback's sake.
 	cfgTuiScrollbackRows.override(settings, 0);
 	// Nor does the live chat's limit on stored history hold here: nobody waits at a prompt for this print.
 	cfgDisplayHistoryReplayMessages.override(settings, 0);
->>>>>>> 0937feb22ad2
 	initTheme();
 
 	const storage = defaultSessionStorage();

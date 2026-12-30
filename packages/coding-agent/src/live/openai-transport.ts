@@ -12,18 +12,21 @@
  */
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, sleepLong, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, sleepLong, toError } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import type { ModelRegistry } from "../config/model-registry";
 import { kNoAuth } from "../config/model-provider-discovery";
 import {
+	buildSessionClose,
 	type LiveClientMessage,
 	type LiveContextChannel,
+	type LiveInitialItem,
 	type LiveInputTextContent,
 	type LiveServerEvent,
+	type LiveUsage,
 	parseLiveServerEvent,
 } from "./protocol";
-import type { LiveTransport, LiveTransportCallbacks } from "./transport";
+import type { LiveCall, LiveHostAudio, LiveTransportCallbacks } from "./transport";
 
 /** The provider whose key (and base URL, when models.yml sets one) the route uses; also its proxy scope. */
 const OPENAI_PROVIDER = "openai";
@@ -244,6 +247,10 @@ export interface OpenAILiveTransportOptions {
 	registry: OpenAILiveRegistry;
 	sessionId: string;
 	instructions: string;
+	/** Earlier conversation the session starts with, as GPT-Live's `session.input`. */
+	initialItems?: readonly LiveInitialItem[];
+	/** Devices and microphone processing of the native peer (no {@link sdpOffer}), which owns the microphone. */
+	hostAudio?: LiveHostAudio;
 	callbacks: LiveTransportCallbacks;
 	/** SDP offer from a caller-owned WebRTC peer; unset makes a native peer (see `LiveTransportOptions.sdpOffer`). */
 	sdpOffer?: string;
@@ -254,11 +261,8 @@ export interface OpenAILiveTransportOptions {
 	signal?: AbortSignal;
 }
 
-/** GPT-Live call over its public API, with a native or caller-owned media peer; the surface of {@link LiveTransport}. */
-export class OpenAILiveTransport implements Pick<
-	LiveTransport,
-	"sdpAnswer" | "connected" | "connect" | "send" | "pushAudio" | "setMuted" | "close"
-> {
+/** GPT-Live call over its public API, with a native or caller-owned media peer. */
+export class OpenAILiveTransport implements LiveCall {
 	readonly #options: OpenAILiveTransportOptions;
 	#peer: LiveWebRtcPeer | undefined;
 	#sdpAnswer: string | undefined;
@@ -306,6 +310,16 @@ export class OpenAILiveTransport implements Pick<
 	/** SDP answer for the caller's peer once an `sdpOffer` call has been signaled. */
 	get sdpAnswer(): string | undefined {
 		return this.#sdpAnswer;
+	}
+
+	/** No voice: GPT-Live's API gets none from omp and uses its own. */
+	get voice(): string | undefined {
+		return undefined;
+	}
+
+	/** No billable duration is read from GPT-Live's API. */
+	get usage(): { usage: LiveUsage; final: boolean } | undefined {
+		return undefined;
 	}
 
 	/** Whether the call is up: signaled, its media channel open and its sideband attached. */
@@ -368,25 +382,34 @@ export class OpenAILiveTransport implements Pick<
 					this.#handleServerEvent(payload);
 				}
 			},
-			(error, level) => {
+			(error, levels) => {
 				if (error) {
 					this.#reportFailure(error.message);
 				} else {
-					this.#handleOutputLevel(level);
+					this.#handleLevels(levels.input, levels.output);
 				}
 			},
 			(error, message) => this.#reportFailure(error?.message ?? message),
+			// Diagnostic WAV dumps (decoded + rendered speaker audio, raw + processed microphone) per call.
+			{ ...this.#options.hostAudio, audioDumpDir: $env.PI_LIVE_AUDIO_DUMP || undefined },
 		);
 	}
 
 	/**
-	 * The session request: the model, the instructions, client delegation and the SDP offer, with the
-	 * provider's key and no other credential. No redirect is followed, so the key stays at the provider's origin.
+	 * The session request: the model, the instructions, client delegation, the earlier conversation and the SDP
+	 * offer, with the provider's key and no other credential. No redirect is followed, so the key stays at the
+	 * provider's origin.
 	 */
 	async #signal(route: OpenAILiveRoute, offer: string): Promise<{ id: string; answer: string }> {
 		const url = new URL(openAILiveSessionsUrl(route.baseUrl));
+		const initialItems = this.#options.initialItems;
 		const body = {
-			session: { model: route.model, instructions: this.#options.instructions, delegation: { type: "client" } },
+			session: {
+				model: route.model,
+				instructions: this.#options.instructions,
+				delegation: { type: "client" },
+				...(initialItems?.length ? { input: [...initialItems] } : {}),
+			},
 			transport: { type: "webrtc", sdp: offer },
 		};
 		const response = await fetch(url, {
@@ -720,10 +743,12 @@ export class OpenAILiveTransport implements Pick<
 		return events;
 	}
 
-	#handleOutputLevel(level: number): void {
-		if (this.#state !== "connected" || !Number.isFinite(level)) return;
+	/** The native peer's microphone (after processing) and speaker levels, clamped to [0, 1]. */
+	#handleLevels(input: number, output: number): void {
+		if (this.#state !== "connected") return;
+		const clamp = (level: number): number => (Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0);
 		try {
-			this.#options.callbacks.onOutputLevel(Math.min(1, Math.max(0, level)));
+			this.#options.callbacks.onLevels(clamp(input), clamp(output));
 		} catch {}
 	}
 
@@ -762,29 +787,27 @@ export class OpenAILiveTransport implements Pick<
 		return operation;
 	}
 
-	/** Queue 16 kHz mono Float32 PCM for native Opus transmission. */
-	pushAudio(samples: Float32Array): void {
-		if (this.#state !== "connected" || this.#muted || samples.length === 0) return;
-		this.#peer?.pushAudio(samples);
-	}
-
-	/** Enable or disable the native audio source and discard partial input when muted. */
+	/** Silence or restore the native peer's microphone (it sends silence frames while muted). */
 	async setMuted(muted: boolean): Promise<void> {
 		this.#muted = muted;
 		if (this.#state === "connected") this.#peer?.setMuted(muted);
 	}
 
-	/** Close the sideband and the native media peer. Safe to call repeatedly. */
-	close(): Promise<void> {
+	/**
+	 * Close the sideband and the native media peer. Safe to call repeatedly. `graceful` first tells a session
+	 * that is up that it ends (`session.close`); GPT-Live's API reports no usage to wait for.
+	 */
+	close(graceful = false): Promise<void> {
 		if (this.#closePromise) return this.#closePromise;
+		const tellSession = graceful && this.#state === "connected" && !this.#requestSignal.aborted;
 		this.#state = "closing";
 		this.#requests.abort(new Error("Live transport is closed"));
-		const operation = this.#close();
+		const operation = this.#close(tellSession);
 		this.#closePromise = operation;
 		return operation;
 	}
 
-	async #close(): Promise<void> {
+	async #close(tellSession: boolean): Promise<void> {
 		const sideband = this.#sideband;
 		const peer = this.#peer;
 		this.#sideband = undefined;
@@ -792,14 +815,21 @@ export class OpenAILiveTransport implements Pick<
 		// The call is over: a delegation still waiting for its words has no call to answer on.
 		for (const pending of this.#pendingDelegations) clearTimeout(pending.timer);
 		this.#pendingDelegations = [];
-		if (sideband && (sideband.readyState === WebSocket.OPEN || sideband.readyState === WebSocket.CONNECTING)) {
-			sideband.close(1000, "done");
+		try {
+			if (tellSession && sideband?.readyState === WebSocket.OPEN) {
+				const wire = toOpenAIMessage(buildSessionClose());
+				sideband.send(JSON.stringify({ ...wire, event_id: `omp_${++this.#sentCount}` }));
+			}
+		} finally {
+			if (sideband && (sideband.readyState === WebSocket.OPEN || sideband.readyState === WebSocket.CONNECTING)) {
+				sideband.close(1000, "done");
+			}
+			if (peer) {
+				try {
+					await peer.close();
+				} catch {}
+			}
+			this.#state = "closed";
 		}
-		if (peer) {
-			try {
-				await peer.close();
-			} catch {}
-		}
-		this.#state = "closed";
 	}
 }

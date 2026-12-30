@@ -11,12 +11,8 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
-<<<<<<< HEAD
-import type { StructuredSubagentSchemaMode } from "../task/task-details";
-||||||| 571236a1085b
-=======
 import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
->>>>>>> 899836acd5f0
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";

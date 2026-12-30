@@ -154,17 +154,10 @@ export async function submitCliPrompt(
 	text: string,
 	options: {
 		images?: ImageContent[];
-<<<<<<< HEAD
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
-||||||| 571236a1085b
-	options: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; commandStart?: number } = {},
-=======
-		streamingBehavior?: "steer" | "followUp";
-		commandStart?: number;
 		throwOnDrop?: boolean;
->>>>>>> 899836acd5f0
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;

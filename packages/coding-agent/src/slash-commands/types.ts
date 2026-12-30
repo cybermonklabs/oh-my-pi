@@ -117,36 +117,31 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
-<<<<<<< HEAD
 	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
 	setPlanMode?: (enabled: boolean) => Promise<void>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
-	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
-	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
+	/**
+	 * Run `/goal` with its raw arguments through the host's goal controller; absent where the host has none.
+	 * Refusals reject the command.
+	 */
+	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
+	/** Count of host aborts. Input read before a wait passes it back, so an abort during the wait refuses `/goal`. */
+	goalAbortGeneration?: () => number;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
-||||||| 571236a1085b
-=======
 	/**
 	 * The host's live voice call, which `/live on|off|status` drives. RPC mode provides it (its
 	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
 	 */
 	live?: SlashCommandLiveHost;
-	/** Run `/goal` through the host's goal controller. Refusals reject the command. */
-	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
-	/** Count of host aborts. Input read before a wait passes it back, so an abort during the wait refuses `/goal`. */
-	goalAbortGeneration?: () => number;
->>>>>>> 899836acd5f0
 }
 
-<<<<<<< HEAD
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
-||||||| 571236a1085b
-=======
+
 export interface GoalCommandOptions {
 	queued?: boolean;
 	/** {@link SlashCommandRuntime.goalAbortGeneration} when the host received the command. Default: when it runs. */
@@ -158,17 +153,15 @@ export interface GoalCommandOptions {
 	onFirstTurnReserved?: (release: () => void, assertCurrent: () => void) => void;
 }
 
-export interface GoalCommandResult {
-	message?: string;
-	prompt?: string;
-}
-
 /** State of a host's live voice call, as `/live status` reports it. */
 export type LiveCallStatus =
 	| { state: "off" }
 	| {
 			state: "starting" | "open";
-			/** Where the call goes: `codex`, `openai` (GPT-Live), or the `live.endpoint` server's base URL. */
+			/**
+			 * Where the call goes: `openai` (GPT-Live), the `live.endpoint` server's base URL, or the
+			 * `live.provider` choice (`codex`, `stencil` or `auto`).
+			 */
 			provider: string;
 			/** The voice in use; none on GPT-Live's API (`live.provider: openai`), which gets none from omp. */
 			voice?: string;
@@ -187,15 +180,17 @@ export interface SlashCommandLiveHost {
 }
 
 /**
- * Host hooks shared by typed built-ins and extension `sendUserInput`, including the host's live voice call.
- * Request-scoped cancellation and turn ownership stay with the request.
+ * Host hooks shared by typed built-ins and extension `sendUserInput`, including the host's live voice call
+ * and goal controller. Request-scoped cancellation and turn ownership stay with the request.
  */
 export type SlashCommandHost = Pick<
 	SlashCommandRuntime,
 	| "output"
+	| "warn"
 	| "report"
 	| "refreshCommands"
 	| "reloadPlugins"
+	| "setPlanMode"
 	| "notifyTitleChanged"
 	| "notifySessionPinChanged"
 	| "notifyConfigChanged"
@@ -205,7 +200,6 @@ export type SlashCommandHost = Pick<
 	| "runGoalCommand"
 	| "goalAbortGeneration"
 >;
->>>>>>> 899836acd5f0
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a

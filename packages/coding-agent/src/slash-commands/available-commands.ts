@@ -6,15 +6,9 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
-<<<<<<< HEAD
 import { compactInputHint } from "./builtin-lifecycle";
-import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
-import type { SlashCommandHostFeature } from "./types";
-||||||| 571236a1085b
-import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
-=======
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./builtin-registry";
->>>>>>> 899836acd5f0
+import type { SlashCommandHostFeature } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 

@@ -18,7 +18,6 @@ async function loadPluginManager() {
 	return (await import("../extensibility/plugins")).PluginManager;
 }
 
-<<<<<<< HEAD
 /** Refresh plugin discovery. Restart extension instances only when explicitly requested. */
 export async function reloadTuiPluginState(
 	ctx: InteractiveModeContext,
@@ -33,51 +32,6 @@ export async function reloadTuiPluginState(
 		},
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 	});
-||||||| 571236a1085b
-/**
- * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
- * caches, rediscover skills, file slash commands, and task agents, reset the
- * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Shared by `/reload-plugins`'s TUI handler and the `handle`-adapter's
- * `reloadPlugins` hook so both honor the command's documented reload scope.
- * Extension hooks, tools, and modules are bound once at session creation and
- * are not rebuilt here; changing them requires restarting omp.
- */
-export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
-	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
-	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-	const { refreshAgentDiscovery } = await import("../task");
-	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
-	await ctx.refreshSkillState();
-	await ctx.refreshSlashCommandState();
-	resetCapabilities();
-	if (ctx.mcpManager) {
-		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
-		await new MCPCommandController(ctx).reloadServers();
-	}
-=======
-/**
- * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
- * caches, rediscover skills, file slash commands, and task agents, reset the
- * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Shared by `/reload-plugins`'s TUI handler and the `handle`-adapter's
- * `reloadPlugins` hook so both honor the command's documented reload scope.
- * Extension hooks, tools, and modules are bound once at session creation and
- * are not rebuilt here; changing them requires restarting omp.
- */
-export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
-	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
-	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-	const { refreshAgentDiscovery } = await import("../task");
-	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
-	await ctx.refreshSkillState({ rediscover: true });
-	await ctx.refreshSlashCommandState();
-	resetCapabilities();
-	if (ctx.mcpManager) {
-		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
-		await new MCPCommandController(ctx).reloadServers();
-	}
->>>>>>> 899836acd5f0
 }
 
 const QUICK_START = "/marketplace add anthropics/claude-plugins-official";

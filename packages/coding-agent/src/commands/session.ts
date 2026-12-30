@@ -14,14 +14,8 @@
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
-<<<<<<< HEAD
-import { resolveSessionFileArg } from "../cli/session-arg";
-import { ClaudeSessionStore } from "../session/claude-session-store";
-||||||| 571236a1085b
-import { resolveSessionFileArg } from "../cli/session-arg";
-=======
 import { installSessionStorageForCommand, resolveSessionFileArg } from "../cli/session-arg";
->>>>>>> 899836acd5f0
+import { ClaudeSessionStore } from "../session/claude-session-store";
 import { SessionMoveRefusedError } from "../session/session-manager";
 import { defaultSessionStorage, probeSessionLeases } from "../session/session-storage";
 import {
@@ -59,9 +53,10 @@ const UNPACK_NOTE: Record<UnpackMode, string> = {
  * a session is a database row: there is no file to pack, place, or mark, and
  * its claim lives in the database rather than in the session-file ownership
  * lease a probe reads, so each refuses rather than act on files that are not
- * the session.
+ * the session. `import-claude` is not one of them: it writes the imported
+ * conversation through the configured store.
  */
-const DISK_ONLY_REASONS: Record<SessionAction, string> = {
+const DISK_ONLY_REASONS: Record<Exclude<SessionAction, "import-claude">, string> = {
 	pack: "it archives a session file and its artifact directory from disk, and this store keeps the transcripts as database rows",
 	unpack: "it places a session file and its artifact directory on disk, where this store would never read them",
 	moved: "it marks the session file on disk as moved away, and this store keeps the session as a database row",
@@ -127,7 +122,9 @@ export default class Session extends Command {
 		const usage = USAGE[action];
 		if (!(await installSessionStorageForCommand())) return;
 		try {
-			assertSessionsOnDisk(defaultSessionStorage(), `omp session ${action}`, DISK_ONLY_REASONS[action]);
+			if (action !== "import-claude") {
+				assertSessionsOnDisk(defaultSessionStorage(), `omp session ${action}`, DISK_ONLY_REASONS[action]);
+			}
 		} catch (error) {
 			if (!(error instanceof SessionStorageUnsupportedError)) throw error;
 			process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);

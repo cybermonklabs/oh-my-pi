@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { batch, type JSXNode } from "@oh-my-pi/pi-tui";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions, type LiveTranscript } from "../../live/controller";
@@ -9,7 +10,6 @@ import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../u
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
-<<<<<<< HEAD
 import {
 	cfgLiveInputDevice,
 	cfgLiveModel,
@@ -21,6 +21,7 @@ import {
 } from "../../live/settings";
 import { listHostAudioDevices } from "../../live/devices";
 import { LIVE_VOICE_MODELS, liveModelPickerItems, type LiveVoiceModel } from "../../live/models";
+import { OPENAI_LIVE_MODEL } from "../../live/openai-transport";
 import { LIVE_MODEL } from "../../live/protocol";
 import { remoteAudioEndpoints } from "../../live/remote-audio";
 import {
@@ -36,12 +37,6 @@ import { LiveDevicePicker } from "../../ui/apps/live-visualizer/device-picker";
 import { LiveModelPicker } from "../../ui/apps/live-visualizer/model-picker";
 import type { LiveCallDevices } from "../../ui/apps/live-visualizer";
 import { bottomSheetView, firstOfKind } from "./selector-views";
-||||||| 571236a1085b
-import { cfgLiveSleepPrevention, resolveLiveVoice } from "../../live/settings";
-=======
-import { OPENAI_LIVE_MODEL } from "../../live/openai-transport";
-import { cfgLiveProvider, cfgLiveSleepPrevention, resolveLiveVoice } from "../../live/settings";
->>>>>>> 899836acd5f0
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
@@ -57,11 +52,15 @@ function routeDevices(route: LiveRoute, host: HostAudioDevices): LiveCallDevices
 	return { input: name(host.inputs, route.inputDevice), output: name(host.outputs, route.outputDevice) };
 }
 
-/** The provider and model a call's spoken lines are labelled with: the route the call runs on. */
-const LIVE_LINE_ORIGIN = {
-	codex: { api: "openai-codex-responses", provider: "openai-codex", model: LIVE_MODEL },
-	openai: { api: "openai-responses", provider: "openai", model: OPENAI_LIVE_MODEL },
-} as const satisfies Record<string, Pick<AssistantMessage, "api" | "provider" | "model">>;
+/**
+ * The provider and model a call's spoken lines are labelled with on GPT-Live's API (`live.provider: openai`); the
+ * other routes keep {@link spokenAssistantMessage}'s.
+ */
+const OPENAI_LINE_ORIGIN = {
+	api: "openai-responses",
+	provider: "openai",
+	model: OPENAI_LIVE_MODEL,
+} as const satisfies Pick<AssistantMessage, "api" | "provider" | "model">;
 
 /** Runs an extension's live observer; its failures are logged, never turned into a session failure. */
 function notifyRemote(callback: () => void): void {
@@ -91,8 +90,8 @@ export class LiveCommandController {
 	#userTranscriptTurn = 0;
 	/** Sleep hold (`live.sleepPrevention`) taken once a call connects and released when it ends. */
 	#powerAssertion: PowerAssertionHandle | undefined;
-	/** The label of the current call's spoken lines; set when the call starts. */
-	#lineOrigin: Pick<AssistantMessage, "api" | "provider" | "model"> = LIVE_LINE_ORIGIN.codex;
+	/** The label of the call's spoken lines, set at its start; unset keeps {@link spokenAssistantMessage}'s. */
+	#lineOrigin: Pick<AssistantMessage, "api" | "provider" | "model"> | undefined;
 
 	constructor(ctx: InteractiveModeContext, createSession?: LiveSessionFactory) {
 		this.#ctx = ctx;
@@ -180,12 +179,8 @@ export class LiveCommandController {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
-<<<<<<< HEAD
 		this.#userTranscriptTurn = 0;
-||||||| 571236a1085b
-=======
-		this.#lineOrigin = LIVE_LINE_ORIGIN[cfgLiveProvider.get(this.#ctx.settings)];
->>>>>>> 899836acd5f0
+		this.#lineOrigin = cfgLiveProvider.get(this.#ctx.settings) === "openai" ? OPENAI_LINE_ORIGIN : undefined;
 		const visualizer = createLiveCallModel();
 		this.#mountVisualizer(visualizer);
 
@@ -280,34 +275,9 @@ export class LiveCommandController {
 		}
 
 		if (!this.#assistantTranscript) this.#assistantTranscriptStartedAt = Date.now();
-<<<<<<< HEAD
-		const message = spokenAssistantMessage(transcript.text, this.#assistantTranscriptStartedAt);
+		const spoken = spokenAssistantMessage(transcript.text, this.#assistantTranscriptStartedAt);
+		const message = this.#lineOrigin ? { ...spoken, ...this.#lineOrigin } : spoken;
 		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { spoken: true });
-||||||| 571236a1085b
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: transcript.text }],
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: LIVE_MODEL,
-			usage: { ...LIVE_MESSAGE_USAGE },
-			stopReason: "stop",
-			timestamp: this.#assistantTranscriptStartedAt,
-		};
-		// The spoken reply reads in the accent, apart from typed turns.
-		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { tone: "accent" });
-=======
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: transcript.text }],
-			...this.#lineOrigin,
-			usage: { ...LIVE_MESSAGE_USAGE },
-			stopReason: "stop",
-			timestamp: this.#assistantTranscriptStartedAt,
-		};
-		// The spoken reply reads in the accent, apart from typed turns.
-		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { tone: "accent" });
->>>>>>> 899836acd5f0
 		this.#assistantTranscript = view;
 		batch(() => {
 			view.message.set(message);

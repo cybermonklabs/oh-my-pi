@@ -238,17 +238,12 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "live",
 		icon: "voice",
-<<<<<<< HEAD
-		description: "Start realtime voice mode (Codex or Stencil Cloud)",
-||||||| 571236a1085b
-		description: "Start Codex-backed realtime voice mode",
-=======
-		description: "Realtime voice mode: the terminal's /live opens it; on, off or status where a host runs calls",
+		description:
+			"Realtime voice mode (Codex, Stencil Cloud or the OpenAI API): the terminal's /live opens it; on, off or status where a host runs calls",
 		acpInputHint: "on|off|status",
 		// ACP runs no live call and answers /live as not available, so it is not offered there.
 		acpHidden: true,
 		handle: (command, runtime) => handleLiveText(command.args, runtime),
->>>>>>> 899836acd5f0
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
 			await runtime.ctx.handleLiveCommand();

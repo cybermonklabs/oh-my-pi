@@ -8,12 +8,8 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
 import { liveCallRouteName, resolveLiveVoice } from "../../live/settings";
 import type { AgentSession } from "../../session/agent-session";
-<<<<<<< HEAD
-import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
-||||||| 571236a1085b
-=======
 import type { LiveCallStatus, SlashCommandLiveHost } from "../../slash-commands/types";
->>>>>>> 899836acd5f0
+import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcLiveFrame } from "./rpc-types";
 
 /** The controller surface the RPC bridge drives. */
@@ -30,16 +26,10 @@ export interface RpcLiveStartOptions {
 	sdpOffer?: string;
 }
 
-<<<<<<< HEAD
-/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
-||||||| 571236a1085b
-/** A started live session: the voice in use, plus the SDP answer for an `sdpOffer` session. */
-=======
 /**
- * A started live session: the voice in use, plus the SDP answer for an `sdpOffer` session. No voice on
- * GPT-Live's API (`live.provider: openai`), which gets none from omp.
+ * A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer`
+ * session. No voice on GPT-Live's API (`live.provider: openai`), which gets none from omp.
  */
->>>>>>> 899836acd5f0
 export interface RpcLiveStartResult {
 	voice?: string;
 	sdpAnswer?: string;
@@ -73,14 +63,8 @@ export class RpcLiveBridge implements SlashCommandLiveHost {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcLiveFrame) => void;
 	readonly #createSession: RpcLiveSessionFactory;
-<<<<<<< HEAD
 	readonly #levels: RpcLevelsThrottle<{ input: number; output: number }>;
-||||||| 571236a1085b
-	readonly #levelsIntervalMs: number;
-=======
-	readonly #levelsIntervalMs: number;
 	readonly #startRefusal: () => string | undefined;
->>>>>>> 899836acd5f0
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
@@ -88,38 +72,14 @@ export class RpcLiveBridge implements SlashCommandLiveHost {
 	#call: { provider: string; voice: string | undefined; since: Date; open: boolean } | undefined;
 	#closing: Promise<void> | undefined;
 
-<<<<<<< HEAD
-	constructor(
-		session: AgentSession,
-		output: (frame: RpcLiveFrame) => void,
-		createSession: RpcLiveSessionFactory = options => new LiveSessionController(options),
-		levelsIntervalMs = RPC_LEVELS_INTERVAL_MS,
-	) {
-||||||| 571236a1085b
-	constructor(
-		session: AgentSession,
-		output: (frame: RpcLiveFrame) => void,
-		createSession: RpcLiveSessionFactory = options => new LiveSessionController(options),
-		levelsIntervalMs = RPC_LIVE_LEVELS_INTERVAL_MS,
-	) {
-=======
 	constructor(session: AgentSession, output: (frame: RpcLiveFrame) => void, options: RpcLiveBridgeOptions = {}) {
->>>>>>> 899836acd5f0
 		this.#session = session;
 		this.#output = output;
-<<<<<<< HEAD
-		this.#createSession = createSession;
-		this.#levels = new RpcLevelsThrottle(levelsIntervalMs, ({ input, output }) =>
+		this.#createSession = options.createSession ?? (sessionOptions => new LiveSessionController(sessionOptions));
+		this.#levels = new RpcLevelsThrottle(options.levelsIntervalMs ?? RPC_LEVELS_INTERVAL_MS, ({ input, output }) =>
 			this.#output({ type: "live_levels", input, output }),
 		);
-||||||| 571236a1085b
-		this.#createSession = createSession;
-		this.#levelsIntervalMs = levelsIntervalMs;
-=======
-		this.#createSession = options.createSession ?? (sessionOptions => new LiveSessionController(sessionOptions));
-		this.#levelsIntervalMs = options.levelsIntervalMs ?? RPC_LIVE_LEVELS_INTERVAL_MS;
 		this.#startRefusal = options.startRefusal ?? (() => undefined);
->>>>>>> 899836acd5f0
 	}
 
 	/** Whether a session is connecting, active, or closing. */

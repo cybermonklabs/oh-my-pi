@@ -1,16 +1,8 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
-<<<<<<< HEAD
 import { authPolicyFor, providerAccessOff, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-||||||| 571236a1085b
-import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../modes/view-model/chrome/format";
-=======
-import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import { type DisabledCredentialSummary, isRecoverableDisabledCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { logger } from "@oh-my-pi/pi-utils";
 import { hasActiveAccount, toAccountIdentity } from "./usage-accounts";
->>>>>>> 899836acd5f0
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 

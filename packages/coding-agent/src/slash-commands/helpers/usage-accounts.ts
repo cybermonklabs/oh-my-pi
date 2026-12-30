@@ -57,6 +57,7 @@ export function toAccountIdentity(provider: string, credential: AuthCredential):
 		authorizedAt: credential.authorizedAt,
 		refreshExpires: credential.refreshExpires,
 		expires: credential.expires,
+		scope: credential.scope,
 	};
 }
 
@@ -101,38 +102,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
 		return {
-<<<<<<< HEAD
-			provider,
-			type: credential.type,
-			...(credential.type === "oauth" && {
-				email: credential.email,
-				accountId: credential.accountId,
-				projectId: credential.projectId,
-				enterpriseUrl: credential.enterpriseUrl,
-				orgId: credential.orgId,
-				orgName: credential.orgName,
-				authorizedAt: credential.authorizedAt,
-				refreshExpires: credential.refreshExpires,
-				expires: credential.expires,
-				scope: credential.scope,
-			}),
-||||||| 571236a1085b
-			provider,
-			type: credential.type,
-			...(credential.type === "oauth" && {
-				email: credential.email,
-				accountId: credential.accountId,
-				projectId: credential.projectId,
-				enterpriseUrl: credential.enterpriseUrl,
-				orgId: credential.orgId,
-				orgName: credential.orgName,
-				authorizedAt: credential.authorizedAt,
-				refreshExpires: credential.refreshExpires,
-				expires: credential.expires,
-			}),
-=======
 			...toAccountIdentity(provider, credential),
->>>>>>> 899836acd5f0
 			...(usageAuthRejected !== undefined && { usageAuthRejected }),
 		};
 	});
