@@ -101,6 +101,8 @@ class GatedHindsightApi extends HindsightApi {
 }
 
 let temp: TempDir;
+// Every state a test made: one left running keeps its operation-poll timer, which can fire in a later test.
+const liveStates = new Set<HindsightSessionState>();
 
 beforeEach(() => {
 	temp = TempDir.createSync("hindsight-auto-retain-");
@@ -147,6 +149,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		banksSet: new Set<string>(),
 	});
 	owner = state;
+	liveStates.add(state);
 	const flush = vi.spyOn(state.retainQueue, "flush").mockResolvedValue();
 	state.attachSessionListeners();
 	return {
@@ -205,6 +208,8 @@ function capturePolls(): { polls: Promise<unknown>[] } {
 }
 
 afterEach(async () => {
+	for (const state of liveStates) state.dispose();
+	liveStates.clear();
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 	await temp.remove();
