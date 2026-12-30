@@ -248,6 +248,53 @@ describe("executeBash", () => {
 		2 * (PTY_DEADLINE_MS + PTY_GRACE_MS) + 5_000,
 	);
 
+	// Failure mode: the native PTY result says the user shell's child may hold one of this process's descriptors open
+	// (`descriptorWarning`), and the `!` command's output drops it, so neither the user nor the model sees it.
+	const DESCRIPTOR_WARNING = "pi-natives: warning: a descriptor may stay open (test marker)";
+	for (const [ending, native, notice] of [
+		["exits", { exitCode: 0, cancelled: false, timedOut: false }, undefined],
+		["times out", { cancelled: false, timedOut: true }, "Command timed out"],
+		["is cancelled", { cancelled: true, timedOut: false }, "Command cancelled"],
+	] as const) {
+		it.skipIf(process.platform === "win32" || Bun.env.PI_NO_PTY === "1")(
+			`keeps a PTY user shell's descriptor warning in the output when the command ${ending}`,
+			async () => {
+				// The zsh PTY route with the native call replaced: the shell file is never started.
+				const shell = path.join(tempDir, "zsh");
+				await fs.promises.writeFile(shell, "#!/bin/sh\nexit 122\n", { mode: 0o700 });
+				configureBashUserShell(tempDir, shell);
+				const outputs: string[] = [];
+				// The control first: the same run with no warning.
+				for (const descriptorWarning of [undefined, DESCRIPTOR_WARNING]) {
+					const start = vi
+						.spyOn(piNatives.PtySession.prototype, "startArgv")
+						.mockImplementation(async (_options, onChunk) => {
+							onChunk?.(null, "child output\n");
+							return { ...native, ...(descriptorWarning ? { descriptorWarning } : {}) };
+						});
+					const result = await executeBash("printf probe", {
+						cwd: tempDir,
+						useUserShell: true,
+						timeout: 5000,
+						pty: { cols: 80, rows: 24, onChunk: () => {} },
+					});
+					expect(start).toHaveBeenCalledTimes(1);
+					start.mockRestore();
+					outputs.push(result.output);
+				}
+				const [control, warned] = outputs;
+				expect(control).toContain("child output");
+				expect(control).not.toContain(DESCRIPTOR_WARNING);
+				expect(warned).toContain("child output");
+				expect(warned).toContain(DESCRIPTOR_WARNING);
+				if (notice) {
+					expect(control).toContain(notice);
+					expect(warned).toContain(notice);
+				}
+			},
+		);
+	}
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await executeBash("v=$(printf '\\377'); : \"$v\"; echo done", {
 			cwd: tempDir,

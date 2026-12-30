@@ -3403,7 +3403,8 @@ export interface PtyRunResult {
   /**
    * When the child may hold a descriptor of this process open (it could
    * not be shown to have marked every one close-on-exec): the warning
-   * naming the limit. omp's log file gets it too.
+   * naming the limit. omp's log file gets it too; when that file cannot
+   * take it, the warning says so.
    */
   descriptorWarning?: string
 }
@@ -3659,6 +3660,14 @@ export interface SearchResult {
 }
 
 export declare function setHangulCompatJamoWidthOverride(value: number): void
+
+/**
+ * Name the omp log file this process's logger is writing.
+ *
+ * The addon writes its own records there (the PTY descriptor warning); none
+ * when `path` is absent. The JS logger calls it each time it opens a part.
+ */
+export declare function setNativeLogFile(path?: string | undefined | null): void
 
 /**
  * Options for executing a shell command via the embedded bash engine

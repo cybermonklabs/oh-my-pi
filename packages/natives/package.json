@@ -101,6 +101,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./log-file": {
+      "types": "./native/log-file.d.ts",
+      "import": "./native/log-file.js",
+      "default": "./native/log-file.js"
     }
   }
 }

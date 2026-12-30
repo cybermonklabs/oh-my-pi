@@ -997,8 +997,10 @@ try {
 		// lowered after it was opened stays open, and the spawn warns of it once per process, and again for a later
 		// spawn under a lower hard limit: also when the child's report of the way it marked never arrives, and not
 		// before a write of the warning succeeds. `result` is what both children saw, or `<first> then <second>`
-		// where they differ; each warning is prefixed with the spawn marker before it (`spawn 1: `, `spawn 2: `). A
-		// warning stderr cannot take is kept and written once, late, when stderr takes it; no PTY call waits for it.
+		// where they differ; each warning is prefixed with the spawn marker before it (`spawn 1: `, `spawn 2: `). No
+		// PTY call waits for stderr: one thread writes the warning, waiting in write(2) on a blocking stderr and for up
+		// to 5 s on a nonblocking one that takes nothing; a write that fails is written again at the next spawn, or at
+		// once when a spawn came while it waited.
 		const countedWarning = /^pi-natives: warning: .* below the hard RLIMIT_NOFILE, \d+;/;
 		const openings = {
 			counted:
@@ -1028,13 +1030,21 @@ try {
 		const pipeWarns = (limit: number) => expect.stringMatching(new RegExp(`^${warningText(limit)}$`));
 		// A PTY result's or a log record's warning.
 		const resultWarns = (limit: number) => expect.stringMatching(new RegExp(`^${resultText(limit)}$`));
+		// A PTY result's warning that also says the omp log file the fixture named could not take it.
+		const unloggedWarns = (limit: number) =>
+			expect.stringMatching(
+				new RegExp(
+					`^${resultText(limit)} This warning is not in omp's log file: \\S+/\\.omp/logs/omp\\.[\\d-]+\\.\\d+\\.log: ` +
+						"Not a directory \\(os error 20\\)\\.$",
+				),
+			);
 		const inheritedDescriptors = async (
 			mode: string,
 			env: Record<string, string> = {},
 		): Promise<{ result: string; warnings: string[]; extra?: Record<string, unknown> }> => {
 			const fixture = path.join(import.meta.dir, "fixtures", "pty-inherited-fds.ts");
-			// The addon logs each warning to the omp log file under $HOME: a home of its own keeps it out of the
-			// developer's logs and lets the fixture read it.
+			// The fixture names an omp log file under $HOME for the addon's warning records: a home of its own keeps
+			// them out of the developer's logs and lets the fixture read them.
 			const home = mkdtempSync(path.join(os.tmpdir(), "pty-inherited-fds-"));
 			const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, ...env };
 			for (const name of ["XDG_STATE_HOME", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"]) delete childEnv[name];
@@ -1352,6 +1362,95 @@ try {
 				const { result, warnings } = await inheritedDescriptors("mark-error");
 				expect(result).toMatch(/^SPAWN_ERROR:.*Operation not permitted/);
 				expect(warnings).toEqual([]);
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"writes the warning to a full stderr pipe left nonblocking once it is read",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// From the round-6 review's probe: the write finds the pipe full (EAGAIN) and waits for room, so the
+				// pipe gets the warning once it is read, with no later spawn. The call does not wait.
+				expect(await inheritedDescriptors("stderr-nonblocking")).toEqual({
+					result: "FD_RESULT:192, then no second spawn",
+					warnings: [],
+					extra: { nonblocking: true, firstInTime: true, pipeLines: [pipeWarns(128)] },
+				});
+			},
+			20_000,
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"leaves the warning for the next spawn when a nonblocking stderr takes nothing for 5 s",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The wait for a nonblocking stderr is bounded: after 6.5 s the warning is no longer being written, so
+				// the pipe gets nothing when it is read, and the next spawn's ask writes it once.
+				expect(await inheritedDescriptors("stderr-nonblocking-bound")).toEqual({
+					result: "FD_RESULT:192,",
+					warnings: [],
+					extra: { nonblocking: true, firstInTime: true, afterWait: [], afterSecond: [pipeWarns(128)] },
+				});
+			},
+			30_000,
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"writes the warning to the restored stderr at once when a spawn came while its write waited on a pipe that then closes",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// From the round-6 reviews' probes: the first call's warning waits on a full blocking pipe; stderr is
+				// restored and a second spawn asks for it while it waits; then the pipe's reader closes (EPIPE). That
+				// ask stands, so the restored stderr gets the warning without a third spawn.
+				expect(await inheritedDescriptors("restored-then-closed")).toEqual({
+					result: "FD_RESULT:192,",
+					warnings: [warns("2", 128)],
+					extra: { firstInTime: true, resultWarnings: [resultWarns(128), resultWarns(128)] },
+				});
+			},
+			20_000,
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"says in the PTY result that the warning is not in omp's log file when that file cannot be written",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The named log file's directory is a regular file: each result says the log lacks the warning and
+				// why; stderr still gets it once.
+				expect(await inheritedDescriptors("log-unwritable")).toEqual({
+					result: "FD_RESULT:192,",
+					warnings: [warns("1", 128)],
+					extra: { resultWarnings: [unloggedWarns(128), unloggedWarns(128)], logged: [] },
+				});
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"fails a PTY call whose writer cannot be made before its child starts, with no warning",
+			async () => {
+				if (process.platform !== "linux") {
+					return;
+				}
+				// The writer's dup is refused (EMFILE). The call fails before the spawn: no child runs, so no warning
+				// is logged, returned or written for a call that returns this error.
+				expect(await inheritedDescriptors("setup-error")).toEqual({
+					result: expect.stringMatching(/^SPAWN_ERROR:Failed to create PTY writer: dup of fd \d+ failed/),
+					warnings: [],
+					extra: { childRan: false, resultWarnings: [], logged: [] },
+				});
 			},
 		);
 

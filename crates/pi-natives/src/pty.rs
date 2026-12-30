@@ -105,7 +105,8 @@ pub struct PtyRunResult {
 	pub timed_out:          bool,
 	/// When the child may hold a descriptor of this process open (it could
 	/// not be shown to have marked every one close-on-exec): the warning
-	/// naming the limit. omp's log file gets it too.
+	/// naming the limit. omp's log file gets it too; when that file cannot
+	/// take it, the warning says so.
 	pub descriptor_warning: Option<String>,
 }
 
@@ -372,12 +373,12 @@ impl PtySession {
 /// descriptor at or above a hard limit lowered after it was opened stays open
 /// in the program. The child reports which way it marked; unless this
 /// process reads that the child reached every descriptor, it warns, naming the
-/// limit: in the PTY result (`descriptor_warning`) and in omp's log file for
-/// each such spawn, and on its stderr once per process, and again for a later
-/// spawn under a lower hard limit than every warning written names. A PTY call
-/// only queues the stderr warning; one thread writes it (see
-/// `unix_spawn::warning`), so the warning may wait there for a reader while
-/// no PTY call does.
+/// limit: in the PTY result (`descriptor_warning`) and in omp's log file (the
+/// part the JS logger named last, see `crate::log_file`) for each such spawn,
+/// and on its stderr once per process, and again for a later spawn under a
+/// lower hard limit than every warning written names. A PTY call only queues
+/// the stderr warning; one thread writes it (see `unix_spawn::warning`), so
+/// the warning may wait there for a reader while no PTY call does.
 #[cfg(unix)]
 mod unix_spawn {
 	use std::{
@@ -503,15 +504,12 @@ mod unix_spawn {
 	/// open gets it in its PTY result and in omp's log file; this process's
 	/// stderr gets it once per process, and again under a lower hard limit.
 	/// A spawn only queues the stderr warning, under a short lock; one thread
-	/// writes it and alone waits for stderr to take it, with the lock
-	/// released.
+	/// writes it, with the lock released (see `write_queued`).
 	mod warning {
 		use std::{
-			fs::OpenOptions,
-			io::Write as _,
 			sync::{Condvar, Mutex, MutexGuard, PoisonError},
 			thread,
-			time::{SystemTime, UNIX_EPOCH},
+			time::{Duration, Instant},
 		};
 
 		use super::Unreached;
@@ -528,7 +526,11 @@ mod unix_spawn {
 			/// A warning whose write failed: its limit, its bytes, and how
 			/// many of them are written.
 			failed:    Option<(libc::c_int, Vec<u8>, usize)>,
-			/// Whether a spawn asked the writer to write what is due.
+			/// Whether the writer is to write what is due. A spawn sets it while
+			/// a warning is due, failed or being written; the writer clears it
+			/// when it takes a warning and sets it again when the write
+			/// succeeds. So after a failed write it holds only when a spawn
+			/// came during that write.
 			requested: bool,
 			/// Whether the writer thread runs.
 			writer:    bool,
@@ -544,27 +546,39 @@ mod unix_spawn {
 		});
 		static WAKE: Condvar = Condvar::new();
 
+		/// How long the writer waits for a nonblocking stderr that takes
+		/// nothing (`EAGAIN`; `O_NONBLOCK` belongs to the open file description,
+		/// so any process sharing it can set it) before it leaves the warning
+		/// for the next spawn.
+		const STDERR_WAIT: Duration = Duration::from_secs(5);
+		/// How often, in milliseconds, that wait looks at descriptor 2 again,
+		/// so a stderr put back in the meantime gets the warning.
+		const STDERR_LOOK_MS: libc::c_int = 100;
+
 		fn lock() -> MutexGuard<'static, State> {
 			STATE.lock().unwrap_or_else(PoisonError::into_inner)
 		}
 
 		/// After each spawn that started its program. When `fallback` names a
 		/// limit the child may have left a descriptor at or above, log the
-		/// warning and return it for the PTY result. Then queue what stderr is
-		/// due (a failed write is tried again) and wake the writer. Never
-		/// waits for stderr.
+		/// warning and return it for the PTY result, which also names a log file
+		/// that could not take it. Then ask the writer for what stderr is due (a
+		/// failed write is tried again) and wake it. Never waits for stderr.
 		pub(super) fn after_spawn(fallback: Option<(libc::c_int, Unreached)>) -> Option<String> {
 			let noted = fallback.map(|(ceiling, cause)| {
 				let opening = opening(&cause);
 				let warning = format!("pi-natives: warning: {}", sentence(&opening, ceiling));
-				log(&warning);
-				(ceiling, opening, warning)
+				let reported = match crate::log_file::warn(&warning) {
+					Err(reason) => format!("{warning} This warning is not in omp's log file: {reason}."),
+					Ok(_) => warning,
+				};
+				(ceiling, opening, reported)
 			});
 			let mut state = lock();
 			if let Some((ceiling, opening, _)) = &noted {
 				state.note(*ceiling, opening);
 			}
-			if state.pending.is_some() || state.failed.is_some() {
+			if state.pending.is_some() || state.failed.is_some() || state.writing.is_some() {
 				state.requested = true;
 				if !state.writer {
 					state.writer = thread::Builder::new()
@@ -578,20 +592,26 @@ mod unix_spawn {
 			noted.map(|(_, _, warning)| warning)
 		}
 
-		/// The writer thread: write each queued warning to descriptor 2,
-		/// for as long as stderr takes, with the lock released. After a
-		/// failed write it waits for the next spawn to ask again.
+		/// The writer thread: write each warning due to descriptor 2, with the
+		/// lock released. It waits while stderr takes nothing: in write(2) on
+		/// a blocking stderr, as long as the kernel holds it there, and by
+		/// poll for up to `STDERR_WAIT` on a nonblocking one. A write that
+		/// fails is tried again at once when a spawn came during it, else when
+		/// the next spawn asks.
 		fn write_queued() {
 			let mut state = lock();
 			loop {
 				if !state.requested || (state.pending.is_none() && state.failed.is_none()) {
+					state.requested = false;
 					state = WAKE.wait(state).unwrap_or_else(PoisonError::into_inner);
 					continue;
 				}
+				state.requested = false;
 				let (ceiling, text, mut written) = if let Some(failed) = state.failed.take() {
 					failed
 				} else if let Some((ceiling, opening)) = state.pending.take() {
 					if ceiling >= state.warned {
+						state.requested = true;
 						continue;
 					}
 					(ceiling, stderr_line(&opening, ceiling).into_bytes(), 0)
@@ -605,9 +625,9 @@ mod unix_spawn {
 				state.writing = None;
 				if whole {
 					state.warned = state.warned.min(ceiling);
+					state.requested = true;
 				} else {
 					state.failed = Some((ceiling, text, written));
-					state.requested = false;
 				}
 			}
 		}
@@ -667,90 +687,45 @@ mod unix_spawn {
 			)
 		}
 
-		/// Write `text[*written..]` to descriptor 2, for as long as it takes:
-		/// whether the whole of it is written.
+		/// Write `text[*written..]` to descriptor 2: whether the whole of it is
+		/// written. A blocking stderr is waited for in write(2). A nonblocking
+		/// one that takes nothing (`EAGAIN`) is waited for by poll, looking at
+		/// descriptor 2 again every `STDERR_LOOK_MS`, until it takes a byte, and
+		/// for at most `STDERR_WAIT` since it last took one.
 		fn write_all(text: &[u8], written: &mut usize) -> bool {
+			let mut stalled: Option<Instant> = None;
 			while *written < text.len() {
 				let rest = &text[*written..];
 				// SAFETY: write reads `rest.len()` bytes of a live slice.
 				let wrote =
 					unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
-				match usize::try_from(wrote) {
-					Ok(0) => return false,
-					Ok(took) => *written += took,
-					Err(_)
-						if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {},
-					Err(_) => return false,
+				if let Ok(took) = usize::try_from(wrote) {
+					if took == 0 {
+						return false;
+					}
+					*written += took;
+					stalled = None;
+					continue;
+				}
+				match std::io::Error::last_os_error().kind() {
+					std::io::ErrorKind::Interrupted => {},
+					std::io::ErrorKind::WouldBlock => {
+						let since = *stalled.get_or_insert_with(Instant::now);
+						if since.elapsed() >= STDERR_WAIT {
+							return false;
+						}
+						let mut stderr = libc::pollfd {
+							fd:      libc::STDERR_FILENO,
+							events:  libc::POLLOUT,
+							revents: 0,
+						};
+						// SAFETY: poll reads and fills one live pollfd.
+						unsafe { libc::poll(&raw mut stderr, 1, STDERR_LOOK_MS) };
+					},
+					_ => return false,
 				}
 			}
 			true
-		}
-
-		/// Append `warning` to this process's omp log file as the JS logger
-		/// writes its records: one JSON line in `omp.<local day>.<pid>.log`
-		/// in the logs directory. A file that cannot be written is skipped.
-		fn log(warning: &str) {
-			let Some(dir) = crate::crash_handler::logs_dir() else {
-				return;
-			};
-			let now = SystemTime::now()
-				.duration_since(UNIX_EPOCH)
-				.unwrap_or_default();
-			let secs = libc::time_t::try_from(now.as_secs()).unwrap_or(0);
-			// SAFETY: an all-zero tm is a valid value for localtime_r and
-			// gmtime_r to fill.
-			let (mut local, mut utc): (libc::tm, libc::tm) =
-				unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
-			// SAFETY: each reads one live time_t and fills one live tm.
-			unsafe {
-				libc::localtime_r(&raw const secs, &raw mut local);
-				libc::gmtime_r(&raw const secs, &raw mut utc);
-			}
-			let day =
-				format!("{:04}-{:02}-{:02}", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
-			let timestamp = format!(
-				"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-				utc.tm_year + 1900,
-				utc.tm_mon + 1,
-				utc.tm_mday,
-				utc.tm_hour,
-				utc.tm_min,
-				utc.tm_sec,
-				now.subsec_millis()
-			);
-			let pid = std::process::id();
-			let record = format!(
-				"{{\"timestamp\":\"{timestamp}\",\"level\":\"warn\",\"pid\":{pid},\"message\":{}}}\n",
-				json_string(warning)
-			);
-			let _ = std::fs::create_dir_all(&dir);
-			if let Ok(mut file) = OpenOptions::new()
-				.create(true)
-				.append(true)
-				.open(dir.join(format!("omp.{day}.{pid}.log")))
-			{
-				let _ = file.write_all(record.as_bytes());
-			}
-		}
-
-		/// `text` as a JSON string.
-		fn json_string(text: &str) -> String {
-			use std::fmt::Write as _;
-
-			let mut out = String::with_capacity(text.len() + 2);
-			out.push('"');
-			for c in text.chars() {
-				match c {
-					'"' => out.push_str("\\\""),
-					'\\' => out.push_str("\\\\"),
-					c if u32::from(c) < 0x20 => {
-						let _ = write!(out, "\\u{:04x}", u32::from(c));
-					},
-					c => out.push(c),
-				}
-			}
-			out.push('"');
-			out
 		}
 	}
 
@@ -1186,6 +1161,17 @@ fn run_pty_sync(
 	};
 
 	let argv = config.command.argv();
+	// The writer and the reader come from the master before the child starts:
+	// a failure here starts no child, so none is left unreaped, and no
+	// descriptor warning is logged for a call that returns this error.
+	let mut writer = pair
+		.master
+		.take_writer()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
+	let mut reader = pair
+		.master
+		.try_clone_reader()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
 
@@ -1236,9 +1222,6 @@ fn run_pty_sync(
 	// kills, and whose waiter thread reaps, correctly.
 
 	let master = pair.master;
-	let mut writer = master
-		.take_writer()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
 	// ConPTY sends ESC[6n (cursor position query) and blocks until we reply.
 	// Reply with cursor at 1,1 so it unblocks the child spawn.
 	// Only needed on Windows; on Unix/macOS this would corrupt stdin.
@@ -1247,9 +1230,6 @@ fn run_pty_sync(
 		let _ = writer.write_all(b"\x1b[1;1R");
 		let _ = writer.flush();
 	}
-	let mut reader = master
-		.try_clone_reader()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 
 	// The reader→JS queue is bounded like the bash bridge (#4078): a full queue
 	// parks the reader's `send`, filling the OS PTY buffer and backpressuring

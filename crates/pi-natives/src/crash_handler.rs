@@ -273,8 +273,7 @@ fn build_crash_log_path(dir: &Path, kind: CrashKind, pid: u32, now_ms: u128) -> 
 	dir.join(format!("native-{}-{pid}-{now_ms}.log", kind.as_str()))
 }
 
-/// The directory the JS logger writes this process's log files to.
-pub(crate) fn logs_dir() -> Option<PathBuf> {
+fn logs_dir() -> Option<PathBuf> {
 	let home = home_dir()?;
 	let config_override = std::env::var_os("PI_CONFIG_DIR");
 	let xdg_logs = xdg_state_logs_from_env(&home, config_override.as_deref());
