@@ -9418,20 +9418,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether `modelKey`'s prompt cache still holds this branch's prefix: its newest cached reply on
-	 * the branch (or the warmer's live entry for it) is within the cache lifetime, with no history
-	 * rewrite after it. Persistent caches stay warm. Decides whether a held head may fold.
+	 * When the current model's prompt cache stops holding this branch's prefix (see
+	 * {@link #promptCacheExpiryFor}), or the prompt of the request whose reply still streams (see
+	 * {@link #streamingPromptCacheExpiry}), whichever ends later: `Infinity` for a persistent cache,
+	 * `undefined` when no model is set or the cache holds nothing the next request can read. Side
+	 * requests that pay only while the cache is warm (the subagent completion probe) read it.
 	 */
-	#promptCacheWarmFor(modelKey: string, nowMs = Date.now()): boolean {
+	promptCacheExpiresAt(): number | undefined {
+		const model = this.model;
+		if (!model) return undefined;
+		const branch = this.#promptCacheExpiryFor(cacheModelKey(model.provider, model.id));
+		const streaming = this.#streamingPromptCacheExpiry(model);
+		if (branch === undefined || streaming === undefined) return branch ?? streaming;
+		return Math.max(branch, streaming);
+	}
+
+	/**
+	 * When the entry left by the request whose reply still streams stops holding that request's prompt:
+	 * the request's send time plus the cache lifetime. The branch records the request only when its reply
+	 * ends, but it already holds every message on the branch. `undefined` unless the reply answers `model`
+	 * itself and its usage reports cache use (Anthropic reports it as the stream starts; a provider that
+	 * reports usage only at the end gives nothing until then).
+	 */
+	#streamingPromptCacheExpiry(model: Model): number | undefined {
+		const streaming = this.agent.state.streamMessage;
+		if (streaming?.role !== "assistant") return undefined;
+		if (streaming.provider !== model.provider || streaming.model !== model.id) return undefined;
+		// A server-side fallback reports the served model's cache, which says nothing about this one.
+		if (streaming.content.some(block => block.type === "fallback")) return undefined;
+		if (streaming.usage.cacheRead + streaming.usage.cacheWrite <= 0) return undefined;
+		if (isPromptCachePersistent(model)) return Number.POSITIVE_INFINITY;
+		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
+		const tier = observedPromptCacheTier(streaming.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
+		return tier === undefined ? undefined : streaming.timestamp + promptCacheTtlMs(model, tier);
+	}
+
+	/**
+	 * When `modelKey`'s prompt cache stops holding this branch's prefix: its newest cached reply on
+	 * the branch (or the warmer's live entry for it) plus the cache lifetime. `Infinity` for a
+	 * persistent cache; `undefined` when no reply on the branch used the cache, a history rewrite
+	 * or missed refresh followed it, or no lifetime is known.
+	 */
+	#promptCacheExpiryFor(modelKey: string): number | undefined {
 		const [provider = "", modelId = ""] = modelKey.split("\u0000");
 		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(provider, modelId));
-		if (!observed || observed.compacted || observed.refreshMissed) return false;
+		if (!observed || observed.compacted || observed.refreshMissed) return undefined;
 		const model = this.#modelRegistry.find(provider, modelId);
-		if (!model) return false;
-		if (isPromptCachePersistent(model)) return true;
+		if (!model) return undefined;
+		if (isPromptCachePersistent(model)) return Number.POSITIVE_INFINITY;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const tier = observedPromptCacheTier(observed.reply.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
-		if (tier === undefined) return false;
+		if (tier === undefined) return undefined;
 		let expiresAt = Math.max(observed.reply.timestamp, observed.warmedAt) + promptCacheTtlMs(model, tier);
 		// The warmer's live keepalive can outlast what the branch records.
 		const confirmed =
@@ -9441,7 +9478,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (confirmed) {
 			expiresAt = Math.max(expiresAt, confirmed.touchedAt + confirmed.ttlMs, confirmed.keptAliveUntil ?? 0);
 		}
-		return nowMs < expiresAt;
+		return expiresAt;
+	}
+
+	/**
+	 * Whether `modelKey`'s prompt cache still holds this branch's prefix at `nowMs` (see
+	 * {@link #promptCacheExpiryFor}). Persistent caches stay warm. Decides whether a held head may fold.
+	 */
+	#promptCacheWarmFor(modelKey: string, nowMs = Date.now()): boolean {
+		const expiresAt = this.#promptCacheExpiryFor(modelKey);
+		return expiresAt !== undefined && nowMs < expiresAt;
 	}
 
 	/**
