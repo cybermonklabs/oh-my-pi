@@ -23,7 +23,7 @@ import type {
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { $env, errorText, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
@@ -1982,13 +1982,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return results.map((settled, position) => {
 			if (!settled) return undefined;
 			if (settled.status === "fulfilled") return settled.value;
-			const message = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
 			const item = spawns[position].item;
+			let text: string;
+			try {
+				const message = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+				text = `Task ${item.name?.trim() || `#${spawns[position].index + 1}`} failed: ${message}`;
+			} catch {
+				text = `Task ${item.name?.trim() || `#${spawns[position].index + 1}`} failed: ${errorText(settled.reason)}`;
+			}
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Task ${item.name?.trim() || `#${spawns[position].index + 1}`} failed: ${message}`,
+						text,
 					},
 				],
 				details: { projectAgentsDir: null, results: [], totalDurationMs: 0 },
