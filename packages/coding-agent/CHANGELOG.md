@@ -292,6 +292,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Fixed
+
+- Automatic Hindsight recall pauses after a failure for `hindsight.recallCooldownMs` (also `HINDSIGHT_RECALL_COOLDOWN_MS`, default 1 minute), doubling after further failures up to 30 minutes, or the configured first pause if longer. Subagents share the pause of the session state they started from. The pause stays in memory until this session state ends and also applies to compaction; a new process starts without it. A notice says when recall can try again; `0` disables the pause without changing an active session's cached prompt ([#19594](https://github.com/can1357/oh-my-pi/pull/19594) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.9.0] - 2026-12-29
 
