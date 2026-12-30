@@ -469,6 +469,8 @@ def cmd_plan():
         "platform_crates": PLATFORM_CRATES,
         "platform_partitions": PLATFORM_PARTITIONS,
         "platform_retries": PLATFORM_RETRIES,
+        # The crates the platform checks lint on the macOS and Windows head trees (their clippy input).
+        "platform_clippy": platform_clippy_crates(planned),
         "clippy_crates": " ".join(CLIPPY_CRATES),
         "gvisor": only("gvisor", gvisor_matrix()),
         "gv_set_shards": GV_SET_SHARDS,
@@ -1388,6 +1390,148 @@ def cmd_platforms(pc_dir, out_dir):
     for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", "")):
         json.dump(r, open(os.path.join(out_dir, f"{r['row']}.json"), "w", encoding="utf-8"))
         print(f"PLATFORM {r['row']} {r['status']}: {r['passed']} passed, {r['failed']} not passed {r['note']}")
+    write_platform_clippy(pc_dir, out_dir)
+
+
+# Clippy on the macOS and Windows head trees: the platform checks' clippy input, its result a unit
+# `clippy` of each platform's row. Code only those platforms build is linted nowhere else.
+PLATFORM_CLIPPY_UNIT = "clippy"
+PLATFORM_CLIPPY_LIST = ".github/platform-checks/clippy-known-{}.txt"
+
+
+def platform_clippy_crates(planned):
+    """The clippy input of the platform checks: every crate of the clippy row, when a platform row
+    is planned; empty (no clippy) when none is."""
+    return ",".join(CLIPPY_CRATES) if any(("platforms", p) in planned for p in PLATFORMS) else ""
+
+
+def platform_clippy_units():
+    """The clippy unit of each platform row, expected when the run asked the platform checks for
+    clippy (SC_PLATFORM_CLIPPY, the plan's platform_clippy): one that reported nothing is UNKNOWN."""
+    return [(p, PLATFORM_CLIPPY_UNIT, "runner") for p in PLATFORMS] if os.environ.get("SC_PLATFORM_CLIPPY") else []
+
+
+def platform_clippy_results(pc_dir, commit):
+    """One result per platform in PLATFORMS, unit `clippy`, from pc-report/clippy.json (the clippy
+    step of the platform's head build, judged by .github/platform-checks/clippy.py against the
+    platform's list in the tested tree). The status is the platform's verdict (PASS, KNOWN, FAIL,
+    UNKNOWN); each finding beyond the list is a failure, `crate: file:line: code: message`; each stale
+    list line is listed as the clippy row lists a fallen baseline line, never a failure; each unit
+    clippy did not lint is named. No clippy.json beside the report's verdicts.tsv, one that does not
+    parse, one of another commit, a platform it gives no result for, a FAIL with no finding named,
+    or a PASS or KNOWN with one reads UNKNOWN."""
+    def unknown(note, platforms=PLATFORMS):
+        return [result(p, PLATFORM_CLIPPY_UNIT, "runner", "UNKNOWN", "-", 0, note=note) for p in platforms]
+
+    where = [dirpath for dirpath, _, names in os.walk(pc_dir) if "clippy.json" in names and "verdicts.tsv" in names]
+    if len(where) != 1:
+        return unknown(f"the platform checks' report has no clippy.json to read ({len(where)} found beside a verdicts.tsv)")
+    try:
+        with open(os.path.join(where[0], "clippy.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        platforms = data["platforms"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return unknown(f"the platform checks' clippy.json does not read: {e}")
+    if data.get("head") != commit:
+        return unknown(f"the platform checks' clippy.json is of head {data.get('head') or '(none named)'}, not {commit}")
+    out = []
+    for p in PLATFORMS:
+        g = platforms.get(p) if isinstance(platforms, dict) else None
+        if not isinstance(g, dict) or not isinstance(g.get("crates"), list):
+            out += unknown(f"the platform checks' clippy.json gives no result for {p}", [p])
+            continue
+        crates = [x for x in g["crates"] if isinstance(x, dict)]
+        failures = [f"{x.get('crate')}: {f}" for x in crates for f in x.get("failures") or ()]
+        status = g.get("verdict") if g.get("verdict") in ("PASS", "KNOWN", "FAIL", "UNKNOWN") else "UNKNOWN"
+        said = [f"{x.get('crate')} {x.get('verdict')}: {x.get('note')}" for x in crates if x.get("verdict") != "PASS"]
+        note = "; ".join(([g["note"]] if g.get("note") else []) + said)[:2000]
+        if (status == "FAIL") != bool(failures):
+            note = f"the verdict ({g.get('verdict')}) and the findings it names ({len(failures)}) disagree; {note}"
+            status = "UNKNOWN"
+        r = result(p, PLATFORM_CLIPPY_UNIT, "runner", status, ",".join(str(x.get("exit", "-")) for x in crates) or "-",
+                   sum(float(x.get("seconds") or 0) for x in crates), failed=len(failures), failures=failures, note=note)
+        listed = PLATFORM_CLIPPY_LIST.format(p)
+        r["baseline_fell"] = [f"{x.get('crate')}: {s} ({listed})" for x in crates for s in x.get("stale") or ()]
+        r["not_linted"] = [[f"{x.get('crate')} {u}", why] for x in crates for u, why in x.get("not_linted") or ()]
+        out.append(r)
+    return out
+
+
+def write_platform_clippy(pc_dir, out_dir):
+    """The platform rows' clippy units, written beside their test units, when the run asked for
+    them (SC_PLATFORM_CLIPPY)."""
+    if not os.environ.get("SC_PLATFORM_CLIPPY"):
+        return
+    for r in platform_clippy_results(pc_dir, os.environ.get("SC_COMMIT", "")):
+        with open(os.path.join(out_dir, f"{r['row']}-{PLATFORM_CLIPPY_UNIT}.json"), "w", encoding="utf-8") as f:
+            json.dump(r, f)
+        print(f"PLATFORM {r['row']} {PLATFORM_CLIPPY_UNIT} {r['status']}: {r['failed']} finding(s) beyond the list {r['note'][:300]}")
+
+
+def selftest_platform_clippy(check, d):
+    """The platform rows' clippy units: platform_clippy_results on hand-made clippy.json files, and
+    the gate SC_PLATFORM_CLIPPY puts on the units expected and written."""
+    import contextlib
+    import io
+
+    commit = "c" * 40
+    rep = os.path.join(d, "pcc", "pc-report")
+    os.makedirs(rep)
+    with open(os.path.join(rep, "verdicts.tsv"), "w", encoding="utf-8") as f:
+        f.write("platform\ttree\tuser\tverdict\n")
+
+    def clippy_json(head, platforms):
+        with open(os.path.join(rep, "clippy.json"), "w", encoding="utf-8") as f:
+            json.dump({"head": head, "crates": ["pi-shell"], "platforms": platforms}, f)
+        return {r["row"]: r for r in platform_clippy_results(os.path.join(d, "pcc"), commit)}
+
+    def crate(verdict, failures=(), stale=(), not_linted=(), note=""):
+        return {"crate": "pi-shell", "verdict": verdict, "exit": "0", "seconds": 30, "failures": list(failures), "known": 2,
+                "stale": list(stale), "not_linted": [list(x) for x in not_linted], "note": note}
+
+    place = "crates/pi-shell/src/sys/spawn/windows/mod.rs:40: function_casts_as_integer: direct cast of function item into an integer"
+    stale = "crates/pi-shell/src/c.rs: clippy::doc_markdown: item in documentation is missing backticks (0 here, 1 in the list): delete its line"
+    got = clippy_json(commit, {"windows": {"verdict": "FAIL", "note": "", "crates": [crate("FAIL", [place], note="1 finding(s) beyond the list")]},
+                               "macos": {"verdict": "KNOWN", "note": "", "crates": [crate("KNOWN", stale=[stale], note="2 finding(s)")]}})
+    check("platform clippy: a finding beyond Windows' list fails its unit, named by crate and place",
+          (got["windows"]["unit"], got["windows"]["status"], got["windows"]["failures"]), ("clippy", "FAIL", [f"pi-shell: {place}"]))
+    check("platform clippy: macOS within its list reads KNOWN, its stale line listed, not failed",
+          (got["macos"]["status"], got["macos"]["failures"], got["macos"]["baseline_fell"]),
+          ("KNOWN", [], [f"pi-shell: {stale} (.github/platform-checks/clippy-known-macos.txt)"]))
+    got = clippy_json(commit, {"windows": {"verdict": "UNKNOWN", "note": "", "crates": [crate("UNKNOWN", not_linted=[['bench "bb"', "why"]])]}})
+    check("platform clippy: a unit not linted is named; a platform clippy.json does not name reads UNKNOWN",
+          (got["windows"]["status"], got["windows"]["not_linted"], got["macos"]["status"]),
+          ("UNKNOWN", [['pi-shell bench "bb"', "why"]], "UNKNOWN"))
+    got = clippy_json(commit, {"windows": {"verdict": "PASS", "note": "", "crates": [crate("PASS", [place])]},
+                               "macos": {"verdict": "FAIL", "note": "", "crates": [crate("FAIL")]}})
+    check("platform clippy: a PASS naming a finding, and a FAIL naming none, read UNKNOWN",
+          (got["windows"]["status"], got["macos"]["status"]), ("UNKNOWN", "UNKNOWN"))
+    got = clippy_json("d" * 40, {p: {"verdict": "PASS", "note": "", "crates": [crate("PASS")]} for p in PLATFORMS})
+    check("platform clippy: a clippy.json of another commit", {r["status"] for r in got.values()}, {"UNKNOWN"})
+    os.remove(os.path.join(rep, "clippy.json"))
+    check("platform clippy: no clippy.json", {r["status"] for r in platform_clippy_results(os.path.join(d, "pcc"), commit)}, {"UNKNOWN"})
+    kept = os.environ.pop("SC_PLATFORM_CLIPPY", None)
+    out = os.path.join(d, "pcc-out")
+    os.makedirs(out)
+    try:
+        without = [e for e in expected_units(os.path.join(d, "pcc"))[0] if e[0] in PLATFORMS and e[1] == PLATFORM_CLIPPY_UNIT]
+        write_platform_clippy(os.path.join(d, "pcc"), out)
+        wrote_without = sorted(os.listdir(out))
+        os.environ["SC_PLATFORM_CLIPPY"] = ",".join(CLIPPY_CRATES)
+        with_ = [e for e in expected_units(os.path.join(d, "pcc"))[0] if e[0] in PLATFORMS and e[1] == PLATFORM_CLIPPY_UNIT]
+        with contextlib.redirect_stdout(io.StringIO()):
+            write_platform_clippy(os.path.join(d, "pcc"), out)
+        wrote_with = sorted(os.listdir(out))
+    finally:
+        os.environ.pop("SC_PLATFORM_CLIPPY", None)
+        if kept is not None:
+            os.environ["SC_PLATFORM_CLIPPY"] = kept
+    check("platform clippy: its units are expected and written only when the run asked for clippy (one that reported nothing reads UNKNOWN)",
+          (without, wrote_without, with_, wrote_with),
+          ([], [], [(p, "clippy", "runner") for p in PLATFORMS], sorted(f"{p}-clippy.json" for p in PLATFORMS)))
+    check("platform clippy: the plan asks for every clippy crate when a platform row is planned, and none when none is",
+          (platform_clippy_crates({("platforms", "windows")}), platform_clippy_crates({("clippy", "pi-shell")})),
+          (",".join(CLIPPY_CRATES), ""))
 
 
 def load_results(results_dir):
@@ -1433,6 +1577,7 @@ def expected_units(build_dir):
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
+    exp += platform_clippy_units()
     for c in CLIPPY_CRATES:
         exp.append(("clippy", c, "runner"))
     exp.append(("skipforms", "tree", "runner"))
@@ -3256,6 +3401,7 @@ def selftest():
     pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
     check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
     check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
+    selftest_platform_clippy(check, d)
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
@@ -4259,6 +4405,24 @@ def selftest():
         json.dump(result(row, unit, who, "PASS", 0, 1, passed=1), open(os.path.join(res, name), "w"))
     rc, _ = summary()
     check("summary exit when every unit passed", rc, 0)
+    # A run that asked the platform checks for clippy expects each platform's clippy unit: one that
+    # reported nothing makes its row UNKNOWN; reported, the rows pass again.
+    os.environ["SC_PLATFORM_CLIPPY"] = ",".join(CLIPPY_CRATES)
+    try:
+        rc, out = summary()
+        check("summary: a platform clippy unit that reported nothing is UNKNOWN, and so is its row",
+              (rc, "| Windows: pi-shell, platform checks | **UNKNOWN** | 1 / 0 / 0 / 1 |" in out,
+               "`clippy` (runner): UNKNOWN: no result" in out), (2, True, True))
+        for p in PLATFORMS:
+            json.dump(result(p, PLATFORM_CLIPPY_UNIT, "runner", "KNOWN", "0", 1), open(os.path.join(res, f"{p}-clippy.json"), "w"))
+        rc, out = summary()
+        check("summary: platform clippy units within their lists read KNOWN rows",
+              (rc, "| Windows: pi-shell, platform checks | **KNOWN** | 1 / 1 / 0 / 0 |" in out), (0, True))
+    finally:
+        os.environ.pop("SC_PLATFORM_CLIPPY", None)
+        for p in PLATFORMS:
+            if os.path.exists(os.path.join(res, f"{p}-clippy.json")):
+                os.remove(os.path.join(res, f"{p}-clippy.json"))
     # The summary's exit (SUMMARY_EXIT), each case planted on the passing results above: a row that
     # failed exits 1; a row that could not be read, with no fault, exits 2, never 1; both together exit
     # 1, also as two units of one row, which then reads FAIL; every row passing exits 0. Its first

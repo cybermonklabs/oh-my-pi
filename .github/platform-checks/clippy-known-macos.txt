@@ -1,0 +1,15 @@
+# The clippy findings the macOS head tree already has: the list the platform checks' clippy step
+# (clippy.py, the clippy input) judges macOS findings against. A crate reads FAIL for each finding
+# beyond this file, KNOWN when its findings are within it; a line whose count fell is reported as
+# stale with the line that replaces it (or "delete its line"), never a failure. The list is read
+# from the tested tree, so a change that fixes or brings a finding changes this file with it.
+#
+# One line a finding kind, the shape of .github/sami-checks/clippy-baseline.txt (Linux's list):
+# crate<TAB>file<TAB>lint code<TAB>count<TAB>message. The code is the diagnostic's code.code from
+# `cargo clippy --message-format=json`; the file is relative to the workspace root, with `/`; the
+# message has no line or column; the count is the number of places with that code and message. A
+# compile error with no code is never a line here: its target was not linted, so it always fails.
+#
+# To regenerate it: run the platform checks with the clippy input on the commit, take
+# pc-report/clippy-lines-macos.txt from that run (the same format, every finding of the run), drop
+# the lines of findings being fixed, keep this header, and commit.

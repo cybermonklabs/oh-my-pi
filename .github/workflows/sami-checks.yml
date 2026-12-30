@@ -65,17 +65,21 @@
 #     own as soon as it ends. The summary has a row for each of the two jobs, read from that job's
 #     result; a drift fails rust_test's row.
 #   - macOS and Windows: platform-checks.yml (the fork's platform checks, a called workflow) builds
-#     pi-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest;
-#     the summary reads its own report (pc-report) as one unit per platform.
-#   - clippy: cargo clippy --all-targets --no-deps --keep-going --message-format=json -- --cap-lints warn of
-#     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
-#     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
-#     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
-#     release already has (the cut's rule, at no second build); its header says how to regenerate
-#     it. It lints Linux code only; code built only for macOS or Windows is compiled, not linted, in
-#     the platform rows. cargo builds no unit whose dependency did not compile, so each unit of a
-#     crate (its lib, bins, tests, benches and examples, from cargo metadata) that the log shows was not linted reads
-#     UNKNOWN, named; a finding the crate's run did read still fails it.
+#     pi-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest,
+#     and lints the clippy row's crates on each platform's head tree before that build (its clippy
+#     input, .github/platform-checks/clippy.py), against that platform's list in the tree
+#     (.github/platform-checks/clippy-known-<platform>.txt). The summary reads its own report
+#     (pc-report) as two units per platform: the tests, and clippy.
+#   - clippy: cargo clippy --all-targets --no-deps --keep-going --message-format=json -- --cap-lints
+#     warn of pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate,
+#     then each crate again with an unused import planted as its control
+#     (.github/sami-checks/clippy.sh). A crate fails only on findings beyond
+#     .github/sami-checks/clippy-baseline.txt, the findings the release already has (the cut's
+#     rule, at no second build); its header says how to regenerate it. It lints Linux code; code
+#     built only for macOS or Windows is linted in the platform rows (above). cargo builds no unit
+#     whose dependency did not compile, so each unit of a crate (its lib, bins, tests, benches and
+#     examples, from cargo metadata) that the log shows was not linted reads UNKNOWN, named; a
+#     finding the crate's run did read still fails it.
 #   - rustfmt: cargo fmt --all --check -v in each cargo workspace the gate builds, the root one and
 #     each one .github/sami/rust-test-cargo-workspaces.txt lists (sdk/rust/omp-rpc), one unit per
 #     workspace, each place rustfmt would change named by path and line (.github/sami-checks/
@@ -329,6 +333,7 @@ jobs:
       platform_crates: ${{ steps.plan.outputs.platform_crates }}
       platform_partitions: ${{ steps.plan.outputs.platform_partitions }}
       platform_retries: ${{ steps.plan.outputs.platform_retries }}
+      platform_clippy: ${{ steps.plan.outputs.platform_clippy }}
       clippy_crates: ${{ steps.plan.outputs.clippy_crates }}
       gvisor: ${{ steps.plan.outputs.gvisor }}
       gv_set_shards: ${{ steps.plan.outputs.gv_set_shards }}
@@ -1128,6 +1133,9 @@ jobs:
       crates: ${{ needs.plan.outputs.platform_crates }}
       partitions: ${{ needs.plan.outputs.platform_partitions }}
       retries: ${{ needs.plan.outputs.platform_retries }}
+      # Clippy on the macOS and Windows head trees, against each platform's list in the tree
+      # (.github/platform-checks/clippy.py): a unit `clippy` of each platform's row.
+      clippy: ${{ needs.plan.outputs.platform_clippy }}
       # The control `silent=macos-bash`: the macOS legs skip the Homebrew bash install, and their
       # check stops them, so the macOS row must read UNKNOWN.
       skip_bash_install: ${{ needs.plan.outputs.silent == 'macos-bash' }}
@@ -1280,6 +1288,9 @@ jobs:
           SC_COMMIT: ${{ needs.plan.outputs.commit }}
           SC_ROWS: ${{ needs.plan.outputs.rows }}
           SC_PLATFORMS: ${{ needs.plan.outputs.platforms }}
+          # The crates the platform checks linted on macOS and Windows: each platform row then
+          # expects its clippy unit (sc.py platform_clippy_units), read from pc-report/clippy.json.
+          SC_PLATFORM_CLIPPY: ${{ needs.plan.outputs.platform_clippy }}
           # rust_test's row is rust_test's result while rust-test-drift passed; a drift (or a
           # listing missing) reads failure, and a drift check that did not run, its result
           # (skipped or cancelled: UNKNOWN, or NOT RUN when the run did not plan the row). On a run

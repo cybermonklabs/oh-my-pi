@@ -12,7 +12,7 @@
 #     -f head=<sha> [-f base=<sha>] [-f plant=<sha>] [-f platforms=macos,windows,ubuntu] \
 #     [-f crates=pi-shell] [-f filter='<nextest filterset>'] [-f repeat=1] [-f legs=1] \
 #     [-f retries=0] [-f flaky_passes=false] [-f timeout_minutes=10] [-f as_root=false]
-#     [-f skip_bash_install=false] [-f keep_success_output=false]
+#     [-f skip_bash_install=false] [-f keep_success_output=false] [-f clippy=pi-shell]
 #
 # Inputs are used exactly as given: no spaces in lists, whole numbers written plainly. A plant
 # is a commit whose own change (plant^..plant) is applied to head; the plan fails when it does
@@ -32,6 +32,13 @@
 # list, JUnit report and log) and pc-build-<platform>-<tree> (build log and record). Each is
 # uploaded only after the scan step finds no private key, token shape or value of this run's
 # own token in it. pc-archive-* holds the built tests for the test legs and expires after a day.
+#
+# Clippy (the clippy input, empty by default): the head build job of macOS and of Windows lints
+# each crate named, before it builds the tests (.github/platform-checks/clippy.py), since code
+# only those platforms build is linted nowhere else. Each finding is judged against that
+# platform's list in the tested tree (.github/platform-checks/clippy-known-<platform>.txt): a
+# finding beyond it fails the run, one within it reads KNOWN, a listed finding that is gone is
+# reported as stale. pc-report holds clippy.json and each platform's findings as list lines.
 #
 # How it is fast. Each tree (head, base, head plus the plant) is built once per platform by
 # `cargo nextest archive`; the test legs (user, root, repeats) run that archive and build
@@ -113,6 +120,11 @@ on:
         description: "Comma-separated packages whose tests are built"
         required: false
         default: "pi-shell"
+        type: string
+      clippy:
+        description: "Comma-separated packages clippy lints on the macOS and Windows head trees, against each platform's known list (empty: no clippy)"
+        required: false
+        default: ""
         type: string
       filter:
         description: "nextest filterset selecting the tests"
@@ -212,6 +224,7 @@ env:
   PC_FLAKY_PASSES: ${{ inputs.flaky_passes }}
   PC_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
   PC_AS_ROOT: ${{ inputs.as_root }}
+  PC_CLIPPY: ${{ inputs.clippy }}
 
 jobs:
   plan:
@@ -236,12 +249,17 @@ jobs:
           persist-credentials: false
       - name: Controls of the classifier and the scan (hand-made inputs)
         run: python3 .github/platform-checks/pc.py selftest
+      - name: Controls of the clippy reader (hand-made logs)
+        run: python3 .github/platform-checks/clippy.py selftest
       # Every run but a push of this tool checks its inputs, so a dispatch with an empty head fails
       # here and never reads as the controls' green run.
       - name: Inputs
         id: plan
         if: github.event_name != 'push' || inputs.head != ''
         run: python3 .github/platform-checks/pc.py plan >> "$GITHUB_OUTPUT"
+      - name: Clippy input
+        if: github.event_name != 'push' || inputs.head != ''
+        run: python3 .github/platform-checks/clippy.py plan
       - name: Runner paths
         if: inputs.head != ''
         run: bash .github/platform-checks/tree.sh setup
@@ -315,6 +333,7 @@ jobs:
       timeout_minutes: ${{ inputs.timeout_minutes }}
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
+      clippy: ${{ inputs.clippy }}
 
   windows:
     name: windows
@@ -335,6 +354,7 @@ jobs:
       timeout_minutes: ${{ inputs.timeout_minutes }}
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
+      clippy: ${{ inputs.clippy }}
 
   ubuntu:
     name: ubuntu
