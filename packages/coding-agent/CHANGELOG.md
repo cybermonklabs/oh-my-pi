@@ -31,6 +31,7 @@
 - A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+- A `tool_call` handler can return `deadlineMs` to bound execution, excluding approval waits. The smallest handler deadline applies; expired calls abort and return one error even when the tool ignores its signal. Direct wrapper dispatches, mounted tool commands and Cursor calls use the same deadline.
 
 ### Changed
 

@@ -1690,13 +1690,16 @@ export class SessionTools {
 					}
 					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
 					let rememberAllow = false;
+					let resumeDeadline: (() => void) | undefined;
 					try {
 						const outcome = await requestPermissionWithSteering(
 							this.#host,
 							signal,
 							ctx,
-							requestSignal =>
-								this.#host.waitForUser(() => {
+							requestSignal => {
+								// The loop's execution clock excludes the time a person takes to decide.
+								resumeDeadline = ctx?.toolCall?.holdDeadline?.();
+								return this.#host.waitForUser(() => {
 									checkApprovalContext();
 									return bridge.requestPermission!(
 										{
@@ -1712,7 +1715,8 @@ export class SessionTools {
 										PERMISSION_OPTIONS,
 										requestSignal,
 									);
-								}),
+								});
+							},
 							async () => {
 								settleApproval = await this.#announceAcpApproval(
 									toolCallId,
@@ -1724,7 +1728,7 @@ export class SessionTools {
 									checkApprovalContext,
 								);
 							},
-						);
+						).finally(() => resumeDeadline?.());
 						checkApprovalContext();
 						if (outcome.outcome === "cancelled") throw new ToolAbortError("Permission request cancelled");
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
