@@ -18,6 +18,7 @@ import {
 	reply,
 	routeOf,
 	type RouteRequest,
+	type RowSession,
 	type RowSessionOptions,
 	routesOf,
 	settle,
@@ -1570,5 +1571,97 @@ describe("retry.fallbackReturn", () => {
 		const withoutGoal = await run(false);
 		expect(withoutGoal).toEqual({ routes: [GPT_ROUTE, OPUS_ROUTE, OPUS_ROUTE], holdsEnded: 1 });
 		expect(await run(true)).toEqual(withoutGoal);
+	});
+});
+
+describe("retry.fallbackReturn: where a held session compacts", () => {
+	/** A second session over `first`'s transcript, as a resume or a revived subagent opens it: its agent starts on Opus. */
+	function resume(first: RowSession, settings: Record<string, unknown> = {}): RowSession {
+		return detour(RATE_LIMITED, {
+			sessionManager: first.sessionManager,
+			answer: () => ({ content: ["ok"] }),
+			settings,
+		});
+	}
+
+	it("compaction: a held session resumed over the same transcript writes its summary on the fallback, so Opus never gets the whole context", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first);
+		// The transcript's own model serves until a run chooses its route.
+		expect(routeOf(second.live.model!)).toBe(OPUS_ROUTE);
+		await second.live.compact();
+		expect(second.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(true);
+		expect(second.requests.length).toBeGreaterThan(0);
+		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
+		// Opus reads the summary, so it ends the hold: the next turn goes back with the compacted context.
+		await turn(second.live, "after the compaction");
+		expect(routesOf(second.requests).at(-1)).toBe(OPUS_ROUTE);
+		expect(JSON.stringify(second.requests.at(-1)!.context.messages)).not.toContain("first, on Opus");
+	});
+
+	it("compaction: a held session resumed over the same transcript writes its handoff on the fallback", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first);
+		await settle(second.live.compact(undefined, { mode: "handoff" }));
+		expect(second.requests.length).toBeGreaterThan(0);
+		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
+	});
+
+	it("compaction: a held session resumed over the same transcript does not compact natively on Opus", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first, { "compaction.methodOrder": ["remote", "soft"] });
+		await second.live.compact();
+		expect(second.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(true);
+		expect(second.requests.length).toBeGreaterThan(0);
+		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
+	});
+
+	it("compaction: a held session resumed while its fallback cools compacts on Opus, as without the hold", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first);
+		rows.registry.suppressSelector(GPT_ROUTE, Date.now() + HOUR_MS, { cause: "rate limit" });
+		await second.live.compact();
+		expect(second.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(true);
+		expect(second.requests.length).toBeGreaterThan(0);
+		expect(new Set(routesOf(second.requests))).toEqual(new Set([OPUS_ROUTE]));
+	});
+
+	it("compaction: a held session's /compact is written on the fallback", async () => {
+		const { live, requests } = detour(RATE_LIMITED);
+		await fallBack(live);
+		await turn(live, "third");
+		const before = requests.length;
+		await live.compact();
+		expect(requests.length).toBeGreaterThan(before);
+		expect(new Set(routesOf(requests.slice(before)))).toEqual(new Set([GPT_ROUTE]));
+	});
+
+	it.each([
+		{ label: "cooldown: a session resumed after its fallback served", setting: "cooldown" },
+		{ label: "compaction: a session resumed after a compaction ended its hold", setting: "compaction" },
+	])("$label compacts on Opus", async ({ setting }) => {
+		const first = detour(RATE_LIMITED, { settings: { "retry.fallbackReturn": setting } });
+		await fallBack(first.live);
+		if (setting === "compaction") {
+			await first.live.compact();
+			await turn(first.live, "after the compaction");
+		}
+		const second = resume(first, { "retry.fallbackReturn": setting });
+		await second.live.compact();
+		expect(second.requests.length).toBeGreaterThan(0);
+		expect(new Set(routesOf(second.requests))).toEqual(new Set([OPUS_ROUTE]));
+	});
+
+	it("compaction: a session no rate limit moved compacts on Opus", async () => {
+		const { live, requests } = detour(RATE_LIMITED, { answer: () => ({ content: ["ok"] }) });
+		await turn(live, "first, on Opus");
+		const before = requests.length;
+		await live.compact();
+		expect(requests.length).toBeGreaterThan(before);
+		expect(new Set(routesOf(requests.slice(before)))).toEqual(new Set([OPUS_ROUTE]));
 	});
 });
