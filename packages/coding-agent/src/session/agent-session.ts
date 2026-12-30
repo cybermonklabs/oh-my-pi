@@ -248,6 +248,7 @@ import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type {
 	CompactOptions,
 	ContextUsage,
+	PendingWork,
 	WithdrawnQueuedInput,
 	WithdrawQueuedResult,
 } from "../extensibility/extensions/types";
@@ -3424,6 +3425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		this.#extensionRunner?.bindPendingWork?.(() => this.pendingWork());
 		this.#cacheWarmer = config.cacheWarmer;
 		if (config.cacheWarmer) {
 			const warmer = config.cacheWarmer;
@@ -5234,6 +5236,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#inputBlocked !== undefined;
 	}
 
+	/**
+	 * What an extension's `ctx.pendingWork()` reads: live work and the next managed timer deadline. The session that
+	 * owns the job manager counts every agent's jobs and pending deliveries in it; any other session counts its own,
+	 * or the whole manager's when it has no agent id.
+	 */
+	pendingWork(): PendingWork {
+		const manager = this.#asyncJobManager;
+		// Subagents share the owner's manager, and one can read idle while its job runs (its delivery or turns
+		// suppressed): only the owner's count keeps such a job from looking like no work.
+		const ownerFilter = this.#ownedAsyncJobManager || !this.#agentId ? undefined : { ownerId: this.#agentId };
+		return {
+			turnRunning:
+				this.isStreaming ||
+				this.hasAdmittedSubmission ||
+				this.isCompacting ||
+				this.isRetrying ||
+				this.hasPostPromptWork ||
+				(manager?.hasPendingDeliveries(ownerFilter) ?? false) ||
+				// Delivered but not injected yet: the result waits on the yield queue for its turn.
+				this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE),
+			backgroundJobs: manager?.getRunningJobs(ownerFilter).length ?? 0,
+			earliestWakeup:
+				this.#extensionRunner?.earliestManagedWakeup ?? this.#fallbackExtensionTimers?.earliestWakeup ?? null,
+		};
+	}
 	/** The session tree's cost gate; a root session's is replaced on `/new` and on a switch to another saved session. */
 	get costGate(): CostGateApi {
 		return this.#costGate;
@@ -13835,6 +13862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(this),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),
+			pendingWork: () => this.pendingWork(),
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
 				const success = await this.newSession({ parentSession: options?.parentSession });
