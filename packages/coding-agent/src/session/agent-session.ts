@@ -723,7 +723,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type RateLimitEnd, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -766,6 +766,7 @@ import {
 	cfgProvidersCacheRetention,
 	configuredCacheRetention,
 	cfgRetryModelFallback,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
@@ -6316,7 +6317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
-			this.#cacheWarmer?.onResponse(event.message);
+			this.#cacheWarmer?.onResponse(event.message, cfgRetryRateLimitMaxTotalDelayMs.get(this.settings) > 0);
 			const deferred = this.#deferredTitle;
 			if (deferred && !deferred.replied) {
 				deferred.words += titleContextWordCount(event.message);
@@ -10072,6 +10073,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current retry attempt (0 if not retrying) */
 	get retryAttempt(): number {
 		return this.#recovery.attempt;
+	}
+
+	/** The latest turn `retry.rateLimitMaxTotalDelayMs` ended, when its provider named a time; RPC mode reports it. */
+	get rateLimitEnd(): RateLimitEnd | undefined {
+		return this.#recovery.rateLimitEnd;
 	}
 
 	/** Names of tools currently exposed at the top level. */
