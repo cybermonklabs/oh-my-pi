@@ -61,44 +61,6 @@ describe("the shared reader of a provider response body", () => {
 			code: undefined,
 		});
 	});
-
-	// A string `error` names no code: the error object after it (a Responses event's `response.error`) gives the
-	// code, and the string can still name OpenAI's refusal by its sentence.
-	it("reads response.error's code past a string error, and a refusal sentence in that string", () => {
-		expect(
-			responseErrorCode({ error: "boom", code: "bad_request", response: { error: { code: "server_error" } } }),
-		).toBe("server_error");
-		expect(
-			responseErrorCode({ error: "boom", response: { status_details: { error: { code: "server_error" } } } }),
-		).toBe("server_error");
-		expect(
-			responseErrorCode({
-				error: "This content was flagged for possible cybersecurity risk.",
-				response: { error: { code: "server_error" } },
-			}),
-		).toBe("cyber_policy");
-	});
-
-	// The body's own `cyber_policy` code is a refusal beside an error object with another code: a Codex stream error
-	// built from such a frame stays a refusal, so the provider's recovery never sends the request again.
-	it("keeps the body's own cyber_policy code a refusal beside an error object with another code", () => {
-		const frame = {
-			type: "response.failed",
-			error: "Request rejected.",
-			code: "cyber_policy",
-			response: { error: { code: "server_error", message: "Request rejected." } },
-		};
-		expect(responseErrorCode(frame)).toBe("cyber_policy");
-		expect(responseErrorCode({ error: { code: "server_error" }, code: "cyber_policy" })).toBe("cyber_policy");
-		expect(isCyberPolicyRefusal(createCodexProviderStreamError(frame))).toBe(true);
-		// Control: another flat code keeps the error object's code.
-		expect(responseErrorCode({ ...frame, code: "bad_request" })).toBe("server_error");
-	});
-
-	it("keeps a string error with no error object a failure that carries the body's own code", () => {
-		expect(responseFailure({ error: "boom", code: "server_error" })).toEqual({ code: "server_error" });
-		expect(responseFailure({ error: "boom" })).toEqual({ code: undefined });
-	});
 });
 
 // The one-line reason and code a provider error built from a failed response body carries: the code through the

@@ -1,12 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
-import * as AIError from "@oh-my-pi/pi-ai/error";
-import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import type {
-	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
@@ -16,7 +12,6 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
-const REFUSAL = "This content was flagged for possible cybersecurity risk.";
 const model = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
 const firstUser = { role: "user" as const, content: "Read the file", timestamp: 1_000 };
 const context: Context = { messages: [firstUser] };
@@ -633,153 +628,6 @@ describe("OpenAI Responses transient stream retry", () => {
 			expect(result.stopReason).toBe("error");
 		});
 	}
-	// A failed event can name OpenAI's refusal by its own flat `code`, beside a `response.error` whose message reads as
-	// a transient outage. No retry cures a refusal: the request is sent once, and the error keeps the refusal's code.
-	const refusalBesideOutage = {
-		type: "response.failed",
-		code: "cyber_policy",
-		error: "boom",
-		response: {
-			id: "resp_refused",
-			status: "failed",
-			error: { code: "server_error", message: "Service temporarily unavailable." },
-		},
-	};
-	const sendsUntilRecovered = async (failed: unknown) => {
-		let attempts = 0;
-		const fetchMock = vi.fn(async () => {
-			attempts++;
-			return attempts === 1
-				? createSseResponse([failed])
-				: createCompletedTextResponse("recovered", "resp_recovered");
-		}) as FetchImpl;
-		const result = await streamOpenAIResponses(model, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
-		return { fetchMock, result };
-	};
-
-	it("does not retry a refusal the failed event names by its own code", async () => {
-		const { fetchMock, result } = await sendsUntilRecovered(refusalBesideOutage);
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(result.stopReason).toBe("error");
-	});
-
-	it("keeps the refusal's code on the error a failed event throws", () => {
-		const thrownBy = (event: unknown): unknown => {
-			try {
-				throwOpenAIResponsesEventError(
-					event as Parameters<typeof throwOpenAIResponsesEventError>[0],
-					{} as AssistantMessage,
-					"openai",
-				);
-			} catch (error) {
-				return error;
-			}
-			throw new Error("no error thrown");
-		};
-		const thrown = thrownBy(refusalBesideOutage);
-
-		expect((thrown as { code?: string }).code).toBe("cyber_policy");
-		expect(isCyberPolicyRefusal(thrown)).toBe(true);
-		expect(AIError.retriable(AIError.classify(thrown))).toBe(false);
-	});
-
-	// A refusal keeps the status the provider reported, whichever field names it, and is still sent once.
-	it.each([
-		[
-			"on response.error",
-			{
-				type: "response.failed",
-				response: {
-					id: "resp_refused",
-					status: "failed",
-					error: { code: "cyber_policy", message: "Request rejected.", status: 429 },
-				},
-			},
-			429,
-		],
-		[
-			"by the event's own code",
-			{
-				...refusalBesideOutage,
-				response: {
-					...refusalBesideOutage.response,
-					error: { ...refusalBesideOutage.response.error, status: 503 },
-				},
-			},
-			503,
-		],
-	])("keeps the reported status of a refusal named %s", async (_name, failed, status) => {
-		const { fetchMock, result } = await sendsUntilRecovered(failed);
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorStatus).toBe(status);
-	});
-
-	// A refusal named only by the event's code is still one when the outage error is double-wrapped (an
-	// Azure-compatible gate), and a numeric code the provider reports as its status is still read as that status.
-	it.each([
-		[
-			"a double-wrapped outage error",
-			{
-				...refusalBesideOutage,
-				response: {
-					...refusalBesideOutage.response,
-					error: { error: { code: "server_error", status: 503, message: "Service temporarily unavailable." } },
-				},
-			},
-			503,
-		],
-		[
-			"a numeric status code on the error",
-			{
-				...refusalBesideOutage,
-				response: {
-					...refusalBesideOutage.response,
-					error: { code: 429, message: "Service temporarily unavailable." },
-				},
-			},
-			429,
-		],
-	])("is not retried and keeps the status beside %s", async (_name, failed, status) => {
-		const { fetchMock, result } = await sendsUntilRecovered(failed);
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorStatus).toBe(status);
-	});
-
-	// A refusal implies no status of its own, so the status the error's own code implies (a rate_limit_error's 429, an
-	// overloaded_error's 503) stays the error's status, nested or flat as an `error` event carries it, and the refusal
-	// is still sent once.
-	it.each([
-		["a nested code", { error: { code: "rate_limit_error", message: REFUSAL } }, 429],
-		["a nested type past the refusal code", { code: "cyber_policy", error: { type: "overloaded_error" } }, 503],
-		["a flat code with the refusal as the message", { code: "rate_limit_error", message: REFUSAL }, 429],
-		["a flat code beside a nested message", { code: "overloaded_error", error: { message: REFUSAL } }, 503],
-	])("keeps the status a refusal implies by %s", async (_name, event, status) => {
-		const { fetchMock, result } = await sendsUntilRecovered({ type: "error", ...event });
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorStatus).toBe(status);
-	});
-
-	// Controls: without the refusal code, the same outage is retried, with or without the plain-text error beside it.
-	it.each([
-		["beside a plain-text error", { ...refusalBesideOutage, code: undefined }],
-		["alone", { type: "response.failed", response: refusalBesideOutage.response }],
-	])("retries a server_error outage %s (control)", async (_name, failed) => {
-		const { fetchMock, result } = await sendsUntilRecovered(failed);
-
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(result.stopReason).toBe("stop");
-	});
 	it("keeps retrying an ordinary Responses 408", async () => {
 		let attempts = 0;
 		const fetchMock = vi.fn(async () => {

@@ -65,16 +65,6 @@ interface StreamRetryOptions {
 	retryRateLimits?: boolean;
 }
 
-/**
- * Error messages whose transient HTTP status (408, 429, 5xx) the transport
- * owned: it either spent its retry budget on it or declined to retry it
- * (`x-should-retry: false`, a `Retry-After` past its cap, a zero-limit 429).
- * A replay would multiply or override that decision, so the provider marks
- * them. In-band errors inside a 200 stream are not marked and keep their one
- * replay.
- */
-export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
-
 /** Controls which replay-safe provider results may issue a fresh request. */
 export interface ReplaySafeStreamRetryPolicy {
 	/** Retry benign terminal stops that contain no visible output. */
@@ -175,7 +165,6 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage?.stopReason === "error" &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
-				!transportExhaustedMessages.has(failedMessage) &&
 				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),

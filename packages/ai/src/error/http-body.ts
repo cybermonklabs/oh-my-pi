@@ -59,30 +59,17 @@ function usableCode(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-/** The error a body or stream frame carries ({@link bodyError}), and the bare reasons it gives beside it. */
-interface BodyError {
-	/** The first error object, unwrapped; else the first bare value (a string `error`, say); else `undefined`. */
-	error: unknown;
-	/** Each string the body gives as an error, also one an error object after it outranks. */
-	reasons: string[];
-}
-
 /**
- * The error a body or stream frame carries: from its `error`, a Responses event's `response.error` and
- * `response.status_details.error`, the first error object, unwrapped from at most two more `error` wrappings (an
- * Azure-compatible gate double-wraps `{ error: { error: { code, message } } }`); else the first bare value. A bare
- * value names no code, so a string `error` never hides a `response.error` object after it. Bounded, so a deep payload
- * cannot extend the read.
+ * The error object a body or stream frame carries: its `error`, else a Responses event's `response.error` (or
+ * `response.status_details.error`), each unwrapped from at most two more `error` wrappings (an Azure-compatible gate
+ * double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload cannot extend the read.
  */
-function bodyError(parsed: Record<string, unknown>): BodyError {
+function bodyError(parsed: Record<string, unknown>): unknown {
 	const response = isRecord(parsed.response) ? parsed.response : undefined;
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
-	const candidates = [parsed.error, response?.error, statusDetails?.error].filter(
-		candidate => candidate !== undefined && candidate !== null,
-	);
-	let error: unknown = candidates.find(isRecord) ?? candidates[0];
+	let error: unknown = parsed.error ?? response?.error ?? statusDetails?.error;
 	for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
-	return { error, reasons: candidates.filter((candidate): candidate is string => typeof candidate === "string") };
+	return error;
 }
 
 /**
@@ -92,10 +79,9 @@ function bodyError(parsed: Record<string, unknown>): BodyError {
  * decides here, so none reads the body its own way (`scripts/error-code-census.ts` finds every site and
  * `test/error-code-census.test.ts` holds each to this reader): the code is the error's (`error.code`, also nested
  * as {@link bodyError} reads it), else the body's own (`code`, as a flat frame carries it), and the error carries
- * it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. A refusal is
- * `cyber_policy` whatever other code the body names: OpenAI can name it by its sentence alone (in the error's message,
- * or a bare string an error object outranks), read by the shared message classifier, or by the body's own `code` beside
- * an error object with another code. The message itself never leaves this reader.
+ * it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can
+ * name its refusal by its sentence alone: the error's message is read by the shared message classifier, and a
+ * refusal is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
  */
 export function responseFailure(body: unknown): ResponseFailure | undefined {
 	let parsed: unknown = body;
@@ -107,13 +93,12 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 		}
 	}
 	if (!isRecord(parsed)) return undefined;
-	const { error, reasons } = bodyError(parsed);
+	const error = bodyError(parsed);
 	const message = isRecord(error) ? error.message : (error ?? parsed.message);
-	const flatCode = usableCode(parsed.code);
-	const refused =
-		[message, ...reasons].some(text => typeof text === "string" && isCyberPolicyRefusal(text)) ||
-		(flatCode !== undefined && isCyberPolicyRefusal({ code: flatCode }));
-	const code = refused ? "cyber_policy" : ((isRecord(error) ? usableCode(error.code) : undefined) ?? flatCode);
+	const refused = typeof message === "string" && isCyberPolicyRefusal(message);
+	const code = refused
+		? "cyber_policy"
+		: ((isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code));
 	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
 	return failed || code ? { code } : undefined;
 }
