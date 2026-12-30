@@ -9,7 +9,14 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
-import { type AssistantMessage, Effort, type Message, type ModelUsageHealth, type ToolCall } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	Effort,
+	type Message,
+	type ModelUsageDepletionCause,
+	type ModelUsageHealth,
+	type ToolCall,
+} from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -90,13 +97,19 @@ function runner(
 
 const selected = (session: AgentSession) => session.requestedModel && sel(session.requestedModel);
 
-/** Usage health by provider; a provider not named is healthy. */
-function stubUsage(state: (provider: string) => ModelUsageHealth["state"]): void {
+/** Usage health by provider, as a state of one account or a whole reading; a provider not named is healthy. */
+function stubUsage(read: (provider: string) => ModelUsageHealth["state"] | ModelUsageHealth): void {
 	vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider => {
-		const health = state(provider);
-		return { state: health, accounts: health === "healthy" ? [] : [account(1, health)] };
+		const usage = read(provider);
+		if (typeof usage !== "string") return usage;
+		return { state: usage, accounts: usage === "healthy" ? [] : [account(1, usage)] };
 	});
 }
+/** A reading in which each account is held by one of `causes`. */
+const heldBy = (...causes: ModelUsageDepletionCause[]): ModelUsageHealth => ({
+	state: "depleted",
+	accounts: causes.map((depletedBy, index) => account(index + 1, "depleted", { depletedBy })),
+});
 
 describe("a return to the requested model inside a run", () => {
 	/** SONNET fails once; MINI works through three steps, and SONNET's cooldown ends during the second. */
@@ -1116,6 +1129,48 @@ describe("the usage check of a run", () => {
 		});
 		await turn(session, "Work");
 		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
+	});
+
+	it.each([
+		{ usage: "has spent the usage of every account", read: heldBy("usage", "usage"), serves: false },
+		{ usage: "is held by an account policy", read: heldBy("account-policy"), serves: true },
+		{ usage: "is held by a rejected login", read: heldBy("auth"), serves: true },
+		{ usage: "has one account left", read: heldBy("usage", "auth"), serves: true },
+		{ usage: "lists no account", read: heldBy(), serves: true },
+	])("a last fallback that $usage serves: $serves", async ({ read, serves }) => {
+		stubUsage(provider => (provider === "openai" ? read : "healthy"));
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...NO_RETRY, "retry.usageAwareFallback": true },
+			respond: { [SONNET]: [LONG_LIMIT] },
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual(serves ? [SONNET, MINI] : [SONNET]);
+	});
+
+	it.each<{ usage: string; read: ModelUsageHealth | "reserve"; fallback: string; server: string | undefined }>([
+		{ usage: "at its reserve", read: "reserve", fallback: "can serve", server: MINI },
+		{ usage: "at its reserve", read: "reserve", fallback: "cools", server: SONNET },
+		{ usage: "held by a rejected login", read: heldBy("auth"), fallback: "can serve", server: MINI },
+		{ usage: "held by a rejected login", read: heldBy("auth"), fallback: "cools", server: SONNET },
+		{ usage: "without usage left", read: heldBy("usage"), fallback: "cools", server: undefined },
+	])("a return to a model $usage while the fallback $fallback goes to $server", async ({ read, fallback, server }) => {
+		const advance = frozenClock();
+		let usage: ModelUsageHealth | "healthy" | "reserve" = "healthy";
+		stubUsage(provider => (provider === "anthropic" ? usage : "healthy"));
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...NO_RETRY, "retry.usageAwareFallback": true },
+			respond: { [SONNET]: [LONG_LIMIT] },
+		});
+		await turn(session, "Work");
+		expect(requested.splice(0)).toEqual([SONNET, MINI]);
+
+		advance(HOUR);
+		usage = read;
+		if (fallback === "cools") h.registry.suppressSelector(MINI, Date.now() + HOUR, { cause: "overloaded" });
+		await turn(session, "Go on");
+		expect(requested.at(0)).toBe(server);
 	});
 
 	it("a model that spends its usage during a run gives the next turn to its fallback", async () => {

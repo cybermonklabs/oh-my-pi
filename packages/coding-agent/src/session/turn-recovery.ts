@@ -139,6 +139,7 @@ import {
 	describeUsageFallback,
 	earliestUsageReset,
 	failedTurnFallbackCause,
+	isUsageSpent,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
@@ -3170,27 +3171,26 @@ export class TurnRecovery {
 
 	/**
 	 * The usage test of a route choice. The check before a model call judges the requested model
-	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here: it serves again once no
-	 * reading shows its usage spent or at the reserve, and after a move for its usage only on a healthy reading.
-	 * A fallback at its reserve or spent serves only when no candidate after it can.
+	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here as well, and after a move for
+	 * its usage it is back as before only on a healthy reading. A model whose accounts have all spent their usage gets
+	 * no request. One at its reserve, or held by a block that is no usage limit, serves when no candidate after it can.
 	 */
 	async #admitsUsage(
 		candidate: RouteCandidate,
 		signal: AbortSignal | undefined,
 	): Promise<boolean | "reserve" | "spent"> {
 		const route = formatModelStringWithRouting(candidate.model);
-		if (candidate.requested) {
-			const left = this.#usageLeft?.route === route ? this.#usageLeft : undefined;
-			if (!left && !candidate.returning) return true;
-			const health = await this.#readCandidateUsage(candidate.model, signal);
-			if (!left) return health?.state === "depleted" || health?.state === "reserve" ? "spent" : true;
+		const left = candidate.requested && this.#usageLeft?.route === route ? this.#usageLeft : undefined;
+		if (candidate.requested && !left && !candidate.returning) return true;
+		const health = await this.#readCandidateUsage(candidate.model, signal);
+		if (left) {
 			if (health) left.resetsAt = earliestUsageReset(health, Date.now());
 			left.recovered = health?.state === "healthy";
-			return left.recovered || "spent";
 		}
-		const health = await this.#readCandidateUsage(candidate.model, signal);
-		if (health?.state !== "depleted" && health?.state !== "reserve") return true;
-		if (this.#usageReserveApproval?.model === route) return true;
+		if (health?.state !== "depleted" && health?.state !== "reserve") return !left || left.recovered || "spent";
+		if (isUsageSpent(health)) return "spent";
+		if (!candidate.requested && this.#usageReserveApproval?.model === route) return true;
+		if (health.state === "depleted") return "reserve";
 		return cfgRetryUsageReservePolicy.get(this.#host.settings) === "fail-closed" ? false : "reserve";
 	}
 

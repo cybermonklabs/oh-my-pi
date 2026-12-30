@@ -46,7 +46,7 @@ The agent asks the session once per run, before the run sends or records anythin
 - has a thinking level within the session's ceiling,
 - holds the conversation in its context window. The requested model and the one that serves compact when they do not; another fallback is taken over its window only for a new turn that no fitting model can serve, with automatic compaction on,
 - is not cooling,
-- passes `retry.usageAwareFallback`, and
+- passes `retry.usageAwareFallback`: a fallback, or the requested model on its return, gets no request once every account of it has spent its usage; at the reserve, or held by a policy block or a rejected login, it serves only when no model after it can, and
 - has a credential.
 
 When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
