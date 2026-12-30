@@ -229,9 +229,14 @@ fn args_of(args: &[String]) -> Vec<BString> {
 }
 
 /// The git binary on the command's `PATH` (as an absolute path, so running
-/// it never resolves to the tool again).
+/// it never resolves to the tool again): the file that runs, on Windows
+/// `git.exe` with the command's `PATHEXT` ([`super::extra::executable`]).
 fn git_path(call: &ToolCall) -> Option<BString> {
 	let path = call.env.get(b"PATH")?;
+	let pathext = call
+		.env
+		.get(b"PATHEXT")
+		.map(|pathext| pathext.to_str_lossy());
 	let cwd = call.cwd.to_path_lossy();
 	let separator = if cfg!(windows) { ";" } else { ":" };
 	path.split_str(separator).find_map(|dir| {
@@ -241,18 +246,8 @@ fn git_path(call: &ToolCall) -> Option<BString> {
 		} else {
 			cwd.join(dir)
 		};
-		let git = dir.join("git");
-		executable(&git).then(|| BString::from(git.to_string_lossy().as_bytes()))
+		super::extra::executable(dir.join("git"), pathext.as_deref())
+			.filter(|(_, runs)| *runs)
+			.map(|(git, _)| BString::from(git.to_string_lossy().as_bytes()))
 	})
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> bool {
-	use std::os::unix::fs::PermissionsExt as _;
-	std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn executable(path: &Path) -> bool {
-	path.with_extension("exe").is_file()
 }

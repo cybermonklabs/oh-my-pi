@@ -1883,9 +1883,24 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	{
 		super::nameddir::scalar_assigned(ex, &pm.name, s)?;
 	}
-	// zsh `arrfixenv`: a new `PATH` empties the command hash table.
-	if pm.name == "PATH" {
-		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+	search_var_changed(ex, pm.name.as_bytes())
+}
+
+/// zsh `arrfixenv`: a new `PATH` empties the command hash table. On
+/// Windows a new `PATHEXT` changes which file a bare name runs, so it
+/// empties it too. Both stores of a scalar call this: the general one
+/// ([`store_param_assignment`]) and [`store_direct`]. A local that
+/// hides the special (`typeset -h PATH`) is an ordinary parameter of
+/// that name, and the search still reads the special the scope never
+/// changed: zsh 5.9 keeps a `hash` entry made before such a store.
+fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	if name == b"PATH" || (ex.k.engine.config().platform == Platform::Windows && name == b"PATHEXT")
+	{
+		let hidden = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE));
+		if !hidden {
+			crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+		}
 	}
 	Ok(())
 }
@@ -2125,7 +2140,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 			Level::Dynamic,
 			state::VarEdit::Replace(var),
 		)?;
-		return Ok(());
+		return search_var_changed(ex, &pm.name);
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
 	// zsh's `strsetfn(pm, NULL)` empties the variable the other prompt
@@ -2135,7 +2150,10 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		share_prompt(ex, &pm.name, &BString::default())?;
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
-	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
+	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)?;
+	// An unset changes the search too: on a Windows engine `unset
+	// PATHEXT` empties the command hash table, as its assignment does.
+	search_var_changed(ex, &pm.name)
 }
 
 /// Drop `attrs` from the visible variable `name` when it has them.
@@ -2800,7 +2818,7 @@ fn store_direct(ex: &mut Expander<'_, '_>, name: &[u8], ty: PmFlags, value: &[u8
 	if ty == PmFlags::SCALAR {
 		super::nameddir::scalar_assigned(ex, name, value)?;
 	}
-	Ok(())
+	search_var_changed(ex, name)
 }
 
 /// zsh `assignaparam` of `name+=(val)` (metafied elements) when `name` is

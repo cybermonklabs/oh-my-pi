@@ -1,11 +1,10 @@
 //! Open file handles: host files and provider-owned handles.
 
-#[cfg(unix)]
-use std::time::Duration;
 use std::{
 	fmt,
 	io::{self, Read, Seek, SeekFrom, Write},
 	sync::Arc,
+	time::Duration,
 };
 
 use async_trait::async_trait;
@@ -139,7 +138,6 @@ impl HostCancel {
 }
 
 /// How long one readiness wait lasts before cancellation is checked again.
-#[cfg(unix)]
 pub const POLL_SLICE: Duration = Duration::from_millis(100);
 
 /// Whether one read of a host file with `meta` can block until data arrives,
@@ -200,6 +198,148 @@ pub fn wait_readable(
 			Err(error) => return Err(error),
 		}
 	}
+}
+
+/// Waits until a read of the Windows pipe `file` would not block, checking
+/// `is_cancelled` at least every [`POLL_SLICE`]; fails with
+/// [`crate::cancelled`] once it is.
+///
+/// An empty pipe is re-peeked after a sleep that starts at 1 ms and doubles up
+/// to [`POLL_SLICE`]: a fixed 100 ms sleep let a writer fill the pipe buffer
+/// and block for most of each slice, capping a pipeline that drains faster
+/// than its producer writes at one buffer per slice.
+///
+/// Anonymous and named Windows pipes have no pollable descriptor, so peeking is
+/// the only readiness probe. The caller classifies the handle once
+/// (`crate::reads_can_block`'s counterpart) rather than peeking before every
+/// read, and any peek failure counts as ready: a handle `GetFileType` reports
+/// as `FILE_TYPE_PIPE` can still be a socket, a server end with no client yet
+/// (`ERROR_PIPE_LISTENING`) or a pipe whose writer closed
+/// (`ERROR_BROKEN_PIPE`). None of those turns a read that would have worked
+/// into an error, so the read reports the real result.
+#[cfg(windows)]
+pub fn wait_pipe_readable(file: &std::fs::File, is_cancelled: impl Fn() -> bool) -> io::Result<()> {
+	use std::os::windows::io::AsRawHandle as _;
+
+	use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+	let mut pause = Duration::from_millis(1);
+	loop {
+		if is_cancelled() {
+			return Err(crate::cancelled());
+		}
+		let mut available = 0u32;
+		// SAFETY: `file` owns the handle for the whole call, and only
+		// `available` is written.
+		let ready = unsafe {
+			PeekNamedPipe(
+				file.as_raw_handle(),
+				std::ptr::null_mut(),
+				0,
+				std::ptr::null_mut(),
+				&raw mut available,
+				std::ptr::null_mut(),
+			)
+		};
+		if ready == 0 || available > 0 {
+			return Ok(());
+		}
+		std::thread::sleep(pause);
+		pause = (pause * 2).min(POLL_SLICE);
+	}
+}
+
+/// Waits until the Windows console input `file` holds input, checking
+/// `is_cancelled` at least every [`POLL_SLICE`]; fails with
+/// [`crate::cancelled`] once it is.
+///
+/// A console read blocks in the console's line editor until a line ends
+/// (with line input off, until a key is pressed), and no cancel reaches it:
+/// `CancelSynchronousIo` ends the caller's request, but the console goes on
+/// with the line and drops it when it ends (microsoft/terminal#12143). So
+/// the read starts only once there is input: a key press that gives a
+/// character or Enter ([`is_console_input`]). A console input handle is
+/// signalled while its buffer holds any record, so the records that are no
+/// input (key releases, presses of Shift, Ctrl, Alt or another key that
+/// gives no character, and focus, menu, mouse and buffer-size events) are
+/// taken off here: else the wait would spin on them, or a read would start
+/// on them and block before anything is typed. Once there is input the read
+/// runs as before: a cancel while a line is partly typed takes effect when
+/// the line ends. Any probe failure counts as ready, so the read reports the
+/// real result.
+#[cfg(windows)]
+pub fn wait_console_input(file: &std::fs::File, is_cancelled: impl Fn() -> bool) -> io::Result<()> {
+	use std::os::windows::io::AsRawHandle as _;
+
+	use windows_sys::Win32::{
+		Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+		System::{
+			Console::{INPUT_RECORD, PeekConsoleInputW, ReadConsoleInputW},
+			Threading::WaitForSingleObject,
+		},
+	};
+
+	const RECORDS: u32 = 64;
+	let handle = file.as_raw_handle();
+	// SAFETY: `INPUT_RECORD` is plain data, for which all zeros is a value.
+	let mut records: [INPUT_RECORD; RECORDS as usize] = unsafe { std::mem::zeroed() };
+	let mut pause = Duration::from_millis(1);
+	loop {
+		if is_cancelled() {
+			return Err(crate::cancelled());
+		}
+		// SAFETY: `file` owns the handle for the whole call.
+		let waited = unsafe { WaitForSingleObject(handle, pause.as_millis() as u32) };
+		if waited == WAIT_TIMEOUT {
+			pause = (pause * 2).min(POLL_SLICE);
+			continue;
+		}
+		if waited != WAIT_OBJECT_0 {
+			return Ok(());
+		}
+		let mut peeked = 0u32;
+		// SAFETY: `records` holds `RECORDS` records; only it and `peeked`
+		// are written.
+		if unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), RECORDS, &raw mut peeked) } == 0 {
+			return Ok(());
+		}
+		if records[..peeked as usize].iter().any(is_console_input) {
+			return Ok(());
+		}
+		if peeked == 0 {
+			std::thread::sleep(pause);
+			pause = (pause * 2).min(POLL_SLICE);
+			continue;
+		}
+		// The skipped records are the oldest `peeked` in the buffer while no
+		// one else reads it.
+		let mut taken = 0u32;
+		// SAFETY: as for the peek.
+		if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), peeked, &raw mut taken) } == 0 {
+			return Ok(());
+		}
+		pause = Duration::from_millis(1);
+	}
+}
+
+/// Whether `record` is console input a read takes: a key press that gives a
+/// character, or Enter. A press of a modifier alone (Shift, Ctrl, Alt) or of
+/// a key that gives no character (an arrow, a function key) is none.
+#[cfg(windows)]
+fn is_console_input(record: &windows_sys::Win32::System::Console::INPUT_RECORD) -> bool {
+	use windows_sys::Win32::System::Console::KEY_EVENT;
+	/// Enter's virtual-key code (`VK_RETURN`).
+	const VK_RETURN: u16 = 0x0d;
+	if u32::from(record.EventType) != KEY_EVENT {
+		return false;
+	}
+	// SAFETY: `EventType` says `KeyEvent` is the union's field, and both
+	// members of `uChar` are a `u16`.
+	let (down, key, character) = unsafe {
+		let key = &record.Event.KeyEvent;
+		(key.bKeyDown != 0, key.wVirtualKeyCode, key.uChar.UnicodeChar)
+	};
+	down && (character != 0 || key == VK_RETURN)
 }
 
 /// Waits up to `timeout` for a read of `fd` not to block; `false` once
@@ -1034,5 +1174,149 @@ mod tests {
 			assert_eq!(fd_reads_can_block(file.as_fd()), blocks, "{file:?}");
 		}
 		assert!(fd_reads_can_block(pipe.as_fd()));
+	}
+}
+
+#[cfg(all(test, windows))]
+mod console_input_tests {
+	use std::{
+		os::windows::io::AsRawHandle as _,
+		sync::{
+			atomic::{AtomicBool, Ordering},
+			mpsc,
+		},
+		thread,
+		time::Instant,
+	};
+
+	use windows_sys::Win32::System::Console::{
+		AllocConsole, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, FreeConsole, GetConsoleMode,
+		GetNumberOfConsoleInputEvents, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, SetConsoleMode,
+		WriteConsoleInputW,
+	};
+
+	use super::*;
+
+	/// Queues a key press of `virtual_key` that gives `character` (0: none).
+	fn press(console: &std::fs::File, virtual_key: u16, character: u16) {
+		// SAFETY: plain data, for which all zeros is a value.
+		let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+		record.EventType = u16::try_from(KEY_EVENT).expect("KEY_EVENT fits a u16");
+		// SAFETY: as above.
+		let mut key: KEY_EVENT_RECORD = unsafe { std::mem::zeroed() };
+		key.bKeyDown = 1;
+		key.wRepeatCount = 1;
+		key.wVirtualKeyCode = virtual_key;
+		key.uChar.UnicodeChar = character;
+		record.Event.KeyEvent = key;
+		let mut written = 0;
+		// SAFETY: one record, read for the call; `console` owns the handle.
+		let ok = unsafe {
+			WriteConsoleInputW(console.as_raw_handle(), &raw const record, 1, &raw mut written)
+		};
+		assert_eq!(
+			(ok != 0, written),
+			(true, 1),
+			"queue a key press: {}",
+			io::Error::last_os_error()
+		);
+	}
+
+	/// The records queued in `console`.
+	fn queued(console: &std::fs::File) -> u32 {
+		let mut queued = 0;
+		// SAFETY: `console` owns the handle; only `queued` is written.
+		let ok = unsafe { GetNumberOfConsoleInputEvents(console.as_raw_handle(), &raw mut queued) };
+		assert_ne!(ok, 0, "count the queued records: {}", io::Error::last_os_error());
+		queued
+	}
+
+	/// A press of Shift alone gives no character, so it is no input: the
+	/// wait takes it off and an empty line stays cancellable. Controls on
+	/// the same console: the wait for an idle console ends at the cancel,
+	/// and a typed `x` starts the read, which then (the stated limit) holds
+	/// a cancel until Enter ends the line.
+	#[test]
+	fn a_press_of_shift_alone_leaves_an_empty_line_cancellable() {
+		// Each test runs in its own process; its own console keeps the
+		// queued records from any other reader.
+		// SAFETY: plain calls without arguments.
+		unsafe { FreeConsole() };
+		// SAFETY: as above.
+		assert_ne!(
+			unsafe { AllocConsole() },
+			0,
+			"allocate a console: {}",
+			io::Error::last_os_error()
+		);
+		let console = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("open the console input");
+		let mut mode = 0;
+		// SAFETY: `console` owns the handle; only `mode` is written.
+		assert_ne!(
+			unsafe { GetConsoleMode(console.as_raw_handle(), &raw mut mode) },
+			0,
+			"console mode"
+		);
+		// SAFETY: `console` owns the handle.
+		let set = unsafe {
+			SetConsoleMode(console.as_raw_handle(), mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)
+		};
+		assert_ne!(set, 0, "line input on");
+		let cancel_after = || {
+			let started = Instant::now();
+			move || started.elapsed() >= Duration::from_millis(250)
+		};
+
+		assert!(
+			wait_console_input(&console, cancel_after()).is_err(),
+			"control: an idle console is cancellable"
+		);
+
+		let cancel = Arc::new(AtomicBool::new(false));
+		press(&console, u16::from(b'X'), u16::from(b'x'));
+		let mut reader = console.try_clone().expect("duplicate the console handle");
+		let cancelled = Arc::clone(&cancel);
+		let (send, ended) = mpsc::channel();
+		let worker = thread::spawn(move || {
+			wait_console_input(&reader, || cancelled.load(Ordering::Acquire))
+				.expect("a typed x is input");
+			let mut bytes = [0u8; 32];
+			send
+				.send(reader.read(&mut bytes).map(|n| (n, bytes)))
+				.expect("send the read");
+		});
+		let deadline = Instant::now() + Duration::from_secs(3);
+		while queued(&console) != 0 && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(10));
+		}
+		let taken = queued(&console) == 0;
+		cancel.store(true, Ordering::Release);
+		let held = matches!(
+			ended.recv_timeout(Duration::from_millis(250)),
+			Err(mpsc::RecvTimeoutError::Timeout)
+		);
+		press(&console, 0x0d, 0x0d);
+		let (length, line) = ended
+			.recv_timeout(Duration::from_secs(3))
+			.expect("Enter ends the read")
+			.expect("read the console line");
+		worker.join().expect("the reader ends");
+		assert!(
+			taken && held && line[..length].starts_with(b"x"),
+			"control: a typed x starts the read, which holds the cancel until Enter (taken {taken}, \
+			 held {held}, line {:?})",
+			&line[..length]
+		);
+
+		press(&console, 0x10, 0); // VK_SHIFT: no character.
+		assert!(queued(&console) >= 1, "the press of Shift is queued");
+		assert!(
+			wait_console_input(&console, cancel_after()).is_err(),
+			"a press of Shift alone leaves an empty line cancellable"
+		);
 	}
 }
