@@ -159,6 +159,7 @@ import {
 } from "./session-paths";
 import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
+import { type JournalOutcome, JournalWrite } from "./journal-publication";
 import {
 	customSessionStorage,
 	FileSessionStorage,
@@ -166,6 +167,7 @@ import {
 	MemorySessionStorage,
 	SessionFileMissingError,
 	type SessionLine,
+	SessionLockError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -186,8 +188,32 @@ import {
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
-/** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
+/** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntry`. */
 const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
+/** The outcome of an entry's write that no store marked: what a caller reads when no write carried the entry. */
+const ENTRY_WRITE_UNRESOLVED: JournalOutcome = Object.freeze({ kind: "unresolved" });
+/**
+ * One capture of an entry's first journal write (see {@link SessionManager}'s `#entryWriteCaptures`): the first
+ * outcome a store marked on a write that carried the entry, the write that holds the capture, and the refusal for a
+ * fault in who writes ({@link isWriterFault}) that the holder met. While a write holds the capture no other write
+ * decides it: the storage call in progress that carries the entry, and, after a fault in who writes, the write that
+ * met it, until its conflict recovery's retry takes the fault over. So a write the entry's own write did not start
+ * (an observer's, a kept row's resend) never decides it.
+ */
+interface EntryWriteCapture {
+	outcome?: JournalOutcome;
+	holder?: JournalWrite;
+	fault?: JournalOutcome;
+}
+
+/**
+ * A write conflict and a held publish lock are faults in who writes, not the store refusing the write: a conflict
+ * recovery can still publish it (see {@link SessionManager}'s `#entryWriteReceipt`).
+ */
+function isWriterFault(error: unknown): boolean {
+	return error instanceof SessionWriteConflictError || error instanceof SessionLockError;
+}
+
 /**
  * Read-back-and-retry passes one full rewrite makes after meeting another
  * writer's entries. Each pass re-reads the file, so only a writer that appends
@@ -1428,6 +1454,11 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/**
+	 * Captures of an entry's first journal write, by entry id, open while `#recordEntry` writes that entry (see
+	 * {@link #entryWriteReceipt}).
+	 */
+	readonly #entryWriteCaptures = new Map<string, EntryWriteCapture>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -1683,6 +1714,57 @@ export class SessionManager {
 		return this.#diskFailure;
 	}
 
+	/**
+	 * The receipt for one storage call whose payload carries the entries `carries` names, or undefined when no
+	 * capture of theirs is open: undecided and held by no write, or held by `retryOf`, the write a conflict recovery
+	 * retries. The call holds each such capture from now on, so no write made inside it (an observer's, from the
+	 * failure the writer reports) decides it. The store's first mark decides it; where the store marks nothing, the
+	 * caller's settlement at the call's end leaves it unresolved. A fault in who writes ({@link isWriterFault}) fills
+	 * nothing: the call keeps holding the capture with the fault, which the retry of that call takes over or a
+	 * recovery of it that throws forgets ({@link #recoverFromWriteConflictSyncFor}), and which decides when neither
+	 * happens (see {@link #closeEntryWriteCapture}). The caller settles the receipt when the call ends, before it
+	 * handles what the call threw: the writes that handling starts are not this one.
+	 */
+	#entryWriteReceipt(carries: (entryId: string) => boolean, retryOf?: JournalWrite): JournalWrite | undefined {
+		if (this.#entryWriteCaptures.size === 0) return undefined;
+		const held: EntryWriteCapture[] = [];
+		for (const [entryId, capture] of this.#entryWriteCaptures) {
+			if (capture.outcome || (capture.holder && capture.holder !== retryOf) || !carries(entryId)) continue;
+			held.push(capture);
+		}
+		if (held.length === 0) return undefined;
+		const write: JournalWrite = new JournalWrite(outcome => {
+			for (const capture of held) {
+				if (capture.holder !== write) continue;
+				if (outcome.kind === "refused" && isWriterFault(outcome.error)) {
+					capture.fault ??= outcome;
+					continue;
+				}
+				capture.outcome = outcome;
+				capture.holder = undefined;
+			}
+		});
+		for (const capture of held) {
+			// The retry takes over the fault the write it retries met: the retry decides, not that fault.
+			if (capture.holder) capture.fault = undefined;
+			capture.holder = write;
+		}
+		return write;
+	}
+
+	/**
+	 * Close the capture of `entryId`'s first journal write: the outcome a store marked on the write that held it,
+	 * else the refusal for the fault in who writes that write met and no recovery took over, else unresolved. Every
+	 * such fault reaches `#noteDiskFailure`, which on this line latches every failure it is given (it has no lost
+	 * lease and no queued conflict a recovery takes over to leave out), so the session latches it, as D2's
+	 * `!#isNoFailure` asks; the rewrite the drop starts then throws on the latch, as the rewrite the drop awaited did.
+	 */
+	#closeEntryWriteCapture(entryId: string): JournalOutcome {
+		const capture = this.#entryWriteCaptures.get(entryId);
+		this.#entryWriteCaptures.delete(entryId);
+		return capture?.outcome ?? capture?.fault ?? ENTRY_WRITE_UNRESOLVED;
+	}
+
 	#notifyPersistenceNotice(notice: SessionPersistenceNotice): void {
 		logger.warn("Session moved to a new file", { ...notice });
 		this.#persistenceNotices.push(notice);
@@ -1825,6 +1907,27 @@ export class SessionManager {
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
 		return contested;
+	}
+
+	/**
+	 * {@link #recoverFromWriteConflictSync} for the storage call `write`, which met `error` and has ended. A recovery
+	 * that throws took the fault over and failed before a write of its own decided anything (it can fail to read an
+	 * image of the other writer's entries, or to move): the captures `write` holds forget that fault, so what the
+	 * write did stays unknown, and the recovery's own failure is the session's to latch.
+	 */
+	#recoverFromWriteConflictSyncFor(
+		write: JournalWrite | undefined,
+		error: unknown,
+		recoveries: number,
+	): string | undefined {
+		try {
+			return this.#recoverFromWriteConflictSync(error, recoveries);
+		} catch (recoveryError) {
+			for (const capture of this.#entryWriteCaptures.values()) {
+				if (write && capture.holder === write) capture.fault = undefined;
+			}
+			throw recoveryError;
+		}
 	}
 
 	/** Asynchronous {@link #recoverFromWriteConflictSync}. */
@@ -2287,15 +2390,22 @@ export class SessionManager {
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
+			// The write a conflict recovery retries: its retry takes over the captures that write holds.
+			let retryOf: JournalWrite | undefined;
 			for (let recoveries = 0; ; recoveries++) {
+				// The body carries every entry: the write holds every capture open now (see #entryWriteReceipt).
+				const receipt = this.#entryWriteReceipt(() => true, retryOf);
 				try {
-					const options = { expectedSize: this.#expectedDiskSize };
+					const options = { expectedSize: this.#expectedDiskSize, receipt };
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
+					receipt?.settle();
 					break;
 				} catch (err) {
-					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
+					receipt?.settle(err);
+					const retryPath = this.#recoverFromWriteConflictSyncFor(receipt, err, recoveries);
 					if (!retryPath) throw err;
+					retryOf = receipt;
 					targetPath = retryPath;
 					body = this.#serializeBody();
 				}
@@ -2582,9 +2692,15 @@ export class SessionManager {
 			!isDraftOnlyMetadataEntry(entry) &&
 			this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
 		) {
+			// Whether the lock was had and the append inside it ran: a lock that was not had wrote nothing.
+			let locked = false;
 			try {
-				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(entry));
+				this.#storage.withSessionFileLockSync(this.#sessionFile, () => {
+					locked = true;
+					this.#appendToCurrentSessionFile(entry);
+				});
 			} catch (err) {
+				if (!locked) this.#entryWriteReceipt(entryId => entryId === entry.id)?.refused(err);
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				this.#noteDiskFailure(err);
@@ -2642,15 +2758,25 @@ export class SessionManager {
 	 * non-throwing here — the core turn loop invokes
 	 * appendMessage/appendCustomEntry without try/catch. A later entry retries
 	 * all in-memory state through a full rewrite. File writers apply each line
-	 * to the OS page cache before return.
+	 * to the OS page cache before return. The append carries a receipt for the
+	 * open captures of `entries` ({@link #entryWriteReceipt}).
 	 */
 	#appendEntriesToWriter(entries: readonly SessionEntry[]): void {
+		const receipt = this.#entryWriteReceipt(entryId => entries.some(entry => entry.id === entryId));
 		try {
-			const writer = this.#appendWriter();
+			let writer: SessionStorageWriter;
+			try {
+				writer = this.#appendWriter();
+			} catch (err) {
+				// No writer, no append: nothing of `entries` was written.
+				receipt?.refused(err);
+				throw err;
+			}
 			let text = "";
 			for (const entry of entries) text += this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
-				writer.appendSync(text);
+				writer.appendSync(text, { receipt });
+				receipt?.settle();
 				this.#recordDurableAppend(text);
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
@@ -2658,8 +2784,9 @@ export class SessionManager {
 				// the text: a lost publish must not leave the record describing bytes
 				// the store never accepted, or the next recovery rewrite hands the
 				// backend CAS an impossible `expectedSize`.
-				if (writer.appendSync) writer.appendSync(text);
-				const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
+				if (writer.appendSync) writer.appendSync(text, { receipt });
+				const confirmed = writer.appendSync ? writer.flush() : writer.append(text, { receipt });
+				receipt?.settle();
 				void confirmed
 					.then(() => this.#recordDurableAppend(text))
 					.catch(err => {
@@ -2669,6 +2796,8 @@ export class SessionManager {
 					});
 			}
 		} catch (err) {
+			// The append is over: what the store marked on it stands, whatever handling the failure writes next.
+			receipt?.settle(err);
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			if (err instanceof SessionFileMissingError) {
@@ -2882,11 +3011,16 @@ export class SessionManager {
 		}
 	}
 
-	#recordEntry(entry: SessionEntry): void {
+	/**
+	 * Record `entry`, write it, then tell the append observer. With `capture`, returns the outcome of the first
+	 * journal write that carried the entry ({@link #entryWriteReceipt}), closed before the observer runs: an
+	 * observer's write is its own, and a later write that sends this entry again does not change the first.
+	 */
+	#recordEntry(entry: SessionEntry, capture = false): JournalOutcome | undefined {
 		this.#moveWriter.assertWritable();
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
-			return;
+			return capture ? ENTRY_WRITE_UNRESOLVED : undefined;
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantMessage(entry.message)) {
 			logger.warn("Assistant message recorded with missing usage or model", { id: entry.id });
@@ -2900,9 +3034,17 @@ export class SessionManager {
 			// An off-branch entry replays to the leaf it captured, not to itself.
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
-		this.#appendToSessionFile(entry);
+		const captured = capture && !this.#entryWriteCaptures.has(entry.id);
+		if (captured) this.#entryWriteCaptures.set(entry.id, {});
+		let outcome: JournalOutcome | undefined;
+		try {
+			this.#appendToSessionFile(entry);
+		} finally {
+			if (captured) outcome = this.#closeEntryWriteCapture(entry.id);
+		}
 		if (batch) batch.deferredNotifications.push(entry);
 		else this.#notifyEntryAppended(entry);
+		return outcome;
 	}
 
 	#rollbackAtomicEntryBatch(batch: AtomicEntryBatch): void {
@@ -5437,23 +5579,32 @@ export class SessionManager {
 	}
 
 	/**
-	 * Durably move the active branch past a discarded entry.
+	 * Move the active branch past a discarded entry, in memory and in the session's write order.
 	 *
 	 * The loader reconstructs the active branch from the last physical journal
 	 * entry, so changing the in-memory leaf alone is lost on reload. Known
 	 * metadata children are chained onto the discarded entry's parent before the
 	 * entry is removed. If any child may carry content, the subtree is preserved
-	 * off-branch instead. Both paths append a metadata-only branch marker and
-	 * rewrite the journal, making the selected path durable.
+	 * off-branch instead. Both paths append a metadata-only branch marker, which
+	 * takes its place in the session's write order at once, ahead of every entry
+	 * appended after this returns. {@link discardEntryDurably} also rewrites the
+	 * journal and waits until the store holds it.
 	 *
 	 * A removed assistant turn was still billed, so its usage is re-journaled as
 	 * an off-branch `model_usage` entry; session totals and `omp stats` keep
 	 * counting it. A subtree preserved off-branch keeps its own usage.
+	 *
+	 * Returns what storage established about the marker's first journal write ({@link JournalOutcome}): the
+	 * store's own mark on the first write that carried the marker, read before the append observer hears it. A
+	 * write conflict or a held lock fills nothing: the retry of that write's conflict recovery decides, and one no
+	 * recovery takes over reads refused with it, a failure this session latches. A write the marker's own write did
+	 * not start (an observer's, a later write that sends the marker again) and a failure latched before this call
+	 * change nothing. Undefined when the manager holds no entry `entryId`.
 	 */
-	async discardEntryDurably(entryId: string): Promise<void> {
+	discardEntry(entryId: string): JournalOutcome | undefined {
 		using _writer = this.#moveWriter.enter();
 		const entry = this.#index.get(entryId);
-		if (!entry) return;
+		if (!entry) return undefined;
 		const children = this.#index.childrenOf(entryId);
 		const canReparentChildren = children.every(
 			child =>
@@ -5489,15 +5640,60 @@ export class SessionManager {
 				});
 			}
 		}
-		this.branchWithSummary(leafId, "", {
-			kind: DISCARDED_ENTRY_BRANCH_MARKER,
-			discardedEntryId: entryId,
-		});
+		return this.#branchWithSummary(
+			leafId,
+			"",
+			{ kind: DISCARDED_ENTRY_BRANCH_MARKER, discardedEntryId: entryId },
+			undefined,
+			true,
+		).write;
+	}
+
+	/** {@link discardEntry}, then a rewrite of the journal: the discard is in the store when this settles. */
+	async discardEntryDurably(entryId: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.discardEntry(entryId) === undefined) return;
 		await this.rewriteEntries();
+	}
+
+	/**
+	 * {@link discardEntry} without waiting for the store. The marker holds its place in the session's write
+	 * order; the rewrite {@link discardEntryDurably} awaits starts on the disk queue behind it, fenced against the
+	 * entries appended after this returns, and a failure of it is logged here and latched as every disk failure is.
+	 * When the marker's own first write was refused (by the store, or by a fault in who writes that no recovery took
+	 * over), this awaits that rewrite as {@link discardEntryDurably} does, so a refusal ends the caller where it always
+	 * did: one the store heals goes on, one it does not throws.
+	 */
+	async discardEntryInWriteOrder(entryId: string): Promise<void> {
+		const marker = this.discardEntry(entryId);
+		if (marker === undefined) return;
+		const sessionId = this.#sessionId;
+		const rewrite = this.rewriteEntries();
+		if (marker.kind === "refused") {
+			await rewrite;
+			return;
+		}
+		rewrite.catch(error => {
+			logger.warn("The store did not take the drop of a failed turn", {
+				sessionId,
+				error: toError(error).message,
+			});
+		});
 	}
 
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
+		return this.#branchWithSummary(branchFromId, summary, details, fromExtension).id;
+	}
+
+	/** {@link branchWithSummary}; with `capture`, also the outcome of the summary's first write ({@link #recordEntry}). */
+	#branchWithSummary(
+		branchFromId: string | null,
+		summary: string,
+		details: unknown,
+		fromExtension: boolean | undefined,
+		capture = false,
+	): { id: string; write: JournalOutcome | undefined } {
 		if (branchFromId === null) this.resetLeaf();
 		else this.branch(branchFromId);
 		const entry: BranchSummaryEntry = {
@@ -5511,8 +5707,7 @@ export class SessionManager {
 			details,
 			fromExtension,
 		};
-		this.#recordEntry(entry);
-		return entry.id;
+		return { id: entry.id, write: this.#recordEntry(entry, capture) };
 	}
 
 	/**

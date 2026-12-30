@@ -1522,10 +1522,11 @@ export class TurnRecovery {
 			await this.#dropAssistantTurnDurably(assistantMessage);
 			return "terminal";
 		}
-		// The reparented leaf must be durably persisted before the retry continues:
-		// the loader rebuilds the active branch from the last physical entry, so an
+		// The reparented leaf must reach the journal before the retry's entries: the
+		// loader rebuilds the active branch from the last physical entry, so an
 		// in-memory-only reparent lets the empty stop resurface on reload or after
-		// a mid-retry process kill.
+		// a mid-retry process kill. The drop's marker is written ahead of them; the
+		// retry does not wait for the store's rewrite (see #dropAssistantTurnDurably).
 		await this.#dropAssistantTurnDurably(assistantMessage);
 		this.#host.agent.appendMessage({
 			role: "developer",
@@ -2037,13 +2038,17 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Drop the failed turn from active context and the persisted branch, then
-	 * durably persist the reparented leaf so the empty stop cannot resurface on
-	 * reload or after a mid-retry process kill.
+	 * Drop the failed turn from active context and the persisted branch, and
+	 * write the marker that moves the leaf past it ahead of every later entry, so
+	 * the empty stop cannot resurface on reload or after a mid-retry process
+	 * kill. The turn goes on without waiting for the store's rewrite of the
+	 * journal, which a held store held with it; only a store that refused the
+	 * marker's own first write gets the wait the drop always had
+	 * ({@link SessionManager.discardEntryInWriteOrder}).
 	 */
 	async #dropAssistantTurnDurably(assistantMessage: AssistantMessage): Promise<void> {
 		const droppedEntryId = await this.#dropPersistedAssistantTurn(assistantMessage);
-		if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
+		if (droppedEntryId) await this.#host.sessionManager.discardEntryInWriteOrder(droppedEntryId);
 	}
 
 	/**

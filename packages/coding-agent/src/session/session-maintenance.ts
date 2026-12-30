@@ -4837,9 +4837,11 @@ export class SessionMaintenance {
 					const droppedEntryId = await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// Reparenting the live branch is insufficient when this terminal path
 					// appends no successor: on restart, the loader selects the last physical
-					// journal entry and revives the discarded length turn. Persist the branch
-					// marker/rewrite before blocking further continuation.
-					if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
+					// journal entry and revives the discarded length turn. Write the branch
+					// marker before blocking further continuation; the cap does not wait for
+					// the store's rewrite of the journal, except after a store that refused
+					// the marker's own write (SessionManager.discardEntryInWriteOrder).
+					if (droppedEntryId) await this.#host.sessionManager.discardEntryInWriteOrder(droppedEntryId);
 					const finalError = `Length-stop recovery gave up after ${attempts} consecutive \`length\` responses from ${assistantMessage.provider}/${assistantMessage.model} with no text or tool call. Try switching models or raising the model's max output tokens.`;
 					logger.warn("response.incomplete recovery cap reached; halting retries", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
