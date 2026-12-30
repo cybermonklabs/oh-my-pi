@@ -6,7 +6,7 @@
  * The parent's latest activation before this restore limits recovery to
  * subagents active since that boundary, including revivals registered before
  * a second crash; older interrupted work is not restarted.
- * Every persisted subagent transcript under the session ({@link collectSubSessions})
+ * Every persisted subagent transcript under the session ({@link readRestoreSubSessions})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
  * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
  * more monitored turn as a background job of its parent: the lifecycle reviver
@@ -36,10 +36,10 @@ import {
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
-import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
+import { readRestoreSubSessions } from "./restore-transcripts";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { readDiscardedLaunch } from "./speculative-launch";
@@ -144,10 +144,9 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const registry = AgentRegistry.global();
 	const storage = customSessionStorage(session.sessionManager.getStorage?.());
 	await ensurePersistedRoster(registry, sessionFile, storage);
-	const subSessions = await collectSubSessions(sessionFile, {
-		storage,
-		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
-	});
+	const subSessions = await readRestoreSubSessions(sessionFile, storage, key =>
+		logger.warn("Subagent transcript unreadable; not restored", { key }),
+	);
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
 	const revivals: Revival[] = [];

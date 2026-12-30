@@ -343,6 +343,24 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 }
 
 /**
+ * What `suffix`, the last entries of a transcript, proves about {@link hasRestorableTurn} for
+ * all of the transcript's entries, whatever comes before them. `true`: it is false there,
+ * because a reset boundary or a normal exit follows every `message` in `suffix`, and the
+ * branch's tail ({@link findTailIndex}) is always a `message` entry, so it is either absent
+ * or before that record. `false`: a `message` follows every such record, so only all of
+ * the entries can tell. Undefined: `suffix` holds none of them.
+ * It reads entry types and exit kinds only, which no prune or patch record changes.
+ */
+export function suffixSettlesTurn(suffix: readonly SessionEntry[]): boolean | undefined {
+	for (let index = suffix.length - 1; index >= 0; index--) {
+		const entry = suffix[index]!;
+		if (entry.type === "message") return false;
+		if (entry.type === "reset_boundary" || readSessionExit(entry)?.kind === "normal") return true;
+	}
+	return undefined;
+}
+
+/**
  * createInterruptedTurnAbortMessage returns a terminal assistant record when
  * the latest persisted process exit follows a non-terminal conversation tail
  * ({@link findUnfinishedTurn}; with `assumeExit`, also when no exit was recorded).
