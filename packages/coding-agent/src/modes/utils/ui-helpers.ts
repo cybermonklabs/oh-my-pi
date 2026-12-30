@@ -669,24 +669,24 @@ export class UiHelpers {
 				}),
 			);
 		}
-		const from = options.transcriptFromEntryId;
+		const transcriptFrom = options.transcriptFromEntryId;
 		const branch = sessionManager.getBranchView?.() ?? sessionManager.getBranch?.() ?? entries;
 		const positions = sessionManager.getBranchFacts?.().positions;
 		const drawnFrom =
-			from === undefined
+			transcriptFrom === undefined
 				? 0
 				: positions
-					? (positions.get(from) ?? 0)
+					? (positions.get(transcriptFrom) ?? 0)
 					: Math.max(
 							0,
-							branch.findLastIndex(entry => entry.id === from),
+							branch.findLastIndex(entry => entry.id === transcriptFrom),
 						);
 		const firstShown =
-			from === undefined
+			transcriptFrom === undefined
 				? 0
 				: Math.max(
 						0,
-						entries.findLastIndex(entry => entry.id === from),
+						entries.findLastIndex(entry => entry.id === transcriptFrom),
 					);
 		const toolFacts = sessionManager.entryIndex?.(toolFactsIndex) ?? ToolFactsIndex.of(entries);
 		const starts = toolStartTimesOnBranch(
