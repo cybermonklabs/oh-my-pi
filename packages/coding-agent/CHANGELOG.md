@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A tangent's Stop it now stops it when you click it as its turn starts, before the agents tray shows that turn.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
