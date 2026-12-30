@@ -1029,10 +1029,10 @@ impl GitRepo {
 						return Ok(WorktreeAddResult { cloned_with: Some(kind), clone_error, notes });
 					},
 					Err(CloneAttemptError::Unavailable(reason)) => {
-						cleanup_worktree_add(path, &self.info().common_dir);
 						if matches!(options.clone, WorktreeClone::Prefer(_)) {
 							clone_error = Some(reason);
 						}
+						pending.reset_tree()?;
 					},
 					Err(CloneAttemptError::Other(err)) => {
 						clone_error = Some(err.to_string());
@@ -1184,14 +1184,8 @@ impl GitRepo {
 		id: gix::hash::ObjectId,
 		kind: omp_iso::BackendKind,
 		keep_changes: bool,
-<<<<<<< HEAD
 	) -> std::result::Result<(), CloneAttemptError> {
-||||||| 571236a1085b
-	) -> Result<()> {
-=======
-	) -> Result<()> {
 		let path = pending.path.as_path();
->>>>>>> 899836acd5f0
 		let repo = self.gix()?;
 		for key in ["core.sparseCheckout", "core.splitIndex"] {
 			if repo.config_snapshot().string(key).is_some_and(|value| {
@@ -1205,32 +1199,6 @@ impl GitRepo {
 			return Err(Error::backend("git worktree add", "source index is missing").into());
 		}
 
-<<<<<<< HEAD
-		// The destination and the other worktrees may sit inside the source
-		// (`.worktrees/x`): cloning them would copy the clone into itself and
-		// drag other checkouts along.
-		let holes = self.clone_holes(path)?;
-		clone_tree_with_holes(omp_iso::backend(kind), self.root(), path, &holes, true).map_err(
-			|err| {
-				if err.is_unavailable() {
-					CloneAttemptError::Unavailable(format!("git worktree add: {err}"))
-				} else {
-					CloneAttemptError::Other(Error::backend("git worktree add", err))
-				}
-			},
-		)?;
-		let admin = register_worktree(path, &self.info().common_dir, head)?;
-		fs::copy(&source_index, admin.join("index"))?;
-||||||| 571236a1085b
-		// The destination and the other worktrees may sit inside the source
-		// (`.worktrees/x`): cloning them would copy the clone into itself and
-		// drag other checkouts along.
-		let holes = self.clone_holes(path)?;
-		clone_tree_with_holes(omp_iso::backend(kind), self.root(), path, &holes, true)
-			.map_err(|err| Error::backend("git worktree add", err))?;
-		let admin = register_worktree(path, &self.info().common_dir, head)?;
-		fs::copy(&source_index, admin.join("index"))?;
-=======
 		// One status of the source decides what the clone leaves out and how
 		// the copy is reconciled. A path the source neither tracks nor ignores
 		// is the user's uncommitted work, which only a kept-changes add
@@ -1251,12 +1219,17 @@ impl GitRepo {
 		}
 		let left_out: BTreeSet<PathBuf> = omp_iso::backend(kind)
 			.clone_tree(self.root(), path, &exclusions)
-			.map_err(|err| Error::backend("git worktree add", err))?
+			.map_err(|err| {
+				if err.is_unavailable() {
+					CloneAttemptError::Unavailable(format!("git worktree add: {err}"))
+				} else {
+					CloneAttemptError::Other(Error::backend("git worktree add", err))
+				}
+			})?
 			.into_iter()
 			.collect();
 		pending.link()?;
 		fs::copy(&source_index, pending.admin.join("index"))?;
->>>>>>> 899836acd5f0
 
 		let linked = Self::require(path)?;
 		let linked_repo = linked.gix()?;
@@ -1450,28 +1423,14 @@ impl GitRepo {
 		target
 			.write(INDEX_WRITE)
 			.map_err(|err| Error::backend("git worktree add", err))?;
-<<<<<<< HEAD
-		// The source can ignore paths that the target does not, and vice
-		// versa. Only now are the target's ignore files and index in place.
-		// Clean this fresh clone through the existing repository-safe walk;
-		// keep target-ignored caches and never enter nested repositories.
-		linked
-			.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
-			.map_err(Into::into)
-||||||| 571236a1085b
-		// The source can ignore paths that the target does not, and vice
-		// versa. Only now are the target's ignore files and index in place.
-		// Clean this fresh clone through the existing repository-safe walk;
-		// keep target-ignored caches and never enter nested repositories.
-		linked.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
-=======
 		// The clone carried only what the source tracks or ignores, and the
 		// target can leave unignored a path the source ignores. Only now are
 		// the target's ignore files and index in place. Clean this fresh clone
 		// through the existing repository-safe walk; keep target-ignored
 		// caches, including those with read-only entries.
-		linked.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
->>>>>>> 899836acd5f0
+		linked
+			.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
+			.map_err(Into::into)
 	}
 
 	/// Resolve the executable hook `name` as git's `find_hook` does: under

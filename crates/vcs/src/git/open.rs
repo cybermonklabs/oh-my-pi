@@ -115,8 +115,7 @@ pub(crate) fn load_index_or_head(
 ) -> Result<gix::index::File> {
 	match repo.open_index() {
 		Ok(index) => Ok(index),
-<<<<<<< HEAD
-		Err(err) if is_missing_index_file(&err) => {
+		Err(err) if is_missing_index_file(repo, &err) => {
 			// gitoxide cannot read a reftable `HEAD`: its stub names
 			// `refs/heads/.invalid`.
 			let reftable = repo
@@ -139,22 +138,10 @@ pub(crate) fn load_index_or_head(
 					.into_owned_or_cloned()),
 			}
 		},
-||||||| 571236a1085b
-		Err(err) if is_missing_index_file(&err) => Ok(repo
-			.index_or_load_from_head_or_empty()
-			.map_err(|err| Error::backend(op, err))?
-			.into_owned()),
-=======
-		Err(err) if is_missing_index_file(repo, &err) => Ok(repo
-			.index_or_load_from_head_or_empty()
-			.map_err(|err| Error::backend(op, err))?
-			.into_owned()),
->>>>>>> 899836acd5f0
 		Err(err) => Err(Error::backend(op, err)),
 	}
 }
 
-<<<<<<< HEAD
 /// `HEAD^{tree}` of a reftable repository through the CLI; `None` while `HEAD`
 /// is unborn.
 fn reftable_head_tree(repo: &gix::Repository) -> Result<Option<gix::hash::ObjectId>> {
@@ -171,14 +158,9 @@ fn reftable_head_tree(repo: &gix::Repository) -> Result<Option<gix::hash::Object
 		.map_err(|err| Error::backend("git rev-parse HEAD^{tree}", err))
 }
 
-fn is_missing_index_file(err: &gix::Error) -> bool {
-||||||| 571236a1085b
-fn is_missing_index_file(err: &gix::Error) -> bool {
-=======
 /// The worktree index itself is absent, rather than a required split-index
 /// file.
 fn is_missing_index_file(repo: &gix::Repository, err: &gix::Error) -> bool {
->>>>>>> 899836acd5f0
 	err.downcast_any_ref::<gix::index::file::init::OpenError>()
 		.is_some_and(|err| {
 			err.source.kind() == std::io::ErrorKind::NotFound && err.path == repo.index_path()
@@ -314,7 +296,6 @@ pub(crate) fn load_index_at(
 	}
 }
 
-<<<<<<< HEAD
 /// How long an index write waits for another git process (a prompt's or an
 /// editor's `git status`) to release `index.lock` before it fails.
 const INDEX_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -350,8 +331,8 @@ pub(crate) fn write_index_to_lock(
 		.map_err(|err| Error::backend(op, err))?;
 	out.into_inner()
 		.map_err(|err| Error::backend(op, err.into_error()))
-||||||| 571236a1085b
-=======
+}
+
 /// How `GIT_CONFIG_GLOBAL` selects the user's configuration.
 #[derive(Debug, PartialEq, Eq)]
 enum GlobalConfigOverride {
@@ -963,5 +944,4 @@ mod tests {
 			run_in_child(TEST, &env);
 		}
 	}
->>>>>>> 899836acd5f0
 }

@@ -10,23 +10,12 @@
 //!
 //! The runner ports the hardened subprocess contract of the TS wrapper:
 //! non-interactive env (`GIT_TERMINAL_PROMPT=0`, askpass rejection, `LC_ALL`
-<<<<<<< HEAD
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination via tokio. Reads also run no fsmonitor hook, signature checker
-//! or remote transport the repository's config names.
-||||||| 571236a1085b
-//! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
-//! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
-//! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination via tokio.
-=======
-//! handling), `--no-optional-locks` for reads, ambient `GIT_DIR`-family vars
-//! stripped, bounded output capture, bounded post-exit pipe draining, and
-//! deadline + SIGTERM→SIGKILL termination on both the async and sync runners
-//! (git releases its lock files from its SIGTERM handler only).
->>>>>>> 899836acd5f0
+//! termination on both the async and sync runners (git releases its lock files
+//! from its SIGTERM handler only). Reads also run no fsmonitor hook, signature
+//! checker or remote transport the repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -468,14 +457,8 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-<<<<<<< HEAD
 	let argv = hardened_args(args, Access::Write);
-	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input))
-||||||| 571236a1085b
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input))
-=======
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
->>>>>>> 899836acd5f0
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -488,23 +471,22 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-<<<<<<< HEAD
-	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None)
-||||||| 571236a1085b
-	run_sync_impl(cwd, args, timeout, limit, None)
-=======
-	run_sync_impl(cwd, args, timeout, limit, None, false)
->>>>>>> 899836acd5f0
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false)
 }
 
-<<<<<<< HEAD
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
 /// [`StatusGuard`](super::passive::StatusGuard).
 pub(crate) fn run_status(
-||||||| 571236a1085b
-/// Shared synchronous runner: read-only when `write` is `None`.
-fn run_sync_impl(
-=======
+	cwd: &Path,
+	args: &[String],
+	overrides: &[String],
+	timeout: Duration,
+	limit: usize,
+) -> Result<CliOutput> {
+	let argv = hardened_args(args, Access::Status(overrides));
+	run_sync_impl(cwd, &argv, timeout, limit, None, false)
+}
+
 /// Write-capable runner with an explicit retention cap.
 ///
 /// This keeps the repository's fsmonitor and untracked-cache configuration,
@@ -521,26 +503,12 @@ pub(crate) fn run_sync_writable_capped(
 	run_sync_impl(cwd, args, timeout, limit, None, true)
 }
 
-/// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`]
-/// and [`run_sync_writable_capped`]: read-only when `write` is `None` and
-/// `allow_index_write` is false. `allow_index_write` passes the caller's argv
-/// unhardened and removes the `GIT_OPTIONAL_LOCKS=0` read policy, letting a
-/// command that modifies the index report a lock conflict through its exit
-/// status.
-fn run_sync_impl(
->>>>>>> 899836acd5f0
-	cwd: &Path,
-	args: &[String],
-	overrides: &[String],
-	timeout: Duration,
-	limit: usize,
-) -> Result<CliOutput> {
-	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, timeout, limit, None)
-}
-
-/// Shared synchronous runner for a hardened `argv`: read-only when `write` is
-/// `None`.
+/// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`],
+/// [`run_status`] and [`run_sync_writable_capped`], for a hardened `argv`:
+/// read-only when `write` is `None` and `allow_index_write` is false.
+/// `allow_index_write` takes the caller's argv unhardened and removes the
+/// `GIT_OPTIONAL_LOCKS=0` read policy, letting a command that modifies the
+/// index report a lock conflict through its exit status.
 fn run_sync_impl(
 	cwd: &Path,
 	argv: &[String],
@@ -549,13 +517,6 @@ fn run_sync_impl(
 	write: Option<&SyncWrite<'_>>,
 	allow_index_write: bool,
 ) -> Result<CliOutput> {
-<<<<<<< HEAD
-||||||| 571236a1085b
-	let argv = hardened_args(args, write.is_none());
-=======
-	let hardened = (!allow_index_write).then(|| hardened_args(args, write.is_none()));
-	let argv = hardened.as_deref().unwrap_or(args);
->>>>>>> 899836acd5f0
 	let mut cmd = std::process::Command::new("git");
 	cmd.args(argv)
 		.current_dir(cwd)

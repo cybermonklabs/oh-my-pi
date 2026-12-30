@@ -299,17 +299,15 @@ impl GitRepo {
 	/// with `Trust::Full` regardless — fall back to the in-process walk (never
 	/// for reftable repos, which are unreadable in-process).
 	///
-<<<<<<< HEAD
-	/// Neither path runs a program the repository's config names; see
-	/// [`passive`](super::passive).
-||||||| 571236a1085b
-=======
 	/// git runs lock-free (`--no-optional-locks`), so a status line can poll
 	/// this without making the user's own `git add`, `commit` or jj writes
 	/// fail on `index.lock`. A whole-worktree call that finds the index stat
 	/// cache stale runs one separate, lock-taking refresh after its lock-free
 	/// status read.
->>>>>>> 899836acd5f0
+	///
+	/// Neither path runs a program the repository's config names; see
+	/// [`passive`](super::passive). The refresh runs under the status's
+	/// overrides.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
 		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
 	}
@@ -332,7 +330,12 @@ impl GitRepo {
 		if options.nul_terminated {
 			args.push("-z".to_owned());
 		}
-<<<<<<< HEAD
+		let repair = if options.pathspecs.is_empty() {
+			self.stat_cache_repair_due()
+		} else {
+			None
+		};
+		let mut refreshed = false;
 		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
 		let output = self.status_guard(deadline).and_then(|guard| {
 			if guard.ignore_submodules {
@@ -343,38 +346,27 @@ impl GitRepo {
 				args.extend(options.pathspecs.iter().cloned());
 			}
 			let timeout = deadline.saturating_duration_since(Instant::now());
-			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
+			let stdout = super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
 				.into_checked(&args)?
-				.stdout)
+				.stdout;
+			if repair.is_some() {
+				refreshed = refresh_index_stat_cache(
+					self.root(),
+					&guard.overrides,
+					super::cli::COMMAND_TIMEOUT,
+				)
+				.is_ok();
+			}
+			Ok(stdout)
 		});
-		match output {
-||||||| 571236a1085b
-		if !options.pathspecs.is_empty() {
-			args.push("--".to_owned());
-			args.extend(options.pathspecs.iter().cloned());
-		}
-		match cli_text_owned_capped(self.root(), &args, super::cli::COMMAND_TIMEOUT, limit) {
-=======
-		if !options.pathspecs.is_empty() {
-			args.push("--".to_owned());
-			args.extend(options.pathspecs.iter().cloned());
-		}
-		let repair = if options.pathspecs.is_empty() {
-			self.stat_cache_repair_due()
-		} else {
-			None
-		};
-		let timeout = super::cli::COMMAND_TIMEOUT;
-		let result = cli_text_owned_capped(self.root(), &args, timeout, limit);
 		if let Some(repair) = repair {
-			if result.is_ok() && refresh_index_stat_cache(self.root(), timeout).is_ok() {
+			if refreshed {
 				self.settle_stat_cache_repair(repair);
 			} else {
 				Self::abandon_stat_cache_repair(&repair);
 			}
 		}
-		match result {
->>>>>>> 899836acd5f0
+		match output {
 			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {
 				self.status_porcelain_gix(options)
 			},
@@ -489,16 +481,8 @@ impl GitRepo {
 			UntrackedMode::Normal => gix::status::UntrackedFiles::Collapsed,
 			UntrackedMode::All => gix::status::UntrackedFiles::Files,
 		};
-<<<<<<< HEAD
 		let platform = passive_status(&repo, "git status")?.untracked_files(untracked);
-		let iter = platform
-||||||| 571236a1085b
-		let platform = status_with_fresh_index(&repo, "git status")?.untracked_files(untracked);
-		let iter = platform
-=======
-		let platform = status_with_fresh_index(&repo, "git status")?.untracked_files(untracked);
 		let mut iter = platform
->>>>>>> 899836acd5f0
 			.into_iter(options.pathspecs.iter().map(|path| path.as_bytes().into()))
 			.map_err(|err| Error::backend("git status", err))?;
 		let mut states: BTreeMap<String, (char, char, Option<String>)> = BTreeMap::new();
@@ -1862,16 +1846,23 @@ fn cli_text_owned_capped(
 /// `update-index --refresh` modifies only cached stat data. `-q`,
 /// `--ignore-missing`, `--ignore-submodules`, and `--unmerged` make entries
 /// that cannot receive stat data a successful no-op, so the caller can settle
-/// their repair floor instead of retrying every poll.
-fn refresh_index_stat_cache(cwd: &Path, timeout: std::time::Duration) -> Result<()> {
-	let args = vec![
-		"update-index".to_owned(),
-		"-q".to_owned(),
-		"--ignore-missing".to_owned(),
-		"--ignore-submodules".to_owned(),
-		"--unmerged".to_owned(),
-		"--refresh".to_owned(),
-	];
+/// their repair floor instead of retrying every poll. `overrides` are the
+/// status's [`StatusGuard`](super::passive::StatusGuard) values: the refresh
+/// reads the same files, so it must not run the repository's fsmonitor hook or
+/// filter drivers either.
+fn refresh_index_stat_cache(
+	cwd: &Path,
+	overrides: &[String],
+	timeout: std::time::Duration,
+) -> Result<()> {
+	let mut args = Vec::with_capacity(overrides.len() * 2 + 6);
+	for value in overrides {
+		args.extend(["-c".to_owned(), value.clone()]);
+	}
+	args.extend(
+		["update-index", "-q", "--ignore-missing", "--ignore-submodules", "--unmerged", "--refresh"]
+			.map(str::to_owned),
+	);
 	super::cli::run_sync_writable_capped(cwd, &args, timeout, super::cli::OUTPUT_LIMIT_BYTES)?
 		.into_checked(&args)?;
 	Ok(())
@@ -2400,6 +2391,7 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+	use super::super::open::status_with_fresh_index;
 
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -3050,7 +3042,6 @@ mod tests {
 		Ok(())
 	}
 
-<<<<<<< HEAD
 	#[test]
 	fn log_commits_filters_by_rev_range_path_grep_and_limit() -> TestResult {
 		let (dir, repo) = repo()?;
@@ -3257,8 +3248,9 @@ mod tests {
 			repo.read_tree_blob("HEAD", "submod/child", None),
 			Err(Error::ObjectNotFound { .. })
 		));
-||||||| 571236a1085b
-=======
+		Ok(())
+	}
+
 	/// Zero every entry's cached stat data, exactly as the index a fresh
 	/// `jj workspace add` writes looks on disk.
 	fn clear_index_stat(root: &Path) -> TestResult {
@@ -3980,7 +3972,6 @@ PATH="${PATH#*:}" exec git "$@"
 		assert_eq!(entries_missing_stat(root)?, 0, "the installed refresh must carry the stat data");
 		assert!(!lock.exists(), "the refresh must commit the lock it took");
 		assert_eq!(staging_files(root)?, Vec::<String>::new(), "the staging file must be removed");
->>>>>>> 899836acd5f0
 		Ok(())
 	}
 }
