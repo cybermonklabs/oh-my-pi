@@ -62,6 +62,7 @@
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
 - A provider's refusal that is also an account-policy denial goes on to the next model of `retry.fallbackChains` instead of ending the turn.
+- The terminal no longer freezes while omp checks for leftover background processes when the agent finishes a turn, at session end, or before a project move. On a busy host, one check held the interface for more than 20 seconds.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.

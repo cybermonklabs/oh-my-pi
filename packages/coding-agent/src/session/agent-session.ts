@@ -559,7 +559,7 @@ import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { heldShellProcesses } from "../exec/bash-executor";
-import { listLeftoverProcesses } from "../exec/session-processes";
+import { type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
 import {
@@ -3820,6 +3820,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			asyncJobManager: () => this.#asyncJobManager,
 			ownerId: () => this.#agentId,
 			toolSession: () => this.#evalToolSession,
+			disposed: () => this.#isDisposed,
 		});
 		this.#autoParallel = new AutoParallelCoordinator({
 			settings: this.settings,
@@ -8169,7 +8170,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-				if (await this.#leftoverProcesses.remind()) {
+				// The listing yields to the event loop: an abort, a session change or a new loop can overtake this turn.
+				const generation = this.#promptGeneration;
+				const epoch = this.#runEpoch;
+				const sessionId = this.sessionManager.getSessionId();
+				const reminded = await this.#leftoverProcesses.remind(
+					() =>
+						this.#abortInProgress ||
+						generation !== this.#promptGeneration ||
+						epoch !== this.#runEpoch ||
+						sessionId !== this.sessionManager.getSessionId(),
+				);
+				if (reminded) {
 					this.#scheduleAgentContinue({ source: "leftover-processes", generation: this.#promptGeneration });
 					endLoop({ continuing: true });
 					return;
@@ -19323,8 +19335,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** In-flight streams and foreground tools finish (or park the *whole* batch); never abort to move. */
 	async awaitProjectMoveSafePoint(signal: AbortSignal): Promise<void> {
+		/** Leftover processes, listed once the session is idle and still idle after the listing. */
+		let leftovers: LeftoverProcess[] | undefined;
 		for (;;) {
-			signal.throwIfAborted();
+			// Not right after a listing: on a busy host one listing can outlast the whole deadline, and a session still
+			// idle after it is at a safe point.
+			if (!leftovers) signal.throwIfAborted();
 			if (
 				this.isDisposed ||
 				this.isSessionTransitioning ||
@@ -19349,8 +19365,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				(!this.isStreaming && !this.hasAdmittedSubmission) ||
 				(this.agent.isPaused && this.#admittedSubmissionCount <= 1)
-			)
-				break;
+			) {
+				if (leftovers) break;
+				// The listing runs off the JS thread, so the session can take up work meanwhile: the checks run again.
+				leftovers = await listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []);
+				continue;
+			}
+			leftovers = undefined;
+			// A deadline that passed during the listing would never fire the listener below.
+			signal.throwIfAborted();
 			const wake = Promise.withResolvers<void>();
 			const notify = (): void => wake.resolve();
 			this.#projectMoveWake = notify;
@@ -19368,7 +19391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.hasPostPromptWork ||
 			livePythonKernelsOwnedBy(owner).length ||
 			hasVmContextOwnedBy(owner) ||
-			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
+			leftovers.length
 		) {
 			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
 		}

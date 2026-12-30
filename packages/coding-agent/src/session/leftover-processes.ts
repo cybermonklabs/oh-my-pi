@@ -23,6 +23,8 @@ export interface LeftoverProcessHost {
 	ownerId(): string | undefined;
 	/** Tool session the bash tool runs under; undefined when the session has none (no services). */
 	toolSession(): ToolSession | undefined;
+	/** True once the session began to dispose. */
+	disposed(): boolean;
 }
 
 /**
@@ -43,12 +45,17 @@ export class LeftoverProcessTracker {
 	/**
 	 * Appends a reminder listing leftovers not reported before. Main agent only.
 	 * Returns whether one was appended (the caller schedules the continuation).
+	 * `overtaken` reports whether the caller's turn lost its place while the listing ran.
 	 */
-	async remind(): Promise<boolean> {
+	async remind(overtaken: () => boolean = () => false): Promise<boolean> {
 		const toolSession = this.#host.toolSession();
 		if (toolSession?.backgroundLifecycle !== "interactive" || this.#host.agentKind() !== "main") return false;
 		const leftovers = await this.#list(this.#host.sessionManager.getSessionId());
 		if (!leftovers) return false;
+		// The listing runs off the JS thread and can take seconds. A session that began to dispose, or a turn that an
+		// abort, a session change or a new loop overtook meanwhile, gets no reminder: the session-end reap handles
+		// the leftovers, and a later yield reports them.
+		if (this.#host.disposed() || overtaken()) return false;
 		// A running job's daemons can escape its tree (Chrome's double-forked crashpad handler is
 		// reparented to init), so whatever started since the oldest running job began waits until
 		// the jobs end: still alive then, it is reported on a later yield.
@@ -101,7 +108,7 @@ export class LeftoverProcessTracker {
 		const leftovers = await this.#list(sessionId);
 		if (!leftovers?.length) return;
 		try {
-			const killed = killLeftoverProcesses(leftovers);
+			const killed = await killLeftoverProcesses(leftovers);
 			if (killed > 0) logger.debug("Leftover processes: reaped at session end", { killed });
 		} catch (error) {
 			logger.warn("Leftover processes: session-end reap failed", { error: String(error) });
@@ -121,7 +128,7 @@ export class LeftoverProcessTracker {
 
 	/** Leftover roots; undefined when the service registry cannot be read. */
 	async #listRoots(sessionId: string): Promise<LeftoverProcess[] | undefined> {
-		const leftovers = this.#listOutsideJobs(sessionId, []);
+		const leftovers = await this.#listOutsideJobs(sessionId, []);
 		if (leftovers.length === 0) return leftovers;
 		// A job the bash tool started and then registered as a service still carries the tag: only
 		// consult the daemon when there is something to exclude it from.
@@ -132,7 +139,7 @@ export class LeftoverProcessTracker {
 			logger.warn("Leftover processes: service list failed; leaving processes alone", { error: String(error) });
 			return undefined;
 		}
-		return this.#listOutsideJobs(sessionId, servicePids);
+		return await this.#listOutsideJobs(sessionId, servicePids);
 	}
 
 	/**
@@ -140,7 +147,7 @@ export class LeftoverProcessTracker {
 	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
 	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
 	 */
-	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): LeftoverProcess[] {
+	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): Promise<LeftoverProcess[]> {
 		return listLeftoverProcesses(
 			sessionId,
 			heldShellProcesses(sessionId),
