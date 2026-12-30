@@ -1362,8 +1362,6 @@ type PromptDispatchOutcome = {
 	/** Set while the dispatch prepares a run of its own; see {@link AgentSession.hasRunInProgress}. */
 	setupGeneration?: number;
 	setupAdmission?: QueuedInputAdmission;
-	/** The open reset window took the message; see {@link AgentSession.#holdSendForReset}. */
-	heldForReset?: boolean;
 };
 
 /** Hidden context held by a prompt or drain until its own run claims it or its setup ends. */
@@ -10052,7 +10050,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options: { acceptTerminalEmptyStop?: boolean; onDropped?: () => void } | undefined,
 		sessionGeneration: number,
-		outcome?: PromptDispatchOutcome,
 	): boolean {
 		if (this.#resetWindowDepth === 0) return false;
 		const fromOpened = this.#isCallerInOpenedSession();
@@ -10062,7 +10059,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			send: () => this.#sendHeldMessage(message, options),
 			drop: options?.onDropped,
 		});
-		if (outcome) outcome.heldForReset = true;
 		return true;
 	}
 
@@ -10086,13 +10082,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#irc.queueAside([message]);
 			return;
 		}
-		const sessionGeneration = this.#sessionGeneration;
-		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		// No caller awaits this turn, so waitForIdle() has to, up to its settle, which wakes the peer messages behind it.
-		const turn: Promise<void> = this.#promptAgentInitiatedMessage(message, options, outcome)
-			.then(started => {
-				if (!started && !outcome.heldForReset) return this.#keepUnstartedMessage(message, sessionGeneration, true);
-			})
+		const turn: Promise<void> = this.#promptAgentInitiatedMessage(message, options)
+			.then(() => {})
 			.catch(error => {
 				logger.warn("Turn of a held message failed", { customType: message.customType, error: String(error) });
 			})
@@ -16514,14 +16506,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
-	 *  are expected) must not assume dispatch happened just because this was awaited. */
+	 *  are expected) must not assume dispatch happened just because this was awaited. A message
+	 *  whose turn did not start is kept or held here ({@link #keepUnstartedMessage},
+	 *  {@link #holdSendForReset}), so no caller stores it again. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean; turnRequested?: boolean; onDropped?: () => void },
-		outcome?: PromptDispatchOutcome,
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
-		if (this.#holdSendForReset(message, options, sessionGeneration, outcome)) return false;
+		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 		const turnRequested = options?.turnRequested !== false;
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
@@ -16541,14 +16534,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration, undo => {
 				returnSystemPrompt = undo;
 			});
-			// An open reset window holds the message ({@link #holdSendForReset}).
-			if (this.#resetWindowDepth > 0) return false;
-			if (!prepared || setupAbort.signal.aborted) {
+			// A transition stopped the preparation, or began during it.
+			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
+			// An aside that starts a turn only because the session was idle gets none once a dispose began.
+			if (!prepared || setupAbort.signal.aborted || (!turnRequested && this.#disposeInProgress())) {
 				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
 				return false;
 			}
-			// An aside that starts a turn only because the session was idle gets none once a dispose began.
-			if (!turnRequested && this.#disposeInProgress()) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -16570,10 +16562,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
 			throw error;
 		} finally {
-			// A transition stopped the preparation, or began during it.
-			if (!claimed && turnError === undefined) {
-				this.#holdSendForReset(message, options, sessionGeneration, outcome);
-			}
 			if (!claimed) returnSystemPrompt?.();
 			// A notice the preparation took for a turn that did not start goes to the next turn start or step.
 			if (prepared && (!claimed || turnError !== undefined)) this.#tools.returnPromptChangeNotice(prepared);
@@ -17028,18 +17016,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(
-				normalizedAppMessage,
-				{
-					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-					turnRequested,
-					onDropped: options.onDropped,
-				},
-				outcome,
-			);
-			if (!outcome.sessionClaimed && !outcome.heldForReset) {
-				await this.#keepUnstartedMessage(normalizedAppMessage, sessionGeneration, turnRequested);
-			}
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+				turnRequested,
+				onDropped: options.onDropped,
+			});
 			return outcome.sessionClaimed;
 		}
 

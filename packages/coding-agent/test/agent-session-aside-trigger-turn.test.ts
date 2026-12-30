@@ -2710,6 +2710,50 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
+	it.each([
+		{ deliverAs: "aside", triggerTurn: true },
+		{ deliverAs: "aside", triggerTurn: false },
+		{ deliverAs: undefined, triggerTurn: true },
+	] as const)(
+		"keeps a card once when an Esc stops its turn while a run that started meanwhile still ends: %o",
+		async options => {
+			const streaming = Promise.withResolvers<void>();
+			const unwinding = Promise.withResolvers<void>();
+			const { session, mock } = await createHarness();
+			const removeHook = session.agent.addBeforeModelCallHook(async () => {
+				streaming.resolve();
+				await unwinding.promise;
+			});
+			const check = Promise.withResolvers<void>();
+			const checking = Promise.withResolvers<void>();
+			const spy = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+				checking.resolve();
+				await check.promise;
+				return false;
+			});
+			try {
+				const sending = session.sendCustomMessage(card("CARD_ONCE"), options);
+				await checking.promise;
+				const running = session.agent.prompt({ role: "user", content: "other run", timestamp: Date.now() });
+				await streaming.promise;
+				const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				check.resolve();
+				expect(await sending).toBe(false);
+				unwinding.resolve();
+				await Promise.all([running, aborting]);
+				removeHook();
+				await settle(session);
+				await session.prompt("next");
+				await settle(session);
+			} finally {
+				spy.mockRestore();
+			}
+
+			expect(session.agent.state.messages.filter(message => JSON.stringify(message).includes("CARD_ONCE"))).toHaveLength(1);
+			expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("CARD_ONCE")).toHaveLength(2);
+		},
+	);
+
 	it("gives a triggerTurn aside that waits out a history replacement its turn", async () => {
 		const { session, mock, runEvents } = await createHarness();
 		const compaction = holdIdleCompaction();
