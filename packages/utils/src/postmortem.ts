@@ -58,6 +58,8 @@ let cleanupStage: "idle" | "running" | "complete" = "idle";
 let cleanupPass = 0;
 let activeCleanupReason: Reason | undefined;
 let activeCleanupKeepAlive = false;
+// A real exit that landed while a keep-alive pass runs: its own pass, started once that one ends.
+let exitAfterKeepAlive: Promise<void> | undefined;
 // Promises of callbacks invoked late (registered while a pass runs), joined by
 // the active pass before it settles so `cleanup()`/signal exits await them.
 let activeLatePromises: Promise<void>[] | undefined;
@@ -179,7 +181,9 @@ function invokeCleanup(
  * {@link cleanup}). Such a pass returns the stage to `idle`; registrations stay
  * active for later resources and the eventual real exit. Exit-only callbacks
  * skip keep-alive passes without consuming their registration. An exit-driven
- * pass instead settles to `complete` and stays there.
+ * pass instead settles to `complete` and stays there. A real exit that lands
+ * while a keep-alive pass runs waits for that pass, then runs its own: it does
+ * not join it, since that pass skips the exit-only callbacks.
  *
  * Returns a Promise that settles after all cleanups complete or error out.
  */
@@ -189,6 +193,7 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 			cleanupStage = "running";
 			break;
 		case "running":
+			if (!keepAlive && activeCleanupKeepAlive) return exitAfterKeepAlivePass(reason);
 			return cleanupPromise ?? Promise.resolve();
 		case "complete":
 			return Promise.resolve();
@@ -337,6 +342,18 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 	});
 	cleanupPromise = passPromise;
 	return cleanupPromise;
+}
+
+/**
+ * The pass of a real exit that landed while a keep-alive pass runs, started once that pass ends, as if the exit had
+ * come after it. Repeated exits share it.
+ */
+function exitAfterKeepAlivePass(reason: Reason): Promise<void> {
+	exitAfterKeepAlive ??= (cleanupPromise ?? Promise.resolve()).then(() => {
+		exitAfterKeepAlive = undefined;
+		return runCleanup(reason);
+	});
+	return exitAfterKeepAlive;
 }
 
 // CLI-owned main threads handle signals and fatal errors; workers handle exit only.
