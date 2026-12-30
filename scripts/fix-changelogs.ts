@@ -1091,26 +1091,73 @@ async function isAncestor(repoRoot: string, ancestor: string, descendant: string
 }
 
 /**
- * The newest `v*` tag in HEAD's history, by {@link compareTagNames}: of the tags `for-each-ref
- * --merged=HEAD` lists, as {@link recoveryTags} reads them, so that a tag on another line of history
- * is never the baseline. Undefined when HEAD holds none.
+ * A tag as `for-each-ref` lists it: `name`, its refname after `refs/tags/`, to show and to sort by
+ * ({@link compareTagNames}), and `ref`, its full refname, which every git lookup of it uses.
  */
-async function newestMergedVersionTag(repoRoot: string): Promise<string | undefined> {
-	const listed = await gitMaybe(
-		["for-each-ref", "--merged=HEAD", "--format=%(refname:strip=2)", "refs/tags/v*"],
-		repoRoot,
-	);
-	return (listed ?? "")
-		.split("\n")
-		.map(tag => tag.trim())
-		.filter(tag => tag.length > 0)
-		.sort(compareTagNames)
-		.at(-1);
+interface ListedTag {
+	name: string;
+	ref: string;
 }
 
-/** The late-note baseline of a run, and why it is that one; `since` is undefined when there is none. */
+/**
+ * The tags `for-each-ref` lists under `pattern` with `filters`, oldest version first. A tag is read
+ * as `refs/tags/<name>` exactly, never by its bare name, which git can resolve to another object (a
+ * tag named `HEAD` to the checkout's HEAD), and its name is never trimmed (a name may end in
+ * U+00A0). `unresolved` names each tag whose full refname, as read here, does not resolve to the
+ * object `for-each-ref` listed for it (a name whose bytes are not UTF-8): no snapshot of it can be
+ * read. One `cat-file --batch-check` resolves every refname.
+ */
+async function listTags(
+	repoRoot: string,
+	filters: readonly string[],
+	pattern: string,
+): Promise<{ tags: ListedTag[]; unresolved: string[] }> {
+	const listed = await git(["for-each-ref", ...filters, "--format=%(objectname) %(refname)", pattern], repoRoot);
+	const rows = listed
+		.split("\n")
+		.filter(line => line.length > 0)
+		.map(line => ({ object: line.slice(0, line.indexOf(" ")), ref: line.slice(line.indexOf(" ") + 1) }));
+	if (rows.length === 0) return { tags: [], unresolved: [] };
+	const resolved = (
+		await gitWithInput(
+			["cat-file", "--batch-check=%(objectname)"],
+			repoRoot,
+			rows.map(row => `${row.ref}\n`).join(""),
+		)
+	).split("\n");
+	const tags: ListedTag[] = [];
+	const unresolved: string[] = [];
+	for (const [index, row] of rows.entries()) {
+		const name = row.ref.slice("refs/tags/".length);
+		if (resolved[index] === row.object) tags.push({ name, ref: row.ref });
+		else unresolved.push(name);
+	}
+	tags.sort((left, right) => compareTagNames(left.name, right.name));
+	return { tags, unresolved };
+}
+
+/**
+ * The newest `v*` tag in HEAD's history, by {@link compareTagNames}: of the tags `for-each-ref
+ * --merged=HEAD` lists ({@link listTags}), so that a tag on another line of history is never the
+ * baseline. Undefined when HEAD holds none, or when git cannot list them. `unresolved` names each
+ * listed `v*` tag that cannot be read as `refs/tags/<name>`.
+ */
+async function newestMergedVersionTag(repoRoot: string): Promise<{ tag: ListedTag | undefined; unresolved: string[] }> {
+	try {
+		const { tags, unresolved } = await listTags(repoRoot, ["--merged=HEAD"], "refs/tags/v*");
+		return { tag: tags.at(-1), unresolved };
+	} catch {
+		return { tag: undefined, unresolved: [] };
+	}
+}
+
+/**
+ * The late-note baseline of a run, and why it is that one: `since` to show, `rev` for git to read
+ * (a tag's full refname); both undefined when there is none.
+ */
 interface ChangelogBaseline {
 	since: string | undefined;
+	rev: string | undefined;
 	reason: string;
 }
 
@@ -1132,27 +1179,37 @@ interface ChangelogBaseline {
 async function resolveSince(repoRoot: string, since: string | undefined): Promise<ChangelogBaseline> {
 	if (since) {
 		return (await gitMaybe(["rev-parse", "--verify", "--quiet", `${since}^{commit}`], repoRoot)) === undefined
-			? { since: undefined, reason: `--since ${since} names no commit` }
-			: { since, reason: "given by --since" };
+			? { since: undefined, rev: undefined, reason: `--since ${since} names no commit` }
+			: { since, rev: since, reason: "given by --since" };
 	}
-	const tag = await newestMergedVersionTag(repoRoot);
+	const { tag, unresolved } = await newestMergedVersionTag(repoRoot);
+	const [refused] = unresolved;
+	if (refused !== undefined) {
+		// Which v* tag is the newest is not known when one of them cannot be read.
+		return {
+			since: undefined,
+			rev: undefined,
+			reason: `the v* tag ${refused} cannot be read as refs/tags/${refused}`,
+		};
+	}
 	const baseline = await changelogBaselineCommit(repoRoot);
 	const pin = baseline && `${CHANGELOG_BASELINE_REF} ${baseline.slice(0, 12)}`;
 	if (baseline && (await isAncestor(repoRoot, baseline, "HEAD"))) {
-		if (tag && (await isAncestor(repoRoot, baseline, tag))) {
-			return { since: tag, reason: `the newest v* tag merged into HEAD, which holds ${pin}` };
+		if (tag && (await isAncestor(repoRoot, baseline, tag.ref))) {
+			return { since: tag.name, rev: tag.ref, reason: `the newest v* tag merged into HEAD, which holds ${pin}` };
 		}
 		return {
 			since: CHANGELOG_BASELINE_REF,
+			rev: CHANGELOG_BASELINE_REF,
 			reason: tag
-				? `${pin} is in HEAD's history and not in that of ${tag}, the newest v* tag merged into HEAD`
+				? `${pin} is in HEAD's history and not in that of ${tag.name}, the newest v* tag merged into HEAD`
 				: `${pin} is in HEAD's history and no v* tag is merged into HEAD`,
 		};
 	}
 	const why = baseline ? `${pin} is not in HEAD's history` : `there is no ${CHANGELOG_BASELINE_REF}`;
 	return tag
-		? { since: tag, reason: `the newest v* tag merged into HEAD; ${why}` }
-		: { since: undefined, reason: `${why} and no v* tag is merged into HEAD` };
+		? { since: tag.name, rev: tag.ref, reason: `the newest v* tag merged into HEAD; ${why}` }
+		: { since: undefined, rev: undefined, reason: `${why} and no v* tag is merged into HEAD` };
 }
 
 /**
@@ -1181,31 +1238,19 @@ function compareTagNames(left: string, right: string): number {
 
 /**
  * Tags whose released bullets `--recover` treats as authoritative, oldest version first
- * ({@link compareTagNames}): only tags in HEAD's history (`--merged=HEAD`), so a release from
- * another line of history (another branch's tag, an `evidence/*` tag) never enters these
- * changelogs. Bounded to the commits at or after the `clog` baseline when HEAD's history holds it,
- * as {@link resolveSince} takes it, so a recovery never resurrects a bullet that was intentionally
- * dropped before the last authoritative rewrite. A `clog` ref off HEAD's history bounds nothing:
- * no tag HEAD holds contains it, so it would leave no tag to read and every changelog would read
- * clean. Without a baseline in HEAD's history it reads every tag HEAD holds. Listed by
- * `for-each-ref` with a fixed format, which no git config changes (`column.ui` can put `git tag`'s
- * list in columns).
+ * ({@link listTags}): only tags in HEAD's history (`--merged=HEAD`), so a release from another line
+ * of history (another branch's tag, an `evidence/*` tag) never enters these changelogs. Bounded to
+ * the commits at or after the `clog` baseline when HEAD's history holds it, as {@link resolveSince}
+ * takes it, so a recovery never resurrects a bullet that was intentionally dropped before the last
+ * authoritative rewrite. A `clog` ref off HEAD's history bounds nothing: no tag HEAD holds contains
+ * it, so it would leave no tag to read and every changelog would read clean. Without a baseline in
+ * HEAD's history it reads every tag HEAD holds. Listed by `for-each-ref` with a fixed format, which
+ * no git config changes (`column.ui` can put `git tag`'s list in columns).
  */
-async function recoveryTags(repoRoot: string): Promise<string[]> {
+async function recoveryTags(repoRoot: string): Promise<{ tags: ListedTag[]; unresolved: string[] }> {
 	const pin = await changelogBaselineCommit(repoRoot);
 	const baseline = pin && (await isAncestor(repoRoot, pin, "HEAD")) ? pin : undefined;
-	const listArgs = [
-		"for-each-ref",
-		"--merged=HEAD",
-		...(baseline ? [`--contains=${baseline}`] : []),
-		"--format=%(refname:strip=2)",
-		"refs/tags/",
-	];
-	return (await git(listArgs, repoRoot))
-		.split("\n")
-		.map(tag => tag.trim())
-		.filter(tag => tag.length > 0)
-		.sort(compareTagNames);
+	return listTags(repoRoot, ["--merged=HEAD", ...(baseline ? [`--contains=${baseline}`] : [])], "refs/tags/");
 }
 
 async function pinChangelogBaseline(repoRoot: string): Promise<string> {
@@ -1224,50 +1269,64 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 class HistoricalTextError extends Error {}
 
 /**
- * The changelog at `changelogPath` in commit `rev`, which holds that path, read as the run reads the
- * changelog itself ({@link changelogText}): only UTF-8 text with no NUL byte. Bytes that are not
- * that, or a blob git cannot read (an object missing from the store), throw a
- * {@link HistoricalTextError} that names `rev`: a file the tree holds is never taken as absent.
+ * The changelog at `changelogPath` in commit `rev` (shown as `label`, a tag's name), which holds that
+ * path, read as the run reads the changelog itself ({@link changelogText}): only UTF-8 text with no
+ * NUL byte. Bytes that are not that, or a blob git cannot read (an object missing from the store),
+ * throw a {@link HistoricalTextError} that names `label`: a file the tree holds is never taken as
+ * absent.
  */
-async function historicalChangelogText(repoRoot: string, rev: string, changelogPath: string): Promise<string> {
+async function historicalChangelogText(
+	repoRoot: string,
+	rev: string,
+	changelogPath: string,
+	label = rev,
+): Promise<string> {
 	let bytes: Uint8Array;
 	try {
 		bytes = await gitBytes(["cat-file", "blob", `${rev}:${changelogPath}`], repoRoot);
 	} catch (error) {
 		throw new HistoricalTextError(
-			`its text at ${rev} could not be read: git could not read it: ${gitErrorLine(error)}`,
+			`its text at ${label} could not be read: git could not read it: ${gitErrorLine(error)}`,
 		);
 	}
 	try {
 		return changelogText(bytes);
 	} catch (error) {
-		throw new HistoricalTextError(`its text at ${rev} could not be read: ${(error as Error).message}`);
+		throw new HistoricalTextError(`its text at ${label} could not be read: ${(error as Error).message}`);
 	}
 }
 
 /**
- * The releases `--recover` restores, from every tag's snapshot of each changelog. A tag's tree says
- * which changelogs it holds; one it does not hold is skipped. A changelog whose snapshot at some tag
- * cannot be read as text (not UTF-8 text, or a blob git cannot read), or every changelog when git
- * cannot read a tag's tree, is in `unread`, with a reason that names the tag, and has no recovery:
- * the run never rewrites it.
+ * The releases `--recover` restores, from every tag's snapshot of each changelog, each tag read as
+ * `refs/tags/<name>` ({@link listTags}). A tag's tree says which changelogs it holds; one it does
+ * not hold is skipped. A changelog whose snapshot at some tag cannot be read as text (not UTF-8
+ * text, or a blob git cannot read), or every changelog when git cannot read a tag's tree or a tag
+ * cannot be read as `refs/tags/<name>`, is in `unread`, with a reason that names the tag, and has no
+ * recovery: the run never rewrites it.
  */
 async function collectHistoricalReleaseRecovery(
 	repoRoot: string,
 	paths: readonly string[],
 	unread: Map<string, string>,
 ): Promise<Map<string, HistoricalReleaseRecovery>> {
-	const tags = await recoveryTags(repoRoot);
+	const { tags, unresolved } = await recoveryTags(repoRoot);
 	const recoveryByPath = new Map<string, HistoricalReleaseRecovery>();
+	const [refused] = unresolved;
+	if (refused !== undefined) {
+		for (const changelogPath of paths) {
+			unread.set(changelogPath, `the tag ${refused} cannot be read as refs/tags/${refused}`);
+		}
+		return recoveryByPath;
+	}
 
 	for (const tag of tags) {
 		let held: Map<string, string>;
 		try {
-			held = await committedChangelogModes(repoRoot, tag);
+			held = await committedChangelogModes(repoRoot, tag.ref);
 		} catch (error) {
 			for (const changelogPath of paths) {
 				if (unread.has(changelogPath)) continue;
-				unread.set(changelogPath, `the tree of ${tag} could not be read: ${gitErrorLine(error)}`);
+				unread.set(changelogPath, `the tree of ${tag.name} could not be read: ${gitErrorLine(error)}`);
 				recoveryByPath.delete(changelogPath);
 			}
 			continue;
@@ -1276,7 +1335,7 @@ async function collectHistoricalReleaseRecovery(
 			if (unread.has(changelogPath) || !held.has(changelogPath)) continue;
 			let content: string;
 			try {
-				content = await historicalChangelogText(repoRoot, tag, changelogPath);
+				content = await historicalChangelogText(repoRoot, tag.ref, changelogPath, tag.name);
 			} catch (error) {
 				unread.set(changelogPath, (error as Error).message);
 				recoveryByPath.delete(changelogPath);
@@ -1435,14 +1494,19 @@ async function changelogOwnDiff(
 }
 
 /**
- * The identities ({@link releaseIdentity}) of the releases the changelog held at `since`, read from
- * `baselinePath`, its path there, which the baseline's tree holds (the diff since the baseline says
- * so). Bytes there that are not UTF-8 text, or a blob git cannot read, throw a
- * {@link HistoricalTextError}.
+ * The identities ({@link releaseIdentity}) of the releases the changelog held at the baseline
+ * `since` (`rev` for git: a tag's full refname), read from `baselinePath`, its path there, which the
+ * baseline's tree holds (the diff since the baseline says so). Bytes there that are not UTF-8 text,
+ * or a blob git cannot read, throw a {@link HistoricalTextError} that names `since`.
  */
-async function baselineReleaseIdentities(repoRoot: string, since: string, baselinePath: string): Promise<Set<string>> {
+async function baselineReleaseIdentities(
+	repoRoot: string,
+	rev: string,
+	since: string,
+	baselinePath: string,
+): Promise<Set<string>> {
 	const identities = new Set<string>();
-	const content = await historicalChangelogText(repoRoot, since, baselinePath);
+	const content = await historicalChangelogText(repoRoot, rev, baselinePath, since);
 	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
 		if (isReleaseHeading(section.heading)) identities.add(releaseIdentity(section.heading));
 	}
@@ -1592,6 +1656,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const baseline = await resolveSince(repoRoot, options.since);
 	const since = baseline.since;
+	const sinceRev = baseline.rev;
 	const source = options.committed
 		? await committedChangelogs(repoRoot)
 		: await changelogsOnDisk(repoRoot, options.missingFromHead === true);
@@ -1604,12 +1669,12 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	// The baseline as an LF tree ({@link lfTree}), the side the diffs compare `tree` with.
 	let baseTree: string | undefined;
 	if (!options.recover) {
-		if (since === undefined) {
+		if (since === undefined || sinceRev === undefined) {
 			for (const changelogPath of paths) unread.set(changelogPath, baseline.reason);
 		} else {
 			try {
 				tree = await source.tree();
-				baseTree = await lfTree(repoRoot, since);
+				baseTree = await lfTree(repoRoot, sinceRev);
 				formerPaths = await changedChangelogs(repoRoot, baseTree, tree);
 			} catch (error) {
 				tree = undefined;
@@ -1669,6 +1734,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		let baselineReleases: Set<string> | undefined;
 		if (
 			since !== undefined &&
+			sinceRev !== undefined &&
 			baseTree !== undefined &&
 			tree !== undefined &&
 			former !== undefined &&
@@ -1684,7 +1750,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 				// The baseline's copy is read only for an added note under a release heading: only that
 				// copy tells a late note from a note of a release cut since the baseline.
 				if (hasItemUnderRelease(recoveredContent, promotable)) {
-					baselineReleases = await baselineReleaseIdentities(repoRoot, since, former.path);
+					baselineReleases = await baselineReleaseIdentities(repoRoot, sinceRev, since, former.path);
 				}
 			} catch (error) {
 				promotable = new Set<number>();
@@ -1840,9 +1906,11 @@ function usage(): string {
 		`The late-note baseline is the '${CHANGELOG_BASELINE_NAME}' ref (the last authoritative rewrite) when it is in`,
 		"HEAD's history and the newest v* tag merged into HEAD does not hold it, otherwise that tag —",
 		`so a --recover is not undone by a later plain run. A '${CHANGELOG_BASELINE_NAME}' ref off HEAD's history is never`,
-		"the baseline. A changelog whose late notes were not read (no baseline, no file at the",
-		"baseline, a diff git could not give, or a diff whose lines are not the file's) is named on an",
-		"UNKNOWN line, never as clean, and the run exits 2 (--check exits 1 first if any would change).",
+		"the baseline. Git reads each tag as refs/tags/<name>, never by its bare name; when a v* tag",
+		"merged into HEAD cannot be read that way, there is no baseline. A changelog whose late notes",
+		"were not read (no baseline, no file at the baseline, a diff git could not give, or a diff whose",
+		"lines are not the file's) is named on an UNKNOWN line, never as clean, and the run exits 2",
+		"(--check exits 1 first if any would change).",
 		"",
 		"Every diff is between two trees, never against the working tree, so no clean or smudge",
 		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
@@ -1860,9 +1928,10 @@ function usage(): string {
 		"longer contains a matching released copy. A release missing from the file comes back, except",
 		"one behind its archive footer, which stays collapsed. A changelog whose snapshot at a tag is",
 		"not UTF-8 text, or one the tag's tree holds that git cannot read, is named, with the tag, on",
-		"an UNKNOWN line, and never rewritten; a tag whose tree does not hold it has no snapshot. After",
-		"committing a recovery, run --pin to mark it. While a changelog is UNKNOWN, recover it by hand",
-		"first: after --pin, --recover reads no tag that does not contain the pinned commit.",
+		"an UNKNOWN line, and never rewritten; a tag whose tree does not hold it has no snapshot. Each",
+		"tag is read as refs/tags/<name>, and every changelog is UNKNOWN when a tag cannot be read that",
+		"way. After committing a recovery, run --pin to mark it. While a changelog is UNKNOWN, recover",
+		"it by hand first: after --pin, --recover reads no tag that does not contain the pinned commit.",
 		"",
 		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
 		"",

@@ -1714,4 +1714,61 @@ describe("--recover reads each tag's snapshot, or names the tag", () => {
 			});
 		}, 60_000);
 	}
+
+	// Each tag's snapshot holds a byte that is not UTF-8, so a run that reads it names it UNKNOWN.
+	const notUtf8Name = Buffer.from([...Buffer.from("v2.0.0"), 0xff]);
+	for (const [name, tagName, beside] of [
+		["v2.0.0 (the control)", "v2.0.0", false],
+		["a name that ends in U+00A0", "v2.0.0\u00a0", false],
+		["a name that ends in U+00A0, beside a valid v2.0.0", "v2.0.0\u00a0", true],
+		["HEAD", "HEAD", false],
+		["a name whose bytes are not UTF-8", undefined, false],
+	] as const) {
+		test(`a tag is read as refs/tags/<name> exactly, or named: ${name}`, async () => {
+			await withRepo(async (repoRoot, git) => {
+				const file = path.join(repoRoot, aiPath);
+				const snapshot = bytesWith(release("bad ").slice(0, -1), Buffer.from([0xff]), "\n");
+				if (beside) {
+					await Bun.write(file, release("valid"));
+					await git("add", "-A");
+					await git("commit", "-m", "a valid v2.0.0");
+					await git("tag", "v2.0.0");
+				}
+				await Bun.write(file, snapshot);
+				await git("add", "-A");
+				await git("commit", "-m", "a snapshot that is not UTF-8");
+				if (tagName === undefined) {
+					const head = (await git("rev-parse", "HEAD")).text().trim();
+					await $`git update-ref --stdin < ${Buffer.concat([Buffer.from("create refs/tags/"), notUtf8Name, Buffer.from(` ${head}\n`)])}`
+						.cwd(repoRoot)
+						.quiet()
+						.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" }));
+				} else {
+					await git("tag", tagName);
+				}
+				await Bun.write(file, release("current"));
+				await git("commit", "-am", "the current changelog");
+				// The instrument: the tag's exact ref holds the snapshot.
+				if (tagName === undefined) {
+					expect(
+						(await git("for-each-ref", "--format=%(refname)", "refs/tags/")).stdout.includes(notUtf8Name),
+					).toBe(true);
+				} else {
+					expect((await git("cat-file", "blob", `refs/tags/${tagName}:${aiPath}`)).stdout.equals(snapshot)).toBe(
+						true,
+					);
+				}
+
+				const recovered = await runFormatter(repoRoot, ["--recover"]);
+
+				expect([
+					recovered.exitCode,
+					recovered.stdout.includes(`UNKNOWN: ${aiPath}: `),
+					recovered.stdout.includes("already clean"),
+					(await Bun.file(file).text()) === release("current"),
+				]).toEqual([2, true, false, true]);
+				if (tagName === undefined) expect(recovered.stdout).toContain("cannot be read as refs/tags/v2.0.0");
+			});
+		}, 60_000);
+	}
 });
