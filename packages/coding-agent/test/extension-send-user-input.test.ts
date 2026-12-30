@@ -5,7 +5,7 @@
  * which inputs start a turn, which run locally, which it must refuse, and how
  * to find the message its input became (`tag` on `message_start`).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -340,6 +340,48 @@ describe("pi.sendUserInput", () => {
 		await session.prompt(`ask ${mention}`);
 		await session.waitForIdle();
 		expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+	});
+
+	it("a /skill send that /new replaced during its file read changes nothing in the new session", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
+		const skillPath = path.join(tempDir, "SKILL.md");
+		await Bun.write(skillPath, "---\nname: probe\ndescription: Probe\n---\n\nProbe the session.\n");
+		const { api, session, started } = await start({
+			skills: [{ name: "probe", description: "Probe", filePath: skillPath, baseDir: tempDir, source: "project" }],
+		});
+		const readEntered = Promise.withResolvers<void>();
+		const releaseRead = Promise.withResolvers<void>();
+		const file = Bun.file;
+		// Hold the skill file read until `/new` has replaced the session the send was made to.
+		const read = spyOn(Bun, "file").mockImplementation(((target: string, options?: BlobPropertyBag) => {
+			const real = file(target, options);
+			if (target !== skillPath) return real;
+			return {
+				text: async () => {
+					readEntered.resolve();
+					await releaseRead.promise;
+					return real.text();
+				},
+			};
+		}) as unknown as typeof Bun.file);
+		try {
+			const sent = api.sendUserInput("/skill:probe ^anthropic/claude-sonnet-4-5").catch((error: unknown) => error);
+			await readEntered.promise;
+			expect(await session.newSession()).toBe(true);
+			releaseRead.resolve();
+			expect(((await sent) as Error).message).toBe("The session changed while processing extension input.");
+		} finally {
+			releaseRead.resolve();
+			read.mockRestore();
+		}
+		await session.waitForIdle();
+		expect(session.modelMentions).toEqual([]);
+		expect(
+			session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "model_mention"),
+		).toEqual([]);
+		expect(userTurns(started)).toEqual([]);
 	});
 
 	it("runs a built-in the headless modes run and returns what it printed", async () => {

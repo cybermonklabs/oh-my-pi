@@ -89,23 +89,29 @@ function trackLiveQueue(session: AgentSession, route: UserInputRoute): void {
 /**
  * Run `text` in `session` as typed input; see {@link ExtensionAPI.sendUserInput}. `host` is the
  * {@link SlashCommandHost} the host's own typed input passes to built-ins, so a built-in's output, title
- * and config changes reach the host's client as they do when typed there. Once `stop` aborts (a host that
- * is shutting down), the input stops before its next step and the call rejects with the signal's reason.
+ * and config changes reach the host's client as they do when typed there. Once `stop` returns a reason (a
+ * host that is shutting down, or past its time limit), the input stops before its next step and the call
+ * rejects with that reason.
  */
 export async function sendSessionUserInput(
 	session: AgentSession,
 	text: string,
 	options?: SendUserInputOptions,
 	host?: SlashCommandHost,
-	stop?: AbortSignal,
+	stop?: () => Error | undefined,
 ): Promise<SendUserInputResult> {
-	// The input belongs to the session it was sent to; `/new` or a switch to another session replaces that.
+	// The input belongs to the session it was sent to; `/new` or a switch to another session replaces that,
+	// and a return to it later is a new activation, not the one the input was sent to.
 	// It is checked before each `input` handler, before dispatch, and when the prompt is admitted.
 	const sessionId = session.sessionManager.getSessionId();
-	const inputIsCurrent = (): boolean => !stop?.aborted && session.sessionManager.getSessionId() === sessionId;
+	const activation = session.sessionActivation;
+	const sessionIsCurrent = (): boolean =>
+		session.sessionManager.getSessionId() === sessionId && session.sessionActivation === activation;
+	const inputIsCurrent = (): boolean => stop?.() === undefined && sessionIsCurrent();
 	const assertInputCurrent = (): void => {
-		stop?.throwIfAborted();
-		if (!inputIsCurrent()) throw new Error(SESSION_CHANGED_ERROR);
+		const stopped = stop?.();
+		if (stopped) throw stopped;
+		if (!sessionIsCurrent()) throw new Error(SESSION_CHANGED_ERROR);
 	};
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;

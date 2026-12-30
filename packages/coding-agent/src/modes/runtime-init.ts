@@ -57,10 +57,11 @@ export interface InitializeExtensionsOptions {
 	 */
 	slashCommandHost?: SlashCommandHost;
 	/**
-	 * Once aborted, each `sendUserInput` call still pending stops before its next step (no later `input`
-	 * handler, no dispatch, no admission past a plugin reload) and rejects with the signal's reason.
+	 * Undefined while input may run. Once it returns a reason, each `sendUserInput` call still pending stops
+	 * before its next step (no later `input` handler, no dispatch, no admission past a plugin reload) and
+	 * rejects with that reason. Called at each step, so it can read the clock.
 	 */
-	sendUserInputStop?: AbortSignal;
+	sendUserInputStop?: () => Error | undefined;
 }
 
 /**

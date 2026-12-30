@@ -64,7 +64,7 @@ export interface RpcSkillCommandOptions {
 	origin?: InputOrigin;
 	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal (default: true). */
 	throwOnDrop?: boolean;
-	/** See {@link PromptOptions.assertInputCurrent}. */
+	/** See {@link PromptOptions.assertInputCurrent}. Also checked before the skill renders its arguments. */
 	assertInputCurrent?: PromptOptions["assertInputCurrent"];
 }
 
@@ -95,12 +95,14 @@ export async function runRpcSkillCommand(
 	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
 	let built = prebuilt;
-	if (!built && (inputAdmission || prepareInput)) {
+	if (!built && (inputAdmission || prepareInput || assertInputCurrent)) {
 		inputAdmission ??= prepareInput?.(false);
 		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
 		const loaded = await loadSkillPrompt(invocation.skill, session);
 		finishSkillRead?.();
 		if (inputAdmission?.withdrawn) return false;
+		// Rendering authorizes the arguments' model tags in the session: never in one that replaced the input's.
+		assertInputCurrent?.();
 		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
 	}
 	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);

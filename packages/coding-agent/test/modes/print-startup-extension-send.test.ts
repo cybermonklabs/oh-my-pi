@@ -328,4 +328,25 @@ describe("print mode extension startup with a real session", () => {
 		expect(stdout.join("")).toContain('{"answer":"42"}');
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("first prompt");
 	}, 60_000);
+
+	test("P5: a session_start handler that holds the event loop past --max-time runs no send and fails the run", async () => {
+		let deadline = Number.POSITIVE_INFINITY;
+		let sent: Promise<unknown> | undefined;
+		const { session, mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", () => {
+					// Busy past the deadline: its timer has not fired when the send starts, nor when startup ends.
+					while (Date.now() <= deadline + 20) {}
+					sent = pi.sendUserInput("/rename renamed at startup").catch((error: unknown) => error);
+				});
+			},
+		);
+		deadline = Date.now() + 200;
+		expect(await run({ messages: ["first prompt"], deadline })).toBe(1);
+		expect(stderr.join("")).toContain("--max-time reached before the extension sends made at startup ended");
+		expect(((await sent) as Error).message).toBe(STOPPED);
+		expect(session.sessionName).toBeUndefined();
+		expect(mock.calls).toHaveLength(0);
+	}, 60_000);
 });

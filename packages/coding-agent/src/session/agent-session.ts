@@ -2073,6 +2073,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  enqueue and fold/resume normally across an in-session interrupt, only a session identity
 	 *  change should drop them. */
 	#sessionGeneration = 0;
+	/** See {@link AgentSession.sessionActivation}. Never restored, so no value comes back. */
+	#sessionActivation = 0;
 	/** Advances when a fresh transcript starts: `/clear` or `/new`. Resuming or reloading an
 	 *  existing session keeps it: that conversation may still have a warm provider cache, so
 	 *  prompt content snapshotted from disk (the workspace tree) must stay byte-stable for it. */
@@ -10072,6 +10074,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Advances each time this object takes up a session: `/new`, or a switch to a session file (a resume, or
+	 * reopening the same file). Unlike the session id, it tells a session reopened after a replacement apart
+	 * from the same session before it.
+	 */
+	get sessionActivation(): number {
+		return this.#sessionActivation;
+	}
+
+	/**
 	 * Warms the active model's API connection while idle, so the next turn
 	 * skips connection setup. Throttled and best effort; no-op mid-turn, where
 	 * the pooled socket is busy and a warm-up would open a redundant one.
@@ -16834,6 +16845,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#irc.clearPending();
 			this.#sessionGeneration++;
+			this.#sessionActivation++;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -19266,6 +19278,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousIrcPending = this.#irc.clearPending();
 		this.#ircRollbackSnapshots.add(previousIrcPending);
 		const previousSessionGeneration = this.#sessionGeneration++;
+		// Before the switch's hooks run, so input they send belongs to the session it opens. A rolled-back switch
+		// keeps the advance: input held across the attempt rejects.
+		this.#sessionActivation++;
 		const generationSettled = Promise.withResolvers<void>();
 		const previousSessionGenerationSettled = this.#sessionGenerationSettled;
 		this.#sessionGenerationSettled = generationSettled.promise;

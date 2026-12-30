@@ -1323,6 +1323,50 @@ describe("AgentSession tagged queue withdrawal", () => {
 		},
 	);
 
+	it("W24: a send held across /new and a return to its own session never runs there", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		const secondHookSaw: string[] = [];
+		let hold = false;
+		const { session, manager, mock } = await createSession(
+			[{ content: ["answered"] }],
+			async () => {
+				if (!hold) return;
+				hookEntered.resolve();
+				await releaseHook.promise;
+			},
+			true,
+			{
+				inputHandlers: [
+					async text => {
+						secondHookSaw.push(text);
+						return undefined;
+					},
+				],
+			},
+		);
+		// Reopening restores the model of the file's last answer; the mock model is in no registry, so write none.
+		manager.appendMessage({ role: "user", content: "first task", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		const originalFile = manager.getSessionFile();
+		if (!originalFile) throw new Error("Expected the original session file");
+		hold = true;
+		const sent = sendSessionUserInput(session, "held by the first hook", { tag: TAG }).catch(
+			(error: unknown) => error,
+		);
+		await hookEntered.promise;
+		expect(await session.newSession()).toBe(true);
+		expect(await session.switchSession(originalFile)).toBe(true);
+		expect(manager.getSessionFile()).toBe(originalFile);
+		releaseHook.resolve();
+		const outcome = await sent;
+		await session.waitForIdle();
+		expect(secondHookSaw).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
+		expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(false);
+		expect((outcome as Error).message).toBe(SESSION_CHANGED);
+	});
+
 	describe("tagged input effects wait for the transcript", () => {
 		const MENTION = "^anthropic/claude-sonnet-4-5";
 		const EFFECT_TEXT = `budget +500k for ${MENTION}`;
