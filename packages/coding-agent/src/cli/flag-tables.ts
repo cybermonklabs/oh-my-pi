@@ -11,6 +11,7 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
+import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -92,6 +93,7 @@ const BOOLEAN_FIELDS = {
 	"--untrusted-project": "untrustedProject",
 	"--continue": "continue",
 	"-c": "continue",
+	"--resume-in-cwd": "resumeInCwd",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
 	"--from-agy": "fromAgy",
@@ -214,6 +216,12 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	...settersFor(STRING_FIELDS, field => assign(field, value => value)),
 	...settersFor(LIST_FIELDS, field => (result, value) => {
 		(result[field] ??= []).push(value);
+	}),
+	"--session-id": assign("sessionId", value => {
+		if (!CANONICAL_SESSION_ID_RE.test(value)) {
+			throw new CliUsageError(`Invalid --session-id value: ${JSON.stringify(value)}. Expected a UUID.`);
+		}
+		return value;
 	}),
 	"--mode": oneOf("mode", MODES),
 	"--goal": assign("goal", value => {

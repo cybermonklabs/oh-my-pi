@@ -1,9 +1,7 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { findConversationRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { hasEvalActivity, readCheckpointState } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { reasoningBoundaries } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { coldToolStartMark } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import {
@@ -106,10 +104,9 @@ async function sessionWithColdTurns(dir: string, newestCommand: string, newestIn
 
 /**
  * A session whose `turns` finished `bash` turns lie before the cut of `c1`, each a prompt, a reply with one call, the
- * call's start marker and its result: every one of them goes cold as the open reads it. With `promptRecord`, a
- * `system-prompt` record `sp` holding it comes first, before the cut too.
+ * call's start marker and its result: every one of them goes cold as the open reads it.
  */
-async function sessionWithFinishedTurns(dir: string, turns: number, promptRecord?: object): Promise<string> {
+async function sessionWithFinishedTurns(dir: string, turns: number): Promise<string> {
 	const file = path.join(dir, "session.jsonl");
 	const header: SessionHeader = {
 		type: "session",
@@ -125,7 +122,6 @@ async function sessionWithFinishedTurns(dir: string, turns: number, promptRecord
 		return line;
 	};
 	const entries: object[] = [];
-	if (promptRecord) entries.push(entry("sp", { type: "custom", customType: "system-prompt", data: promptRecord }));
 	for (let turn = 1; turn <= turns; turn++) {
 		const callId = `call_${turn}`;
 		const command = `ls ${turn}`;
@@ -163,19 +159,17 @@ function open(file: string, coldStore: boolean): Promise<SessionManager> {
 	return SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true, coldStore });
 }
 
-/** The answers the readers a resume runs give, each read at {@link NOW}. */
+/** The answers the readers a resume runs give. */
 function openAnswers(manager: SessionManager) {
 	const branch = manager.getBranchView();
 	return {
 		restorable: hasRestorableTurn(branch),
-		abort: createInterruptedTurnAbortMessage(branch, undefined, { now: NOW, assumeExit: true }),
+		abort: createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true }),
 		pendingWarning: describePendingToolCalls(branch),
-		interruptedResults: createInterruptedToolResults(branch, "process-exit", NOW),
-		forkedResults: createInterruptedToolResults(branch, "fork", NOW),
+		interruptedResults: createInterruptedToolResults(branch, "process-exit"),
+		forkedResults: createInterruptedToolResults(branch, "fork"),
 		checkpoint: readCheckpointState(branch),
 		evalActivity: hasEvalActivity(manager),
-		boundaries: Object.fromEntries(reasoningBoundaries(manager)),
-		recall: findConversationRecall(branch, () => "scope"),
 	};
 }
 
@@ -205,6 +199,14 @@ async function toolCallClonesOf<T>(run: () => Promise<T>): Promise<{ result: T; 
 }
 
 describe("the readers a resume runs over cold entries", () => {
+	// The abort and the results that close an interrupted turn are dated by the clock.
+	beforeEach(() => {
+		setSystemTime(new Date(NOW));
+	});
+	afterEach(() => {
+		setSystemTime();
+	});
+
 	// A resume walks the whole branch in one turn of the event loop, where each older turn's, marker's, result's or
 	// card's record read back costs a parse and, every 16 MiB, a full collection. Only the arguments of the call still
 	// pending at the end are read back, from the one turn that made it.
@@ -275,36 +277,5 @@ describe("the readers a resume runs over cold entries", () => {
 		};
 		const few = await clonesAtOpen(4);
 		expect(await clonesAtOpen(40)).toBe(few);
-	});
-
-	// A journal-only prompt record keeps a prompt's blocks for the journal's readers and holds no fact of the branch.
-	// Its mark says so, so the readers leave its blocks in the store. A record of an append-only model's reasoning
-	// boundary is read back for that boundary, which only its body holds.
-	it("leave a journal-only prompt record's blocks in the store, and read back a reasoning boundary's record", async () => {
-		const readBackOf = async (record: object) => {
-			using dir = TempDir.createSync("@omp-cold-open-folds-");
-			const file = await sessionWithFinishedTurns(dir.path(), 2, record);
-			const cold = await open(file, true);
-			const whole = await open(file, false);
-			try {
-				expect(isColdEntry(cold.getEntry("sp")!)).toBe(true);
-				const answers = openAnswers(cold);
-				expect(answers).toEqual(openAnswers(whole));
-				return {
-					boundaries: answers.boundaries,
-					reads: cold.coldStoreStats().materializations,
-				};
-			} finally {
-				await cold.close();
-				await whole.close();
-			}
-		};
-		expect(await readBackOf({ digest: "prompt-a", blocks: [BODY], journalOnly: true })).toEqual({
-			boundaries: {},
-			reads: 0,
-		});
-		const boundary = { through: 3, epoch: "epoch-1" };
-		const recorded = { modelKey: "openai/gpt-5", digest: "prompt-a", blocks: [BODY], reasoningBoundary: boundary };
-		expect(await readBackOf(recorded)).toEqual({ boundaries: { "openai/gpt-5": boundary }, reads: 1 });
 	});
 });

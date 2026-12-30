@@ -1,13 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	type SessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SubagentSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
@@ -52,32 +51,6 @@ async function writeJsonl(entries: object[]): Promise<string> {
 	return file;
 }
 
-function spawnSpec(model: string): SubagentSpawnSpec {
-	return {
-		v: 1,
-		model,
-		thinkingLevel: null,
-		perCallModel: false,
-		settings: { layers: { global: {}, overrides: {}, derived: false } },
-		tools: { mountedToolNames: [], keepTodo: false, customTools: [] },
-		policy: { cwd: "/work" },
-		identity: { agentId: "Task" },
-		prompt: {
-			id: "Task",
-			agentSystemPrompt: "test",
-			context: "",
-			planReference: "",
-			planReferencePath: "",
-			worktree: "",
-			cwd: "/work",
-			structured: false,
-			outputSchemaOverridesAgent: false,
-			ircEnabled: false,
-		},
-		wake: { agent: { name: "task", description: "test", source: "bundled" } },
-	};
-}
-
 describe("SessionManager.peekSessionInit", () => {
 	it.each([
 		{ name: "the default file storage", makeStorage: () => undefined, owns: false },
@@ -97,7 +70,6 @@ describe("SessionManager.peekSessionInit", () => {
 			spawns: "task",
 			readSummarize: false,
 			restrictToolNames: true,
-			systemPromptRequestSwitches: { pruneToolDescriptions: false, intentTracing: true },
 			systemPromptSources: [
 				{
 					id: "rules",
@@ -112,38 +84,6 @@ describe("SessionManager.peekSessionInit", () => {
 		const { cwd, file } = persistedSession([{ systemPrompt: ["first"], task: "t1", tools: [] }, latest], storage);
 		expect(await SessionManager.peekSessionInit(file, storage)).toEqual({ cwd, init: latest });
 		expect(await Bun.file(file).exists()).toBe(!owns);
-	});
-
-	it("takes the latest spawn spec and keeps it across a rebased session_init", async () => {
-		const cwd = tempDir();
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const file = manager.getSessionFile();
-		if (!file) throw new Error("Expected a persisted session file path");
-		try {
-			manager.appendSessionInit({
-				systemPrompt: ["first"],
-				task: "t1",
-				tools: [],
-				spawnSpec: spawnSpec("provider/first"),
-			});
-			manager.appendSessionInit({
-				systemPrompt: ["second"],
-				task: "t2",
-				tools: [],
-				spawnSpec: spawnSpec("provider/second"),
-			});
-			const init = extractSessionInit(manager.getEntries());
-			if (!init) throw new Error("Expected a session_init");
-			expect(init.spawnSpec?.model).toBe("provider/second");
-			manager.appendSessionInit({ ...init, systemPrompt: ["rebased"] });
-			manager.appendMessage(makeAssistantMessage());
-			await manager.flush();
-		} finally {
-			await manager.close();
-		}
-		const peek = await SessionManager.peekSessionInit(file);
-		expect(peek?.init?.systemPrompt).toEqual(["rebased"]);
-		expect(peek?.init?.spawnSpec?.model).toBe("provider/second");
 	});
 
 	it("returns init: null for a session file with no session_init (a main/legacy session)", async () => {

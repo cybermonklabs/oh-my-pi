@@ -263,7 +263,7 @@ describe("SessionManager.moveTo", () => {
 					await fsp.writeFile(newFile, bytes.replace(JSON.stringify(cwdA), JSON.stringify(cwdB)));
 				}
 				await applyMoveControl({ phase: "moved", token, paths });
-				expect(session.isSessionOnDisk()).toBe(!draft);
+				expect(await session.isSessionOnDisk()).toBe(!draft);
 				expect(session.getRecordedCwd()).toBe(cwdB);
 				expect(session.getSessionFile()).toBe(newFile);
 				await applyMoveControl({ phase: "thaw", token });

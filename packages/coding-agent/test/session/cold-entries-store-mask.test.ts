@@ -9,7 +9,10 @@
  * stores each patch masked as a full write stores the entry it patches: a signed block whose text
  * masking changed loses its signature, and a field the entry keeps stays as written.
  * The model reads the real values: masking applies to what is stored, never to what a cold entry
- * reads back. Each case runs against file storage and SQLite SQL storage.
+ * reads back. A data address (`image_url`, `audio_url`) whose text holds a held value never reaches
+ * a blob store as the session holds it: the cold entry keeps it in its own record, and a full write
+ * stores its masked text, as the entry's first write did. Each case runs against file storage,
+ * SQLite SQL storage and, when `OMP_TEST_SQL_POSTGRES_URL` names a server, PostgreSQL.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -26,6 +29,7 @@ import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-ti
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const ENV_VALUE = "zq9-synthetic-service-4821";
 const ENV_MARKER = "[REDACTED:env:SERVICE_API_KEY]";
@@ -251,6 +255,8 @@ interface Store {
 	storage: SessionStorage;
 	/** What the backing store holds at `file`, read through a new storage over it. */
 	read(file: string): Promise<string>;
+	/** The rows of the store's own blob table; undefined for files, whose blobs are only in `getBlobsDir()`. */
+	blobRows?(): Promise<Array<{ content: Uint8Array }>>;
 	close(): Promise<void>;
 }
 
@@ -278,6 +284,7 @@ const backends: { name: string; open(): Promise<Store> }[] = [
 					opened.push(next);
 					return next.readText(file);
 				},
+				blobRows: async () => await client.unsafe("SELECT content FROM omp_session_files_blobs"),
 				async close() {
 					for (const each of opened) await each.drain().catch(() => {});
 					await client.end();
@@ -286,6 +293,22 @@ const backends: { name: string; open(): Promise<Store> }[] = [
 		},
 	},
 ];
+const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+if (POSTGRES_URL) {
+	backends.push({
+		name: "SqlSessionStorage (postgres)",
+		async open() {
+			const db = await openLeaseDb("postgres", POSTGRES_URL);
+			return {
+				storage: await db.open({ claims: false }),
+				read: async file => (await db.open({ claims: false })).readText(file),
+				blobRows: async () =>
+					(await db.sql(`SELECT content FROM ${db.table}_blobs`)) as Array<{ content: Uint8Array }>,
+				close: () => db[Symbol.asyncDispose](),
+			};
+		},
+	});
+}
 
 interface Seeded {
 	file: string;
@@ -447,6 +470,53 @@ for (const backend of backends) {
 				expect(cold.imageIo).toEqual([]);
 				expect(heldFieldsOf(storedRecords(cold.stored))).toEqual(heldFields(ENV_VALUE));
 				expect(cold.stored).toBe(whole.stored);
+			},
+			CASE_TIMEOUT_MS,
+		);
+
+		it.each([
+			["image_url", "data:image/png"],
+			["audio_url", "data:audio/wav"],
+		])(
+			"keeps an %s whose text holds a value in the cold entry's own record, and stores it masked as the first write did",
+			async (key, kind) => {
+				const data = Buffer.alloc(3 * 1024 * 1024, "sample").toString("base64");
+				const address = `${kind};name=${ENV_VALUE};base64,${data}`;
+				const manager = SessionManager.create(tmp.path(), tmp.join("sessions"), store.storage, {
+					suppressBreadcrumb: true,
+				});
+				cleanups.push(() => manager.close());
+				manager.setStoreMasking(binding(true));
+				const id = manager.appendMessage({
+					role: "toolResult",
+					toolCallId: "call",
+					toolName: "read",
+					content: [{ type: "text", text: "a reading" }],
+					details: { [key]: address },
+					isError: false,
+					timestamp: NOW,
+				});
+				await manager.ensureOnDisk();
+				await manager.flush();
+				const first = lineOf(await store.read(sessionFileOf(manager)), id);
+				compactNewTurn(manager, "next");
+				const entry = entryOf(manager, id);
+				expect(isColdEntry(entry)).toBe(true);
+				const read = messageOf(wire(entry) as StoredRecord).details;
+				// Compared as a boolean: a failure would print megabytes.
+				expect(isRecord(read) && read[key] === address).toBe(true);
+
+				await manager.rewriteEntries();
+				await manager.flush();
+				expect(lineOf(await store.read(sessionFileOf(manager)), id)).toBe(first);
+				const dir = getBlobsDir();
+				const local = await Promise.all((await fs.readdir(dir)).map(name => fs.readFile(path.join(dir, name))));
+				const stores = [local, (await store.blobRows?.())?.map(row => Buffer.from(row.content))];
+				for (const blobs of stores) {
+					if (!blobs) continue;
+					expect(blobs.filter(blob => blob.includes(ENV_FRAGMENT))).toHaveLength(0);
+					expect(blobs.some(blob => blob.equals(Buffer.from(address.replace(ENV_VALUE, ENV_MARKER))))).toBe(true);
+				}
 			},
 			CASE_TIMEOUT_MS,
 		);

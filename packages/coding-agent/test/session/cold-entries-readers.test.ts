@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import * as pruning from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -18,6 +17,7 @@ import {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -120,20 +120,15 @@ function interruptedSession(dir: string): Promise<string> {
 const PRUNABLE_RESULT_TEXT = `match line\n${BODY}`;
 /**
  * The kept entry a compaction names that is not on the branch: the context
- * cuts at the compaction itself. The shake pass reads the whole branch, and
- * the boundary it resolves from this id is 0, so it walks the entries before
- * the cut. The post-turn prune pass reads the branch only from the cut on
- * (`getBranchFromCut()`), so no entry before the cut reaches it. (A compaction
- * that keeps no entry, `firstKeptEntryId: ""`, cuts at itself for the passes
- * too, which then read nothing before it.)
+ * cuts at the compaction itself, while the boundary the shake and prune passes
+ * resolve from this id is 0, so they walk the entries before the cut.
  */
 const KEPT_ENTRY_OFF_BRANCH = "kept-elsewhere";
 
 /**
  * A `grep` result flagged useless lies before the cut: a compaction that names
  * a kept entry off the branch ({@link KEPT_ENTRY_OFF_BRANCH}) cuts at itself,
- * so a load with a cold store keeps the result cold. Blanking replaces only
- * its content; its large `details` stay. `now` dates the turn.
+ * so a load with a cold store keeps the result cold. `now` dates the turn.
  */
 function prunableResultSession(dir: string, now: number): Promise<string> {
 	const message = (id: string, parentId: string | null, body: unknown) => ({
@@ -255,7 +250,7 @@ describe("readers of the recent turns read no older body", () => {
 		expect(cold).toEqual(await exitRecord(false));
 	});
 
-	it("elides a block of an entry before the cut, which goes back to the store with the placeholder", async () => {
+	it("leaves an entry before the cut cold and whole when an elide pass drops one of its blocks", async () => {
 		using dir = TempDir.createSync("@omp-cold-readers-");
 		const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
 		// A compaction that names a kept entry off the branch cuts at itself, and the shake boundary it gives
@@ -300,18 +295,68 @@ describe("readers of the recent turns read no older body", () => {
 
 		const result = await session.shake("elide");
 
+		// The pass records its edit of the branch's view, which the model reads from the cut on: an entry before
+		// the cut that it made whole would hold its body in memory until the next compaction.
 		expect(result.blocksDropped).toBe(1);
-		expect(isColdEntry(a1)).toBe(true);
+		expect({ cold: isColdEntry(a1), hydrations: sessionManager.coldStoreStats().hydrations }).toEqual({
+			cold: true,
+			hydrations: 0,
+		});
 		const text = (entry: typeof a1) =>
 			entry.type === "message" && entry.message.role === "assistant"
 				? entry.message.content.map(block => (block.type === "text" ? block.text : "")).join("")
 				: "";
-		expect(text(a1)).not.toContain("const value = compute");
+		expect(text(a1)).toContain(fence);
 		const persisted = await open(file, false);
 		const persistedA1 = persisted.getEntry("a1");
 		await persisted.close();
 		if (!persistedA1) throw new Error("persisted a1 missing");
 		expect(text(persistedA1)).toBe(text(a1));
+	});
+
+	it("puts a failed reply before the cut back in the store after a record rewords its failure", async () => {
+		using dir = TempDir.createSync("@omp-cold-readers-");
+		const message = (id: string, parentId: string | null, body: unknown) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: TIMESTAMP,
+			message: body,
+		});
+		const file = await writeEntries(dir.path(), [
+			message("u1", null, { role: "user", content: `u1 ${BODY}`, timestamp: 1 }),
+			message("a1", "u1", {
+				...assistant([{ type: "text", text: `partial ${BODY}` }], "error"),
+				errorMessage: "503 service unavailable",
+			}),
+			message("u2", "a1", { role: "user", content: "again", timestamp: 3 }),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "u2",
+				timestamp: TIMESTAMP,
+				summary: "c1",
+				firstKeptEntryId: "u2",
+				tokensBefore: 1000,
+			},
+		]);
+		const manager = await open(file, true);
+		const a1 = manager.getEntry("a1");
+		if (a1?.type !== "message") throw new Error("a1 missing");
+		expect(isColdEntry(a1)).toBe(true);
+
+		const errorMessage = "Retry budget exhausted after 1 retry: 503 service unavailable";
+		await manager.patchEntries([{ entryId: "a1", message: { errorMessage } }]);
+		manager.recoolEntries();
+
+		expect(isColdEntry(a1)).toBe(true);
+		const whole = await open(file, false);
+		const stored = whole.getEntry("a1");
+		if (stored?.type !== "message") throw new Error("stored a1 missing");
+		expect(a1.message).toMatchObject({ errorMessage, content: [{ type: "text", text: `partial ${BODY}` }] });
+		expect(JSON.parse(JSON.stringify(a1.message))).toEqual(JSON.parse(JSON.stringify(stored.message)));
+		await whole.close();
+		await manager.close();
 	});
 
 	/**
@@ -329,7 +374,7 @@ describe("readers of the recent turns read no older body", () => {
 		await session.waitForIdle();
 	}
 
-	it("puts a result before the cut that a prune pass blanks back in the store, holding the blanked value", async () => {
+	it("leaves a result before the cut cold and whole when a prune pass drops it", async () => {
 		using dir = TempDir.createSync("@omp-cold-readers-");
 		const now = Date.now();
 		const file = await prunableResultSession(dir.path(), now);
@@ -338,20 +383,19 @@ describe("readers of the recent turns read no older body", () => {
 		if (r1?.type !== "message") throw new Error("r1 missing");
 		expect(isColdEntry(r1)).toBe(true);
 
-		// The post-turn prune pass reads the branch from the cut on, where `r1` is not: maintenance reads no body
-		// before the cut. The real pass gets the cold `r1` once, ahead of the entries it reads, with its own tokenizer
-		// and config: its selection blanks `r1`, and the setter, the prune record and the recooling act on it as on a
-		// result the pass found itself.
-		const realPrune = pruning.pruneSupersededToolResults;
-		const prune = vi.spyOn(pruning, "pruneSupersededToolResults");
-		prune.mockImplementationOnce((entries, tokenizer, config) => realPrune([r1, ...entries], tokenizer, config));
 		await finishTurnWithPrunePass(sessionManager, dir.path(), now);
 
-		expect(isColdEntry(r1)).toBe(true);
+		const prunes = sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+		expect({
+			prunes: prunes.length,
+			cold: isColdEntry(r1),
+			hydrations: sessionManager.coldStoreStats().hydrations,
+		}).toEqual({ prunes: 1, cold: true, hydrations: 0 });
 		if (r1.message.role !== "toolResult") throw new Error("r1 is not a tool result");
-		expect(r1.message.prunedAt).toBeNumber();
-		expect(JSON.stringify(r1.message)).not.toContain(PRUNABLE_RESULT_TEXT);
-		// Whatever way the prune was persisted, a resume reads the same blanked result.
+		expect(r1.message.content).toEqual([{ type: "text", text: PRUNABLE_RESULT_TEXT }]);
+		// The transcript keeps the result: a resume reads what the live entry holds.
 		await sessionManager.flush();
 		const persisted = await open(file, false);
 		const persistedR1 = persisted.getEntry("r1");

@@ -2493,7 +2493,7 @@ async function copyLastTurn(file: string, id: string, storage: SessionStorage): 
 }
 
 /**
- * The stored copies of session `id`: the id table's rows at any path (SQL and Redis storage), from `tableRead` when
+ * The stored copies of session `id`: the id table's rows at any path (SQL storage), from `tableRead` when
  * the lookup read them just before; on a storage with no id table, the files of `dir` that may hold it
  * ({@link sameDirectoryCopies}); and on file storage its `gc --archive` copies. Only file storage keeps archives
  * (`gc --archive` refuses any other) and only it restores one when it is opened, so no other storage counts them.
@@ -3137,7 +3137,7 @@ async function familyContinuation(
 /**
  * The session with id `id` in directory `dir`, the directory as it is loaded (loaded first when it is
  * not), judged by its stored header: the files of `dir` named `<time>_<id>.jsonl` first, then the files
- * the store's id table names for `id` (`findPathsById`, SQL and Redis storage) under `dir`, whatever
+ * the store's id table names for `id` (`findPathsById`, SQL storage) under `dir`, whatever
  * their names say and whether or not the store's view held them (a row is a hint, each confirmed by its
  * header), then the other files whose names hold no id (a session resumed by path keeps writing
  * `current.jsonl`, and an older build wrote no row). No other file named for another id is read. A
@@ -3594,10 +3594,27 @@ async function idTablePrefixFiles(idPrefix: string, storage: SessionStorage): Pr
 	return rows?.map(row => row.path).filter(file => file.endsWith(".jsonl"));
 }
 
-/** The files of `files` directly in a project directory under `sessionsRoot`, as a listing of every project's sessions takes them. */
+/** The files of `files` directly in a directory under `sessionsRoot`: a project's, or one that holds a session's artifacts ({@link sessionsInProjectDirs}). */
 function inProjectDirs(files: readonly string[], sessionsRoot: string): string[] {
 	const root = path.resolve(sessionsRoot);
 	return files.filter(file => path.dirname(path.resolve(path.dirname(file))) === root);
+}
+
+/**
+ * The files of `files` directly in a project directory under `sessionsRoot`, as a listing of every project's sessions
+ * takes them: a directory beside its `<name>.jsonl` holds that session's artifacts, its subagents' transcripts among
+ * them ({@link scanBucketFiles}). At most one read of the store finds those `<name>.jsonl` of all the directories.
+ */
+async function sessionsInProjectDirs(
+	files: readonly string[],
+	sessionsRoot: string,
+	storage: SessionStorage,
+): Promise<string[]> {
+	const direct = inProjectDirs(files, sessionsRoot);
+	if (direct.length === 0) return direct;
+	const owners = new Set(direct.map(file => `${path.dirname(file)}.jsonl`));
+	await storage.load?.({ paths: [...owners] });
+	return direct.filter(file => !storage.existsSync(`${path.dirname(file)}.jsonl`));
 }
 
 /**
@@ -3611,7 +3628,7 @@ async function idTableSessionFiles(
 	storage: SessionStorage,
 ): Promise<string[] | undefined> {
 	const files = await idTablePrefixFiles(idPrefix, storage);
-	return files && inProjectDirs(files, sessionsRoot);
+	return files && sessionsInProjectDirs(files, sessionsRoot, storage);
 }
 
 /** Validate id-table hints with the strict stored-header reader, never the lenient listing parser. */
@@ -3828,9 +3845,10 @@ export async function sessionFilesForIdPrefix(
 				return named === undefined || named.id.toLowerCase().startsWith(key);
 			}),
 		],
-		others: inProjectDirs(
+		others: await sessionsInProjectDirs(
 			rows.filter(file => dirOf(file) !== ownDir),
 			sessionsRoot,
+			storage,
 		),
 	};
 }
@@ -4044,10 +4062,10 @@ async function sessionHoldingId(
  * project directory by name too, from a whole load. `localDir` is refreshed
  * once unless `options.refresh` is false (then loaded only when the store has
  * not loaded it), and its orphaned backups are recovered first, as
- * {@link listSessions} does. A store that refreshes a directory and reads its
- * id table in one operation (`refreshAndFindPathsById`, Redis storage) does
- * the refresh and the id read in it, which reads the table afresh at every
- * call. With `refresh: false`, an answer the caller's check read
+ * {@link listSessions} does. Redis storage has no id table: one operation
+ * (`refreshAndFindPathsById`) refreshes `localDir` and loads the other
+ * project directories for the pick by name, afresh at every call. With
+ * `refresh: false`, an answer the caller's check read
  * (`options.idRead`) stands in for the id read. A store that fails a load, or
  * its id read, fails the lookup; a directory that cannot be listed holds no
  * match, as in a listing.
@@ -4310,7 +4328,7 @@ async function resolveKeyPrefix(
 			if (local) return { session: local, scope: "local" };
 			if (!globalToo) return undefined;
 			const sessionsRoot = getSessionsDir();
-			const projectFiles = inProjectDirs(files, sessionsRoot);
+			const projectFiles = await sessionsInProjectDirs(files, sessionsRoot, storage);
 			prefixRead.read = true;
 			prefixRead.files = projectFiles;
 			const direct = new Set(projectFiles);

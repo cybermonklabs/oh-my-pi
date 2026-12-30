@@ -1561,7 +1561,8 @@ export class BtwController {
 			this.#storeKey = key;
 		}
 		this.#storeSession = this.#viewSession;
-		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
+		const manager = this.#sessionManager;
+		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, { scope, storeMask: () => manager.storeMask() });
 		const pending = this.#storePromise;
 		try {
 			const store = await pending;

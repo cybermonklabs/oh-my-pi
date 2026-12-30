@@ -1,17 +1,15 @@
 /**
- * A SQL or Redis session store whose backend a test watches: what the store
- * hands its backend and takes back from it ({@link BackendWatch}), reached by
- * slotting a class in for one `create()` ({@link openWatched}), over a table
- * or key prefix of its own that `close()` removes ({@link openStore}).
+ * A SQL session store whose backend a test watches: what the store hands its
+ * backend and takes back from it ({@link BackendWatch}), reached by slotting a
+ * class in for one `create()` ({@link openWatched}), over a table of its own
+ * that `close()` removes ({@link openStore}).
  */
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { RedisClient } from "bun";
 import { Longest, recordMethod } from "./longest-value";
 import { dropSessionStoreTables, openTestSqlClient } from "./sql-session-storage";
 
@@ -121,38 +119,21 @@ export function openWatched<S>(Storage: object, create: () => Promise<S>, watch:
 	}
 }
 
-/** The store {@link openStore} opens: SQL storage on one of its adapters, or Redis storage. */
-export type StoreKind = SqlSessionStorageAdapter | "redis";
-
-/** One case's store: a storage over a table or key prefix of its own, and the cleanup that removes them. */
+/** One case's store: a storage over a table of its own, and the cleanup that removes it. */
 export interface WatchedStore {
-	/** Either reads in chunks, so the stored copy is checked without being joined. */
-	readonly storage: RedisSessionStorage | SqlSessionStorage;
+	readonly storage: SqlSessionStorage;
 	close(): Promise<void>;
 }
 
 let storeSeq = 0;
 
 /** A store on `kind` at `url` (any value for SQLite, whose database file is a fresh one), its backend watched by `watch`. */
-export async function openStore(kind: StoreKind, url: string, watch: BackendWatch): Promise<WatchedStore> {
+export async function openStore(
+	kind: SqlSessionStorageAdapter,
+	url: string,
+	watch: BackendWatch,
+): Promise<WatchedStore> {
 	const name = `omp_watched_store_${process.pid}_${Date.now().toString(36)}_${storeSeq++}`;
-	if (kind === "redis") {
-		const client = new RedisClient(url);
-		const prefix = `${name}:`;
-		const storage = await openWatched(
-			RedisSessionStorage,
-			() => RedisSessionStorage.create({ client, prefix }),
-			watch,
-		);
-		return {
-			storage,
-			close: async () => {
-				await storage.drain().catch(() => {});
-				for (const key of (await client.send("KEYS", [`${prefix}*`])) as string[]) await client.send("DEL", [key]);
-				client.close();
-			},
-		};
-	}
 	const dir = kind === "sqlite" ? TempDir.createSync("@omp-watched-store-db-") : undefined;
 	const client = openTestSqlClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url);
 	const leaseTable = `${name}_leases`;

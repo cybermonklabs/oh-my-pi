@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -861,6 +862,15 @@ describe("images of a conversation on Anthropic's API", () => {
 		const elsewhere = await kit.start({ sessionManager: foreign, settings: settings(), model: haiku });
 		await elsewhere.sendUserMessage([{ type: "text", text: "one more" }, png(200, 16)]);
 		await elsewhere.dispose();
+		// While this session holds its file, a second writer goes on in a copy. Its turn reaches the file as from a
+		// process that held the session meanwhile.
+		const lines = async (journal: string) => (await Bun.file(journal).text()).split("\n").filter(Boolean);
+		const known = new Set((await lines(file)).map(line => JSON.parse(line).id));
+		const added = (await lines(foreign.getSessionFile()!)).filter(line => {
+			const { type, id } = JSON.parse(line);
+			return type !== "session" && id !== undefined && !known.has(id);
+		});
+		await fs.appendFile(file, `${added.join("\n")}\n`);
 		await session.reload();
 
 		expect((await send("go on")).images).toBe(76);

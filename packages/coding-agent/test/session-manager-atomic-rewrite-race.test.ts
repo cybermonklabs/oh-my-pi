@@ -21,12 +21,10 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import {
-	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
-	toToolResultPruneData,
-} from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
+import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
+import { LEASE_BACKENDS, openLeaseDb } from "./session/sql-session-lease-fixture";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -476,10 +474,9 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const ours = await openFile(contested, tempDir.path());
 		const theirs = await openFile(contested, tempDir.path());
 		const notice = "[pruned: superseded listing]";
-		theirs.appendCustomEntry(
-			TOOL_RESULT_PRUNE_CUSTOM_TYPE,
-			toToolResultPruneData([{ entryId: resultId, notice, prunedAt: 5 }]),
-		);
+		theirs.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, {
+			results: [{ entryId: resultId, notice, prunedAt: 5 }],
+		});
 		await theirs.close();
 		const resultOf = (manager: SessionManager) => {
 			const entry = manager.getEntry(resultId);
@@ -716,6 +713,18 @@ async function batchManager(...customTypes: string[]) {
 	return { storage, manager, ids, sessionFile: fileOf(manager) };
 }
 
+/** Names the session `title` once the record of a shake of `entryId` is staged and before its write settles, stored or refused. */
+async function setTitleDuringShake(manager: SessionManager, entryId: string, title: string): Promise<void> {
+	let renamed: Promise<boolean> | undefined;
+	const shake = manager.appendShakeDelta({ at: 5, ops: [{ kind: "thinking", entryId }] }, () => {
+		queueMicrotask(() => {
+			renamed = manager.setSessionName(title, "user");
+		});
+	});
+	await shake.catch(error => expect(error).toMatchObject({ message: "append refused" }));
+	expect(await renamed).toBe(true);
+}
+
 const hasCustom = (manager: SessionManager, type: string) =>
 	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
 
@@ -759,6 +768,40 @@ describe("SessionManager atomic entry batches", () => {
 			await manager.close();
 		}
 	});
+
+	it.each(["stored", "refused"])("keeps a title set while a shake is being written (%s)", async outcome => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage(assistant("answer"));
+		await manager.ensureOnDisk();
+		await manager.setSessionName("before", "user");
+		if (outcome === "refused") {
+			vi.spyOn(storage, "appendSync").mockImplementationOnce(() => {
+				throw new Error("append refused");
+			});
+		}
+		await setTitleDuringShake(manager, last, "during");
+		await manager.close();
+		const reopened = await SessionManager.open(fileOf(manager), "/sessions", storage);
+		expect(reopened.getSessionName()).toBe("during");
+		await reopened.close();
+	});
+
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		it.skipIf(!url)(`keeps a title set while a shake is being written (${adapter})`, async () => {
+			await using db = await openLeaseDb(adapter, url!);
+			const manager = SessionManager.create("/cwd", "/sessions", await db.open());
+			const last = manager.appendMessage(assistant("answer"));
+			await manager.ensureOnDisk();
+			await manager.setSessionName("before", "user");
+			await setTitleDuringShake(manager, last, "during");
+			await manager.close();
+			expect((await db.row(fileOf(manager)))?.title).toBe("during");
+			const reopened = await SessionManager.open(fileOf(manager), "/sessions", await db.open());
+			expect(reopened.getSessionName()).toBe("during");
+			await reopened.close();
+		});
+	}
 
 	it("restores the exact active branch when an atomic batch publish fails", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");

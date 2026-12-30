@@ -1,29 +1,25 @@
 /**
  * Contract: the positions by id a session keeps for its active branch (`BranchFacts.positions`), which the cold policy,
- * the cut search, the user-turn marks, the recheck of the branch facts, the re-cool, the prune commit and the transcript
- * redraw read, answer every lookup as a Map from each id on the branch to its index there answers: over appends at the
- * leaf, forks, compactions, `/clear` boundaries, moves of the leaf, an id that entries on two branches share, ids whose
- * 32-bit hash is the same, and ids that are not strings, which a journal's unchecked fields can hold (a rollover
- * compaction without `firstKeptEntryId` among them). A lookup of one of two ids of one hash never answers with the
- * other's position, as a table that trusted the hash would. For a branch of 150,000 entries they hold fewer bytes than
- * a Map of them, in storage a collection does not scan.
+ * the cut search, the recheck of the branch facts, the re-cool and the prune commit read, answer every lookup as a Map
+ * from each id on the branch to its index there answers: over appends at the leaf, forks, compactions, `/clear`
+ * boundaries, moves of the leaf, an id that entries on two branches share, ids whose 32-bit hash is the same, and ids
+ * that are not strings, which a journal's unchecked fields can hold (a rollover compaction without `firstKeptEntryId`
+ * among them). A lookup of one of two ids of one hash never answers with the other's position, as a table that trusted
+ * the hash would. For a branch of 150,000 entries they hold fewer bytes than a Map of them, in storage a collection
+ * does not scan.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { heapStats } from "bun:jsc";
 import * as path from "node:path";
-import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import {
 	type BranchFacts,
 	belongsColdUnder,
 	coldRules,
-	compactionRolloverRequest,
+	compactionRolloverRequests,
 	readCompactions,
 } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
-import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
@@ -35,7 +31,6 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../helpers/agent-session-9";
 import { collectGarbage } from "../helpers/heap-snapshot";
-import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 
 const AT = "2026-12-01T08:00:00.000Z";
 /** The custom type of an entry that no branch fact records. */
@@ -222,7 +217,7 @@ function expectMapAnswers(
 			firstReadCompaction: rules.firstReadCompaction,
 			kept: [...rules.kept].map(entry => branch.indexOf(entry)).sort((a, b) => a - b),
 			rollovers: readCompactions(branch, undefined, withFacts).distinct.map(at =>
-				at ? compactionRolloverRequest(branch, at.entry as CompactionEntry, at.index, withFacts) : -1,
+				at ? compactionRolloverRequests(branch, at.entry as CompactionEntry, at.index, withFacts) : [],
 			),
 			stored: inserted.map(entry => belongsColdUnder(rules, entry, positionOn(positions, branch, entry))),
 		};
@@ -257,27 +252,16 @@ async function settledHeap(): Promise<{ cells: number; bytes: number }> {
 	return { cells: objectCount, bytes: heapSize };
 }
 
-const CALL: AssistantMessage = {
+const REPLY: AssistantMessage = {
 	role: "assistant",
-	content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "make" } }],
+	content: [{ type: "text", text: "done" }],
 	api: "anthropic-messages",
 	provider: "anthropic",
 	model: "claude-sonnet",
 	usage: ZERO_USAGE,
-	stopReason: "toolUse",
+	stopReason: "stop",
 	timestamp: STARTED - 4_000,
 };
-
-const RESULT: ToolResultMessage = {
-	role: "toolResult",
-	toolCallId: "call-1",
-	toolName: "bash",
-	content: [{ type: "text", text: "ok" }],
-	isError: false,
-	timestamp: STARTED + 1_500,
-};
-
-const REPLY: AssistantMessage = { ...CALL, content: [{ type: "text", text: "done" }], stopReason: "stop" };
 
 describe("the active branch's positions by id", () => {
 	// A position for another entry of the id's hash, or for an entry the branch no longer holds, would move the cut,
@@ -428,89 +412,6 @@ describe("the active branch's positions by id", () => {
 	});
 });
 
-describe("a transcript redraw from an entry", () => {
-	beforeAll(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
-	afterAll(() => {
-		resetSettingsForTest();
-	});
-
-	// The redraw dates a call from its newest start marker on the branch from the entry it draws from on. The position
-	// of another entry of that entry's hash would date the call from a marker before it.
-	it("dates a call only from a start marker after the entry it draws from, when an earlier entry's id shares its hash", async () => {
-		const [early, late] = collidingPairs()[0]!;
-		using dir = TempDir.createSync("@omp-branch-positions-");
-		const file = path.join(dir.path(), "sessions", "2026-12-01T08-00-00-000Z_branch-positions.jsonl");
-		const iso = (seconds: number) => new Date(STARTED + seconds * 1_000).toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "branch-positions",
-			timestamp: iso(-10),
-			cwd: dir.path(),
-		};
-		// The call's start marker, a prompt, the prompt the transcript is drawn from, the call and its result.
-		const lines = [
-			header,
-			{
-				type: "custom",
-				id: early,
-				parentId: null,
-				timestamp: iso(0),
-				customType: TOOL_EXECUTION_START_CUSTOM_TYPE,
-				data: { toolCallId: "call-1", toolName: "bash", startedAt: new Date(STARTED).toISOString() },
-			},
-			{
-				type: "message",
-				id: "a0000002",
-				parentId: early,
-				timestamp: iso(1),
-				message: { role: "user", content: [{ type: "text", text: "run it" }], timestamp: STARTED - 5_000 },
-			},
-			{
-				type: "message",
-				id: late,
-				parentId: "a0000002",
-				timestamp: iso(2),
-				message: { role: "user", content: [{ type: "text", text: "run it again" }], timestamp: STARTED - 4_500 },
-			},
-			{ type: "message", id: "a0000004", parentId: late, timestamp: iso(3), message: CALL },
-			{ type: "message", id: "a0000005", parentId: "a0000004", timestamp: iso(4), message: RESULT },
-		];
-		await Bun.write(file, lines.map(line => `${JSON.stringify(line)}\n`).join(""));
-		const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		try {
-			expect(ids(manager.getBranch())).toEqual([early, "a0000002", late, "a0000004", "a0000005"]);
-			const elapsedFrom = (from: string): unknown[] => {
-				const ctx = createInteractiveModeContext({ sessionManager: manager });
-				new UiHelpers(ctx).renderSessionContext({ messages: [CALL, RESULT] } as SessionContext, {
-					transcriptFromEntryId: from,
-				});
-				const elapsed: unknown[] = [];
-				for (const block of ctx.shell.transcript.blocks()) {
-					const entry = ctx.transcriptEntry(block);
-					if (entry?.kind === "tool") elapsed.push(entry.tool.call?.state().elapsedMs);
-				}
-				return elapsed;
-			};
-			expect(elapsedFrom(early)).toEqual([1_500]);
-			expect(elapsedFrom(late)).toEqual([undefined]);
-			// Control: with positions that trust the hash, the redraw from `late` starts at `early` and dates the call
-			// from the marker there.
-			const facts = manager.getBranchFacts();
-			const trusting = new HashOnlyPositions(manager.getBranchView());
-			manager.getBranchFacts = () => ({ ...facts, positions: trusting });
-			expect(elapsedFrom(late)).toEqual([1_500]);
-		} finally {
-			await manager.close();
-		}
-	});
-});
-
 describe("a journal whose rollover compaction names no kept entry", () => {
 	// A journal's load checks no compaction field, and the cold policy the load runs looks the kept id of the newest
 	// rollover compaction up in the positions: a lookup that threw would refuse to open the session.
@@ -563,7 +464,7 @@ describe("a journal whose rollover compaction names no kept entry", () => {
 				return {
 					cut: rules.cut,
 					kept: [...rules.kept].map(entry => branch.indexOf(entry)).sort((a, b) => a - b),
-					rollover: compactionRolloverRequest(branch, compaction, 2, withFacts),
+					rollover: compactionRolloverRequests(branch, compaction, 2, withFacts),
 				};
 			});
 			expect(looked).toEqual(scanned);

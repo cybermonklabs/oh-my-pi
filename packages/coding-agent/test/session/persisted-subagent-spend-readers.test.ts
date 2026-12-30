@@ -17,10 +17,6 @@ import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionSpend, spendSinceFork } from "@oh-my-pi/pi-coding-agent/session/session-spend";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import {
-	type BuiltinSlashCommandRuntime,
-	executeViewedBuiltinSlashCommand,
-} from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -181,7 +177,7 @@ describe("readers of a resumed session's tree spend", () => {
 		expect(text.split("\n")).toContain(`AI credits (reported): ${formatAiuCredits(TREE_AIU, 4)}`);
 	});
 
-	it("focused Worker /usage leaves Grand owned and counted by the main session", async () => {
+	it("a subagent session's /usage leaves its child owned and counted by the main session", async () => {
 		const file = await writeRoot("focused-usage");
 		const workerFile = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
 		await writeSession(
@@ -208,12 +204,14 @@ describe("readers of a resumed session's tree spend", () => {
 		sessions.push(worker);
 		vi.spyOn(worker, "fetchUsageReports").mockResolvedValue(null);
 		const runtime = {
-			ctx: {
-				viewSession: worker,
-				showStatus: () => {},
-				showCommandReport: () => {},
-			},
-		} as unknown as BuiltinSlashCommandRuntime;
+			session: worker,
+			sessionManager: worker.sessionManager,
+			settings: worker.settings,
+			cwd: tempDir.path(),
+			output: () => {},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		} satisfies SlashCommandRuntime;
 		const assertMainSpend = () => {
 			expect(AgentRegistry.global().get("Grand")?.history?.rootSessionId).toBe(mainId);
 			expect(main.sessionManager.getUsageStatistics().cost).toBe(1);
@@ -221,7 +219,7 @@ describe("readers of a resumed session's tree spend", () => {
 			expect(main.getSessionAiu()).toEqual({ nano: 7_000_000_000, unknownCalls: 0 });
 		};
 		assertMainSpend();
-		expect(await executeViewedBuiltinSlashCommand("/usage", runtime)).toBe(true);
+		await buildUsageReportText(runtime);
 		await main.hydratePersistedSubagents();
 		assertMainSpend();
 	});

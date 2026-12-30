@@ -353,11 +353,11 @@ describe("entry patch records and the readers of a session", () => {
 			},
 		]);
 		const continuedOf = (manager: SessionManager) =>
-			messagesOf(manager).map(message => (message.role === "assistant" ? message.continued : undefined));
+			messagesOf(manager).map(message => ("continued" in message ? message.continued : undefined));
 		const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 		});
-		let resumed: (true | undefined)[];
+		let resumed: unknown[];
 		try {
 			resumed = continuedOf(manager);
 			await manager.rewriteEntries();

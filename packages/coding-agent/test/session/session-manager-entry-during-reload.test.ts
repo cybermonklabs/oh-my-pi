@@ -2,9 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 
@@ -34,14 +37,21 @@ const assistant = (text: string) => ({
 const texts = (manager: SessionManager): string[] =>
 	manager
 		.getBranch()
-		.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [String(entry.message.content)] : []));
+		.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "user" ? [String(entry.message.content)] : [],
+		);
 
 async function openStore(kind: string): Promise<SessionStorage> {
 	if (kind === "a file") return new FileSessionStorage();
+	if (kind === "memory") return new MemorySessionStorage();
 	const url = process.env.OMP_TEST_SQL_POSTGRES_URL;
 	if (!url) throw new Error("OMP_TEST_SQL_POSTGRES_URL is not set");
 	const client = new SQL(url, { max: 2 });
-	const storage = await SqlSessionStorage.create({ client, claims: true, table: `reload_${process.pid}_${Date.now()}` });
+	const storage = await SqlSessionStorage.create({
+		client,
+		claims: true,
+		table: `reload_${process.pid}_${Date.now()}`,
+	});
 	cleanup.push(async () => {
 		await storage.drain();
 		await client.end();
@@ -49,49 +59,164 @@ async function openStore(kind: string): Promise<SessionStorage> {
 	return storage;
 }
 
+interface Reload {
+	dir: string;
+	file: string;
+	storage: SessionStorage;
+}
+
+/**
+ * A session of one turn, and a reload of it that records a turn just before each adoption `recordsAt` answers for.
+ * `recorded` runs once the first of those turns is stored; `asks` gives the path the reload names.
+ */
+async function reloadRecording(
+	kind: string,
+	recordsAt: (read: number) => boolean,
+	during: {
+		recorded?: (reload: Reload) => Promise<unknown>;
+		asks?: (reload: Reload) => string | Promise<string>;
+	} = {},
+) {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reload-"));
+	cleanup.push(() => fs.rm(dir, { recursive: true, force: true }));
+	const storage = await openStore(kind);
+	const manager = SessionManager.create(dir, dir, storage);
+	manager.appendMessage(user("before"));
+	manager.appendMessage(assistant("answer"));
+	await manager.flush();
+	const file = manager.getSessionFile()!;
+	const id = manager.getSessionId();
+	const asked = (await during.asks?.({ dir, file, storage })) ?? file;
+	const recorded: string[] = [];
+	// Each read of the session is preceded by one drain of the store and followed by another.
+	const drain = storage.drain.bind(storage);
+	let drains = 0;
+	storage.drain = async drained => {
+		const read = ++drains / 2;
+		if (Number.isInteger(read) && recordsAt(read)) {
+			recorded.push(`meanwhile ${read}`);
+			manager.appendMessage(user(`meanwhile ${read}`));
+		}
+		await drain(drained);
+		if (recorded.length === 1 && during.recorded) {
+			const step = during.recorded;
+			during.recorded = undefined;
+			await drain(drained);
+			await step({ dir, file, storage });
+		}
+	};
+	const outcome = await manager.setSessionFile(asked).then(
+		() => "adopted",
+		error => (error as Error).name,
+	);
+	storage.drain = drain;
+	const shown = texts(manager);
+	const sameId = manager.getSessionId() === id;
+	manager.appendMessage(user("after"));
+	manager.appendMessage(assistant("last"));
+	await manager.close();
+	const again = await SessionManager.open(manager.getSessionFile()!, undefined, storage);
+	const stored = texts(again);
+	await again.close();
+	return { outcome, recorded, shown, stored, sameId, dir, file, storage };
+}
+
+/** Another session's transcript, with one turn. */
+const otherSession = (cwd: string): string => {
+	const timestamp = new Date().toISOString();
+	return [
+		{ type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp, cwd },
+		{
+			type: "message",
+			id: "other-1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "other", timestamp: 1 },
+		},
+	]
+		.map(line => `${JSON.stringify(line)}\n`)
+		.join("");
+};
+const KEPT = {
+	outcome: "adopted",
+	sameId: true,
+	shown: ["before", "meanwhile 1"],
+	stored: ["before", "meanwhile 1", "after"],
+};
+
 for (const kind of ["a file", "PostgreSQL"]) {
-	test.skipIf(kind === "PostgreSQL" && !process.env.OMP_TEST_SQL_POSTGRES_URL)(
-		`a turn recorded while ${kind} is read again stays in the session once, on its branch`,
+	const testStore = test.skipIf(kind === "PostgreSQL" && !process.env.OMP_TEST_SQL_POSTGRES_URL);
+
+	testStore(
+		`a turn recorded after ${kind} was read again, before the read is adopted, stays on the branch`,
 		async () => {
-			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reload-"));
-			cleanup.push(() => fs.rm(dir, { recursive: true, force: true }));
-			const storage = await openStore(kind);
-			const faults: string[] = [];
-			let settledAt = -1;
-			for (let turn = 0; settledAt < 0 || turn <= settledAt; turn++) {
-				const manager = SessionManager.create(dir, path.join(dir, `s${turn}`), storage);
-				for (let index = 0; index < 40; index++) {
-					manager.appendMessage(user(`before ${index}`));
-					manager.appendMessage(assistant(`answer ${index} ${"x".repeat(2_000)}`));
-				}
-				await manager.flush();
-				const file = manager.getSessionFile()!;
-				let settled = false;
-				const reload = manager.setSessionFile(file).finally(() => {
-					settled = true;
-				});
-				for (let step = 0; step < turn && !settled; step++) await setImmediate();
-				if (settled) settledAt = turn;
-				manager.appendMessage(user("meanwhile"));
-				await reload;
-				const inMemory = texts(manager).filter(text => text === "meanwhile").length;
-				manager.appendMessage(user("after"));
-				manager.appendMessage(assistant("last"));
-				await manager.flush();
-				const onBranch = texts(manager);
-				await manager.close();
-				const again = await SessionManager.open(file, undefined, storage);
-				const stored = texts(again);
-				await again.close();
-				const seen = [inMemory, ...[onBranch, stored].map(list => list.filter(text => text === "meanwhile").length)];
-				if (seen.some(count => count !== 1) || !stored.includes("after")) faults.push(`step ${turn}: ${seen.join("/")}`);
-			}
-			expect({ faults: faults.slice(0, 12), count: faults.length, steps: settledAt }).toEqual({
-				faults: [],
-				count: 0,
-				steps: settledAt,
+			const { outcome, shown, stored } = await reloadRecording(kind, read => read === 1);
+			expect({ outcome, shown, stored }).toEqual({
+				outcome: "adopted",
+				shown: ["before", "meanwhile 1"],
+				stored: ["before", "meanwhile 1", "after"],
 			});
 		},
-		300_000,
+	);
+
+	testStore(`a turn during the first read of ${kind} and one during the second both stay on the branch`, async () => {
+		const { outcome, shown, stored } = await reloadRecording(kind, read => read <= 2);
+		expect({ outcome, shown, stored }).toEqual({
+			outcome: "adopted",
+			shown: ["before", "meanwhile 1", "meanwhile 2"],
+			stored: ["before", "meanwhile 1", "meanwhile 2", "after"],
+		});
+	});
+
+	testStore(`a session in ${kind} that records during every read keeps its state and every turn`, async () => {
+		const { outcome, recorded, shown, stored } = await reloadRecording(kind, () => true);
+		expect(outcome).toBe("SessionStillWrittenError");
+		expect(recorded.length).toBeGreaterThan(1);
+		expect(shown).toEqual(["before", ...recorded]);
+		expect(stored).toEqual(["before", ...recorded, "after"]);
+	});
+}
+
+test("a session whose journal goes while a reload reads it twice keeps its id and writes every turn back", async () => {
+	const { outcome, sameId, shown, stored } = await reloadRecording("a file", read => read === 1, {
+		recorded: ({ file }) => fs.unlink(file),
+	});
+	expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
+});
+
+test("a session whose journal becomes another session's while a reload reads it twice writes no turn there", async () => {
+	const { outcome, sameId, shown, stored, file } = await reloadRecording("a file", read => read === 1, {
+		recorded: ({ dir, file }) => fs.writeFile(file, otherSession(dir)),
+	});
+	expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
+	expect(await fs.readFile(file, "utf8")).not.toContain("after");
+});
+
+test("a reload through a symbolic link keeps a turn recorded during the read", async () => {
+	const { outcome, sameId, shown, stored } = await reloadRecording("a file", read => read === 1, {
+		asks: async ({ dir, file }) => {
+			const link = path.join(dir, "link.jsonl");
+			await fs.symlink(file, link);
+			return link;
+		},
+	});
+	expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
+});
+
+for (const kind of ["memory", "PostgreSQL"]) {
+	const testStore = test.skipIf(kind === "PostgreSQL" && !process.env.OMP_TEST_SQL_POSTGRES_URL);
+
+	testStore(
+		`a reload from ${kind} reads the same key twice when another spelling of it appears in between`,
+		async () => {
+			const spelled = ({ dir, file }: Reload): string => `${dir}/./${path.basename(file)}`;
+			const reload = await reloadRecording(kind, read => read === 1, {
+				asks: spelled,
+				recorded: reload => reload.storage.writeText(spelled(reload), otherSession(reload.dir)),
+			});
+			const { outcome, sameId, shown, stored } = reload;
+			expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
+			expect(await reload.storage.readText(spelled(reload))).not.toContain("after");
+		},
 	);
 }

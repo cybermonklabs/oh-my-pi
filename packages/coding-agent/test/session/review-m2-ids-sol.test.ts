@@ -1,6 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { RedisClient } from "bun";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -17,44 +15,20 @@ const backends = [
 	{ name: "sqlite", url: "sqlite" },
 	{ name: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 	{ name: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
-	{ name: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ];
 async function open(name: string, url: string) {
-	if (name !== "redis") {
-		const db = await openLeaseDb(name as SqlSessionStorageAdapter, url);
-		const storage = await db.open({ claims: false });
-		return {
-			storage,
-			another: () => db.open({ claims: false }),
-			rows: async () =>
-				(await db.sql(`SELECT path, session_id FROM ${db.table}_ids ORDER BY path`)).map(r => [
-					String(r.path),
-					String(r.session_id),
-				]),
-			async [Symbol.asyncDispose]() {
-				await db[Symbol.asyncDispose]();
-			},
-		};
-	}
-	const client = new RedisClient(url);
-	const prefix = `review-sol:${crypto.randomUUID()}:`;
-	await RedisSessionStorage.enablePathIndex({ client, prefix });
-	const storage = await RedisSessionStorage.create({ client, prefix });
-	// Stores open without loading paths; these cases open writers on P synchronously.
-	await storage.refresh({ paths: [P] });
+	const db = await openLeaseDb(name as SqlSessionStorageAdapter, url);
+	const storage = await db.open({ claims: false });
 	return {
 		storage,
-		another: async () => {
-			const other = await RedisSessionStorage.create({ client, prefix });
-			await other.refresh({ paths: [P] });
-			return other;
-		},
-		rows: async () => Object.entries(await client.hgetall(`${prefix}ids`)).sort(),
+		another: () => db.open({ claims: false }),
+		rows: async () =>
+			(await db.sql(`SELECT path, session_id FROM ${db.table}_ids ORDER BY path`)).map(r => [
+				String(r.path),
+				String(r.session_id),
+			]),
 		async [Symbol.asyncDispose]() {
-			await storage.drain().catch(() => {});
-			const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-			if (keys.length) await client.send("DEL", keys);
-			client.close();
+			await db[Symbol.asyncDispose]();
 		},
 	};
 }
@@ -97,8 +71,7 @@ for (const b of backends)
 			await h.storage.writeText(P, body);
 			expect(JSON.parse((await h.storage.readText(P)).split("\n")[0]).id).toBe(A);
 			console.log("LONG_HEADER", b.name, JSON.stringify(await h.rows()));
-			// Changed: the header line counts only when it ends within the file's first 64 KiB, the store's window on every
-			// path, so a header line longer than that gives no row.
+			// The header line counts only when it ends within the file's first 64 KiB, the store's window on every path.
 			expect(await h.rows()).toEqual([]);
 		});
 		it.skipIf(!b.url)("a batch landing at zero after a peer truncate uses the new header", async () => {
@@ -132,101 +105,3 @@ for (const b of backends)
 			expect((await h.storage.findPathsByIdPrefix("01a1"))?.map(r => r.path)).toEqual([dst]);
 		});
 	});
-
-describe("redis script failures", () => {
-	it.skipIf(!process.env.OMP_TEST_REDIS_URL)(
-		"failed first append cannot leave header bytes without their row",
-		async () => {
-			const client = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
-			const prefix = `review-sol:${crypto.randomUUID()}:`;
-			await RedisSessionStorage.enablePathIndex({ client, prefix });
-			const storage = await RedisSessionStorage.create({ client, prefix });
-			// Load the writer's path before deliberately breaking the metadata key.
-			await storage.refresh({ paths: [P] });
-			try {
-				await client.set(prefix + "meta", "wrong type");
-				const writer = storage.openWriter(P);
-				await expect(writer.append(header(A))).rejects.toThrow(/WRONGTYPE/);
-				await writer.close().catch(() => {});
-				await storage.drain().catch(() => {});
-				const body = await client.get(prefix + "file:" + P);
-				const row = await client.hget(prefix + "ids", P);
-				console.log("REDIS_FAILED_APPEND", JSON.stringify({ body, row }));
-				expect(row).toBe(body ? A : null);
-			} finally {
-				const keys = (await client.send("KEYS", [prefix + "*"])) as string[];
-				if (keys.length) await client.send("DEL", keys);
-				client.close();
-			}
-		},
-	);
-	it.skipIf(!process.env.OMP_TEST_REDIS_URL)(
-		"a denied index-set write cannot leave a half-published id row",
-		async () => {
-			const admin = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
-			const prefix = `review-sol:${crypto.randomUUID()}:`;
-			const user = `review_sol_${crypto.randomUUID().replaceAll("-", "")}`;
-			let client: RedisClient | undefined;
-			try {
-				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
-				const secret = crypto.randomUUID();
-				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-zadd"]);
-				const url = new URL(process.env.OMP_TEST_REDIS_URL!);
-				url.username = user;
-				url.password = secret;
-				client = new RedisClient(url.toString());
-				const storage = await RedisSessionStorage.create({ client, prefix });
-				await expect(storage.writeText(P, header(A))).rejects.toThrow();
-				await storage.drain().catch(() => {});
-				const body = await admin.get(prefix + "file:" + P);
-				const row = await admin.hget(prefix + "ids", P);
-				const byId = await storage.findPathsById(A);
-				console.log("REDIS_DENIED_ID_INDEX_WRITE", JSON.stringify({ body, row, byId }));
-				expect(byId?.map(r => r.path)).toEqual(body ? [P] : []);
-			} finally {
-				client?.close();
-				await admin.send("ACL", ["DELUSER", user]);
-				const keys = (await admin.send("KEYS", [prefix + "*"])) as string[];
-				if (keys.length) await admin.send("DEL", keys);
-				admin.close();
-			}
-		},
-	);
-	it.skipIf(!process.env.OMP_TEST_REDIS_URL)(
-		"a denied metadata delete cannot leave an id row after the body is deleted",
-		async () => {
-			const admin = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
-			const prefix = `review-sol:${crypto.randomUUID()}:`;
-			const user = `review_sol_${crypto.randomUUID().replaceAll("-", "")}`;
-			let client: RedisClient | undefined;
-			try {
-				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-				await (await RedisSessionStorage.create({ client: admin, prefix })).writeText(P, header(A));
-				const secret = crypto.randomUUID();
-				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-hdel"]);
-				const url = new URL(process.env.OMP_TEST_REDIS_URL!);
-				url.username = user;
-				url.password = secret;
-				client = new RedisClient(url.toString());
-				const storage = await RedisSessionStorage.create({ client, prefix });
-				await expect(storage.unlink(P)).rejects.toThrow();
-				const body = await admin.get(prefix + "file:" + P);
-				const row = await admin.hget(prefix + "ids", P);
-				console.log("REDIS_DENIED_HDEL", JSON.stringify({ body, row }));
-				const major = Number(/redis_version:(\d+)/.exec(String(await admin.send("INFO", ["server"])))?.[1]);
-				// Redis 6 has no redis.acl_check_cmd, so a refused script may leave an extra id row, never a stored file without its row.
-				if (major < 7) {
-					if (body) expect(row).toBe(A);
-					else expect((await storage.findPathsById(A))?.map(r => r.path)).toEqual([]);
-				} else expect(row).toBe(body ? A : null);
-			} finally {
-				client?.close();
-				await admin.send("ACL", ["DELUSER", user]);
-				const keys = (await admin.send("KEYS", [prefix + "*"])) as string[];
-				if (keys.length) await admin.send("DEL", keys);
-				admin.close();
-			}
-		},
-	);
-});

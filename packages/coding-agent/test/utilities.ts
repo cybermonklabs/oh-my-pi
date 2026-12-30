@@ -18,6 +18,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { e2eApiKey } from "../../ai/test/oauth";
+
+export { e2eApiKey };
 
 const SCRIPTED_SESSION_MODEL_ID = "claude-sonnet-4-5";
 

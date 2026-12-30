@@ -6,7 +6,7 @@ export const REDIS_KEY_REFUSAL =
 
 /** The key patterns a session writer without the derived index can access. */
 export function redisBaseKeyRules(prefix: string): string[] {
-	return [`~${prefix}file:*`, `~${prefix}staging:*`, `~${prefix}meta`, `~${prefix}title`, `~${prefix}generation`];
+	return [`~${prefix}file:*`, `~${prefix}meta`, `~${prefix}title`];
 }
 
 /** Remove only this fixture's disposable prefix, and close the client even if removal fails. */

@@ -129,7 +129,6 @@ describe("session store masking of signed thinking on replay", () => {
 		try {
 			manager.appendSessionInit({
 				systemPrompt: [prompt],
-				systemPromptRequestSwitches: { pruneToolDescriptions: false, intentTracing: false },
 				systemPromptSources: [
 					{
 						id: "rules",
@@ -152,7 +151,6 @@ describe("session store masking of signed thinking on replay", () => {
 		}
 		const peek = await SessionManager.peekSessionInit(file, storage);
 		expect(peek?.init?.systemPrompt).toEqual([changesPrompt ? `rules: ${ENV_MARKER}` : prompt]);
-		expect(peek?.init?.systemPromptRequestSwitches).toEqual({ pruneToolDescriptions: false, intentTracing: false });
 		if (changesPrompt) {
 			expect(peek?.init?.systemPromptSources).toBeUndefined();
 		} else {

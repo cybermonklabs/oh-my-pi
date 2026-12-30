@@ -130,7 +130,6 @@ const settings = Settings.isolated({
 	"compaction.enabled": false,
 	"compaction.keepRecentTokens": 1,
 	"compaction.autoContinue": false,
-	"async.enabled": false,
 	"retry.enabled": false,
 	"todo.enabled": false,
 	"todo.reminders": false,

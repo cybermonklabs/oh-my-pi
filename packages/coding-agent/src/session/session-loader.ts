@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -15,27 +16,18 @@ import {
 	type NestedWalk,
 	parseJsonlLenient,
 	parseJsonlLenientAsync,
-	restoreSymbolTags,
 	runNested,
-	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
-import {
-	type SessionStorageChunk,
-	type SessionStorageFullRead,
-	type SessionStorageReadTitle,
-	titledBytes,
-} from "./indexed-session-storage";
+import { type SessionStorageChunk, type SessionStorageReadTitle, titledBytes } from "./indexed-session-storage";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	blobExtensionForAudioMimeType,
 	BlobStore,
-	blobStagingPath,
-	cachedBlobDisplayPath,
 	isBlobRef,
 	lazyImageDataSync,
 	parseBlobRef,
@@ -209,9 +201,8 @@ export interface LoadSessionOptions {
 	/** Verify this many raw post-header bytes from the snapshot actually loaded. */
 	contentSnapshotBytes?: number;
 	/**
-	 * Read the transcript's bytes afresh by its key, with reads that bring the storage's view of the path up to date
-	 * from the same read (`readTextRefreshing`, `readChunksRefreshing`): only for a storage that
-	 * {@link readsRefreshing}.
+	 * Read the transcript's bytes afresh by its key, with a read that brings the storage's view of the path up to
+	 * date from the same read (`readTextRefreshing`): only for a storage that {@link readsRefreshing}.
 	 */
 	refresh?: boolean;
 }
@@ -221,7 +212,7 @@ export interface LoadSessionOptions {
  * ({@link LoadSessionOptions.refresh}): a key-indexed store whose reads give the size and time with the bytes.
  */
 export function readsRefreshing(storage: SessionStorage): boolean {
-	return storage.readTextRefreshing !== undefined && storage.readChunksRefreshing !== undefined;
+	return storage.readTextRefreshing !== undefined;
 }
 
 /** Parsed session entries plus corruption metadata needed by writable loaders. */
@@ -332,6 +323,11 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 
 /** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
 const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+/**
+ * The prefix {@link probeSessionFile} reads of a streamed transcript for its header: the 256-byte title slot and
+ * an ordinary header fit, where a first page of the storage's chunks is a megabyte or more.
+ */
+const SESSION_HEADER_PROBE_BYTES = 4096;
 
 /** {@link firstLoadedRecord} result when the window ends inside the first record. */
 const HEADER_INCOMPLETE = Symbol("header-incomplete");
@@ -357,6 +353,37 @@ export async function readSessionHeaderId(
 
 /** File storage's own chunk reader, taken at load, so an interception of it, on the prototype too, is recognised. */
 const fileStorageReadChunks = FileSessionStorage.prototype.readChunks;
+
+/**
+ * The header and title slot of a transcript of `size` bytes that its load streams ({@link shouldStreamEntries}), from
+ * its first {@link SESSION_HEADER_PROBE_BYTES} as that load adopts them ({@link readAdoptionSlices}), with the title
+ * the storage keeps beside them, judged by the parse the load runs. Undefined, for the load to read the header
+ * itself, when the lines those bytes end hold no whole valid header, or a malformed record before it.
+ */
+async function readStreamedHead(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+): Promise<SessionHeaderAdoption | undefined> {
+	const [prefix, , title] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_PROBE_BYTES, 0, size);
+	// The transcript goes on past these bytes, so only the lines they end are whole.
+	const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
+	const first: { entry?: FileEntry; skipped: number } = { skipped: 0 };
+	const titleSlot = await visitEntriesFromFileStream(
+		filePath,
+		entry => {
+			first.entry = entry;
+			return false;
+		},
+		{
+			chunks: [{ title }, new TextEncoder().encode(lines)],
+			onMalformedRecord: () => {
+				first.skipped++;
+			},
+		},
+	);
+	return isValidSessionHeader(first.entry) && first.skipped === 0 ? { header: first.entry, titleSlot } : undefined;
+}
 
 /**
  * Slices for the load's header adoption, not strict physical-header validation. Non-file storage keeps its stored
@@ -529,61 +556,100 @@ export async function* storedTranscriptChunks(
 	yield new TextEncoder().encode(text);
 }
 
+function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
+	for (let index = start; index < end; index++) {
+		const byte = bytes[index];
+		if (byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x20) return true;
+	}
+	return false;
+}
+
 /**
- * Parse session JSONL and visit each entry without retaining prior entries.
- * Entries are visited as written: a `tool_result_prune` or `entry_patch`
- * record is visited as an entry, and the fields it sets on an earlier entry
- * are not set on it. Without `options.chunks` the entries are the stored
- * ones, read with the title the storage lays over their head
- * ({@link storedTranscriptChunks}); `options.onChunk` still gets the bytes
- * {@link transcriptByteChunks} gives.
+ * The lenient JSONL parse of a transcript's bytes behind {@link visitEntriesFromFileStream} and
+ * {@link visitEntriesFromChunksSync}. Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary stays
+ * intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only the unconsumed remainder is held (≤ one record +
+ * a chunk), so the ≥8MiB memory guard holds — the file is never fully loaded.
+ *
+ * {@link push} and {@link finish} yield where a caller that can wait may give the loop back: before each native parse,
+ * with its size in bytes, and after each visited entry, with 0.
  */
-export async function visitEntriesFromFileStream(
-	filePath: string,
-	visit: (entry: FileEntry) => void | boolean,
-	options: VisitEntriesFromFileStreamOptions = {},
-): Promise<SessionTitleUpdate | undefined> {
-	let titleSlot: SessionTitleUpdate | undefined;
-	let sawFirstLine = false;
-	let sawFirstEntry = false;
-	let bytesSinceYield = 0;
-	let parseWorkSinceYield = 0;
-	let entriesSinceYield = 0;
-	let recordsSeen = 0;
-	const maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
-	let stopped = false;
-	let visitorThrew = false;
-	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
-	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
-	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
-	// Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
-	// stays intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only
-	// the unconsumed remainder is held (≤ one record + a chunk), so the ≥8MiB
-	// memory guard holds — the file is never fully loaded.
-	const sink = new ConcatSink();
-	const decoder = new TextDecoder();
+class TranscriptRecordParser {
+	titleSlot: SessionTitleUpdate | undefined;
+	/** The visitor declined an entry, or the record cap was reached: no further chunk is needed. */
+	stopped = false;
+	/** Valid and malformed records consumed. */
+	#recordsSeen = 0;
+	readonly #visit: (entry: FileEntry) => void | boolean;
+	readonly #maxRecords: number;
+	readonly #onMalformedRecord: (() => void) | undefined;
+	readonly #sink = new ConcatSink();
+	readonly #decoder = new TextDecoder();
+	#sawFirstLine = false;
+	#sawFirstEntry = false;
 
-	const yieldToMacrotask = (nextParse = 0): Promise<void> | undefined => {
-		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
-		const entriesReady = yieldEveryEntries === 0 || entriesSinceYield < yieldEveryEntries;
-		const parseReady = parseWorkSinceYield === 0 || parseWorkSinceYield + nextParse <= JSONL_PARSE_WINDOW;
-		if (bytesReady && entriesReady && parseReady) return;
-		bytesSinceYield = 0;
-		entriesSinceYield = 0;
-		parseWorkSinceYield = 0;
-		return setImmediate();
-	};
+	constructor(
+		visit: (entry: FileEntry) => void | boolean,
+		options: Pick<VisitEntriesFromFileStreamOptions, "maxRecords" | "onMalformedRecord">,
+	) {
+		this.#visit = visit;
+		this.#maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
+		this.#onMalformedRecord = options.onMalformedRecord;
+	}
 
-	const hasPayload = (bytes: Uint8Array, start: number, end: number): boolean => {
-		for (let index = start; index < end; index++) {
-			const byte = bytes[index];
-			if (byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x20) return true;
+	/** Take the next chunk and visit the entries it completes. */
+	*push(chunk: Uint8Array): Generator<number, void> {
+		this.#sink.append(chunk);
+		// Parsing before the chunk closes a line re-scans the unfinished record on every chunk, which is quadratic for
+		// large records. The record cap holds here too: a delimiter-free file would otherwise be read and buffered in
+		// full despite an exhausted budget.
+		if (chunk.lastIndexOf(0x0a) === -1) {
+			if (this.#recordsSeen >= this.#maxRecords) this.stopped = true;
+			return;
 		}
-		return false;
-	};
+		this.#peelTitleSlot();
+		yield* this.#drain(false);
+	}
 
-	const drain = async (endOfInput = false): Promise<void> => {
-		const view = sink.flush();
+	/**
+	 * A trailing record without a final newline: terminate it so the parser can complete it (readline yielded it;
+	 * parseChunk needs the delimiter).
+	 */
+	*finish(): Generator<number, void> {
+		if (this.stopped || this.#sink.isEmpty) return;
+		this.#sink.append(LF);
+		yield* this.#drain(true);
+	}
+
+	/**
+	 * Peel the optional fixed-width title slot, a physical first line that is NOT JSON, before the parser would
+	 * (correctly) reject it. The first line ends at a '\n' byte, so it is a complete UTF-8 sequence and safe to decode.
+	 * A non-slot first line is a real entry and is left for the parser; a blank first line is left for the parser to
+	 * skip.
+	 */
+	#peelTitleSlot(): void {
+		if (this.#sawFirstLine) return;
+		const buffered = this.#sink.flush()!;
+		const newline = buffered.indexOf(0x0a);
+		if (newline === -1) return;
+		this.#sawFirstLine = true;
+		const firstLine = this.#decoder.decode(buffered.subarray(0, newline)).trim();
+		const slot = firstLine ? parseTitleSlotLine(firstLine) : undefined;
+		if (!slot) return;
+		this.titleSlot ??= titleUpdateFromSlot(slot);
+		this.#sink.consume(newline + 1);
+	}
+
+	#skipMalformed(payload: boolean): void {
+		if (payload) this.#onMalformedRecord?.();
+		this.#recordsSeen++;
+	}
+
+	/**
+	 * Visit each entry the held newline-terminated bytes complete. parseChunk can leave a value unfinished even after a
+	 * newline; the remainder stays held for the next chunk, unless `endOfInput`, when it is a truncated record.
+	 */
+	*#drain(endOfInput: boolean): Generator<number, void> {
+		const view = this.#sink.flush();
 		if (!view) return;
 		// Only newline-terminated bytes may reach the parser: a trailing fragment
 		// in the same call turns an end-of-input `done` into a syntax error at the
@@ -598,97 +664,132 @@ export async function visitEntriesFromFileStream(
 		};
 		// Bound the native parse itself, not just the subsequent visitor calls.
 		let window = JSONL_PARSE_WINDOW;
-		while (buffer.length > 0 && !stopped) {
-			if (recordsSeen >= maxRecords) {
-				stopped = true;
+		while (buffer.length > 0 && !this.stopped) {
+			if (this.#recordsSeen >= this.#maxRecords) {
+				this.stopped = true;
 				break;
 			}
-			const end = jsonlWindowEnd(buffer, 0, window);
+			let end = jsonlWindowEnd(buffer, 0, window);
+			// parseChunk counts a byte that is not UTF-8 as the three of its replacement, so `read` says where a record ends
+			// only in valid input: a line with such a byte is parsed alone, and the lines before it without it.
+			const invalid = !isUtf8(buffer.subarray(0, end));
+			let alone = false;
+			if (invalid) {
+				let line = 0;
+				end = jsonlWindowEnd(buffer, 0, 1);
+				while (isUtf8(buffer.subarray(line, end))) {
+					line = end;
+					end = jsonlWindowEnd(buffer, line, 1);
+				}
+				alone = line === 0;
+				if (!alone) end = line;
+			}
 			const partial = end < buffer.length;
 			const input = partial ? buffer.subarray(0, end) : buffer;
-			const pause = yieldToMacrotask(input.length);
-			if (pause) await pause;
-			parseWorkSinceYield += input.length;
+			yield input.length;
 			const { values, error, read, done } = Bun.JSONL.parseChunk(input);
 			if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 			for (const value of values) {
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
-				if (options.shouldContinue && !options.shouldContinue()) {
-					stopped = true;
-					break;
-				}
 				const entry = value as FileEntry;
 				if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
-				if (!sawFirstEntry) {
-					sawFirstEntry = true;
-					applyTitleSlot(entry, titleSlot);
+				if (!this.#sawFirstEntry) {
+					this.#sawFirstEntry = true;
+					applyTitleSlot(entry, this.titleSlot);
 				}
-				try {
-					if (visit(entry) === false) {
-						stopped = true;
-						break;
-					}
-					recordsSeen++;
-					entriesSinceYield++;
-					if (recordsSeen >= maxRecords) {
-						stopped = true;
-						break;
-					}
-				} catch (err) {
-					visitorThrew = true;
-					throw err;
+				if (this.#visit(entry) === false || ++this.#recordsSeen >= this.#maxRecords) {
+					this.stopped = true;
+					break;
 				}
-				const pause = yieldToMacrotask();
-				if (pause) await pause;
+				yield 0;
 			}
-			if (stopped) break;
+			if (this.stopped) break;
+			if (alone || (invalid && !error && !done && read === 0)) {
+				if (!done) this.#skipMalformed(true);
+				advance(input.length);
+				window = Math.min(JSONL_PARSE_WINDOW, Math.max(window, input.length) * 2);
+				continue;
+			}
 			if (error) {
 				// Malformed record: skip past the next newline and continue.
 				const nextNewline = buffer.indexOf(0x0a, read);
 				if (nextNewline === -1) break; // rest of the bad line not yet received
-				if (hasPayload(buffer, read, nextNewline)) options.onMalformedRecord?.();
-				recordsSeen++;
+				this.#skipMalformed(hasPayload(buffer, read, nextNewline));
 				advance(nextNewline + 1);
 				window = 1;
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
 				continue;
 			}
-			if (read === 0) {
-				if (done && partial) {
-					// An entire window of whitespace is consumed without producing a value.
-					advance(input.length);
-					window = JSONL_PARSE_WINDOW;
-					continue;
-				}
-				if (partial) {
-					// The record runs past the window, not past the buffered input.
-					window = Math.max(window, input.length) * 2;
-					continue;
-				}
+			if (done) {
+				// The parser reached the end of its input; whatever trails the last value is whitespace.
+				advance(input.length);
+			} else if (read > 0) {
+				advance(read);
+			} else if (partial) {
+				// The record runs past the window, not past the buffered input.
+				window = Math.max(window, input.length) * 2;
+				continue;
+			} else {
 				// Incomplete value awaiting more bytes. Once the input has ended nothing more
 				// is coming, so it is a truncated record (parseJsonlLenient counts it too).
 				if (endOfInput) {
-					if (hasPayload(buffer, 0, buffer.length)) options.onMalformedRecord?.();
-					recordsSeen++;
+					this.#skipMalformed(hasPayload(buffer, 0, buffer.length));
 					advance(buffer.length);
 				}
 				break;
 			}
-			advance(read);
-			if (done) {
-				// The parser reached the end of its input; whatever trails the last value is whitespace.
-				advance(input.length - read);
-				if (!partial) break;
-			}
 			if (partial) window = Math.min(JSONL_PARSE_WINDOW, Math.max(window, input.length) * 2);
 		}
-		sink.consume(consumed);
+		this.#sink.consume(consumed);
+	}
+}
+
+/**
+ * Parse session JSONL and visit each entry without retaining prior entries.
+ * Entries are visited as written: a `tool_result_prune` or `entry_patch`
+ * record is visited as an entry, and the fields it sets on an earlier entry
+ * are not set on it. Without `options.chunks` the entries are the stored
+ * ones, read with the title the storage lays over their head
+ * ({@link storedTranscriptChunks}); `options.onChunk` still gets the bytes
+ * {@link transcriptByteChunks} gives.
+ */
+export async function visitEntriesFromFileStream(
+	filePath: string,
+	visit: (entry: FileEntry) => void | boolean,
+	options: VisitEntriesFromFileStreamOptions = {},
+): Promise<SessionTitleUpdate | undefined> {
+	let bytesSinceYield = 0;
+	let parseWorkSinceYield = 0;
+	let entriesSinceYield = 0;
+	let visitorThrew = false;
+	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
+	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
+	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
+	const parser = new TranscriptRecordParser(entry => {
+		if (options.shouldContinue && !options.shouldContinue()) return false;
+		try {
+			if (visit(entry) === false) return false;
+		} catch (err) {
+			visitorThrew = true;
+			throw err;
+		}
+		entriesSinceYield++;
+	}, options);
+
+	const yieldToMacrotask = (nextParse = 0): Promise<void> | undefined => {
+		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
+		const entriesReady = yieldEveryEntries === 0 || entriesSinceYield < yieldEveryEntries;
+		const parseReady = parseWorkSinceYield === 0 || parseWorkSinceYield + nextParse <= JSONL_PARSE_WINDOW;
+		if (bytesReady && entriesReady && parseReady) return;
+		bytesSinceYield = 0;
+		entriesSinceYield = 0;
+		parseWorkSinceYield = 0;
+		return setImmediate();
+	};
+	const paced = async (steps: Generator<number, void>): Promise<void> => {
+		for (const nextParse of steps) {
+			const pause = yieldToMacrotask(nextParse);
+			if (pause) await pause;
+			parseWorkSinceYield += nextParse;
+		}
 	};
 
 	try {
@@ -704,11 +805,11 @@ export async function visitEntriesFromFileStream(
 		// The bytes `onChunk` gets: those a read without the stored view gives in place of each item.
 		const shown = options.onChunk ? titledBytes(0) : undefined;
 		for await (const item of chunks) {
-			if (stopped || unread <= 0) break;
+			if (unread <= 0) break;
 			if (!(item instanceof Uint8Array)) {
 				// The stored read's start record: the title the storage lays over the head is the session's, cut to its
 				// slot as a parse of the display bytes reads it.
-				if (item.title) titleSlot = slottedTitle(item.title);
+				if (item.title) parser.titleSlot = slottedTitle(item.title);
 				const slot = shown?.(item);
 				if (slot) options.onChunk?.(slot);
 				continue;
@@ -719,56 +820,13 @@ export async function visitEntriesFromFileStream(
 			options.onStoredChunk?.(chunk);
 			const bytes = shown?.(chunk);
 			if (bytes) options.onChunk?.(bytes);
-			// Parsing before the chunk closes a line re-scans the unfinished record
-			// on every chunk, which is quadratic for large records.
-			if (chunk.lastIndexOf(0x0a) === -1) {
-				// Skipping drain() also skips the only enforcement of the record cap,
-				// so re-check it here: a delimiter-free file would otherwise be read
-				// and buffered in full despite an exhausted budget.
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
-				sink.append(chunk);
-				await yieldToMacrotask();
-				if (unread === 0) break;
-				continue;
-			}
-			sink.append(chunk);
-			// The optional fixed-width title slot is a physical first line that is
-			// NOT JSON; peel it before the parser would (correctly) reject it. The
-			// first line ends at a '\n' byte, so it is a complete UTF-8 sequence and
-			// safe to decode. A non-slot first line is a real entry and is left for
-			// the parser; a blank first line is left for the parser to skip.
-			if (!sawFirstLine) {
-				const buffered = sink.flush()!;
-				const newline = buffered.indexOf(0x0a);
-				if (newline !== -1) {
-					sawFirstLine = true;
-					const firstLine = decoder.decode(buffered.subarray(0, newline)).trim();
-					if (firstLine) {
-						const slot = parseTitleSlotLine(firstLine);
-						if (slot) {
-							titleSlot ??= titleUpdateFromSlot(slot);
-							sink.consume(newline + 1);
-						}
-					}
-				}
-			}
-			// parseChunk can leave a value unfinished even after a newline; the
-			// sink keeps that remainder for the next chunk.
-			await drain();
+			await paced(parser.push(chunk));
 			// Stop before the loop pulls another chunk: a stopped visitor reads no further.
-			if (stopped) break;
+			if (parser.stopped) break;
 			await yieldToMacrotask();
 			if (unread === 0) break;
 		}
-		// A trailing record without a final newline: terminate it so the parser
-		// can complete it (readline yielded it; parseChunk needs the delimiter).
-		if (!stopped && !sink.isEmpty) {
-			sink.append(LF);
-			await drain(true);
-		}
+		await paced(parser.finish());
 	} catch (err) {
 		if (visitorThrew) throw err;
 		if (options.throwIfMissing && (isEnoent(err) || isEnotdir(err))) {
@@ -780,27 +838,29 @@ export async function visitEntriesFromFileStream(
 		throw err;
 	}
 
-	return titleSlot;
+	return parser.titleSlot;
 }
 
 /**
- * {@link visitEntriesFromFileStream} for a caller that cannot wait: the bytes `chunks` yields are read whole, then
- * their entries are visited. Returns the title slot, if the first line is one.
+ * {@link visitEntriesFromFileStream} for a caller that cannot wait: visit the entries of the transcript bytes `chunks`
+ * yields, holding one chunk and the unfinished record at a time. Returns the title slot, if the first line is one.
  */
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
 	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk"> = {},
 ): SessionTitleUpdate | undefined {
-	const sink = new ConcatSink();
+	const parser = new TranscriptRecordParser(visit, options);
+	const run = (steps: Generator<number, void>): void => {
+		while (!steps.next().done);
+	};
 	for (const chunk of chunks) {
 		options.onStoredChunk?.(chunk);
-		sink.append(chunk);
+		run(parser.push(chunk));
+		if (parser.stopped) break;
 	}
-	const loaded = parseSessionContent(new TextDecoder().decode(sink.flush()));
-	for (let record = 0; record < loaded.malformedRecords; record++) options.onMalformedRecord?.();
-	for (const entry of loaded.entries) if (visit(entry) === false) break;
-	return loaded.titleSlot;
+	run(parser.finish());
+	return parser.titleSlot;
 }
 
 /**
@@ -1027,16 +1087,6 @@ async function loadWithKnownSize(
 	size: number,
 	options?: LoadSessionOptions,
 ): Promise<SessionLoadResult> {
-	let read: SessionStorageFullRead | undefined;
-	if (
-		options?.refresh &&
-		storage.readTextRefreshingCapped &&
-		!shouldStreamEntries(storage, filePath, size) &&
-		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
-	) {
-		read = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES, "stored");
-		if (read === undefined) size = Number.POSITIVE_INFINITY;
-	}
 	if (
 		shouldStreamEntries(storage, filePath, size) ||
 		(options?.contentSnapshotBytes !== undefined && storage instanceof FileSessionStorage)
@@ -1049,12 +1099,11 @@ async function loadWithKnownSize(
 				...options,
 				throwIfMissing: true,
 				storage,
-				chunks: options?.refresh ? storage.readChunksRefreshing?.(filePath, "stored") : undefined,
 			}),
 		);
 		return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 	}
-	read ??=
+	const read =
 		options?.refresh && storage.readTextRefreshing
 			? await storage.readTextRefreshing(filePath, "stored")
 			: await readStoredText(storage, filePath);
@@ -1217,21 +1266,6 @@ export async function visitSessionFile(
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
 	}
-	if (
-		options.refresh &&
-		storage.readTextRefreshingCapped &&
-		!shouldStreamEntries(storage, filePath, size) &&
-		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
-	) {
-		let read: SessionStorageFullRead | undefined;
-		try {
-			read = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES, "stored");
-		} catch (caught) {
-			return missingSessionVisit(caught, filePath, storage, options);
-		}
-		if (read !== undefined) return visitLoadedSession(await loadSessionText(read.text, read.title, options), visit);
-		size = Number.POSITIVE_INFINITY;
-	}
 	if (!shouldStreamEntries(storage, filePath, size))
 		return visitLoadedSession(await loadSessionFile(filePath, storage, options), visit);
 
@@ -1270,7 +1304,6 @@ export async function visitSessionFile(
 					sourceSize += chunk.byteLength;
 					fingerprint?.update(chunk);
 				},
-				chunks: options.refresh ? storage.readChunksRefreshing?.(filePath, "stored") : undefined,
 			},
 		);
 		return {
@@ -1290,9 +1323,12 @@ export async function visitSessionFile(
 /**
  * The header and title slot of the session at `filePath`, read the cheapest way: a
  * transcript {@link visitSessionFile} would read whole is loaded and returned
- * too, so a caller need not read it twice; a streamed one is streamed from its
- * start to its header, which yields its header and slot alone, and is read
- * again when a full rewrite or delete raced it (`SessionReadConflictError`).
+ * too, so a caller need not read it twice; of a streamed one only its first
+ * {@link SESSION_HEADER_PROBE_BYTES} are read ({@link readStreamedHead}), which
+ * hold the title slot and any ordinary header. A header that is not whole and
+ * valid in them is streamed from the transcript's start, which yields its
+ * header and slot alone, and is read again when a full rewrite or delete raced
+ * it (`SessionReadConflictError`).
  * Missing files follow {@link loadSessionFile}. With `options.refresh`, the
  * bytes and the storage's view of this path come from the same fresh backend
  * read, even when the view held the path absent. Without it, a key-indexed
@@ -1308,6 +1344,7 @@ export async function probeSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
+	let size: number | undefined;
 	if (options.refresh) {
 		// A path the view does not hold streams by key: the stream's first window gives its stored row.
 		const viewSize = refreshingViewSize(storage, filePath);
@@ -1315,33 +1352,22 @@ export async function probeSessionFile(
 	} else {
 		await storage.refresh?.({ paths: [filePath] });
 		try {
-			streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
+			size = storage.statSync(filePath).size;
+			streamed = shouldStreamEntries(storage, filePath, size);
 		} catch {
 			// A missing or unreadable path: the read below applies loadSessionFile's rules.
 		}
 	}
-	if (
-		!streamed &&
-		options.refresh &&
-		storage.readTextRefreshingCapped &&
-		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
-	) {
-		let read: SessionStorageFullRead | undefined;
+	// A refreshing probe has no size here: it takes the header from the refreshing stream below, whose first window
+	// gives the view its row.
+	if (size !== undefined && streamed) {
 		try {
-			read = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES, "stored");
+			const head = await readStreamedHead(filePath, storage, size);
+			if (head) return { ...head, loaded: undefined };
 		} catch (caught) {
-			return {
-				header: undefined,
-				titleSlot: undefined,
-				loaded: { entries: [], ...(await missingSessionVisit(caught, filePath, storage, options)) },
-			};
+			await missingSessionVisit(caught, filePath, storage, options);
+			return { header: undefined, titleSlot: undefined, loaded: undefined };
 		}
-		if (read !== undefined) {
-			const loaded = await loadSessionText(read.text, read.title, options);
-			const first = loaded.entries[0];
-			return { header: isValidSessionHeader(first) ? first : undefined, titleSlot: loaded.titleSlot, loaded };
-		}
-		streamed = true;
 	}
 	if (streamed) {
 		// The stream skips malformed records as a load does. A full rewrite or delete can race it between its chunks.
@@ -1600,17 +1626,11 @@ export function collectBlobRefNames(entry: FileEntry, into: Map<string, string |
 	if (entry.type !== "session") addBlobRefNames([entry], into);
 }
 
-async function resolveBlobRefs(
-	values: readonly unknown[],
-	blobStore: BlobStore,
-	keepTierImages = false,
-	verifyHashes = false,
-): Promise<void> {
+async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
 		blobRefSites(values).map(async site => {
-			if (keepTierImages && site.mirror) return;
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -1618,8 +1638,8 @@ async function resolveBlobRefs(
 					await semaphore.acquire();
 					try {
 						return await (site.asDataUrl
-							? resolveImageDataUrl(blobStore, site.ref, verifyHashes)
-							: resolveImageData(blobStore, site.ref, verifyHashes));
+							? resolveImageDataUrl(blobStore, site.ref)
+							: resolveImageData(blobStore, site.ref));
 					} finally {
 						semaphore.release();
 					}
@@ -1629,49 +1649,6 @@ async function resolveBlobRefs(
 			site.settle(await data);
 		}),
 	);
-}
-
-async function hasMissingLocalBlob(values: readonly unknown[], blobStore: BlobStore): Promise<boolean> {
-	const names = new Map<string, string | undefined>();
-	addBlobRefNames(values, names);
-	for (const hash of names.keys()) {
-		if (!(await blobStore.has(hash))) return true;
-	}
-	return false;
-}
-
-async function resolveDetachedImages<T extends object>(
-	values: T[],
-	blobStore: BlobStore,
-	restoreReadOnly: boolean,
-): Promise<T[]> {
-	let replay: T[] | undefined;
-	let copies: T[] | undefined;
-	for (const [index, value] of values.entries()) {
-		if (!containsBlobRef(value)) continue;
-		replay ??= values.slice();
-		const copy = structuredCloneDeep(value);
-		restoreSymbolTags(value, copy);
-		replay[index] = copy;
-		(copies ??= []).push(copy);
-	}
-	if (!replay || !copies) return values;
-	if (restoreReadOnly && blobStore.tier && (await hasMissingLocalBlob(copies, blobStore))) {
-		await restoreTierBlobs(copies, blobStore, false);
-	}
-	await resolveBlobRefs(copies, blobStore, false, true);
-	return replay;
-}
-
-/** Materialize cached images without retaining their bytes in session history. */
-export async function resolveSessionRequestImages<T extends object>(values: T[], blobStore: BlobStore): Promise<T[]> {
-	if (!blobStore.tier?.readToFile) return values;
-	return resolveDetachedImages(values, blobStore, false);
-}
-
-/** Restore images for detached consumers without changing tier contents or reference ownership. */
-export async function resolveSessionReadOnlyImages<T extends object>(values: T[], blobStore: BlobStore): Promise<T[]> {
-	return resolveDetachedImages(values, blobStore, true);
 }
 
 /** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
@@ -1834,50 +1811,15 @@ async function restoreTierBlobs(
 		}
 		// A row whose bytes do not hash to its key is rewritten from this machine's bytes, when they hash to it.
 		if (writeBack && heldHere.length > 0) await tier.repair(heldHere, hash => blobStore.get(hash));
-		if (tier.readToFile) {
-			for (const hash of heldHere) {
-				const extension = extensionOf(hash);
-				if (!extension) continue;
-				try {
-					if (await blobStore.restoreDisplayPath(hash, extension)) {
-						restored = true;
-						logger.info("Restored a session blob's display file", { hash });
-					}
-				} catch (error) {
-					logger.warn("Restoring a session blob's display file failed", {
-						hash,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
+		await tier.read(missing, async (hash, data) => {
+			if (new Bun.SHA256().update(data).digest("hex") !== hash) {
+				logger.warn("A session blob in the session database does not hash to its key; left missing", { hash });
+				return;
 			}
-			if (missing.length > 0) await fs.mkdir(blobStore.dir, { recursive: true });
-			for (const hash of missing) {
-				const temporary = blobStagingPath(blobStore.blobPath(hash));
-				try {
-					const bytes = await tier.readToFile(hash, temporary);
-					await blobStore.putFile(temporary, { hash, extension: extensionOf(hash) });
-					restored = true;
-					logger.info("Restored a session blob from the session database", { hash, bytes });
-				} catch (error) {
-					logger.warn("Restoring a session blob from the session database failed", {
-						hash,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				} finally {
-					await fs.rm(temporary, { force: true });
-				}
-			}
-		} else {
-			await tier.read(missing, async (hash, data) => {
-				if (new Bun.SHA256().update(data).digest("hex") !== hash) {
-					logger.warn("A session blob in the session database does not hash to its key; left missing", { hash });
-					return;
-				}
-				await blobStore.put(data, { hash, extension: extensionOf(hash) });
-				restored = true;
-				logger.info("Restored a session blob from the session database", { hash, bytes: data.byteLength });
-			});
-		}
+			await blobStore.put(data, { hash, extension: extensionOf(hash) });
+			restored = true;
+			logger.info("Restored a session blob from the session database", { hash, bytes: data.byteLength });
+		});
 	} catch (error) {
 		logger.warn("Reading missing session blobs from the session database failed", {
 			blobs: mimeTypes.size,
@@ -1901,8 +1843,7 @@ async function restoreTierBlobs(
  * Restore in place the image data that persistence externalized to the blob
  * store: first each blob the local store lacks from the store's tier (and
  * each one the tier lacks back to it, referenced from `sessionPath` when it is
- * given), then the references. Images from file-capable tiers stay references
- * until a request needs their bytes. Then draw again, from its text, each frame of
+ * given), then the references. Then draw again, from its text, each frame of
  * the active snapcompact archive whose blob the local store lacks, and store
  * there each one whose bytes hash to its reference; the frames stay
  * references, which a context build reads when it selects them.
@@ -1927,7 +1868,7 @@ export async function resolveBlobRefsInEntries(
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
 	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
-	await resolveBlobRefs(sessionEntries, blobStore, blobStore.tier?.readToFile !== undefined);
+	await resolveBlobRefs(sessionEntries, blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }
 
@@ -1941,8 +1882,6 @@ export async function resolveBlobRefsInEntries(
  * (a caller that freezes `entries`), the pass writes nothing into `entries`:
  * it calls `onRestored` once it has restored a blob to the local store, where
  * the caller's next parse of the entries finds it.
- * File-capable tiers leave image references intact and notify after restoring
- * the canonical file or a missing display file.
  */
 export function resolveBlobRefsInEntriesSync(
 	entries: FileEntry[],
@@ -1952,12 +1891,7 @@ export function resolveBlobRefsInEntriesSync(
 	const sessionEntries = entriesForBlobResolution(entries);
 	const resolved = new Map<string, string>();
 	let unresolved = false;
-	const keepTierImages = blobStore.tier?.readToFile !== undefined;
 	for (const site of blobRefSites(sessionEntries)) {
-		if (keepTierImages && site.mirror) {
-			if (!unresolved && !cachedBlobDisplayPath(site.ref, site.mimeType, blobStore.dir)) unresolved = true;
-			continue;
-		}
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
@@ -1972,7 +1906,7 @@ export function resolveBlobRefsInEntriesSync(
 	if (!unresolved || !blobStore.tier) return;
 	void restoreTierBlobs(sessionEntries, blobStore, false)
 		.then(restored => {
-			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore, keepTierImages);
+			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore);
 			if (restored) onRestored();
 		})
 		.then(() => restoreSnapcompactFrames(sessionEntries, blobStore))
@@ -2018,7 +1952,7 @@ export async function loadSessionMessagesReadOnly(
 	);
 	// Read only: a blob the tier lacks is not written back from here.
 	await restoreTierBlobs(displayMessages, blobs, false);
-	await resolveBlobRefs(displayMessages, blobs, blobs.tier?.readToFile !== undefined);
+	await resolveBlobRefs(displayMessages, blobs);
 	return displayMessages;
 }
 

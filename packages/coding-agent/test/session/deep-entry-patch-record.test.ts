@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { stringifyJsonIteratively, TempDir } from "@oh-my-pi/pi-utils";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../../ai/test/helpers/deep-nesting";
-import { runAnonymizeCommand } from "../../src/cli/anonymize-cli";
 import { ENTRY_PATCH_CUSTOM_TYPE } from "../../src/session/entry-patches";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "../../src/session/session-entries";
 import { SessionManager } from "../../src/session/session-manager";
@@ -126,19 +125,5 @@ describe("a session holding an entry_patch record nested 50,000 levels", () => {
 		} finally {
 			await fork.close();
 		}
-	}, 30_000);
-
-	it("is anonymized by omp anonymize", async () => {
-		using dir = TempDir.createSync("@omp-deep-patch-");
-		const out = path.join(dir.path(), "out");
-		await runAnonymizeCommand({ session: await writeSession(dir.path()), out });
-		const records = (await Bun.file(path.join(out, "session.jsonl")).text())
-			.trimEnd()
-			.split("\n")
-			.map(line => JSON.parse(line) as SessionEntry);
-		// Entry ids are short names, which the export maps; the assistant turn is the one record of its role.
-		const assistant = records.find(record => record.type === "message" && record.message.role === "assistant");
-		// `inspect` is no built-in tool: its arguments export as one opaque marker.
-		expect(toolCallArguments(assistant)).toMatch(/^\[redacted #\d+: \d+ chars, 1 line\]$/);
 	}, 30_000);
 });

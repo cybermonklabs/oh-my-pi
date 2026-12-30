@@ -583,50 +583,6 @@ describe("entry patch records and the readers that project a session file", () =
 		expect(fromPatched).toEqual(await turnsAfterStrip(inline));
 	});
 
-	// A failed turn a continuation marked (`continued`) stays in model context and
-	// joins the turn that continued it: a resume replays it, so the strip must keep
-	// its signature, which it strips from a failed turn no record marked.
-	it("keeps the replay data of a failed turn a record marks as continued, as it does with the marker inline", async () => {
-		using dir = TempDir.createSync("@omp-patch-projections-");
-		const signed = (text: string, signature: string, overrides: Partial<AssistantMessage> = {}) =>
-			assistant(
-				[
-					{ type: "thinking", thinking: "reasoning", thinkingSignature: signature },
-					{ type: "text", text },
-				],
-				overrides,
-			);
-		const failed = { stopReason: "error", errorMessage: "503 service unavailable" } as const;
-		const before = [
-			header("strip-plan"),
-			message("u1", null, user("go")),
-			message("a1", "u1", signed("first answer", "sig-first")),
-			message("u2", "a1", user("again")),
-		];
-		const continuation = message("a3", "a2", signed(" and the rest.", "sig-rest"));
-		const patched = await writeTranscript(path.join(dir.path(), "patched.jsonl"), [
-			...before,
-			message("a2", "u2", signed("partial", "sig-failed", failed)),
-			continuation,
-			patchRecord("p1", "a3", [{ entryId: "a2", message: { continued: true } }]),
-		]);
-		const inline = await writeTranscript(path.join(dir.path(), "inline.jsonl"), [
-			...before,
-			message("a2", "u2", signed("partial", "sig-failed", { ...failed, continued: true })),
-			continuation,
-		]);
-		const storage = new FileSessionStorage();
-		const replayedSignature = async (file: string) => {
-			const plan = await planStrip(file, Date.now() + 60_000);
-			if (plan) await applyStrip(plan, storage);
-			const messages = await loadSessionMessagesReadOnly(file, storage);
-			return thinkingSignatureOf(messages.find(entry => textOf(entry) === "partial"));
-		};
-		const fromPatched = await replayedSignature(patched);
-		expect(fromPatched).toBe("sig-failed");
-		expect(fromPatched).toBe(await replayedSignature(inline));
-	});
-
 	// Every reader skips a record with a block that lacks its payload (an image block without its `data`), its valid
 	// patches with it. The strip must leave that record as written: a strip that removed what made it skipped would
 	// have the next resume apply its patches for the first time.

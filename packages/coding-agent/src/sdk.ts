@@ -62,6 +62,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
+import { branchReferences } from "./atoms/branch-references";
 import {
 	discoverWatchdogFiles,
 	formatActiveRepoWatchdogPrompt,
@@ -551,7 +552,12 @@ import {
 } from "./mcp/settings";
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
 import { SessionSecrets } from "./secrets/session-secrets";
-import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./secrets/settings";
+import {
+	cfgSecretsEnabled,
+	cfgSecretsMaskSessionStore,
+	isSecretsPasteEnabled,
+	isSecretsScannerEnabled,
+} from "./secrets/settings";
 import { SecretWireNumbers, SecretWireRequest } from "./secrets/wire-aliases";
 import {
 	cfgSnapcompactShape,
@@ -2531,6 +2537,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	// A key-indexed store answers synchronous calls only for paths it loaded: load the session file by its key, for a
+	// manager a caller passed in as much as one made here, before anything writes.
+	await sessionManager.loadSessionScope();
+	// Bound before the first write below: every write masks by this session's setting, with the secrets.yml of the
+	// agent dir the provider obfuscator reads.
+	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
 	// The process agent dir's journal is resolved on every write. A session
 	// rooted in another agent dir journals its idle recaps in that dir's
 	// history.db, so they never reach the default journal or its archive.
@@ -2614,6 +2626,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
 	startupCleanup.defer(() => secrets.dispose());
 
+	// Read before this launch appends to the session, as the interrupted-turn records below do.
+	const sessionHadEntries = sessionManager.hasEntries();
 	// An abnormal process exit after a non-terminal message tail is durable
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
@@ -2626,7 +2640,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
 	}
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
-	await secrets.load(existingBranch, options.inheritedNamedSecrets);
+	await secrets.load(branchReferences(sessionManager).secretIds, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
 	// The host session's model preset decides its role models before any of them resolve.
 	const recordedModelPreset = sessionManager.getModelPreset();
@@ -5366,6 +5380,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
 
+		// From here on this manager belongs to an agent loop that writes its journal. It claims the session before
+		// anything can see this agent, so no roster scan offers it as revivable and no revive reopens it. A startup
+		// that fails has no loop, and gives the claim back: left standing, it would divert the next resume of this
+		// journal to a sibling file for the life of the process.
+		startupCleanup.defer(sessionManager.claimForWriting());
+
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
@@ -6664,7 +6684,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553).
-		session.beginInitialAdvisorCostRestore();
+		// A session that held no entry ran no turn, so no other process wrote advisor transcripts of it to read again.
+		session.beginInitialAdvisorCostRestore({ refresh: sessionHadEntries });
 		// Lines already seen follow the live context on their own (`getContextMessages`); a new session file starts over.
 		if (spotlightExperiment) {
 			session.registerSessionChangeCallback(() => spotlightExperiment.onSessionChange());

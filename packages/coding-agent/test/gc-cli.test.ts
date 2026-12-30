@@ -26,7 +26,6 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import {
 	getBlobsDir,
 	getCustomSessionFilesDir,
@@ -39,7 +38,6 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { DEEP_LEVELS, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 let root: string;
 let writes: string[] = [];
@@ -1613,12 +1611,11 @@ describe("runGcCommand cold-session archive", () => {
 	test("does not publish a partial restored journal when the rollback destination fails", async () => {
 		const { session, archive } = await writeSessionWithArtifact("rollback-write");
 		const original = await Bun.file(session).bytes();
-		// Restored transcripts publish without replacement; fail that real publisher
-		// (before any unsupported-filesystem link fallback) at the session path.
-		const publish = fsPublication.renameNoReplace;
-		spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+		// Restored transcripts publish without replacement; fail that real publisher at the session path.
+		const link = fs.link.bind(fs);
+		const linkSpy = spyOn(fs, "link").mockImplementation(async (source, destination) => {
 			if (destination === session) throw new Error("rollback publish failed");
-			return publish(source, destination);
+			return link(source, destination);
 		});
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async () => {
 			throw new Error("artifact move failed");
@@ -1628,6 +1625,7 @@ describe("runGcCommand cold-session archive", () => {
 			result = await archiveGc();
 		} finally {
 			cpSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(result.archive).toMatchObject({ archived: 0, errors: [`${session}: artifact move failed`] });
@@ -2496,77 +2494,5 @@ describe("runGcCommand replay data stripping", () => {
 			.split("\n")
 			.slice(0, -1);
 		expectStripped(lines, replayLines(id));
-	});
-
-	// A line holds JSON as deep as JSON.parse reads (400,000 levels); JSON.stringify gives out at 40,000.
-	test("strips a turn whose tool call's arguments nest deeper than JSON.stringify recurses", async () => {
-		const deepArguments = nestedChainJson();
-		const id = Bun.randomUUIDv7();
-		const file = transcriptPath(id);
-		const lines = [
-			line(header(id)),
-			assistant(
-				[
-					{ type: "thinking", thinking: "earlier", thinkingSignature: "EqQBearly", itemId: "rs_0" },
-					{ type: "toolCall", id: "call_0", name: "inspect", arguments: "DEEP", thoughtSignature: "c2ln" },
-				],
-				{ stopReason: "toolUse" },
-			).replace('"DEEP"', deepArguments),
-			toolResult("call_0"),
-			prompt("keep going"),
-			assistant([{ type: "text", text: "done" }]),
-		];
-		await writeJsonl(file, lines, 40);
-
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
-
-		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 1, errors: [] });
-		const after = (await Bun.file(file).text()).split("\n").slice(0, -1);
-		expect(result.strip?.bytes).toBe(Buffer.byteLength(lines[1]) - Buffer.byteLength(after[1]));
-		for (const index of [0, 2, 3, 4]) expect(after[index]).toBe(lines[index]);
-		const [thinking, call] = JSON.parse(after[1]).message.content;
-		expect(thinking).toEqual({ type: "thinking", thinking: "earlier" });
-		expect(call.thoughtSignature).toBeUndefined();
-		expect(nestingOf(call.arguments)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
-	}, 20_000);
-
-	test("a restored partial-error reply that is the latest surviving turn keeps its record", async () => {
-		const id = Bun.randomUUIDv7();
-		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
-		const lines = [
-			line(header(id)),
-			prompt("first"),
-			assistant([
-				{ type: "thinking", thinking: "old", thinkingSignature: "EqQBold" },
-				{ type: "text", text: "first answer" },
-			]),
-			prompt("second"),
-			// Failed with partial text, then another prompt followed (which got an empty 429):
-			// on resume, the partial reply is restored and is the last surviving assistant reply,
-			// so gc --strip must protect its JSONL line rather than its carrier prompt's line.
-			assistant(
-				[
-					{ type: "thinking", thinking: "partial", thinkingSignature: "EqQBpartial" },
-					{ type: "text", text: "partial output" },
-				],
-				{
-					stopReason: "error",
-					requestControls: { messageIndex: 2, effort: { topLevel: "high", tail: "low" } },
-				},
-			),
-			prompt("third"),
-			assistant([], { stopReason: "error", errorStatus: 429 }),
-		];
-		await writeJsonl(file, lines, 40);
-
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
-
-		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 1, errors: [] });
-		const after = (await Bun.file(file).text()).split("\n").slice(0, -1);
-		expect(JSON.parse(after[2]!).message.content).toEqual([
-			{ type: "thinking", thinking: "old" },
-			{ type: "text", text: "first answer" },
-		]);
-		expect(after[4]).toBe(lines[4]);
 	});
 });

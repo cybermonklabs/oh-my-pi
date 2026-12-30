@@ -16,7 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -210,5 +210,37 @@ describe("bodies of compacted live turns", () => {
 
 		await collectGarbage(() => alive(refs).length === 0);
 		expect(alive(refs)).toEqual([]);
+	});
+
+	// A context built on a branch before the cut converts messages while their entries are cold: a conversion kept for
+	// the next request would hold the bodies of every one of them for as long as the session runs.
+	it("keeps no conversion of a prompt or a steer it converts while its entry is cold", async () => {
+		using dir = TempDir.createSync("@omp-cold-convert-memo-");
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		cleanups.push(() => manager.close());
+		const older = [false, true].map(steering =>
+			manager.appendMessage({ role: "user", content: large(`steering ${steering}`), steering, timestamp: 1 }),
+		);
+		const kept = manager.appendMessage({ role: "user", content: "go on", timestamp: 2 });
+		manager.appendCompaction("summary", undefined, kept, 1000);
+		manager.buildSessionContext();
+
+		const messages = older.map(id => {
+			const entry = manager.getEntry(id)!;
+			if (entry.type !== "message") throw new Error(`${id} is no message`);
+			expect(isColdEntry(entry)).toBe(true);
+			return entry.message;
+		});
+		const refs = messages.flatMap(message =>
+			[...wrapSteeringForModel([message]), ...convertToLlm([message])]
+				.filter(converted => converted !== message)
+				.map((converted, index) => ({ label: `conversion ${index}`, ref: new WeakRef<object>(converted) })),
+		);
+		expect(refs.length).toBe(3);
+		await collectGarbage(() => alive(refs).length === 0);
+		expect(alive(refs)).toEqual([]);
+		expect(messages).toHaveLength(2);
 	});
 });

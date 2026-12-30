@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -17,11 +16,19 @@ import {
 	getAgentDbPath,
 	getMemoriesDir,
 	isEnoent,
+	isRecord,
 	logger,
 	parseJsonlLenient,
-	peekFile,
 	prompt,
+	readFileRange,
 } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatchRecord,
+	entryPatchMarkerAt,
+	entryPatchRecordsIn,
+	isEntryPatchRecord,
+} from "@oh-my-pi/pi-utils/entry-patches";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -36,6 +43,17 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
+import { transcriptByteChunks } from "../session/session-loader";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	readStoredSlices,
+	readStoredText,
+	retryRacedRead,
+	SessionReadConflictError,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -469,7 +487,10 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
-		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
+		const restated = await restatThreads(
+			listRecentThreads(db, config.threadScanLimit),
+			session.sessionManager.getStorage(),
+		);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, restated);
 
@@ -773,22 +794,27 @@ function markPhase2FailureWithFallback(
 	}
 }
 
-/** @internal Exported for unit-testing. */
+/**
+ * Past sessions in the current session's directory, read through the current session's storage. Each one's id and
+ * cwd come from its stored bytes, never from the title a store lays over their head for display: that can cover the
+ * stored header and show a later line's instead.
+ *
+ * @internal Exported for unit-testing.
+ */
 export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
-	const files = await fs.readdir(sessionDir);
+	const storage = session.sessionManager.getStorage();
+	await storage.refresh?.({ dirs: [sessionDir] });
 	const threads: MemoryThread[] = [];
-	for (const name of files) {
-		if (!name.endsWith(".jsonl")) continue;
-		const fullPath = path.join(sessionDir, name);
-		let stat: fsNode.Stats;
+	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
+		let stat: SessionStorageStat;
 		try {
-			stat = await fs.stat(fullPath);
+			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
 		let cwd = "";
-		let id = name.slice(0, -6);
+		let id = path.basename(fullPath, ".jsonl");
 		try {
 			// Bounded head read: session files can grow to hundreds of MBs, but the
 			// session header line always lives at line 1 (or line 2 after a title
@@ -798,14 +824,14 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			const HEAD_CAP = 64 * 1024;
 			let isLarge = stat.size > HEAD_CAP;
 			let fileText = isLarge
-				? await peekFile(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
-				: await Bun.file(fullPath).text();
+				? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
+				: (await readStoredText(storage, fullPath)).text;
 			let lines = fileText.split(/\r?\n/);
 			let sawTitleSlot = false;
 			for (let i = 0; i < lines.length; i++) {
 				// If the slice was cut before this line terminated, fall back to full read
 				if (isLarge && i === lines.length - 1) {
-					fileText = await Bun.file(fullPath).text();
+					fileText = (await readStoredText(storage, fullPath)).text;
 					lines = fileText.split(/\r?\n/);
 					isLarge = false;
 				}
@@ -846,18 +872,18 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
  * resumed since its folder was last scanned keeps a stale `updated_at` and would
  * look idle to a startup in another project. Missing files keep their row.
  */
-async function restatThreads(threads: MemoryThread[]): Promise<MemoryThread[]> {
-	const restated = await Promise.all(
-		threads.map(async thread => {
-			try {
-				const updatedAt = Math.floor((await fs.stat(thread.rolloutPath)).mtimeMs / 1000);
-				return updatedAt === thread.updatedAt ? undefined : { ...thread, updatedAt };
-			} catch {
-				return undefined;
-			}
-		}),
-	);
-	return restated.filter(thread => thread !== undefined);
+async function restatThreads(threads: MemoryThread[], storage: SessionStorage): Promise<MemoryThread[]> {
+	await storage.refresh?.({ paths: threads.map(thread => thread.rolloutPath) });
+	const restated: MemoryThread[] = [];
+	for (const thread of threads) {
+		try {
+			const updatedAt = Math.floor(storage.statSync(thread.rolloutPath).mtimeMs / 1000);
+			if (updatedAt !== thread.updatedAt) restated.push({ ...thread, updatedAt });
+		} catch {
+			// Gone, or no longer readable: the row stays.
+		}
+	}
+	return restated;
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
@@ -874,13 +900,15 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-function extractPersistableMessages(payload: string): AgentMessage[] {
+/** The messages of `payload`'s complete lines, with the fields the rollout's patch `records` set on them. */
+function extractPersistableMessages(payload: string, records: readonly EntryPatchRecord[]): AgentMessage[] {
 	const rows = parseJsonlLenient(payload);
 	if (!Array.isArray(rows)) return [];
+	const entries: Record<string, unknown>[] = [];
+	for (const row of rows) if (isRecord(row) && !isEntryPatchRecord(row)) entries.push(row);
+	if (records.length > 0) applyEntryPatches<object>([...entries, ...records]);
 	const messages: AgentMessage[] = [];
-	for (const row of rows) {
-		if (!row || typeof row !== "object") continue;
-		const entry = row as Record<string, unknown>;
+	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
@@ -913,30 +941,25 @@ const MEMORY_CACHE_RETENTION: CacheRetention = "none";
 /** Byte window used when streaming rollout head/tail for stage-1 input. */
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
-/** Persistable messages from the start of the rollout, in file order, read window by window. */
-async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
-	const decoder = new TextDecoder();
-	let carry: Uint8Array | undefined;
-	let offset = 0;
-	while (offset < size) {
-		const end = Math.min(size, offset + STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(offset, end).bytes();
-		offset = end;
-		const bytes = carry ? Buffer.concat([carry, window]) : window;
-		const cut = offset >= size ? bytes.length : bytes.lastIndexOf(0x0a) + 1;
-		carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
-		if (cut > 0) yield* extractPersistableMessages(decoder.decode(bytes.subarray(0, cut)));
+/** The bytes of a rollout file from its start, window by window. */
+async function* rolloutFileWindows(handle: fs.FileHandle, size: number): AsyncGenerator<Uint8Array> {
+	for (let start = 0; start < size; start += STAGE1_ROLLOUT_WINDOW_BYTES) {
+		yield await readFileRange(handle, start, Math.min(size, start + STAGE1_ROLLOUT_WINDOW_BYTES));
 	}
 }
 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
-async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromBack(
+	handle: fs.FileHandle,
+	size: number,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
 	let end = size;
 	while (end > 0) {
 		const start = Math.max(0, end - STAGE1_ROLLOUT_WINDOW_BYTES);
-		const window = await file.slice(start, end).bytes();
+		const window = await readFileRange(handle, start, end);
 		end = start;
 		const bytes = carry ? Buffer.concat([window, carry]) : window;
 		// Bytes before the first newline belong to a line that starts in an earlier window.
@@ -946,31 +969,151 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
 			continue;
 		}
 		carry = cut > 0 ? bytes.subarray(0, cut) : undefined;
-		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)));
+		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)), records);
 		for (let i = messages.length - 1; i >= 0; i--) yield messages[i];
 	}
 }
 
 /**
+ * The complete lines of a rollout read as `chunks`, in file order, a window of
+ * at most {@link STAGE1_ROLLOUT_WINDOW_BYTES} at a time; a record spanning
+ * windows is carried until its newline, and a last line without one ends the
+ * rollout.
+ */
+async function* rolloutLineWindows(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+	let carry: Uint8Array | undefined;
+	for await (const chunk of chunks) {
+		for (let start = 0; start < chunk.byteLength; start += STAGE1_ROLLOUT_WINDOW_BYTES) {
+			const window = chunk.subarray(start, start + STAGE1_ROLLOUT_WINDOW_BYTES);
+			const bytes = carry ? Buffer.concat([carry, window]) : window;
+			const cut = bytes.lastIndexOf(0x0a) + 1;
+			// Copied: a storage may hand out one buffer again and again.
+			carry = cut < bytes.length ? Buffer.from(bytes.subarray(cut)) : undefined;
+			if (cut > 0) yield bytes.subarray(0, cut);
+		}
+	}
+	if (carry) yield carry;
+}
+
+/** Persistable messages of a rollout read as `chunks`, in file order, with `records` applied. */
+async function* persistableMessagesFromFront(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+	records: readonly EntryPatchRecord[],
+): AsyncGenerator<AgentMessage> {
+	const decoder = new TextDecoder();
+	for await (const lines of rolloutLineWindows(chunks)) {
+		yield* extractPersistableMessages(decoder.decode(lines), records);
+	}
+}
+
+/**
+ * The `entry_patch` records of a rollout read as `chunks`. A record sets fields
+ * on messages before it, so the messages are read once every record is known.
+ * Only windows that hold the record's type are decoded: the scan parses none of
+ * the messages.
+ */
+async function rolloutPatchRecords(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+): Promise<EntryPatchRecord[]> {
+	const decoder = new TextDecoder();
+	const records: EntryPatchRecord[] = [];
+	for await (const lines of rolloutLineWindows(chunks)) {
+		if (entryPatchMarkerAt(lines) !== -1) records.push(...entryPatchRecordsIn(decoder.decode(lines)));
+	}
+	return records;
+}
+
+async function* hashed(
+	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+	hasher: Bun.CryptoHasher,
+): AsyncGenerator<Uint8Array> {
+	for await (const chunk of chunks) {
+		hasher.update(chunk);
+		yield chunk;
+	}
+}
+
+/**
+ * {@link buildStage1RolloutItems} for a rollout that is no file: one pass finds
+ * the patch records, the next reads the messages from the start and keeps the
+ * head and as much of the newest text as the tail takes. Reads of separate
+ * windows could join the head of one body to the tail of another that a rewrite
+ * put in its place. A rewrite between two chunks fails the pass, and one between
+ * the passes gives them different digests: both start over.
+ */
+async function storedStage1RolloutItems(
+	rolloutPath: string,
+	tokenLimit: number,
+	storage: SessionStorage,
+): Promise<string> {
+	const maxChars = tokenLimit * 4;
+	const headChars = Math.floor(maxChars * 0.6);
+	const tailChars = maxChars - headChars;
+	return retryRacedRead(async () => {
+		// Without chunked reads the text is read whole either way: once, for both passes.
+		const whole = storage.readChunks ? undefined : [new TextEncoder().encode(await storage.readText(rolloutPath))];
+		const scanned = new Bun.CryptoHasher("sha256");
+		const records = await rolloutPatchRecords(hashed(whole ?? transcriptByteChunks(rolloutPath, storage), scanned));
+		const read = new Bun.CryptoHasher("sha256");
+		const chunks = hashed(whole ?? transcriptByteChunks(rolloutPath, storage), read);
+		let head = "[";
+		let tail = "";
+		for await (const message of persistableMessagesFromFront(chunks, records)) {
+			const json = JSON.stringify(message);
+			if (head.length <= maxChars) head += head.length === 1 ? json : `,${json}`;
+			tail += `,${json}`;
+			if (tail.length > 2 * tailChars) tail = tail.slice(-tailChars);
+		}
+		if (read.digest("hex") !== scanned.digest("hex")) throw new SessionReadConflictError(rolloutPath);
+		if (head.length < maxChars) return `${head}]`;
+		tail += "]";
+		// A tail short of its budget holds every message: its leading separator is really the array opener.
+		if (tail.length < tailChars) tail = `[${tail.slice(1)}`;
+		return `${head.slice(0, headChars)}\n\n...[truncated]...\n\n${tail.slice(-tailChars)}`;
+	});
+}
+
+/**
  * Build the stage-1 `response_items_json` payload for a rollout file.
  *
- * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)`, but
- * streams the rollout in byte windows and serializes messages from the front and back only until
- * the head/tail budgets fill. Peak memory is bounded by the window size plus the largest single
- * JSONL record (a record spanning windows is carried until its newline), not by rollout size.
+ * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)` over the
+ * rollout's messages with its `entry_patch` records applied. A first scan finds those records; then
+ * the rollout streams in byte windows, and messages serialize from the front and back only until
+ * the head/tail budgets fill, all through one handle, so the records and the messages come from one
+ * file even when another is renamed over its path. Peak memory is bounded by the window size plus
+ * the largest single JSONL record (a record spanning windows is carried until its newline) and the
+ * patch records, not by rollout size. The rollout is read through `storage`, where
+ * {@link collectThreads} found it.
  */
-export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: number): Promise<string> {
-	const file = Bun.file(rolloutPath);
-	// stat() throws for a missing rollout, matching the previous Bun.file().text() failure.
-	const { size } = await file.stat();
-	if (tokenLimit <= 0) return "";
+export async function buildStage1RolloutItems(
+	rolloutPath: string,
+	tokenLimit: number,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<string> {
+	if (!(storage instanceof FileSessionStorage)) {
+		return tokenLimit <= 0 ? "" : storedStage1RolloutItems(rolloutPath, tokenLimit, storage);
+	}
+	// Opening throws for a missing rollout.
+	const handle = await fs.open(rolloutPath, "r");
+	try {
+		return tokenLimit <= 0 ? "" : await fileStage1RolloutItems(handle, tokenLimit);
+	} finally {
+		await handle.close();
+	}
+}
+
+async function fileStage1RolloutItems(handle: fs.FileHandle, tokenLimit: number): Promise<string> {
+	const { size } = await handle.stat();
+	const records = await rolloutPatchRecords(rolloutFileWindows(handle, size));
 	const maxChars = tokenLimit * 4;
 	const headChars = Math.floor(maxChars * 0.6);
 	const tailChars = maxChars - headChars;
 
 	let head = "[";
 	let truncated = false;
-	for await (const message of persistableMessagesFromFront(file, size)) {
+	for await (const message of persistableMessagesFromFront(rolloutFileWindows(handle, size), records)) {
 		head += head.length === 1 ? JSON.stringify(message) : `,${JSON.stringify(message)}`;
 		if (head.length > maxChars) {
 			truncated = true;
@@ -984,7 +1127,7 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 
 	let tail = "]";
 	let exhausted = true;
-	for await (const message of persistableMessagesFromBack(file, size)) {
+	for await (const message of persistableMessagesFromBack(handle, size, records)) {
 		tail = `,${JSON.stringify(message)}${tail}`;
 		if (tail.length >= tailChars) {
 			exhausted = false;
@@ -1020,7 +1163,11 @@ async function runStage1Job(options: {
 			config.phase1InputTokenLimit,
 			Math.floor(modelMaxTokens * config.rolloutPayloadPercent),
 		);
-		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens);
+		const truncatedItems = await buildStage1RolloutItems(
+			claim.rolloutPath,
+			budgetTokens,
+			options.session.sessionManager.getStorage(),
+		);
 		const inputPrompt = prompt.render(stageOneInputTemplate, {
 			thread_id: claim.threadId,
 			response_items_json: truncatedItems,

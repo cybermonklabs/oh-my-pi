@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -36,7 +36,7 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { customSessionStorage, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
 	agentSpotlightSettings,
@@ -106,6 +106,8 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	/** The project {@link root} recorded while it runs elsewhere by its opener's choice ({@link SessionManager.keptCwd}). */
+	readonly rootLeftCwd: string | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -188,7 +190,9 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
+		const sessionStorage = ctx.session.sessionFile
+			? ctx.session.sessionManager.getStorage()
+			: defaultSessionStorage();
 		// Revive only through the backend holding the transcript; the same path in another one is a different file.
 		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
@@ -230,6 +234,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				rootLeftCwd: root.sessionManager.keptCwd ? root.sessionManager.getRecordedCwd() : undefined,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -317,6 +322,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		throw new Error(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
+	}
+	// A child that shared the project its root left runs where the root runs, or its tools change the old project.
+	if (
+		spec.rootLeftCwd !== undefined &&
+		normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(spec.rootLeftCwd)
+	) {
+		reopened.setCwdWithoutRelocation(spec.root.sessionManager.getCwd());
 	}
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;

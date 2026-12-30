@@ -230,6 +230,7 @@ describe("focused subagent view slash commands", () => {
 			model: undefined,
 			settings: Settings.isolated(),
 			sessionManager: { getEntries: () => [], getUsageStatistics: () => ({ premiumRequests: 0 }) },
+			hydratePersistedSubagents: async () => {},
 			getSessionStats: () => ({
 				sessionId,
 				sessionFile: `/sessions/${sessionId}.jsonl`,

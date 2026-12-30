@@ -13,6 +13,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -27,12 +28,13 @@ import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
-import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { readSessionTextFrom } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -53,6 +55,7 @@ import {
 	formatCollabWebLink,
 	generateRoomId,
 	parseCollabLink,
+	TRANSCRIPT_READ_CAP,
 } from "./protocol";
 import {
 	type CollabAccess,
@@ -72,6 +75,9 @@ import {
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
+
+/** The fetch cap {@link CollabHost} serves transcripts by; defined in `./protocol`, which the session layer reads. */
+export { TRANSCRIPT_READ_CAP };
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -188,8 +194,6 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
@@ -679,6 +683,8 @@ export class CollabHost {
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
 				this.#socket?.send(encodeEntryFrame(bounded.json));
+			} else if (isEntryPatchRecord(entry) && this.#broadcastAllowed()) {
+				this.#broadcastEntryPatchRecord(entry);
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -921,6 +927,16 @@ export class CollabHost {
 		if (event.type === "notice") socket?.broadcastAdvisory(frame);
 		else if (event.type === "message_update") socket?.sendLatest(`message_update:${this.#messageSeq}`, frame);
 		else socket?.send(frame);
+	}
+
+	/** Send a patch whole or not at all: a shortened one would write shortened fields. Snapshots already hold them. */
+	#broadcastEntryPatchRecord(record: StoredSessionEntry & EntryPatchRecord): void {
+		const json = JSON.stringify(linkToWireAncestors(record, id => this.#ctx.sessionManager.getEntry(id)));
+		if (Buffer.byteLength(json, "utf-8") > MAX_REPLICATED_PAYLOAD_BYTES) {
+			this.#send({ t: "event", event: oversizedEntryNotice(record.customType) });
+			return;
+		}
+		this.#socket?.send(encodeEntryFrame(json));
 	}
 
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
@@ -1601,6 +1617,41 @@ export class CollabHost {
 		}
 		const file = ref.sessionFile;
 		try {
+			const storage = agentTranscriptStorage(ref);
+			if (storage) {
+				// A stored transcript has no file identity, so a guest that names one starts over.
+				if (lastFile && (lastFile.dev || lastFile.ino || lastFile.birthtimeNs)) {
+					reply("", 0);
+					return;
+				}
+				const lead = atRecordStart && fromByte > 0 ? 1 : 0;
+				const { text, size } = await readSessionTextFrom(
+					storage,
+					file,
+					fromByte - lead,
+					TRANSCRIPT_READ_CAP + lead,
+				);
+				if (size < fromByte) {
+					reply("", size, undefined, {});
+					return;
+				}
+				if (lead > 0 && text[0] !== "\n") {
+					reply("", 0);
+					return;
+				}
+				let page = text.slice(lead);
+				const reachedEof = fromByte + TRANSCRIPT_READ_CAP >= size;
+				if (!reachedEof) {
+					const lastNewline = page.lastIndexOf("\n");
+					if (lastNewline < 0) {
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						return;
+					}
+					page = page.slice(0, lastNewline + 1);
+				}
+				reply(page, reachedEof ? size : fromByte + Buffer.byteLength(page, "utf8"), undefined, {});
+				return;
+			}
 			// The size, the identity and the bytes all come from this one open file, whatever lands on the path.
 			const handle = await fs.open(file, "r");
 			try {

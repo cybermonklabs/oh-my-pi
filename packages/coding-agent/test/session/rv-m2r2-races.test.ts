@@ -1,5 +1,5 @@
 /**
- * Id-table races, Redis fills and concurrent stores on shared paths, run one backend URL set at a time:
+ * Id-table races, Redis path-index fills and concurrent stores on shared paths, run one backend URL set at a time:
  * OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL. SQLite always.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -30,12 +30,6 @@ const turn = (text: string): string =>
 	`${JSON.stringify({ type: "message", id: "m0000000", parentId: null, timestamp: "2026-12-05T00:00:01.000Z", message: { role: "user", content: text, timestamp: 1 } })}\n`;
 const slot = (title = "Slot"): string =>
 	serializeTitleSlot({ title, source: "user", updatedAt: "2026-12-05T00:00:03.000Z" });
-/** A header line naming `id` of exactly `total` characters, its newline included. */
-function headerOfLength(id: string, total: number): string {
-	const base = header(id, { pad: "" }).length;
-	return header(id, { pad: "x".repeat(total - base) });
-}
-
 /** The id row a file's text calls for, by the id-row rule, written again here without the store's code. */
 function expectedId(text: string): string | undefined {
 	let rest = text.slice(0, 64 * 1024);
@@ -71,7 +65,10 @@ interface Harness extends AsyncDisposable {
 	readonly name: string;
 	readonly storage: Store;
 	open(options?: { claims?: boolean }): Promise<Store>;
+	/** The rows the store keeps beside its files: SQL's id table, Redis's path set with each path's size. */
 	rows(): Promise<Row[]>;
+	/** The value the row of a file holding `text` has, `undefined` where it gets no row. */
+	rowOf(text: string): string | undefined;
 	/** Each stored file's raw text. */
 	files(): Promise<Map<string, string>>;
 }
@@ -79,8 +76,8 @@ interface Harness extends AsyncDisposable {
 async function expectedRows(h: Harness): Promise<Row[]> {
 	const rows: Row[] = [];
 	for (const [path, text] of await h.files()) {
-		const id = expectedId(text);
-		if (id !== undefined) rows.push([path, id]);
+		const value = h.rowOf(text);
+		if (value !== undefined) rows.push([path, value]);
 	}
 	return rows.sort(byPath);
 }
@@ -104,6 +101,7 @@ async function sqlHarness(adapter: SqlSessionStorageAdapter, url: string): Promi
 				.map((r): Row => [String(r.path), String(r.session_id)])
 				.sort(byPath);
 		},
+		rowOf: expectedId,
 		async files() {
 			const out = new Map<string, string>();
 			for (const path of await db.paths()) out.set(path, (await db.row(path))?.content ?? "");
@@ -113,18 +111,14 @@ async function sqlHarness(adapter: SqlSessionStorageAdapter, url: string): Promi
 	};
 }
 
+const byteSize = (text: string): string => String(Buffer.byteLength(text));
+
 async function redisRows(client: RedisClient, prefix: string): Promise<Row[]> {
-	const rows = Object.entries(await client.hgetall(`${prefix}ids`))
-		.map(([p, i]): Row => [p, i])
+	const rows = Object.entries(await client.hgetall(`${prefix}sizes`))
+		.map(([p, size]): Row => [p, size])
 		.sort(byPath);
-	const paths = new Map<string, string[]>();
-	for (const [p, i] of rows) paths.set(i, [...(paths.get(i) ?? []), p]);
-	const order = `${prefix}id:`;
-	expect((await client.send("ZRANGE", [order, "0", "-1"])) as string[]).toEqual([...paths.keys()].sort());
-	const sets = ((await client.send("KEYS", [`${order}*`])) as string[]).filter(k => k !== order).sort();
-	expect(sets).toEqual([...paths.keys()].map(i => `${order}${i}`).sort());
-	for (const [i, members] of paths)
-		expect(((await client.send("ZRANGE", [`${order}${i}`, "0", "-1"])) as string[]).sort()).toEqual(members.sort());
+	const paths = (await client.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
+	expect(paths.sort()).toEqual(rows.map(([p]) => p));
 	return rows;
 }
 
@@ -155,6 +149,7 @@ async function redisHarness(url: string): Promise<Harness & { client: RedisClien
 			for (const s of stores) await s.drain().catch(() => undefined);
 			return redisRows(client, prefix);
 		},
+		rowOf: byteSize,
 		files: () => redisFiles(client, prefix),
 		async [Symbol.asyncDispose]() {
 			for (const s of stores) await s.drain().catch(() => undefined);
@@ -260,34 +255,8 @@ describe("rv m2r2", () => {
 		await client.set(`${prefix}file:${path}`, body);
 		await client.hset(`${prefix}meta`, path, "1796462400000");
 	};
-	const variedBody = (n: number): string => {
-		switch (n % 8) {
-			case 0:
-				return header(sid(n)) + turn("t");
-			case 1:
-				return slot() + header(sid(n).toUpperCase()) + turn("t");
-			case 2:
-				return header("a".repeat(256)) + turn("long id");
-			case 3:
-				return headerOfLength(sid(n), 70_000) + turn("long header");
-			case 4:
-				return `{"type":"note"}\n`;
-			case 5:
-				return slot();
-			case 6:
-				return "";
-			default:
-				return slot() + header(sid(n)).slice(0, 30);
-		}
-	};
-	const expectedOf = async (client: RedisClient, prefix: string) => {
-		const want: Row[] = [];
-		for (const [p, t] of await redisFiles(client, prefix)) {
-			const i = expectedId(t);
-			if (i !== undefined) want.push([p, i]);
-		}
-		return want.sort(byPath);
-	};
+	const expectedOf = async (client: RedisClient, prefix: string) =>
+		[...(await redisFiles(client, prefix))].map(([p, text]): Row => [p, byteSize(text)]).sort(byPath);
 
 	it.skipIf(!RD)(
 		"D: the Redis fill fills once, across several SCAN batches, and is safe for stores opening at once",
@@ -296,8 +265,11 @@ describe("rv m2r2", () => {
 			const [admin] = clients;
 			const prefix = `rv-m2r2-d:${crypto.randomUUID()}:`;
 			try {
-				for (let n = 0; n < 640; n++)
-					await seedOlder(admin, prefix, file(1000 + n, `/sessions/--d${n % 7}--`), variedBody(n));
+				// Bodies of eight sizes, the empty one included.
+				for (let n = 0; n < 640; n++) {
+					const body = n % 8 === 0 ? "" : header(sid(n)) + turn("é".repeat(n % 8));
+					await seedOlder(admin, prefix, file(1000 + n, `/sessions/--d${n % 7}--`), body);
+				}
 				// Four operator steps enable the same prefix concurrently before their stores open.
 				const stores = await Promise.all(
 					clients.map(async (client, i) => {
@@ -308,7 +280,7 @@ describe("rv m2r2", () => {
 				);
 				const rows = await redisRows(admin, prefix);
 				expect(rows).toEqual(await expectedOf(admin, prefix));
-				expect(rows.length).toBe((640 / 8) * 2);
+				expect(rows.length).toBe(640);
 				// A new store reads the completed index without a key scan or another fill.
 				const sent: string[] = [];
 				const spy = new Proxy(admin, {
@@ -328,8 +300,6 @@ describe("rv m2r2", () => {
 				const before = await scans();
 				const fresh = await RedisSessionStorage.create({ client: spy as unknown as RedisClient, prefix });
 				await fresh.refresh();
-				const [firstPath, firstId] = rows[0];
-				expect((await fresh.findPathsById(firstId))?.some(row => row.path === firstPath)).toBe(true);
 				const scanDelta = (await scans()) - before;
 				expect(fresh.listAllSync().sort()).toEqual([...(await redisFiles(admin, prefix)).keys()].sort());
 				expect(scanDelta).toBe(0);
@@ -364,7 +334,7 @@ describe("rv m2r2", () => {
 				const lateOlder = older(301);
 				let batch = 0;
 				const during = async () => {
-					// Rewrite an older file, complete a slot-only header, delete one, move one, and create two files.
+					// Rewrite an older file, append to one, delete one, move one, and create two files.
 					await s1.writeText(older(3), header(sid(9003)) + turn("rewritten"));
 					const w = s1.openWriter(older(300));
 					await w.append(header(sid(2300)) + turn("completed"));
@@ -401,7 +371,7 @@ describe("rv m2r2", () => {
 				for (const p of [older(3), older(300), fresh])
 					expect(rows.find(([q]) => q === p)).toEqual(want.find(([q]) => q === p));
 				expect(rows.some(([p]) => p === older(5))).toBe(false);
-				// Every file written or moved during the fill comes from this build and keeps its id row.
+				// Every file written or moved during the fill comes from this build and keeps its row.
 				expect(missing).toEqual([]);
 			} finally {
 				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
@@ -415,7 +385,7 @@ describe("rv m2r2", () => {
 
 	for (const b of BACKENDS.filter(b => b.name !== "sqlite")) {
 		it.skipIf(!b.url)(
-			`G: concurrent stores on shared paths leave the id rows in step on ${b.name}`,
+			`G: concurrent stores on shared paths leave the ${b.name === "redis" ? "path" : "id"} rows in step on ${b.name}`,
 			async () => {
 				await using h = await b.open(b.url ?? "");
 				const stores = [h.storage];

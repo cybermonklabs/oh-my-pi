@@ -4,11 +4,17 @@ import {
 	findUnlistedSessionContinuation,
 	resolveResumableSession,
 	resolveResumeTarget,
+	sessionFilesForIdPrefix,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 const ID = "01a1f100-0000-7000-8000-0000000000c1";
 const OTHER = "02b2f100-0000-7000-8000-0000000000c2";
@@ -38,6 +44,45 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		expect(await findSessionFiles(ID.slice(0, 8), root, reader)).toEqual([good]);
 		expect((await resolveResumableSession(ID, db.dir.join("role"), undefined, reader))?.session.path).toBe(good);
 	});
+
+	it.skipIf(!url)(
+		`a prefix lookup passes over a subagent's journal beside its loose session (${adapter})`,
+		async () => {
+			await using db = await openLeaseDb(adapter, url!);
+			await using cleanup = new AsyncDisposableStack();
+			useAgentDir(cleanup, db.dir.join("agent"));
+			const root = getSessionsDir();
+			const files = new FileSessionStorage();
+			const writer = await db.open({ claims: false, load: false });
+			const childId = (index: number) => `${ID.slice(0, -2)}${(index + 16).toString(16)}`;
+			const rows: Array<[file: string, id: string]> = [
+				[`${root}/loose.jsonl`, OTHER],
+				[`${root}/--other--/2026-11-17T00-00-00-000Z_${ID}.jsonl`, ID],
+				...Array.from({ length: 12 }, (_, index): [string, string] => [
+					`${root}/loose/2026-11-17T00-00-00-000Z_${childId(index)}.jsonl`,
+					childId(index),
+				]),
+			];
+			for (const [file, id] of rows) {
+				for (const storage of [files, writer]) await storage.writeText(file, transcript(id, `session ${id}`));
+			}
+			const sent: SentStatement[] = [];
+			const reader = await db.open({ claims: false, load: false, wrap: client => recordingClient(client, sent) });
+			const prefix = ID.slice(0, 8);
+			const session = rows[1]![0];
+
+			expect(await findSessionFiles(prefix, root, files)).toEqual([session]);
+			sent.length = 0;
+			expect(await findSessionFiles(prefix, root, reader)).toEqual([session]);
+			// The id table, the owners of the directories it names, and the header of the one session left: a number of reads
+			// that does not grow with the twelve journals.
+			expect(sent.filter(statement => /^\s*SELECT\b/.test(statement.sql))).toHaveLength(3);
+			expect((await sessionFilesForIdPrefix(prefix, db.dir.join("role"), reader, root))?.others).toEqual([session]);
+			expect((await resolveResumableSession(prefix, db.dir.join("role"), undefined, reader))?.session.path).toBe(
+				session,
+			);
+		},
+	);
 
 	it.skipIf(!url)(
 		`a stale cross-project hint cannot follow a replaced filename to its continuation (${adapter})`,

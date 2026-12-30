@@ -25,6 +25,7 @@ import {
 	markTextFrames,
 	clampProviderContextImages,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
+import { freezeAndMeasure } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const SPEC_BASE = {
@@ -300,6 +301,12 @@ describe("provider context image budgets", () => {
 		const images = (indices: number[]) => ctx(indices.map(i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const all = seq(13, i => i);
 		const kept = seq(9, i => `image-${i + 4}`);
+
+		it("clamps images whose stored blocks were read back frozen", () => {
+			const cold = images(all);
+			freezeAndMeasure(cold.messages);
+			expect(imageData(clampProviderContextImages(cold, UMANS_MODEL, undefined, new Set<string>()))).toEqual(kept);
+		});
 
 		it("never brings an evicted image back when a request carries fewer images", () => {
 			const evicted = new Set<string>();

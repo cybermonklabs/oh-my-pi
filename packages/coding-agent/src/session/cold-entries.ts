@@ -54,7 +54,7 @@ import {
 	packColdToolStartDetail,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
-import { type ColdEntryStore, type ColdRecord, freezeAndMeasure, paceCollection } from "./cold-entry-store";
+import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
 import type { EntryPatchTargets } from "./entry-patches";
 import {
 	readToolExecutionStart,
@@ -598,14 +598,12 @@ function hasToJSON(holder: object): boolean {
 }
 
 /**
- * Whether `value` is data its JSON text gives back unchanged: a well-formed string, a boolean, null, a finite number
+ * Whether `value` is data its JSON text gives back unchanged: a string, a boolean, null, a finite number
  * other than -0, an array (no proxy, `Array.prototype`, no hole, no other own property) of such values, or an object
  * (no proxy, `Object.prototype`, as JSON gives every object it reads) whose own properties all are enumerable data
  * properties with string keys, each such a value, while no `toJSON` is found on either prototype or on the value.
- * Undefined is not: JSON drops it from an object and writes null for it in an array. A string with a lone surrogate is
- * not either: JSON keeps it, but a persisted image data URL goes to the blob store as UTF-8, which writes U+FFFD for
- * it, and reads back so. The walk calls no getter and no `toJSON`, and goes into an object it met before no more: a
- * shared value is checked once, and a cycle ends.
+ * Undefined is not: JSON drops it from an object and writes null for it in an array. The walk calls no getter and no
+ * `toJSON`, and goes into an object it met before no more: a shared value is checked once, and a cycle ends.
  */
 function isJsonData(value: unknown): boolean {
 	const objectsSerialize = hasToJSON(Object.prototype);
@@ -616,8 +614,6 @@ function isJsonData(value: unknown): boolean {
 		const item = pending.pop();
 		switch (typeof item) {
 			case "string":
-				if (item.isWellFormed()) continue;
-				return false;
 			case "boolean":
 				continue;
 			case "number":
@@ -812,8 +808,8 @@ function restoreFields(
 /**
  * Cold `entry` as a plain object with the same fields in the same order, for
  * `prepareEntryForPersistence`: its record parsed with image data left as blob
- * references (a record holds an image inline only where the entry was loaded
- * so, or the blob store could not take it) and with legacy truncated snapcompact
+ * references (a record holds an image inline only as a data URL, where the entry
+ * was loaded so, or where the blob store could not take it) and with legacy truncated snapcompact
  * frames repaired, as resolving the record would, each value the entry keeps
  * in memory taken from the entry. The persisted line is the one the whole entry
  * gives, but a full write neither reads nor hashes nor stores again an image its

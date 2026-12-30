@@ -36,6 +36,7 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import { customSessionStorage, defaultSessionStorage } from "../session/session-storage";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
@@ -610,9 +611,11 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
  * a spawning tool call): when worker mode is on and they will need a worker that is not
  * there yet, start it now, warmed with a mirror of `modelRegistry` (the registry its
  * subagents inherit), so the spawn lands on a booted worker; see
- * {@link SubagentWorkerPool.prewarm}. A no-op when worker mode is off.
+ * {@link SubagentWorkerPool.prewarm}. A no-op when worker mode is off, and with a custom
+ * session store, whose subagents all run on the main thread (`runSubprocessPlaced`).
  */
 export function prewarmSubagentWorker(settings: Settings, modelRegistry: ModelRegistry, expectedSpawns: number): void {
+	if (customSessionStorage(defaultSessionStorage())) return;
 	const pool = subagentWorkerPool(settings);
 	if (!pool) return;
 	processPoolRegistry = modelRegistry;

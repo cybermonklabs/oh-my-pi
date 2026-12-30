@@ -448,7 +448,7 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 			// Advisor restore refreshes only advisor keys, not neighboring subagent transcripts.
 			expect(refresh.mock.calls).toEqual([[{ prefixes: [path.join(stem, "__advisor")] }]]);
 			refresh.mockClear();
-			const outputs = new AgentOutputManager(() => stem, { storage: w.storage });
+			const outputs = new AgentOutputManager(() => stem, { sessionStorage: w.storage });
 			expect(await outputs.allocate("Worker")).toBe("Worker-2");
 			expect(refresh.mock.calls).toEqual([[{ dirs: [stem] }]]);
 		} finally {

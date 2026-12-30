@@ -14,12 +14,16 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesEntriesRead } from "./context-notes";
 import { SESSION_EXIT_CUSTOM_TYPE, TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
-import { type CompactionAt, isRolloverRequestEntry, readableCompactionAt } from "./session-context";
+import {
+	type CompactionAt,
+	isRolloverInterjection,
+	isRolloverRequestEntry,
+	readableCompactionAt,
+} from "./session-context";
 import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
 	type SessionEntry,
-	TITLE_CHANGE_ENTRY_TYPE,
 	TODO_HUD_STATE_CUSTOM_TYPE,
 	todoSnapshotPhases,
 	USER_TODO_EDIT_CUSTOM_TYPE,
@@ -69,18 +73,12 @@ function coldKinds(): ColdKindTable {
 	// define these types can still be loading then, in an import cycle through this one.
 	coldKindTable ??= {
 		entryTypes: new Map<string, ColdKind>([
-			// The selections a resume restores: model of each role, thinking level,
-			// service tier, TTSR rules, labels, credential pins, `/clear`
-			// boundaries, usage, titles.
-			["model_change", KEPT_WHOLE],
-			["thinking_level_change", KEPT_WHOLE],
-			["service_tier_change", KEPT_WHOLE],
-			["ttsr_injection", KEPT_WHOLE],
-			["label", KEPT_WHOLE],
-			["credential_pin", KEPT_WHOLE],
-			["reset_boundary", KEPT_WHOLE],
-			["model_usage", KEPT_WHOLE],
-			[TITLE_CHANGE_ENTRY_TYPE, KEPT_WHOLE],
+			// The bodies the context reads from the cut on only.
+			["message", GOES_COLD],
+			["custom_message", GOES_COLD],
+			["compaction", GOES_COLD],
+			["branch_summary", GOES_COLD],
+			["session_init", GOES_COLD],
 			// Only the newest on the path is read whole; of an older one a resume
 			// reads only its mode and the approved plan file it names, both in
 			// memory (`COLD_APPROVED_PLAN_FILE`).
@@ -111,14 +109,16 @@ function coldKinds(): ColdKindTable {
 }
 
 /**
- * What `entry`'s kind says about where it lies: a `custom` type the table
- * does not name is extension or feature state, kept whole; any other entry
- * type it does not name goes cold.
+ * What `entry`'s kind says about where it lies. A type the table does not name is kept whole: a selection a resume
+ * restores (model of each role, thinking level, titles, labels), the state of an extension or a feature
+ * (`committed-head`, `shake-delta-v1`), or a kind a newer build wrote, whose readers nobody here knows.
  */
 export function coldKindOf(entry: SessionEntry): ColdKind {
 	const kinds = coldKinds();
-	if (entry.type === "custom") return kinds.customTypes.get(entry.customType) ?? KEPT_WHOLE;
-	return kinds.entryTypes.get(entry.type) ?? GOES_COLD;
+	return (
+		(entry.type === "custom" ? kinds.customTypes.get(entry.customType) : kinds.entryTypes.get(entry.type)) ??
+		KEPT_WHOLE
+	);
 }
 
 /** The compactions a context build on a path can start from. */
@@ -226,9 +226,9 @@ export function readCompactions(
  * HUD choice and the newest mode change (what a resume restores; of an older
  * one a resume reads only its mode and the approved plan file it names, both
  * in memory: `COLD_APPROVED_PLAN_FILE` in cold-message.ts), the notebook revisions every
- * context build reads ({@link contextNotesEntriesRead}), and the request the
+ * context build reads ({@link contextNotesEntriesRead}), and the requests the
  * context of an `experimental-context-rollover` compaction takes from before
- * its kept entries ({@link compactionRolloverRequest}), for each of `compactions`.
+ * its kept entries ({@link compactionRolloverRequests}), for each of `compactions`.
  */
 export function entriesKeptWholeOnPath(
 	path: readonly SessionEntry[],
@@ -240,43 +240,42 @@ export function entriesKeptWholeOnPath(
 		if (index !== -1) kept.add(path[index]!);
 	}
 	for (const compaction of compactions.distinct) {
-		const request = compaction ? compactionRolloverRequest(path, compaction.entry, compaction.index, facts) : -1;
-		if (request !== -1) kept.add(path[request]!);
+		if (!compaction) continue;
+		for (const index of compactionRolloverRequests(path, compaction.entry, compaction.index, facts)) {
+			kept.add(path[index]!);
+		}
 	}
 	return kept;
 }
 
 /**
- * Index in `path` of the request the model context of `compaction`, at
- * `compactionIndex` on `path` (`path.length` for one not appended yet), takes
- * from before its kept entries, as `buildSessionContext` recovers it for an
- * `experimental-context-rollover` compaction: the newest request
- * ({@link isRolloverRequestEntry}) between the newest `/clear` boundary and
- * the compaction, when it lies before `firstKeptEntryId`. -1 for any other
- * compaction, and when a `/clear` boundary after the compaction starts the
- * context instead. `facts` as in {@link readCompactions}.
+ * Indices in `path`, newest first, of the requests `buildSessionContext` reads
+ * to replay the ones an `experimental-context-rollover` `compaction`, at
+ * `compactionIndex` on `path` (`path.length` for one not appended yet), left
+ * out: each interjection ({@link isRolloverInterjection}) before the compaction
+ * and the request that they narrow, down to the newest `/clear` boundary. None
+ * for any other compaction, and when a `/clear` boundary after the compaction
+ * starts the context instead. `facts` as in {@link readCompactions}.
  */
-export function compactionRolloverRequest(
+export function compactionRolloverRequests(
 	path: readonly SessionEntry[],
 	compaction: CompactionEntry,
 	compactionIndex: number,
 	facts?: BranchFacts,
-): number {
-	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return -1;
+): number[] {
+	const read: number[] = [];
+	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return read;
 	const resetIndex = facts ? facts.newestReset : path.findLastIndex(entry => entry.type === "reset_boundary");
-	if (resetIndex > compactionIndex) return -1;
-	const firstKeptIndex = facts
-		? (facts.positions.get(compaction.firstKeptEntryId) ?? -1)
-		: path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-	if (facts) {
-		const request = newestBefore(facts.requests, compactionIndex);
-		return request > resetIndex && request < firstKeptIndex ? request : -1;
+	if (resetIndex > compactionIndex) return read;
+	const requestBefore = (at: number): number =>
+		facts
+			? newestBefore(facts.requests, at)
+			: path.findLastIndex((entry, index) => index < at && index > resetIndex && isRolloverRequestEntry(entry));
+	for (let index = requestBefore(compactionIndex); index > resetIndex; index = requestBefore(index)) {
+		read.push(index);
+		if (!isRolloverInterjection(path[index]!)) break;
 	}
-	for (let index = compactionIndex - 1; index > resetIndex; index--) {
-		if (!isRolloverRequestEntry(path[index]!)) continue;
-		return index < firstKeptIndex ? index : -1;
-	}
-	return -1;
+	return read;
 }
 
 /** The greatest of ascending `positions` below `before`, -1 for none. */

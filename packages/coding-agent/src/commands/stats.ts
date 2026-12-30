@@ -3,11 +3,14 @@
  */
 
 import { formatPercent } from "@oh-my-pi/pi-utils";
+import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { statsHelp as commandHelp } from "../cli/command-help";
+import { installSessionStorageForCommand } from "../cli/session-arg";
 import type { StatsCommandArgs } from "../cli/stats-cli";
 import * as statsCli from "../cli/stats-cli";
 import { readPredictionCounts } from "../session/session-index";
+import { SessionStorageUnsupportedError } from "../session/session-storage-config";
 import { initTheme } from "../ui/theme/service";
 
 export default class Stats extends Command {
@@ -36,6 +39,7 @@ export default class Stats extends Command {
 			}
 			return;
 		}
+		if (!(await installSessionStorageForCommand())) return;
 
 		const cmd: StatsCommandArgs = {
 			port: flags.port,
@@ -45,6 +49,12 @@ export default class Stats extends Command {
 		};
 
 		initTheme();
-		await statsCli.runStatsCommand(cmd);
+		try {
+			await statsCli.runStatsCommand(cmd);
+		} catch (error) {
+			if (!(error instanceof SessionStorageUnsupportedError)) throw error;
+			process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);
+			process.exitCode = 1;
+		}
 	}
 }

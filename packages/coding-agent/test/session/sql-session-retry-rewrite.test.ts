@@ -373,12 +373,10 @@ async function retriedTurnAndNext(
 
 /**
  * The first retry (a 429 on model A, which walks to B) closes while its outcome write is held; meanwhile the reply
- * after the tool is a classifier refusal on B, which starts a second retry. That retry asks B once more, then walks
- * to C. The held write goes on when the second retry first asks C, so the first close ends inside the second retry,
- * after that retry's walk has left B. C refuses too. Its chain names only B, which the walk has left, and A, the
- * requested model a walk returns to once its cooldown ends, cools for the whole test (its 429 asks for an hour): the
- * retry ends waiting for A. A first close that cleared the walk puts B back, and B, which cools for less time after
- * its refusal, is then the model the retry ends waiting for.
+ * after the tool is a classifier refusal on B, which starts a second retry. That retry walks to C. The held write goes
+ * on when the second retry first asks C, so the first close ends inside the second retry, after that retry's walk has
+ * left B. C refuses too. Its chain names only B, which the walk has left, so the retry ends with C's refusal. A first
+ * close that cleared the walk puts B back, and the retry asks it again.
  */
 async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	observed: Record<string, unknown>;
@@ -522,7 +520,6 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	secondRetryAskedC.resolve();
 	await session.waitForIdle();
 	await manager.flush().catch(() => undefined);
-	const waitedFor = finalError?.match(/^Every model this turn can use is cooling; the soonest, (\S+) /)?.[1];
 	return {
 		manager,
 		session,
@@ -530,9 +527,9 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 			heldWrite,
 			askedCBeforeFirstEnd,
 			retryingAfterFirstEnded,
-			// The models asked, in order, and the one the retry ended waiting for (or its error, if it ended otherwise).
+			// The models asked, in order, and the error the retry ended with.
 			route: requested.map(letter),
-			endedWaitingFor: waitedFor === undefined ? finalError : letter(waitedFor),
+			finalError,
 			retried: retries,
 		},
 	};
@@ -592,8 +589,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		// If this regresses, the first close's end resolves the retry promise of the retry that started during its
 		// write (the session stops reporting a retry while that retry runs), or clears that retry's refusal walk (the
-		// walk goes back to B, which it already left: it asks B, or, while B cools after its refusal, the retry ends
-		// waiting for B instead of A).
+		// walk goes back to B, which it already left).
 		it("keeps a retry that starts while an earlier retry's close writes open, with its refusal walk", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const { observed, manager, session } = await secondRetryDuringClose(db);
@@ -602,8 +598,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				heldWrite: { retriesEndedBefore: 0, askedCBefore: false },
 				askedCBeforeFirstEnd: true,
 				retryingAfterFirstEnded: true,
-				route: ["A", "B", "B", "B", "C"],
-				endedWaitingFor: "A",
+				route: ["A", "B", "B", "C"],
+				finalError: "Refusal (cyber): Declined by C.",
 				retried: [true, false],
 			});
 			await session.dispose();

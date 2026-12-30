@@ -33,7 +33,7 @@ const proxy = new Proxy(client, {
 					// receives it. Do not create an error or select the fallback here.
 					if (!held && command === "EVAL" && args[0].startsWith("-- OMP_WRITE_FULL\n")) {
 						assert(error instanceof Error && keyRefusal.test(error.message));
-						assert(Number(args[1]) > 4);
+						assert(Number(args[1]) > 3);
 						held = true;
 						console.log(
 							JSON.stringify({

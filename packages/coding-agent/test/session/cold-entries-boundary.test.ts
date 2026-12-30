@@ -429,6 +429,74 @@ describe("what the cut leaves whole", () => {
 		expect(isColdEntry(entryOf(resumed, "a0"))).toBe(true);
 	});
 
+	it("keeps whole each interjection a context-rollover compaction replays with that request, live and after a resume", async () => {
+		using dir = TempDir.createSync("@omp-cold-boundary-");
+		const file = await writeSession(dir.path(), [
+			message("u0", null, user(`u0 an older request ${BODY}`)),
+			message("u1", "u0", user(`u1 the request ${BODY}`)),
+			message("a1", "u1", assistant(`a1 ${BODY}`)),
+			message("s1", "a1", { ...user(`s1 leave the tests out ${BODY}`), steering: true }),
+			message("a2", "s1", assistant(`a2 ${BODY}`)),
+			message("s2", "a2", { ...user(`s2 and the docs ${BODY}`), steering: true }),
+			message("a3", "s2", assistant(`a3 ${BODY}`)),
+		]);
+		const ids = ["u0", "u1", "a1", "s1", "a2", "s2", "a3", "a4"];
+		const expectReplayed = (manager: SessionManager): void => {
+			manager.buildSessionContext();
+			const readsBefore = manager.coldStoreStats().materializations;
+			const context = manager.buildSessionContext().messages;
+			expect(context.slice(1).map(found => ids.find(id => JSON.stringify(found).includes(`${id} `)))).toEqual([
+				"u1",
+				"s1",
+				"s2",
+				"a3",
+				"a4",
+			]);
+			expect(coldMessages(context)).toEqual([]);
+			expect(manager.coldStoreStats().materializations).toBe(readsBefore);
+			// The resumed session numbers its new reply itself, so only the seeded entries have these ids.
+			expect(ids.filter(id => id !== "a4" && isColdEntry(entryOf(manager, id)))).toEqual(["u0", "a1", "a2"]);
+		};
+
+		const manager = await open(file);
+		manager.appendCompaction(`summary ${BODY}`, undefined, "a3", 1000, {
+			details: { kind: "experimental-context-rollover" },
+		});
+		manager.appendMessage(assistant(`a4 ${BODY}`));
+		expectReplayed(manager);
+		await manager.flush();
+		await manager.close();
+
+		const resumed = await open(file);
+		cleanups.push(() => resumed.close());
+		expectReplayed(resumed);
+	});
+
+	// A build that does not know a kind of entry cannot know who reads its fields back.
+	it("keeps whole an entry of a kind the policy does not name", async () => {
+		using dir = TempDir.createSync("@omp-cold-boundary-");
+		const entry = (id: string, parentId: string, fields: object) => ({
+			id,
+			parentId,
+			timestamp: TIMESTAMP,
+			...fields,
+		});
+		const manager = await open(
+			await writeSession(dir.path(), [
+				message("u0", null, user(`u0 ${BODY}`)),
+				entry("n1", "u0", { type: "from_a_newer_build", text: BODY }),
+				entry("n2", "n1", { type: "model_preset", preset: BODY }),
+				entry("n3", "n2", { type: "custom", customType: "committed-head", data: { systemPrompt: [BODY] } }),
+				entry("n4", "n3", { type: "custom", customType: "shake-delta-v1", data: { at: 1, ops: [], note: BODY } }),
+				message("k0", "n4", assistant(`k0 ${BODY}`)),
+				compaction("c1", "k0", "k0"),
+			]),
+		);
+		cleanups.push(() => manager.close());
+		manager.buildSessionContext();
+		expect(["u0", "n1", "n2", "n3", "n4"].filter(id => isColdEntry(entryOf(manager, id)))).toEqual(["u0"]);
+	});
+
 	// The walk that finds a rollover's request passes over the turn's async-result deliveries and peer
 	// IRC messages; reading their records back on every context build costs a parse each per turn.
 	it("finds a context-rollover compaction's request past cold custom messages without reading them", async () => {

@@ -42,13 +42,8 @@ import type {
 import {
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	MEMORY_RECALL_ENTRY_TYPE,
-	MEMORY_RECALL_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
-import {
-	reasoningBoundaries,
-	SYSTEM_PROMPT_CUSTOM_TYPE,
-} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import {
 	checkpointStartedAtFromEntry,
@@ -60,7 +55,6 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
-	coldJournaledPrompt,
 	coldLiveVoiceScopeMark,
 	customMessageOpensUserTurn,
 	isEvalActivityEntry,
@@ -85,9 +79,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { journaledPromptDigestOf, storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+
+/** The records of a build that sends a resumed session its last system prompt again; this one only keeps them. */
+const SYSTEM_PROMPT_CUSTOM_TYPE = "system-prompt";
 
 /** A reader that answers from a mark while its entry is cold, and from the entry's body otherwise. */
 interface MarkReader {
@@ -109,7 +105,7 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 	"omp.coldRolloverRequest": [{ name: "isRolloverRequestEntry", read: isRolloverRequestEntry }],
 	"omp.coldLiveVoiceScope": [
 		{
-			// entryLiveVoiceScopeChange in session-context.ts.
+			// The live call walk of buildSessionContext in session-context.ts.
 			name: "the live voice scope change of a custom message",
 			read: entry =>
 				entry.type === "custom_message"
@@ -137,22 +133,6 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 	"omp.coldToolStart": TOOL_START_READERS,
 	"omp.coldToolStartName": TOOL_START_READERS,
 	"omp.coldToolStartDetail": TOOL_START_READERS,
-	"omp.coldStoredPromptSummary": [{ name: "storedPromptSummaryOf", read: storedPromptSummaryOf }],
-	"omp.coldJournaledPrompt": [
-		{ name: "journaledPromptDigestOf", read: journaledPromptDigestOf },
-		{
-			// promptRecord in append-only-system-prompt.ts.
-			name: "whether a system-prompt record is journal-only",
-			read: entry =>
-				entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE
-					? (coldJournaledPrompt(entry)?.journalOnly ?? (isRecord(entry.data) && entry.data.journalOnly === true))
-					: undefined,
-		},
-		{
-			name: "the reasoning boundary of a system-prompt record",
-			read: entry => Object.fromEntries(reasoningBoundaries({ getBranchView: () => [entry], editRevision: 0 })),
-		},
-	],
 	"omp.coldOpensUserTurn": [{ name: "customMessageOpensUserTurn", read: customMessageOpensUserTurn }],
 };
 
@@ -571,7 +551,6 @@ function appendRecall(run: Run, manager: SessionManager): void {
 	const text = `recalled ${n}`;
 	const memories = [{ id: `memory-${n}`, text: `memory ${n}` }];
 	manager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, { version: 1, scope, text, memories });
-	manager.appendCustomMessageEntry(MEMORY_RECALL_MESSAGE_TYPE, text, false);
 	manager.appendCustomMessageEntry(MEMORY_RECALL_CHANGES_MESSAGE_TYPE, `changes ${n} ${BODY}`, false, {
 		scope,
 		memories,

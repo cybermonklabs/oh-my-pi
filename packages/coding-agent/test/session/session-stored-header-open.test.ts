@@ -23,7 +23,7 @@ import {
 	loadEntriesFromFileStream,
 	loadSessionFile,
 	readSessionHeaderId,
-	sessionContentDigest,
+	sessionSnapshotFingerprint,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
@@ -191,7 +191,7 @@ for (const [kind, url] of STORES) {
 
 				const loaded = await loadSessionFile(file, storage, { digest: true });
 				expect(loaded.sourceSize).toBe(bytes);
-				expect(loaded.sourceDigest).toBe(await sessionContentDigest(file, storage));
+				expect(loaded.sourceFingerprint).toBe(await sessionSnapshotFingerprint(file, storage));
 				expect((await loadEntriesFromFileStream(file, { storage })).sourceSize).toBe(bytes);
 				expect((await storage.readStoredSize?.(file)) ?? storage.statSync(file).size).toBe(bytes);
 				const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
@@ -220,7 +220,8 @@ for (const [kind, url] of STORES) {
 
 	// If this regresses, the title slot laid over a stored header Y that ends at byte 255 shows a later header X:
 	// `--resume X` opens the file named for X as X, or `--resume Y` finds Y by its id row and opens X, though the
-	// stored bytes and the id row name Y. File storage keeps no title beside its bytes and no id table.
+	// stored bytes and the id row name Y. File storage keeps no title beside its bytes and no id table. Redis keeps no
+	// id table either: it finds an id by the file's name alone, which is X here.
 	it.skipIf(!url || kind === "file")(
 		`opens stored header Y as Y and never as the header X its display bytes show, on ${kind}`,
 		async () => {
@@ -258,7 +259,7 @@ for (const [kind, url] of STORES) {
 			}
 			expect(opened).toEqual({
 				byX: undefined,
-				byY: { path: file, id: Y },
+				byY: kind === "redis" ? undefined : { path: file, id: Y },
 				id: Y,
 				header: Y,
 				prompts: ["turn1"],

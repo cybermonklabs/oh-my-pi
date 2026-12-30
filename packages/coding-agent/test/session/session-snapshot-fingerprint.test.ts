@@ -3,18 +3,14 @@
  * still holds what that parse read: the stored bytes and the title SQL and Redis storage keep beside them, which the
  * display reads lay over the first 256 stored bytes. Its fingerprint (`sessionSnapshotFingerprint`, a load's
  * `sourceFingerprint`) stays equal while neither changes, and changes when another store rewrites a stored header the
- * title slot hides, which leaves the display bytes (`sessionContentDigest`) as they were, or updates the title alone.
+ * title slot hides, which leaves the display bytes as they were, or updates the title alone.
  * SQLite always; PostgreSQL (with an en_US.UTF-8 and a C database), MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`,
  * `OMP_TEST_SQL_POSTGRES_C_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
  */
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import {
-	loadSessionFile,
-	sessionContentDigest,
-	sessionSnapshotFingerprint,
-} from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { loadSessionFile, sessionSnapshotFingerprint } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
@@ -87,10 +83,10 @@ for (const [kind, url] of STORES) {
 
 			const loaded = await loadSessionFile(file, reader, { digest: true });
 			const unchanged = await sessionSnapshotFingerprint(file, reader);
-			const shown = await sessionContentDigest(file, reader);
+			const shown = await reader.readText(file);
 			await writer.writeText(file, title + header(Y, pad) + header(Z));
 			const hidden = await sessionSnapshotFingerprint(file, reader);
-			const shownAfterHidden = await sessionContentDigest(file, reader);
+			const shownAfterHidden = await reader.readText(file);
 			await writer.updateSessionTitle(file, { title: "renamed", source: "user", updatedAt: "later" });
 			const retitled = await sessionSnapshotFingerprint(file, reader);
 

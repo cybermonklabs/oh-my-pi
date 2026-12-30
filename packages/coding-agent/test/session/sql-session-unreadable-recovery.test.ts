@@ -14,7 +14,7 @@ import {
 	SessionManager,
 	type SessionPersistenceNotice,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, storeUnavailable } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
@@ -32,6 +32,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { storeUnreachable } from "../helpers/store-unreachable";
 
 const ID = "01a1f200-0000-7000-8000-0000000004ea";
 
@@ -239,7 +240,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const flushed = await settled(manager.flush());
 				// The read-back is the first thing the close asks the store.
 				link.away = awayThroughClose;
-				if (!awayThroughClose) link.failNext = storeUnavailable("the server is away");
+				if (!awayThroughClose) link.failNext = storeUnreachable("the server is away");
 				manager.seal();
 				const closed = await settled(manager.close());
 				const held = manager.holdsTranscript();
@@ -488,7 +489,7 @@ describe("a session whose file cannot be read back on a store that writes at onc
 	for (const next of ["flush", "close"] as const) {
 		it(`keeps its id and its entry while a provider's server is away, and stores it at the next ${next}`, async () => {
 			const { storage, file, manager, notices } = await changedByAnotherWriter();
-			storage.failure = storeUnavailable("the provider's server is away");
+			storage.failure = storeUnreachable("the provider's server is away");
 			manager.appendMessage(userTurn("mine"));
 			const whileAway = await settled(manager.flush());
 			storage.failure = undefined;
@@ -513,7 +514,7 @@ describe("a session whose file cannot be read back on a store that writes at onc
 
 	it("goes on in a sibling, its entry stored there, when the provider's server is still away at its close", async () => {
 		const { storage, file, manager, notices } = await changedByAnotherWriter();
-		const away = storeUnavailable("the provider's server is away");
+		const away = storeUnreachable("the provider's server is away");
 		storage.failure = away;
 		manager.appendMessage(userTurn("mine"));
 		const whileAway = await settled(manager.flush());

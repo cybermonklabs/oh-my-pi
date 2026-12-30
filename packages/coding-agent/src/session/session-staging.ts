@@ -1,14 +1,13 @@
 /**
- * What the SQL and Redis backends share for a streamed full write
- * (`writeFullStream`): the age of a dead writer's staged parts, and the cut
- * of the body into parts that end on character boundaries.
+ * How SQL storage stages a streamed full write (`writeFullStream`): the age of
+ * a dead writer's staged parts, and the cut of the body into parts that end on
+ * character boundaries.
  */
 
 /**
- * Age at which the staged parts of a backend's streamed full write are a dead
- * writer's: a live full write finishes far sooner. SQL deletes a path's older
- * staging sets at its next swap; a Redis staging key expires this long after
- * its last part.
+ * Age at which the staged parts of a streamed full write are a dead writer's:
+ * a live full write finishes far sooner. A path's next swap deletes its older
+ * staging sets.
  */
 export const STALE_STAGING_MS = 60 * 60 * 1000;
 

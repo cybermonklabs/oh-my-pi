@@ -1,19 +1,16 @@
 /**
- * The id rows of SQL and Redis session storage: SQL's `<table>_ids` (`path`,
- * `session_id`) with its index `<table>_sid`, Redis's hash `<prefix>ids`, its
- * sets `<prefix>id:<id>` and its id order `<prefix>id:`. Each holds one row per
- * stored file whose session header (past a title slot) names an id, holding
- * that id in lower case, kept in step by every write that sets a file's bytes
- * from offset 0, every move and every delete, and read by `findPathsById` and
- * `findPathsByIdPrefix`. SQLite always; PostgreSQL, MySQL and Redis when
- * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
- * `OMP_TEST_REDIS_URL` name throwaway ones. The case of a PostgreSQL login that
+ * The id rows of SQL session storage: `<table>_ids` (`path`, `session_id`)
+ * with its index `<table>_sid`. It holds one row per stored file whose session
+ * header (past a title slot) names an id, holding that id in lower case, kept
+ * in step by every write that sets a file's bytes from offset 0, every move
+ * and every delete, and read by `findPathsById` and `findPathsByIdPrefix`.
+ * SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and
+ * `OMP_TEST_SQL_MYSQL_URL` name throwaway ones. The case of a PostgreSQL login that
  * may not make the id table needs `OMP_TEST_SQL_POSTGRES_ADMIN_URL` too, a
  * login of the same database that may make roles.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SessionStorageIndexEntry } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { type SessionStorage, storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseTitleSlotLine, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
@@ -25,13 +22,12 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { MySqlTestIsolation } from "../helpers/sql-session-storage";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { RedisClient, SQL } from "bun";
+import { SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const POSTGRES_ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL;
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
-const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 
 const ID_A = "01a1f600-0000-7000-8000-00000000000a";
 const ID_B = "01a1f600-0000-7000-8000-00000000000b";
@@ -128,7 +124,7 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 	},
 	"an id of 127 astral characters": { body: header("😀".repeat(127)), id: "😀".repeat(127) },
 	"an id of 128 astral characters": { body: header("😀".repeat(128)), id: undefined },
-	// Words and numbers JSON allows, and text JSON.parse refuses (and cjson, as it is set, takes).
+	// Words and numbers JSON allows, and text JSON.parse refuses.
 	"numbers and words JSON allows": {
 		body: `${rawHeader(ID_B, '"n":-0.5e+3,"m":[0,10,1E2,true,false,null]')}${turn("t")}`,
 		id: ID_B,
@@ -141,8 +137,7 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 	"a header with 01": { body: `${rawHeader(ID_A, '"n":01')}${turn("t")}`, id: undefined },
 	"a header with +1": { body: `${rawHeader(ID_A, '"n":+1')}${turn("t")}`, id: undefined },
 	"a header with a raw tab in a string": { body: `${rawHeader(ID_A, '"note":"a\tb"')}${turn("t")}`, id: undefined },
-	// Bytes outside a string that JSON's grammar has no place for (a NUL among them, which PostgreSQL's text cannot
-	// hold, is in the Redis cases of rv3-sol.test.ts).
+	// Bytes outside a string that JSON's grammar has no place for (not a NUL, which PostgreSQL's text cannot hold).
 	"a vertical tab before the header": { body: `\v${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
 	"a form feed after the header": { body: `${rawHeader(ID_A, '"n":1').slice(0, -1)}\f\n${turn("t")}`, id: undefined },
 	"a no-break space before the header": { body: `\u00a0${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
@@ -152,7 +147,7 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 		body: ` \t${rawHeader(ID_B, '"n":1').slice(0, -1)} \r\n${turn("t")}`,
 		id: ID_B,
 	},
-	// Nesting: a line nested more than 1,000 levels deep gets no row (cjson's cap), and is no title slot either.
+	// Nesting: a line nested more than 1,000 levels deep gets no row, and is no title slot either.
 	"a header nested 1,000 levels deep": {
 		body: `${rawHeader(ID_B, `"deep":${"[".repeat(999)}${"]".repeat(999)}`)}${turn("t")}`,
 		id: ID_B,
@@ -166,14 +161,6 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 		id: undefined,
 	},
 };
-
-/** The major version of the Redis server `client` talks to, from its `INFO server`. */
-async function redisMajor(client: RedisClient): Promise<number> {
-	return Number(/redis_version:(\d+)/.exec(String(await client.send("INFO", ["server"])))?.[1]);
-}
-
-/** A command Redis refuses its user: NOPERM, or inside a script on Redis 6, a message of its own. */
-const REDIS_REFUSAL = /NOPERM|The user executing the script can't run this command/;
 
 /**
  * The id the header of `text` names, in lower case, read without the store's
@@ -203,11 +190,11 @@ const byPath = (a: Row, b: Row): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 :
 
 /** One store on a backend, and the id rows as the backend holds them. */
 interface Harness extends AsyncDisposable {
-	readonly storage: SqlSessionStorage | RedisSessionStorage;
-	/** Every id row, by path. On Redis also checks that the sets and the id order agree with the hash. */
+	readonly storage: SqlSessionStorage;
+	/** Every id row, by path. */
 	rows(): Promise<Row[]>;
 	/** Another store on the same backend, as another process opens one, that claims no session. */
-	another(): Promise<SqlSessionStorage | RedisSessionStorage>;
+	another(): Promise<SqlSessionStorage>;
 }
 
 /** The rows the store's files call for: one per stored file whose header names an id, read from each file. */
@@ -244,66 +231,10 @@ async function sqlHarness(adapter: SqlSessionStorageAdapter, url: string): Promi
 	};
 }
 
-/**
- * A Redis store under a key prefix of its own, and its id rows; `seed` writes keys under the prefix before the
- * store opens, as an older build or another client did.
- */
-async function redisHarness(
-	url: string,
-	seed?: (client: RedisClient, prefix: string) => Promise<void>,
-): Promise<Harness & { client: RedisClient; prefix: string }> {
-	const prefix = `omp-test:id-rows:${crypto.randomUUID()}:`;
-	const client = new RedisClient(url);
-	await seed?.(client, prefix);
-	await RedisSessionStorage.enablePathIndex({ client, prefix });
-	const storage = await RedisSessionStorage.create({ client, prefix });
-	await storage.refresh();
-	const order = `${prefix}id:`;
-	return {
-		client,
-		prefix,
-		storage,
-		another: async () => {
-			const other = await RedisSessionStorage.create({ client, prefix });
-			await other.refresh();
-			return other;
-		},
-		async rows() {
-			const rows = Object.entries(await client.hgetall(`${prefix}ids`))
-				.map(([path, id]): Row => [path, id])
-				.sort(byPath);
-			const paths = new Map<string, string[]>();
-			for (const [path, id] of rows) paths.set(id, [...(paths.get(id) ?? []), path]);
-			const ids = [...paths.keys()].sort();
-			// The id order holds each id that has a path, and no set is left without one.
-			expect((await client.send("ZRANGE", [order, "0", "-1"])) as string[]).toEqual(ids);
-			expect(((await client.send("KEYS", [`${order}*`])) as string[]).sort()).toEqual(
-				ids.length === 0 ? [] : [order, ...ids.map(id => `${order}${id}`)].sort(),
-			);
-			for (const [id, members] of paths) {
-				expect(((await client.send("ZRANGE", [`${order}${id}`, "0", "-1"])) as string[]).sort()).toEqual(
-					members.sort(),
-				);
-			}
-			return rows;
-		},
-		async [Symbol.asyncDispose]() {
-			try {
-				await storage.drain();
-				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await client.send("DEL", keys);
-			} finally {
-				client.close();
-			}
-		},
-	};
-}
-
 const BACKENDS: ReadonlyArray<{ name: string; url: string | undefined; open: (url: string) => Promise<Harness> }> = [
 	{ name: "sqlite", url: "sqlite", open: url => sqlHarness("sqlite", url) },
 	{ name: "postgres", url: POSTGRES_URL, open: url => sqlHarness("postgres", url) },
 	{ name: "mysql", url: MYSQL_URL, open: url => sqlHarness("mysql", url) },
-	{ name: "redis", url: REDIS_URL, open: url => redisHarness(url) },
 ];
 
 /** `storage`'s index entry of each of `paths`, as an id read gives it, by path. */
@@ -603,7 +534,7 @@ describe("session id rows", () => {
 		);
 	}
 
-	for (const backend of BACKENDS.filter(({ name }) => name !== "redis")) {
+	for (const backend of BACKENDS) {
 		it.skipIf(!backend.url)(
 			`makes the id table without a foreign key or a trigger, with its key and its session_id index, and a write that rolls back leaves no row, on ${backend.name}`,
 			async () => {
@@ -913,30 +844,6 @@ describe("session id rows", () => {
 		60_000,
 	);
 
-	it.skipIf(!REDIS_URL)(
-		"a Redis write that fails before its first write leaves no id row",
-		async () => {
-			await using harness = await redisHarness(REDIS_URL ?? "");
-			const { storage, client, prefix } = harness;
-			// The set of the id the write would add the path to holds another type: the script fails at its read.
-			await client.set(`${prefix}id:${ID_A}`, "not a set");
-			const file = sessionPath(1, ID_A);
-			await expect(storage.writeText(file, `${header(ID_A)}${turn("fails")}`)).rejects.toThrow(/WRONGTYPE/);
-			await storage.drain().catch(() => undefined);
-			expect({
-				file: await client.exists(`${prefix}file:${file}`),
-				row: await client.hget(`${prefix}ids`, file),
-			}).toEqual({ file: false, row: null });
-			await client.del(`${prefix}id:${ID_A}`);
-			await storage.writeText(file, `${header(ID_A)}${turn("lands")}`);
-			await storage.drain();
-			expect(await harness.rows()).toEqual([[file, ID_A]]);
-			await storage.unlink(file);
-			expect(await harness.rows()).toEqual([]);
-		},
-		60_000,
-	);
-
 	for (const backend of BACKENDS) {
 		it.skipIf(!backend.url)(
 			`gives the row to the append that completes the header line, wherever it starts, on ${backend.name}`,
@@ -991,7 +898,7 @@ describe("session id rows", () => {
 		);
 	}
 
-	for (const backend of BACKENDS.filter(({ name }) => name !== "redis")) {
+	for (const backend of BACKENDS) {
 		it.skipIf(!backend.url)(
 			`deletes the id rows under a deleted session's directory by a range or by key, never by a scan of the id table, on ${backend.name}`,
 			async () => {
@@ -1417,369 +1324,6 @@ describe("session id rows", () => {
 		60_000,
 	);
 
-	it.skipIf(!REDIS_URL)(
-		"Redis scripts refuse before they change anything: a hash of another type, and a write or delete the user may not run",
-		async () => {
-			await using harness = await redisHarness(REDIS_URL ?? "");
-			const { storage, client, prefix } = harness;
-			const file = sessionPath(1, ID_A);
-			const stored = () => client.exists(`${prefix}file:${file}`);
-			// The meta hash holds a string: the first append fails at its read of it, before its APPEND.
-			await client.set(`${prefix}meta`, "not a hash");
-			const writer = storage.openWriter(file);
-			await expect(writer.append(header(ID_A))).rejects.toThrow(/WRONGTYPE/);
-			await writer.close().catch(() => undefined);
-			await storage.drain().catch(() => undefined);
-			expect({ stored: await stored(), rows: await harness.rows() }).toEqual({ stored: false, rows: [] });
-			await client.del(`${prefix}meta`);
-			await storage.writeText(file, `${header(ID_A)}${turn("kept")}`);
-			await storage.drain();
-			// A user that may not run ZADD or HDEL: a write that would add the row, and a delete that would drop the
-			// file's metadata, are refused whole.
-			const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
-			const secret = Bun.randomUUIDv7();
-			await client.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-zadd", "-hdel"]);
-			const url = new URL(REDIS_URL ?? "");
-			url.username = user;
-			url.password = secret;
-			const limited = new RedisClient(url.toString());
-			try {
-				const major = await redisMajor(client);
-				// Redis 6 refuses a command inside a script with a message of its own, not NOPERM.
-				const refusal = major < 7 ? REDIS_REFUSAL : /NOPERM/;
-				const refused = await RedisSessionStorage.create({ client: limited, prefix });
-				const other = sessionPath(2, ID_B);
-				await expect(refused.writeText(other, header(ID_B))).rejects.toThrow(refusal);
-				await expect(refused.unlink(file)).rejects.toThrow(refusal);
-				await refused.drain().catch(() => undefined);
-				const after = {
-					other: await client.exists(`${prefix}file:${other}`),
-					stored: await stored(),
-					rows: await harness.rows(),
-				};
-				if (major < 7) {
-					// Redis 6 has no redis.acl_check_cmd, so a refused script may leave an extra id row, never a stored file without its row.
-					expect({ other: after.other, rows: after.rows }).toEqual({ other: false, rows: [[file, ID_A]] });
-					if (!after.stored) expect(await storage.findPathsById(ID_A)).toEqual([]);
-				} else {
-					expect(after).toEqual({ other: false, stored: true, rows: [[file, ID_A]] });
-				}
-			} finally {
-				limited.close();
-				await client.send("ACL", ["DELUSER", user]);
-			}
-			await storage.unlink(file);
-			expect({ stored: await stored(), rows: await harness.rows() }).toEqual({ stored: false, rows: [] });
-		},
-		60_000,
-	);
-
-	it.skipIf(!REDIS_URL)(
-		"Redis fills the id rows of the files an older build wrote, once, so a whole id finds one in another directory",
-		async () => {
-			const elsewhere = `/sessions/--elsewhere--/2026-12-05T00-00-00-001Z_${ID_A}.jsonl`;
-			const unnamed = `${DIR}/current.jsonl`;
-			const plain = `${DIR}/notes.jsonl`;
-			// As an older build writes: the file keys and their times, and no id row.
-			const older = async (client: RedisClient, prefix: string, path: string, body: string) => {
-				await client.set(`${prefix}file:${path}`, body);
-				await client.hset(`${prefix}meta`, path, "1796462400000");
-			};
-			await using harness = await redisHarness(REDIS_URL ?? "", async (client, prefix) => {
-				await older(client, prefix, elsewhere, `${header(ID_A)}${turn("in another project")}`);
-				await older(client, prefix, unnamed, titled(ID_T.toUpperCase(), "a current.jsonl"));
-				await older(client, prefix, plain, `${JSON.stringify({ type: "note" })}\n`);
-			});
-			const { storage, client, prefix } = harness;
-			expect(await harness.rows()).toEqual([
-				[elsewhere, ID_A],
-				[unnamed, ID_T],
-			]);
-			expect((await storage.findPathsById(ID_A))?.map(entry => entry.path)).toEqual([elsewhere]);
-			expect((await storage.findPathsByIdPrefix("01a1f69a"))?.map(entry => entry.path)).toEqual([unnamed]);
-			// Once: a file an older build writes after the fill gets no row from a later open.
-			const late = `/sessions/--elsewhere--/2026-12-05T00-00-00-002Z_${ID_B}.jsonl`;
-			await RedisSessionStorage.disablePathIndex({ client, prefix });
-			await older(client, prefix, late, `${header(ID_B)}${turn("late")}`);
-			await RedisSessionStorage.create({ client, prefix });
-			expect(await client.hget(`${prefix}ids`, late)).toBeNull();
-		},
-		60_000,
-	);
-
-	it.skipIf(!REDIS_URL)(
-		"a Redis script that fails at a write its user may not run leaves no stored file without its row, and on Redis 7 and later changes nothing",
-		async () => {
-			const admin = new RedisClient(REDIS_URL ?? "");
-			const major = await redisMajor(admin);
-			const P0 = sessionPath(1, ID_A);
-			const P1 = sessionPath(2, ID_B);
-			const P2 = sessionPath(3, ID_C);
-			const P3 = sessionPath(4, ID_F);
-			const P4 = sessionPath(5, ID_G);
-			const append = async (storage: RedisSessionStorage, path: string, line: string): Promise<void> => {
-				const writer = storage.openWriter(path);
-				try {
-					await writer.append(line);
-				} finally {
-					await writer.close().catch(() => undefined);
-				}
-			};
-			const ops: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
-				write: storage => storage.writeText(P0, `${header(ID_B)}${turn("b")}`),
-				writeNoId: storage => storage.writeText(P0, `${JSON.stringify({ type: "note" })}\n`),
-				staged: storage => storage.writeLinesAtomic(P0, [header(ID_C), turn("c")]),
-				appendAt0: storage => append(storage, P2, header(ID_C)),
-				appendCompletes: storage => append(storage, P3, header(ID_F)),
-				move: storage => storage.rename(P0, P4),
-				replacingMove: storage => storage.rename(P1, P0),
-				unlink: storage => storage.unlink(P0),
-				deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(P0),
-			};
-			const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
-			// Every key under the prefix, by its type, but a streamed write's staging key.
-			const snapshot = async (prefix: string): Promise<string> => {
-				const keys = ((await admin.send("KEYS", [`${prefix}*`])) as string[])
-					.filter(key => !key.startsWith(`${prefix}staging:`))
-					.sort();
-				const out: Record<string, unknown> = {};
-				for (const key of keys) {
-					const type = String(await admin.send("TYPE", [key]));
-					out[key] =
-						type === "string"
-							? await admin.get(key)
-							: type === "hash"
-								? await admin.hgetall(key)
-								: type === "set"
-									? ((await admin.send("SMEMBERS", [key])) as string[]).sort()
-									: await admin.send("ZRANGE", [key, "0", "-1"]);
-				}
-				return JSON.stringify(out);
-			};
-			// The stored files an id read would miss: those whose header names an id whose set or order lacks them.
-			const withoutRows = async (prefix: string): Promise<string[]> => {
-				const missing: string[] = [];
-				for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
-					const path = key.slice(`${prefix}file:`.length);
-					const id = storedSessionId((await admin.get(key)) ?? "");
-					if (id === undefined) continue;
-					const member = Number((await admin.send("ZSCORE", [`${prefix}id:${id}`, path])) !== null);
-					const ordered = await admin.send("ZSCORE", [`${prefix}id:`, id]);
-					if (member !== 1 || ordered === null) missing.push(path);
-				}
-				return missing;
-			};
-			const failures: string[] = [];
-			let refused = 0;
-			try {
-				for (const [name, op] of Object.entries(ops)) {
-					for (const command of commands) {
-						const prefix = `omp-test:id-rows-acl:${crypto.randomUUID()}:`;
-						const seeding = await RedisSessionStorage.create({ client: admin, prefix });
-						await seeding.writeText(P0, `${header(ID_A)}${turn("a")}`);
-						await seeding.writeText(`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`, `${header(SUB)}${turn("sub")}`);
-						await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
-						await seeding.writeText(P3, TITLE_SLOT);
-						await seeding.drain();
-						await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-						const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
-						const secret = Bun.randomUUIDv7();
-						await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
-						const url = new URL(REDIS_URL ?? "");
-						url.username = user;
-						url.password = secret;
-						const limited = new RedisClient(url.toString());
-						try {
-							const before = await snapshot(prefix);
-							const storage = await RedisSessionStorage.create({ client: limited, prefix });
-							await storage.load({ paths: [P2, P3] });
-							const failed = await op(storage).then(
-								() => false,
-								error => {
-									expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
-									return true;
-								},
-							);
-							await storage.drain().catch(() => undefined);
-							if (failed) refused++;
-							const missing = await withoutRows(prefix);
-							if (missing.length > 0) failures.push(`${name} -${command}: stored without a row: ${missing}`);
-							if (major >= 7 && failed && (await snapshot(prefix)) !== before)
-								failures.push(`${name} -${command}: changed keys`);
-						} finally {
-							limited.close();
-							await admin.send("ACL", ["DELUSER", user]);
-							const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-							if (keys.length > 0) await admin.send("DEL", keys);
-						}
-					}
-				}
-			} finally {
-				admin.close();
-			}
-			expect({ failures, refusedSome: refused > 0 }).toEqual({ failures: [], refusedSome: true });
-		},
-		300_000,
-	);
-
-	it.skipIf(!REDIS_URL)(
-		"after a Redis rewrite that fails at a write its user may not run, each later operation leaves every stored file found by its header's id",
-		async () => {
-			const admin = new RedisClient(REDIS_URL ?? "");
-			const P0 = sessionPath(1, ID_A);
-			const P1 = sessionPath(2, ID_B);
-			const P4 = sessionPath(5, ID_G);
-			const rewrites: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
-				write: storage => storage.writeText(P0, `${header(ID_B)}${turn("b")}`),
-				writeNoId: storage => storage.writeText(P0, `${JSON.stringify({ type: "note" })}\n`),
-				staged: storage => storage.writeLinesAtomic(P0, [header(ID_C), turn("c")]),
-			};
-			const later: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
-				move: storage => storage.rename(P0, P4),
-				moveOver: storage => storage.rename(P0, P1),
-				replacingMove: storage => storage.rename(P1, P0),
-				unlink: storage => storage.unlink(P0),
-				deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(P0),
-				write: storage => storage.writeText(P0, `${header(ID_F)}${turn("f")}`),
-				staged: storage => storage.writeLinesAtomic(P0, [header(ID_F), turn("f")]),
-				append: async storage => {
-					const writer = storage.openWriter(P0);
-					try {
-						await writer.append(turn("more"));
-					} finally {
-						await writer.close().catch(() => undefined);
-					}
-				},
-			};
-			const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
-			// The stored files whose header's id, whole or as a prefix, does not find them.
-			const unreachable = async (prefix: string): Promise<string[]> => {
-				const reader = await RedisSessionStorage.create({ client: admin, prefix });
-				const missing: string[] = [];
-				for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
-					const path = key.slice(`${prefix}file:`.length);
-					const id = storedSessionId((await admin.get(key)) ?? "");
-					if (id === undefined) continue;
-					const byId = ((await reader.findPathsById(id)) ?? []).map(entry => entry.path);
-					const byPrefix = ((await reader.findPathsByIdPrefix(id.slice(0, 8))) ?? []).map(entry => entry.path);
-					if (!byId.includes(path) || !byPrefix.includes(path))
-						missing.push(`${path.slice(-20)} (${id.slice(-2)})`);
-				}
-				return missing;
-			};
-			const failures: string[] = [];
-			let refused = 0;
-			try {
-				for (const [name, rewrite] of Object.entries(rewrites)) {
-					for (const command of commands) {
-						for (const [next, operation] of Object.entries(later)) {
-							const prefix = `omp-test:id-rows-acl-then:${crypto.randomUUID()}:`;
-							const seeding = await RedisSessionStorage.create({ client: admin, prefix });
-							await seeding.writeText(P0, `${header(ID_A)}${turn("a")}`);
-							await seeding.writeText(
-								`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`,
-								`${header(SUB)}${turn("sub")}`,
-							);
-							await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
-							await seeding.drain();
-							await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-							const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
-							const secret = Bun.randomUUIDv7();
-							await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
-							const url = new URL(REDIS_URL ?? "");
-							url.username = user;
-							url.password = secret;
-							const limited = new RedisClient(url.toString());
-							try {
-								const storage = await RedisSessionStorage.create({ client: limited, prefix });
-								const failed = await rewrite(storage).then(
-									() => false,
-									error => {
-										expect(String(error)).toMatch(
-											/NOPERM|permission|ACL|The user executing the script can't/i,
-										);
-										return true;
-									},
-								);
-								await storage.drain().catch(() => undefined);
-								if (failed) refused++;
-								// The hash holds the id of the path's last write that ran to its end: that of the bytes
-								// it holds now, or, when the write failed after its bytes landed, the id before it.
-								const held = (await admin.hget(`${prefix}ids`, P0)) ?? undefined;
-								const now = storedSessionId((await admin.get(`${prefix}file:${P0}`)) ?? "");
-								if (held !== now && held !== ID_A) {
-									failures.push(`${name} -${command}: the hash names ${held} for bytes that name ${now}`);
-								}
-								const after = await RedisSessionStorage.create({ client: admin, prefix });
-								await after.load({ paths: [P0] });
-								await operation(after);
-								await after.drain().catch(() => undefined);
-								const missing = await unreachable(prefix);
-								if (missing.length > 0) failures.push(`${name} -${command}, then ${next}: ${missing}`);
-							} finally {
-								limited.close();
-								await admin.send("ACL", ["DELUSER", user]);
-								const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-								if (keys.length > 0) await admin.send("DEL", keys);
-							}
-						}
-					}
-				}
-			} finally {
-				admin.close();
-			}
-			expect({ failures, refusedSome: refused > 0 }).toEqual({ failures: [], refusedSome: true });
-		},
-		600_000,
-	);
-
-	it.skipIf(!REDIS_URL)(
-		"a Redis user that may not write opens a prefix whose rows are not filled yet, and reads it",
-		async () => {
-			const admin = new RedisClient(REDIS_URL ?? "");
-			const prefix = `omp-test:id-rows-reader:${crypto.randomUUID()}:`;
-			const file = sessionPath(1, ID_A);
-			const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
-			const secret = Bun.randomUUIDv7();
-			// As an older build writes: the file key and its time, no id row and no fill mark.
-			await admin.set(`${prefix}file:${file}`, `${header(ID_A)}${turn("older")}`);
-			await admin.hset(`${prefix}meta`, file, "1796462400000");
-			await admin.send("ACL", [
-				"SETUSER",
-				user,
-				"on",
-				`>${secret}`,
-				"~*",
-				"+@read",
-				"+@connection",
-				"+select",
-				"+eval",
-			]);
-			const url = new URL(REDIS_URL ?? "");
-			url.username = user;
-			url.password = secret;
-			const reader = new RedisClient(url.toString());
-			try {
-				const storage = await RedisSessionStorage.create({ client: reader, prefix });
-				expect({
-					text: await storage.readText(file),
-					filled: await admin.get(`${prefix}ids-filled`),
-					rows: await admin.hgetall(`${prefix}ids`),
-				}).toEqual({ text: `${header(ID_A)}${turn("older")}`, filled: null, rows: {} });
-				// The operator enables the prefix; the already-open reader then finds the file by its id.
-				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-				expect((await storage.findPathsById(ID_A))?.map(entry => entry.path)).toEqual([file]);
-			} finally {
-				reader.close();
-				await admin.send("ACL", ["DELUSER", user]);
-				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await admin.send("DEL", keys);
-				admin.close();
-			}
-		},
-		60_000,
-	);
-
 	for (const backend of BACKENDS) {
 		it.skipIf(!backend.url)(
 			`stores a file whose header names an id no store can hold as it is, with no row, on ${backend.name}`,
@@ -1861,24 +1405,6 @@ describe("session id rows", () => {
 			120_000,
 		);
 	}
-
-	it.skipIf(!REDIS_URL)(
-		"Redis fills each older file with the row storedSessionHeader gives its bytes",
-		async () => {
-			const paths = Object.keys(HEADER_BODIES).map((name, index) => [name, `${DIR}/older-${index}.jsonl`] as const);
-			await using harness = await redisHarness(REDIS_URL ?? "", async (client, prefix) => {
-				for (const [name, path] of paths) {
-					await client.set(`${prefix}file:${path}`, HEADER_BODIES[name]?.body ?? "");
-					await client.hset(`${prefix}meta`, path, "1796462400000");
-				}
-			});
-			const rows = new Map(await harness.rows());
-			expect(paths.map(([name, path]) => ({ name, row: rows.get(path) }))).toEqual(
-				paths.map(([name]) => ({ name, row: HEADER_BODIES[name]?.id })),
-			);
-		},
-		60_000,
-	);
 });
 
 /** The size and time of a stat, as an id read gives them. */

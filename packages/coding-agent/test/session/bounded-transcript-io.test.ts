@@ -28,6 +28,7 @@ import {
 import { resolveResumableSession, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { transcriptByteChunks } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	FileSessionStorage,
 	type SessionStorage,
@@ -744,27 +745,27 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 		CASE_TIMEOUT_MS,
 	);
 
-	// Each of the next three changes entries before the cut or the header, so a streamed full write remains.
-
 	it(
-		"drops every image with a streamed full write: it changes entries before the cut (dropImages)",
+		"drops every image with one appended record (dropImages)",
 		async () => {
 			const { transcript, storage } = await setUp();
 			const session = await startSession(await open(transcript.file, storage));
+			storage.fullWrites = 0;
 			const { result, oversized } = await watched([storage], () => session.dropImages());
-			expect(oversized).toEqual({});
+			expect({ oversized, fullWrites: storage.fullWrites }).toEqual({ oversized: {}, fullWrites: 0 });
 			expect(result.removed).toBeGreaterThan(1);
 		},
 		CASE_TIMEOUT_MS,
 	);
 
 	it(
-		'drops every thinking block with a streamed full write: it changes entries before the cut (shake("thinking"))',
+		'drops every thinking block with one appended record (shake("thinking"))',
 		async () => {
 			const { transcript, storage } = await setUp();
 			const session = await startSession(await open(transcript.file, storage));
+			storage.fullWrites = 0;
 			const { result, oversized } = await watched([storage], () => session.shake("thinking"));
-			expect(oversized).toEqual({});
+			expect({ oversized, fullWrites: storage.fullWrites }).toEqual({ oversized: {}, fullWrites: 0 });
 			expect(result.thinkingBlocksDropped).toBeGreaterThan(1);
 		},
 		CASE_TIMEOUT_MS,
@@ -930,20 +931,17 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 	);
 
 	it(
-		'appends entry_patch records instead of rewriting for a recovered retry, a compaction stamp and shake("elide")',
+		'appends records instead of rewriting for a recovered retry, a compaction stamp and shake("elide")',
 		async () => {
-			const patchRecords = (manager: SessionManager) =>
-				manager
-					.getEntries()
-					.filter(entry => entry.type === "custom" && entry.customType === ENTRY_PATCH_CUSTOM_TYPE).length;
-			// Without images, a dead-end rescue has none to drop: `dropImages`, a full write by design, keeps its own case.
+			const records = (manager: SessionManager, customType: string) =>
+				manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === customType).length;
 			const { transcript, storage } = await setUp({ images: false });
 
 			const retrying = await recoveringSession(transcript, storage);
 			storage.fullWrites = 0;
 			await retrying.prompt("Trigger a retriable failure");
 			await retrying.waitForIdle();
-			expect([storage.fullWrites, patchRecords(retrying.sessionManager)]).toEqual([0, 1]);
+			expect([storage.fullWrites, records(retrying.sessionManager, ENTRY_PATCH_CUSTOM_TYPE)]).toEqual([0, 1]);
 
 			const compacting = await deadEndCompactionSession(
 				await writeLongTranscript(transcript.cwd, transcript.sessionDir, { images: false }),
@@ -952,7 +950,7 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 			storage.fullWrites = 0;
 			await runDeadEndCompaction(compacting);
 			expect(storage.fullWrites).toBe(0);
-			expect(patchRecords(compacting.sessionManager)).toBeGreaterThanOrEqual(1);
+			expect(records(compacting.sessionManager, ENTRY_PATCH_CUSTOM_TYPE)).toBeGreaterThanOrEqual(1);
 
 			const shaking = await startSession(
 				await open(
@@ -965,7 +963,7 @@ describe("a running session's reads and writes of a 64 MiB transcript on file st
 			);
 			storage.fullWrites = 0;
 			await shaking.shake("elide");
-			expect([storage.fullWrites, patchRecords(shaking.sessionManager)]).toEqual([0, 1]);
+			expect([storage.fullWrites, records(shaking.sessionManager, SHAKE_DELTA_TYPE)]).toEqual([0, 1]);
 		},
 		CASE_TIMEOUT_MS,
 	);

@@ -10,7 +10,13 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
 import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	artifactsTreeScope,
+	artifactsTreeStems,
+	customSessionStorage,
+	defaultSessionStorage,
+	type SessionStorage,
+} from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
 
@@ -154,15 +160,21 @@ export async function sessionFilesFromDisk(
 	return found;
 }
 
-/** What a caller can read without a registry ref. Custom stores never fall back to disk. */
+/**
+ * What a caller can read without a registry ref. Custom stores never fall back to disk. A caller without a root
+ * has its children in the temporary artifacts dirs registered for it.
+ */
 export async function transcriptFiles(
 	root: string | undefined,
 	storage: SessionStorage | undefined,
 ): Promise<Map<string, string>> {
 	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6));
 	const files = new Map<string, string>();
-	if (root) {
-		for (const { agentId, file } of await listSubSessionFiles(root, { storage })) {
+	const dirs = root ? [root.slice(0, -6)] : [...extraArtifactsDirs];
+	for (const dir of dirs) {
+		// The listing reads the directory; children that an older version stored can lie under its other spellings.
+		await storage.refresh?.({ prefixes: artifactsTreeScope(...artifactsTreeStems(dir)).prefixes });
+		for (const { agentId, file } of await listSubSessionFiles(`${dir}.jsonl`, { storage })) {
 			if (!files.has(agentId)) files.set(agentId, file);
 		}
 	}
@@ -170,23 +182,25 @@ export async function transcriptFiles(
 }
 
 /**
- * Custom backend of the caller's saved transcript tree. An unsaved caller has no tree, so it reads like a
- * disk-backed one; its in-memory store holds no child transcripts.
+ * Custom backend of the caller's transcript tree. An unsaved caller's in-memory store holds no child transcripts:
+ * its children are in the default store (`sessionTreeStorage`), as are those of a caller that names no store.
  */
 export function callerTranscriptStorage(
 	context: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "session"> | undefined,
 ): SessionStorage | undefined {
-	if (!context?.sessionFile) return undefined;
-	return customSessionStorage(context.sessionStorage ?? context.session?.sessionManager?.getStorage?.());
+	const own = context?.sessionFile
+		? (context.sessionStorage ?? context.session?.sessionManager?.getStorage?.())
+		: undefined;
+	return customSessionStorage(own ?? defaultSessionStorage());
 }
 
-/** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree. */
+/** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree, if it has one. */
 export function isTranscriptRefInScope(
 	ref: AgentRef,
 	root: string | undefined,
 	storage: SessionStorage | undefined,
 ): boolean {
-	return agentTranscriptStorage(ref) === storage && (!storage || (root !== undefined && isSessionTreeRef(ref, root)));
+	return agentTranscriptStorage(ref) === storage && (!storage || isSessionTreeRef(ref, root));
 }
 
 /** Directory entries of `dir`, or null when it is missing or not a directory. */

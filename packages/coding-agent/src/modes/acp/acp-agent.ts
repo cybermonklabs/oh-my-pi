@@ -89,8 +89,17 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import {
+	findSessionByIdTable,
+	listProjectsByCwd,
+	listSessionPage,
+	newestSessionCopy,
+	type SessionPageCursor,
+	type SessionInfo as StoredSessionInfo,
+} from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { loadPinnedSessionIds } from "../../session/session-pins";
+import { defaultSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -124,6 +133,7 @@ import {
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
+import { formatPersistenceNotice } from "../persistence-failure";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
 	buildUserMessageChunks,
@@ -1070,6 +1080,12 @@ export function createAcpExtensionUiContext(
 	};
 }
 
+/** How an {@link AcpAgent} serves its client. */
+export interface AcpAgentOptions {
+	/** Where this run keeps its sessions (`--session-dir`), in place of a directory for each cwd. */
+	sessionDir?: string;
+}
+
 export class AcpAgent implements Agent {
 	#connection: AgentSideConnection;
 	#initialSession: AgentSession | undefined;
@@ -1082,11 +1098,18 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
+	readonly #sessionDir: string | undefined;
 
-	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
+	constructor(
+		connection: AgentSideConnection,
+		createSession: CreateAcpSession,
+		initialSession?: AgentSession,
+		options: AcpAgentOptions = {},
+	) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
+		this.#sessionDir = options.sessionDir;
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -1191,16 +1214,17 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		// An unprompted session/new stub is not history; load by id still finds it.
-		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
-			session => !isEmptySession(session),
-		);
-		const offset = this.#parseCursor(params.cursor ?? undefined);
-		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
-		const nextOffset = offset + paged.length;
+		const page = await listSessionPage(defaultSessionStorage(), {
+			sessionDir: params.cwd ? await SessionManager.getDefaultSessionDirAsync(params.cwd) : undefined,
+			cursor: this.#parseCursor(params.cursor ?? undefined),
+			limit: SESSION_PAGE_SIZE,
+			pinnedIds: await loadPinnedSessionIds(),
+			// An unprompted session/new stub is not history; load by id still finds it.
+			withoutEmpty: true,
+		});
 		return {
-			sessions: paged.map(session => this.#toSessionInfo(session)),
-			nextCursor: nextOffset < sessions.length ? String(nextOffset) : undefined,
+			sessions: page.sessions.map(session => this.#toSessionInfo(session)),
+			nextCursor: page.next ? `${page.next.file}.${page.next.skip}` : undefined,
 		};
 	}
 
@@ -1794,40 +1818,22 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				// `total` counts files: telling which of them read as sessions would read every one.
+				const page = await listSessionPage(defaultSessionStorage(), {
+					limit,
+					pinnedIds: await loadPinnedSessionIds(),
+				});
 				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
-					total: sessions.length,
+					sessions: page.sessions.map(s => this.#toSessionInfo(s)),
+					total: page.files,
 				};
 			}
 			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
-				const buckets = new Map<
-					string,
-					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
-				>();
-				for (const s of sessions) {
-					if (!s.cwd) continue;
-					const ts = s.modified.getTime();
-					const existing = buckets.get(s.cwd);
-					if (existing) {
-						existing.sessionCount += 1;
-						if (ts > existing.lastActivityAt) {
-							existing.lastActivityAt = ts;
-							existing.lastTitle = s.title ?? "";
-						}
-					} else {
-						buckets.set(s.cwd, {
-							cwd: s.cwd,
-							sessionCount: 1,
-							lastActivityAt: ts,
-							lastTitle: s.title ?? "",
-						});
-					}
-				}
-				const projects = Array.from(buckets.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-				return { projects, totalSessions: sessions.length };
+				const { projects, sessions } = await listProjectsByCwd(
+					defaultSessionStorage(),
+					await loadPinnedSessionIds(),
+				);
+				return { projects, totalSessions: sessions };
 			}
 			case "_omp/chats/byCwd": {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
@@ -2041,14 +2047,14 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
 		try {
-			const success = await session.switchSession(sourcePath);
+			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
@@ -2076,7 +2082,7 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
+			const success = await session.switchSession(sessionPath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
@@ -2240,6 +2246,31 @@ export class AcpAgent implements Agent {
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
+		// The manager replays its current notice here, once the client knows the session.
+		const unsubscribeEvents = record.lifetimeUnsubscribe;
+		const unsubscribeNotices = record.session.sessionManager.onPersistenceNotice(
+			notice => {
+				if (notice.reason !== "archive-recovery") return;
+				const text = `Warning: ${formatPersistenceNotice(notice)}`;
+				this.#trackLifetimeDelivery(
+					record,
+					notice.reason,
+					this.#connection.sessionUpdate({
+						sessionId: record.protocolSessionId,
+						update: {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text },
+							messageId: crypto.randomUUID(),
+						},
+					}),
+				);
+			},
+			{ includeArchive: true },
+		);
+		record.lifetimeUnsubscribe = () => {
+			unsubscribeEvents?.();
+			unsubscribeNotices();
+		};
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
@@ -2280,7 +2311,7 @@ export class AcpAgent implements Agent {
 		);
 	}
 
-	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {
+	async #resolveForkSourceSessionPath(sessionId: string, cwd: string): Promise<string> {
 		const loaded = this.#sessions.get(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
@@ -2294,7 +2325,7 @@ export class AcpAgent implements Agent {
 			return sessionPath;
 		}
 
-		const storedSession = await this.#findStoredSessionById(sessionId);
+		const storedSession = await this.#findStoredSession(sessionId, cwd);
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
@@ -3300,38 +3331,46 @@ export class AcpAgent implements Agent {
 	}
 
 	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+		const sessions = cwd ? await SessionManager.list(cwd, this.#sessionDir) : await SessionManager.listAll();
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
+	/**
+	 * The session `sessionId` names, found first in `cwd`'s directory, then in every project's; of the copies a
+	 * shared store holds of it, the newest ({@link newestSessionCopy}). A listing reads every session it lists, so
+	 * a store with an id table is asked by id before.
+	 */
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions(cwd);
-		const scoped = sessions.find(session => session.id === sessionId);
-		if (scoped) {
-			return scoped;
-		}
+		const sessionDir = this.#sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd));
+		const lookup = await findSessionByIdTable(sessionId, sessionDir);
+		if (lookup.session !== undefined || !lookup.allowListingFallback) return lookup.session;
+		let found = (await this.#listStoredSessions(cwd)).find(session => session.id === sessionId);
 		// The cwd-derived directory only covers sessions stored under the current
 		// naming scheme. Sessions written under a legacy/hashed project directory
 		// (the 17.2.5+ scheme reverted in #7656) live elsewhere, so fall back to a
 		// global by-id scan: the session id is globally unique, and
 		// #openStoredSession reopens the file with the request cwd. See #7779.
-		return this.#findStoredSessionById(sessionId);
+		found ??= (await this.#listStoredSessions()).find(session => session.id === sessionId);
+		return found ? (await newestSessionCopy(found)).session : undefined;
 	}
 
-	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
-		return sessions.find(session => session.id === sessionId);
-	}
-
-	#parseCursor(cursor: string | undefined): number {
+	/**
+	 * A `session/list` cursor: `<file>.<skip>` as `nextCursor` gives it (see {@link SessionPageCursor}), or a plain
+	 * count of the sessions before the page, which starts after that many sessions.
+	 */
+	#parseCursor(cursor: string | undefined): SessionPageCursor {
 		if (!cursor) {
-			return 0;
+			return { file: 0, skip: 0 };
+		}
+		const page = /^(\d+)\.(\d+)$/.exec(cursor);
+		if (page) {
+			return { file: Number(page[1]), skip: Number(page[2]) };
 		}
 		const parsed = Number.parseInt(cursor, 10);
 		if (!Number.isFinite(parsed) || parsed < 0) {
 			throw new Error(`Invalid ACP session cursor: ${cursor}`);
 		}
-		return parsed;
+		return { file: 0, skip: parsed };
 	}
 
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {

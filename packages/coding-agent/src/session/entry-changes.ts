@@ -4,8 +4,7 @@ import type { SessionEntry } from "./session-entries";
 const REMEMBERED_CHANGES = 64;
 
 /**
- * The changes made in place to a session's entries, all but prunes (`SessionManager.notifyPruned`). Managers that hold
- * the same entry objects share one: a clone (`cloneCurrentSession`) has the owner's, a restored state brings its own.
+ * The changes made in place to a session's entries. Managers that hold the same entry objects share one: a clone (`cloneCurrentSession`) has the owner's, a restored state brings its own.
  * An edit through either manager changes what both read, while each keeps answers of its own.
  */
 export class EntryChanges {

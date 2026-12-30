@@ -216,7 +216,9 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		cleanup = new AsyncDisposableStack();
 		// First: a held call released after it runs the real one, and the temporary directory is
 		// the real one again before the directories standing for it go.
-		acquired.defer(() => vi.restoreAllMocks());
+		acquired.defer(() => {
+			vi.restoreAllMocks();
+		});
 		await acquired.disposeAsync();
 	});
 

@@ -21,7 +21,7 @@ import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
-import { customSessionStorage } from "../../session/session-storage";
+import { artifactKey, customSessionStorage } from "../../session/session-storage";
 import type { AgentOutputManager } from "../../task/output-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -103,9 +103,9 @@ export async function startExtensionAgent(
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
 	const ownerSessionFile = host.sessionManager.getSessionFile();
-	// Where a spawned subagent's transcript goes: the owner's session folder.
-	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	const storage = host.sessionManager.getStorage();
+	// Where a spawned subagent's transcript goes: the owner's session folder.
+	const sessionFile = ownerSessionFile ? artifactKey(storage, ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	let transcript: SessionManager;
 	if (sessionFile) {
 		await fs.mkdir(path.dirname(sessionFile), { recursive: true });

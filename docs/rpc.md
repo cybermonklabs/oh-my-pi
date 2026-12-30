@@ -1163,7 +1163,9 @@ and returns `{ entries, leafId }`. Without `since` it returns all entries in
 append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
-`{ tree, leafId }` straight from `SessionManager`, not a UI projection.
+`{ tree, leafId }` straight from `SessionManager`, not a UI projection. Both list
+`entry_patch` records as entries. Do not apply those records to the other entries
+of the answer: the server's entries already hold their fields.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by
@@ -1197,8 +1199,19 @@ non-negative integer. Non-finite values fail. The result contains `sessionFile`,
 `fromByte`, `nextByte`, `reset`, raw transcript `entries`, and `messages` from
 message entries. Only complete newline-terminated records are consumed; reuse
 `nextByte` on the next request. A missing transcript returns empty arrays.
-If `fromByte` exceeds the current file size, reading restarts at byte zero and
-reports `reset: true`.
+If `fromByte` exceeds the current file size, or no record ends right before it
+(the transcript was rewritten since the last read), reading restarts at byte zero
+and reports `reset: true`; drop what the earlier reads returned.
+
+One answer holds at most 8 MiB of the transcript, or more when a single record is
+longer than 4 MiB. To read a long transcript, repeat the request with `fromByte`
+set to `nextByte` until `nextByte` stops advancing.
+
+The server applies the `entry_patch` records it reads to the entries of the same
+answer and lists the records in `entries` (see
+[session format](./session.md#custom)). A record that names an entry of an earlier
+answer changes nothing in this one, so a client that keeps earlier entries applies
+it to them.
 
 ### Cancelling subagents
 

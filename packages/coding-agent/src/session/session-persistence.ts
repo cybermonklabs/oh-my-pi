@@ -95,7 +95,7 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 /**
  * True when an image or audio payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
- * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
+ * `content` image/audio block, a `VideoContent.preview` block, a mentioned file's `audio`, an `images[]`/`audios[]`
  * entry, or a snapcompact frame under `frames[]`.
  */
 function isExternalizableImagePosition(
@@ -106,6 +106,7 @@ function isExternalizableImagePosition(
 	return (
 		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
 		(key === "preview" && isImageBlock(value)) ||
+		(key === "audio" && isAudioBlock(value)) ||
 		key === "images" ||
 		key === "audios" ||
 		key === SNAPCOMPACT_FRAMES_KEY
@@ -960,25 +961,23 @@ function preparedEntry(entry: FileEntry, blobStore: BlobStore, shape: PersistedS
 }
 
 /**
- * `value` with each image payload a persisted line externalizes (content image
- * blocks, `images[]`, snapcompact frames, image data URLs, generated images)
- * replaced by its blob reference, and nothing else changed. A block a persisted
- * line keeps verbatim ({@link isAtomicPersistenceNode}) keeps its images inline,
- * as the line does. Untouched subtrees are shared. The walk keeps its own
+ * `value` with the base64 of each image and audio payload a persisted line
+ * externalizes (content blocks, `images[]`, `audios[]`, snapcompact frames,
+ * generated images) replaced by its blob reference, and nothing else changed.
+ * A data URL under `image_url` or `audio_url` stays as it is: its blob would
+ * hold the whole text, file name and all, before {@link prepareEntryForPersistence}
+ * is given the masked one. A block a persisted line keeps verbatim
+ * ({@link isAtomicPersistenceNode}) keeps its images inline, as the line does.
+ * Untouched subtrees are shared. The walk keeps its own
  * stack ({@link runNested}), so it reaches the images of a value of any depth
  * `JSON.parse` reads; past {@link DEEP_JSON_LEVELS} levels it sets `shape.deep`.
  */
 function externalizeImagesOnly(value: unknown, blobStore: BlobStore, shape: PersistedShape): unknown {
-	if (!isContainer(value)) return externalizedImagesLeaf(value, undefined, blobStore);
+	if (!isContainer(value)) return value;
 	const walk: PersistenceWalk = { blobStore, path: new ContainerPath(), deepest: 0 };
 	const externalized = runNested(externalizedImagesNode(value, undefined, walk, 0, "entry"));
 	if (walk.deepest > DEEP_JSON_LEVELS) shape.deep = true;
 	return externalized;
-}
-
-/** {@link externalizeImagesOnly} of `value`, no object, under `key` of its holder. */
-function externalizedImagesLeaf(value: unknown, key: string | undefined, blobStore: BlobStore): unknown {
-	return externalizeImageNode(value, blobStore, key) ?? value;
 }
 
 /** {@link externalizeImagesOnly} of `value`, an object under `key` of its holder at `depth` levels. */
@@ -1000,9 +999,8 @@ function* externalizedImagesNode(
 		let changed: unknown[] | undefined;
 		for (let index = 0; index < value.length; index++) {
 			const item: unknown = value[index];
-			const next = isContainer(item)
-				? yield externalizedImagesNode(item, key, walk, depth + 1, itemScope)
-				: externalizedImagesLeaf(item, key, walk.blobStore);
+			if (!isContainer(item)) continue;
+			const next = yield externalizedImagesNode(item, key, walk, depth + 1, itemScope);
 			if (next === item) continue;
 			changed ??= value.slice();
 			changed[index] = next;
@@ -1014,9 +1012,14 @@ function* externalizedImagesNode(
 	for (const childKey in value) {
 		if (!Object.hasOwn(value, childKey)) continue;
 		const child: unknown = Reflect.get(value, childKey);
-		const next = isContainer(child)
-			? yield externalizedImagesNode(child, childKey, walk, depth + 1, childPersistenceScope(value, childKey, scope))
-			: externalizedImagesLeaf(child, childKey, walk.blobStore);
+		if (!isContainer(child)) continue;
+		const next = yield externalizedImagesNode(
+			child,
+			childKey,
+			walk,
+			depth + 1,
+			childPersistenceScope(value, childKey, scope),
+		);
 		if (next === child) continue;
 		changed ??= { ...value };
 		changed[childKey] = next;
@@ -1026,8 +1029,9 @@ function* externalizedImagesNode(
 }
 
 /**
- * The JSON text of `entry` as the manager holds it, with image payloads
- * replaced by blob references (the blob store keeps their bytes). Unlike
+ * The JSON text of `entry` as the manager holds it, with image and audio
+ * payloads replaced by blob references (the blob store keeps their bytes) and
+ * data URLs kept in the text ({@link externalizeImagesOnly}). Unlike
  * {@link prepareEntryForPersistence} nothing is truncated, stripped or masked:
  * parsing the text and resolving its blob references gives the entry back,
  * but for snapcompact frames, which resolving leaves as references where the

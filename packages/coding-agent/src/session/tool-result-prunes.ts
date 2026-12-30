@@ -1,10 +1,8 @@
 /**
- * `tool_result_prune` records: how a session file remembers the tool results a
- * prune pass blanked in place.
+ * `tool_result_prune` records: tool results a prune pass blanked in place, as
+ * sessions of builds that write no `shake-delta-v1` for a prune hold them.
  *
- * The per-turn prune passes blank stale tool results in memory and append one
- * record listing them ({@link toToolResultPruneData}), instead of republishing
- * the whole transcript. The original result line stays in the file, so every
+ * The original result line stays in the file, so every
  * reader that loads a whole session file calls {@link applyToolResultPrunes}:
  * `SessionManager` resume and `forkFrom`, `loadSessionMessagesReadOnly`
  * (`history://` for parked agents), and the HTML sub-session export. Where the
@@ -43,9 +41,6 @@ export interface ToolResultPruneRecord {
 export interface ToolResultPruneData {
 	readonly results: readonly ToolResultPruneRecord[];
 }
-
-/** `data` of a `tool_result_prune` record that blanks no result. */
-export const EMPTY_TOOL_RESULT_PRUNE_DATA: ToolResultPruneData = { results: [] };
 
 function isToolResultPruneRecord(value: unknown): value is ToolResultPruneRecord {
 	return (

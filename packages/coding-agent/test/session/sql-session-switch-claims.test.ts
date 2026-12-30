@@ -14,7 +14,6 @@ import {
 	type SessionStorageScope,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
-	storeUnavailable,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorage,
@@ -36,6 +35,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { storeUnreachable } from "../helpers/store-unreachable";
 
 /** Timings under which no heartbeat runs during a test. */
 const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
@@ -1552,7 +1552,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				await using cleanup = new AsyncDisposableStack();
 				useAgentDir(cleanup, db.dir.join("agent"));
-				cleanup.defer(() => vi.restoreAllMocks());
+				cleanup.defer(() => void vi.restoreAllMocks());
 				let refused = "";
 				const { store, refusing } = await refusingStore(db, file => file === refused);
 				refusing.refusal = "read-only";
@@ -1588,7 +1588,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			await using cleanup = new AsyncDisposableStack();
 			useAgentDir(cleanup, db.dir.join("agent"));
-			cleanup.defer(() => vi.restoreAllMocks());
+			cleanup.defer(() => void vi.restoreAllMocks());
 			const store = await db.open({ lease: STILL, load: false });
 			const { manager, leave, at, own, target, targetContent } = await opened(db, store);
 			let answers = false;
@@ -1597,7 +1597,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await manager.close();
 			});
 			await appendAsOlderBuild(db, own.file, "f0re1001", FOREIGN);
-			const unanswered = storeUnavailable("the outgoing readback got no answer");
+			const unanswered = storeUnreachable("the outgoing readback got no answer");
 			const readChunks = store.readChunks.bind(store);
 			vi.spyOn(store, "readChunks").mockImplementation(async function* (file: string, ...rest: unknown[]) {
 				if (!answers && file === own.file) throw unanswered;
@@ -1628,7 +1628,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				await using cleanup = new AsyncDisposableStack();
 				useAgentDir(cleanup, db.dir.join("agent"));
-				cleanup.defer(() => vi.restoreAllMocks());
+				cleanup.defer(() => void vi.restoreAllMocks());
 				const base = await db.open({ lease: STILL, load: false });
 				const ownId = Bun.randomUUIDv7();
 				const targetId = Bun.randomUUIDv7();
@@ -1645,7 +1645,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const store = slowLoad(base, target, targetGate.promise, targetAsked.resolve);
 				const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
 				await manager.claimOpenedSession();
-				const readFailure = storeUnavailable("the outgoing readback got no answer");
+				const readFailure = storeUnreachable("the outgoing readback got no answer");
 				let armed = false;
 				let firstRead = true;
 				const readChunks = base.readChunks.bind(base);

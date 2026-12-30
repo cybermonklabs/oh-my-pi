@@ -255,6 +255,7 @@ With `grep` and `read` active, a missing local path in either tool points back t
 ### Maintenance progress guard
 
 Automatic maintenance checks that the rewritten context creates real headroom (normally at or below 80% of the resolved threshold) before scheduling continuation. No-progress passes can try local rescue: re-render an existing snapcompact archive with a smaller frame budget, elide heavy blocks to recoverable artifacts, or drop attached images. Archive rescue can truncate the oldest carried source text; image dropping is destructive. If maintenance still cannot create headroom, it emits a warning and blocks automatic continuation instead of looping on the same oversized context.
+The dead-end `warning` stamped on the compaction entry, the `tokensAfter` projected again after the rescue tiers ran, and the snapcompact archive view without reasoning stored in `preserveData` are appended as `entry_patch` records (see [session format](./session.md)) instead of rewriting the session file; the image-drop tier still rewrites it.
 
 A threshold pass follows `compaction.methodOrder` until context is at or below 80% of the trigger. A method that frees too little is not an error: the next method runs. What `spotlight` and `shake` freed stays. A `smolscan` result that would not free enough is held back while later methods try the original history, and is committed, with the local rescue above, if none of them succeeds. Spotlight and `@smol` requests that fail for a temporary reason are retried once before the next method runs.
 

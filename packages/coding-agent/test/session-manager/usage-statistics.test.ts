@@ -121,6 +121,39 @@ describe("SessionManager usage statistics", () => {
 		expect(session.getUsageStatistics().output).toBe(50);
 	});
 
+	// If this regresses, the status line keeps the cache rate of a reply whose usage a later record corrected.
+	it.each<[string, (session: SessionManager, id: string, next: Usage) => void | Promise<void>]>([
+		[
+			"updateEntryBody",
+			(session, id, next) =>
+				session.updateEntryBody(id, entry => {
+					if (entry.type === "message" && entry.message.role === "assistant") entry.message.usage = next;
+				}),
+		],
+		[
+			"rewriteEntries",
+			(session, id, next) => {
+				const entry = session.getEntry(id);
+				if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Expected the reply");
+				entry.message.usage = next;
+				return session.rewriteEntries();
+			},
+		],
+	])("counts the cache counters again after a change in place through %s", async (_announcement, change) => {
+		for (const readFirst of ["totals", "counters"]) {
+			const session = SessionManager.inMemory();
+			appendAssistant(session, usage({ input: 1, cacheRead: 2, cacheWrite: 4 }));
+			const id = appendAssistant(session, usage({ input: 10, cacheRead: 20, cacheWrite: 40 }));
+			expect(session.getAssistantCacheStatistics()).toEqual({ input: 11, cacheRead: 22, cacheWrite: 44 });
+
+			await change(session, id, usage({ input: 100, cacheRead: 200, cacheWrite: 400 }));
+			// Both answers follow the edit, whichever is asked for first.
+			if (readFirst === "totals") expect(session.getUsageStatistics().input).toBe(101);
+			expect(session.getAssistantCacheStatistics()).toEqual({ input: 101, cacheRead: 202, cacheWrite: 404 });
+			expect(session.getUsageStatistics().input).toBe(101);
+		}
+	});
+
 	// If this regresses, an edit of one entry changes what other entries count, until the session is opened again.
 	it("counts the first of two rows that share an id after another entry is edited, as a reload does", async () => {
 		using dir = TempDir.createSync("@pi-usage-shared-id-");

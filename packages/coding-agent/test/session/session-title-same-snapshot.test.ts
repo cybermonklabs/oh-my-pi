@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { type SessionStorage, SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type { SqlSessionStorage, SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { RedisClient } from "bun";
 import { createFakeRedis } from "../helpers/fake-redis";
 import { LEASE_BACKENDS, openLeaseDb, reserveWrapped, STILL } from "./sql-session-lease-fixture";
@@ -144,23 +144,22 @@ function gatedRedis(client: RedisSessionStorageClient, gate: Gate): RedisSession
 	};
 }
 
-/** A store that reads in chunks: SQL or Redis storage. */
-interface ChunkedStorage extends SessionStorage {
-	readChunks: NonNullable<SessionStorage["readChunks"]>;
-}
-
 /** The writer and the reader (opened before the race, its statements through `gate`). */
-interface Stores {
+interface Stores<Reader extends SessionStorage = SessionStorage> {
 	readonly writer: SessionStorage;
-	readonly reader: ChunkedStorage;
+	readonly reader: Reader;
 	readonly gate: Gate;
 	readonly file: string;
 }
 
-/** The pair one read of `file` shows, or `read conflict`. */
-type Read = (reader: ChunkedStorage, file: string) => Promise<string>;
+/** One read of a session: the pair it shows of `file`, or `read conflict`, and the pairs it may show. */
+interface Read<Reader extends SessionStorage = SessionStorage> {
+	readonly name: string;
+	readonly read: (reader: Reader, file: string) => Promise<string>;
+	readonly may: readonly string[];
+}
 
-async function chunked(reader: ChunkedStorage, file: string, stopAfter?: number): Promise<string> {
+async function chunked(reader: SqlSessionStorage, file: string, stopAfter?: number): Promise<string> {
 	const chunks: Uint8Array[] = [];
 	try {
 		for await (const chunk of reader.readChunks(file)) {
@@ -174,7 +173,7 @@ async function chunked(reader: ChunkedStorage, file: string, stopAfter?: number)
 	return pairOf(Buffer.concat(chunks).toString("utf8"));
 }
 
-const READS: ReadonlyArray<{ name: string; read: Read; may: readonly string[] }> = [
+const READS: readonly Read[] = [
 	{ name: "readText", read: async (reader, file) => pairOf(await reader.readText(file)), may: ONE_VERSION },
 	{
 		name: "readTextSlices, the head and the tail",
@@ -194,6 +193,10 @@ const READS: ReadonlyArray<{ name: string; read: Read; may: readonly string[] }>
 		read: async (reader, file) => pairOf((await reader.readTextFrom?.(file, 20, 800))?.text ?? ""),
 		may: ONE_VERSION,
 	},
+];
+
+/** The reads of a store that reads in chunks: SQL storage. */
+const CHUNKED_READS: ReadonlyArray<Read<SqlSessionStorage>> = [
 	{ name: "readChunks, read to its end", read: (reader, file) => chunked(reader, file), may: ONE_VERSION_OR_CONFLICT },
 	{
 		name: "readChunks, closed after two chunks",
@@ -203,7 +206,7 @@ const READS: ReadonlyArray<{ name: string; read: Read; may: readonly string[] }>
 ];
 
 /**
- * For each of {@link READS}: an ungated read counts the statements it sends;
+ * For each of `reads`: an ungated read counts the statements it sends;
  * then, for each point before and after each of them, the session is set to
  * {@link FIRST} and read once while the writer commits {@link SECOND} there.
  * Every read, raced at every point, must show one version's pair. `open`
@@ -211,8 +214,11 @@ const READS: ReadonlyArray<{ name: string; read: Read; may: readonly string[] }>
  * releases, so the case releases it also when the stores fail to open or an
  * assertion fails.
  */
-function sameSnapshotCases(open: (cleanup: AsyncDisposableStack) => Promise<Stores>): void {
-	for (const { name, read, may } of READS) {
+function sameSnapshotCases<Reader extends SessionStorage>(
+	reads: ReadonlyArray<Read<Reader>>,
+	open: (cleanup: AsyncDisposableStack) => Promise<Stores<Reader>>,
+): void {
+	for (const { name, read, may } of reads) {
 		it(
 			`${name} shows one version's title with that version's bytes when another client's full write lands before or after any statement of it`,
 			async () => {
@@ -246,7 +252,7 @@ function sameSnapshotCases(open: (cleanup: AsyncDisposableStack) => Promise<Stor
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a SQL read takes the title with the bytes it reads (${adapter})`, () => {
-		sameSnapshotCases(async cleanup => {
+		sameSnapshotCases<SqlSessionStorage>([...READS, ...CHUNKED_READS], async cleanup => {
 			const db = await openLeaseDb(adapter, url ?? "");
 			cleanup.defer(() => db[Symbol.asyncDispose]());
 			const gate = new Gate();
@@ -349,7 +355,7 @@ async function redisStores(raw: () => RedisSessionStorageClient, prefix: string)
 }
 
 describe("a Redis read takes the title with the bytes it reads (in-process double)", () => {
-	sameSnapshotCases(() => {
+	sameSnapshotCases(READS, () => {
 		const client = createFakeRedis();
 		return redisStores(() => client, "omp:sessions:");
 	});
@@ -359,7 +365,7 @@ const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 
 describe.skipIf(!REDIS_URL)("a Redis read takes the title with the bytes it reads (Redis server)", () => {
 	let sequence = 0;
-	sameSnapshotCases(cleanup => {
+	sameSnapshotCases(READS, cleanup => {
 		const url = REDIS_URL ?? "";
 		const prefix = `omp-test:${process.pid}:${Date.now().toString(36)}:${sequence++}:`;
 		// Each client the case makes and the prefix's keys are released after it, each release tried whatever the

@@ -1,8 +1,10 @@
+import { EntryPatchReplay } from "@oh-my-pi/pi-utils/entry-patches";
 import type { AgentSnapshot, SessionEntry, SubagentLifecyclePayload, SubagentProgressPayload } from "@oh-my-pi/pi-wire";
 import { OctagonX, RotateCcw, SendHorizontal, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import type { GuestClient } from "../../lib/client";
+import { repaintPatchedRows } from "../../lib/entry-patch-rows";
 import { fmtCost, fmtDuration, fmtTokens } from "../../lib/format";
 import { decideTranscriptPoll } from "../../lib/transcript-poll";
 import type { TranscriptProps } from "../transcript/Transcript";
@@ -59,6 +61,7 @@ export function AgentDrawer(props: {
 		let cursor = 0;
 		let carry = "";
 		let acc: readonly SessionEntry[] = [];
+		const patches = new EntryPatchReplay<SessionEntry>();
 		let idlePolls = 0;
 		let timer: Timer | null = null;
 		const stopPolling = () => {
@@ -73,7 +76,7 @@ export function AgentDrawer(props: {
 			try {
 				const reply = await client.fetchTranscript(agent.id, cursor);
 				if (disposed) return;
-				const decision = decideTranscriptPoll(reply, carry);
+				const decision = decideTranscriptPoll(reply, carry, patches);
 				switch (decision.action) {
 					case "retry":
 						return; // timeout/transient → keep polling from the same cursor
@@ -86,8 +89,8 @@ export function AgentDrawer(props: {
 						const grew = decision.newSize !== cursor;
 						cursor = decision.newSize;
 						carry = decision.carry;
-						if (decision.fresh.length > 0) {
-							acc = [...acc, ...decision.fresh];
+						if (decision.fresh.length > 0 || decision.changed.length > 0) {
+							acc = [...repaintPatchedRows(acc, decision.changed), ...decision.fresh];
 							setEntries(acc);
 						}
 						idlePolls = grew || !quiescentRef.current ? 0 : idlePolls + 1;

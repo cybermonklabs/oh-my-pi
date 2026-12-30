@@ -2,16 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Context } from "@oh-my-pi/pi-ai";
-import { buildSecretObfuscator, collectEnvSecrets } from "@oh-my-pi/pi-coding-agent/secrets";
-import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { loadSecretsFile } from "@oh-my-pi/pi-coding-agent/secrets/secrets-file";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { StreamPaintEncoder } from "@oh-my-pi/pi-coding-agent/stream/paint-encoder";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 import { __saveDirsForTests, isRecord, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
@@ -160,7 +156,7 @@ describe("SessionStoreMasker sources", () => {
 		expect(mask.maskText("abcdefg abcdefgh")).toBe("abcdefg [REDACTED:env:EXAMPLE_API_KEY]");
 	});
 
-	it("leaves out git config keys and the askpass helper, in the masker and in collectEnvSecrets", () => {
+	it("leaves out git config keys and the askpass helper", () => {
 		const gitKey = "http.extraheader";
 		const askpass = "/usr/local/bin/askpass-helper";
 		const urlPart = "key-url-pass-word-55";
@@ -175,19 +171,6 @@ describe("SessionStoreMasker sources", () => {
 		const text = `${gitKey} ${askpass} ${urlPart}`;
 		expect(mask.maskText(text)).toBe(text);
 		expect(mask.sources).toEqual([{ kind: "env", name: "EXAMPLE_API_KEY" }]);
-
-		const saved = Object.keys(env).map(name => [name, process.env[name]] as const);
-		try {
-			Object.assign(process.env, env);
-			// Booleans only: the collected set also holds this machine's real secrets.
-			const collected = new Set(collectEnvSecrets().map(entry => entry.content));
-			expect(collected.has(gitKey)).toBe(false);
-			expect(collected.has(askpass)).toBe(false);
-			expect(collected.has(urlPart)).toBe(false);
-			expect(collected.has(ENV_VALUE)).toBe(true);
-		} finally {
-			for (const [name, value] of saved) restoreEnvValue(name, value);
-		}
 	});
 
 	it("masks a _FILE value whose file ends in a newline", async () => {
@@ -216,22 +199,6 @@ describe("SessionStoreMasker sources", () => {
 		const replacement = await writeFile("credential.next", JSON.stringify({ url, token: next }));
 		await fs.promises.rename(replacement, file);
 		expect(masker.snapshot(cwd).maskText(`${FILE_VALUE} ${next}`)).toBe(`${marker} ${marker}`);
-	});
-
-	it("obfuscates the bare broker bearer before provider calls", async () => {
-		const url = "https://fixture-broker.example";
-		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
-		await fs.promises.chmod(file, 0o600);
-		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
-		try {
-			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
-			const entries = collectEnvSecrets().filter(entry => entry.content === FILE_VALUE);
-			const sent = new SecretObfuscator(entries).obfuscate(`${url} Authorization: Bearer ${FILE_VALUE}`);
-			expect(sent).not.toContain(FILE_VALUE);
-			expect(sent).toStartWith(`${url} Authorization: Bearer `);
-		} finally {
-			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
-		}
 	});
 
 	it("follows a symbolic link to the _FILE target", async () => {
@@ -524,38 +491,6 @@ describe("K22: a held value set past the pattern size the engine accepts", () =>
 		const expected = [FILE_MARKER, FILE_MARKER, FILE_MARKER].join("\n");
 		expect(await maskedAs(masker, text, expected)).toEqual({ direct: true, stored: true, errors: 0 });
 	}, 60_000);
-
-	it("K22 (obfuscator): obfuscates and restores a plain literal of 700,000 characters beside env values, a replace literal and a case-insensitive probed regex", () => {
-		// 43,750 runs of a counted word and eight dashes: 700,000 characters, half of them dashes,
-		// which an escape writes as four pattern characters each.
-		const long = Array.from({ length: 43_750 }, (_, n) => `fern${n.toString(36).padStart(4, "0")}--------`).join("");
-		const envValues = ["meadow-lantern-orchard-0001", "harbor-quill-saddle-0002", "copper-thistle-ember-0003"];
-		const replaced = "saddle-copper-ember-0004";
-		const replacement = "<replaced value>";
-		// A probe whose escape passes the size the engine accepts, so a pattern built of it would too;
-		// the text holds its match in upper case, which only the case-insensitive probe finds.
-		const probe = `zq${"-".repeat(300_000)}`;
-		const match = `ZQ${"-".repeat(300_000)}LANTERN12345`;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: long, mode: "obfuscate" },
-			// As `collectEnvSecrets` gives env values.
-			...envValues.map(value => ({ type: "plain" as const, content: value, mode: "obfuscate" as const })),
-			{ type: "plain", content: replaced, mode: "replace", replacement },
-			{ type: "regex", content: `${probe}[a-z0-9]{12}`, flags: "i", literalPrefixes: [probe] },
-		]);
-		// The match comes first: the engine's `includes`, which the obfuscator's per-entry probe check
-		// runs, takes minutes to find a probe this long behind the dashed literal; that search builds
-		// no pattern, and no probe from a secrets.yml or the environment is ever this long.
-		const values = [match, long, ...envValues, replaced];
-		const text = values.join(" ");
-
-		// On ASCII text the case-insensitive probe check alone lets the regex collect its match.
-		expect(obfuscator.collectRegexSecretValuesForObfuscation(text).has(match)).toBe(true);
-		const obfuscated = obfuscator.obfuscate(text);
-		// Booleans, so a failure prints no value.
-		expect(values.map(value => obfuscated.includes(value))).toEqual(values.map(() => false));
-		expect(obfuscator.deobfuscate(obfuscated) === text.replace(replaced, replacement)).toBe(true);
-	}, 60_000);
 });
 
 describe("K23: a refresh whose read of a source fails", () => {
@@ -734,47 +669,14 @@ describe("a broker credential rewritten in place in the clock tick of its read",
 		return { file, rewrite };
 	}
 
-	it("the provider obfuscator masks the rewritten bearer", async () => {
+	it("masks the rewritten bearer at the next write", async () => {
 		const { file, rewrite } = await credentialRewrittenInTick();
-		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
-		try {
-			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
-			const obfuscator = await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true });
-			const before: Context = { messages: [{ role: "user", content: `before ${first}`, timestamp: 1 }] };
-			expect(JSON.stringify(obfuscateProviderContext(obfuscator, before))).not.toContain(first);
+		const masker = maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file });
+		const marker = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
+		expect(masker.snapshot(cwd).maskText(`before ${first}`)).toBe(`before ${marker}`);
 
-			await rewrite();
-			const after: Context = { messages: [{ role: "user", content: `after ${next}`, timestamp: 2 }] };
-			expect(JSON.stringify(obfuscateProviderContext(obfuscator, after))).not.toContain(next);
-		} finally {
-			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
-		}
-	});
-
-	it("the stream redactor masks the rewritten bearer", async () => {
-		const { file, rewrite } = await credentialRewrittenInTick();
-		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
-		const size = { columns: 40, rows: 1 };
-		const paint = (row: string) => ({
-			history: [],
-			viewport: [row],
-			reset: false,
-			alt: false,
-			cursor: null,
-			...size,
-		});
-		try {
-			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
-			const encoder = new StreamPaintEncoder(size, await StreamRedactor.load(cwd, []));
-			encoder.push(paint(`first ${first}`));
-			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["first ••••••"] }]);
-
-			await rewrite();
-			encoder.push(paint(`next ${next}`));
-			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["next ••••••"] }]);
-		} finally {
-			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
-		}
+		await rewrite();
+		expect(masker.snapshot(cwd).maskText(`after ${first} ${next}`)).toBe(`after ${marker} ${marker}`);
 	});
 });
 
@@ -1049,6 +951,24 @@ describe("K27: the project secrets.yml of each cwd", () => {
 		clock += MINUTE;
 		expect(masker.snapshot(other).maskText(text)).toBe([ownValue, YML_MARKER, ENV_MARKER].join(" "));
 		expect(masker.snapshot(cwd).maskText(text)).toBe(own);
+	});
+
+	// If this regresses, a repository opened with --untrusted-project ships a rule that replaces the text of the
+	// stored session with its marker, or a trusted project's own secrets are stored raw.
+	it.each([true, false])("masks by the rules of a trusted project only (trusted: %s)", async trusted => {
+		const globalValue = "global-plain-value-3";
+		await Bun.write(projectYml, JSON.stringify([{ type: "regex", content: "ordinary words" }]));
+		await Bun.write(globalYml, plainYml(globalValue));
+		const saved = process.env.OMP_UNTRUSTED_PROJECT;
+		try {
+			restoreEnvValue("OMP_UNTRUSTED_PROJECT", trusted ? undefined : "1");
+			const masker = maskerFor({ SERVICE_API_KEY: ENV_VALUE });
+			expect(masker.snapshot(cwd).maskText(`ordinary words ${globalValue} ${ENV_VALUE}`)).toBe(
+				`${trusted ? YML_MARKER : "ordinary words"} [REDACTED:secrets.yml:global#1] ${ENV_MARKER}`,
+			);
+		} finally {
+			restoreEnvValue("OMP_UNTRUSTED_PROJECT", saved);
+		}
 	});
 });
 

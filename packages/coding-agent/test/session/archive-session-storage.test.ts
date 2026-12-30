@@ -361,6 +361,50 @@ for (const backend of BACKENDS) {
 		);
 
 		it(
+			"the activity and transcript views read session files, and refuse a store that has none",
+			async () => {
+				const views: Record<string, unknown>[] = [
+					{ action: "calls" },
+					{ action: "grep", pattern: "login" },
+					{ action: "stats" },
+					{ action: "messages", id: fx.a.id.slice(0, 13) },
+					{ action: "messages", id: fx.a.file },
+					{ action: "transcript", id: fx.a.id.slice(0, 13) },
+				];
+				for (const params of views) {
+					if (backend.name === "file") {
+						await view(params, fx.app);
+					} else {
+						// If this regresses, a session in SQL reads "No matches" for text the store holds.
+						await expect(view(params, fx.app)).rejects.toThrow("is unavailable with session.storage: sql");
+					}
+				}
+				if (backend.name === "file") {
+					const found = await view<unknown[]>({ action: "grep", pattern: "login" }, fx.app);
+					expect(found.length).toBeGreaterThan(0);
+				}
+				const outside = path.join(fx.app, "exported.jsonl");
+				fs.writeFileSync(
+					outside,
+					[
+						{ type: "session", version: 3, id: "exported", timestamp: new Date().toISOString(), cwd: fx.app },
+						{
+							type: "message",
+							id: "m1",
+							parentId: null,
+							timestamp: new Date().toISOString(),
+							message: { role: "user", content: "a transcript outside the store", timestamp: Date.now() },
+						},
+					]
+						.map(entry => `${JSON.stringify(entry)}\n`)
+						.join(""),
+				);
+				expect(await view<unknown[]>({ action: "messages", id: outside }, fx.app)).toHaveLength(1);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
 			"the eval tool's archive namespace returns the same views",
 			async () => {
 				const sessionId = `archive-storage-${backend.name}`;

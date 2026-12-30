@@ -1,5 +1,5 @@
 /**
- * A full rewrite of a long session on SQL and Redis session storage, when the
+ * A full rewrite of a long session on SQL session storage, when the
  * local spool it streams through cannot be used (`os.tmpdir()` read-only,
  * under a regular file, or full), never builds the transcript as one value
  * and never loses the stored copy: while it rewrites a 24 MiB transcript over
@@ -9,20 +9,20 @@
  * the new lines. On MySQL a session whose path leaves no room for a plain
  * staging path stages under its hash, never through a whole `writeFull`.
  *
- * Runs on SQLite always, and on PostgreSQL, MySQL and Redis when
- * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
- * `OMP_TEST_REDIS_URL` name a throwaway database or server. Each case uses a
- * table or key prefix of its own and removes it.
+ * Runs on SQLite always, and on PostgreSQL and MySQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name a throwaway
+ * database. Each case uses a table of its own and removes it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { digestStream } from "@oh-my-pi/pi-coding-agent/utils/file-hash";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { fillDiskUnder, pathUnderRegularFile, spoolWarnings } from "../helpers/spool-unusable";
-import { BackendWatch, openStore, type Seen, type StoreKind } from "../helpers/watched-session-store";
+import { BackendWatch, openStore, type Seen } from "../helpers/watched-session-store";
 
 const MiB = 1024 * 1024;
 /** No string or buffer handed to or returned by the backend during a rewrite may reach past this. */
@@ -40,11 +40,10 @@ const LONG_SESSION = SESSION.replace("project", "p".repeat(490 - SESSION.length 
 /** Root ignores directory permissions, so a read-only directory cannot be made for it. */
 const RUNS_AS_ROOT = process.getuid?.() === 0;
 
-const BACKENDS: ReadonlyArray<{ kind: StoreKind; url: string | undefined }> = [
+const BACKENDS: ReadonlyArray<{ kind: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ kind: "sqlite", url: "sqlite" },
 	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 	{ kind: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
-	{ kind: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ];
 
 /**
@@ -203,7 +202,7 @@ for (const { kind, url } of BACKENDS) {
 
 		for (const spool of UNUSABLE_SPOOLS) {
 			for (const rewrite of REWRITES) {
-				// If this regresses, a long session on SQL or Redis storage, in a container whose temporary
+				// If this regresses, a long session on SQL storage, in a container whose temporary
 				// directory is read-only, missing or full, has its whole transcript built as one string at
 				// every full rewrite (a recovery, a branch), and the process's memory grows with the
 				// session's age until it is killed; or the rewrite stores other bytes than its lines, and

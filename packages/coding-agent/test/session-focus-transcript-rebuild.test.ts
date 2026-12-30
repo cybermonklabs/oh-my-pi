@@ -216,8 +216,13 @@ function makeSession(
 		requests: new RequestMonitor(),
 		sessionManager: {
 			getCwd: () => process.cwd(),
-			getEntries: () => messages,
-			getEntriesView: () => messages,
+			getEntries: (): unknown[] => messages,
+			getEntriesView() {
+				return this.getEntries();
+			},
+			getBranch() {
+				return this.getEntries();
+			},
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
 			bodyRevision: 0,

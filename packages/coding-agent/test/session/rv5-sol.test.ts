@@ -162,7 +162,8 @@ for (const c of configs) {
 			});
 		}),
 	);
-	it.skipIf(!c.url)(
+	// Redis keeps no id rows.
+	it.skipIf(!c.url || c.kind === "redis")(
 		`raw UTF-16 input agrees with each stored body's id through writes moves and deletes: ${c.name}`,
 		async () =>
 			fixture(c, async (reader, writer, cwd) => {

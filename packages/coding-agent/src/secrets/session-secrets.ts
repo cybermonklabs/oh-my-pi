@@ -10,6 +10,26 @@ import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
 
+/**
+ * The saved secret ids the user-invoked skill prompt `entry` references. Undefined, not an empty list, for any other
+ * entry: a walk asks every entry of the branch.
+ */
+export function skillPromptSecretIds(entry: SessionEntry): Iterable<string> | undefined {
+	if (
+		entry.type !== "custom_message" ||
+		entry.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
+		entry.attribution !== "user"
+	) {
+		return undefined;
+	}
+	const details = readSkillPromptDetails(entry.details);
+	const ids = new Set<string>();
+	for (const rich of [details?.richText, details?.argsRichText]) {
+		if (rich) for (const id of collectSecretIdsFromRichText(rich)) ids.add(id);
+	}
+	return ids;
+}
+
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
 	#obfuscator: SecretObfuscator | undefined;
@@ -42,8 +62,8 @@ export class SessionSecrets {
 		}));
 	}
 
-	/** Build a new transcript's registry using only its authorized references and explicit parent grants. */
-	async load(branch: readonly SessionEntry[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
+	/** Build a new transcript's registry using only the ids its branch references and explicit parent grants. */
+	async load(referenced: readonly string[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {
@@ -58,24 +78,8 @@ export class SessionSecrets {
 				this.restore(obfuscator);
 				return;
 			}
-			const ids = new Set<string>();
-			for (const entry of branch) {
-				if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
-					for (const id of collectSecretIdsFromRichText(entry.message.richText)) if (!named.has(id)) ids.add(id);
-				} else if (
-					entry.type === "custom_message" &&
-					entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
-					entry.attribution === "user"
-				) {
-					const details = readSkillPromptDetails(entry.details);
-					if (!details) continue;
-					for (const rich of [details.richText, details.argsRichText]) {
-						if (!rich) continue;
-						for (const id of collectSecretIdsFromRichText(rich)) if (!named.has(id)) ids.add(id);
-					}
-				}
-			}
-			if (ids.size > 0) {
+			const ids = referenced.filter(id => !named.has(id));
+			if (ids.length > 0) {
 				try {
 					const store = await this.store;
 					for (const id of ids) {

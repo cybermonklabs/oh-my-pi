@@ -23,16 +23,20 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
+import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
+import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
+import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { assertSessionsOnDisk, COLLAB_REPLICA_DISK_ONLY_REASON } from "../session/session-storage-config";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -158,6 +162,14 @@ export function reconcileGuestSnapshotHostState(
 		return;
 	}
 	reconcileGuestIdleHostState(ctx, false, activity);
+}
+
+/**
+ * Refuse a guest join unless sessions use file storage: the replica is a local file, and any other store would
+ * resume an empty session in its place instead of the host's transcript.
+ */
+export function assertCollabReplicaStorage(): void {
+	assertSessionsOnDisk(defaultSessionStorage(), "/join", COLLAB_REPLICA_DISK_ONLY_REASON);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
@@ -330,6 +342,7 @@ export class CollabGuestLink {
 		const parsed = parseCollabLink(link);
 		if ("error" in parsed) throw new Error(parsed.error);
 		if (this.#ctx.collabGuest || this.#left) throw new Error("Already in a collab session (/leave first)");
+		assertCollabReplicaStorage();
 		this.#roomId = parsed.roomId;
 		this.#writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
 		this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
@@ -555,7 +568,9 @@ export class CollabGuestLink {
 			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
-		const lines = [header, ...pending.entries].map(entry => JSON.stringify(entry)).join("\n");
+		// The replica is this guest's session store, so its own session's setting and agent dir mask it.
+		const mask = settingsStoreMask(this.#ctx.settings, this.#ctx.sessionManager.getCwd());
+		const lines = [header, ...pending.entries].map(entry => JSON.stringify(maskSessionEntry(entry, mask))).join("\n");
 		const storage = new FileSessionStorage();
 		this.#replicaLease ??= storage.claimSession(this.#replicaId, replicaPath) ?? undefined;
 		// Published atomically: `omp gc` reads the replica's header to find its
@@ -683,7 +698,11 @@ export class CollabGuestLink {
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (frame.entry.type === "message") {
+				if (isEntryPatchRecord(frame.entry)) {
+					if (this.#ctx.sessionManager.applyReplicatedPatches(frame.entry)) {
+						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					}
+				} else if (frame.entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
 				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
 					// Compaction/branch entries rewrite the host's model context: the

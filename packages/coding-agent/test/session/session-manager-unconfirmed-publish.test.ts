@@ -56,7 +56,7 @@ beforeEach(() => {
 	process.env.TMUX_PANE = "%unconfirmed-publish-test";
 	delete process.env.ZELLIJ_PANE_ID;
 	delete process.env.OMP_SESSION_EXCLUSIVE;
-	cleanup.defer(() => vi.restoreAllMocks());
+	cleanup.defer(() => void vi.restoreAllMocks());
 });
 
 afterEach(async () => {

@@ -111,7 +111,7 @@ async function world(c: (typeof configs)[number]) {
 	const redisWrapped = redis
 		? ({
 				send: async (command: string, args: string[]) => {
-					if (command === "EVAL" && /^-- OMP_(APPEND|WRITE_FULL|WRITE_STAGED)/.test(args[0])) await pause();
+					if (command === "EVAL" && /^-- OMP_(APPEND|WRITE_FULL)/.test(args[0])) await pause();
 					return redis.send(command, args);
 				},
 				get: (k: string) => redis.get(k),
@@ -128,7 +128,7 @@ async function world(c: (typeof configs)[number]) {
 			? db.open({ claims, load: false, lease: STILL, ...(gated ? { wrap } : {}) })
 			: RedisSessionStorage.create({ client: gated ? redisWrapped! : redis!, prefix });
 	// Redis's path index is off by default (docs/session.md): enable this case's fresh prefix, as an operator does,
-	// before any store opens, so a lookup by id reads the id table, nested transcripts included.
+	// before any store opens.
 	if (redis) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
 	const a = await open();
 	if (c.kind === "postgres-no-c") await db!.sql(`DROP INDEX IF EXISTS ${db!.table}_cpath`);
@@ -249,11 +249,11 @@ for (const c of configs)
 					await release.promise;
 				};
 				if (c.kind === "redis") {
-					// Redis opens with one refreshing read and no separate refresh (SessionManager.#setSessionFile).
-					// The first open sized this small transcript, so the second reads it with the capped read after
-					// taking its own hold of the path; pause once that read returns, its row already in the view.
-					const read = w.b.readTextRefreshingCapped!;
-					const spy = spyOn(w.b, "readTextRefreshingCapped").mockImplementation(
+					// Redis opens with one refreshing read and no separate refresh (SessionManager.#setSessionFile), which
+					// the second open sends after taking its own hold of the path; pause once that read returns, its row
+					// already in the view.
+					const read = w.b.readTextRefreshing!;
+					const spy = spyOn(w.b, "readTextRefreshing").mockImplementation(
 						async (requested: string, ...rest: unknown[]) => {
 							const result = await Reflect.apply(read, w.b, [requested, ...rest]);
 							if (requested === file) await pause();
@@ -366,20 +366,24 @@ for (const c of configs)
 				}
 			});
 		for (const local of [true, false])
-			test(`a nested-only id-table prefix match is found (${local ? "local" : "global"})`, async () => {
-				const w = await world(c);
-				try {
-					const file = await w.put(
-						path.join(local ? w.dir : w.other, "parent", "Sub.jsonl"),
-						header(X, w.cwd) + msg("u1", "nested-only"),
-					);
-					const selected = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.b);
-					console.log("NESTED_ONLY", c.kind, local, selected?.session.path === file);
-					expect(selected?.session.path).toBe(file);
-				} finally {
-					await w.close();
-				}
-			});
+			// Redis keeps no id rows.
+			test.skipIf(c.kind === "redis")(
+				`a nested-only id-table prefix match is found (${local ? "local" : "global"})`,
+				async () => {
+					const w = await world(c);
+					try {
+						const file = await w.put(
+							path.join(local ? w.dir : w.other, "parent", "Sub.jsonl"),
+							header(X, w.cwd) + msg("u1", "nested-only"),
+						);
+						const selected = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.b);
+						console.log("NESTED_ONLY", c.kind, local, selected?.session.path === file);
+						expect(selected?.session.path).toBe(file);
+					} finally {
+						await w.close();
+					}
+				},
+			);
 		test("a later malformed continuation header cannot redirect a valid prefix resume", async () => {
 			const w = await world(c);
 			try {

@@ -2,11 +2,14 @@
  * Contract: with session store masking on, the blob reference (`blob:sha256:` and the 64-hex
  * content hash of stored bytes) of an image in free content, such as a tool result's `details`, is
  * stored as written where persistence writes one and a load resolves it (a `content` image block,
- * an `images` image), also under a `secrets.yml` rule that matches a run of hex. A full write of a
- * session whose tool result is cold (its values read back from disk, its image data as blob
- * references) stores the bytes the whole session stores, and a reload gives that result's image
- * back. A blob reference anywhere else in free content, image data that only starts like one, and
- * every other string are masked. Each session case runs against file storage and SQLite SQL storage.
+ * an `images` image), also under a `secrets.yml` rule that matches a run of hex. So is a sound's
+ * reference: an `audio` block's `data`, and the `audio_url` of an OpenAI `input_audio` part or of a
+ * `video_read` result in a provider replay carrier, which stays in the stored copy whole. A full
+ * write of a session whose older entries are cold (their values read back from disk, image and
+ * audio data as blob references) stores the bytes the whole session stores, and a reload gives the
+ * image and the sounds back. A blob reference anywhere else in free content, image or audio data
+ * out of its position that only starts like one, and every other string are masked. Each session
+ * case runs against file storage and SQLite SQL storage.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -31,7 +34,11 @@ const HEX_MARKER = "[REDACTED:secrets.yml:global#1]";
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** An image larger than a persisted line keeps inline: a session file holds it as a blob reference. */
 const IMAGE = Buffer.alloc(3000, 7);
-/** Each case writes in full and reads back a session of 9 entries, cold and whole. */
+/** A sound of a user message, larger than a persisted line keeps inline. */
+const SOUND = Buffer.alloc(3000, 11);
+/** A sound as OpenAI's `input_audio` part holds it: its blob is the whole data URL. */
+const SOUND_URL = `data:audio/wav;base64,${Buffer.alloc(3000, 12).toString("base64")}`;
+/** Each case writes in full and reads back a session of 10 entries, cold and whole. */
 const CASE_TIMEOUT_MS = 60_000;
 
 type StoredRecord = Record<string, unknown>;
@@ -82,32 +89,58 @@ function reply(label: string, content: unknown[] = [{ type: "text", text: text(l
 	};
 }
 
+/** The blob references a seeded session names. */
+interface SeededRefs {
+	image: string;
+	sound: string;
+	soundUrl: string;
+}
+
+/** An OpenAI remote compaction whose replayed history holds one `input_audio` part. */
+function soundReplay(audioUrl: string): StoredRecord {
+	return {
+		openaiRemoteCompaction: {
+			provider: "openai",
+			replacementHistory: [
+				{ type: "message", role: "user", content: [{ type: "input_audio", audio_url: audioUrl }] },
+			],
+		},
+	};
+}
+
 /**
- * `u1`, a reply `a1` that calls a tool, its result `t1` ({@link toolResult}) whose `details` hold
- * the image `imageRef` names and a held value beside it, `u2 a2`, a compaction `c1` that keeps
- * from `u2` (the cut), then `u3 a3`: `t1` lies before the cut, so it goes cold.
+ * `u1` with an `audio` block, a reply `a1` that calls a tool, its result `t1` ({@link toolResult})
+ * whose `details` hold an image and a held value beside it, a compaction `c0` that replays a sound
+ * ({@link soundReplay}), `u2 a2`, a compaction `c1` that keeps from `u2` (the cut), then `u3 a3`:
+ * every entry before `u2` lies before the cut, so it goes cold.
  */
-function sessionText(id: string, cwd: string, imageRef: string): string {
+function sessionText(id: string, cwd: string, refs: SeededRefs): string {
 	const lines: object[] = [{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: TIMESTAMP, cwd }];
 	let parentId: string | null = null;
 	const add = (type: string, entryId: string, fields: object): void => {
 		lines.push({ type, id: entryId, parentId, timestamp: TIMESTAMP, ...fields });
 		parentId = entryId;
 	};
-	const user = (entryId: string) =>
+	const user = (entryId: string, attached: object[] = []) =>
 		add("message", entryId, {
-			message: { role: "user", content: [{ type: "text", text: text(entryId) }], timestamp: 1 },
+			message: { role: "user", content: [{ type: "text", text: text(entryId) }, ...attached], timestamp: 1 },
 		});
 
-	user("u1");
+	user("u1", [{ type: "audio", data: refs.sound, mimeType: "audio/wav" }]);
 	add("message", "a1", {
 		message: reply("a1", [{ type: "toolCall", id: "call-shot", name: "screenshot", arguments: {} }]),
 	});
 	add("message", "t1", {
 		message: toolResult({
-			images: [{ type: "image", data: imageRef, mimeType: "image/png" }],
+			images: [{ type: "image", data: refs.image, mimeType: "image/png" }],
 			note: said(ENV_VALUE),
 		}),
+	});
+	add("compaction", "c0", {
+		summary: text("c0"),
+		firstKeptEntryId: "u1",
+		tokensBefore: 1000,
+		preserveData: soundReplay(refs.soundUrl),
 	});
 	user("u2");
 	add("message", "a2", { message: reply("a2") });
@@ -122,6 +155,20 @@ function sessionText(id: string, cwd: string, imageRef: string): string {
 function detailsOf(entry: unknown): unknown {
 	const message = isRecord(entry) ? entry.message : undefined;
 	return isRecord(message) ? message.details : undefined;
+}
+
+/** The record of `entries` whose id is `id`. */
+function recordOf(entries: unknown[], id: string): StoredRecord | undefined {
+	return entries.find((entry): entry is StoredRecord => isRecord(entry) && entry.id === id);
+}
+
+/** The second content block of the user message `u1` and the replay state of the compaction `c0`. */
+function soundsOf(entries: unknown[]): unknown {
+	const message = recordOf(entries, "u1")?.message;
+	return {
+		block: isRecord(message) && Array.isArray(message.content) ? message.content[1] : undefined,
+		preserveData: recordOf(entries, "c0")?.preserveData,
+	};
 }
 
 function entryOf(manager: SessionManager, id: string): SessionEntry {
@@ -173,6 +220,69 @@ describe("session store masking of an image's blob reference in free content", (
 			digest: HEX_MARKER,
 		});
 	});
+
+	it("keeps a sound's blob reference a hex rule matches at each place a message or a replay carrier holds one", async () => {
+		// If this regresses, a full write with a hex rule in secrets.yml replaces the hash of an
+		// attached sound, and drops a turn's or a compaction's OpenAI history that replays one.
+		await fs.mkdir(tmp.join("agent"), { recursive: true });
+		const mask = await hexRunMask(tmp.join("agent"), tmp.path());
+		const ref = `blob:sha256:${"ab".repeat(32)}`;
+		const audio = (sourcePath: string): StoredRecord => ({
+			type: "audio",
+			data: ref,
+			mimeType: "audio/pcm",
+			format: { type: "audio/pcm", sampleRate: 16_000 },
+			sourcePath,
+		});
+		const videoRead = {
+			frames: [{ timestamp_seconds: 0, image_url: ref }],
+			audio: { start_seconds: 0, audio_url: ref },
+		};
+		const providerPayload = {
+			type: "openaiResponsesHistory",
+			provider: "openai",
+			items: [
+				{
+					type: "message",
+					role: "user",
+					content: [
+						{ type: "input_audio", audio_url: ref, format: { type: "audio/pcm", sample_rate: 16_000 } },
+						{ type: "input_audio", file_id: "cd".repeat(20) },
+					],
+				},
+				{ type: "video_read_call_output", call_id: "call-video", output: videoRead },
+			],
+		};
+		const messages = (path: string, free: string): StoredRecord[] => [
+			{ role: "user", content: [audio(path)], providerPayload, timestamp: 1 },
+			{ role: "fileMention", files: [{ path, content: "", audio: audio(path) }], timestamp: 1 },
+			{
+				role: "toolResult",
+				toolCallId: "call-video",
+				toolName: "video_read",
+				content: [],
+				providerMetadata: { type: "video_read", execution: "client", output: videoRead },
+				// Out of an audio position, where a load resolves no blob reference.
+				details: { ref: free, sound: { ...audio(path), data: free } },
+				isError: false,
+				timestamp: 1,
+			},
+		];
+		const entries = (path: string, free: string) =>
+			messages(path, free).map(message => ({
+				type: "message",
+				id: "e1",
+				parentId: null,
+				timestamp: TIMESTAMP,
+				message,
+			}));
+
+		for (const form of ["live", "record"] as const) {
+			expect(entries(`/tmp/${ENV_VALUE}.pcm`, ref).map(entry => maskSessionEntry(entry, mask, form))).toEqual(
+				entries(`/tmp/${ENV_MARKER}.pcm`, `blob:sha256:${HEX_MARKER}`),
+			);
+		}
+	});
 });
 
 interface Store {
@@ -216,11 +326,11 @@ const backends: { name: string; open(): Promise<Store> }[] = [
 ];
 
 for (const backend of backends) {
-	describe(`session store masking of a cold tool result's image, under ${backend.name}`, () => {
+	describe(`session store masking of a cold entry's image and sounds, under ${backend.name}`, () => {
 		let tmp: TempDir;
 		let store: Store;
-		/** {@link IMAGE} in the blob store a session reads image data from. */
-		let image: { hash: string; ref: string };
+		/** {@link IMAGE}, {@link SOUND} and {@link SOUND_URL} in the blob store a session reads them from. */
+		let refs: SeededRefs;
 		let file: string;
 		let seeded: string;
 
@@ -233,10 +343,15 @@ for (const backend of backends) {
 			const mask = await hexRunMask(agentDir, cwd);
 			spyOn(SessionManager.prototype, "storeMask").mockReturnValue(mask);
 			store = await backend.open();
-			image = new BlobStore(getBlobsDir()).putSync(IMAGE, { extension: "png" });
+			const blobs = new BlobStore(getBlobsDir());
+			refs = {
+				image: blobs.putSync(IMAGE, { extension: "png" }).ref,
+				sound: blobs.putSync(SOUND, { extension: "wav" }).ref,
+				soundUrl: blobs.putSync(Buffer.from(SOUND_URL)).ref,
+			};
 			const id = crypto.randomUUID();
 			file = tmp.join("sessions", `2026-01-01T00-00-00-000Z_${id}.jsonl`);
-			seeded = sessionText(id, cwd, image.ref);
+			seeded = sessionText(id, cwd, refs);
 		});
 
 		afterEach(async () => {
@@ -246,62 +361,74 @@ for (const backend of backends) {
 		});
 
 		/** The session as seeded, resumed cold or whole, with its masked full write stored. */
-		async function storedAfterFullWrite(coldStore: boolean): Promise<{ resultCold: boolean; stored: string }> {
+		async function storedAfterFullWrite(coldStore: boolean): Promise<{ cold: boolean[]; stored: string }> {
 			await store.storage.writeText(file, seeded);
 			await store.storage.drain();
 			const manager = await SessionManager.open(file, path.dirname(file), store.storage, {
 				suppressBreadcrumb: true,
 				coldStore,
 			});
-			let resultCold: boolean;
+			let cold: boolean[];
 			try {
-				resultCold = isColdEntry(entryOf(manager, "t1"));
+				cold = ["u1", "t1", "c0"].map(id => isColdEntry(entryOf(manager, id)));
 				await manager.rewriteEntries();
 			} finally {
 				await manager.close();
 			}
 			await store.storage.drain();
-			return { resultCold, stored: await store.read(file) };
+			return { cold, stored: await store.read(file) };
 		}
 
-		/** `t1`'s `details` in the session the store holds, reopened as a resume opens it. */
-		async function reloadedDetails(): Promise<unknown> {
+		/** The entries `u1`, `t1` and `c0` of the session the store holds, reopened as a resume opens it. */
+		async function reloadedEntries(): Promise<unknown[]> {
 			const manager = await SessionManager.open(file, path.dirname(file), store.storage, {
 				suppressBreadcrumb: true,
 			});
 			try {
 				// As a client receives it: a cold entry's fields read back from its record.
-				return detailsOf(JSON.parse(JSON.stringify(entryOf(manager, "t1"))));
+				return JSON.parse(JSON.stringify(["u1", "t1", "c0"].map(id => entryOf(manager, id))));
 			} finally {
 				await manager.close();
 			}
 		}
 
 		it(
-			"stores the blob reference of a cold tool result's image as the whole session does, and a reload resolves it",
+			"stores the blob references of cold entries' image and sounds as the whole session does, and a reload resolves them",
 			async () => {
 				// If this regresses, a move, fork or rewrite of a long session with masking on and a hex
-				// rule in secrets.yml breaks the images of its older tool results after a resume, and
-				// `omp gc --blobs` can delete the blobs they named.
+				// rule in secrets.yml breaks the images and sounds of its older entries after a resume,
+				// drops an OpenAI history that replays a sound, and `omp gc --blobs` can delete the blobs
+				// they named.
 				const cold = await storedAfterFullWrite(true);
-				const reloaded = await reloadedDetails();
+				const reloaded = await reloadedEntries();
 				const whole = await storedAfterFullWrite(false);
+				const stored = Bun.JSONL.parse(cold.stored);
 
 				expect({
-					resultCold: cold.resultCold,
-					stored: detailsOf(Bun.JSONL.parse(cold.stored).find(record => isRecord(record) && record.id === "t1")),
-					reloaded,
+					cold: cold.cold,
+					stored: detailsOf(recordOf(stored, "t1")),
+					storedSounds: soundsOf(stored),
+					reloaded: detailsOf(reloaded[1]),
+					reloadedSounds: soundsOf(reloaded),
 					asWhole: cold.stored === whole.stored,
 				}).toEqual({
-					resultCold: true,
-					stored: { images: [{ type: "image", data: image.ref, mimeType: "image/png" }], note: said(ENV_MARKER) },
+					cold: [true, true, true],
+					stored: { images: [{ type: "image", data: refs.image, mimeType: "image/png" }], note: said(ENV_MARKER) },
+					storedSounds: {
+						block: { type: "audio", data: refs.sound, mimeType: "audio/wav" },
+						preserveData: soundReplay(refs.soundUrl),
+					},
 					reloaded: {
 						images: [{ type: "image", data: IMAGE.toString("base64"), mimeType: "image/png" }],
 						note: said(ENV_MARKER),
 					},
+					reloadedSounds: {
+						block: { type: "audio", data: SOUND.toString("base64"), mimeType: "audio/wav" },
+						preserveData: soundReplay(SOUND_URL),
+					},
 					asWhole: true,
 				});
-				expect(whole.resultCold).toBe(false);
+				expect(whole.cold).toEqual([false, false, false]);
 			},
 			CASE_TIMEOUT_MS,
 		);

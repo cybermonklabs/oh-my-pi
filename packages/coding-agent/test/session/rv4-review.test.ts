@@ -1,6 +1,6 @@
 /**
  * Session-store atomicity, id lookup, parser-boundary and concurrent-mutation checks.
- * Backends: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL. Knobs: RV4_ONLY (comma list
+ * Backends: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL (inj and race). Knobs: RV4_ONLY (comma list
  * of sections: inj, race, del, nat3, lookup, fuzz), RV4_ROUNDS (nat3 and race rounds, default 200), RV4_FUZZ (fuzz
  * bodies, default 3000), RV4_DEL (del configurations: pgc, pgn, my-rc, my-rr, sqlite; default all with a URL).
  */
@@ -61,21 +61,23 @@ async function dropKeys(admin: RedisClient, prefix: string): Promise<void> {
 	for (let i = 0; i < keys.length; i += 500) await admin.send("DEL", keys.slice(i, i + 500));
 }
 
-/** Each stored file of `prefix` whose header names an id that `findPathsById` or `findPathsByIdPrefix` misses. */
-async function unreachable(admin: RedisClient, prefix: string, resumeFill = false): Promise<string[]> {
-	if (resumeFill) await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-	const reader = await RedisSessionStorage.create({ client: admin, prefix });
-	const missing: string[] = [];
+/** Each path of `prefix` whose member in the path set or whose size row does not match its stored file. */
+async function outOfStep(admin: RedisClient, prefix: string): Promise<string[]> {
+	const members = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
+	const sizes = await admin.hgetall(`${prefix}sizes`);
+	const stored: Record<string, string> = {};
 	for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
-		const file = key.slice(`${prefix}file:`.length);
-		const id = storedSessionId((await admin.get(key)) ?? "");
-		if (id === undefined) continue;
-		const byId = ((await reader.findPathsById(id)) ?? []).map(entry => entry.path);
-		const byPrefix = ((await reader.findPathsByIdPrefix(id.slice(0, 8))) ?? []).map(entry => entry.path);
-		if (!byId.includes(file)) missing.push(`${file.slice(-24)} by id ..${id.slice(-3)}`);
-		if (!byPrefix.includes(file)) missing.push(`${file.slice(-24)} by prefix ..${id.slice(-3)}`);
+		stored[key.slice(`${prefix}file:`.length)] = String(await admin.strlen(key));
 	}
-	return missing;
+	const differ: string[] = [];
+	for (const file of new Set([...members, ...Object.keys(sizes), ...Object.keys(stored)])) {
+		if (members.includes(file) !== file in stored || sizes[file] !== stored[file]) {
+			differ.push(
+				`${file.slice(-24)} member ${members.includes(file)}, size row ${sizes[file]}, stored ${stored[file]}`,
+			);
+		}
+	}
+	return differ;
 }
 
 // ---- inj: a failure at each write of each Redis script, then each later operation ---------------------------
@@ -106,7 +108,7 @@ function injecting(client: RedisClient, tag: string, k: number, state: { fired: 
 			if (prop === "send") {
 				return (command: string, args: string[]) => {
 					if (command === "EVAL" && typeof args[0] === "string" && args[0].startsWith(`-- ${tag}\n`)) {
-						// A failure the store absorbs (a staged write whose bytes landed reads them back) fired too.
+						// A failure the store absorbs fired too.
 						return target.send(command, [inject(args[0], k), ...args.slice(1)]).catch((err: unknown) => {
 							if (String((err as Error).message).includes("RVINJECT")) state.fired = true;
 							throw err;
@@ -141,17 +143,10 @@ const appendTo = async (storage: RedisSessionStorage, file: string, text: string
 };
 const E_HALF = Math.floor(header(ID_E).length / 2);
 const FIRST: Array<{ name: string; tag: string; run: Op; raw?: boolean }> = [
-	{ name: "rewrite A to B", tag: "OMP_WRITE_FULL", run: s => s.writeText(P0, `${header(ID_B)}${turn("b")}`) },
-	{
-		name: "rewrite A to no id",
-		tag: "OMP_WRITE_FULL",
-		run: s => s.writeText(P0, `${JSON.stringify({ type: "note" })}\n`),
-	},
-	{ name: "rewrite B to A", tag: "OMP_WRITE_FULL", run: s => s.writeText(P1, `${header(ID_A)}${turn("a")}`) },
+	{ name: "rewrite A", tag: "OMP_WRITE_FULL", run: s => s.writeText(P0, `${header(ID_A)}${turn("rewritten")}`) },
 	{ name: "create C", tag: "OMP_WRITE_FULL", run: s => s.writeText(P5, `${header(ID_C)}${turn("c")}`) },
-	{ name: "staged A to C", tag: "OMP_WRITE_STAGED", run: s => s.writeLinesAtomic(P0, [header(ID_C), turn("c")]) },
 	{ name: "append starts D", tag: "OMP_APPEND", run: s => appendTo(s, P6, `${header(ID_D)}${turn("d")}`) },
-	{ name: "append completes E", tag: "OMP_APPEND", run: s => appendTo(s, P7, header(ID_E).slice(E_HALF)) },
+	{ name: "append to E", tag: "OMP_APPEND", run: s => appendTo(s, P7, header(ID_E).slice(E_HALF)) },
 	{ name: "move A away", tag: "OMP_MOVE", run: s => s.rename(P0, P4) },
 	{ name: "move A over B", tag: "OMP_MOVE", run: s => s.rename(P0, P1) },
 	{ name: "move B over A", tag: "OMP_MOVE", run: s => s.rename(P1, P0) },
@@ -166,8 +161,7 @@ const LATER: Array<{ name: string; run: Op }> = [
 	{ name: "move B over A", run: s => s.rename(P1, P0) },
 	{ name: "unlink A", run: s => s.unlink(P0) },
 	{ name: "delete A with artifacts", run: s => s.deleteSessionWithArtifacts(P0) },
-	{ name: "rewrite A to F", run: s => s.writeText(P0, `${header(ID_F)}${turn("f")}`) },
-	{ name: "staged A to F", run: s => s.writeLinesAtomic(P0, [header(ID_F), turn("f")]) },
+	{ name: "rewrite A", run: s => s.writeText(P0, `${header(ID_A)}${turn("rewritten later")}`) },
 	{ name: "append to A", run: s => appendTo(s, P0, turn("more")) },
 	{
 		name: "move every file",
@@ -188,7 +182,7 @@ async function seed(admin: RedisClient, prefix: string, raw: boolean): Promise<v
 		[P7, header(ID_E).slice(0, E_HALF)],
 	];
 	if (raw) {
-		// Keys an older build wrote: no id rows, no mark; the operator's enabling step fills them.
+		// Keys an older build wrote: no index rows, no mark; the operator's enabling step fills them.
 		for (const [file, body] of [...bodies, [P8, `${header(ID_F)}${turn("f")}`] as [string, string]]) {
 			await admin.set(`${prefix}file:${file}`, body);
 			await admin.hset(`${prefix}meta`, file, "1796462400000");
@@ -205,7 +199,7 @@ async function seed(admin: RedisClient, prefix: string, raw: boolean): Promise<v
 }
 
 it.skipIf(!RD || !on("inj"))(
-	"INJ redis: a failure at each write of each script, then each later operation, leaves every stored file found by its header's id",
+	"INJ redis: a failure at each write of each script, then each later operation, leaves the path set and the size hash equal to the stored files",
 	async () => {
 		const admin = new RedisClient(RD as string);
 		const failures: string[] = [];
@@ -238,18 +232,16 @@ it.skipIf(!RD || !on("inj"))(
 							if (error === undefined)
 								tally[`${first.name} absorbed`] = (tally[`${first.name} absorbed`] ?? 0) + 1;
 							if (first.raw === true) {
-								// A failed fill is still incomplete before the explicit retry; no observer may finish it first.
+								// A failed fill is still incomplete before the explicit retry.
 								expect(await admin.get(`${prefix}path-index`)).toMatch(/^filling:/);
-								const incomplete = await RedisSessionStorage.create({ client: admin, prefix });
-								expect(await incomplete.findPathsById(ID_A)).toBeUndefined();
-								expect(await incomplete.findPathsByIdPrefix(ID_A.slice(0, 8))).toBeUndefined();
+								await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 							}
-							const afterFirst = await unreachable(admin, prefix, first.raw === true);
+							const afterFirst = await outOfStep(admin, prefix);
 							if (afterFirst.length > 0) failures.push(`${first.name} @${k}: ${afterFirst.join("; ")}`);
 							const store = await RedisSessionStorage.create({ client: admin, prefix });
 							await later.run(store).catch(() => undefined);
 							await store.drain().catch(() => undefined);
-							const afterLater = await unreachable(admin, prefix);
+							const afterLater = await outOfStep(admin, prefix);
 							if (afterLater.length > 0) {
 								failures.push(`${first.name} @${k}, then ${later.name}: ${afterLater.join("; ")}`);
 							}
@@ -272,7 +264,7 @@ it.skipIf(!RD || !on("inj"))(
 
 // ---- race: two stores racing a rewrite and a move (and, on Redis 6, a rewrite refused after its SET) ---------
 it.skipIf(!RD || !on("race"))(
-	"RACE redis: a rewrite and a move from two stores at once leave every stored file found by its header's id",
+	"RACE redis: a rewrite and a move from two stores at once leave the path set and the size hash equal to the stored files",
 	async () => {
 		const admin = new RedisClient(RD as string);
 		const failures: string[] = [];
@@ -304,10 +296,10 @@ it.skipIf(!RD || !on("race"))(
 					const writer = await RedisSessionStorage.create({ client: writerClient, prefix });
 					const mover = await RedisSessionStorage.create({ client: moverClient, prefix });
 					const target = round % 3 === 0 ? P1 : P4;
-					const next = [ID_C, ID_D, ID_E][round % 3] as string;
+					const id = [ID_C, ID_D, ID_E][round % 3] as string;
 					const write = (async () => {
 						await Bun.sleep(Math.random() * 3);
-						await writer.writeText(P0, `${header(next)}${turn("w")}`);
+						await writer.writeText(P0, `${header(id)}${turn("rewritten")}`);
 						await writer.drain();
 					})().then(
 						() => "w-ok",
@@ -326,8 +318,8 @@ it.skipIf(!RD || !on("race"))(
 						: "";
 					const outcome = `${limitedUser ? `acl ${denied} ` : ""}${(await Promise.all([write, move])).join(" ")}`;
 					outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
-					// Then one more store moves whatever it finds, and every file stays reachable.
-					const missing = await unreachable(admin, prefix);
+					// Then one more store moves whatever it finds, and the index stays in step.
+					const missing = await outOfStep(admin, prefix);
 					if (missing.length > 0) failures.push(`round ${round} (${outcome}): ${missing.join("; ")}`);
 					const later = await RedisSessionStorage.create({ client: admin, prefix });
 					await later.load({ dirs: [DIR] });
@@ -335,7 +327,7 @@ it.skipIf(!RD || !on("race"))(
 						await later.rename(file, `${DIR}/z-${index}.jsonl`).catch(() => undefined);
 					}
 					await later.drain().catch(() => undefined);
-					const after = await unreachable(admin, prefix);
+					const after = await outOfStep(admin, prefix);
 					if (after.length > 0) failures.push(`round ${round} (${outcome}), then moves: ${after.join("; ")}`);
 				} finally {
 					writerClient.close();
@@ -782,7 +774,6 @@ const LOOKUP_STORES = [
 	{ name: "postgres with the C index", kind: "postgres" as const, url: PG, cIndex: true },
 	{ name: "postgres without the C index", kind: "postgres" as const, url: PG, cIndex: false },
 	{ name: "mysql", kind: "mysql" as const, url: MY },
-	{ name: "redis", kind: "redis" as const, url: RD },
 ];
 
 /** `storage`, recording the path of each read of a file's bytes. */
@@ -808,46 +799,11 @@ for (const store of LOOKUP_STORES) {
 			`LOOKUP ${store.name}, ${scope}: a file the id table names is opened by its header's id whatever its name, a stale row is passed over, and no file the table does not name is read outside the launch directory`,
 			async () => {
 				if (!agentDir) throw new Error("no agent directory");
-				let storage: SessionStorage;
-				let addRow: (file: string, id: string) => Promise<void>;
-				let dropRow: (file: string) => Promise<void>;
-				let dispose: () => Promise<void>;
-				if (store.kind === "redis") {
-					const client = new RedisClient(store.url as string);
-					const prefix = `rv4-lookup:${crypto.randomUUID()}:`;
-					await RedisSessionStorage.enablePathIndex({ client, prefix });
-					storage = await RedisSessionStorage.create({ client, prefix });
-					addRow = async (file, id) => {
-						await client.send("ZADD", [`${prefix}id:${id}`, "0", file]);
-						await client.send("ZADD", [`${prefix}id:`, "0", id]);
-					};
-					dropRow = async file => {
-						const held = await client.hget(`${prefix}ids`, file);
-						if (held) await client.send("ZREM", [`${prefix}id:${held}`, file]);
-						await client.send("HDEL", [`${prefix}ids`, file]);
-					};
-					dispose = async () => {
-						try {
-							await dropKeys(client, prefix);
-						} finally {
-							client.close();
-						}
-					};
-				} else {
-					const db = await openLeaseDb(store.kind, store.url as string);
-					await (await db.open({ claims: false })).drain();
-					if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
-					storage = await db.open({ claims: false });
-					// One row per path: a stale row replaces the file's own.
-					addRow = async (file, id) => {
-						await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
-						await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [file, id]);
-					};
-					dropRow = async file => {
-						await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
-					};
-					dispose = () => db[Symbol.asyncDispose]();
-				}
+				const db = await openLeaseDb(store.kind, store.url as string);
+				await (await db.open({ claims: false })).drain();
+				if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
+				const storage: SessionStorage = await db.open({ claims: false });
+				const dropRow = (file: string) => db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
 				try {
 					const cwd = agentDir.join("role");
 					fs.mkdirSync(cwd, { recursive: true });
@@ -874,7 +830,9 @@ for (const store of LOOKUP_STORES) {
 					await storage.drain();
 					await dropRow(f2);
 					await dropRow(f4);
-					await addRow(f3, X);
+					// One row per path: the stale row replaces the file's own.
+					await dropRow(f3);
+					await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [f3, X]);
 					const named = ((await storage.findPathsById?.(X)) ?? []).map(entry => entry.path).sort();
 					const reads: string[] = [];
 					const found = await resolveResumableSession(X, cwd, undefined, spying(storage, reads), {
@@ -922,7 +880,7 @@ for (const store of LOOKUP_STORES) {
 						unnamedOutside2: [],
 					});
 				} finally {
-					await dispose();
+					await db[Symbol.asyncDispose]();
 				}
 			},
 			120_000,
@@ -930,7 +888,7 @@ for (const store of LOOKUP_STORES) {
 	}
 }
 
-// ---- fuzz: storedSessionHeader, the Lua HEADER (fill, append, move) and JSON.parse, with byte order marks and depth ---
+// ---- fuzz: the id rows SQLite keeps and JSON.parse, with byte order marks and depth ---
 function random(seed: number): () => number {
 	let t = seed >>> 0;
 	return () => {
@@ -1119,114 +1077,6 @@ function fuzzBody(r: () => number, n: number): string {
 		]);
 	}
 	return `${slot}${line}${r() < 0.94 ? "\n" : ""}${r() < 0.5 ? turn("t") : ""}`;
-}
-
-for (const way of ["fill", "append", "move"] as const) {
-	it.skipIf(!RD || !on("fuzz"))(
-		`FUZZ redis ${way}: storedSessionId, the Lua HEADER and JSON.parse give each body the same row`,
-		async () => {
-			const r = random(way === "fill" ? 5 : way === "append" ? 9 : 13);
-			const bodies = [...edgeBodies(), ...Array.from({ length: FUZZ }, (_unused, n) => fuzzBody(r, n))];
-			const admin = new RedisClient(RD as string);
-			const prefix = `rv4-fuzz-${way}:${crypto.randomUUID()}:`;
-			const tally = {
-				bodies: bodies.length,
-				checked: 0,
-				withRow: 0,
-				tsVsRef: 0,
-				luaVsTs: 0,
-				skipped: 0,
-				bom: 0,
-				deep: 0,
-			};
-			const written = new Set<string>();
-			const examples: string[] = [];
-			const show = (body: string): string =>
-				JSON.stringify(body.length > 140 ? `${body.slice(0, 100)}…(${body.length})` : body);
-			const src = (index: number): string => `${DIR}/fz-${index}.jsonl`;
-			const dst = (index: number): string => `${DIR}/moved/fz-${index}.jsonl`;
-			try {
-				if (way === "fill") {
-					for (const [index, body] of bodies.entries()) {
-						await admin.set(`${prefix}file:${src(index)}`, body);
-						await admin.hset(`${prefix}meta`, src(index), "1796462400000");
-						written.add(src(index));
-					}
-					await RedisSessionStorage.enablePathIndex({ client: admin, prefix, scanCount: 200 });
-				} else {
-					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-					const s = await RedisSessionStorage.create({ client: admin, prefix });
-					for (const [index, body] of bodies.entries()) {
-						if (way === "move") {
-							await s.writeText(src(index), body);
-							await s.rename(src(index), dst(index));
-							written.add(dst(index));
-							continue;
-						}
-						// Cut inside the header line, so the second append completes it (the script's own reading).
-						const newline = body.indexOf("\n");
-						const headerEnd = newline < 0 ? body.length : newline;
-						let cut = Math.max(1, Math.floor(r() * (headerEnd + 1)));
-						if (/[\uDC00-\uDFFF]/.test(body[cut] ?? "")) cut--;
-						if (cut >= body.length || Buffer.byteLength(body.slice(0, cut)) > 64 * 1024) {
-							tally.skipped++;
-							continue;
-						}
-						await s.load({ paths: [src(index)] });
-						const w = s.openWriter(src(index));
-						await w.append(body.slice(0, cut));
-						await w.append(body.slice(cut));
-						await w.close();
-						written.add(src(index));
-					}
-					await s.drain();
-				}
-				const hash = (await admin.hgetall(`${prefix}ids`)) as Record<string, string>;
-				const present = new Set(
-					((await admin.send("KEYS", [`${prefix}file:*`])) as string[]).map(key =>
-						key.slice(`${prefix}file:`.length),
-					),
-				);
-				for (const [index, body] of bodies.entries()) {
-					const ts = storedSessionId(body);
-					const ref = reference(body);
-					if (ts !== undefined) tally.withRow++;
-					if (body.includes(BOM)) tally.bom++;
-					if (textDepth(body.split("\n")[0] ?? "") >= 999 || textDepth(body.split("\n")[1] ?? "") >= 999)
-						tally.deep++;
-					if (ts !== ref) {
-						tally.tsVsRef++;
-						if (examples.length < 15) examples.push(`ts=${ts} ref=${ref} ${show(body)}`);
-					}
-					const at = way === "move" ? dst(index) : src(index);
-					if (!written.has(at)) continue;
-					if (!present.has(at)) {
-						tally.luaVsTs++;
-						if (examples.length < 30) examples.push(`missing file key ${at}`);
-						continue;
-					}
-					tally.checked++;
-					const lua = hash[at];
-					if ((lua ?? undefined) !== ts) {
-						tally.luaVsTs++;
-						if (examples.length < 30) examples.push(`lua=${lua} ts=${ts} ${show(body)}`);
-					}
-				}
-			} finally {
-				try {
-					await dropKeys(admin, prefix);
-				} finally {
-					admin.close();
-				}
-			}
-			expect(tally.checked).toBe(written.size);
-			expect(tally.checked).toBeGreaterThan(0);
-			expect(tally.withRow).toBeGreaterThan(0);
-			expect({ tsVsRef: tally.tsVsRef, luaVsTs: tally.luaVsTs }).toEqual({ tsVsRef: 0, luaVsTs: 0 });
-			expect(examples).toEqual([]);
-		},
-		900_000,
-	);
 }
 
 it.skipIf(!on("fuzz"))(

@@ -6,7 +6,6 @@ export function createSessionDefaults() {
 	return {
 		setActiveToolsByName: async (_toolNames: string[]) => {},
 		getMountedToolCommandNames: () => [],
-		discoverStartupSkillPaths: async () => {},
 		waitForIdle: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,

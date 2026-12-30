@@ -1,24 +1,19 @@
 import { expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import { storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 const url = process.env.OMP_TEST_REDIS_URL;
-const ids = [
-	"01a1f800-1111-7000-8000-0000000000a1",
-	"02b2e900-2222-7000-8000-0000000000b2",
-	"03c3f000-3333-7000-8000-0000000000c3",
-];
+/** Three session bodies, each of another length, so a size row names the bytes it was written for. */
+const bodies = ["a", "b", "c"].map((id, n) => `${JSON.stringify({ type: "session", id, note: "x".repeat(n) })}\n`);
 const paths = [
 	"/sessions/project/current.jsonl",
 	"/sessions/other/current.jsonl",
 	"/sessions/project/current/Sub.jsonl",
 ];
-const header = (id: string) => JSON.stringify({ type: "session", id }) + "\n";
 it.skipIf(!url)(
-	"repeated refused writes, moves and deletes never lose a surviving header's candidate",
+	"repeated refused writes, moves and deletes keep the path set and the size hash equal to the stored files",
 	async () => {
 		const admin = new RedisClient(url!);
-		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
+		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del"];
 		const failures: unknown[] = [];
 		let steps = 0;
 		let refusals = 0;
@@ -34,8 +29,8 @@ it.skipIf(!url)(
 					const user = `rv4_${crypto.randomUUID().replaceAll("-", "")}`;
 					const secret = crypto.randomUUID();
 					const seed = await RedisSessionStorage.create({ client: admin, prefix });
-					await seed.writeText(paths[0], header(ids[0]));
-					await seed.writeText(paths[1], header(ids[1]));
+					await seed.writeText(paths[0], bodies[0]);
+					await seed.writeText(paths[1], bodies[1]);
 					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					await admin.send("ACL", ["SETUSER", user, "on", ">" + secret, "~*", "+@all", "-" + deny1]);
 					const limitedUrl = new URL(url!);
@@ -51,7 +46,7 @@ it.skipIf(!url)(
 							await store.refresh();
 							const path = paths[rand(paths.length)],
 								dst = paths[rand(paths.length)],
-								body = header(ids[rand(ids.length)]);
+								body = bodies[rand(bodies.length)];
 							const op = rand(7);
 							try {
 								if (op === 0) await store.writeText(path, body);
@@ -73,15 +68,14 @@ it.skipIf(!url)(
 							}
 							await store.drain().catch(() => {});
 							steps++;
-							for (const key of (await admin.send("KEYS", [prefix + "file:*"])) as string[]) {
-								const file = key.slice((prefix + "file:").length);
-								const id = storedSessionId((await admin.get(key)) ?? "");
-								if (!id) continue;
-								const whole = (await unrestricted.findPathsById(id))?.map(r => r.path) ?? [];
-								const part = (await unrestricted.findPathsByIdPrefix(id.slice(0, 8)))?.map(r => r.path) ?? [];
-								if (!whole.includes(file) || !part.includes(file))
-									failures.push({ deny1, deny2, n, op, file, id, whole, part });
+							const stored: Record<string, string> = {};
+							for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
+								stored[key.slice(`${prefix}file:`.length)] = String(await admin.strlen(key));
 							}
+							const indexed = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
+							const sizes = { ...(await admin.hgetall(`${prefix}sizes`)) };
+							if (!Bun.deepEquals(sizes, stored) || !Bun.deepEquals(indexed, Object.keys(stored).sort()))
+								failures.push({ deny1, deny2, n, op, stored, indexed, sizes });
 						}
 					} finally {
 						client.close();

@@ -70,6 +70,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { settingsStoreMask } from "../secrets/session-store-mask";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -418,6 +419,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
+			// Built here from the main-side settings: a mask is compiled regexes and never crosses threads.
+			storeMask: () => settingsStoreMask(this.settings, this.#state.cwd),
 		};
 	}
 

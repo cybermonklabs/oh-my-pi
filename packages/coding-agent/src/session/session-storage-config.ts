@@ -27,11 +27,7 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import {
-	FileSessionStorage,
-	type SessionStorage,
-	setDefaultSessionStorage,
-} from "./session-storage";
+import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
 import { SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 
@@ -98,9 +94,7 @@ export async function resolveSessionStorage({
 	if (kind === "file") return new FileSessionStorage();
 	if (kind !== "sql") {
 		const source = envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING;
-		throw new SessionStorageConfigError(
-			`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`,
-		);
+		throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
 	}
 
 	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
@@ -230,6 +224,10 @@ export const COLLAB_REPLICA_DISK_ONLY_REASON =
 /** Why `gc.autoCompress` refuses under `session.storage: sql`: it compresses session files on disk. */
 export const GC_AUTO_COMPRESS_DISK_ONLY_REASON =
 	"compression rewrites session files on disk in place, and this store keeps sessions as database rows";
+
+/** Why the `archive` prelude's activity and transcript views refuse under `session.storage: sql`. */
+export const ARCHIVE_ACTIVITY_DISK_ONLY_REASON =
+	"its scanner reads session files on disk, and this store keeps sessions as database rows";
 
 /**
  * Why the usage statistics features (`omp stats`, `/stats`, `/trace`, the

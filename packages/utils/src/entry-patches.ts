@@ -24,6 +24,7 @@ export interface EntryFieldsPatch {
 
 export interface MessageFieldsPatch {
 	readonly retryRecovery?: object;
+	readonly errorMessage?: string;
 	readonly continued?: true;
 	readonly contextSnapshot?: object;
 	readonly elidedOutputTokens?: number;
@@ -113,6 +114,7 @@ function isMessageFields(value: unknown): value is MessageFieldsPatch {
 	return (
 		isRecord(value) &&
 		(value.retryRecovery === undefined || isRecord(value.retryRecovery)) &&
+		(value.errorMessage === undefined || typeof value.errorMessage === "string") &&
 		(value.continued === undefined || value.continued === true) &&
 		(value.contextSnapshot === undefined || isRecord(value.contextSnapshot)) &&
 		isCount(value.elidedOutputTokens) &&
@@ -197,6 +199,7 @@ export function entryAcceptsPatch(entry: object, patch: EntryPatch): boolean {
 	const role = entry.message.role;
 	const assistantFields =
 		message.retryRecovery !== undefined ||
+		message.errorMessage !== undefined ||
 		message.continued !== undefined ||
 		message.contextSnapshot !== undefined ||
 		message.elidedOutputTokens !== undefined;
@@ -255,6 +258,10 @@ function writeFields<E extends object>(
 	if (message.role === "assistant") {
 		if (patched.retryRecovery !== undefined && take("message.retryRecovery")) {
 			message.retryRecovery = ownCopy(message, "retryRecovery", patched.retryRecovery);
+			claimed = true;
+		}
+		if (patched.errorMessage !== undefined && take("message.errorMessage")) {
+			message.errorMessage = patched.errorMessage;
 			claimed = true;
 		}
 		if (patched.continued !== undefined && take("message.continued")) {

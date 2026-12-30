@@ -23,6 +23,7 @@ import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types"
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { isUsageWindowBoundary } from "./session-usage";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -97,16 +98,6 @@ function correctedPromptTokens(assistant: AssistantMessage): number {
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
 }
 
-function isUsageWindowBoundary(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" ||
-		entry.type === "custom_message" ||
-		entry.type === "branch_summary" ||
-		entry.type === "compaction" ||
-		entry.type === "reset_boundary"
-	);
-}
-
 /** Model calls belonging to the same active transcript window as `agent.state.messages`. */
 function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
 	const latestCompaction = getLatestCompactionEntry(branch);
@@ -122,7 +113,8 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage:
 	if (resetIndex > compactionIndex) {
 		startIndex = resetIndex + 1;
 	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
+		// From the end: a compaction keeps the entries just before it.
+		const firstKeptIndex = branch.findLastIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
 		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
 		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
 	}
@@ -130,6 +122,42 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage:
 		const entry = branch[index];
 		if (entry.type === "model_usage") visit(entry.usage);
 	}
+}
+
+/** The usages {@link forEachActiveModelUsage} visits on one branch view, as far as it was read. */
+interface ActiveUsageScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	readonly usages: Usage[];
+}
+
+const activeUsageScans = new WeakMap<readonly SessionEntry[], ActiveUsageScan>();
+
+/**
+ * The usages {@link forEachActiveModelUsage} visits on `session`'s branch, in its order. Every turn asks, so a later
+ * call reads only the entries added since, and those of the new window once a compaction or a `/clear` moved it.
+ */
+export function activeModelUsages(session: Pick<SessionManager, "getBranchView" | "editRevision">): readonly Usage[] {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = activeUsageScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, usages: [] };
+		activeUsageScans.set(branch, scan);
+	}
+	const { usages } = scan;
+	for (; scan.scanned < branch.length; scan.scanned++) {
+		const entry = branch[scan.scanned]!;
+		if (entry.type === "model_usage") usages.push(entry.usage);
+		else if (entry.type === "compaction" || entry.type === "reset_boundary") {
+			usages.length = 0;
+			forEachActiveModelUsage(branch, usage => usages.push(usage));
+			scan.scanned = branch.length;
+			break;
+		}
+	}
+	return usages;
 }
 
 /** Computes session totals and tracks the in-flight context estimate. */
@@ -225,7 +253,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of activeModelUsages(this.#host.sessionManager)) addUsage(usage);
 		return tokens;
 	}
 
@@ -298,7 +326,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of activeModelUsages(this.#host.sessionManager)) addUsage(usage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),

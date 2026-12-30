@@ -100,6 +100,7 @@ import {
 	createAgentSession,
 	discoverAuthStorage,
 } from "../sdk";
+import { type SessionStoreMask, settingsStoreMask } from "../secrets/session-store-mask";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -117,10 +118,11 @@ import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
+import { maskStoredData } from "../session/session-entry-mask";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
-import type { SessionStorage } from "../session/session-storage";
+import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -3667,6 +3669,12 @@ interface FinalizeRunArgs {
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
+	/**
+	 * Settings whose `secrets.maskSessionStore` masks the `<id>.md` and `<id>.json` written here: the parent's on
+	 * the first run, the live session's overlay of them on a later turn. Both name the parent's cwd, whose project
+	 * secrets the mask holds.
+	 */
+	storeMaskSettings: Settings;
 }
 
 /**
@@ -3750,12 +3758,17 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
 	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		const candidatePath = path.join(args.artifactsDir, `${id}.md`);
+		// `agent://<id>` serves these files: they hold markers, the returned result keeps the values. A
+		// mask that cannot be built fails this write, and so the sidecar's, and nothing else.
+		let mask: SessionStoreMask | null = null;
 		try {
-			await writeArtifact(candidatePath, rawOutput);
+			mask = settingsStoreMask(args.storeMaskSettings, args.storeMaskSettings.getCwd());
+			const storedOutput = mask?.maskText(rawOutput) ?? rawOutput;
+			await writeArtifact(candidatePath, storedOutput);
 			outputPath = candidatePath;
 			outputMeta = {
-				lineCount: rawOutput.split("\n").length,
-				charCount: rawOutput.length,
+				lineCount: storedOutput.split("\n").length,
+				charCount: storedOutput.length,
 			};
 		} catch (error) {
 			logger.warn("Failed to persist subagent output artifact", {
@@ -3768,7 +3781,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		const sidecarPath = path.join(args.artifactsDir, `${id}.json`);
 		if (outputPath && structured && Object.hasOwn(structured, "data")) {
 			try {
-				const serialized = JSON.stringify(structured.data, null, 2);
+				const serialized = JSON.stringify(maskStoredData(structured.data, mask), null, 2);
 				// `structured.data === undefined` (an own "data" key holding
 				// `undefined`) makes JSON.stringify return `undefined` too —
 				// neither a write nor a removal, which would leave a stale
@@ -4488,6 +4501,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					signal: jobCancel.signal,
 					sessionFile,
 					startTime: turnStartTime,
+					storeMaskSettings: session.settings,
 				});
 				lifecycle.markSettled();
 			} catch (caught) {
@@ -5010,6 +5024,7 @@ async function driveFollowUpTurn(
 			publishMessageResult: true,
 			sessionFile,
 			startTime,
+			storeMaskSettings: session.settings,
 		});
 		lifecycle.markSettled();
 		return result;
@@ -5630,7 +5645,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let subtaskSessionFile: string | undefined;
 	const driver = { publishing: true };
 	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
+		// A store that keeps keys as given holds the child in its parent's tree only under the parent's own spelling.
+		subtaskSessionFile = artifactKey(
+			options.sessionStorage ?? defaultSessionStorage(),
+			options.artifactsDir,
+			`${id}.jsonl`,
+		);
 	}
 
 	const settings = options.settings ?? Settings.isolated();
@@ -6800,6 +6820,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			detached: options.detached,
 			sessionFile: subtaskSessionFile,
 			startTime,
+			storeMaskSettings: settings,
 		});
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.

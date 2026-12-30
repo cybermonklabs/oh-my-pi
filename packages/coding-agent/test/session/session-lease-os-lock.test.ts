@@ -1,7 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	SessionLockError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
@@ -340,4 +344,59 @@ describe("session lock on the operating system", () => {
 			}
 		},
 	);
+
+	it("refuses a new session whose lock cannot be taken, so two starts under one id write no two journals", () => {
+		using tempDir = TempDir.createSync("omp-lease-unavailable-");
+		// A directory others can enter holds no trusted lock.
+		const shared = tempDir.join("owners");
+		fs.mkdirSync(shared);
+		fs.chmodSync(shared, 0o755);
+		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		try {
+			const id = uniqueId("unavailable");
+			const claim = { draftCwd: tempDir.path(), draftDirectories: [], writer: true };
+			const storage = new FileSessionStorage();
+			expect(() => storage.claimSession(id, tempDir.join("new.jsonl"), claim)).toThrow("is not a private directory");
+			// The journal on the disk tells a second start of a stored session what it holds.
+			const stored = tempDir.join("stored.jsonl");
+			fs.writeFileSync(stored, `${JSON.stringify({ type: "session", version: 3, id, timestamp: "", cwd: "/" })}\n`);
+			const release = storage.claimSession(id, stored, claim);
+			expect(release).toBeFunction();
+			release?.();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("keeps another process's append out of a rewrite between its look at the size and its rename", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const file = tempDir.join("journal.jsonl");
+		fs.writeFileSync(file, "stored\n");
+		const script = tempDir.join("append.ts");
+		fs.writeFileSync(
+			script,
+			`import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
+try {
+	const writer = new FileSessionStorage().openWriter(process.argv[2], { managed: true });
+	writer.appendSync("from another process\\n");
+	await writer.close();
+	console.log("appended");
+} catch (error) {
+	console.log(error.name);
+}`,
+		);
+		const append = () =>
+			Bun.spawnSync([process.execPath, script, file], { env: process.env }).stdout.toString().trim();
+		const storage = new FileSessionStorage();
+		const rename = storage.renameSync.bind(storage);
+		const during: string[] = [];
+		storage.renameSync = (from, to) => {
+			during.push(append());
+			rename(from, to);
+		};
+		await storage.writeTextAtomic(file, "rewritten\n", { expectedSize: 7 });
+		expect(during).toEqual([SessionLockError.name]);
+		expect(append()).toBe("appended");
+		expect(fs.readFileSync(file, "utf8")).toBe("rewritten\nfrom another process\n");
+	}, 60_000);
 });

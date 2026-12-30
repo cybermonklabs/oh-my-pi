@@ -1,11 +1,9 @@
 /**
  * `omp --resume` opens the session before it loads the SDK, and so before the session maintenance module that reads
- * a compaction's archive views. The views key on an entry index every session manager must have from its creation:
- * the session manager's own module registers it.
+ * a compaction's archive views: what that module needs of a session, a session opened without it must have.
  */
 import { afterEach, expect, it } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sessionEntryIndexKinds } from "@oh-my-pi/pi-coding-agent/session/session-entry-indexes";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type * as HarnessModule from "../helpers/t-agent-session-7";
 
@@ -30,7 +28,6 @@ it("reads an archive's text view on a session opened before the session maintena
 			},
 		},
 	});
-	expect(sessionEntryIndexKinds().map(kind => kind.id)).toContain("core.compaction-changes");
 
 	// The harness imports the agent session, and with it the session maintenance module: only once the session is open.
 	harness = await import("../helpers/t-agent-session-7");

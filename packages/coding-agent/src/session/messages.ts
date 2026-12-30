@@ -91,6 +91,7 @@ import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
+import { isColdMessage } from "./cold-message";
 
 export {
 	type BranchSummaryMessage,
@@ -862,7 +863,7 @@ export function wrapSteeringForModel(messages: AgentMessage[]): AgentMessage[] {
 		let wrappedMessage = steeringWrapperCache.get(message);
 		if (wrappedMessage === undefined) {
 			wrappedMessage = wrapSteeringUserMessage(message);
-			steeringWrapperCache.set(message, wrappedMessage);
+			if (!isColdMessage(message)) steeringWrapperCache.set(message, wrappedMessage);
 		}
 		if (wrappedMessage === message) continue;
 		if (wrappedMessages === undefined) {
@@ -1666,7 +1667,7 @@ function convertOneCached(
 		copyPerCallContextMessage(message, m);
 		copySideRequestStart(message, m);
 	}
-	convertCache.set(m, { interruptedNext, projection: key, fragment });
+	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
 }
 

@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { modelPresetsState } from "../../config/model-presets";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -67,18 +67,20 @@ import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import { type RestoredQueuedMessage, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
-	findMostRecentNonEmptySession,
-	findRecentSessionContinuation,
+	findMostRecentSessionWithContinuation,
 	resolveResumeTarget,
+	type SessionContinuation,
 } from "../../session/session-listing";
-import { probeSessionLeases } from "../../session/session-storage";
+import { SessionExclusiveStopError } from "../../session/session-manager";
+import { defaultSessionStorage, probeSessionLeases } from "../../session/session-storage";
+import { assertSessionsOnDisk, NO_SESSION_LEASE_REASON } from "../../session/session-storage-config";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -272,10 +274,17 @@ type RpcOutput = (
 		| object,
 ) => void;
 
+/** A stored session that `switch_session` or `open_session` opens. */
+export interface RpcStoredSession {
+	sessionPath: string;
+	/** Open it in the present directory although it was recorded in another ({@link storedSession}). */
+	keepCwd?: boolean;
+}
+
 /** A session-changing command, with `switch_session` resolved to the file it opens. */
 export type RpcSessionChangeCommand =
 	| Extract<RpcCommand, { type: "new_session" } | { type: "branch" } | { type: "fork" }>
-	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
+	| (Extract<RpcCommand, { type: "switch_session" }> & RpcStoredSession);
 
 export type RpcQueueModeCommand = Extract<
 	RpcCommand,
@@ -999,7 +1008,7 @@ export async function handleRpcSessionChange(
 		}
 
 		case "switch_session": {
-			const options = requestedModel ? { model: requestedModel } : undefined;
+			const options = { model: requestedModel, keepCwd: command.keepCwd };
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "switch_session", data: { cancelled } };
@@ -1034,7 +1043,7 @@ export type RpcOpenSessionSession = Pick<
 /** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
 export interface RpcOpenSessionTarget {
 	/** The saved session to continue; `null` starts `fresh`. */
-	resume: string | null;
+	resume: RpcStoredSession | null;
 	/** The active session already is the one to continue or start: opening changes nothing. */
 	alreadyOpen: boolean;
 	/** The fresh session to start when `resume` is null. */
@@ -1047,7 +1056,7 @@ export interface RpcOpenSessionTarget {
  * - `sessionDir` alone: the newest non-empty session there, or a fresh one there — the runtime equivalent of
  *   `--session-dir <dir> --continue`, so a host can bind a pre-spawned process to a conversation it keys by
  *   directory. Like `--continue`, it opens the copy the conversation went on in when that session moved off its
- *   file (see {@link findRecentSessionContinuation}).
+ *   file (see {@link findMostRecentSessionWithContinuation}).
  * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
  *   or a fresh session under that id, in `sessionDir` when given — so a host can key conversations by its own ids.
  *
@@ -1068,17 +1077,17 @@ export async function findRpcOpenSessionTarget(
 	const current = path.resolve(session.sessionFile);
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
-		const recent = await findMostRecentNonEmptySession(dir);
-		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+		const recent = await findMostRecentSessionWithContinuation(dir);
+		const resume = recent ? storedSession(session.sessionManager, recent.path, recent.continuation) : null;
 		const alreadyOpen = resume
-			? current === path.resolve(resume)
+			? current === path.resolve(resume.sessionPath)
 			: path.dirname(current) === dir && session.messages.length === 0;
 		return { resume, alreadyOpen, fresh: { sessionDir: dir } };
 	}
 	assertSessionIdFormat(sessionId);
 	const manager = session.sessionManager;
 	const resume = (await findSessionFileById(manager, sessionId, dir)) ?? null;
-	if (resume) return { resume, alreadyOpen: current === path.resolve(resume) };
+	if (resume) return { resume, alreadyOpen: current === path.resolve(resume.sessionPath) };
 	// A session started under this id has no file to find until its first write.
 	if (manager.getSessionId() === sessionId) return { resume: null, alreadyOpen: true };
 	await manager.assertSessionIdAvailable(sessionId, dir);
@@ -1103,7 +1112,7 @@ export async function openRpcSession(
 	let cancelled = false;
 	if (!alreadyOpen) {
 		cancelled = resume
-			? !(await session.switchSession(resume, model ? { model } : undefined))
+			? !(await session.switchSession(resume.sessionPath, { model, keepCwd: resume.keepCwd }))
 			: !(await session.newSession(target.fresh));
 		if (!cancelled) subagentRegistry?.clear();
 	}
@@ -1141,14 +1150,14 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
  * its conversation went on in.
  * @throws Error unless exactly one of `sessionPath` and `sessionId` is given, or when no session matches `sessionId`.
  */
-async function resolveRpcSessionPath(
+export async function findRpcSwitchTarget(
 	sessionManager: RpcSessionLookup,
 	command: { sessionPath?: string; sessionId?: string },
-): Promise<string> {
+): Promise<RpcStoredSession> {
 	const { sessionPath, sessionId } = command;
 	if (sessionPath !== undefined) {
 		if (sessionId !== undefined) throw new Error("Give sessionPath or sessionId, not both");
-		return sessionPath;
+		return { sessionPath, keepCwd: false };
 	}
 	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
 	const found = await findSessionFileById(sessionManager, sessionId);
@@ -1157,21 +1166,38 @@ async function resolveRpcSessionPath(
 }
 
 /**
- * The file of the session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
+ * The stored session at `file`, or the copy its conversation went on in. RPC mode refuses a session recorded in
+ * another directory than the present one. Not so a newer copy that replaced one recorded here
+ * (`continuation.insteadOf`): it opens in the present directory, as the replaced copy would have.
+ */
+function storedSession(
+	sessionManager: RpcSessionLookup,
+	file: string,
+	continuation: SessionContinuation | undefined,
+): RpcStoredSession {
+	const replaced = continuation?.insteadOf;
+	return {
+		sessionPath: continuation?.session.path ?? file,
+		keepCwd: replaced && (!replaced.cwd || path.resolve(replaced.cwd) === path.resolve(sessionManager.getCwd())),
+	};
+}
+
+/**
+ * The session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
  * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's.
  */
 async function findSessionFileById(
 	sessionManager: RpcSessionLookup,
 	sessionId: string,
 	sessionDir?: string,
-): Promise<string | undefined> {
+): Promise<RpcStoredSession | undefined> {
 	const target = await resolveResumeTarget(
 		sessionId,
 		sessionManager.getCwd(),
 		sessionDir ?? (sessionManager.getSessionDir() || undefined),
 		{ allowGlobalFallback: sessionDir === undefined },
 	);
-	return target?.session.path;
+	return target && storedSession(sessionManager, target.session.path, target.continuation);
 }
 
 /** The optional `provider`/`modelId` pair of `open_session` or `switch_session`, validated like `set_model`. */
@@ -1729,11 +1755,19 @@ export function registerRpcPersistenceSurface(
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
-	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(notice => {
-		const message = formatPersistenceNotice(notice);
-		output({ type: "notice", level: "warning", message, source: "session-persistence" });
-		process.stderr.write(`${message}\n`);
-	});
+	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(
+		notice => {
+			const message = formatPersistenceNotice(notice);
+			output({
+				type: "notice",
+				level: "warning",
+				message,
+				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+			});
+			process.stderr.write(`${message}\n`);
+		},
+		{ includeArchive: true },
+	);
 	return () => {
 		unsubscribeFailures();
 		unsubscribeNotices();
@@ -1791,7 +1825,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void session
 			.dispose()
 			.finally(() => disposeLocalMcpHost())
-			.finally(() => process.exit(1));
+			// Stdout failed: its cleanup releases any claim left in the store without waiting for output to drain.
+			.finally(() => postmortem.exitAfterCleanup(1, { drainStdout: false }));
 	});
 	outputWriter.write(
 		frameEncoder.encodeFrames({
@@ -1939,6 +1974,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
+
+	// A signal (SIGINT, SIGTERM, SIGHUP) ends the process through postmortem, which runs this before it exits:
+	// dispose the session as the stdin-EOF path, print mode and interactive mode do, so `session_shutdown` runs and
+	// the session manager closes, which releases a SQL store's lease after its last publish. Registered before this
+	// mode emits `session_start`, so a signal there disposes the session too. Earlier in startup, while extensions
+	// load, the store that holds the lease gives it back itself (postmortem's `afterOthers`).
+	postmortem.register("rpc-mode-session", async reason => {
+		subagentRegistry?.dispose();
+		loopController.dispose();
+		sessionDictationBridge.dispose();
+		await liveBridge.stop().catch(() => undefined);
+		await btw.close().catch(() => undefined);
+		await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+	});
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -2267,7 +2316,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * at dispose makes `dispose()` reject, and the `notice` frame it emits is
 	 * queued on the asynchronous `outputWriter`: drain that writer before exiting
 	 * or the client never learns the failure (review 3983906393). The durability
-	 * loss is mirrored on stderr and the exit code is nonzero. A dispose
+	 * loss is mirrored on stderr and the exit code is nonzero. An
+	 * `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved ends the same
+	 * way, exit 1, its own stop line on stderr naming the reason. A dispose
 	 * rejection with no latched store failure still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
@@ -2287,22 +2338,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// process.exit() cannot await the host's registered exit callback.
 			await disposeLocalMcpHost();
 		} catch (error) {
-			if (!persistenceFailure || error !== persistenceFailure) throw error;
+			if (error instanceof SessionExclusiveStopError) {
+				await disposeLocalMcpHost();
+				await outputWriter.close();
+				return postmortem.exitAfterCleanup(1);
+			}
+			// The latch holds the latest failure, which may not be the one the observer first heard.
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
 			try {
-				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
+				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(latched.message));
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}
-			process.exit(1);
+			return postmortem.exitAfterCleanup(1);
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
 		await outputWriter.close();
-		process.exit(0);
+		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's).
+		return postmortem.exitAfterCleanup(0);
 	};
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
@@ -2688,7 +2747,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
 				const change: RpcSessionChangeCommand =
 					command.type === "switch_session"
-						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						? { ...command, ...(await findRpcSwitchTarget(session.sessionManager, command)) }
 						: command;
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
@@ -3080,7 +3139,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return error(id, "get_subagent_messages", "fromByte must be a finite number");
 					}
 					const sessionFile = subagentRegistry.resolveSessionFile(command);
-					const transcript = await readRpcSubagentTranscript(sessionFile, command.fromByte);
+					const transcript = await readRpcSubagentTranscript(
+						sessionFile,
+						command.fromByte,
+						// An unsaved session's store holds no transcript: its subagents write to the default one.
+						session.sessionFile ? session.sessionManager.getStorage() : undefined,
+					);
 					return success(id, "get_subagent_messages", transcript);
 				} catch (err) {
 					return error(id, "get_subagent_messages", err instanceof Error ? err.message : String(err));
@@ -3289,6 +3353,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Array.isArray(sessionIds) || !sessionIds.every(sessionId => typeof sessionId === "string")) {
 					return error(id, "get_session_lease", "sessionIds must be an array of strings");
 				}
+				assertSessionsOnDisk(defaultSessionStorage(), "get_session_lease", NO_SESSION_LEASE_REASON);
 				return success(id, "get_session_lease", probeSessionLeases(sessionIds));
 			}
 

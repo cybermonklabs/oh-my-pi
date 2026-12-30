@@ -2,16 +2,23 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
+import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
+import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { sessionIdFromContent } from "../session/session-header-id";
 import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
-	customSessionStorage,
+	artifactsTreeScope,
+	artifactsTreeStems,
 	childKeyName,
+	customSessionStorage,
+	retryRacedRead,
+	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -169,6 +176,7 @@ interface AssistantMetrics {
 	cost: number;
 	contextTokens?: number;
 	resolvedModel?: string;
+	stopReason: unknown;
 	/**
 	 * True when this turn produced output, making its model the run's. Uses the
 	 * same predicate as the live session, so replaying a transcript reaches the
@@ -180,20 +188,29 @@ interface AssistantMetrics {
 function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
 	const usage = recordOf(message.usage) ?? {};
 	const cost = recordOf(usage.cost);
-	const content = Array.isArray(message.content) ? message.content : [];
 	const provider = typeof message.provider === "string" ? message.provider : undefined;
 	const model = typeof message.model === "string" ? message.model : undefined;
-	return {
+	const metrics: AssistantMetrics = {
 		tokens: usageTokens(usage),
-		tools: content.filter(part => recordOf(part)?.type === "toolCall").length,
+		tools: 0,
 		cost: finiteNumber(cost?.total),
 		contextTokens: usageContextTokens(usage) || undefined,
 		resolvedModel: provider && model ? `${provider}/${model}` : undefined,
-		served: assistantTurnProducedOutput({
-			stopReason: message.stopReason,
-			content,
-		} as Pick<AssistantMessage, "stopReason" | "content">),
+		stopReason: message.stopReason,
+		served: false,
 	};
+	setAssistantContent(metrics, message.content);
+	return metrics;
+}
+
+/** Recount a turn from its original content or a record's replacement content. */
+function setAssistantContent(metrics: AssistantMetrics, content: unknown): void {
+	const blocks = Array.isArray(content) ? content : [];
+	metrics.tools = blocks.filter(part => recordOf(part)?.type === "toolCall").length;
+	metrics.served = assistantTurnProducedOutput({
+		stopReason: metrics.stopReason,
+		content: blocks,
+	} as Pick<AssistantMessage, "stopReason" | "content">);
 }
 
 /**
@@ -204,9 +221,11 @@ function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
  * readdir can vanish before its metadata is read). So a coded non-ENOENT
  * error means the read itself failed and must propagate — dropping the
  * roster latch so the next call retries — instead of masquerading as an
- * incomplete transcript.
+ * incomplete transcript. So does a stored transcript that another process
+ * rewrote between two chunks of the read: what was read mixes two bodies.
  */
 function isFilesystemError(error: unknown): boolean {
+	if (error instanceof SessionReadConflictError) return true;
 	const code = (error as NodeJS.ErrnoException | null)?.code;
 	return typeof code === "string" && code !== "ENOENT";
 }
@@ -219,12 +238,15 @@ async function readPersistedAgentHistory(
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
+	const contentBeforeTurn = new Map<string, EntryPatchContent>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
+	/** The calls counted so far: a copy (`SessionManager.appendEntryCopies`) counts once with its original. */
+	const usageOrigins = new Set<string>();
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
 		await visitPersistedRecords(
@@ -249,7 +271,10 @@ async function readPersistedAgentHistory(
 				}
 				const parsedTimestamp = timestampOf(record.timestamp);
 				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+				const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
 				if (record.type === "model_usage") {
+					if (usageOrigins.has(usageOrigin)) return;
+					usageOrigins.add(usageOrigin);
 					const usage = recordOf(record.usage);
 					const cost = recordOf(usage?.cost);
 					directCost += finiteNumber(cost?.total);
@@ -264,11 +289,28 @@ async function readPersistedAgentHistory(
 					});
 					return;
 				}
+				if (isEntryPatchRecord(record)) {
+					for (const patch of entryPatchesOf(record) ?? []) {
+						const content = assistantTurnContent(patch);
+						if (content === undefined) continue;
+						const assistant = assistantById.get(patch.entryId);
+						if (assistant) setAssistantContent(assistant, content);
+						else if (!parents.has(patch.entryId)) contentBeforeTurn.set(patch.entryId, content);
+					}
+					return;
+				}
 				if (record.type !== "message") return;
 				const message = recordOf(record.message);
 				if (message?.role === "assistant") {
 					const assistant = assistantMetrics(message);
+					const patched = contentBeforeTurn.get(id);
+					if (patched !== undefined) {
+						contentBeforeTurn.delete(id);
+						setAssistantContent(assistant, patched);
+					}
 					assistantById.set(id, assistant);
+					if (usageOrigins.has(usageOrigin)) return;
+					usageOrigins.add(usageOrigin);
 					directCost += assistant.cost;
 					addCallAiu(directAiu, callAiu(message));
 				}
@@ -699,12 +741,25 @@ export async function scanPersistedSubagents(
 	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
 	const vibeOwned = () =>
-		(vibeOwnedIds ??= storage
-			? readStoredVibeChildIds(sessionFile, shouldContinue, storage)
-			: readPersistedVibeChildIds(sessionFile, shouldContinue));
+		(vibeOwnedIds ??= options.vibeChildIds
+			? Promise.resolve(options.vibeChildIds())
+			: storage
+				? retryRacedRead(() => readStoredVibeChildIds(sessionFile, shouldContinue, storage))
+				: readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
+	// A fork, or a session that moved to a sibling file, copies its children here in the background: a part of them
+	// listed now would settle as the whole roster.
+	if (!(await awaitSessionArtifactsCopied(sessionFile, shouldContinue))) return;
+	// A key-indexed store lists only the keys it has read, and an earlier process may have written this tree, under any
+	// of the spellings `artifactsTreeStems` gives. A store may have `load` and no `refresh`.
+	if (storage) {
+		const scope = artifactsTreeScope(...artifactsTreeStems(root));
+		await storage.refresh?.({ ...scope, paths: [sessionFile] });
+		await storage.load?.(scope);
+	}
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
-	let rootSessionId: Promise<string | undefined> | undefined;
+	let rootSessionId: Promise<string | undefined> | undefined =
+		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
 	const readRootSessionId = () => (rootSessionId ??= readPersistedHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
@@ -732,9 +787,15 @@ export async function scanPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile || agentTranscriptStorage(ref) !== storage) continue;
 			const stamp = await transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			const history = await retryRacedRead(() =>
+				readPersistedAgentHistory(transcript, shouldContinue, storage),
+			).catch(error => {
+				// Another process keeps rewriting it: unstamped, it is read again by the next scan, and the rest hydrate.
+				if (error instanceof SessionReadConflictError) return undefined;
+				throw error;
+			});
 			if (!shouldContinue()) return;
-			if (registry.get(transcript.id) !== ref) continue;
+			if (!history || registry.get(transcript.id) !== ref) continue;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
 			}
@@ -801,7 +862,7 @@ async function registerPersistedSubagentsFromDir(
 			if (existing && existing.kind !== "advisor") continue;
 			if (!existing || existing.sessionFile !== sessionFile || agentTranscriptStorage(existing) !== storage) {
 				const [metadata, rootId] = await Promise.all([
-					readPersistedAgentMetadata(sessionFile, [], storage),
+					retryRacedRead(() => readPersistedAgentMetadata(sessionFile, [], storage)),
 					rootSessionId(),
 				]);
 				if (!shouldContinue()) return;
@@ -904,10 +965,12 @@ async function registerPersistedSubagentsFromDir(
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(
-					sessionFile,
-					storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
-					storage,
+				retryRacedRead(() =>
+					readPersistedAgentMetadata(
+						sessionFile,
+						storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
+						storage,
+					),
 				),
 				rootSessionId(),
 			]);

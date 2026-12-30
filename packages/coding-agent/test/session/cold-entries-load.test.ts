@@ -1,12 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import {
-	AppendOnlySystemPrompt,
-	SYSTEM_PROMPT_CUSTOM_TYPE,
-} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
-import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import * as coldEntryPolicy from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -232,65 +226,4 @@ it("retries a streamed prefix cut short by ENOENT instead of adopting it as the 
 	} finally {
 		await manager.close();
 	}
-});
-
-function bundledModel(provider: "anthropic", id: string): Model {
-	const model = getBundledModel(provider, id);
-	if (!model) throw new Error(`Expected the bundled ${provider}/${id}`);
-	return model;
-}
-
-describe("stored system prompts of a resumed session", () => {
-	it("keeps the prompt records before the cut in the store and reads none back for the current epoch's prompts", async () => {
-		// If this regresses, a long session holds the whole system prompt of every compaction epoch and model in
-		// memory (about 230 KB each for a large role prompt), or its first append-only request after a resume reads
-		// each of them back from the store; or a resumed request replays a prompt from before the compaction.
-		using dir = TempDir.createSync("@omp-cold-system-prompt-");
-		const primary = bundledModel("anthropic", "claude-sonnet-4-5");
-		const other = bundledModel("anthropic", "claude-opus-4-5");
-		const live = SessionManager.create(dir.join("project"), dir.join("sessions"), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		const livePrompt = new AppendOnlySystemPrompt(live);
-		livePrompt.record(primary, [`primary before ${BODY}`], [`primary before ${BODY}`]);
-		livePrompt.record(other, [`other before ${BODY}`], [`other before ${BODY}`]);
-		live.appendMessage(user(`u1 ${BODY}`));
-		live.appendMessage(assistant(`a1 ${BODY}`));
-		const keep = live.appendMessage(user("keep"));
-		const compaction = live.appendCompaction(`summary ${BODY}`, undefined, keep, 1000);
-		const current = [`primary now ${BODY}`, "Check the build output."];
-		livePrompt.record(primary, current, current);
-		live.appendMessage(assistant("after"));
-		await live.flush();
-		const file = live.getSessionFile();
-		if (!file) throw new Error("Expected a persisted session");
-		await live.close();
-
-		const resumed = await SessionManager.open(file, undefined, new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		try {
-			const records = resumed
-				.getBranchView()
-				.filter(entry => entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE);
-			expect(records.map(entry => isColdEntry(entry))).toEqual([true, true, false]);
-
-			// A new branch view: the resumed scan of the branch.
-			const prompt = new AppendOnlySystemPrompt(resumed);
-			expect(prompt.epoch).toBe(compaction);
-			// The primary's requests lead with the prompt it recorded after the compaction, byte for byte.
-			expect(prompt.leading(primary)).toEqual(current);
-			// A switch to the other model, whose only record lies before the cut: nothing stored leads its request and
-			// no change is told against the old record, so the request sends its live build whole.
-			const otherLive = [`other now ${BODY}`];
-			expect(prompt.leading(other)).toBeUndefined();
-			expect(prompt.change(other, otherLive, [])).toBeUndefined();
-			expect(resumed.coldStoreStats().materializations).toBe(0);
-			// That request records the live build, which leads the other model's later requests.
-			prompt.record(other, otherLive, otherLive);
-			expect(prompt.leading(other)).toEqual(otherLive);
-		} finally {
-			await resumed.close();
-		}
-	});
 });

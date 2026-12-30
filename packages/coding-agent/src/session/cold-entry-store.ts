@@ -170,7 +170,8 @@ interface CachedRecord {
  * decompresses each block once; the block is dropped as soon as the pass ends
  * (in a microtask), leaving only the parsed records in the record cache. No
  * other directory is used. A record is the entry exactly as the manager held
- * it, with image data replaced by blob references. Every cold entry refers to
+ * it, with image data replaced by blob references but for data URLs, whose text
+ * can hold a secret no store may get unmasked. Every cold entry refers to
  * its store, so a clone sharing the entries keeps it open as long as it needs
  * it; the last manager holding it closes it when that manager closes
  * ({@link release}).

@@ -37,6 +37,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
@@ -47,6 +48,7 @@ import {
 	type CompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModeChangeEntry,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -62,17 +64,24 @@ const LEGACY_SNAPCOMPACT_TRUNCATED_CHARS_GUARD = 1_000_000;
 const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided after a newer compaction]";
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
 
+/**
+ * Whether `entry` is a request the context of an `experimental-context-rollover` compaction can take from before its
+ * kept entries: a user's request, or the parent's IRC message delivered while idle. A cold `custom_message` answers
+ * from the mark it took as it went cold, so the walk over the older entries on every context build reads no record
+ * back.
+ */
 export function isRolloverRequestEntry(entry: SessionEntry): boolean {
+	if (entry.type !== "custom_message") return isUserRequestEntry(entry);
+	const marked = coldRolloverRequestMark(entry);
+	if (marked !== undefined) return marked;
 	return (
 		isUserRequestEntry(entry) ||
-		(entry.type === "custom_message" &&
-			entry.customType === "irc:incoming" &&
-			isRecord(entry.details) &&
-			entry.details.fromParent === true)
+		(entry.customType === "irc:incoming" && isRecord(entry.details) && entry.details.fromParent === true)
 	);
 }
 
-function isRolloverInterjection(entry: SessionEntry): boolean {
+/** Whether the rollover request `entry` narrows the request before it, so a rollover replays both. */
+export function isRolloverInterjection(entry: SessionEntry): boolean {
 	if (entry.type === "message" && entry.message.role === "user") {
 		// Parent-agent steers can be standalone assignments, not edits to a human request.
 		return entry.message.steering === true && entry.message.attribution !== "agent";
@@ -272,6 +281,23 @@ export interface BuildSessionContextOptions {
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+	/** Where the session keeps the prompts of its last build, and its count of in-place changes (`SessionManager.changeCount`). */
+	retainedPrompts?: { readonly slot: RetainedPromptsSlot; readonly changeCount: number };
+}
+
+/**
+ * The user-written prompts beside a snapcompact archive as a session's last build read them. Each build asks for them
+ * again and they lie before the cut, so without it each reads them back from the cold store.
+ */
+export interface RetainedPromptsSlot {
+	last?: {
+		readonly changeCount: number;
+		readonly maxTokens: number;
+		readonly start: number;
+		/** The entries the walk read, up to the kept region: a shake puts another object in an edited one's place. */
+		readonly read: readonly SessionEntry[];
+		readonly block: TextContent | undefined;
+	};
 }
 
 /**
@@ -337,11 +363,23 @@ function retainedUserTextBlock(
 	start: number,
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+	keep?: BuildSessionContextOptions["retainedPrompts"],
 ): TextContent | undefined {
+	const last = keep?.slot.last;
+	if (
+		last &&
+		last.changeCount === keep.changeCount &&
+		last.maxTokens === maxTokens &&
+		last.start === start &&
+		last.read.every((entry, index) => path[end - last.read.length + index] === entry)
+	) {
+		return last.block;
+	}
 	const kept: string[] = [];
 	let remaining = maxTokens;
 	let truncated = false;
-	for (let i = end - 1; i >= start; i--) {
+	let i = end - 1;
+	for (; i >= start; i--) {
 		const entry = path[i];
 		const message =
 			entry.type === "message"
@@ -368,8 +406,15 @@ function retainedUserTextBlock(
 		remaining = 0;
 		truncated = true;
 	}
-	if (kept.length === 0) return undefined;
-	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+	const block: TextContent | undefined =
+		kept.length === 0
+			? undefined
+			: { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+	if (keep) {
+		const read = path.slice(Math.max(i, start), Math.max(end, start));
+		keep.slot.last = { changeCount: keep.changeCount, maxTokens, start, read, block };
+	}
+	return block;
 }
 
 /**
@@ -450,7 +495,7 @@ export function readableCompactionAt(
 }
 
 /** The change the message of the `custom_message` `entry` makes to a live voice call's scope, as its cold mark keeps it. */
-export function customMessageLiveVoiceScope(entry: CustomMessageEntry): "none" | "open" | "closed" {
+export function customMessageLiveVoiceScope(entry: CustomMessageEntry): ColdLiveVoiceScope {
 	const message = customMessageEntryMessage(entry);
 	const change = message && liveVoiceScopeChange(message);
 	return change === undefined ? "none" : change ? "open" : "closed";
@@ -469,7 +514,7 @@ export function getReadableCompactionEntry(
 }
 
 export function buildSessionContext(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
@@ -537,8 +582,8 @@ export function buildBranchContext(
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
-	let mode = "none";
-	let modeData: Record<string, unknown> | undefined;
+	// The last mode change on the path: only its data is read, since an older one's lies in the cold store.
+	let lastModeChange: ModeChangeEntry | undefined;
 	// Track whether an explicit `model_change` with role="default" has been
 	// seen on this path. Once a user (or the agent itself) records an
 	// explicit default, later assistant-message inference must NOT overwrite
@@ -598,9 +643,7 @@ export function buildBranchContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			// A recorded plan pause already restored the normal tools and model.
-			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
-			modeData = entry.data;
+			lastModeChange = entry;
 		}
 		previous = entry;
 	}
@@ -611,6 +654,9 @@ export function buildBranchContext(
 		thinkingLevel = "off";
 		configuredThinkingLevel = undefined;
 	}
+	// A recorded plan pause already restored the normal tools and model.
+	const mode = lastModeChange === undefined || lastModeChange.mode === "plan_paused" ? "none" : lastModeChange.mode;
+	const modeData = lastModeChange?.data;
 
 	if (options?.model && !options.transcript) {
 		compaction = getReadableCompactionEntry(path, options.model);
@@ -867,6 +913,7 @@ export function buildBranchContext(
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
 						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
+						options?.retainedPrompts,
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
@@ -891,13 +938,13 @@ export function buildBranchContext(
 		if (!options?.transcript) {
 			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
 				const entry = path[i];
-				const message =
-					entry.type === "message"
-						? entry.message
-						: entry.type === "custom_message"
-							? customMessageEntryMessage(entry)
-							: undefined;
-				const change = message && liveVoiceScopeChange(message);
+				let change: boolean | undefined;
+				if (entry.type === "message") change = liveVoiceScopeChange(entry.message);
+				else if (entry.type === "custom_message") {
+					// A cold entry's mark answers without its record: this walk runs on every context build.
+					const scope = coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry);
+					if (scope !== "none") change = scope === "open";
+				}
 				if (change !== undefined) {
 					if (change) compactionSummaryMsg.liveVoiceOpen = true;
 					break;

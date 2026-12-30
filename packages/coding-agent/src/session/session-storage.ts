@@ -291,6 +291,12 @@ export interface SessionStorageWriter {
 	flushSync?(): void;
 	/** False once close() has begun/finished. */
 	isOpen(): boolean;
+	/**
+	 * Whether the session's path names no file because its whole directory went, as a session delete removes its
+	 * artifacts directory with the subagent journals in it. Such a session stays removed: its owner does not write
+	 * it again, while a journal deleted alone is republished ({@link SessionFileMissingError}).
+	 */
+	removedWithDirectory?(): boolean;
 	close(): Promise<void>;
 	getError(): Error | undefined;
 }
@@ -556,17 +562,10 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 type StoreRefusal = "outage" | "permission";
 
 /**
- * The code of {@link storeUnavailable}'s errors: a store omp knows no error codes of (a
- * `SessionStorageModuleHost` provider's) that cannot reach its backing service for now.
- */
-const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
-
-/**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; a provider's store that cannot
- * reach its service ({@link storeUnavailable}); and a lease check that timed out with ownership
- * unconfirmed ({@link SessionLeaseFenceTimeoutError}).
+ * closed or not answered; a SQLite database that is full, or read-only; and a lease check that timed out
+ * with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -579,19 +578,9 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
-	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
 	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 
-/**
- * The error a store throws for a write its backing service could not take for now (a server that is
- * down or unreachable). omp counts it as an outage, as a refused PostgreSQL connection: a session keeps
- * its entries and writes them once the store accepts writes again. `cause` is the transport's own error.
- */
-export function storeUnavailable(message: string, cause?: unknown): Error {
-	const error = new Error(message, cause === undefined ? undefined : { cause });
-	return Object.assign(error, { code: SESSION_STORE_UNAVAILABLE_CODE });
-}
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
  * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
@@ -824,8 +813,6 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 }
 
 export interface SessionStorage {
-	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
-	readonly crossesWorkerBoundary?: boolean;
 	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
@@ -989,21 +976,21 @@ export interface SessionStorage {
 	readonly idLookupFallback?: "list" | "none";
 	/**
 	 * The stored files whose session header names `id`, compared in lower case,
-	 * each with its size and time, as the store's id table holds them: SQL and
-	 * Redis storage keep one row per stored file whose header names an id,
+	 * each with its size and time, as the store's id table holds them: SQL
+	 * storage keeps one row per stored file whose header names an id,
 	 * written by every write that sets the file's bytes from offset 0 and moved
 	 * and deleted with the file ({@link storedSessionId}). A row is a hint: one
 	 * an older build left can name a file that holds another session now, so a
 	 * caller reads each file's header before it counts. The rows are the
 	 * backend's: a write this storage queued and that has not landed is not
 	 * among them. `undefined` when the storage keeps no id table: a SQL store
-	 * that found none and may not make one, and file and memory storage, which
-	 * omit the method.
+	 * that found none and may not make one, Redis storage, and file and memory
+	 * storage, which omit the method.
 	 */
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
 	 * The stored files whose names end in `_<id>.jsonl`, by one search of every stored path. {@link findPathsById} does
-	 * not name a file an older build wrote. Only SQL storage implements it: Redis storage's id table names every file.
+	 * not name a file an older build wrote. Only SQL storage implements it.
 	 */
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
@@ -1016,12 +1003,10 @@ export interface SessionStorage {
 	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
 	 * {@link refresh} of `scope` and {@link findPathsById} of `id` as one operation, for a lookup that needs both
-	 * (a whole-id resume: the role's own directory, then the id table). The id is read afresh at every call, from
-	 * the same read of the store as the scope's rows, in which the store decides again whether its id table may be
-	 * read: no answer of an earlier call is kept. It answers as {@link findPathsById} does. Only a store that reads
-	 * both at once implements it (Redis storage, in one script); a caller without it makes the two calls.
-	 * If no id table may be read, `fallbackDirs` are refreshed in this operation too (the sessions root for a
-	 * global by-name fallback); they are not loaded when the id table is available.
+	 * (a whole-id resume: the role's own directory, then the id table). It answers as {@link findPathsById} does.
+	 * Only Redis storage implements it: it keeps no id table, so the answer is `undefined` and `fallbackDirs` (the
+	 * sessions root for a global lookup by name) are refreshed in the same one read as `scope`. A caller of a
+	 * storage without it makes the two calls. A storage that answers from an id table loads no `fallbackDirs`.
 	 */
 	refreshAndFindPathsById?(
 		scope: SessionStorageScope,
@@ -1117,12 +1102,10 @@ export interface SessionStorage {
 	 * (made whole by {@link byteLimit}'s rule), and the built-in storages
 	 * fetch none past them: file storage reads that range of one open file,
 	 * and SQL storage fetches no part that starts at or after the limit and of
-	 * the part that holds it only the bytes before it. Redis storage alone may
-	 * fetch up to 3 bytes past the limit, so that the last character of its
-	 * last window stays whole, and yields none of them. Indexed storage over
-	 * an SDK backend whose own read ignores the limit yields none past it
-	 * either, but that backend may fetch past it. Wrappers must forward `view`
-	 * and `maxBytes`.
+	 * the part that holds it only the bytes before it. Indexed storage over an
+	 * SDK backend whose own read ignores the limit yields none past it either,
+	 * but that backend may fetch past it. Wrappers must forward `view` and
+	 * `maxBytes`.
 	 */
 	readChunks?(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
@@ -1130,8 +1113,8 @@ export interface SessionStorage {
 	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or
 	 * its absence, from that same read, as {@link refresh} of `paths: [path]` would load them; a missing path
 	 * rejects with ENOENT. A caller that needs the view of the path fresh where it reads it (a session's open) makes
-	 * no other read for it. Only a key-indexed store whose reads give the size and time with the bytes implements it
-	 * (Redis storage), always with {@link readChunksRefreshing}.
+	 * no other read for it. Only a key-indexed store whose whole read gives the size and time with the bytes
+	 * implements it (Redis storage).
 	 */
 	readTextRefreshing?(path: string): Promise<string>;
 	/**
@@ -1139,25 +1122,6 @@ export interface SessionStorage {
 	 * without `view` lays over its head, from the same read.
 	 */
 	readTextRefreshing?(path: string, view: "stored"): Promise<SessionStorageFullRead>;
-	/**
-	 * @internal Refreshing loader read: the whole text only below `maxBytes`; otherwise `undefined`, after
-	 * refreshing the stored size and time. Optional, and supplied only with `readChunksRefreshing`.
-	 * A missing file still throws ENOENT and other read errors still propagate.
-	 */
-	readTextRefreshingCapped?(path: string, maxBytes: number): Promise<string | undefined>;
-	/** @internal With `view` `"stored"`, the whole read as {@link readTextRefreshing} with that view gives it. */
-	readTextRefreshingCapped?(
-		path: string,
-		maxBytes: number,
-		view: "stored",
-	): Promise<SessionStorageFullRead | undefined>;
-	/**
-	 * {@link readChunks} of `path` from its start, read afresh by its key as {@link readTextRefreshing} reads it: the
-	 * view takes the path's stored size and time from the read's first window, before its first byte.
-	 */
-	readChunksRefreshing?(path: string): AsyncIterable<Uint8Array>;
-	/** With `view` `"stored"`, as {@link readChunks} with that view: the read's start record, then the stored bytes. */
-	readChunksRefreshing?(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -1526,6 +1490,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return Number(next.size);
 	}
 
+	removedWithDirectory(): boolean {
+		return this.#pathNamesHeld() === undefined && !this.#directoryKept();
+	}
+
 	/** Whether the session's directory is still the one this writer opened in. */
 	#directoryKept(): boolean {
 		let dir: fs.BigIntStats;
@@ -1603,7 +1571,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
-				this.#writeNow(line, this.#reopenIfReplaced());
+				withPublishLock(this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			} else {
 				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			}
@@ -1804,16 +1772,16 @@ function sessionHeaderLineRecord(line: string): SessionHeaderRecord | undefined 
 
 /**
  * Most characters (UTF-16 code units) of an id that gets an id row: the
- * store's own cap, the same on every engine and on Redis, so no id row
- * depends on the engine. MySQL's `session_id` column is `VARCHAR(255)` to
- * hold it. A header that names a longer id gets no row in any store.
+ * store's own cap, the same on every engine, so no id row depends on the
+ * engine. MySQL's `session_id` column is `VARCHAR(255)` to hold it. A header
+ * that names a longer id gets no row in any store.
  */
 export const MAX_STORED_SESSION_ID_CHARS = 255;
 
 /**
  * `id` as an id table holds it and an id read looks it up: its ASCII letters
- * in lower case, every other character as it is, so Redis's scripts, whose
- * `string.lower` folds ASCII alone, fold an id as SQL storage does.
+ * in lower case, every other character as it is, so every engine's own
+ * statements can fold an id the same way.
  */
 export function sessionIdTableKey(id: string): string {
 	return id.replace(/[A-Z]+/g, letters => letters.toLowerCase());
@@ -1836,9 +1804,8 @@ export function sessionIdRowKey(id: string): string | undefined {
 
 /**
  * Most levels of arrays and objects a header line may nest and still give
- * its file an id row: the cap of `cjson`, which Redis's scripts decode a
- * header with (its `decode_max_depth`, a line nested deeper fails to decode
- * there), and so the cap of every store.
+ * its file an id row: one cap for this rule and for the statement in which
+ * PostgreSQL reads a header itself, so no row depends on which of them read it.
  */
 export const MAX_SESSION_HEADER_NESTING = 1000;
 
@@ -1902,10 +1869,10 @@ export function storedSessionHeaderRecord(
 /**
  * The id row rule, one helper for every store and every path that sets a
  * file's bytes (a full or streamed write, an append, a batch of appends):
- * what the id table (SQL storage's `<table>_ids`, Redis storage's
- * `<prefix>ids`) holds for a file whose bytes start with `head`. The header
- * line is the file's first line, or its second when the first is a title
- * slot ({@link parseTitleSlotLine}); only that line is read for the id, so
+ * what the id table (SQL storage's `<table>_ids`) holds for a file whose
+ * bytes start with `head`. The header line is the file's first line, or its
+ * second when the first is a title slot ({@link parseTitleSlotLine}); only
+ * that line is read for the id, so
  * the title slot's text never decides the row. The line counts only when its
  * newline lies within the file's first {@link SESSION_HEADER_PREFIX_BYTES}
  * bytes of UTF-8, measured as the stores measure offsets (`readSessionHeaderId`
@@ -1919,9 +1886,7 @@ export function storedSessionHeaderRecord(
  * not the text a writer passed: UTF-8 has no form for a lone surrogate,
  * which every store writes as U+FFFD, so it reads one as U+FFFD too, and a
  * full write, a streamed one and an append of the same text give one row.
- * Redis's scripts read the bytes they hold by the same rule (`HEADER` in
- * `redis-session-storage.ts`). The header is read by
- * {@link storedSessionHeaderRecord}.
+ * The header is read by {@link storedSessionHeaderRecord}.
  */
 export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
 	const stored = storedSessionHeaderRecord(head);
@@ -2171,10 +2136,55 @@ export function isSessionLeaseHeld(sessionId: string): boolean | null {
 	return unknown.length ? null : held.length !== 0;
 }
 
-function withPublishLease<T>(profile: string, target: string, operation: () => T): T {
+/** How long a write waits for another process's write of the same journal, and how often it looks. */
+const PUBLISH_LOCK_WAIT_MS = 500;
+const PUBLISH_LOCK_POLL_MS = 2;
+
+/** The journals this process writes right now: a write can run inside another of the same journal, its OS lock cannot. */
+const lockedPublishTargets = new Set<string>();
+
+/** Take the OS lock of a write of `target`; `undefined` when it cannot be taken for a reason other than a holder. */
+function acquirePublishLock(target: string): FileLockHandle | undefined {
+	try {
+		const file = sessionLeasePath(`publish:${target}`, true);
+		const deadline = performance.now() + PUBLISH_LOCK_WAIT_MS;
+		for (;;) {
+			// A claim of a held lock can wait for its holder on Linux, a look at it never does: the last one claims.
+			const last = performance.now() >= deadline;
+			const lock = last || process.platform !== "linux" || !isFileLockHeld(file) ? tryAcquireFileLock(file) : null;
+			if (lock) return lock;
+			if (last) throw new SessionLockError(target, "another writer holds the publish lock");
+			Bun.sleepSync(PUBLISH_LOCK_POLL_MS);
+		}
+	} catch (err) {
+		if (err instanceof SessionLockError) throw err;
+		logger.debug("Session publish lock unavailable", { sessionFile: target, error: toError(err).message });
+		return undefined;
+	}
+}
+
+/**
+ * Run one write of the journal `target`, from its look at the file to its last byte or its rename, under an OS lock.
+ * The daemon's publish lease keeps writers of other processes out only where a daemon runs; print, RPC and ACP starts
+ * have none, and a turn another process stored between the look and the rename would go with the replaced file.
+ */
+function withPublishLock<T>(target: string, write: () => T): T {
+	const lock = lockedPublishTargets.has(target) ? undefined : acquirePublishLock(target);
+	if (lock) lockedPublishTargets.add(target);
+	try {
+		return write();
+	} finally {
+		if (lock) {
+			lockedPublishTargets.delete(target);
+			lock.release();
+		}
+	}
+}
+
+function withPublishLease<T>(profile: string, target: string, write: () => T): T {
 	const lease = acquirePublishLease(profile, target);
 	try {
-		return operation();
+		return withPublishLock(target, write);
 	} finally {
 		lease.release();
 	}
@@ -2196,15 +2206,18 @@ export function joinSessionLines(lines: Iterable<SessionLine>): string {
 }
 
 /**
- * `lines` for a backend that stores text: each byte run (see {@link SessionLine}) decoded. It can be read again when
- * `lines` can.
+ * `lines` for a backend that stores text: each byte run (see {@link SessionLine}) decoded. An array gives an array,
+ * which a body copies before it waits. Lines that hand out one iterator are given as one that can be read once, and
+ * any other lines as ones that can be read again.
  */
 export function sessionTextLines(lines: Iterable<SessionLine>): Iterable<string> {
+	if (Array.isArray(lines)) return Array.from(sessionTextLines(lines.values()));
 	function* text(): Generator<string> {
 		for (const line of lines) yield typeof line === "string" ? line : lineDecoder.decode(line);
 	}
 	const iterator: unknown = lines[Symbol.iterator]();
-	return iterator === lines ? text() : { [Symbol.iterator]: text };
+	const once = iterator === lines || lines[Symbol.iterator]() === iterator;
+	return once ? text() : { [Symbol.iterator]: text };
 }
 
 /** Approximate size (UTF-16 units, bytes through a spool read) buffered per write or read when streaming a body. */
@@ -2392,8 +2405,6 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 }
 
 export class FileSessionStorage implements SessionStorage {
-	readonly crossesWorkerBoundary = true;
-
 	/** Maintenance of an explicit --agent-dir must use that profile's broker namespace. */
 	constructor(readonly profile?: string) {}
 
@@ -2847,12 +2858,9 @@ export class FileSessionStorage implements SessionStorage {
 		const profile = this.profile ?? getSessionsDir();
 		const lease = acquirePublishLease(profile, target, options?.managed);
 		try {
-			const writer = new FileSessionStorageWriter(
-				fpath,
+			const writer = withPublishLock(
 				target,
-				profile,
-				options,
-				options?.managed ? lease : undefined,
+				() => new FileSessionStorageWriter(fpath, target, profile, options, options?.managed ? lease : undefined),
 			);
 			if (!options?.managed) lease.release();
 			return writer;
@@ -2923,6 +2931,8 @@ export class FileSessionStorage implements SessionStorage {
 				lock = taken;
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
+				// Nothing on disk tells two starts under one id apart yet: without the lock, both would write a journal.
+				if (onDisk === undefined && options?.draftCwd !== undefined) throw err;
 			}
 		}
 		let owner: LeaseHandle | null = null;

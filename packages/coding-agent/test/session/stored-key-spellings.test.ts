@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import {
 	resetRegisteredArtifactDirsForTests,
-	sessionFilesFromDisk,
+	transcriptFiles,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -34,6 +34,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
+import { resourceText } from "../helpers/resource-text";
 import { type LeaseDb, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 
 const STORES = [
@@ -203,14 +204,22 @@ function useEmptyRegistry(scope: AsyncDisposableStack): AgentRegistryApi {
 
 /** Registers the agent `W` of another session, parked, with its transcript at `sessionFile` in `storage`. */
 function registerOtherW(registry: AgentRegistryApi, sessionFile: string, storage: SessionStorage): void {
-	registry.register({ id: "W", displayName: "W", kind: "sub", session: null, sessionFile, status: "parked", storage });
+	registry.register({
+		id: "W",
+		displayName: "W",
+		kind: "sub",
+		session: null,
+		sessionFile,
+		status: "parked",
+		sessionStorage: storage,
+	});
 }
 
-/** The key whose transcript `history://W` shows the session at `sessionFile`, or the text of its refusal. */
+/** The key whose transcript `history://W` shows the session at `sessionFile` ({@link seedChildren} writes it as its turn), or the refusal. */
 function shownAsW(sessionFile: string, storage: SessionStorage): Promise<string | undefined> {
 	return InternalUrlRouter.instance()
-		.resolve("history://W", { sessionFile, storage })
-		.then(resource => resource.sourcePath, String);
+		.resolve("history://W", { sessionFile, sessionStorage: storage })
+		.then(resource => /user: (\S+)/.exec(resourceText(resource))?.[1], String);
 }
 
 for (const store of STORES) {
@@ -789,16 +798,14 @@ for (const store of STORES) {
 			await w.storage.drain();
 			const reader = await w.peer();
 
-			const files = await sessionFilesFromDisk(parent.slice(0, -".jsonl".length), {
-				onlyPreferred: true,
-				storage: reader,
-			});
+			const files = await transcriptFiles(parent, reader);
 
 			expect(Object.fromEntries(files)).toEqual({ Old: child });
-			expect(
-				(await InternalUrlRouter.instance().resolve("history://Old", { sessionFile: parent, storage: reader }))
-					.sourcePath,
-			).toBe(child);
+			const shown = await InternalUrlRouter.instance().resolve("history://Old", {
+				sessionFile: parent,
+				sessionStorage: reader,
+			});
+			expect(resourceText(shown)).toContain(`user: ${child}`);
 		},
 		60_000,
 	);
@@ -871,7 +878,7 @@ for (const store of STORES) {
 				registerOtherW(registry, other, reader);
 				await ensurePersistedRoster(registry, path.resolve(parent), reader);
 
-				await InternalUrlRouter.instance().resolve("agent://W", { sessionFile: parent, storage: reader });
+				await InternalUrlRouter.instance().resolve("agent://W", { sessionFile: parent, sessionStorage: reader });
 
 				expect(registry.get("W")?.sessionFile).toBe(grandchild);
 			},
@@ -880,18 +887,16 @@ for (const store of STORES) {
 	}
 
 	it.skipIf(!store.url)(
-		`a listing of a registered ./n.jsonl session's artifacts on ${store.name} finds the child an earlier version forked`,
+		`a listing of a ./n.jsonl session's transcripts on ${store.name} finds the child an earlier version forked`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
 			const w = await world(scope, store);
-			const registry = useEmptyRegistry(scope);
 			const parent = `.${path.sep}n.jsonl`;
 			const child = `n${path.sep}Old.jsonl`;
 			await seedChildren(w, [parent, child]);
 			await w.storage.drain();
-			registry.register({ id: "Main", displayName: "main", kind: "main", session: null, sessionFile: parent });
 
-			const files = await sessionFilesFromDisk(undefined, { storage: await w.peer() });
+			const files = await transcriptFiles(parent, await w.peer());
 
 			expect(Object.fromEntries(files)).toEqual({ Old: child });
 		},

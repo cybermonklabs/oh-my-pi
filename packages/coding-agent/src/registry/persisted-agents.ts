@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { artifactsTreeStems, customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "./agent-registry";
 
 export interface PersistedScanOptions {
@@ -16,6 +16,16 @@ export interface PersistedScanOptions {
 	owned?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * The session id the scanned file will hold, for a session whose file is not stored yet (one that a SQL store
+	 * moved as it opened writes nothing before its first write). Otherwise the scan reads it from the file.
+	 */
+	rootSessionId?: string;
+	/**
+	 * The Vibe children that the same session's entries claim. The scan calls it when it first needs them, not when
+	 * it starts, so a child spawned meanwhile is claimed too.
+	 */
+	vibeChildIds?: () => ReadonlySet<string>;
 }
 
 /**
@@ -63,6 +73,8 @@ interface PersistedRosterLatch {
 	 * tree — no reverse global map.
 	 */
 	owned: Map<string, string>;
+	/** The spellings of the root's artifacts directory that the scan read ({@link artifactsTreeStems}). */
+	stems: readonly string[];
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -231,7 +243,11 @@ export async function ensurePersistedRoster(
 	} else {
 		latches = taggedRegistry[kPersistedRosterLatches] ??= new Map();
 	}
-	const existing = latches.get(root);
+	const stem = root.slice(0, -".jsonl".length);
+	// A store that keeps keys as given can hold a session's children under several spellings of one directory, so the
+	// callers of one resolved root share a scan only when it read the spelling of their own key.
+	const latchKey = storage ? path.resolve(root) : root;
+	const existing = latches.get(latchKey);
 	if (existing) {
 		await existing.pending;
 		if (existing.settled) {
@@ -242,11 +258,11 @@ export async function ensurePersistedRoster(
 			// pointing at the other root's transcripts. On any missing or
 			// re-targeted ref, drop the latch and refresh this root through the
 			// same serialized scan tail so its own transcripts win again.
-			if (latchOwnershipValid(registry, existing.owned, storage)) return root;
-			if (latches.get(root) === existing) latches.delete(root);
+			if (existing.stems.includes(stem) && latchOwnershipValid(registry, existing.owned, storage)) return root;
+			if (latches.get(latchKey) === existing) latches.delete(latchKey);
 			// A concurrent superseded waiter may already have inserted the fresh
 			// latch; join it instead of scanning twice.
-			const replacement = latches.get(root);
+			const replacement = latches.get(latchKey);
 			if (replacement) {
 				await replacement.pending;
 				return root;
@@ -270,7 +286,12 @@ export async function ensurePersistedRoster(
 	// calls never reach here: they joined the latch above). The tail always
 	// stores a settled wrapper, so a failed scan settles it and the next root
 	// still proceeds.
-	const latch: PersistedRosterLatch = { pending: undefined!, settled: false, owned: new Map() };
+	const latch: PersistedRosterLatch = {
+		pending: undefined!,
+		settled: false,
+		owned: new Map(),
+		stems: storage ? artifactsTreeStems(stem) : [stem],
+	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
 		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned, storage }),
@@ -281,15 +302,15 @@ export async function ensurePersistedRoster(
 	);
 	latch.pending = scan.then(
 		() => {
-			const current = latches.get(root);
+			const current = latches.get(latchKey);
 			if (current) current.settled = true;
 		},
 		error => {
 			// A failed scan drops its latch so the next call retries; the failure
 			// itself degrades to in-memory peers, never task startup.
-			const current = latches.get(root);
+			const current = latches.get(latchKey);
 			if (current && current.pending === latch.pending) {
-				latches.delete(root);
+				latches.delete(latchKey);
 			} else if (current) {
 				current.settled = true;
 			}
@@ -299,7 +320,7 @@ export async function ensurePersistedRoster(
 			});
 		},
 	);
-	latches.set(root, latch);
+	latches.set(latchKey, latch);
 	await latch.pending;
 	return root;
 }

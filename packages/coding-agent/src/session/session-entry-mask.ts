@@ -24,7 +24,7 @@
  * - KR4: an entry's `message`, by `role`.
  * - KR5: a content block of an entry, of its message or of `compactionSummary.blocks`.
  * - KR6: a block's signature, kept unscanned except an OpenAI Responses reasoning item's summary and content texts.
- * - KR7: image data outside a content array, each image keeping what KR5's image block keeps.
+ * - KR7: image or audio data outside a content array, each keeping what KR5's block of its kind keeps.
  * - KR8: a provider replay carrier: its protocol keys and ciphertext, each at its own place in it; an
  *   `anthropicCompaction` tool change keeps its `type`, its `tool`'s `type` and `name` and its whole
  *   `opaque` object, and a server tool's result content keeps fields by element type only.
@@ -36,15 +36,17 @@
  * - KR12: outside this walk, `SessionStoreMask.maskText` never cuts one of its own markers: a held value that
  *   overlaps one replaces it whole, and a marker no held value overlaps stays as it is.
  * - KR13: object keys, numbers, booleans and `null`, never masked.
- * - KR14: in free content, an image's blob reference (`blob:sha256:` and a 64-hex content hash)
- *   where persistence externalizes the image and a load resolves it, by the rule both use
- *   ({@link resolvedImageSiteOf}). In every entry, the `data` of a `content` image block or an
- *   `images` image. In a cold entry's record ({@link MaskedForm} `record`) also the `result` of a
- *   generated image (`image_generation_call`) and an `image_url`, a string in a list under it too,
- *   and an array nested in an array sits under the outer array's key: the record holds the
- *   reference there where the live entry holds the data a load resolved, so the store gets the
- *   same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a reference, any
- *   other blob reference in free content, and image data that is no blob reference, are masked.
+ * - KR14: in free content, an image's or audio's blob reference (`blob:sha256:` and a 64-hex content
+ *   hash) where persistence externalizes it and a load resolves it, by the rule both use
+ *   ({@link resolvedImageSiteOf}). In every entry, the `data` of a `content` image or audio block, of
+ *   an image under `preview`, of an `audio` block under `audio`, or of an `images` or `audios`
+ *   element. In a cold entry's record ({@link MaskedForm} `record`) also the `result` of a generated
+ *   image (`image_generation_call`) and an `image_url` or `audio_url`, a
+ *   string in a list under it too, and an array nested in an array sits under the outer array's key:
+ *   the record holds the reference there where the live entry holds the data a load resolved, so the
+ *   store gets the same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a
+ *   reference, any other blob reference in free content, and image or audio data that is no blob
+ *   reference, are masked.
  */
 import { isBoxedPrimitive } from "node:util/types";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai";
@@ -86,6 +88,9 @@ type PositionName =
 	| "requestControlEffort"
 	| "toolResultMetadata"
 	| "screenshot"
+	| "videoReadOutput"
+	| "videoReadFrame"
+	| "videoReadAudio"
 	| "safetyCheck"
 	| "outputMeta"
 	| "truncation"
@@ -99,6 +104,8 @@ type PositionName =
 	| "computerAction"
 	| "fallbackModel"
 	| "image"
+	| "audio"
+	| "audioFormat"
 	| "providerFile"
 	| "providerPayload"
 	| "responsesItem"
@@ -352,11 +359,17 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR4: a tool result's `providerMetadata`. */
 	toolResultMetadata: {
 		strings: ["type"],
-		objects: { screenshot: "screenshot" },
+		objects: { screenshot: "screenshot", output: "videoReadOutput" },
 		elements: { acknowledgedSafetyChecks: "safetyCheck" },
 	},
 	/** KR4; KR7: its `image_url`. */
 	screenshot: { strings: ["type", "file_id", "image_url"] },
+	/** KR4, KR8: a `video_read` result's object `output`. */
+	videoReadOutput: { objects: { audio: "videoReadAudio" }, elements: { frames: "videoReadFrame" } },
+	/** KR7. */
+	videoReadFrame: { strings: ["image_url"] },
+	/** KR7. */
+	videoReadAudio: { strings: ["audio_url"] },
 	/** KR4, KR5, KR8: an element of a computer-use safety check list. `message` is masked. */
 	safetyCheck: { strings: ["id", "code"] },
 	/** KR4: a `bashExecution` or `pythonExecution` message's `meta`. `diagnostics` is masked. */
@@ -374,8 +387,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	columnTruncated: { strings: ["unit", "artifactId", "selectorBase"] },
 	/** KR4. `filter` is masked. */
 	minimized: { strings: ["artifactId"] },
-	/** KR4: an element of a `fileMention` message's `files[]`; KR7: its `image`. `path` and `content` are masked. */
-	fileMentionFile: { strings: ["skippedReason"], objects: { image: "image" } },
+	/** KR4: an element of a `fileMention` message's `files[]`; KR7: its `image` and `audio`. `path` and `content` are masked. */
+	fileMentionFile: { strings: ["skippedReason"], objects: { image: "image", audio: "audio" } },
 	/** KR5: an element of a `content[]` of an entry or its message, or of `compactionSummary.blocks[]`. */
 	block: {
 		strings: ["type"],
@@ -402,6 +415,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				fallback: { objects: { from: "fallbackModel", to: "fallbackModel" } },
 				/** KR5. */
 				image: "image",
+				/** KR5. */
+				audio: "audio",
 				/** KR5, KR8, KR10: its `block` is a carrier, and a changed one goes with its server-tool siblings. */
 				anthropicServerTool: { objects: { block: "serverToolBlock" }, pair: true },
 			},
@@ -421,6 +436,10 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		strings: ["type", "data", "mimeType", "detail", "url"],
 		objects: { providerFile: "providerFile" },
 	},
+	/** KR5: an `audio` block; KR7: audio outside a content array. `sourcePath` is masked. */
+	audio: { strings: ["type", "data", "mimeType"], objects: { format: "audioFormat" } },
+	/** KR5, KR7, KR8: the media type of an `audio` block or of an `input_audio` part. */
+	audioFormat: { strings: ["type"] },
 	/** KR5, KR7. */
 	providerFile: { strings: ["provider", "id", "uri"] },
 	/** KR8: a message's or `compactionSummary`'s `providerPayload`, by `type`. */
@@ -469,6 +488,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				/** KR8. */
 				computer_call_output: { objects: { output: "computerOutput" } },
 				/** KR8. */
+				video_read_call_output: { objects: { output: "videoReadOutput" } },
+				/** KR8. */
 				mcp_list_tools: "mcpListTools",
 				/** KR8. */
 				mcp_call: "mcpItem",
@@ -482,7 +503,15 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR8: an element of a Responses item's `content[]`, `summary[]` or `output[]`. `text` is masked. */
 	responsesPart: {
 		strings: ["type"],
-		variants: { key: "type", by: { input_image: { strings: ["image_url", "detail", "file_id"] } } },
+		variants: {
+			key: "type",
+			by: {
+				/** KR8. */
+				input_image: { strings: ["image_url", "detail", "file_id"] },
+				/** KR8. */
+				input_audio: { strings: ["audio_url", "file_id"], objects: { format: "audioFormat" } },
+			},
+		},
 	},
 	/** KR8: a Responses item's `action`, `operation` or object `output`. */
 	responsesTyped: { strings: ["type"] },
@@ -613,6 +642,9 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
  */
 export type MaskedForm = "live" | "record";
 
+/** What a walk asks of a mask: the session store's, or a share's obfuscator. */
+export type TextMask = Pick<SessionStoreMask, "empty" | "maskText">;
+
 /**
  * One masking walk: its mask, the form of what it reads, and how many strings it replaced a held
  * value in. The drop rules (KR6, KR8-KR10) read that count over a subtree, so a block or carrier
@@ -625,9 +657,9 @@ class MaskWalk {
 	replacements = 0;
 	readonly form: MaskedForm;
 	readonly path = new ContainerPath();
-	readonly #mask: SessionStoreMask;
+	readonly #mask: TextMask;
 
-	constructor(mask: SessionStoreMask, form: MaskedForm) {
+	constructor(mask: TextMask, form: MaskedForm) {
 		this.#mask = mask;
 		this.form = form;
 	}
@@ -652,7 +684,7 @@ class MaskWalk {
  * empty. Signed blocks whose text changed lose their signature; provider
  * replay state whose text changed is dropped whole.
  */
-export function maskSessionEntry<T>(entry: T, mask: SessionStoreMask | null, form: MaskedForm = "live"): T {
+export function maskSessionEntry<T>(entry: T, mask: TextMask | null, form: MaskedForm = "live"): T {
 	if (mask === null || mask.empty) return entry;
 	const walk = new MaskWalk(mask, form);
 	if (!isPlainObject(entry)) return maskFreeValue(entry, "", walk) as T;
@@ -708,7 +740,7 @@ function maskFieldsAt<T>(fields: T, at: Position, tag: string, mask: SessionStor
  * free data, such as a subagent's yield data: no field in it is kept. The value itself is
  * masked, never dropped.
  */
-export function maskStoredData<T>(value: T, mask: SessionStoreMask | null, form: MaskedForm = "live"): T {
+export function maskStoredData<T>(value: T, mask: TextMask | null, form: MaskedForm = "live"): T {
 	return mask === null || mask.empty ? value : (maskFreeValue(value, "", new MaskWalk(mask, form)) as T);
 }
 
@@ -874,8 +906,8 @@ function maskObject(
 
 /**
  * `obj`, a plain object of free content under `key` of its holder (an array element under its
- * array's key), masked as free content, but for the blob reference of the image it holds (KR14,
- * {@link keptImageSite}).
+ * array's key), masked as free content, but for the blob reference of the image or audio it holds
+ * (KR14, {@link keptImageSite}).
  */
 function maskFreeObject(
 	obj: Record<string, unknown>,
@@ -886,15 +918,16 @@ function maskFreeObject(
 }
 
 /**
- * KR14: the site of the image `value`, free content under `key` of its holder (an array element
- * under its array's key), holds as a blob reference where a load resolves it
+ * KR14: the site of the image or audio `value`, free content under `key` of its holder (an array
+ * element under its array's key), holds as a blob reference where a load resolves it
  * ({@link resolvedImageSiteOf}), or `undefined`: `data` or `result`, a field of `value`, or
- * `image_url`, `value` itself. In a cold entry's record every such site counts: there the reference
- * is what persistence wrote for the image, where the live entry holds base64 or a data URL. In a
- * live entry only `data` of a `content` image block or an `images` image counts; a free
- * `image_url` or generated image holds the data a load resolved there. A snapcompact frame, which a
- * load leaves as a reference, and a blob reference anywhere else hold no image a load reads: they
- * are masked as the out-of-position cases of KR7-KR9 mask them.
+ * `image_url` or `audio_url`, `value` itself. In a cold entry's record every such site counts: there
+ * the reference is what persistence wrote for the data, where the live entry holds base64 or a data
+ * URL. In a live entry only `data` of a `content` block, of an image under `preview`, of an `audio`
+ * block under `audio`, or of an `images` or `audios` element counts; a free URL or generated image
+ * holds the data a load resolved there. A snapcompact frame,
+ * which a load leaves as a reference, and a blob reference anywhere else hold no image a load
+ * reads: they are masked as the out-of-position cases of KR7-KR9 mask them.
  */
 function keptImageSite(value: unknown, key: string | number, walk: MaskWalk): ImageSite | undefined {
 	const site = typeof key === "string" ? resolvedImageSiteOf(value, key) : undefined;

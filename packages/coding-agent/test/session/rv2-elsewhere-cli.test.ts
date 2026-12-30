@@ -3,8 +3,8 @@
  * `--resume <whole id>` and `--session-id <whole id>` (createSessionManager, as `omp` runs them), on a store whose
  * other project directories hold files the id table does not name. Outside the role's own directory the start may
  * read only the files the table names (R1), plus the heads a continuation search reads in the directory of the file
- * it opens (R4). Every read of a session's bytes and every load is recorded by path. SQLite always; PostgreSQL, MySQL
- * and Redis where the test URLs name a server.
+ * it opens (R4). Every read of a session's bytes and every load is recorded by path. SQLite always; PostgreSQL and
+ * MySQL where the test URLs name a server.
  */
 import { expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -12,16 +12,10 @@ import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import {
-	defaultSessionStorage,
-	type SessionStorage,
-	setDefaultSessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -49,7 +43,6 @@ const backends = [
 	{ kind: "sqlite", url: "sqlite" },
 	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 	{ kind: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
-	{ kind: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ] as const;
 
 for (const backend of backends) {
@@ -63,20 +56,10 @@ for (const backend of backends) {
 					const temp = cleanup.adopt(TempDir.createSync("@omp-rv2-elsewhere-"), dir => dir.removeSync());
 					const previousStorage = defaultSessionStorage();
 					useAgentDir(cleanup, temp.join("agent"));
-					const db =
-						backend.kind === "redis"
-							? undefined
-							: cleanup.use(await openLeaseDb(backend.kind, backend.url ?? ""));
-					const client = backend.kind === "redis" ? new RedisClient(backend.url ?? "") : undefined;
-					if (client) cleanup.defer(() => client.close());
-					const prefix = `omp-rv2-elsewhere:${crypto.randomUUID()}:`;
-					const open = async (): Promise<SessionStorage> =>
-						db
-							? await db.open({ claims: false, load: false })
-							: await RedisSessionStorage.create({ client: client!, prefix });
+					const db = cleanup.use(await openLeaseDb(backend.kind, backend.url ?? ""));
+					const open = () => db.open({ claims: false, load: false });
 					let manager: SessionManager | undefined;
 					try {
-						if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 						const writer = await open();
 						const cwd = temp.join("role");
 						const otherCwd = temp.join("other");
@@ -100,13 +83,8 @@ for (const backend of backends) {
 						if (withNamed) await writer.writeText(namedNoRow, sessionText(X, otherCwd, "fifth"));
 						await writer.writeText(ownOther, sessionText(W, cwd, "own"));
 						await writer.drain();
-						for (const file of withNamed ? [unnamedNoRow, namedNoRow] : [unnamedNoRow]) {
-							if (db) await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
-							else {
-								await client!.send("HDEL", [`${prefix}ids`, file]);
-								await client!.send("ZREM", [`${prefix}id:${X}`, file]);
-							}
-						}
+						for (const file of withNamed ? [unnamedNoRow, namedNoRow] : [unnamedNoRow])
+							await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
 						const storage = await open();
 						setDefaultSessionStorage(storage);
 						const reads: string[] = [];
@@ -120,8 +98,6 @@ for (const backend of backends) {
 							"readChunks",
 							"readTextHeads",
 							"readStoredHeads",
-							"readTextRefreshing",
-							"readChunksRefreshing",
 							"scanLines",
 						]) {
 							const original = store[method];
@@ -180,10 +156,6 @@ for (const backend of backends) {
 					} finally {
 						await manager?.close().catch(() => undefined);
 						setDefaultSessionStorage(previousStorage);
-						if (client) {
-							const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-							if (keys.length > 0) await client.send("DEL", keys);
-						}
 					}
 				},
 			);

@@ -19,6 +19,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { setPatchedFields } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -627,10 +628,10 @@ interface SagaWriteFailure {
 	responses: MockResponse[];
 	settings: Record<string, unknown>;
 	chains?: Record<string, string[]>;
-	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
-	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
+	// "record": the appended entry_patch record annotating retried attempts. "error-turn": the append
+	// of an empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
-	failingWrite: "rewrite" | "error-turn" | "error-turn-after-first-retry";
+	failingWrite: "record" | "error-turn" | "error-turn-after-first-retry";
 	end: { success: boolean; attempt: number; finalError?: unknown };
 }
 
@@ -641,14 +642,14 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 		name: "closes a saga that exhausted its retry budget",
 		responses: [{ throw: OVERLOADED_503 }, { throw: OVERLOADED_503 }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: false, attempt: 1, finalError: OVERLOADED_503 },
 	},
 	{
 		name: "closes a saga whose retry succeeded",
 		responses: [{ throw: OVERLOADED_503 }, { content: ["Recovered after one retry."] }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: true, attempt: 1 },
 	},
 	{
@@ -4126,12 +4127,14 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a retry saga's session write throws", () => {
-		// Once SessionManager has recorded a disk failure, rewriteEntries rejects on every call, and a
-		// saga rewrites the attempts it annotates on its way out ("rewrite" rows). appendMessage records
-		// its own write failures instead of throwing, so the "error-turn" rows inject a throw there to
-		// cover every other exit. The saga must close anyway and publish its auto_retry_end. Left open,
-		// prompt() hangs as in #5382, `isStreaming` stays true, and every later message (an extension's
-		// wake-up) is queued as a steer that never drains.
+		// A saga annotates the attempts it retried on its way out (the give-up after an exhausted budget
+		// and the close of a successful retry) by appending one entry_patch record
+		// (`SessionManager.patchEntries`) after setting the markers on the live entries. Appends record their
+		// own write failures instead of throwing, so the "record" rows inject a throw at that append, and the
+		// "error-turn" rows inject one at the append of an empty error turn, to cover every exit. The saga
+		// must close anyway and publish its auto_retry_end. Left open, prompt() hangs as in #5382,
+		// `isStreaming` stays true, and every later message (an extension's wake-up) is queued as a steer
+		// that never drains.
 		const delivery = "DELIVERY-1 from an extension";
 
 		it.each(SAGA_WRITE_FAILURES)("$name", async scenario => {
@@ -4149,10 +4152,18 @@ describe("AgentSession retry fallback", () => {
 			});
 
 			let failedWrites = 0;
-			if (scenario.failingWrite === "rewrite") {
-				vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (scenario.failingWrite === "record") {
+				// The saga's record write sets the markers on the live entries, then appends the record: the throw
+				// comes at that append, so the markers are set and no record lands.
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+					for (const patch of patches) {
+						const target = sessionManager.getEntry(patch.entryId);
+						if (!target) throw new Error(`Expected session entry ${patch.entryId}`);
+						setPatchedFields(target, patch);
+					}
+					sessionManager.notifyBodyMutated();
 					failedWrites++;
-					throw new Error("EACCES: permission denied, open 'session.jsonl.tmp'");
+					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";

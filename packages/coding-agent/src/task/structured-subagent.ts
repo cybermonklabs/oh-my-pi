@@ -40,6 +40,8 @@ import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" 
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
+import { customSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
@@ -707,6 +709,8 @@ export async function reserveStructuredSubagentId(
 interface ArtifactLease {
 	sessionFile: string | null;
 	artifactsDir: string;
+	/** Where the leased agents' transcripts are written: see {@link sessionTreeStorage}. */
+	storage: SessionStorage;
 	temporary: boolean;
 	unregister: (() => void) | undefined;
 }
@@ -716,17 +720,18 @@ async function leaseArtifacts(
 	invocationKind: StructuredSubagentRequest["invocationKind"],
 ): Promise<ArtifactLease> {
 	const sessionFile = session.getSessionFile();
+	const storage = sessionTreeStorage(session);
 	if (sessionFile) {
 		const artifactsDir = sessionFile.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
-		return { sessionFile, artifactsDir, temporary: false, unregister: undefined };
+		return { sessionFile, artifactsDir, storage, temporary: false, unregister: undefined };
 	}
 	const artifactsDir = path.join(
 		os.tmpdir(),
 		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
 	);
 	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+	return { sessionFile: null, artifactsDir, storage, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
 }
 
 /** The two holders of a temporary artifacts directory; each release runs once and resolves after any removal it caused. */
@@ -753,6 +758,13 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 				holders--;
 				if (holders === 0) {
 					removal = (async () => {
+						// A key-indexed store keeps the transcripts and kill markers as rows, which outlive the directory.
+						const storage = customSessionStorage(lease.storage);
+						if (storage) {
+							await storage.load?.({ dirs: [lease.artifactsDir] });
+							for (const file of listTranscriptTree(storage, lease.artifactsDir, "*"))
+								await storage.unlink(file);
+						}
 						await fs.rm(lease.artifactsDir, { recursive: true, force: true });
 						lease.unregister?.();
 					})();
@@ -851,7 +863,7 @@ function buildExecutorOptions(
 					outputSchemaMode: policy.schema.mode,
 				}),
 		sessionFile: lease.sessionFile,
-		sessionStorage: lease.sessionFile ? session.sessionManager?.getStorage?.() : undefined,
+		sessionStorage: lease.storage,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,

@@ -1,12 +1,11 @@
 /**
- * Id-table invariants across SQL and Redis, including refused writes, index variants and races.
- * One backend set per run: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL.
+ * Id-table invariants across the SQL stores, including refused writes, index variants and races.
+ * One backend set per run: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL.
  * Knobs: RV3_ROUNDS (natural races, default 400), RV3_FUZZ (fuzz bodies, default 3000).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import * as storage_ from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { parseTitleSlotLine, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
@@ -14,12 +13,11 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { RedisClient, SQL } from "bun";
+import { SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const PG = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MY = process.env.OMP_TEST_SQL_MYSQL_URL;
-const RD = process.env.OMP_TEST_REDIS_URL;
 const ROUNDS = Number(process.env.RV3_ROUNDS ?? 400);
 const FUZZ = Number(process.env.RV3_FUZZ ?? 3000);
 
@@ -749,135 +747,7 @@ it.skipIf(!MY)(
 	60_000,
 );
 
-// ---- 7. Redis: after a refused command, an id read passes over each extra row, and no stored file lacks one -----
-it.skipIf(!RD)(
-	"R6X redis: after a refused write or delete, id reads find every stored file and pass over rows of files that are gone",
-	async () => {
-		const admin = new RedisClient(RD as string);
-		const major = Number(/redis_version:(\d+)/.exec(String(await admin.send("INFO", ["server"])))?.[1]);
-		const A = sid(0xa);
-		const B = sid(0xb);
-		const C = sid(0xc);
-		const F = sid(0xf);
-		const P0 = sessionPath(1);
-		const P1 = sessionPath(2);
-		const P2 = sessionPath(3);
-		const P3 = sessionPath(4);
-		const P4 = sessionPath(5);
-		const append = async (s: RedisSessionStorage, path: string, line: string): Promise<void> => {
-			const writer = s.openWriter(path);
-			try {
-				await writer.append(line);
-			} finally {
-				await writer.close().catch(() => undefined);
-			}
-		};
-		const ops: Record<string, (s: RedisSessionStorage) => Promise<unknown>> = {
-			write: s => s.writeText(P0, header(B) + turn("b")),
-			writeNoId: s => s.writeText(P0, '{"type":"note"}\n'),
-			staged: s => s.writeLinesAtomic(P0, [header(C), turn("c")]),
-			appendAt0: s => append(s, P2, header(C)),
-			appendCompletes: s => append(s, P3, header(F)),
-			move: s => s.rename(P0, P4),
-			replacingMove: s => s.rename(P1, P0),
-			unlink: s => s.unlink(P0),
-			deleteWithArtifacts: s => s.deleteSessionWithArtifacts(P0),
-		};
-		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
-		const tally = { cases: 0, refused: 0, missed: 0, goneReturned: 0, staleHints: 0, prefixMissed: 0, drift: 0 };
-		const examples: string[] = [];
-		try {
-			for (const [name, op] of Object.entries(ops)) {
-				for (const command of commands) {
-					const prefix = `rv-m2r3-r6x:${crypto.randomUUID()}:`;
-					const seeding = await RedisSessionStorage.create({ client: admin, prefix });
-					await seeding.writeText(P0, header(A) + turn("a"));
-					await seeding.writeText(`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`, header(sid(0x5)) + turn("sub"));
-					await seeding.writeText(P1, header(B) + turn("p1"));
-					await seeding.writeText(P3, TITLE);
-					await seeding.drain();
-					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-					const user = `rv3_${crypto.randomUUID().replaceAll("-", "")}`;
-					const secret = crypto.randomUUID();
-					await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
-					const url = new URL(RD as string);
-					url.username = user;
-					url.password = secret;
-					const limited = new RedisClient(url.toString());
-					try {
-						const s = await RedisSessionStorage.create({ client: limited, prefix });
-						await s.load({ paths: [P2, P3] });
-						const failed = await op(s).then(
-							() => false,
-							error => {
-								expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
-								return true;
-							},
-						);
-						await s.drain().catch(() => undefined);
-						tally.cases++;
-						if (failed) tally.refused++;
-						const look = await RedisSessionStorage.create({ client: admin, prefix });
-						const files = new Map<string, string | undefined>();
-						for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
-							files.set(
-								key.slice(`${prefix}file:`.length),
-								storage_.storedSessionId((await admin.get(key)) ?? ""),
-							);
-						}
-						const hash = (await admin.hgetall(`${prefix}ids`)) as Record<string, string>;
-						const order = (await admin.send("ZRANGE", [`${prefix}id:`, "0", "-1"])) as string[];
-						for (const [path, id] of files) {
-							if (id === undefined) continue;
-							if (!((await look.findPathsById(id)) ?? []).some(e => e.path === path)) {
-								tally.missed++;
-								examples.push(`${name} -${command}: id read misses ${path.slice(-12)}`);
-							}
-							if (!((await look.findPathsByIdPrefix(id.slice(0, 8))) ?? []).some(e => e.path === path))
-								tally.prefixMissed++;
-						}
-						for (const id of new Set([...Object.values(hash), ...order])) {
-							for (const entry of (await look.findPathsById(id)) ?? []) {
-								if (!files.has(entry.path)) {
-									tally.goneReturned++;
-									examples.push(`${name} -${command}: id read returns gone ${entry.path.slice(-12)}`);
-								} else if (files.get(entry.path) !== id) {
-									tally.staleHints++;
-									examples.push(
-										`${name} -${command}: ${id.slice(-2)} returns ${entry.path.slice(-12)} whose header names ${String(files.get(entry.path)).slice(-2)}`,
-									);
-								}
-							}
-							const members = (
-								(await admin.send("ZRANGE", [`${prefix}id:${id}`, "0", "-1"])) as string[]
-							).sort();
-							const byHash = Object.entries(hash)
-								.filter(([, i]) => i === id)
-								.map(([p]) => p)
-								.sort();
-							if (JSON.stringify(members) !== JSON.stringify(byHash) || !order.includes(id)) {
-								tally.drift++;
-								examples.push(`${name} -${command}: hash and set of ${id.slice(-2)} differ`);
-							}
-						}
-					} finally {
-						limited.close();
-						await admin.send("ACL", ["DELUSER", user]);
-						const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-						if (keys.length > 0) await admin.send("DEL", keys);
-					}
-				}
-			}
-		} finally {
-			admin.close();
-		}
-		console.log(`R6X redis ${major} ${JSON.stringify({ ...tally, examples: examples.slice(0, 30) })}`);
-		expect({ missed: tally.missed, goneReturned: tally.goneReturned }).toEqual({ missed: 0, goneReturned: 0 });
-	},
-	300_000,
-);
-
-// ---- 8. Fuzz: storedSessionHeader, the Lua HEADER copy (fill and append) and JSON.parse ------------------------
+// ---- 7. Fuzz: storedSessionHeader and JSON.parse ---------------------------------------------------------------
 function random(seed: number): () => number {
 	let state = seed >>> 0;
 	return () => {
@@ -892,7 +762,7 @@ function random(seed: number): () => number {
 /** The id row rule as the docs give it, read with JSON.parse on the file's UTF-8 bytes, without the store's code. */
 function reference(head: string): { id: string | undefined } | undefined {
 	const window = Buffer.from(head, "utf8").subarray(0, 64 * 1024);
-	// The id-row rule excludes records nested more than 1,000 levels deep, matching the documented cjson cap.
+	// The id-row rule excludes records nested more than 1,000 levels deep.
 	const nesting = (value: unknown): number =>
 		typeof value === "object" && value !== null ? 1 + Math.max(0, ...Object.values(value).map(nesting)) : 0;
 	const parse = (bytes: Buffer): unknown => {
@@ -1093,104 +963,20 @@ const EDGES: string[] = [
 	`{"type":"session","id":"${sid(19)}","o":{"type":"x"}}\n`,
 ];
 
-for (const way of ["fill", "append"] as const) {
-	it.skipIf(!RD)(
-		`FUZZ redis ${way}: storedSessionHeader, the Lua HEADER and JSON.parse give each body the same row`,
-		async () => {
-			// The module's storedSessionHeader, or storedSessionId on a build that exports only that.
-			const helpers = storage_ as unknown as {
-				storedSessionHeader?: (head: string) => { id: string | undefined } | undefined;
-			};
-			const rule = (body: string): string | undefined =>
-				helpers.storedSessionHeader ? helpers.storedSessionHeader(body)?.id : storage_.storedSessionId(body);
-			const r = random(way === "fill" ? 7 : 11);
-			const count = way === "fill" ? FUZZ : Math.min(FUZZ, 2500);
-			const bodies = [...EDGES, ...Array.from({ length: count }, (_unused, n) => fuzzBody(r, n))];
-			const admin = new RedisClient(RD as string);
-			const prefix = `rv-m2r3-fuzz-${way}:${crypto.randomUUID()}:`;
-			const tally = {
-				bodies: bodies.length,
-				withRow: 0,
-				tsVsRef: 0,
-				luaVsTs: 0,
-				luaVsTsNestedPast1000: 0,
-				skipped: 0,
-			};
-			// cjson refuses nesting past 1,000 levels (its decode_max_depth); JSON.parse takes it.
-			const nestedPast1000 = (body: string): boolean => /\[{1000}/.test(body);
-			const examples: string[] = [];
-			const show = (body: string) =>
-				JSON.stringify(body.length > 160 ? `${body.slice(0, 120)}…(${body.length})` : body);
-			try {
-				const pathOf = (index: number) => `${DIR}/fuzz-${index}.jsonl`;
-				if (way === "fill") {
-					for (const [index, body] of bodies.entries()) {
-						await admin.set(`${prefix}file:${pathOf(index)}`, body);
-						await admin.hset(`${prefix}meta`, pathOf(index), "1796462400000");
-					}
-					await RedisSessionStorage.enablePathIndex({ client: admin, prefix, scanCount: 200 });
-				} else {
-					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-					const s = await RedisSessionStorage.create({ client: admin, prefix });
-					// Writer creation is synchronous, so load its target directory first.
-					await s.load({ dirs: [DIR] });
-					for (const [index, body] of bodies.entries()) {
-						// Cut before the header line's newline, so the second append completes it (the script's own reading).
-						const firstNl = body.indexOf("\n");
-						const secondNl = firstNl < 0 ? -1 : body.indexOf("\n", firstNl + 1);
-						const headerEnd =
-							firstNl < 0
-								? body.length
-								: parseTitleSlotLine(body.slice(0, firstNl))
-									? secondNl < 0
-										? body.length
-										: secondNl
-									: firstNl;
-						let cut = Math.min(headerEnd, Math.max(1, Math.floor(r() * (headerEnd + 1))));
-						// Never between the two halves of a surrogate pair: that would store U+FFFD twice, other bytes.
-						if (cut < body.length && /[\uDC00-\uDFFF]/.test(body[cut] ?? "")) cut--;
-						const first = body.slice(0, cut);
-						if (Buffer.byteLength(first) > 64 * 1024 || cut >= body.length) {
-							tally.skipped++;
-							continue;
-						}
-						const w = s.openWriter(pathOf(index));
-						await w.append(first);
-						await w.append(body.slice(cut));
-						await w.close();
-					}
-					await s.drain();
-				}
-				const hash = (await admin.hgetall(`${prefix}ids`)) as Record<string, string>;
-				for (const [index, body] of bodies.entries()) {
-					const ts = rule(body);
-					const ref = reference(body)?.id;
-					if (ts !== undefined) tally.withRow++;
-					if (ts !== ref) {
-						tally.tsVsRef++;
-						if (examples.length < 12) examples.push(`ts=${ts} ref=${ref} ${show(body)}`);
-					}
-					if (!(await admin.exists(`${prefix}file:${pathOf(index)}`))) continue;
-					const lua = hash[pathOf(index)];
-					if (lua !== ts && nestedPast1000(body)) tally.luaVsTsNestedPast1000++;
-					else if (lua !== ts) {
-						tally.luaVsTs++;
-						if (examples.length < 24) examples.push(`lua=${lua} ts=${ts} ${show(body)}`);
-					}
-				}
-			} finally {
-				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
-				for (let i = 0; i < keys.length; i += 500) await admin.send("DEL", keys.slice(i, i + 500));
-				admin.close();
-			}
-			console.log(`FUZZ ${way} ${JSON.stringify({ ...tally, examples })}`);
-			expect({ tsVsRef: tally.tsVsRef, luaVsTs: tally.luaVsTs }).toEqual({ tsVsRef: 0, luaVsTs: 0 });
-		},
-		600_000,
-	);
-}
+it("FUZZ: storedSessionHeader and JSON.parse give each body the same id row", () => {
+	const r = random(7);
+	const bodies = [...EDGES, ...Array.from({ length: FUZZ }, (_unused, n) => fuzzBody(r, n))];
+	const differ: string[] = [];
+	for (const body of bodies) {
+		const stored = storage_.storedSessionHeader(body)?.id;
+		const expected = reference(body)?.id;
+		if (stored !== expected)
+			differ.push(`stored=${stored} expected=${expected} ${JSON.stringify(body.slice(0, 160))} (${body.length})`);
+	}
+	expect(differ).toEqual([]);
+});
 
-// ---- 9. PostgreSQL without the C index: a file the directory delete itself removes, created after its lock ------
+// ---- 8. PostgreSQL without the C index: a file the directory delete itself removes, created after its lock ------
 for (const cIndex of [true, false]) {
 	it.skipIf(!PG)(
 		`EXTRA postgres ${cIndex ? "with" : "without"} the C index: a file committed under the directory between the delete's lock and its session delete leaves no id row`,

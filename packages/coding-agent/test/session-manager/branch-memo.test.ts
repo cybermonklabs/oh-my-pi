@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import {
 	coldCutPathIndex,
-	compactionRolloverRequest,
+	compactionRolloverRequests,
 	entriesKeptWholeOnPath,
 	readCompactions,
 } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
@@ -226,13 +226,13 @@ describe("SessionEntryIndex branch memo", () => {
 				const rollovers = (compactions: typeof scanned, withFacts: boolean) =>
 					compactions.distinct.map(at =>
 						at
-							? compactionRolloverRequest(
+							? compactionRolloverRequests(
 									path,
 									at.entry as CompactionEntry,
 									at.index,
 									withFacts ? facts : undefined,
 								)
-							: -1,
+							: [],
 					);
 				expect({
 					seed,

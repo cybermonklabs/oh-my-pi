@@ -22,7 +22,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { renameNoReplace } from "@oh-my-pi/pi-natives/fs-publication";
 import {
 	errorMessage,
 	getAgentDir,
@@ -197,9 +196,8 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
  * own directory, and return the bytes written. A truncated archive or a full
  * disk then leaves the destination untouched instead of a zero-length
  * transcript — which is exactly what a hand-written `gunzip -c … > …`
- * produces. The temp file shares the destination's directory so exclusive
- * rename, or an exclusive hard link when rename is unsupported, can publish
- * complete bytes without replacing an arriving entry.
+ * produces. The temp file shares the destination's directory so an exclusive
+ * hard link can publish complete bytes without replacing an arriving entry.
  */
 export async function inflateArchivedTranscript(
 	source: string,
@@ -213,17 +211,16 @@ export async function inflateArchivedTranscript(
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
 		const { size } = await fs.stat(tempPath);
 		await beforePublish?.(tempPath);
-		const publication = await renameNoReplace(tempPath, destination);
-		if (publication.outcome === "occupied") {
-			throw Object.assign(new Error(`Archive restore destination appeared during publication: ${destination}`), {
-				code: "EEXIST",
-			});
-		}
-		if (publication.outcome === "unsupported") {
-			// The same exclusive hard-link publication used for restored files.
+		try {
 			await fs.link(tempPath, destination);
-			await fs.unlink(tempPath);
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+			throw Object.assign(
+				new Error(`Archive restore destination appeared during publication: ${destination}`, { cause: error }),
+				{ code: "EEXIST" },
+			);
 		}
+		await fs.unlink(tempPath);
 		return size;
 	} catch (error) {
 		await fs.rm(tempPath, { force: true });
@@ -240,12 +237,12 @@ interface DirectoryRecoveryBase {
 interface ExistingDirectoryRecovery extends DirectoryRecoveryBase {
 	dev: number;
 	ino: number;
-	/** Present only for an unpublished, destination-side directory stage. */
+	/** Written only by older builds: the directory they filled beside the destination before publishing it. */
 	stage?: string;
 	create?: never;
 }
 
-/** Write-ahead intent for mkdir when exclusive directory rename is unsupported. */
+/** Write-ahead intent for mkdir, which has no inode to name yet. */
 interface CreatedDirectoryRecovery extends DirectoryRecoveryBase {
 	create: true;
 	dev?: never;
@@ -485,10 +482,6 @@ interface RestoreContext {
 	artifacts: string;
 	recordPath: string;
 	artifactRoots: string[];
-	/** Everything below an unpublished stage can be copied directly. */
-	staging?: boolean;
-	/** Devices that actually returned unsupported during this restore, never a global capability guess. */
-	unsupportedDirectoryDevices?: Set<number>;
 }
 
 function directoryRecoveryPath(recordPath: string, directory: string, kind: "stage" | "mode" | "create"): string {
@@ -536,11 +529,14 @@ async function removeRestoreRecord(file: string, identity: { dev: number; ino: n
 
 /**
  * Immutable, exclusively published intent, outside the artifact tree. The file
- * and its directory entry are synced BEFORE owner write is added, a stage is
- * populated, or a fallback directory is created. Link refuses an occupied name.
+ * and its directory entry are synced BEFORE owner write is added or a
+ * directory is created. Link refuses an occupied name.
  */
-async function saveDirectoryRecovery(recordPath: string, record: DirectoryRecovery): Promise<SavedRestoreRecord> {
-	const kind = record.create ? "create" : record.stage !== undefined ? "stage" : "mode";
+async function saveDirectoryRecovery(
+	recordPath: string,
+	record: DirectoryRecovery & { stage?: never },
+): Promise<SavedRestoreRecord> {
+	const kind = record.create ? "create" : "mode";
 	const file = directoryRecoveryPath(recordPath, record.directory, kind);
 	return saveRestoreRecord(file, JSON.stringify(record));
 }
@@ -1080,7 +1076,8 @@ async function recoverDirectoryModes(context: RestoreContext): Promise<void> {
 		const handle = await openRestoreDirectory(directory, expected);
 		try {
 			await handle.chmod(record.mode);
-			await handle.sync();
+			// Windows refuses to flush a directory handle.
+			if (process.platform !== "win32") await handle.sync();
 		} finally {
 			await handle.close();
 		}
@@ -1088,11 +1085,7 @@ async function recoverDirectoryModes(context: RestoreContext): Promise<void> {
 	}
 }
 
-async function removeDirectoryStage(
-	stage: string,
-	identity: { dev: number; ino: number },
-	prepareParent?: () => Promise<void>,
-): Promise<void> {
+async function removeDirectoryStage(stage: string, identity: { dev: number; ino: number }): Promise<void> {
 	const current = await fs.lstat(stage).catch(error => {
 		if (isEnoent(error)) return undefined;
 		throw error;
@@ -1101,39 +1094,29 @@ async function removeDirectoryStage(
 	if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino) {
 		throw new Error(`Restore staging directory identity changed: ${stage}`);
 	}
-	await prepareParent?.();
 	await makeArchivedDirectoriesRemovable(stage);
 	await fs.rm(stage, { recursive: true });
 	await syncDirectory(path.dirname(stage));
 }
 
 /** Reclaim only a recorded staging inode, never a directory guessed from its name or mode. */
-async function recoverDirectoryStage(
-	context: RestoreContext,
-	destination: string,
-	prepareParent?: () => Promise<void>,
-): Promise<void> {
-	const file = directoryRecoveryPath(context.recordPath, path.relative(context.artifacts, destination), "stage");
-	const saved = await readDirectoryRecovery(context, file).catch(error => {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	});
-	if (!saved) return;
-	if (saved.record.create || saved.record.stage === undefined) {
+async function recoverDirectoryStage(context: RestoreContext, file: string): Promise<void> {
+	const { record, identity } = await readDirectoryRecovery(context, file);
+	if (record.create || record.stage === undefined) {
 		throw new Error(`Invalid restore directory stage record: ${file}`);
 	}
-	const recordedDirectory = await recoveryDirectory(context, saved.record);
-	const stage = path.join(path.dirname(recordedDirectory), saved.record.stage);
-	await removeDirectoryStage(stage, saved.record, prepareParent);
-	await removeRestoreRecord(file, saved.identity);
+	const directory = await recoveryDirectory(context, record);
+	await removeDirectoryStage(path.join(path.dirname(directory), record.stage), record);
+	await removeRestoreRecord(file, identity);
 }
 
 /**
- * An unsupported exclusive rename uses mkdir plus the ordinary exclusive-file
- * merge. The archived mode is durably recorded BEFORE mkdir: a killed creator
- * can be repaired without treating its temporary mode as a previously live one.
- * This pathname-bound intent also covers a directory arriving after the record.
- * An occupant is left for the caller to merge after retiring any active stage record.
+ * Create a missing directory with mkdir, which refuses an occupied name, and
+ * fill it by the ordinary exclusive-file merge. The archived mode is durably
+ * recorded BEFORE mkdir: a killed creator can be repaired without treating its
+ * temporary mode as a previously live one. This pathname-bound intent also
+ * covers a directory arriving after the record. False leaves an occupant for
+ * the caller to merge.
  */
 async function createAndMergeDirectory(
 	source: string,
@@ -1141,11 +1124,6 @@ async function createAndMergeDirectory(
 	context: RestoreContext,
 	prepareParent?: () => Promise<void>,
 ): Promise<boolean> {
-	const occupied = await fs.lstat(destination).catch(error => {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	});
-	if (occupied) return false;
 	await prepareParent?.();
 	const mode = (await fs.stat(source)).mode & 0o7777;
 	const recovery = await saveDirectoryRecovery(context.recordPath, {
@@ -1163,21 +1141,27 @@ async function createAndMergeDirectory(
 		await removeRestoreRecord(recovery.file, recovery.identity);
 		return false;
 	}
-	const handle = await openRestoreDirectory(destination, await fs.lstat(destination));
+	// Windows refuses to flush a directory handle, so it sets the mode by name.
+	const handle =
+		process.platform === "win32" ? undefined : await openRestoreDirectory(destination, await fs.lstat(destination));
 	try {
 		try {
-			await handle.chmod(0o700);
+			await handle?.chmod(0o700);
 			for (const entry of await fs.readdir(source)) {
 				await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), context);
 			}
 		} finally {
-			await handle.chmod(mode);
-			await handle.sync();
+			if (handle) {
+				await handle.chmod(mode);
+				await handle.sync();
+			} else {
+				await fs.chmod(destination, mode);
+			}
 			await syncDirectory(path.dirname(destination));
 			await removeRestoreRecord(recovery.file, recovery.identity);
 		}
 	} finally {
-		await handle.close();
+		await handle?.close();
 	}
 	return true;
 }
@@ -1186,10 +1170,9 @@ async function createAndMergeDirectory(
  * Copy one entry out of the archive, resolving symlinks into real files.
  *
  * Each file is copied to a temp beside its destination and exclusively linked
- * into place. Supporting filesystems publish a complete, final-mode subtree by
- * exclusive rename. Unsupported directory publication uses a write-ahead mkdir
- * record and the same exclusive-file merge, so a retry repairs the new mode
- * before merging and never mistakes a partial file for a finished live one.
+ * into place. A missing directory is created under a write-ahead record, so a
+ * retry repairs its mode before merging and never mistakes a partial file for
+ * a finished live one.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
@@ -1216,75 +1199,9 @@ async function copyEntryDereferenced(
 		if (existing && !existing.isDirectory()) {
 			throw new Error(`${destination} is not a directory, so ${source} cannot be restored into it`);
 		}
-		if (context.staging) {
-			if (!existing) await fs.mkdir(destination, { mode: 0o700 });
-			// Restore owner access masked by umask, only within our private stage.
-			await fs.chmod(destination, 0o700);
-			const handle =
-				process.platform === "win32"
-					? undefined
-					: await openRestoreDirectory(destination, await fs.lstat(destination));
-			try {
-				for (const entry of await fs.readdir(source)) {
-					await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), context);
-				}
-				if (handle) {
-					await handle.chmod(stat.mode & 0o7777);
-					await handle.sync();
-				} else {
-					await fs.chmod(destination, stat.mode & 0o7777);
-				}
-			} finally {
-				await handle?.close();
-			}
-			return;
-		}
-		await recoverDirectoryStage(context, destination, prepareParent);
 		if (!existing) {
-			const parentDevice = (await fs.stat(path.dirname(destination))).dev;
-			if (context.unsupportedDirectoryDevices?.has(parentDevice)) {
-				if (!(await createAndMergeDirectory(source, destination, context, prepareParent))) {
-					await copyEntryDereferenced(source, destination, context, prepareParent);
-				}
-				return;
-			}
-			await prepareParent?.();
-			const stage = sessionStagingPath(destination);
-			await fs.mkdir(stage, { mode: 0o700 });
-			const stageIdentity = await fs.lstat(stage);
-			let recovery: SavedRestoreRecord | undefined;
-			try {
-				recovery = await saveDirectoryRecovery(context.recordPath, {
-					version: 1,
-					directory: path.relative(context.artifacts, destination),
-					dev: stageIdentity.dev,
-					ino: stageIdentity.ino,
-					mode: stat.mode & 0o7777,
-					stage: path.basename(stage),
-				});
-				await copyEntryDereferenced(source, stage, { ...context, staging: true });
-				// Finalize the private stage before attempting exclusive publication.
-				const publication = await renameNoReplace(stage, destination);
-				if (publication.outcome === "unsupported") {
-					context.unsupportedDirectoryDevices ??= new Set();
-					context.unsupportedDirectoryDevices.add(parentDevice);
-				}
-				if (publication.outcome === "moved") {
-					await syncDirectory(path.dirname(destination));
-				} else if (
-					publication.outcome === "occupied" ||
-					!(await createAndMergeDirectory(stage, destination, context, prepareParent))
-				) {
-					// Keep the arriving entry: drop this stage and its record, then
-					// merge into it as a live directory, newer files first.
-					await removeDirectoryStage(stage, stageIdentity);
-					await removeRestoreRecord(recovery.file, recovery.identity);
-					recovery = undefined;
-					await copyEntryDereferenced(source, destination, context, prepareParent);
-				}
-			} finally {
-				await removeDirectoryStage(stage, stageIdentity);
-				if (recovery) await removeRestoreRecord(recovery.file, recovery.identity);
+			if (!(await createAndMergeDirectory(source, destination, context, prepareParent))) {
+				await copyEntryDereferenced(source, destination, context, prepareParent);
 			}
 			return;
 		}
@@ -1328,10 +1245,6 @@ async function copyEntryDereferenced(
 		throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
 	}
 	if (existing) return;
-	if (context.staging) {
-		await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
-		return;
-	}
 	await prepareParent?.();
 	// Existing GC staging cleanup can reclaim an abandoned file copy.
 	const tempPath = sessionStagingPath(destination);
@@ -1845,8 +1758,7 @@ export async function restoreArchivedSessionLocked(
 			// Recover stages before copying so private staging names never become artifacts.
 			for (const name of await fs.readdir(path.dirname(key))) {
 				if (!name.startsWith(`${path.basename(key)}.restore-stage-`) || !name.endsWith(".json")) continue;
-				const saved = await readDirectoryRecovery(context, path.join(path.dirname(key), name));
-				await recoverDirectoryStage(context, path.resolve(liveArtifacts, saved.record.directory));
+				await recoverDirectoryStage(context, path.join(path.dirname(key), name));
 			}
 			for (const oldPath of locations) {
 				if (oldPath === sessionPath) continue;

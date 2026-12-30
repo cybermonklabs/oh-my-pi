@@ -163,12 +163,15 @@ function imageDigest(part: DigestedImage): string {
 	const memo = part[kImageDigest];
 	if (memo && memo.data === part.data && memo.url === part.url) return memo.digest;
 	const digest = Bun.hash(part.data.length > 0 ? part.data : (part.url ?? "")).toString(36);
-	// Non-enumerable: copies, comparisons and serializers never see the memo.
-	Object.defineProperty(part, kImageDigest, {
-		value: { data: part.data, url: part.url, digest },
-		writable: true,
-		configurable: true,
-	});
+	// A cold body reads back from its store frozen, and a frozen block cannot hold the memo.
+	if (Object.isExtensible(part)) {
+		// Non-enumerable: copies, comparisons and serializers never see the memo.
+		Object.defineProperty(part, kImageDigest, {
+			value: { data: part.data, url: part.url, digest },
+			writable: true,
+			configurable: true,
+		});
+	}
 	return digest;
 }
 

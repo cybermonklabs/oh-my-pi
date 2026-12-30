@@ -18,6 +18,7 @@ import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
+import { SessionExclusiveStopError } from "../session/session-manager";
 import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -414,9 +415,10 @@ async function runPrintModeCore(
 		persistenceFailure = error;
 		writeStderrLine(formatPersistenceFailure(error.message));
 	});
-	session.sessionManager.onPersistenceNotice(notice => {
-		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
-	});
+	session.sessionManager.onPersistenceNotice(
+		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
+		{ includeArchive: true },
+	);
 
 	// An --output-schema run's result is the yield that ended its last prompt.
 	const schemaRun = options.outputSchema !== undefined;
@@ -850,19 +852,23 @@ async function runPrintModeCore(
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
 	//
 	// A latched store failure rethrows from `dispose()`; report it as lost
-	// durability rather than letting it escape as a raw fatal dump.
+	// durability rather than letting it escape as a raw fatal dump. The latch
+	// holds the latest failure, which may not be the one the observer first heard.
+	// An exclusive stop already wrote its reason to stderr.
 	let durabilityFailure = false;
 	try {
 		await stdout
 			.drained()
 			.finally(() => session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS }));
 	} catch (error) {
-		if (!persistenceFailure || error !== persistenceFailure) throw error;
-		durabilityFailure = true;
-		// The store is still failing at teardown, so this is the moment the
-		// transcript stops being retryable and becomes lost.
-		writeStderrLine(formatPersistenceDurabilityFailure(persistenceFailure.message));
-		await stderrTail;
+		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
+		else {
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
+			durabilityFailure = true;
+			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
+			await stderrTail;
+		}
 	}
 
 	// Event forwarding stays live during disposal (e.g. a settling tool).

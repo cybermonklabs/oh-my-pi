@@ -235,11 +235,10 @@ const ENC_CASES: Array<{ name: string; chunks: string[] }> = (() => {
 	];
 })();
 
-const ENC_STORES = [
+const SQL_STORES = [
 	{ name: "sqlite", kind: "sqlite" as const, url: "sqlite" as string | undefined },
 	{ name: "postgres", kind: "postgres" as const, url: PG },
 	{ name: "mysql", kind: "mysql" as const, url: MY },
-	{ name: "redis", kind: "redis" as const, url: RD },
 ];
 
 const show = (value: string | undefined | null): string | null =>
@@ -250,145 +249,74 @@ const show = (value: string | undefined | null): string | null =>
 				ch => `<${ch.charCodeAt(0).toString(16)}>`,
 			);
 
-for (const store of ENC_STORES) {
+for (const store of SQL_STORES) {
 	it.skipIf(!store.url)(
 		`ENC ${store.name}: every way a file is written gives the row its stored bytes give`,
 		async () => {
-			let storage: SessionStorage;
-			let stored: (file: string) => Promise<string | undefined>;
-			let row: (file: string) => Promise<string | undefined>;
-			let fill:
-				| ((bodies: Map<string, string>) => Promise<Map<string, { stored?: string; row?: string }>>)
-				| undefined;
-			let dispose: (() => Promise<void>) | undefined;
 			let batches = 0;
 			const lines: string[] = [];
 			const mismatches: string[] = [];
-			try {
-				if (store.kind === "redis") {
-					const client = new RedisClient(store.url as string);
-					const prefix = `rv5-enc:${crypto.randomUUID()}:`;
-					dispose = async () => {
-						try {
-							await dropKeys(client, prefix);
-						} finally {
-							client.close();
-						}
-					};
-					// The id rows are the path index's: a store keeps them only for a prefix the operator's step enabled.
-					// A store loads no key when it opens: this one loads every key (none yet) before its writers open.
-					await RedisSessionStorage.enablePathIndex({ client, prefix });
-					const redis = await RedisSessionStorage.create({ client, prefix });
-					await redis.refresh();
-					storage = redis;
-					stored = async file => (await client.get(`${prefix}file:${file}`)) ?? undefined;
-					row = async file => (await client.hget(`${prefix}ids`, file)) ?? undefined;
-					fill = async bodies => {
-						const fillPrefix = `${prefix}fill:`;
-						for (const [file, body] of bodies) {
-							await client.set(`${fillPrefix}file:${file}`, body);
-							await client.hset(`${fillPrefix}meta`, file, "1796462400000");
-						}
-						// Opening a store fills nothing: the operator's step fills the id rows of the keys stored before.
-						await RedisSessionStorage.enablePathIndex({ client, prefix: fillPrefix, scanCount: 200 });
-						const out = new Map<string, { stored?: string; row?: string }>();
-						for (const file of bodies.keys()) {
-							out.set(file, {
-								stored: (await client.get(`${fillPrefix}file:${file}`)) ?? undefined,
-								row: (await client.hget(`${fillPrefix}ids`, file)) ?? undefined,
-							});
-						}
-						return out;
-					};
-				} else {
-					const lease = await openLeaseDb(store.kind, store.url as string);
-					dispose = () => lease[Symbol.asyncDispose]();
-					const counting = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
-						const tx = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-							unsafe(query, values) {
-								// An append batch: PostgreSQL grows the row in `WITH g AS (...)`; elsewhere it inserts its parts with VALUES (`insertPart`), which a single append does not.
-								if (
-									/^WITH g AS \(INSERT|^INSERT INTO \S+ \((rowid, )?path, start_offset, content\) VALUES/.test(
-										query,
-									)
-								)
-									batches++;
-								return executor.unsafe(query, values);
-							},
-						});
-						return {
-							options: client.options,
-							unsafe: (query, values) => tx(client).unsafe(query, values),
-							transaction: callback => client.transaction(transaction => callback(tx(transaction))),
-							end: () => client.end?.() ?? Promise.resolve(),
-							...reserveWrapped(client, tx),
-						};
-					};
-					storage = await lease.open({ claims: false, wrap: counting });
-					stored = async file => (await lease.row(file))?.content;
-					row = async file => {
-						const [found] = await lease.sql(`SELECT session_id FROM ${lease.table}_ids WHERE path = @1`, [file]);
-						return found ? String(found.session_id) : undefined;
-					};
-				}
-				const ways = ["full", "staged", "each", "batch", ...(store.kind === "redis" ? ["move"] : [])];
-				for (const [index, c] of ENC_CASES.entries()) {
-					for (const way of ways) {
-						const file = `/sessions/--rv5enc--/c${index + 1}-${way}.jsonl`;
-						const body = c.chunks.join("");
-						let error: string | undefined;
-						const batchesBefore = batches;
-						try {
-							if (way === "full") await storage.writeText(file, body);
-							if (way === "staged") await storage.writeLinesAtomic!(file, c.chunks);
-							if (way === "move") {
-								await storage.writeText(`${file}.tmp`, body);
-								await storage.rename(`${file}.tmp`, file);
-							}
-							if (way === "each" || way === "batch") {
-								const w = storage.openWriter(file);
-								try {
-									if (way === "each") {
-										for (const chunk of c.chunks) {
-											await w.append(chunk);
-											await w.flush();
-											await storage.drain();
-										}
-									} else {
-										await Promise.all(c.chunks.map(chunk => w.append(chunk)));
+			await using lease = await openLeaseDb(store.kind, store.url as string);
+			const counting = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+				const tx = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					unsafe(query, values) {
+						// An append batch: PostgreSQL grows the row in `WITH g AS (...)`; elsewhere it inserts its parts with VALUES (`insertPart`), which a single append does not.
+						if (
+							/^WITH g AS \(INSERT|^INSERT INTO \S+ \((rowid, )?path, start_offset, content\) VALUES/.test(query)
+						)
+							batches++;
+						return executor.unsafe(query, values);
+					},
+				});
+				return {
+					options: client.options,
+					unsafe: (query, values) => tx(client).unsafe(query, values),
+					transaction: callback => client.transaction(transaction => callback(tx(transaction))),
+					end: () => client.end?.() ?? Promise.resolve(),
+					...reserveWrapped(client, tx),
+				};
+			};
+			const storage: SessionStorage = await lease.open({ claims: false, wrap: counting });
+			const ways = ["full", "staged", "each", "batch"];
+			for (const [index, c] of ENC_CASES.entries()) {
+				for (const way of ways) {
+					const file = `/sessions/--rv5enc--/c${index + 1}-${way}.jsonl`;
+					const body = c.chunks.join("");
+					let error: string | undefined;
+					const batchesBefore = batches;
+					try {
+						if (way === "full") await storage.writeText(file, body);
+						if (way === "staged") await storage.writeLinesAtomic!(file, c.chunks);
+						if (way === "each" || way === "batch") {
+							const w = storage.openWriter(file);
+							try {
+								if (way === "each") {
+									for (const chunk of c.chunks) {
+										await w.append(chunk);
 										await w.flush();
+										await storage.drain();
 									}
-								} finally {
-									await w.close();
+								} else {
+									await Promise.all(c.chunks.map(chunk => w.append(chunk)));
+									await w.flush();
 								}
+							} finally {
+								await w.close();
 							}
-							await storage.drain();
-						} catch (err) {
-							error = (err as Error).message.slice(0, 160);
 						}
-						const bytes = await stored(file);
-						const ref = bytes === undefined ? undefined : storedSessionId(bytes);
-						const got = await row(file);
-						const viaBatch = (way === "each" || way === "batch") && batches > batchesBefore;
-						const line = `${c.name} | ${way}${viaBatch ? " (appendBatch)" : ""} | stored ${bytes === undefined ? "none" : `${Buffer.byteLength(bytes)}B`} | ref ${show(ref)} | row ${show(got)}${error ? ` | error ${error}` : ""}`;
-						lines.push(line);
-						if ((ref ?? null) !== (got ?? null)) mismatches.push(line);
+						await storage.drain();
+					} catch (err) {
+						error = (err as Error).message.slice(0, 160);
 					}
+					const bytes = (await lease.row(file))?.content;
+					const ref = bytes === undefined ? undefined : storedSessionId(bytes);
+					const [held] = await lease.sql(`SELECT session_id FROM ${lease.table}_ids WHERE path = @1`, [file]);
+					const got = held ? String(held.session_id) : undefined;
+					const viaBatch = (way === "each" || way === "batch") && batches > batchesBefore;
+					const line = `${c.name} | ${way}${viaBatch ? " (appendBatch)" : ""} | stored ${bytes === undefined ? "none" : `${Buffer.byteLength(bytes)}B`} | ref ${show(ref)} | row ${show(got)}${error ? ` | error ${error}` : ""}`;
+					lines.push(line);
+					if ((ref ?? null) !== (got ?? null)) mismatches.push(line);
 				}
-				if (fill) {
-					const bodies = new Map(
-						ENC_CASES.map((c, index) => [`/sessions/--rv5enc--/c${index + 1}-fill.jsonl`, c.chunks.join("")]),
-					);
-					for (const [file, { stored: bytes, row: got }] of await fill(bodies)) {
-						const ref = bytes === undefined ? undefined : storedSessionId(bytes);
-						const name = ENC_CASES[Number(/c(\d+)-fill/.exec(file)?.[1]) - 1]?.name;
-						const line = `${name} | fill | stored ${bytes === undefined ? "none" : `${Buffer.byteLength(bytes)}B`} | ref ${show(ref)} | row ${show(got)}`;
-						lines.push(line);
-						if ((ref ?? null) !== (got ?? null)) mismatches.push(line);
-					}
-				}
-			} finally {
-				await dispose?.();
 			}
 			console.log(`ENC ${store.name}\n${lines.join("\n")}\nMISMATCHES ${mismatches.length}`);
 			expect(mismatches).toEqual([]);
@@ -398,7 +326,7 @@ for (const store of ENC_STORES) {
 }
 
 // ---- stale: the newest-non-empty pick after another store's same-size, same-mtime rewrite -------------------------
-for (const store of ENC_STORES) {
+for (const store of [...SQL_STORES, { name: "redis", kind: "redis" as const, url: RD }]) {
 	it.skipIf(!store.url)(
 		`STALE ${store.name}: the newest-non-empty pick (--continue, RPC open_session) follows the stored bytes`,
 		async () => {
@@ -484,84 +412,55 @@ for (const store of ENC_STORES) {
 }
 
 // ---- gone: a row the id table holds for a file that no longer exists costs at most one read and stays out of view ----
-for (const store of ENC_STORES) {
+for (const store of SQL_STORES) {
 	it.skipIf(!store.url)(
 		`GONE ${store.name}: a whole-id lookup passes over a row whose file is gone with at most one read, and leaves it out of the store's view`,
 		async () => {
 			if (!agentDir) throw new Error("no agent directory");
-			let storage: SessionStorage;
-			let addRow: (file: string, id: string) => Promise<void>;
-			let dispose: (() => Promise<void>) | undefined;
-			try {
-				if (store.kind === "redis") {
-					const client = new RedisClient(store.url as string);
-					const prefix = `rv5-gone:${crypto.randomUUID()}:`;
-					dispose = async () => {
-						try {
-							await dropKeys(client, prefix);
-						} finally {
-							client.close();
-						}
-					};
-					storage = await RedisSessionStorage.create({ client, prefix });
-					addRow = async (file, id) => {
-						await client.send("SADD", [`${prefix}id:${id}`, file]);
-						await client.send("ZADD", [`${prefix}id:`, "0", id]);
-						await client.hset(`${prefix}ids`, file, id);
-					};
-				} else {
-					const db = await openLeaseDb(store.kind, store.url as string);
-					dispose = () => db[Symbol.asyncDispose]();
-					storage = await db.open({ claims: false });
-					addRow = async (file, id) => {
-						await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [file, id]);
-					};
-				}
-				const X = cid(0x71);
-				const cwd = agentDir.join("gone");
-				fs.mkdirSync(cwd, { recursive: true });
-				const local = computeDefaultSessionDir(cwd, storage);
-				const other = path.join(path.dirname(local), "--gone-other--");
-				const live = path.join(local, `2026-12-06T00-00-00-001Z_${X}.jsonl`);
-				// Rows naming X for files no store holds: one in the launch directory, one in another project's.
-				const goneLocal = path.join(local, `2026-12-06T00-00-00-002Z_${cid(0x72)}.jsonl`);
-				const goneOther = path.join(other, `2026-12-06T00-00-00-003Z_${cid(0x73)}.jsonl`);
-				await storage.writeText(live, `${header(X)}${user("m1")}`);
-				await storage.drain();
-				await addRow(goneLocal, X);
-				await addRow(goneOther, X);
-				const named = ((await storage.findPathsById?.(X)) ?? []).map(entry => entry.path).sort();
-				const reads: string[] = [];
-				const spying = new Proxy(storage, {
-					get(target, prop) {
-						const value = Reflect.get(target, prop, target);
-						if (typeof value !== "function") return value;
-						if (typeof prop === "string" && /^(read|scan|peek)/.test(prop)) {
-							return (...args: unknown[]) => {
-								if (typeof args[0] === "string") reads.push(args[0]);
-								return value.apply(target, args);
-							};
-						}
-						return value.bind(target);
-					},
-				});
-				// The live file is unlinked so the lookup reaches every candidate, the table's included.
-				await storage.unlink(live);
-				await storage.drain();
-				const found = await resolveResumableSession(X, cwd, undefined, spying, { exactId: true });
-				const result = {
-					named: named.map(file => path.basename(file).slice(0, 24)),
-					found: found?.session.path ?? null,
-					readsOfGone: reads.filter(file => file === goneLocal || file === goneOther).length,
-					existsGone: [goneLocal, goneOther].filter(file => storage.existsSync(file)).length,
-				};
-				console.log(`GONE ${store.name} ${JSON.stringify({ ...result, reads })}`);
-				expect(result.found).toBeNull();
-				expect(result.readsOfGone).toBeLessThanOrEqual(2);
-				expect(result.existsGone).toBe(0);
-			} finally {
-				await dispose?.();
-			}
+			await using db = await openLeaseDb(store.kind, store.url as string);
+			const storage: SessionStorage = await db.open({ claims: false });
+			const X = cid(0x71);
+			const cwd = agentDir.join("gone");
+			fs.mkdirSync(cwd, { recursive: true });
+			const local = computeDefaultSessionDir(cwd, storage);
+			const other = path.join(path.dirname(local), "--gone-other--");
+			const live = path.join(local, `2026-12-06T00-00-00-001Z_${X}.jsonl`);
+			// Rows naming X for files no store holds: one in the launch directory, one in another project's.
+			const goneLocal = path.join(local, `2026-12-06T00-00-00-002Z_${cid(0x72)}.jsonl`);
+			const goneOther = path.join(other, `2026-12-06T00-00-00-003Z_${cid(0x73)}.jsonl`);
+			await storage.writeText(live, `${header(X)}${user("m1")}`);
+			await storage.drain();
+			for (const file of [goneLocal, goneOther])
+				await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [file, X]);
+			const named = ((await storage.findPathsById?.(X)) ?? []).map(entry => entry.path).sort();
+			const reads: string[] = [];
+			const spying = new Proxy(storage, {
+				get(target, prop) {
+					const value = Reflect.get(target, prop, target);
+					if (typeof value !== "function") return value;
+					if (typeof prop === "string" && /^(read|scan|peek)/.test(prop)) {
+						return (...args: unknown[]) => {
+							if (typeof args[0] === "string") reads.push(args[0]);
+							return value.apply(target, args);
+						};
+					}
+					return value.bind(target);
+				},
+			});
+			// The live file is unlinked so the lookup reaches every candidate, the table's included.
+			await storage.unlink(live);
+			await storage.drain();
+			const found = await resolveResumableSession(X, cwd, undefined, spying, { exactId: true });
+			const result = {
+				named: named.map(file => path.basename(file).slice(0, 24)),
+				found: found?.session.path ?? null,
+				readsOfGone: reads.filter(file => file === goneLocal || file === goneOther).length,
+				existsGone: [goneLocal, goneOther].filter(file => storage.existsSync(file)).length,
+			};
+			console.log(`GONE ${store.name} ${JSON.stringify({ ...result, reads })}`);
+			expect(result.found).toBeNull();
+			expect(result.readsOfGone).toBeLessThanOrEqual(2);
+			expect(result.existsGone).toBe(0);
 		},
 		60_000,
 	);

@@ -173,6 +173,9 @@ describe("runSubprocess soft request budget", () => {
 	) {
 		mockCreateAgentSession(options => {
 			spawned = options;
+			if (options.sessionManager) Object.assign(fake.session, { sessionManager: options.sessionManager });
+			if (options.settings) Object.assign(fake.session, { settings: options.settings });
+			Object.assign(fake.session, { baseSystemPrompt: ["test"], snapshotSkillVisibility: () => undefined });
 			if (options.expectedAgentRef === null) {
 				AgentRegistry.global().register({
 					id,

@@ -62,7 +62,7 @@ describe("session:// with SQL storage", () => {
 			const localFile = await seed(storage, cwd, LOCAL_ID, "SQL local conversation");
 			const otherFile = await seed(storage, directory.join("other-project"), OTHER_ID, "SQL other conversation");
 			if (selection === "default") setDefaultSessionStorage(storage);
-			const context = selection === "caller" ? { cwd, storage } : { cwd };
+			const context = selection === "caller" ? { cwd, sessionFile: localFile, sessionStorage: storage } : { cwd };
 			// The caller case deliberately leaves the process default on file storage.
 			await expect(fs.stat(sessionDirForCwd(cwd))).rejects.toMatchObject({ code: "ENOENT" });
 			const handler = new SessionProtocolHandler();
@@ -94,16 +94,16 @@ it("refreshes SQL-only chat mentions, excludes the current session, and discover
 	const signal = new AbortController().signal;
 	await mentions.warm();
 
-	const first = await mentions.queryAsync(query, signal);
+	const first = await mentions.queryAsync(query, signal, new Set());
 	expect(first?.items.map(item => item.value)).toEqual([`session://${LOCAL_ID}`]);
 	expect(first?.items[0]?.label).toBe("SQL past conversation");
-	expect(mentions.querySync(query).loading).toBe(false);
+	expect(mentions.querySync(query, new Set()).loading).toBe(false);
 
 	const writer = await SqlSessionStorage.create({ client });
 	await seed(writer, cwd, OTHER_ID, "SQL newly written conversation");
 	const now = Date.now();
 	vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
-	const refreshed = await mentions.queryAsync(query, signal);
+	const refreshed = await mentions.queryAsync(query, signal, new Set());
 	expect(refreshed?.items.map(item => item.value).sort()).toEqual([`session://${LOCAL_ID}`, `session://${OTHER_ID}`]);
 	expect(refreshed?.items.find(item => item.value === `session://${OTHER_ID}`)?.label).toBe(
 		"SQL newly written conversation",

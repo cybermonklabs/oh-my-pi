@@ -9,7 +9,7 @@ import { BlobStore } from "../../src/session/blob-store";
 import { prepareEntryForPersistence, TRUNCATION_NOTICE } from "../../src/session/session-persistence";
 import { assistantMsg } from "../utilities";
 import type { ProgressiveShakeItem, ShakeRegion } from "@oh-my-pi/pi-agent-core/compaction";
-import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
+import type { SessionEntry, SessionMessageEntry, WritableEntry } from "../../src/session/session-entries";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, shakePlanDelta, type ShakeDelta } from "../../src/session/shake-delta";
 
 const timestamp = new Date(0).toISOString();
@@ -93,7 +93,12 @@ it("retains image identity while replacing tool text, until a subsequent image e
 		content: [{ type: "text", text: "first" }, image, { type: "text", text: "last" }],
 	});
 	// Later destructive raw pruning wins; never reinsert an old retained excerpt over it.
-	if (entry.message.role === "toolResult") entry.message.content = [{ type: "text", text: "pruned" }];
+	if (entry.message.role === "toolResult") {
+		(entry as WritableEntry<SessionMessageEntry>).message = {
+			...entry.message,
+			content: [{ type: "text", text: "pruned" }],
+		};
+	}
 	expect(projectShakeBranch(branch)[0]).toBe(entry);
 });
 

@@ -182,9 +182,7 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 		} else if (mode === "enabled") await RedisSessionStorage.enablePathIndex({ client: operatorClient, prefix });
 		const mark = await admin.get(`${prefix}path-index`);
 		expect(mark === null ? "disabled" : mark.startsWith("filling:") ? "filling" : "enabled").toBe(mode);
-		const neighbor = await Promise.all(
-			["meta", "title", "generation"].map(hash => admin.hget(`${prefix}${hash}`, SIBLING)),
-		);
+		const neighbor = await Promise.all(["meta", "title"].map(hash => admin.hget(`${prefix}${hash}`, SIBLING)));
 		return {
 			admin,
 			prefix,
@@ -226,11 +224,8 @@ async function deleted(admin: RedisClient, prefix: string, neighbor: (string | n
 	expect(await admin.get(keys[0])).toBe("sibling\n");
 	expect(Object.keys(await admin.hgetall(`${prefix}meta`))).toEqual([SIBLING]);
 	expect(await admin.hgetall(`${prefix}title`)).toEqual({});
-	expect(Object.keys(await admin.hgetall(`${prefix}generation`))).toEqual([SIBLING]);
-	expect(
-		await Promise.all(["meta", "title", "generation"].map(hash => admin.hget(`${prefix}${hash}`, SIBLING))),
-	).toEqual(neighbor);
-	for (const hash of ["meta", "title", "generation", "ids", "sizes"]) {
+	expect(await Promise.all(["meta", "title"].map(hash => admin.hget(`${prefix}${hash}`, SIBLING)))).toEqual(neighbor);
+	for (const hash of ["meta", "title", "sizes"]) {
 		const rows = await admin.hgetall(`${prefix}${hash}`);
 		for (const file of [PARENT, LATE, CREATED, RENAMED, INCOMING]) expect(rows[file]).toBeUndefined();
 	}

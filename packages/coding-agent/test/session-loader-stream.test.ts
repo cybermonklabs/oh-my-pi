@@ -316,13 +316,9 @@ describe("paced whole-text parsing", () => {
 		const storage = new MemorySessionStorage();
 		const file = "/whole-text-parity.jsonl";
 		storage.writeTextSync(file, content);
-		const unpaced = await sessionLoader.loadSessionFile(file, storage);
-		const paced = await sessionLoader.loadSessionFile(file, storage, { paced: true });
-		expect(paced).toEqual(unpaced);
-		expect(paced).toEqual(
-			sessionLoader.parseSessionContent(content).invalidHeader
-				? { ...sessionLoader.parseSessionContent(content), entries: [] }
-				: sessionLoader.parseSessionContent(content),
+		const parsed = sessionLoader.parseSessionContent(content);
+		expect(await sessionLoader.loadSessionFile(file, storage)).toEqual(
+			parsed.invalidHeader ? { ...parsed, entries: [] } : parsed,
 		);
 	});
 });
@@ -384,6 +380,60 @@ describe("readSessionHeaderId", () => {
 		],
 	])("reads the session id %s", async (_name, content) => {
 		expect(await sessionLoader.readSessionHeaderId(writeTemp(content))).toBe("s1");
+	});
+
+	/** What each reader makes of `chunks`: the ids it visits and the malformed records it counts. */
+	async function readBoth(chunks: Uint8Array[]) {
+		const read = {
+			waiting: { ids: [] as unknown[], malformed: 0 },
+			synchronous: { ids: [] as unknown[], malformed: 0 },
+		};
+		const into = (result: { ids: unknown[]; malformed: number }) => ({
+			visit: (entry: FileEntry) => void result.ids.push(entry.id),
+			options: { onMalformedRecord: () => void result.malformed++ },
+		});
+		const waiting = into(read.waiting);
+		await sessionLoader.visitEntriesFromFileStream("unread", waiting.visit, { ...waiting.options, chunks });
+		const synchronous = into(read.synchronous);
+		sessionLoader.visitEntriesFromChunksSync(chunks, synchronous.visit, synchronous.options);
+		return read;
+	}
+	/** A line whose text holds bytes that are not UTF-8, enough of them to outweigh a short line after it. */
+	const brokenLine = (id: string, parentId: string): Buffer => {
+		const [head, tail] = msg(id, parentId, "BROKEN").split("BROKEN");
+		return Buffer.concat([Buffer.from(head!), Buffer.alloc(300, 0xff), Buffer.from(`${tail}\n`)]);
+	};
+
+	it("both readers take a turn that another writer began with a byte order mark", async () => {
+		const read = { ids: ["s1", "m1"], malformed: 0 };
+		const chunks = [`${HEADER_LINE}\n`, `\uFEFF${msg("m1", "s1", "from another writer")}\n`].map(text =>
+			Buffer.from(text),
+		);
+		expect(await readBoth(chunks)).toEqual({ waiting: read, synchronous: read });
+	});
+
+	it.each([
+		[
+			"a header over several lines before them",
+			[Buffer.from(`${JSON.stringify(HEADER, null, 2)}\n`), brokenLine("m1", "s1")],
+			0,
+		],
+		[
+			"a malformed line after them",
+			[Buffer.from(`${HEADER_LINE}\n`), brokenLine("m1", "s1"), Buffer.from('{"torn\n')],
+			1,
+		],
+		[
+			"a full parse window before them",
+			[Buffer.from(`${HEADER_LINE}\n${" ".repeat(65_536)}\n`), brokenLine("m1", "s1")],
+			0,
+		],
+	])("bytes that are not UTF-8 hide no later turn from either reader, with %s", async (_name, before, malformed) => {
+		const later = ["m2", "m3", "m4"].map((id, at) =>
+			Buffer.from(`${msg(id, `m${at + 1}`, "x".repeat(at * 70_000))}\n`),
+		);
+		const read = { ids: ["s1", "m1", "m2", "m3", "m4"], malformed };
+		expect(await readBoth([Buffer.concat([...before, ...later])])).toEqual({ waiting: read, synchronous: read });
 	});
 
 	it("reads the same entries from chunks split inside multibyte characters and CRLF breaks", async () => {

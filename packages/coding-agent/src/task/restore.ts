@@ -42,6 +42,7 @@ import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
+import { readDiscardedLaunch } from "./speculative-launch";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
@@ -158,6 +159,12 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			continue;
 		}
 		const id = sub.agentId;
+		const owner =
+			sub.parent === null ? session.sessionManager.getEntries() : (subSessions[sub.parent]?.entries ?? []);
+		if (owner.some(entry => readDiscardedLaunch(entry) === id && Date.parse(entry.timestamp) >= lastMessage)) {
+			logger.debug("Interrupted subagent was stopped with its work pool; not restored", { id });
+			continue;
+		}
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
 		const expectedFile = path.resolve(sessionFile.slice(0, -6), `${key}.jsonl`);

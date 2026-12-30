@@ -9,9 +9,9 @@
  * continues finds it by its generated name on every store, file storage included. On SQL and Redis
  * storage a listing names a file whose stored text starts with a byte order mark by the header its
  * open adopts: none for a transcript the open parses whole, the header after the mark for one it
- * streams. SQLite always; PostgreSQL (with and without the index on `path COLLATE "C"`), MySQL and
- * Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name
- * throwaway ones.
+ * streams (SQL alone). SQLite always; PostgreSQL (with and without the index on `path COLLATE "C"`),
+ * MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
+ * `OMP_TEST_REDIS_URL` name throwaway ones. Redis keeps no id table.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -45,18 +45,19 @@ const Y = "02b2e900-2222-7000-8000-0000000000b2";
 /** The size from which a load streams a stored transcript instead of parsing its whole text. */
 const STREAMED_BYTES = 8 * 1024 * 1024;
 
-const STORES: ReadonlyArray<{
+interface Store {
 	name: string;
 	kind: "sqlite" | "postgres" | "mysql" | "redis";
 	url: string | undefined;
 	cIndex?: boolean;
-}> = [
+}
+const SQL_STORES: readonly Store[] = [
 	{ name: "sqlite", kind: "sqlite", url: "sqlite" },
 	{ name: "postgres with the C index", kind: "postgres", url: POSTGRES_URL, cIndex: true },
 	{ name: "postgres without the C index", kind: "postgres", url: POSTGRES_URL, cIndex: false },
 	{ name: "mysql", kind: "mysql", url: MYSQL_URL },
-	{ name: "redis", kind: "redis", url: REDIS_URL },
 ];
+const STORES: readonly Store[] = [...SQL_STORES, { name: "redis", kind: "redis", url: REDIS_URL }];
 
 /** A session header, optionally naming the session its conversation continues. */
 function header(id: string, cwd: string, timestamp: string, continuationOf?: string) {
@@ -103,12 +104,12 @@ afterEach(async () => {
 });
 
 /**
- * A store (one of {@link STORES}, which keep an id table, or file storage, which keeps none), a store to open beside it
- * on the same tables or keys, a way to set a stored file's mtime directly, and their disposal.
+ * A store (one of {@link STORES}, or file storage), a store to open beside it on the same tables or keys, a way to
+ * set a stored file's mtime directly, and their disposal.
  *
  * `setMtime` restores the first write's time after a rewrite, so the stale-cache cases keep both size and mtime.
  */
-async function openStore(store: (typeof STORES)[number] | { kind: "file" }): Promise<{
+async function openStore(store: Store | { kind: "file" }): Promise<{
 	storage: SessionStorage;
 	another(): Promise<SessionStorage>;
 	setMtime(file: string, mtimeMs: number): Promise<void>;
@@ -154,7 +155,7 @@ async function openStore(store: (typeof STORES)[number] | { kind: "file" }): Pro
 }
 
 describe("a whole session id found by the id table", () => {
-	for (const store of STORES) {
+	for (const store of SQL_STORES) {
 		for (const scope of ["the launch directory", "another project's directory"] as const) {
 			it.skipIf(!store.url)(
 				`finds a file in ${scope} whose header holds the id, though its generated name records another, on ${store.name}`,
@@ -555,7 +556,7 @@ describe("a leading BOM is stored text, not part of a session header", () => {
 			60_000,
 		);
 	}
-	for (const store of STORES) {
+	for (const store of SQL_STORES) {
 		// If this regresses, a transcript the open streams, whose stored bytes start with a byte order mark and then
 		// the header of X, opens as X but no listing names it, so the picker and ACP's load by id cannot reach it.
 		it.skipIf(!store.url)(

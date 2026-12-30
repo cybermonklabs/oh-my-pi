@@ -22,7 +22,6 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
 import type { SystemPromptSource } from "./context-usage";
@@ -632,8 +631,8 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
-	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and `/tan` clones. */
-	spawnSpec?: SubagentSpawnSpec;
+	/** Plain-data spawn inputs that some builds store. Kept as stored, so that a build that reads them still finds them. */
+	spawnSpec?: Record<string, unknown>;
 	/**
 	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
 	 * call whose cell spawned it). `omp --restore` reads it to tell which cut-off call started a

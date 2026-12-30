@@ -2,6 +2,9 @@
  * Regression: `--resume <id>` must open a cross-project session in its recorded cwd instead of prompting to
  * fork it into the launch directory. When the recorded directory no longer exists (moved/renamed worktree),
  * `--resume <id>` offers to *move* (re-root) the session rather than opening against a missing directory.
+ *
+ * Prefix cases stub `resolveResumeTarget` with a cross-project match and no continuation. A separate case
+ * exercises the real lookup against a stored cross-project session, including the recorded-cwd decision.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -87,7 +90,7 @@ async function mockGlobalMatch(cwd: string, { write = true } = {}): Promise<Sess
 			`${JSON.stringify({ type: "session", id: SESSION_ID, cwd, timestamp: new Date(0).toISOString() })}\n`,
 		);
 	}
-	vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "global", session });
+	vi.spyOn(sessionListingModule, "resolveResumeTarget").mockResolvedValue({ session });
 	return session;
 }
 
@@ -117,6 +120,32 @@ it("createSessionManager opens a cross-project journal in its recorded cwd witho
 		await result.close();
 	}
 	expect(movePrompt).not.toHaveBeenCalled();
+});
+
+it("createSessionManager opens a session found by the real lookup in another project's directory in its recorded cwd without a relocation prompt", async () => {
+	const existingProject = await tempRoot("omp-xproj-");
+	const other = SessionManager.create(existingProject);
+	other.appendMessage({ role: "user", content: "in the other project", timestamp: 1 });
+	// A session with no assistant turn is written only when asked to.
+	await other.ensureOnDisk();
+	await other.flush();
+	const file = other.getSessionFile();
+	if (!file || !fs.existsSync(file)) throw new Error("Expected persisted session file");
+	const prefix = other.getSessionId().slice(0, 8);
+	await other.close();
+	const movePrompt = vi.fn(async () => "declined" as const);
+	// A spy that calls through: the lookup that runs is the real one.
+	const lookup = vi.spyOn(sessionListingModule, "resolveResumeTarget");
+	const result = await createSessionManager(buildArgs(prefix), "/current/project", stubSettings, movePrompt);
+	if (!result) throw new Error("Expected resumed session manager");
+	try {
+		expect(result.getSessionFile()).toBe(file);
+		expect(result.getCwd()).toBe(existingProject);
+	} finally {
+		await result.close();
+	}
+	expect(movePrompt).not.toHaveBeenCalled();
+	expect(lookup).toHaveBeenCalledTimes(1);
 });
 
 it.each([
@@ -184,6 +213,49 @@ describe("runRootCommand — cross-project --resume", () => {
 		return { parsed, managerCwd: manager?.getCwd() };
 	}
 	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
+
+	it.each(["same", "different"])(
+		"keeps the launch directory and session file on a %s-directory resume",
+		async kind => {
+			const session = await mockGlobalMatch(resumedProject);
+			const launch = kind === "same" ? resumedProject : launchProject;
+			const settings = isolatedSettings();
+			const rawArgs = ["--cwd", launch, "--resume", session.path, "--resume-in-cwd", "--print"];
+			const parsed = parseArgs(rawArgs);
+			expect(parsed.resumeInCwd).toBe(true);
+			Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
+			const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+			const stopped = new Error("stop after session options");
+			let manager: SessionManager | undefined;
+			let selectedCwd: string | undefined;
+			try {
+				await expect(
+					runRootCommand(parsed, rawArgs, {
+						discoverAuthStorage: async () => authStorage,
+						settings,
+						createAgentSession: async options => {
+							manager = options?.sessionManager;
+							selectedCwd = options?.cwd;
+							throw stopped;
+						},
+					}),
+				).rejects.toBe(stopped);
+				expect(samePath(process.cwd(), launch)).toBe(true);
+				expect(selectedCwd).toBe(launch);
+				expect(manager?.getCwd()).toBe(launch);
+				expect(manager?.getSessionId()).toBe(session.id);
+				expect(manager?.getSessionFile()).toBe(session.path);
+				if (kind === "same") {
+					await manager?.setAdditionalDirectories([launchProject]);
+					expect(manager?.getHeader()?.additionalDirectories).toEqual([launchProject]);
+				}
+			} finally {
+				authStorage.close();
+				await manager?.close();
+			}
+		},
+		15_000,
+	);
 
 	it("uses the destination cwd after access returns during resume", async () => {
 		const settings = isolatedSettings();
@@ -301,7 +373,7 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		};
 		await moved.close();
 		expect(fs.existsSync(missingProject)).toBe(false);
-		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "local", session });
+		vi.spyOn(sessionListingModule, "resolveResumeTarget").mockResolvedValue({ session });
 
 		const movePrompt = vi.fn(async () => "accepted" as const);
 		const result = (await createSessionManager(

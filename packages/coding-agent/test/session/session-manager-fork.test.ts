@@ -15,7 +15,6 @@ import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
 	type SessionHeader,
-	type SessionInitEntry,
 	type SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -28,7 +27,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
-import type { SubagentSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { getAgentDir, getTerminalSessionsDir, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 type Json = Record<string, unknown>;
@@ -180,69 +178,6 @@ describe("SessionManager.forkFrom", () => {
 
 		const skipped = await fork(source, "skipped", { copyArtifacts: false });
 		expect(await Bun.file(path.join(skipped.artifactsDir, "1.read.log")).exists()).toBe(false);
-	});
-
-	it("a plain fork of a subagent transcript keeps its session_init's spawn spec", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-spawn-spec-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const spawnSpec: SubagentSpawnSpec = {
-			v: 1,
-			model: "anthropic/claude-sonnet-4-5",
-			thinkingLevel: null,
-			perCallModel: false,
-			settings: { layers: { global: {}, overrides: {}, derived: false } },
-			tools: { toolNames: ["read"], mountedToolNames: [], keepTodo: false, customTools: [] },
-			policy: { cwd, taskDepth: 1 },
-			identity: { agentId: "Child", parentAgentId: "Main" },
-			prompt: {
-				id: "Child",
-				agentSystemPrompt: "agent prompt",
-				context: "",
-				planReference: "",
-				planReferencePath: "",
-				worktree: "",
-				cwd,
-				structured: true,
-				outputSchemaOverridesAgent: false,
-				ircEnabled: false,
-			},
-			wake: { agent: { name: "task", description: "", source: "bundled" } },
-		};
-		const sourceHeader: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "subagent-source",
-			timestamp,
-			cwd,
-		};
-		const init: SessionInitEntry = {
-			type: "session_init",
-			id: "child-init",
-			parentId: null,
-			timestamp,
-			systemPrompt: ["child prompt"],
-			task: "child task",
-			tools: ["read"],
-			agent: "task",
-			spawnSpec,
-		};
-		await Bun.write(sourceFile, `${[sourceHeader, init].map(entry => JSON.stringify(entry)).join("\n")}\n`);
-
-		const plain = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
-			copyArtifacts: false,
-			suppressBreadcrumb: true,
-		});
-		try {
-			const plainFile = plain.getSessionFile();
-			if (!plainFile) throw new Error("expected forked session file");
-			expect((await SessionManager.peekSessionInit(plainFile))?.init?.spawnSpec).toEqual(spawnSpec);
-		} finally {
-			await plain.close();
-		}
 	});
 
 	it("does not copy artifacts when the caller opts out", async () => {
@@ -735,7 +670,8 @@ describe("SessionManager.forkFrom", () => {
 });
 
 describe("fork copies of saved history", () => {
-	// A trailing space survives only a byte copy: serializing the entries again drops it.
+	// A fork writes each saved entry again, through the store's mask: every field of it, in the source's order. The
+	// space after each source line shows that the line was written anew, not copied.
 	const history = [
 		message("u1", null, user("first")),
 		message("a1", "u1", assistant([toolCall("call-1")])),
@@ -743,6 +679,7 @@ describe("fork copies of saved history", () => {
 		message("a2", "r1", assistant([{ type: "text", text: "ok" }], "stop")),
 	];
 
+	/** A source whose lines end in a space, and `body`, the lines its entries are written as. */
 	async function writeSpacedSource(root: string, entries: readonly Json[]) {
 		const source = await writeSource(root, "spaced-parent", entries);
 		const header = {
@@ -752,9 +689,9 @@ describe("fork copies of saved history", () => {
 			timestamp,
 			cwd: source.cwd,
 		};
-		const body = entries.map(entry => `${JSON.stringify(entry)} \n`).join("");
-		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${body}`);
-		return { ...source, body };
+		const lines = entries.map(entry => JSON.stringify(entry));
+		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${lines.map(line => `${line} \n`).join("")}`);
+		return { ...source, body: lines.map(line => `${line}\n`).join("") };
 	}
 
 	/** A session file's bytes after its title slot and header lines. */
@@ -765,8 +702,8 @@ describe("fork copies of saved history", () => {
 		return lines.slice(headerAt + 1).join("\n");
 	}
 
-	it("keeps the source's entry lines byte for byte and appends after them", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-");
+	it("writes the source's entries with every field as it was and appends after them", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-");
 		const source = await writeSpacedSource(tempDir.path(), history);
 		const { manager, file } = await fork(source, "copied");
 		expect(await entryBytes(file)).toBe(source.body);
@@ -778,8 +715,26 @@ describe("fork copies of saved history", () => {
 		expect(reopened.at(-1)).toMatchObject({ type: "custom", customType: "after-fork", parentId: "a2" });
 	});
 
-	it("copies an open session's saved lines on an in-session fork", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-live-");
+	it("gives back the claim of a fork that could not be written, so the same id can be tried again", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-claim-");
+		const source = await writeSpacedSource(tempDir.path(), history);
+		const sessionFile = path.join(tempDir.path(), "fork.jsonl");
+		await fs.writeFile(sessionFile, "another file\n");
+		const forkUnder = (sessionId: string) =>
+			SessionManager.forkFrom(source.sourceFile, tempDir.path(), source.sessionDir, undefined, {
+				sessionFile,
+				sessionId,
+			});
+		const sessionId = Bun.randomUUIDv7();
+		await expect(forkUnder(sessionId)).rejects.toThrow();
+		await fs.unlink(sessionFile);
+		const second = await forkUnder(sessionId);
+		expect(second.getSessionId()).toBe(sessionId);
+		await second.close();
+	});
+
+	it("writes an open session's saved entries on an in-session fork", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-live-");
 		const source = await writeSpacedSource(tempDir.path(), history);
 		const manager = await SessionManager.open(source.sourceFile, source.sessionDir);
 		const forked = await manager.fork();
@@ -789,8 +744,8 @@ describe("fork copies of saved history", () => {
 		await manager.close();
 	});
 
-	it("serializes the repaired tail after the copied lines", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-tail-");
+	it("writes the repaired tail after the source's entries", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-tail-");
 		const pending = [message("u1", null, user("run it")), message("a1", "u1", assistant([toolCall("call-live")]))];
 		const source = await writeSpacedSource(tempDir.path(), pending);
 		const { file } = await fork(source, "repaired", { repairInterruptedTail: true });

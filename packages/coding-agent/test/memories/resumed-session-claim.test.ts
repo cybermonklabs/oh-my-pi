@@ -1,3 +1,4 @@
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -56,6 +57,7 @@ async function startup(project: string, id: string): Promise<void> {
 			getSessionDir: () => folder(project),
 			getSessionId: () => id,
 			getCwd: () => path.join(dir, project),
+			getStorage: () => new FileSessionStorage(),
 			getBranch: () => [],
 			appendCustomEntry: () => "",
 		},

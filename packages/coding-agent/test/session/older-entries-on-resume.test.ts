@@ -1,8 +1,8 @@
 /**
  * What a resumed session takes over from entries before its newest compaction's cut, whose bodies the open leaves in
  * the cold store: the secrets it may use, the wire ids it must not give out again and the to-do list come from its own
- * branch, a route's cooldown from any branch of the file. The session's other branch, which was left, names a secret,
- * a higher wire id and a newer to-do list of its own. An extension reads all of those entries as soon as it starts.
+ * branch. The session's other branch, which was left, names a secret, a higher wire id and a newer to-do list of its
+ * own. An extension reads all of those entries as soon as it starts.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -10,7 +10,6 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { UserSecretStore } from "@oh-my-pi/pi-coding-agent/secrets/store";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { MODEL_COOLDOWN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { type SessionEntry, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -28,9 +27,6 @@ import {
 	openAgentSession,
 	user,
 } from "./resume-tail-fixture";
-
-const COOLED_ROUTE = "anthropic/claude-sonnet-4-6";
-const COOLED_UNTIL = Date.now() + 60 * 60_000;
 
 function ask(session: SessionManager, text: string, richText: readonly RichTextPart[]): string {
 	return session.appendMessage({ ...user(text), richText });
@@ -75,12 +71,6 @@ async function writeSession(dir: string): Promise<string> {
 	]);
 	session.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
 		phases: [{ name: "Left", tasks: [{ content: "Left behind", status: "pending" }] }],
-	});
-	session.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, {
-		route: COOLED_ROUTE,
-		untilMs: COOLED_UNTIL,
-		cause: "rate limited",
-		rateLimited: true,
 	});
 
 	session.branch(taken);
@@ -170,19 +160,6 @@ describe("a resumed session with a compaction and a branch that was left", () =>
 				await run("/todo");
 				expect(output[0]).toBe("# Build\n- [ ] Wire setup\n- [ ] Ship it");
 				expect(output.at(-1)).toContain("- [x] Wire setup");
-			}),
-		60_000,
-	);
-
-	it(
-		"keeps a route cooling that a turn on the left branch recorded",
-		() =>
-			resumed(({ session }) => {
-				expect(session.modelRegistry.selectorSuppression(COOLED_ROUTE)).toMatchObject({
-					untilMs: COOLED_UNTIL,
-					cause: "rate limited",
-					rateLimited: true,
-				});
 			}),
 		60_000,
 	);

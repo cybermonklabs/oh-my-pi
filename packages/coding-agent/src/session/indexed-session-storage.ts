@@ -111,13 +111,10 @@ export interface SessionStorageStoredWindow {
 
 /**
  * What {@link SessionStorageBackend.readChunks} yields first, before any
- * byte: the title metadata of the snapshot its bytes come from, and, with
- * {@link SessionStorageBackend.readsStoredRows}, that snapshot's stored size
- * and time.
+ * byte: the title metadata of the snapshot its bytes come from.
  */
 export interface SessionStorageChunksStart {
 	readonly title: SessionStorageReadTitle;
-	readonly stored?: { readonly size: number; readonly mtimeMs: number };
 }
 
 /** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
@@ -152,11 +149,11 @@ export interface SessionStorageBackend {
 	 */
 	readonly scopeReads?: "range" | "scan";
 	/**
-	 * Set when {@link readFull} gives the session's stored time with its bytes, and the start record of
-	 * {@link readChunks} its stored size and time, each from the read that gives the bytes: the row a scoped
-	 * {@link loadIndex} of the path would give. The storage then reads a path afresh with its bytes
-	 * ({@link IndexedSessionStorage.readTextRefreshing}, {@link IndexedSessionStorage.readChunksRefreshing}).
-	 * Only a backend with {@link readChunks} and {@link scopeReads} `"range"` sets it.
+	 * Set when {@link readFull} gives the session's stored time with its bytes, from the read that gives the bytes:
+	 * with their length, the row a scoped {@link loadIndex} of the path would give. The storage then reads a path
+	 * afresh with its bytes ({@link IndexedSessionStorage.readTextRefreshing}). Only a backend with
+	 * {@link scopeReads} `"range"` and no {@link readChunks} sets it: a load streams a long session from a storage
+	 * with chunked reads, and those give no such row.
 	 */
 	readonly readsStoredRows?: boolean;
 	/**
@@ -167,15 +164,6 @@ export interface SessionStorageBackend {
 	claimsPath?(path: string): boolean;
 	/** The stored text and its title metadata, from one read; `null` when `path` holds no session. */
 	readFull(path: string): Promise<SessionStorageFullRead | null>;
-	/**
-	 * Optional capped form used only by the refreshing loader: return the full read below `maxBytes`, or
-	 * only the newly observed size and time at or above it, never returning a large body to the process.
-	 * Absence and read errors follow `readFull`. Existing backends need not implement it.
-	 */
-	readFullCapped?(
-		path: string,
-		maxBytes: number,
-	): Promise<SessionStorageFullRead | { size: number; mtimeMs: number } | null>;
 	/**
 	 * At most the first `prefixBytes` and the last `suffixBytes` of the
 	 * stored bytes, as text, and the title metadata, from one read. Each count
@@ -233,14 +221,13 @@ export interface SessionStorageBackend {
 	 * fails as a conflict): what {@link readFull} returns from that offset,
 	 * without holding it whole. With `maxBytes` (a whole number
 	 * {@link byteLimit} gave), at most that many of them, and the store
-	 * fetches no stored byte past them, except Redis, which may fetch up to 3
-	 * so that the last character its window decodes stays whole, and yields
-	 * none of them. A backend that ignores `maxBytes` (one written before it)
-	 * may fetch and yield bytes past it: the storage's stored view yields none
-	 * of them and closes the read at the first chunk that crosses the limit,
-	 * though the backend may have fetched more by then. Iterating rejects
-	 * with ENOENT when `path` holds no session. Optional: without it the
-	 * storage has no readChunks, and its callers read the whole text.
+	 * fetches no stored byte past them. A backend that ignores `maxBytes` (one
+	 * written before it) may fetch and yield bytes past it: the storage's
+	 * stored view yields none of them and closes the read at the first chunk
+	 * that crosses the limit, though the backend may have fetched more by then.
+	 * Iterating rejects with ENOENT when `path` holds no session. Optional:
+	 * without it the storage has no readChunks, and its callers read the whole
+	 * text.
 	 */
 	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
@@ -338,11 +325,10 @@ export interface SessionStorageBackend {
 	 */
 	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
-	 * {@link loadIndex} of `scope` and {@link findPathsById} of `id`, both from one read of the store, in which the
-	 * backend decides afresh, at every call, whether its id table may be read (Redis: the path index's mark, read in
-	 * the script that reads the rows). Optional: without it the storage makes the two reads. Only a backend with
+	 * {@link loadIndex} of `scope` and {@link findPathsById} of `id`, both from one read of the store. When `found`
+	 * is `undefined`, as from Redis, which keeps no id table, `rows` also includes every path under `fallbackDirs`,
+	 * each a directory key prefix. Optional: without it the storage makes the two reads. Only a backend with
 	 * {@link scopeReads} `"range"` implements it.
-	 * When `found` is undefined, `rows` also includes every path under `fallbackDirs`, each a directory key prefix.
 	 */
 	loadIndexAndFindPathsById?(
 		scope: SessionStorageBackendScope,
@@ -945,15 +931,6 @@ function chunkReads(
 	return reads;
 }
 
-/** A chunked read whose first item, its start record, was read already: that item, then the rest of `rest`. */
-async function* resumedChunks(
-	first: SessionStorageChunk,
-	rest: AsyncIterator<SessionStorageChunk>,
-): AsyncGenerator<SessionStorageChunk> {
-	yield first;
-	for (let next = await rest.next(); !next.done; next = await rest.next()) yield next.value;
-}
-
 /** {@link SessionStorage.readTextRefreshing} of `stored`, a refreshing whole read as stored: its display text, or with `"stored"` the read. */
 function refreshingTextReads(
 	stored: (path: string) => Promise<SessionStorageFullRead>,
@@ -964,39 +941,6 @@ function refreshingTextReads(
 		const read = await stored(path);
 		if (view === "stored") return read;
 		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
-	}
-	return reads;
-}
-
-/** {@link SessionStorage.readTextRefreshingCapped} of `stored`, as {@link refreshingTextReads} gives a whole read. */
-function refreshingCappedTextReads(
-	stored: (path: string, maxBytes: number) => Promise<SessionStorageFullRead | undefined>,
-): NonNullable<SessionStorage["readTextRefreshingCapped"]> {
-	function reads(path: string, maxBytes: number): Promise<string | undefined>;
-	function reads(path: string, maxBytes: number, view: "stored"): Promise<SessionStorageFullRead | undefined>;
-	async function reads(
-		path: string,
-		maxBytes: number,
-		view?: "stored",
-	): Promise<string | SessionStorageFullRead | undefined> {
-		const read = await stored(path, maxBytes);
-		if (view === "stored" || read === undefined) return read;
-		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
-	}
-	return reads;
-}
-
-/**
- * {@link SessionStorage.readChunksRefreshing} of `stored`, a refreshing chunked read as stored: the bytes with the
- * title slot its start record's title makes laid over their head, or with `"stored"` the read's own items.
- */
-function refreshingChunkReads(
-	stored: (path: string) => AsyncIterable<SessionStorageChunk>,
-): NonNullable<SessionStorage["readChunksRefreshing"]> {
-	function reads(path: string): AsyncIterable<Uint8Array>;
-	function reads(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
-	function reads(path: string, view?: "stored"): AsyncIterable<SessionStorageChunk> {
-		return view === "stored" ? stored(path) : titledChunks(stored(path), 0);
 	}
 	return reads;
 }
@@ -1045,8 +989,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly readChunks?: SessionStorage["readChunks"];
 	/**
-	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend reads a scope and the id table in
-	 * one read ({@link SessionStorageBackend.loadIndexAndFindPathsById}).
+	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend does both in one read
+	 * ({@link SessionStorageBackend.loadIndexAndFindPathsById}).
 	 */
 	readonly refreshAndFindPathsById?: (
 		scope: SessionStorageScope,
@@ -1054,18 +998,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		fallbackDirs?: readonly string[],
 	) => Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
-	 * {@link SessionStorage.readTextRefreshing}. Set only when the backend's reads give a path's stored row with its
-	 * bytes ({@link SessionStorageBackend.readsStoredRows}), as {@link readChunksRefreshing} is. With the `"stored"`
-	 * view, the stored text and its title metadata from the same read, as {@link readText} gives them.
+	 * {@link SessionStorage.readTextRefreshing}. Set only when the backend's whole read gives a path's stored row
+	 * with its bytes ({@link SessionStorageBackend.readsStoredRows}). With the `"stored"` view, the stored text and
+	 * its title metadata from the same read, as {@link readText} gives them.
 	 */
 	readonly readTextRefreshing?: SessionStorage["readTextRefreshing"];
-	/** @internal The loader's optional size-capped refreshing read; public whole reads remain uncapped. */
-	readonly readTextRefreshingCapped?: SessionStorage["readTextRefreshingCapped"];
-	/**
-	 * {@link SessionStorage.readChunksRefreshing}, set as {@link readTextRefreshing} is. With the `"stored"` view, the
-	 * backend's start record, then the stored bytes, as {@link readChunks} gives them.
-	 */
-	readonly readChunksRefreshing?: SessionStorage["readChunksRefreshing"];
 	readonly #backend: SessionStorageBackend;
 	/** The bodies of this store's full writes. */
 	readonly #bodies: FullBodies;
@@ -1167,14 +1104,8 @@ export class IndexedSessionStorage implements SessionStorage {
 						fallbackDirs,
 					);
 			}
-			if (backend.readsStoredRows && backend.readChunks) {
+			if (backend.readsStoredRows) {
 				this.readTextRefreshing = refreshingTextReads(path => this.#readTextRefreshing(path));
-				this.readChunksRefreshing = refreshingChunkReads(path => this.#readChunksRefreshing(path));
-				if (backend.readFullCapped) {
-					this.readTextRefreshingCapped = refreshingCappedTextReads((path, maxBytes) =>
-						this.#readTextRefreshing(path, maxBytes),
-					);
-				}
 			}
 		}
 	}
@@ -1976,69 +1907,26 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link SessionStorage.readTextRefreshing}, as stored: {@link readText} of `path` with its `"stored"` view, from
 	 * the backend whether or not the view holds it, after this storage's own queued writes of it, whose read also
 	 * gives the session's stored time ({@link SessionStorageBackend.readsStoredRows}); the stored text's byte length
-	 * is its size. With `maxBytes`, `undefined` for a session of that many bytes or more, whose row the view takes.
+	 * is its size.
 	 */
-	async #readTextRefreshing(path: string): Promise<SessionStorageFullRead>;
-	async #readTextRefreshing(path: string, maxBytes: number): Promise<SessionStorageFullRead | undefined>;
-	async #readTextRefreshing(path: string, maxBytes?: number): Promise<SessionStorageFullRead | undefined> {
+	async #readTextRefreshing(path: string): Promise<SessionStorageFullRead> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#awaitPath(path);
 		// The read the merge below runs.
-		const fresh: { read?: SessionStorageFullRead | { size: number; mtimeMs: number } | null } = {};
+		const fresh: { read?: SessionStorageFullRead | null } = {};
 		await this.#refreshFromRead(path, async () => {
-			const read =
-				maxBytes === undefined
-					? await this.#backend.readFull(path)
-					: await this.#backend.readFullCapped!(path, maxBytes);
+			const read = await this.#backend.readFull(path);
 			fresh.read = read;
 			if (!read) return null;
 			const mtimeMs = read.mtimeMs;
 			if (mtimeMs === undefined) {
 				throw new Error(`The session store's full read of ${path} returned no stored time`);
 			}
-			return { path, size: "text" in read ? Buffer.byteLength(read.text, "utf-8") : read.size, mtimeMs };
+			return { path, size: Buffer.byteLength(read.text, "utf-8"), mtimeMs };
 		});
 		const read = fresh.read;
 		if (!read) throw enoent(path);
-		if (!("text" in read)) return undefined;
 		return { text: read.text, title: read.title };
-	}
-
-	/**
-	 * {@link SessionStorage.readChunksRefreshing}, as stored: {@link readChunks} of `path` from its start with its
-	 * `"stored"` view, from the backend whether or not the view holds it, after this storage's own queued writes of
-	 * it; the start record of the backend's read gives the session's stored size and time
-	 * ({@link SessionStorageBackend.readsStoredRows}), which the view takes before the start record is yielded.
-	 */
-	async *#readChunksRefreshing(path: string): AsyncGenerator<SessionStorageChunk> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#awaitPath(path);
-		const chunks = this.#backendChunks(path, 0)[Symbol.asyncIterator]();
-		try {
-			// The start record the merge below reads.
-			const fresh: { start?: SessionStorageChunksStart } = {};
-			await this.#refreshFromRead(path, async () => {
-				let first: IteratorResult<SessionStorageChunk>;
-				try {
-					first = await chunks.next();
-				} catch (err) {
-					// The store holds no session there: the merge drops the path.
-					if (isEnoent(err)) return null;
-					throw err;
-				}
-				if (first.done || first.value instanceof Uint8Array || !first.value.stored) {
-					throw new Error(`The session store's chunked read of ${path} began with no stored size and time`);
-				}
-				fresh.start = first.value;
-				return { path, ...first.value.stored };
-			});
-			const start = fresh.start;
-			if (!start) throw enoent(path);
-			yield* resumedChunks(start, chunks);
-		} finally {
-			// A consumer that stops early closes the backend's read too.
-			await chunks.return?.();
-		}
 	}
 
 	/** Whether the store holds `path`, read by its key first when it is not loaded. */

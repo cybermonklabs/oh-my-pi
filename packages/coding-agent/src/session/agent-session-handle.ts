@@ -29,6 +29,7 @@ import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -59,6 +60,7 @@ import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 import type { TranscriptViewOptions } from "./transcript-view";
 
 /** What a session hands the subagents below it, as it stands when read. */
@@ -225,6 +227,15 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */
+	getEntriesView?(): readonly SessionEntry[];
+	/**
+	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
+	 * worker-homed mirror, whose readers read its entries.
+	 */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	/** {@link getBranch} at the current leaf without the copy (`SessionManager.getBranchView`). Absent on a mirror. */
+	getBranchView?(): readonly SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
@@ -258,6 +269,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	storeMask(): SessionStoreMask | null;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */

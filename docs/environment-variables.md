@@ -166,6 +166,17 @@ When the broker is enabled, the local SQLite credential store is bypassed and al
 
 The gateway has no dedicated env vars — it inherits `OMP_AUTH_BROKER_*`. Its own inbound bearer token lives at `<config-dir>/auth-gateway.token` and is managed via `omp auth-gateway token`.
 
+### Session storage
+
+Sessions persist to JSONL files by default. `session.storage: sql` (or `OMP_SESSION_STORAGE=sql`) stores each session as rows in PostgreSQL, MySQL or SQLite tables instead; see [`session.md`](./session.md#storage-abstractions).
+
+| Variable | Used for | Notes / precedence |
+| --- | --- | --- |
+| `OMP_SESSION_STORAGE` | `file` (default) or `sql`: where sessions are stored | Wins over `session.storage` in `config.yml`. Any other value refuses to start. |
+| `OMP_SESSION_SQL_DSN_FILE` | Path of a file whose trimmed contents are the database connection URL. Required with SQL storage, here or as `session.sql.dsnFile` | Wins over `session.sql.dsnFile`. The file, not the environment, carries the credential; keep it `0600`. A missing, unreadable or blank file, or a database that refuses the connection, refuses to start with exit 1, naming the variable (or setting) and the path plus the driver's error, never the connection string and never a fallback to files. |
+| `OMP_SESSION_SQL_CREATE_TABLE` | `0` or `false` opens the SQL store without making tables or indexes | The store refuses to start until its tables exist, and runs without the id table where there is none. For a login that may not create objects; the tables' owner makes them (see [SQL session storage](./session.md#sql-session-storage)). |
+| `OMP_SESSION_EXCLUSIVE` | `1`: this process keeps the session id its launcher gave it | An explicit resume claims the session before `session_start`, waiting up to 35 s. A session another process still holds, a claim it loses, or a file another writer changed ends the process non-zero instead of moving the session to a new id (see [session.md](./session.md#durability-operations)). |
+
 ---
 
 ## 2) Provider-specific runtime configuration

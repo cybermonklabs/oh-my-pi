@@ -14,7 +14,17 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, isEnoent, readFileRange, readLines } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatch,
+	entryAcceptsPatch,
+	entryPatchesOf,
+	entryPatchMarkerAt,
+	entryPatchTargetId,
+	isEntryPatchRecord,
+	setPatchedFields,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	AgentType,
 	MessageStatsInput,
@@ -575,7 +585,8 @@ function parseJsonLine(bytes: Uint8Array, start: number, end: number): SessionEn
 	}
 }
 
-function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry) => void): number {
+/** Visit each well-formed entry of `bytes` with the offset of its line; returns the bytes read. */
+function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry, at: number) => void): number {
 	let cursor = 0;
 	let read = 0;
 
@@ -585,7 +596,7 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 		const lineEnd = hasNewline ? newline : bytes.length;
 		const entry = parseJsonLine(bytes, cursor, lineEnd);
 		if (entry) {
-			visit(entry);
+			visit(entry, cursor);
 			read = hasNewline ? newline + 1 : lineEnd;
 		} else if (hasNewline) {
 			read = newline + 1;
@@ -598,11 +609,128 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 	return read;
 }
 
-/** Parse every well-formed entry in a transcript buffer (malformed lines skipped). */
+/** Patches of a transcript's `entry_patch` records, by the id of the entry each names, in file order. */
+type EntryPatchesById = Map<string, EntryPatch[]>;
+
+/** The patches of `entry` when it is a well-formed `entry_patch` record. */
+function recordPatches(entry: SessionEntry): readonly EntryPatch[] {
+	if (!isEntryPatchRecord(entry)) return [];
+	return entryPatchesOf(entry) ?? [];
+}
+
+/** Parse only lines that hold a record's marker when collecting their patches. */
+function collectEntryPatches(bytes: Uint8Array): EntryPatchesById {
+	const byId: EntryPatchesById = new Map();
+	let at = entryPatchMarkerAt(bytes);
+	while (at !== -1) {
+		const newline = bytes.indexOf(LF, at);
+		const entry = parseJsonLine(bytes, bytes.lastIndexOf(LF, at) + 1, newline === -1 ? bytes.length : newline);
+		for (const patch of entry ? recordPatches(entry) : []) {
+			const held = byId.get(patch.entryId);
+			if (held) held.push(patch);
+			else byId.set(patch.entryId, [patch]);
+		}
+		at = newline === -1 ? -1 : entryPatchMarkerAt(bytes, newline + 1);
+	}
+	return byId;
+}
+
+const ID_KEY = Buffer.from('"id":');
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const OPEN_BRACE = 0x7b;
+const OPEN_BRACKET = 0x5b;
+
+/** Skip a line only when its first id key is top-level and its plain string value is none of `ids`. */
+function mayNameTarget(text: Buffer, start: number, key: number, end: number, ids: ReadonlySet<string>): boolean {
+	if (text[start] !== OPEN_BRACE) return true;
+	for (let at = start + 1; at < key; at++) if (text[at] === OPEN_BRACE || text[at] === OPEN_BRACKET) return true;
+	let value = key + ID_KEY.length;
+	while (value < end && (text[value] === 0x20 || text[value] === 0x09)) value++;
+	if (text[value] !== QUOTE) return true;
+	const close = text.indexOf(QUOTE, value + 1);
+	if (close === -1 || close >= end || text.subarray(value + 1, close).indexOf(BACKSLASH) !== -1) return true;
+	return ids.has(text.toString("utf8", value + 1, close));
+}
+
+/** Where the last entry of each of `ids` starts, found without parsing ordinary message bodies a second time. */
+function lastEntriesOf(bytes: Uint8Array, ids: ReadonlySet<string>): Map<string, number> {
+	const targetAt = new Map<string, number>();
+	if (ids.size === 0) return targetAt;
+	const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let key = text.indexOf(ID_KEY);
+	while (key !== -1) {
+		const start = text.lastIndexOf(LF, key) + 1;
+		const newline = text.indexOf(LF, key);
+		const end = newline === -1 ? text.length : newline;
+		if (mayNameTarget(text, start, key, end, ids)) {
+			const entry = parseJsonLine(text, start, end);
+			const id = entry ? entryPatchTargetId(entry) : undefined;
+			if (id !== undefined && ids.has(id)) targetAt.set(id, start);
+		}
+		key = newline === -1 ? -1 : text.indexOf(ID_KEY, newline + 1);
+	}
+	return targetAt;
+}
+
+/** Records set fields on the last entry with an id only, as the shared replay does. */
+interface EntryPatches {
+	byId: EntryPatchesById;
+	targetAt: ReadonlyMap<string, number>;
+}
+
+/** Apply accepted patches in file order, so the newest value of a field wins. */
+function setFieldsOf(entry: SessionEntry, patches: readonly EntryPatch[]): void {
+	for (const patch of patches) if (entryAcceptsPatch(entry, patch)) setPatchedFields(entry, patch);
+}
+
+/** Set the fields of `entry`, read at `at` of the bytes `patches` was collected from. */
+function patchEntry(entry: SessionEntry, patches: EntryPatches, at: number): void {
+	if (patches.byId.size === 0) return;
+	const id = entryPatchTargetId(entry);
+	const held = id === undefined ? undefined : patches.byId.get(id);
+	if (held && patches.targetAt.get(id!) === at) setFieldsOf(entry, held);
+}
+
+/** Ids whose patches change a stored row: only message content and snapcompact token counts do. */
+function storedFieldTargets(byId: EntryPatchesById): string[] {
+	const ids: string[] = [];
+	for (const [id, held] of byId) {
+		if (held.some(patch => patch.message?.content !== undefined || patch.entry?.tokensAfter !== undefined)) {
+			ids.push(id);
+		}
+	}
+	return ids;
+}
+
+/** Remove records and reconnect their children as if the patched fields had been written inline. */
+function withoutEntryPatchRecords(entries: readonly SessionEntry[]): SessionEntry[] {
+	const recordParents = new Map<string, string | null>();
+	const kept: SessionEntry[] = [];
+	for (const entry of entries) {
+		if (!isEntryPatchRecord(entry)) kept.push(entry);
+		else if (typeof entry.id === "string")
+			recordParents.set(entry.id, "parentId" in entry && typeof entry.parentId === "string" ? entry.parentId : null);
+	}
+	if (recordParents.size === 0) return kept;
+	for (const entry of kept) {
+		if (!("parentId" in entry) || typeof entry.parentId !== "string") continue;
+		let parentId: string | null = entry.parentId;
+		// Back-to-back passes chain their records; the hop bound stops a cycle.
+		for (let hops = 0; parentId !== null && recordParents.has(parentId) && hops < recordParents.size; hops++) {
+			parentId = recordParents.get(parentId) ?? null;
+		}
+		entry.parentId = parentId;
+	}
+	return kept;
+}
+
+/** Parse every well-formed entry with its records' fields applied, omitting the records (malformed lines skipped). */
 export function parseAllSessionEntries(bytes: Uint8Array): SessionEntry[] {
 	const entries: SessionEntry[] = [];
 	visitSessionEntriesLenient(bytes, entry => entries.push(entry));
-	return entries;
+	applyEntryPatches(entries);
+	return withoutEntryPatchRecords(entries);
 }
 
 /**
@@ -663,15 +791,19 @@ class ReplyTracker {
 function scanPrefixState(
 	bytes: Uint8Array,
 	spotlight: SpotlightCollector,
+	patches: EntryPatches,
 	replies: ReplyTracker,
 	inherited: InheritedPrefix,
 ): ServiceTierByFamily | undefined {
 	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
+	visitSessionEntriesLenient(bytes, (entry, at) => {
 		replies.visit(entry);
 		const inheritedEntry = inherited.visit(entry);
 		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
-		else spotlight.visit(entry, inheritedEntry);
+		else if (!isEntryPatchRecord(entry)) {
+			patchEntry(entry, patches, at);
+			spotlight.visit(entry, inheritedEntry);
+		}
 	});
 	return currentServiceTier;
 }
@@ -792,6 +924,8 @@ export interface SessionParserState {
 	spotlight?: SpotlightParserState;
 	/** Absent in cursors persisted before replies were tracked; such a cursor is rebuilt from the transcript prefix. */
 	pendingReplies?: Record<string, string>;
+	/** Targets of the records read so far that changed a stored row: a later entry sharing such an id takes the fields. */
+	patchTargets?: string[];
 }
 
 export interface ParseSessionResult {
@@ -832,7 +966,10 @@ export function matchesSessionFile(state: SessionParserState, info: nodeFs.Stats
 	return state.ino === info.ino && state.birthtimeMs === info.birthtimeMs;
 }
 
-/** Offset-only callers reconstruct service-tier state once; persisted cursors read only the appended tail. */
+/**
+ * Offset-only callers reconstruct service-tier state once; persisted cursors read only the appended tail. A tail
+ * that changes an entry before it (`entry_patch`) derives the whole transcript again and replaces its rows.
+ */
 export async function parseSessionFile(
 	sessionPath: string,
 	fromOffset = 0,
@@ -860,12 +997,16 @@ export async function parseSessionFile(
 	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
 	let replies = new ReplyTracker();
 	let inherited = new InheritedPrefix();
+	let patches: EntryPatches = { byId: new Map(), targetAt: new Map() };
+	let patchTargets: string[];
 
 	// Reduce each entry immediately so full replays do not retain tool-output/message bodies.
-	const visit = (entry: SessionEntry): void => {
+	const visit = (entry: SessionEntry, at: number): void => {
 		const answered = replies.visit(entry);
 		// The parent's copied calls bill to the parent, whichever transcript syncs first.
 		const inheritedCall = inherited.visit(entry);
+		if (isEntryPatchRecord(entry)) return;
+		patchEntry(entry, patches, at);
 		spotlight.visit(entry, inheritedCall);
 		if (isServiceTierChange(entry)) {
 			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
@@ -962,8 +1103,29 @@ export async function parseSessionFile(
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
+			let readStart = resume ? start : 0;
 			bytes = await file.slice(readStart, info.size).bytes();
+			const tail = bytes.subarray(start - readStart);
+			const tailPatches = collectEntryPatches(tail);
+			const earlierTargets = (resume && state?.patchTargets) || [];
+			const arrived = lastEntriesOf(tail, new Set([...tailPatches.keys(), ...earlierTargets]));
+			if (
+				start > 0 &&
+				(earlierTargets.some(id => arrived.has(id)) || [...tailPatches.keys()].some(id => !arrived.has(id)))
+			) {
+				if (readStart > 0) bytes = await readFileRange(handle, 0, info.size);
+				reset = true;
+				resume = false;
+				start = 0;
+				readStart = 0;
+			}
+			if (bytes.length === tail.length) {
+				patches = { byId: tailPatches, targetAt: arrived };
+			} else {
+				const byId = collectEntryPatches(bytes);
+				patches = { byId, targetAt: lastEntriesOf(bytes, new Set(byId.keys())) };
+			}
+			patchTargets = [...new Set([...(resume ? earlierTargets : []), ...storedFieldTargets(patches.byId)])];
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
@@ -971,10 +1133,11 @@ export async function parseSessionFile(
 			} else {
 				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
 				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
+				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, patches, replies, inherited);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
-			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
+			const tailStart = start - readStart;
+			read = visitSessionEntriesLenient(bytes.subarray(tailStart), (entry, at) => visit(entry, tailStart + at));
 			const newOffset = start + read;
 			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
 			const previous =
@@ -1025,6 +1188,7 @@ export async function parseSessionFile(
 			serviceTier: currentServiceTier ?? null,
 			spotlight: spotlight.state,
 			pendingReplies: replies.state,
+			patchTargets: patchTargets.length > 0 ? patchTargets : undefined,
 		},
 	};
 }
@@ -1125,19 +1289,33 @@ export async function listAllSessionFiles(): Promise<string[]> {
 }
 
 /**
- * Find a specific entry in a session file.
+ * Find the first entry with an id, carrying its records' fields. Records set fields on the last entry
+ * sharing an id only, so a superseded first entry stays as written. A record itself is not an entry.
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
+	let found: SessionEntry | null = null;
+	let superseded = false;
+	const held: EntryPatch[] = [];
+	const idBytes = Buffer.from(JSON.stringify(entryId));
 	try {
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
+			if (found && entryPatchMarkerAt(line) === -1) {
+				if (Buffer.from(line.buffer, line.byteOffset, line.byteLength).indexOf(idBytes) === -1) continue;
+			}
 			const entry = parseJsonLine(line, 0, line.length);
-			if (entry && "id" in entry && entry.id === entryId) {
-				return entry;
+			if (!entry) continue;
+			if (isEntryPatchRecord(entry)) {
+				for (const patch of recordPatches(entry)) if (patch.entryId === entryId) held.push(patch);
+			} else if (!found && "id" in entry && entry.id === entryId) {
+				found = entry;
+			} else if (found && entryPatchTargetId(entry) === entryId) {
+				superseded = true;
 			}
 		}
 	} catch (err) {
 		if (isEnoent(err)) return null;
 		throw err;
 	}
-	return null;
+	if (found && !superseded && entryPatchTargetId(found) !== undefined) setFieldsOf(found, held);
+	return found;
 }

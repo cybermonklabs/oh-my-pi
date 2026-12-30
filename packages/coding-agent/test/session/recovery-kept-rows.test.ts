@@ -18,10 +18,15 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
+	type SessionEntry,
+	type UsageStatistics,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { assistantMsg } from "../utilities";
 import {
 	answer,
 	firstPromptDifference,
@@ -767,6 +772,99 @@ describe("a compaction entry among the rows copied past a dropped turn", () => {
 	}, 60_000);
 });
 
+/** A shake record names the entries it shortens by id, so its copy on the branch names their copies. */
+describe("a shake among the rows copied past a dropped turn", () => {
+	const OUTPUT = "full output ".repeat(100);
+
+	it("shortens the copies, keeps shortening a row the branch kept, and leaves the originals as they were", async () => {
+		using dir = TempDir.createSync("@pi-copied-shake-");
+		const open = { suppressBreadcrumb: true };
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), undefined, open);
+		const reply = (call: string, path = call) => ({
+			...assistantMsg(""),
+			content: [{ type: "toolCall" as const, id: call, name: "read", arguments: { path } }],
+			stopReason: "toolUse" as const,
+		});
+		const result = (call: string) => ({
+			role: "toolResult" as const,
+			toolCallId: call,
+			toolName: "read",
+			content: [{ type: "text" as const, text: OUTPUT }],
+			isError: false,
+			timestamp: 2,
+		});
+		manager.appendMessage(reply("kept"));
+		const keptResult = manager.appendMessage(result("kept"));
+		const dropped = manager.appendMessage({ ...assistantMsg("cut off"), stopReason: "length" });
+		const firstReply = manager.appendMessage(reply("first", OUTPUT));
+		const firstResult = manager.appendMessage(result("first"));
+		const lastReply = manager.appendMessage(reply("last"));
+		const lastResult = manager.appendMessage(result("last"));
+		await manager.appendShakeDelta({
+			at: 5,
+			ops: [
+				{ kind: "prune", entryId: keptResult, toolCallId: "kept", notice: "kept: pruned" },
+				{
+					kind: "toolExchange",
+					entryId: firstResult,
+					assistantId: firstReply,
+					toolCallId: "first",
+					toolName: "read",
+					callTokens: 40,
+					level: "elide",
+					replacement: "first: collapsed",
+					replacementTokens: 2,
+				},
+				{
+					kind: "toolResult",
+					entryId: lastResult,
+					toolCallId: "last",
+					digest: Bun.hash.wyhash(OUTPUT, 0n).toString(16),
+					level: "elide",
+					replacement: "last: elided",
+					replacementTokens: 2,
+				},
+			],
+			anchor: {
+				entryId: lastReply,
+				tokensRemoved: 70,
+				contextSnapshot: { promptTokens: 900, nonMessageTokens: 100 },
+			},
+		});
+		const shaken = manager.getLeafId()!;
+		const record = JSON.stringify(manager.getEntry(shaken));
+		const before = manager.buildSessionContext().messages.filter(message => message.role !== "user");
+
+		await manager.discardEntryDurably(dropped, manager.getBranch().slice(3));
+		const after = manager.buildSessionContext().messages;
+		expect(after).toEqual(before.filter(message => message.role !== "assistant" || message.stopReason !== "length"));
+		expect(JSON.stringify(after)).not.toContain(OUTPUT);
+		expect(JSON.stringify(manager.getEntry(shaken))).toBe(record);
+		await manager.close();
+
+		const reopened = await SessionManager.open(manager.getSessionFile()!, undefined, undefined, open);
+		expect(JSON.parse(JSON.stringify(reopened.buildSessionContext().messages))).toEqual(
+			JSON.parse(JSON.stringify(after)),
+		);
+		await reopened.close();
+	});
+});
+
+/** The record of the first answer a selector's fallback gave names its model change by id, so its copy names the copy. */
+it("a copied model change stays the one its copied record says a fallback served", () => {
+	const manager = SessionManager.inMemory();
+	const prompt = manager.appendMessage({ role: "user", content: "go", timestamp: 1 });
+	const change = manager.appendModelChange("provider/model", "default");
+	const served = manager.appendCustomEntry(SELECTOR_FALLBACK_SERVED_ENTRY_TYPE, { entryId: change });
+	expect(manager.getAfterLastModelChange()).toEqual({ served: true, noticed: false });
+
+	const rows = manager.getBranch().slice(1);
+	manager.branch(prompt);
+	manager.appendEntryCopies(rows);
+	expect(manager.getAfterLastModelChange()).toEqual({ served: true, noticed: false });
+	expect(manager.getEntry(served)).toMatchObject({ data: { entryId: change } });
+});
+
 /** The usage a cache refresh records (`model_usage` with `cacheRefresh`): it read the cached prompt. */
 const REFRESH_USAGE = {
 	input: 3,
@@ -828,14 +926,14 @@ function tokensAndCost(total: UsageStatistics) {
 }
 
 interface CacheTouch {
-	touchedAt: number;
-	refreshMissed: boolean | undefined;
+	touchedAt: number | undefined;
+	refreshMissed: boolean;
 }
 
-/** What the prompt cache reader reads from the branch: when the cached prompt was last touched, and whether a refresh missed. */
+/** What the prompt cache status reads from the branch: when the cached prompt was last touched, and whether a refresh missed. */
 function cacheTouch(session: AgentSession): CacheTouch | undefined {
-	const entry = session.observedPromptCacheEntry();
-	return entry ? { touchedAt: entry.touchedAt, refreshMissed: entry.refreshMissed } : undefined;
+	const status = session.getPromptCacheStatus();
+	return status && { touchedAt: status.touchedAt, refreshMissed: status.reason?.kind === "refresh-missed" };
 }
 
 /**

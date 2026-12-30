@@ -14,6 +14,7 @@ import type {
 	AssistantRetryRecoveryKind,
 	CodexCompactionContext,
 	Effort,
+	Message,
 	Model,
 	ModelUsageHealth,
 	TextContent,
@@ -125,7 +126,12 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import {
+	type CustomMessageEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type SessionEntry,
+	type SessionMessageEntry,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -487,6 +493,13 @@ type PendingRetryError = {
 	note: string;
 };
 
+/** An assistant turn taken off the branch: its entry, the results of its tool calls, and the other rows after it. */
+interface DroppedTurn {
+	readonly entryId: string;
+	readonly results: readonly SessionMessageEntry[];
+	readonly kept: readonly SessionEntry[];
+}
+
 /** How a retry saga's pending error entries are annotated when it closes. */
 type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
 
@@ -535,8 +548,9 @@ export class TurnRecovery {
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
-	 * bound below. Cleared in `resolveRetry()`, which every end of a saga goes through (an answer,
-	 * the exhausted budget, a cancelled wait, an abort), so no turn inherits another turn's walk.
+	 * bound below. Cleared when the saga ends: in `resolveRetry()`, which every end of a saga goes through (an
+	 * answer, the exhausted budget, a cancelled wait, an abort), and which an end that awaits calls as it takes the
+	 * saga (`#takeRetrySaga()`), so no turn inherits another turn's walk and no ending saga clears a newer one's.
 	 */
 	readonly #refusalWalkTried = new Set<string>();
 	/**
@@ -908,14 +922,17 @@ export class TurnRecovery {
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
-		this.#retryAttempt = 0;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: message.errorMessage,
-		});
-		this.#clearPendingRetryErrors();
+		const saga = this.#takeRetrySaga();
+		try {
+			await this.#host.emitSessionEvent({
+				type: "auto_retry_end",
+				success: false,
+				attempt,
+				finalError: message.errorMessage,
+			});
+		} finally {
+			saga.release();
+		}
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -1094,9 +1111,21 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined> {
-		return this.#dropPersistedAssistantTurn(message);
+	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
+	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		this.discardAssistantTurn(message);
+	}
+
+	/**
+	 * {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once: a branch marker
+	 * (`discardEntryDurably`) moves the leaf on disk, so the turn cannot resurface on reload or after a process kill
+	 * when this path appends no successor, and the rows kept after the turn follow the marker.
+	 */
+	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		const dropped = this.#takeOutAssistantTurn(message);
+		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
 
 	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
@@ -1263,9 +1292,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Ends a retry saga: records its outcome in the session (the terminal empty
-	 * error turn, the annotations on the attempts it retried), publishes
-	 * `auto_retry_end`, then resets the saga and resolves `retryPromise`.
+	 * Ends a retry saga: records its outcome in the session (the reworded text of a
+	 * stored failure, the terminal empty error turn, the annotations on the attempts
+	 * it retried), publishes `auto_retry_end`, then resolves `retryPromise`. The close
+	 * takes the saga before its first await ({@link #takeRetrySaga}): a reply that
+	 * settles while the outcome is written finds no open saga and does not close it a
+	 * second time, and a saga that starts meanwhile keeps its own attempt count,
+	 * errors, refusal walk and retry promise.
 	 * Publishing and releasing run in `finally`, so a session write that throws
 	 * (a full disk, an unwritable transcript) still ends the saga before its
 	 * error propagates. Left pending, `retryPromise` keeps the in-flight prompt
@@ -1274,16 +1307,23 @@ export class TurnRecovery {
 	 */
 	async #closeRetrySaga(
 		end: RetrySagaEnd,
-		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
+		record: { terminalTurn?: AssistantMessage; failureText?: string; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
+		const saga = this.#takeRetrySaga();
 		const settled = Promise.withResolvers<void>();
 		const extensionWaitReleased = Promise.withResolvers<void>();
-		this.#closingRetry = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		const closing = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		this.#closingRetry = closing;
 		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
-			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.terminalTurn) {
+				if (record.failureText !== undefined) await this.#rewordFailure(record.terminalTurn, record.failureText);
+				await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
+			}
+			if (record.retryErrors) {
+				retryErrors = await this.#markPendingRetryErrors(saga.pendingRetryErrors, record.retryErrors);
+			}
 		} finally {
 			try {
 				const delivery = this.#host.emitSessionEvent({
@@ -1301,13 +1341,38 @@ export class TurnRecovery {
 				});
 				await Promise.race([delivery, released]);
 			} finally {
-				this.#clearPendingRetryErrors();
-				this.#retryAttempt = 0;
-				this.#closingRetry = undefined;
-				this.resolveRetry();
+				if (this.#closingRetry === closing) this.#closingRetry = undefined;
+				saga.release();
 				settled.resolve();
 			}
 		}
+	}
+
+	/**
+	 * Takes the current retry saga for an end that awaits (a close that writes the
+	 * saga's outcome, a cancelled wait, the publishing of `auto_retry_end`), before
+	 * its first await: sets the attempt count to 0, takes the pending errors,
+	 * clears the refusal walk and detaches the retry promise. `release` resolves
+	 * that promise once the end is done. A reply that settles meanwhile finds no
+	 * open saga, and a saga that starts meanwhile makes a promise, a walk and an
+	 * attempt count of its own, which this end neither resolves nor clears.
+	 */
+	#takeRetrySaga(): { pendingRetryErrors: PendingRetryError[]; release: () => void } {
+		this.#retryAttempt = 0;
+		const pendingRetryErrors = this.#pendingRetryErrors;
+		this.#clearPendingRetryErrors();
+		const promise = this.#retryPromise;
+		const resolve = this.#retryResolve;
+		// Detached first, so resolveRetry() clears only the walk.
+		this.#retryResolve = undefined;
+		this.resolveRetry();
+		return {
+			pendingRetryErrors,
+			release: () => {
+				resolve?.();
+				if (this.#retryPromise === promise) this.#retryPromise = undefined;
+			},
+		};
 	}
 
 	#clearPendingRetryErrors(): void {
@@ -1329,6 +1394,19 @@ export class TurnRecovery {
 		if (!isEmptyErrorTurn(message)) return;
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		this.#host.appendSessionMessage(message);
+	}
+
+	/**
+	 * Rewords the failure of `message`, also in its entry when the turn was stored with the provider's text: that entry
+	 * holds this same message, so without a record a resume shows the first text.
+	 */
+	async #rewordFailure(message: AssistantMessage, errorMessage: string): Promise<void> {
+		if (message.errorMessage === errorMessage) return;
+		message.errorMessage = errorMessage;
+		const { sessionManager } = this.#host;
+		const entryId = this.#host.persistedAssistantEntryId(message);
+		if (entryId === undefined || !sessionManager.getEntry(entryId)) return;
+		await sessionManager.patchEntries([{ entryId, message: { errorMessage } }]);
 	}
 
 	#retryRecoveryKind(
@@ -1391,15 +1469,18 @@ export class TurnRecovery {
 		});
 	}
 
-	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
-		if (this.#pendingRetryErrors.length === 0) return [];
+	async #markPendingRetryErrors(
+		pendingRetryErrors: readonly PendingRetryError[],
+		completion: RetryErrorCompletion,
+	): Promise<RetryErrorUpdate[]> {
+		if (pendingRetryErrors.length === 0) return [];
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
 		for (const entry of branch) {
 			branchById.set(entry.id, entry);
 		}
 		const retryErrors: RetryErrorUpdate[] = [];
-		for (const pending of this.#pendingRetryErrors) {
+		for (const pending of pendingRetryErrors) {
 			let entry = branchById.get(pending.entryId);
 			if (entry?.type !== "message" || entry.message.role !== "assistant") {
 				entry = branch.findLast(
@@ -1437,7 +1518,6 @@ export class TurnRecovery {
 					note: pending.note,
 				};
 			}
-			entry.message.retryRecovery = retryRecovery;
 			retryErrors.push({
 				entryId: entry.id,
 				persistenceKey: pending.persistenceKey,
@@ -1445,9 +1525,9 @@ export class TurnRecovery {
 				retryRecovery,
 			});
 		}
-		if (retryErrors.length > 0) {
-			await this.#host.sessionManager.rewriteEntries();
-		}
+		await this.#host.sessionManager.patchEntries(
+			retryErrors.map(({ entryId, retryRecovery }) => ({ entryId, message: { retryRecovery } })),
+		);
 		return retryErrors;
 	}
 
@@ -1506,33 +1586,40 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 				outputTokens,
 			});
-			await this.#host.emitSessionEvent({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this.#retryAttempt > 0 ? this.#retryAttempt : attempts,
-				finalError,
-			});
-			this.#clearPendingRetryErrors();
-			this.#retryAttempt = 0;
-			this.resolveRetry();
+			const attempt = this.#retryAttempt > 0 ? this.#retryAttempt : attempts;
+			const saga = this.#takeRetrySaga();
+			try {
+				await this.#host.emitSessionEvent({
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError,
+				});
+			} finally {
+				saga.release();
+			}
 			// A turn with no actionable output carries no transcript value, while its
 			// provider usage can anchor the next prompt at the full failed-request size
 			// and re-trigger compaction at the same boundary. Remove every capped
 			// empty output; toolUse orphans still need this for Anthropic history.
-			await this.#dropAssistantTurnDurably(assistantMessage);
+			await this.dropPersistedAssistantTurnDurably(assistantMessage);
 			return "terminal";
 		}
 		// The reparented leaf must be durably persisted before the retry continues:
 		// the loader rebuilds the active branch from the last physical entry, so an
 		// in-memory-only reparent lets the empty stop resurface on reload or after
 		// a mid-retry process kill.
-		await this.#dropAssistantTurnDurably(assistantMessage);
-		this.#host.agent.appendMessage({
+		await this.dropPersistedAssistantTurnDurably(assistantMessage);
+		// The reminder goes to the session too, as the hidden message it is, as the length-stop retry's does
+		// (`SessionMaintenance.checkCompaction`): a reopened session sends it where the live requests did.
+		const reminder: Message = {
 			role: "developer",
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		});
+		};
+		this.#host.agent.appendMessage(reminder);
+		this.#host.sessionManager.appendMessage(reminder);
 		logger.info("Empty-stop retry scheduled", {
 			attempt: this.#emptyStopRetryCount,
 			maxAttempts: EMPTY_STOP_MAX_RETRIES,
@@ -2023,30 +2110,6 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Drop a recoverable assistant turn from the persisted session branch once a
-	 * recovery path (context promotion or compaction) is committed. Waits for the
-	 * in-flight `message_end` persistence slot first so the branch entry exists
-	 * before we reparent past it. Active context removal is the caller's
-	 * responsibility — recovery paths clear it eagerly so the retry never
-	 * replays the failed turn, while no-recovery paths leave the persisted entry
-	 * (and the user-visible transcript line) in place.
-	 */
-	async #dropPersistedAssistantTurn(assistantMessage: AssistantMessage): Promise<string | undefined> {
-		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		return this.discardAssistantTurn(assistantMessage);
-	}
-
-	/**
-	 * Drop the failed turn from active context and the persisted branch, then
-	 * durably persist the reparented leaf so the empty stop cannot resurface on
-	 * reload or after a mid-retry process kill.
-	 */
-	async #dropAssistantTurnDurably(assistantMessage: AssistantMessage): Promise<void> {
-		const droppedEntryId = await this.#dropPersistedAssistantTurn(assistantMessage);
-		if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
-	}
-
-	/**
 	 * Drop the failed assistant turn from persisted history, run
 	 * {@link #runAutoCompaction} for an `overflow` / `incomplete` recovery, and
 	 * restore the assistant entry if compaction did not actually commit
@@ -2073,7 +2136,8 @@ export class TurnRecovery {
 		},
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
-		await this.dropPersistedAssistantTurn(assistantMessage);
+		await this.#host.waitForSessionMessagePersistence(assistantMessage);
+		const dropped = this.#discardAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
 			triggerContextTokens: options.triggerContextTokens,
@@ -2083,21 +2147,31 @@ export class TurnRecovery {
 		});
 		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
-			this.#restoreFailedAssistantTurn(assistantMessage);
+			this.#restoreFailedAssistantTurn(assistantMessage, dropped);
 		}
 		return result;
 	}
 
-	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage): void {
-		if (!isEmptyErrorTurn(assistantMessage)) this.#host.sessionManager.appendMessage(assistantMessage);
+	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, dropped: DroppedTurn | undefined): void {
+		// The results left with the turn, so they return with it: a rebuild drops a stored call that has no result,
+		// while the live request sends it.
+		const results = dropped?.results ?? [];
+		if (!isEmptyErrorTurn(assistantMessage)) {
+			const assistantEntry = dropped && this.#host.sessionManager.getEntry(dropped.entryId);
+			if (assistantEntry?.type === "message") {
+				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }, ...results]);
+			} else {
+				this.#host.sessionManager.appendMessage(assistantMessage);
+			}
+		}
 		const lastMessage = this.#host.agent.state.messages.at(-1);
 		if (
-			lastMessage?.role === "assistant" &&
-			this.#isSameAssistantMessage(lastMessage as AssistantMessage, assistantMessage)
+			lastMessage?.role !== "assistant" ||
+			!this.#isSameAssistantMessage(lastMessage as AssistantMessage, assistantMessage)
 		) {
-			return;
+			this.#host.agent.appendMessage(assistantMessage);
 		}
-		this.#host.agent.appendMessage(assistantMessage);
+		for (const { message } of results) this.#host.agent.appendMessage(message);
 	}
 
 	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
@@ -2162,20 +2236,60 @@ export class TurnRecovery {
 	/**
 	 * Drop an assistant turn from BOTH the live agent context and the persisted
 	 * session branch (reparenting the leaf to the turn's parent), so a discarded
-	 * turn does not resurface on reload. Used for empty/reasoning-only stops and
-	 * the Gemini header-runaway interrupt, which must not replay a partial,
-	 * loop-fueling thinking block.
+	 * turn does not resurface on reload. Used for empty/reasoning-only stops, the
+	 * recoveries that replace a failed or cut-off turn, and the Gemini
+	 * header-runaway interrupt, which must not replay a partial, loop-fueling
+	 * thinking block. Every other row stored after the turn stays, in both, in its
+	 * place: the branch takes a copy of each ({@link #takeOutAssistantTurn}).
 	 */
-	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		this.removeAssistantMessageFromActiveContext(assistantMessage);
+	discardAssistantTurn(assistantMessage: AssistantMessage): void {
+		this.#discardAssistantTurn(assistantMessage);
+	}
 
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
-		if (!branchEntry) {
-			return undefined;
+	#discardAssistantTurn(assistantMessage: AssistantMessage): DroppedTurn | undefined {
+		const dropped = this.#takeOutAssistantTurn(assistantMessage);
+		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
+		return dropped;
+	}
+
+	/**
+	 * Takes `assistantMessage` and the results of its tool calls out of the agent's messages, wherever the turn sits,
+	 * and moves the stored branch to the turn's parent. Every other row stored after
+	 * the turn (a resumed session's `session_start` message saved after a stopped last turn, for one) stays in the live
+	 * context: it is returned as `kept`, for the caller to copy onto the branch in its place, so a rebuild sends what
+	 * the live requests send. Returns the turn's entry id and the entries of those results with them, or undefined when
+	 * the session never stored it.
+	 */
+	#takeOutAssistantTurn(assistantMessage: AssistantMessage): DroppedTurn | undefined {
+		const callIds = new Set(assistantMessage.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		// A result whose call leaves goes with it: kept alone, it would answer no call.
+		const isTurnResult = (candidate: AgentMessage): boolean =>
+			candidate.role === "toolResult" && callIds.has(candidate.toolCallId);
+		const messages = this.#host.agent.state.messages;
+		const index = messages.findLastIndex(
+			candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, assistantMessage),
+		);
+		if (index >= 0) {
+			this.#host.agent.replaceMessages(
+				messages.filter((candidate, at) => at < index || (at > index && !isTurnResult(candidate))),
+			);
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
-		return branchEntry.id;
+		const branch = this.#host.sessionManager.getBranch();
+		const selectedEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		if (!selectedEntry) return undefined;
+		const entryId = selectedEntry.id;
+		// This caller restores every surviving row itself; the older cut helper separately preserves excluded rows.
+		this.#host.withBranchTransition(() => {
+			if (selectedEntry.parentId === null) this.#host.sessionManager.resetLeaf();
+			else this.#host.sessionManager.branch(selectedEntry.parentId);
+		});
+		const kept: SessionEntry[] = [];
+		const results: SessionMessageEntry[] = [];
+		for (const entry of branch.slice(branch.findIndex(entry => entry.id === entryId) + 1)) {
+			if (entry.type === "message" && isTurnResult(entry.message)) results.push(entry);
+			else kept.push(entry);
+		}
+		return { entryId, results, kept };
 	}
 
 	/** The branch entry persisting `message`: its recorded entry id, else the last assistant entry with the same content. */
@@ -3576,7 +3690,7 @@ export class TurnRecovery {
 			// it. A throw anywhere else on the way, such as recording an attempt
 			// before its retry is scheduled, leaves the saga open, and nothing
 			// else would close it.
-			if (this.#retryPromise) {
+			if (this.#retryResolve) {
 				await this.#closeRetrySaga(
 					{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
 					{},
@@ -3619,9 +3733,10 @@ export class TurnRecovery {
 				? this.#genericAbortStreak + 1
 				: 0;
 
-		// Create retry promise on first attempt so waitForRetry() can await it
-		// Ensure only one promise exists (avoid orphaned promises from concurrent calls)
-		if (!this.#retryPromise) {
+		// The saga's promise, made on its first attempt, which waitForRetry() awaits. One
+		// promise per saga: a saga whose end is still running has given up its resolver
+		// (#takeRetrySaga), so a saga that starts meanwhile makes a promise of its own.
+		if (!this.#retryResolve) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#retryPromise = promise;
 			this.#retryResolve = resolve;
@@ -4157,14 +4272,17 @@ export class TurnRecovery {
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
-				// A transport-exhausted failure was never retried here; its own message already says what happened.
-				message.errorMessage =
-					transportRetriesExhausted && attempt === 0
-						? terminalError
-						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
-					{ terminalTurn: message, retryErrors: { status: "superseded" } },
+					{
+						terminalTurn: message,
+						// A transport-exhausted failure was never retried here; its own message already says what happened.
+						failureText:
+							transportRetriesExhausted && attempt === 0
+								? terminalError
+								: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`,
+						retryErrors: { status: "superseded" },
+					},
 				);
 				return false;
 			}
@@ -4184,7 +4302,7 @@ export class TurnRecovery {
 			!resampleMidStreamRefusal &&
 			!firstRequestEffort
 		) {
-			if (poolUnavailableReason || reasoningRefusal) message.errorMessage = terminalError;
+			const failureText = poolUnavailableReason || reasoningRefusal ? terminalError : undefined;
 			// A prior attempt in this saga already announced `auto_retry_start`
 			// (retryAttempt was incremented for each call to this method, so > 1
 			// means at least one earlier attempt started the loop) but this
@@ -4195,11 +4313,16 @@ export class TurnRecovery {
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
 					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
-					{ terminalTurn: message },
+					{ terminalTurn: message, failureText },
 				);
+			} else {
+				const saga = this.#takeRetrySaga();
+				try {
+					if (failureText !== undefined) await this.#rewordFailure(message, failureText);
+				} finally {
+					saga.release();
+				}
 			}
-			this.#retryAttempt = 0;
-			this.resolveRetry();
 			return false;
 		}
 		// A fallback switch was the whole reason we entered (Fast→base degrade or
@@ -4218,9 +4341,10 @@ export class TurnRecovery {
 					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
 					{ terminalTurn: message },
 				);
+			} else {
+				this.#retryAttempt = 0;
+				this.resolveRetry();
 			}
-			this.#retryAttempt = 0;
-			this.resolveRetry();
 			return false;
 		}
 
@@ -4350,14 +4474,17 @@ export class TurnRecovery {
 	async #endCancelledRetry(options?: { detachExtensions?: boolean }): Promise<false> {
 		const attempt = this.#retryAttempt;
 		if (attempt === 0) return false;
-		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent(
-			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
-			options,
-		);
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
+		// The saga is taken before the first await, so a saga that starts meanwhile keeps its own state.
+		const saga = this.#takeRetrySaga();
+		try {
+			await this.#host.emitSessionEvent(
+				{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
+				options,
+			);
+		} finally {
+			saga.release();
+		}
 		return false;
 	}
 

@@ -31,6 +31,94 @@ export function collectToolCallsById(
 	return toolCalls;
 }
 
+/**
+ * Tool calls of a summarized-away prefix `entries[0, length)` by call id: the
+ * assistant entry holding each call, and in `resolved` the calls lookups have
+ * read from those entries, arguments included.
+ */
+interface PrefixToolCalls {
+	readonly revision: number;
+	readonly length: number;
+	readonly boundary: SessionEntry;
+	readonly entryById: Map<string, SessionEntry>;
+	readonly resolved: Map<string, AgentToolCall>;
+}
+
+function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, revision: number): PrefixToolCalls {
+	const entryById = new Map<string, SessionEntry>();
+	for (let i = 0; i < length; i++) {
+		const entry = entries[i];
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		for (const block of entry.message.content) {
+			if (block.type === "toolCall") entryById.set(block.id, entry);
+		}
+	}
+	return { revision, length, boundary: entries[length], entryById, resolved: new Map() };
+}
+
+/**
+ * A session-owned cache of calls before one compaction boundary. A different boundary or revision replaces it.
+ * The owner must change revision on in-place history edits, and clear the cache when releasing the history.
+ * Appends need no revision change because they do not change the prefix.
+ */
+export class PrefixToolCallCache {
+	readonly #revision: () => number;
+	#index: PrefixToolCalls | undefined;
+
+	constructor(revision: () => number) {
+		this.#revision = revision;
+	}
+
+	get(entries: readonly SessionEntry[], length: number, id: string): AgentToolCall | undefined {
+		const revision = this.#revision();
+		let index = this.#index;
+		if (!index || index.revision !== revision || index.length !== length || index.boundary !== entries[length]) {
+			index = indexPrefixToolCalls(entries, length, revision);
+			this.#index = index;
+		}
+		const resolved = index.resolved.get(id);
+		if (resolved !== undefined) return resolved;
+		const entry = index.entryById.get(id);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return undefined;
+		const call = entry.message.content.findLast(
+			(block): block is AgentToolCall => block.type === "toolCall" && block.id === id,
+		);
+		if (call !== undefined) index.resolved.set(id, call);
+		return call;
+	}
+
+	/** Release all entries and calls retained by the index. */
+	clear(): void {
+		this.#index = undefined;
+	}
+}
+
+/**
+ * Tool-call lookup for results in the sent region `entries[start, end)`.
+ * Calls there are indexed eagerly; the summarized-away prefix is indexed only on the first miss.
+ * A session passes its PrefixToolCallCache to reuse that index across passes.
+ */
+export class SentToolCalls {
+	readonly #entries: readonly SessionEntry[];
+	readonly #start: number;
+	readonly #sent: Map<string, AgentToolCall>;
+	#prefix: PrefixToolCallCache | undefined;
+
+	constructor(entries: readonly SessionEntry[], start: number, prefix?: PrefixToolCallCache) {
+		this.#entries = entries;
+		this.#start = start;
+		this.#sent = collectToolCallsById(entries, start);
+		this.#prefix = prefix;
+	}
+
+	get(id: string): AgentToolCall | undefined {
+		const call = this.#sent.get(id);
+		if (call !== undefined || this.#start === 0) return call;
+		this.#prefix ??= new PrefixToolCallCache(() => 0);
+		return this.#prefix.get(this.#entries, this.#start, id);
+	}
+}
+
 /** Return the tool-result message carried by a session entry, if any. */
 export function getToolResultMessage(entry: SessionEntry): ToolResultMessage | undefined {
 	if (entry.type !== "message") return undefined;

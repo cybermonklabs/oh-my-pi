@@ -71,7 +71,7 @@ import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace"
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
-import { BlockIndex, type BlockOptions, type InputInterceptor, type OverlayOptions } from "../../src/ui/shell";
+import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
 import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
@@ -157,7 +157,6 @@ export function createSessionStub(
 		skills: [],
 		ttsrManager: undefined,
 		extensionRunner: undefined,
-		discoverStartupSkillPaths: async () => {},
 		effectiveExtensionRoots: {
 			explicit: [],
 			mode: "merge",
@@ -431,7 +430,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		tableChartsVisible: true,
 		hasDisplayableThinkingContent: false,
 		noteDisplayableThinkingContent: vi.fn(() => false),
-		transcriptBlocks: new BlockIndex(),
+		transcriptBlocks: new WeakMap(),
 		pendingTools: new Map(),
 		bashRun: undefined,
 		pythonRun: undefined,

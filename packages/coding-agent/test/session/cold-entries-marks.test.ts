@@ -1,7 +1,6 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { heapStats } from "bun:jsc";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { SYSTEM_PROMPT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { isSuccessfulCheckpointEntry } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
 import {
@@ -23,10 +22,8 @@ import {
 	coldApprovedPlanFileMark,
 	coldCheckpointToolMark,
 	coldEvalCallMark,
-	coldJournaledPrompt,
 	coldLiveVoiceScopeMark,
 	coldRolloverRequestMark,
-	coldStoredPromptSummaryMark,
 	coldToolCallsMark,
 	coldToolStartMark,
 	customMessageOpensUserTurn,
@@ -58,11 +55,6 @@ import type {
 	SessionMessageEntry,
 	WritableEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import {
-	journaledPromptDigestOf,
-	storedPromptOfEntry,
-	storedPromptSummaryOf,
-} from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 
@@ -133,24 +125,6 @@ function customMessageEntry(customType: string, attribution: "user" | "agent"): 
 	};
 }
 
-/** A stored prompt whose `data` the store holds once it is cold. */
-function storedPrompt(): CustomEntry {
-	return {
-		...fields("prompt"),
-		type: "custom",
-		customType: SYSTEM_PROMPT_CUSTOM_TYPE,
-		data: {
-			digest: "prompt",
-			blocks: [BODY],
-			toolNames: ["eval"],
-			toolCommandNames: [],
-			skills: [],
-			operatorDigest: "operator",
-			requestSwitches: { pruneToolDescriptions: false, intentTracing: true },
-		},
-	};
-}
-
 /**
  * What each reader of a cold entry's marks answers from them, reading no record: a turn's calls without their
  * `arguments` and a start without its `args`, which the readers read back from the store ({@link markReaderAnswers}).
@@ -159,19 +133,13 @@ function answersFromMarks(entry: SessionEntry) {
 	const start = readToolExecutionStart(entry);
 	return {
 		rolloverRequest: isRolloverRequestEntry(entry),
-		// entryLiveVoiceScopeChange in session-context.ts, which the module keeps to itself, reads the mark so.
+		// The walk of `buildSessionContext` for a live call's scope, which session-context.ts keeps to itself, reads the
+		// mark so.
 		liveVoiceScope:
 			entry.type === "custom_message"
 				? (coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry))
 				: undefined,
 		approvedPlanFile: entry.type === "mode_change" ? approvedPlanFileOf(entry) : undefined,
-		storedPromptSummary: storedPromptSummaryOf(entry),
-		journaledPromptDigest: journaledPromptDigestOf(entry),
-		// promptRecord in append-only-system-prompt.ts, which the module keeps to itself, reads the mark so.
-		journalOnlyPrompt:
-			entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE
-				? (coldJournaledPrompt(entry)?.journalOnly ?? (isRecord(entry.data) && entry.data.journalOnly === true))
-				: undefined,
 		evalCall: entry.type === "message" ? isEvalActivityEntry(entry) : undefined,
 		toolCalls:
 			entry.type === "message"
@@ -353,7 +321,6 @@ describe("cold-entry marks across copying and hydration", () => {
 			const builds: (() => SessionEntry)[] = [
 				() => customMessage("irc:incoming", { runtime, details: { fromParent: true } }),
 				() => customMessage(LIVE_DELEGATION_MESSAGE_TYPE, { runtime }),
-				() => ({ ...storedPrompt(), runtime }),
 				() => ({
 					...fields("mode"),
 					runtime,
@@ -680,91 +647,6 @@ describe("cold-entry marks across copying and hydration", () => {
 			store.close();
 		}
 	});
-
-	// Same prompt bytes may have been sent with any of the four exact request-switch pairs. A digest-only
-	// existence shortcut would hide a changed pair; a full-record lookup would pull cold prompt blocks into memory.
-	it("keeps current and provable legacy request switches in cold summaries, independently of the digest", () => {
-		using dir = TempDir.createSync("@omp-cold-prompt-marks-");
-		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
-		try {
-			for (const pruneToolDescriptions of [false, true]) {
-				for (const intentTracing of [false, true]) {
-					for (const legacy of [false, true]) {
-						const switches = { pruneToolDescriptions, intentTracing };
-						const entry: CustomEntry = {
-							...fields(`prompt-${pruneToolDescriptions}-${intentTracing}-${legacy}`),
-							type: "custom",
-							customType: SYSTEM_PROMPT_CUSTOM_TYPE,
-							data: {
-								digest: "same-prompt",
-								blocks: [BODY],
-								toolNames: ["eval"],
-								skills: [],
-								operatorDigest: "operator",
-								...(legacy
-									? {
-											xdevNames: ["lookup"],
-											settingsRead: [
-												{ id: "inlineToolDescriptors", value: pruneToolDescriptions ? "on" : "off" },
-												{ id: "tools.intentTracing", value: intentTracing },
-											],
-										}
-									: { toolCommandNames: ["lookup"], requestSwitches: switches }),
-							},
-						};
-						expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
-						const before = store.materializations;
-						const copy = copyColdEntry(entry);
-						expect(storedPromptSummaryOf(copy)).toEqual({ digest: "same-prompt", requestSwitches: switches });
-						// Every copy shares this mark, so a write through one copy's answer would change the others'.
-						const summary = storedPromptSummaryOf(copy);
-						expect(summary && Reflect.set(summary, "digest", "another-prompt")).toBe(false);
-						expect(
-							summary?.requestSwitches &&
-								Reflect.set(summary.requestSwitches, "pruneToolDescriptions", !pruneToolDescriptions),
-						).toBe(false);
-						expect(storedPromptSummaryOf(entry)).toEqual({ digest: "same-prompt", requestSwitches: switches });
-						expect(store.materializations).toBe(before);
-						// A full read still supplies the command inventory used by resume notices, historical spelling included.
-						expect(storedPromptOfEntry(copy)?.toolCommandNames).toEqual(["lookup"]);
-						expect(hydrateColdEntry(copy)).toBe(true);
-						expect(coldStoredPromptSummaryMark(copy)).toBeUndefined();
-						if (copy.type !== "custom") throw new Error("Expected prompt record");
-						(copy as WritableEntry<CustomEntry>).data = {
-							modelKey: "append-only",
-							digest: "same-prompt",
-							blocks: [BODY],
-						};
-						expect(storedPromptSummaryOf(copy)).toBeUndefined();
-					}
-				}
-			}
-		} finally {
-			store.close();
-		}
-	});
-
-	it("recognizes a cold journal-only prompt without reading it or treating it as a replay record", () => {
-		using dir = TempDir.createSync("@omp-cold-journal-prompt-");
-		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
-		try {
-			const entry: CustomEntry = {
-				...fields("journal-prompt"),
-				type: "custom",
-				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
-				data: { digest: "d1", blocks: [BODY], journalOnly: true },
-			};
-			expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
-			const before = store.materializations;
-			const copy = copyColdEntry(entry);
-			expect(journaledPromptDigestOf(copy)).toBe("d1");
-			expect(coldJournaledPrompt(copy)?.journalOnly).toBe(true);
-			expect(storedPromptSummaryOf(copy)).toBeUndefined();
-			expect(store.materializations).toBe(before);
-		} finally {
-			store.close();
-		}
-	});
 });
 
 // A caller holding entries from `getEntries` can change what a cold entry keeps in memory and announce the change as
@@ -784,10 +666,6 @@ describe("cold-entry marks after a change the session announces", () => {
 			() => customMessage("irc:incoming", { details: { fromParent: false } }),
 			assign("details", { fromParent: true }),
 		);
-	});
-
-	it("answers a stored prompt whose customType is assigned as the whole entry does", () => {
-		expectEditAnsweredAsWhole(storedPrompt, assign("customType", "fixture-record"));
 	});
 
 	it("answers an IRC message given details it lacked as the whole message does", () => {
@@ -853,11 +731,6 @@ describe("cold-entry marks after a change the session announces", () => {
 				redefine(entry, "display", true);
 			},
 		);
-	});
-
-	// The stored prompt's reader takes its mark before it looks at the entry's type.
-	it("answers a stored prompt whose type is changed as the whole entry does", () => {
-		expectEditAnsweredAsWhole(storedPrompt, assign("type", "custom_message"));
 	});
 
 	// Whether a custom message opens a person's turn follows its `customType` and `attribution`, in either form: a
@@ -1192,8 +1065,8 @@ describe("cold-entry marks of an entry whose stored fields differ from their JSO
 		}
 	});
 
-	// A provider image's data URL goes to the blob store as UTF-8, whatever its size, and reads back so: a lone
-	// surrogate in it comes back as U+FFFD, which JSON alone would have kept.
+	// The cold record keeps a provider image's data URL in its JSON text, which holds a lone surrogate as an escape;
+	// a blob of the URL would be UTF-8 and give U+FFFD back.
 	it("answers an eval turn whose call holds an image data URL with a lone surrogate as its cold read does", () => {
 		using dir = TempDir.createSync("@omp-cold-mark-blob-");
 		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
@@ -1203,7 +1076,7 @@ describe("cold-entry marks of an entry whose stored fields differ from their JSO
 			if (!Array.isArray(call) || !isRecord(call[1])) throw new Error("Expected a call block");
 			call[1].arguments = { command: "ls", image_url: "data:image/png;base64,\uD800" };
 			expect(convertToColdEntry(entry, () => store)).toBe(true);
-			expect(JSON.stringify(storedReaderAnswers(entry).pendingToolCalls)).toContain("\uFFFD");
+			expect(JSON.stringify(storedReaderAnswers(entry).pendingToolCalls)).toContain("\\ud800");
 			expect(markReaderAnswers(entry)).toEqual(storedReaderAnswers(entry));
 			expect(markReaderAnswers(copyColdEntry(entry))).toEqual(storedReaderAnswers(entry));
 		} finally {
@@ -1378,7 +1251,6 @@ describe("cold-entry marks and the session's change notices", () => {
 			const builds: (() => SessionEntry)[] = [
 				() => customMessage("irc:incoming", { details: { fromParent: true } }),
 				() => customMessage(LIVE_DELEGATION_MESSAGE_TYPE),
-				storedPrompt,
 				() => ({
 					...fields("mode"),
 					type: "mode_change",
@@ -1427,7 +1299,7 @@ describe("cold-entry marks and the session's change notices", () => {
 				configurable: true,
 			});
 			announce(entry);
-			expect(storedPromptSummaryOf(entry)).toBeUndefined();
+			expect(coldApprovedPlanFileMark(entry)).toBeUndefined();
 			expect(hasMarks(entry)).toBe(false);
 		} finally {
 			store.close();
@@ -2048,8 +1920,8 @@ function toolReaderAnswers(entries: readonly SessionEntry[]) {
 		}),
 		marks: entries.map(markReaderAnswers),
 		restorable: hasRestorableTurn(entries),
-		abort: createInterruptedTurnAbortMessage(entries, undefined, { now: 0, assumeExit: true }),
-		forkedResults: createInterruptedToolResults(entries, "fork", 0),
+		abort: createInterruptedTurnAbortMessage(entries, undefined, { assumeExit: true }),
+		forkedResults: createInterruptedToolResults(entries, "fork"),
 		facts: ids.map(id => facts.started(id)),
 		lastBatchStarted: lastBatchStarted(entries),
 		startTimes: toolExecutionStartTimes(entries),
@@ -2067,6 +1939,14 @@ const CONVERSIONS: readonly [string, ConvertOptions][] = [
 // place in the turn from it wrongly would restore an interrupted end with a call the turn never made, or without one
 // it made, and time a replayed call from another call's start.
 describe("the readers of a cold turn's calls and of a cold start marker", () => {
+	// The abort and the results that close an interrupted turn are dated by the clock, which moves between two reads.
+	beforeEach(() => {
+		setSystemTime(new Date(TIMESTAMP));
+	});
+	afterEach(() => {
+		setSystemTime();
+	});
+
 	for (const [conversion, options] of CONVERSIONS) {
 		it(`answer turns with no, one or several calls of any id and name as the whole turns do, ${conversion}`, () => {
 			using dir = TempDir.createSync("@omp-cold-mark-readers-");

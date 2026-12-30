@@ -49,11 +49,12 @@ import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./en
 import { invalidateMessageCache } from "./message-cache";
 import {
 	BASE_PROTECTED_TOOLS,
-	collectToolCallsById,
 	getToolResultMessage,
 	isArtifactRecoveryToolResult,
 	isProtectedToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
+	SentToolCalls,
 } from "./tool-protection";
 
 export interface ShakeConfig {
@@ -96,6 +97,12 @@ export interface ShakeConfig {
 	 * this layer cannot see the wire.
 	 */
 	thinkingSavings?: (message: AssistantMessage) => number | undefined;
+	/**
+	 * The session's cache of the tool calls before {@link keepBoundaryId}, kept
+	 * across passes (see {@link PrefixToolCallCache}). Undefined = each pass
+	 * indexes those calls itself on its first miss.
+	 */
+	prefixToolCalls?: PrefixToolCallCache;
 }
 
 /** Auto-shake config: protects the live tail, conservative thresholds. */
@@ -407,7 +414,7 @@ function extractModifiedPaths(call: ToolCall | undefined): string[] {
 function computeSupersededReadEntryIndexes(
 	entries: readonly SessionEntry[],
 	boundaryIndex: number,
-	toolCallsById: ReadonlyMap<string, ToolCall>,
+	toolCalls: { get(id: string): ToolCall | undefined },
 ): Set<number> {
 	const superseded = new Set<number>();
 	const seenExactReads = new Set<string>();
@@ -422,7 +429,7 @@ function computeSupersededReadEntryIndexes(
 			toolResult.collapsedStub === true
 		)
 			continue;
-		const call = toolCallsById.get(toolResult.toolCallId);
+		const call = toolCalls.get(toolResult.toolCallId);
 		if (!call) continue;
 
 		if (call.name === "edit" || call.name === "write") {
@@ -724,8 +731,9 @@ function scanBranchRegions(
 		turnByEntry[i] = currentTurn;
 	}
 
-	const toolCallsById = collectToolCallsById(entries);
-	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCallsById);
+	// Only a kept result whose call lies before the boundary and is not cached reads that prefix.
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
+	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCalls);
 	const thinkingSavings = options.includeThinking ? config.thinkingSavings : undefined;
 	const minInputTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
 	const regions: ShakeRegion[] = [];
@@ -741,7 +749,7 @@ function scanBranchRegions(
 
 		if (toolResult) {
 			if (toolResult.collapsedAt !== undefined || toolResult.collapsedStub === true) continue;
-			const call = toolCallsById.get(toolResult.toolCallId);
+			const call = toolCalls.get(toolResult.toolCallId);
 			const isProtected = isProtectedToolResult(toolResult, call, config.protectedTools);
 			if (isProtected) continue;
 			const argsSummary = summarizeToolArgs(call);

@@ -14,11 +14,15 @@ import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
-import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
+import {
+	ToolFactsIndex,
+	toolExecutionStartTimes,
+	toolFactsIndex,
+	toolStartTimesOnBranch,
+} from "../../session/exit-diagnostics";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
-import { extractSessionInit } from "../../session/session-manager";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
 	assistantMessageLinkTargets,
@@ -32,6 +36,7 @@ import { ServedModelTracker } from "../../session/transcript/served-model-marker
 import {
 	followsViewportOnly,
 	isSettledJobFrame,
+	type JobResultData,
 	jobResultOf,
 	jobResults,
 	parksAsBackground,
@@ -220,6 +225,18 @@ export async function materializeImageChipLinks(
 			return (await materializeImageReferenceLinks([image], putBlob))?.[0];
 		}),
 	);
+}
+
+/** The ids of the tool calls and tool results among `messages`. */
+function toolCallIdsOf(messages: readonly AgentMessage[]): Set<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") ids.add(message.toolCallId);
+		else if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") ids.add(block.id);
+		}
+	}
+	return ids;
 }
 
 const kActiveModelNotice = Symbol("omp.activeModelNotice");
@@ -582,10 +599,11 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
-		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const { sessionManager } = viewSession;
+		const entries = resume?.addedEntries ?? sessionManager.getEntriesView?.() ?? sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
-		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
+		const sharedContext =
+			replica || resume ? undefined : entries.findLast(entry => entry.type === "session_init")?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
 				jsx(SharedContextBlock, {
@@ -595,9 +613,25 @@ export class UiHelpers {
 				}),
 			);
 		}
-		const toolStarts = toolExecutionStartTimes(entries);
-		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		// When each replayed call began running (with its result's time it dates the card's run, as live), and the last
+		// frames of jobs that settled after their calls returned (the calls' results predate them). A whole replay asks
+		// the facts the session keeps by call id for the calls it draws: a start from the branch, whose calls these are,
+		// and a frame from every entry, since a job can settle while another branch is shown.
+		let toolStarts: ReadonlyMap<string, number>;
+		let settledJobs: ReadonlyMap<string, JobResultData>;
+		if (resume) {
+			toolStarts = toolExecutionStartTimes(entries);
+			settledJobs = jobResults(entries);
+		} else {
+			const toolFacts = sessionManager.entryIndex?.(toolFactsIndex) ?? ToolFactsIndex.of(entries);
+			const callIds = toolCallIdsOf(sessionContext.messages);
+			toolStarts = toolStartTimesOnBranch(
+				sessionManager.getBranchView?.() ?? sessionManager.getBranch(),
+				0,
+				[...callIds].filter(id => toolFacts.started(id)),
+			);
+			settledJobs = toolFacts.snapshot(callIds);
+		}
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -1053,7 +1087,6 @@ export class UiHelpers {
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
-		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.
 		const tip = replica || resume || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {

@@ -129,9 +129,10 @@ for (const c of configs)
 					body: header(random(2) ? A : B),
 				});
 				let operations = 0;
+				// SQL keeps each file's session id; Redis keeps the path set and each path's size.
 				const check = async () => {
 					const rows = redis
-						? Object.entries(await admin!.hgetall(`${table}ids`)).sort()
+						? Object.entries(await admin!.hgetall(`${table}sizes`)).sort()
 						: (await db!.sql(`SELECT path, session_id FROM ${table}_ids`))
 								.map(r => [String(r.path), String(r.session_id)])
 								.sort();
@@ -142,7 +143,11 @@ for (const c of configs)
 						: await db!.paths();
 					const wanted: string[][] = [];
 					for (const path of files) {
-						const body = redis ? await admin!.get(`${table}file:${path}`) : (await db!.row(path))?.content;
+						if (redis) {
+							wanted.push([path, String(await admin!.strlen(`${table}file:${path}`))]);
+							continue;
+						}
+						const body = (await db!.row(path))?.content;
 						let id: string | undefined;
 						try {
 							const h = JSON.parse((body ?? "").split("\n")[0]);
@@ -154,8 +159,9 @@ for (const c of configs)
 						console.log("PROCESS_MISMATCH", c.name, JSON.stringify({ operations, rows, wanted }));
 					expect(rows).toEqual(wanted.sort());
 					if (redis)
-						for (const [path, id] of rows)
-							expect(Number((await admin!.send("ZSCORE", [`${table}id:${id}`, path])) !== null)).toBe(1);
+						expect(((await admin!.send("ZRANGE", [`${table}paths`, "0", "-1"])) as string[]).sort()).toEqual(
+							files.sort(),
+						);
 				};
 				for (let n = 0; n < 160; n++) {
 					await workers[n % 2].run(command());

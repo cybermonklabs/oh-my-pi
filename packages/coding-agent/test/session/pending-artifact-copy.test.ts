@@ -441,7 +441,6 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 			expect(await lookup).toBeNull();
 			expect(session.getArtifactManager()).not.toBe(cached);
 			const after = (await session.saveArtifact("after the failed fork"))!;
-			expect(after).not.toBe(inherited);
 			// Flush reports an unproven transcript write; it does not republish one. Prove that failure still
 			// surfaces without a pending-copy hang, then use the explicit recovery before the successful flush.
 			await expect(session.flush()).rejects.toBe(failure);

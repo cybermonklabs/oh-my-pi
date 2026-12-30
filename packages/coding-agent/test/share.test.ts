@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { SessionData } from "../src/export/html";
@@ -10,6 +10,7 @@ import {
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
+import * as storeMask from "../src/secrets/session-store-mask";
 import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 
@@ -56,6 +57,7 @@ function manager(data: SessionData): SessionManager {
 		getHeader: () => data.header,
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
+		storeMask: () => null,
 	} as SessionManager;
 }
 
@@ -387,6 +389,58 @@ async function decodeUpload(url: string, uploaded: Uint8Array<ArrayBuffer>): Pro
 }
 
 describe("shareSession", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	// If this regresses, a share uploads a secret that the session store holds only as a marker (an environment value,
+	// which `secrets.enabled: auto` gives no obfuscator), or a pasted one in a field the typed redaction does not name.
+	test.each([true, false])(
+		"uploads no held secret, whatever field holds it (share.redactSecrets: %s)",
+		async redact => {
+			const stored = "synthetic-environment-value-5521";
+			const pasted = "synthetic-pasted-value-8834";
+			const image = { type: "image" as const, data: Buffer.alloc(600, 7).toString("base64"), mimeType: "image/png" };
+			spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(
+				new storeMask.SessionStoreMasker({
+					env: () => ({ SERVICE_API_KEY: stored }),
+					agentDir: "/nonexistent/agent",
+				}),
+			);
+			const sm = SessionManager.inMemory("/tmp");
+			sm.setStoreMasking({ enabled: () => true, agentDir: "/nonexistent/agent" });
+			const id = sm.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `deploy with ${stored} and ${pasted}` }, image],
+				parentIrc: { from: "worker", body: `use ${stored} or ${pasted}` },
+				timestamp: 1,
+			});
+			const live = JSON.stringify(sm.getEntries());
+			const { server, uploads, base } = shareServer();
+			try {
+				const result = await shareSession(sm, {
+					serverUrl: base,
+					obfuscator: redact ? redactor(pasted) : undefined,
+				});
+				const opened = await decodeUpload(result.url, uploads[0]);
+				const text = JSON.stringify(opened);
+
+				expect({
+					stored: text.includes(stored),
+					markers: text.split("[REDACTED:env:SERVICE_API_KEY]").length - 1,
+					pasted: text.includes(pasted),
+				}).toEqual({ stored: false, markers: 2, pasted: !redact });
+				expect(opened.entries).toMatchObject([
+					{ id, message: { role: "user", content: [{ type: "text" }, image], parentIrc: { from: "worker" } } },
+				]);
+				expect(JSON.stringify(sm.getEntries())).toBe(live);
+			} finally {
+				server.stop(true);
+				await sm.close();
+			}
+		},
+	);
+
 	test("omits persisted cache-routing keys from sealed uploads regardless of secret redaction", async () => {
 		using tempDir = TempDir.createSync("omp-share-cache-keys-");
 		const file = tempDir.join("session.jsonl");

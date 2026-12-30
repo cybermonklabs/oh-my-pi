@@ -14,7 +14,7 @@ import { describe, expect, it, onTestFinished } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
+import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import {

@@ -769,9 +769,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
-		const dirs = new Set<string>();
-		if (preferredDir) dirs.add(preferredDir);
+		if (!storage || !preferredDir) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root, storage };
+		const dirs = new Set([preferredDir]);
 		for (const ref of registry.list()) {
 			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
 				dirs.add(path.dirname(ref.sessionFile));

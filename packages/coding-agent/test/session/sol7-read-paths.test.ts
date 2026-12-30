@@ -7,7 +7,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	loadSessionFile,
 	loadEntriesFromFileStream,
-	sessionContentDigest,
+	snapshotFingerprint,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	storedSessionId,
@@ -102,6 +102,8 @@ for (const [kind, url] of configs) {
 			await using scope = new AsyncDisposableStack();
 			const { writer, reader, file, raw } = await open(scope, kind, url!);
 			let reads = 0;
+			// Redis reads a transcript whole only.
+			const chunked = reader.readChunks !== undefined;
 			for (const size of [70, 255, 256, 257, 787]) {
 				const physical = titleAt(size) + header(X) + turn;
 				await writer.writeText(file, physical);
@@ -120,6 +122,7 @@ for (const [kind, url] of configs) {
 						size: expected.length,
 					});
 					reads++;
+					if (!chunked) continue;
 					expect(Buffer.concat(await Array.fromAsync(reader.readChunks!(file, n))).toString()).toBe(
 						expected.subarray(n).toString(),
 					);
@@ -139,8 +142,9 @@ for (const [kind, url] of configs) {
 			const physical = titleAt(70) + header(X) + turn;
 			await writer.writeText(file, physical);
 			await reader.refresh?.();
+			const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 			const results = [];
-			for (const mode of ["full", "stream"] as const) {
+			for (const mode of reader.readChunks ? (["full", "stream"] as const) : (["full"] as const)) {
 				await writer.updateSessionTitle(file, A);
 				let fired = false;
 				const wrapped = proxied(
@@ -179,7 +183,7 @@ for (const [kind, url] of configs) {
 						id: loaded.entries[0]?.id,
 						title: loaded.titleSlot?.title,
 						size: loaded.sourceSize,
-						digest: loaded.sourceDigest,
+						fingerprint: loaded.sourceFingerprint,
 					};
 					results.push(result);
 					expect(result).toEqual({
@@ -188,7 +192,7 @@ for (const [kind, url] of configs) {
 						id: X,
 						title: A.title,
 						size: Buffer.byteLength(physical),
-						digest: new Bun.CryptoHasher("sha256").update(overlayTitleSlotContent(physical, A)).digest("hex"),
+						fingerprint: snapshotFingerprint(sha256(physical), sha256(overlayTitleSlotContent(physical, A))),
 					});
 				} catch (e) {
 					if (mode === "stream" && e instanceof SessionReadConflictError) {
@@ -205,7 +209,7 @@ for (const [kind, url] of configs) {
 		60000,
 	);
 	it.skipIf(!url)(
-		`SOL7 HIDDEN-DIGEST ${kind}: fail-closed adoption detects a changed physical header hidden by the same display slot`,
+		`SOL7 HIDDEN-HEADER ${kind}: fail-closed adoption detects a changed physical header hidden by the same display slot`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
 			const { writer, reader, file, raw, dir } = await open(scope, kind, url!);
@@ -216,15 +220,15 @@ for (const [kind, url] of configs) {
 			const after = title + header(Y, "p".repeat(padding)) + header(Z) + turn;
 			await writer.writeText(file, before);
 			await reader.refresh?.();
-			const oldDigest = await sessionContentDigest(file, reader);
+			const shown = await reader.readText(file);
 			// The write of Y races the open's read of the stored header, which the same-size title slot hides from the
 			// reader's view. SQL: the open's preliminary probe reads the stored text (`readText`), and Y lands after that
 			// read, so the open must find its preloaded snapshot stale and adopt what storage now holds. Redis: the open
-			// takes no probe; its one read is the refreshing capped read it adopts (`readTextRefreshingCapped`), and Y
-			// lands as that read starts, so the open must take Y's bytes from the store, not the reader's view, which
-			// still holds X's row of the same size from the refresh above. Only a reader that has that read gets it.
+			// takes no probe; its one read is the refreshing read it adopts (`readTextRefreshing`), and Y lands as that
+			// read starts, so the open must take Y's bytes from the store, not the reader's view, which still holds X's
+			// row of the same size from the refresh above. Only a reader that has that read gets it.
 			let fired = false;
-			const capped = reader.readTextRefreshingCapped;
+			const refreshing = reader.readTextRefreshing;
 			const wrapped = proxied(reader, {
 				readText: async (...args: unknown[]) => {
 					const result = await Reflect.apply(reader.readText, reader, args);
@@ -234,13 +238,13 @@ for (const [kind, url] of configs) {
 					}
 					return result;
 				},
-				...(capped && {
-					readTextRefreshingCapped: async (...args: unknown[]) => {
+				...(refreshing && {
+					readTextRefreshing: async (...args: unknown[]) => {
 						if (!fired) {
 							fired = true;
 							await writer.writeText(file, after);
 						}
-						return await Reflect.apply(capped, reader, args);
+						return await Reflect.apply(refreshing, reader, args);
 					},
 				}),
 			});
@@ -255,13 +259,13 @@ for (const [kind, url] of configs) {
 					fired,
 					opened: manager.getSessionId(),
 					physical: storedSessionId((await raw(file))!),
-					sameDisplayDigest: oldDigest === (await sessionContentDigest(file, reader)),
+					sameDisplay: shown === (await reader.readText(file)),
 				};
 			} finally {
 				await manager.close();
 			}
-			console.log("SOL7_HIDDEN_DIGEST", JSON.stringify(actual));
-			expect(actual).toEqual({ kind, fired: true, opened: Y, physical: Y, sameDisplayDigest: true });
+			console.log("SOL7_HIDDEN_HEADER", JSON.stringify(actual));
+			expect(actual).toEqual({ kind, fired: true, opened: Y, physical: Y, sameDisplay: true });
 		},
 		60000,
 	);

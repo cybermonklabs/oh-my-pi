@@ -6,14 +6,7 @@
  */
 import * as path from "node:path";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
-import {
-	persistRetainedThrough,
-	persistRetainPending,
-	toCodes,
-} from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
-import { persistAppendClaim, persistAppendMarker } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
-import { messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
-import { persistRecall, persistRecallFailure } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
@@ -25,7 +18,6 @@ const START = Date.UTC(2026, 11, 1);
 const SCOPES = ["scope-a", "scope-b"];
 const RECALL_TEXTS = ["recall one", "recall two", "recall three"];
 const DIGESTS = ["d0", "d1", "d2"];
-const BANKS = ["bank-a", "bank-b"];
 const TOOLS = ["read", "bash", "edit"];
 const MEMORY_ROOTS = ["/memory/a", "/memory/b"];
 
@@ -359,9 +351,6 @@ const WRITES: Record<string, Write> = {
 	recall: (s, r) => {
 		persistRecall(s, r.pick(SCOPES), { text: r.pick(RECALL_TEXTS), memories: [] });
 	},
-	"recall failure": (s, r, step, at) => {
-		persistRecallFailure(s, r.pick(SCOPES), { at, failures: 1 + r.int(3), error: `failure ${step}` });
-	},
 	"recall changes": (s, r) => {
 		s.appendCustomMessageEntry("memory-recall-changes", `changes ${r.int(4)}`, false, {
 			scope: r.pick(SCOPES),
@@ -428,58 +417,6 @@ const WRITES: Record<string, Write> = {
 			kind: r.pick(["normal", "signal", "a-kind-a-later-build-writes"]),
 			recordedAt: new Date(at).toISOString(),
 		});
-	},
-	"memory saved": (s, r, _step, at) => {
-		const messages = s.getEntries().filter(entry => messageEntryAt([entry], 0) !== undefined);
-		if (messages.length < 3) return;
-		const refused = r.next() < 0.2 ? { refused: true, firstEntryId: messages.at(-2)!.id } : undefined;
-		persistRetainedThrough(s, r.pick(BANKS), messages.at(-1)!.id, at, refused);
-	},
-	"memory pending": (s, r, step, at) => {
-		const messages = s.getEntries().filter(entry => messageEntryAt([entry], 0) !== undefined);
-		if (messages.length < 2) return;
-		persistRetainPending(s, {
-			version: 1,
-			scopeCodes: toCodes(r.pick(BANKS)),
-			firstEntryCodes: toCodes(messages.at(-2)!.id),
-			lastEntryCodes: toCodes(messages.at(-1)!.id),
-			transcriptParts: [`window ${step}`],
-			documentTime: at,
-			sourceTime: at,
-			sessionIdCodes: toCodes(s.getSessionId()),
-		});
-	},
-	"memory append": (s, r, step, at) => {
-		const messages = s.getEntries().filter(entry => messageEntryAt([entry], 0) !== undefined);
-		if (messages.length < 2) return;
-		const scopeCodes = toCodes(r.pick(BANKS));
-		const documentCodes = toCodes(`document-${r.int(2)}`);
-		const lastEntryCodes = toCodes(messages.at(-1)!.id);
-		persistAppendClaim(s, {
-			version: 1,
-			scopeCodes,
-			lastEntryCodes,
-			documentCodes,
-			operationCodes: toCodes(`operation-${step}`),
-			replace: r.next() < 0.3,
-			parts: [`part ${step}`],
-			sourceTime: at,
-			sessionIdCodes: toCodes(s.getSessionId()),
-			metadata: {},
-			entities: [],
-		});
-		if (r.next() < 0.7) {
-			persistAppendMarker(s, {
-				version: 1,
-				scopeCodes,
-				lastEntryCodes,
-				documentCodes,
-				lastOperationCodes: toCodes(`operation-${step}`),
-				openOperationCodes: r.next() < 0.5 ? [toCodes(`operation-${step}`)] : [],
-				replaceNext: r.next() < 0.2,
-				refused: r.next() < 0.2,
-			});
-		}
 	},
 	"memory cursor": (s, r, step) => {
 		s.appendCustomEntry("mnemopi_retain_cursor", { scope: r.pick(SCOPES), userTurns: step });

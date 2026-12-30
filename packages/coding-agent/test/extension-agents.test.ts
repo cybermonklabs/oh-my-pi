@@ -136,7 +136,11 @@ describe("ExtensionContext.startAgent", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function start(settings = Settings.isolated(), storage?: SessionStorage): Promise<void> {
+	async function start(
+		settings = Settings.isolated(),
+		storage?: SessionStorage,
+		sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+	): Promise<void> {
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);
 		let seen: ExtensionContext | undefined;
@@ -146,7 +150,7 @@ describe("ExtensionContext.startAgent", () => {
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			settings,
-			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+			sessionManager,
 			eventBus,
 			disableExtensionDiscovery: true,
 			extensions: [
@@ -254,6 +258,25 @@ describe("ExtensionContext.startAgent", () => {
 		const context = { sessionFile: session!.sessionFile, sessionStorage: storage };
 		const history = await InternalUrlRouter.instance().resolve(`history://${id}`, context);
 		expect(history.content).toContain("Found the race.");
+		agent.open("done");
+	});
+
+	it("keeps the transcript under the owner's key when a store holds that key spelled relative", async () => {
+		const storage = new MemorySessionStorage();
+		// A leading `./` is what `path.join` drops, which files the child in another key's tree.
+		const stem = `./${path.relative(process.cwd(), tempDir)}/sessions/2026-12-30T00-00-00-000Z_01a2a555-9126-7000-8000-000000000003`;
+		const header = { type: "session", version: 3, id: "01a2a555-9126-7000-8000-000000000003", cwd: tempDir };
+		await storage.writeText(
+			`${stem}.jsonl`,
+			`${JSON.stringify({ ...header, timestamp: new Date().toISOString() })}\n`,
+		);
+		await start(Settings.isolated(), storage, await SessionManager.open(`${stem}.jsonl`, undefined, storage));
+		expect(session!.sessionManager.getSessionFile()).toBe(`${stem}.jsonl`);
+		const agent = gated();
+		const { id } = await ctx.startAgent!({ name: "Relative", task: "Fix the flaky test" }, agent.run);
+
+		expect(AgentRegistry.global().get(id)!.sessionFile).toBe(`${stem}/Relative.jsonl`);
+		expect(await storage.readText(`${stem}/Relative.jsonl`)).toContain("Fix the flaky test");
 		agent.open("done");
 	});
 

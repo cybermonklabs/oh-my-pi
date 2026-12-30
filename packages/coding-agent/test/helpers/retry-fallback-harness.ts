@@ -138,8 +138,6 @@ export function finalizedErrorStream(model: Model<Api>, failure: AIError.Finaliz
 	return errorStream(model, {
 		stopReason: failure.stopReason,
 		errorMessage: failure.message,
-		errorDisplayMessage: failure.displayMessage,
-		errorRetryAfterMs: failure.retryAfterMs,
 		errorStatus: failure.status,
 		errorId: failure.id,
 	});

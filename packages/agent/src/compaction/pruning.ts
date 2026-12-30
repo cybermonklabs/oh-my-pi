@@ -5,16 +5,17 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
 import type { Tokenizer } from "../tokenizer";
-import type { AgentMessage, AgentToolCall } from "../types";
+import type { AgentMessage } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
 	BASE_PROTECTED_TOOLS,
-	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
+	SentToolCalls,
 } from "./tool-protection";
 import { resolveReadTarget } from "./utils";
 
@@ -196,6 +197,8 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** Session-owned index of calls before the compaction boundary. */
+	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: readonly ProtectedToolMatcher[];
 }
@@ -329,32 +332,6 @@ function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBoundaryId: 
 	return 0;
 }
 
-/**
- * Tool-call lookup for results in the sent region `entries[start, end)`.
- * Calls there are indexed eagerly; the summarized-away prefix is indexed only
- * on the first miss, so lookups match a whole-branch scan while the common
- * case never walks history the boundary already excludes.
- */
-class SentToolCalls {
-	readonly #entries: readonly SessionEntry[];
-	readonly #start: number;
-	readonly #sent: Map<string, AgentToolCall>;
-	#prefix: Map<string, AgentToolCall> | undefined;
-
-	constructor(entries: readonly SessionEntry[], start: number) {
-		this.#entries = entries;
-		this.#start = start;
-		this.#sent = collectToolCallsById(entries, start);
-	}
-
-	get(id: string): AgentToolCall | undefined {
-		const call = this.#sent.get(id);
-		if (call !== undefined || this.#start === 0) return call;
-		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
-		return this.#prefix.get(id);
-	}
-}
-
 interface SupersedeCandidate {
 	entry: SessionMessageEntry;
 	message: ToolResultMessage;
@@ -474,7 +451,7 @@ function selectSupersededCandidates(
 	config: SupersedePruneConfig,
 ): SupersedeCandidate[] {
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,

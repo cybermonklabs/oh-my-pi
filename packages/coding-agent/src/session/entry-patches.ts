@@ -3,11 +3,13 @@
  * entries it already holds.
  *
  * Some passes change an entry after its line is written: a retry saga marks
- * the attempts it recovered (`retryRecovery`), a continuation marks the failed
- * turn it continued from (`continued`), compaction stamps its dead-end
- * `warning` and corrects `tokensAfter`, snapcompact stores its archive without
- * reasoning (`preserveData`), and an elide pass replaces heavy content with
- * placeholders. `SessionManager.patchEntries` sets those fields on the live
+ * the attempts it recovered (`retryRecovery`) and rewords the failure that ends
+ * it (`errorMessage`), compaction stamps its dead-end `warning` and corrects
+ * `tokensAfter`, and snapcompact stores its archive without reasoning
+ * (`preserveData`). Files of other builds also hold the failed turn a
+ * continuation marked (`continued`) and the placeholders of an elide pass
+ * (`content`), which this build records as a `shake-delta-v1`.
+ * `SessionManager.patchEntries` sets those fields on the live
  * entries and appends one record listing them ({@link toEntryPatchData}), so
  * the write's size follows the patched fields, not the transcript. Readers
  * apply them through `@oh-my-pi/pi-utils/entry-patches`; this module adds
@@ -112,6 +114,7 @@ function toEntryFields({ warning, tokensAfter, preserveData, content }: EntryFie
 
 function toMessageFields({
 	retryRecovery,
+	errorMessage,
 	continued,
 	contextSnapshot,
 	elidedOutputTokens,
@@ -120,6 +123,7 @@ function toMessageFields({
 }: MessageFieldsPatch): MessageFieldsPatch {
 	const fields: Writable<MessageFieldsPatch> = {};
 	if (retryRecovery !== undefined) fields.retryRecovery = cloneJsonTree(retryRecovery);
+	if (errorMessage !== undefined) fields.errorMessage = errorMessage;
 	if (continued !== undefined) fields.continued = continued;
 	if (contextSnapshot !== undefined) fields.contextSnapshot = cloneJsonTree(contextSnapshot);
 	if (elidedOutputTokens !== undefined) fields.elidedOutputTokens = elidedOutputTokens;

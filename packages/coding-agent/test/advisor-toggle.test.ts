@@ -9,11 +9,15 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
-import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
+import {
+	ADVISOR_TRANSCRIPT_FILENAME,
+	loadAdvisorTranscriptCosts,
+} from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -551,8 +555,8 @@ describe("AgentSession advisor toggle", () => {
 			name: "a session switch fails before reset",
 			arrange: () => {
 				const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-				vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
-					await setSessionFile(file);
+				vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async (file, options) => {
+					await setSessionFile(file, options);
 					throw new Error("switch failed before advisor reset");
 				});
 			},
@@ -758,8 +762,8 @@ describe("AgentSession advisor toggle", () => {
 		appendAdvisorCost(advisor, 0.5, 1);
 		const previousSessionFile = sessionManager.getSessionFile();
 		const fork = sessionManager.fork.bind(sessionManager);
-		vi.spyOn(sessionManager, "fork").mockImplementation(async () => {
-			const result = await fork();
+		vi.spyOn(sessionManager, "fork").mockImplementation(async (subagentTree, options) => {
+			const result = await fork(subagentTree, options);
 			// The outgoing advisor finalizing after the fork selected its file.
 			appendAdvisorCost(advisor, 9, 2);
 			return result;
@@ -774,6 +778,31 @@ describe("AgentSession advisor toggle", () => {
 		const forkedSessionFile = requireSessionFile();
 		await session.dispose();
 		expect(await transcriptCost(forkedSessionFile)).toBeCloseTo(0.5, 8);
+	});
+
+	it("masks a held secret in the stored advisor transcript as the session masks its own file", async () => {
+		const secret = "kx7-synthetic-advisor-turn-4417";
+		const agentDir = tempDir.join("agent");
+		await fs.writeFile(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: "${secret}"\n`);
+		// The process masker reads the agent dir it is asked for, never this machine's environment.
+		vi.spyOn(storeMask, "processSessionStoreMasker").mockImplementation(
+			requested => new storeMask.SessionStoreMasker({ env: () => ({}), agentDir: requested }),
+		);
+		sessionManager.setStoreMasking({ enabled: () => true, agentDir });
+		const advisor = enableAdvisor();
+		advisor.emitExternalEvent({
+			type: "message_end",
+			message: { ...advisorMessage(0.5, 1), content: [{ type: "text", text: `deploy with ${secret}` }] },
+		});
+		const artifactsDir = requireSessionFile().slice(0, -".jsonl".length);
+		await session.dispose();
+
+		const stored = await fs.readFile(path.join(artifactsDir, ADVISOR_TRANSCRIPT_FILENAME), "utf8");
+		expect({
+			turn: stored.includes("deploy with "),
+			secret: stored.includes(secret),
+			marker: stored.includes("[REDACTED:secrets.yml:"),
+		}).toEqual({ turn: true, secret: false, marker: true });
 	});
 
 	it("commits a handoff on the same branch while an advisor is attached", async () => {

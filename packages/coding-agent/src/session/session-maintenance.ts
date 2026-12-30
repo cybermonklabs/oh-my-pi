@@ -56,7 +56,7 @@ import {
 	planSupersededToolResults,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
+import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -174,7 +174,7 @@ import {
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -664,8 +664,11 @@ export interface SessionMaintenanceHost {
 	disconnectFromAgent(): void;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
-	/** The stored context as `model` reads it (the active model when omitted). */
-	buildDisplaySessionContext(model?: Model): SessionContext;
+	/**
+	 * The stored context as `model` reads it (the active model when omitted); `measureOnly` for a build
+	 * that only measures and does not become the agent's context.
+	 */
+	buildDisplaySessionContext(model?: Model, options?: Pick<SessionContextBuildOptions, "measureOnly">): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
@@ -727,7 +730,9 @@ export interface SessionMaintenanceHost {
 		options: HandoffGenerationOptions,
 	): Promise<string | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
+	dropPersistedAssistantTurn(message: AssistantMessage): Promise<void>;
+	/** Drop the turn with a durable branch marker and copies of the rows kept after it. */
+	dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void>;
 	/**
 	 * Keep a terminal failure whose turn was dropped from history visible to
 	 * post-settle readers (`AgentSession.getLastAssistantMessage`) until the next run.
@@ -931,8 +936,11 @@ export class SessionMaintenance {
 	>();
 	/** The compaction entry behind each archive summary message, once found. */
 	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
-	/** The entry list on which no archive backed each summary message, so lookups on it are not repeated. */
-	readonly #archivelessSummaries = new WeakMap<CompactionSummaryMessage, readonly SessionEntry[]>();
+	/** The entry list, and the body revision, on which no archive backed each summary message, so lookups on it are not repeated. */
+	readonly #archivelessSummaries = new WeakMap<
+		CompactionSummaryMessage,
+		{ readonly entries: readonly SessionEntry[]; readonly revision: number }
+	>();
 	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}). */
 	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean>();
 	/** Reader copies whose frames are not the original's: a text view, or frames re-shaped for one reader. */
@@ -950,6 +958,8 @@ export class SessionMaintenance {
 		readonly AgentMessage[],
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
+	/** The tool calls before the compaction boundary, kept across the prune and shake passes that look one up. */
+	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
 	readonly #host: SessionMaintenanceHost;
 
 	get #model(): Model | undefined {
@@ -982,10 +992,13 @@ export class SessionMaintenance {
 	 * First entry the active model reads past the compaction it reads (see `buildSessionContext`), or
 	 * undefined when it reads the whole branch. Pruning, shake and smolscan skip entries before it: they
 	 * are summarized away, so rewriting them only churns persisted history. A model that cannot replay a
-	 * newer native compaction reads the raw history behind it, so that history stays in reach.
+	 * newer native compaction reads the raw history behind it, so that history stays in reach. A compaction
+	 * that kept no entry bounds them at the last entry it replays through, else at itself: without a bound
+	 * each turn's pass would read every summarized body back.
 	 */
 	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
-		return getReadableCompactionEntry(entries, this.#model)?.firstKeptEntryId;
+		const compaction = getReadableCompactionEntry(entries, this.#model);
+		return compaction?.firstKeptEntryId || compaction?.providerReplayThroughEntryId || compaction?.id;
 	}
 
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
@@ -995,6 +1008,7 @@ export class SessionMaintenance {
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			retainedPrompts: this.#host.sessionManager.retainedPrompts,
 		};
 	}
 
@@ -1158,6 +1172,7 @@ export class SessionMaintenance {
 				// Never re-write summarized-away entries; only flush the whole sent
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
+				prefixToolCalls: this.#prefixToolCalls,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
@@ -1548,6 +1563,7 @@ export class SessionMaintenance {
 		return this.#withPlanProtection<ShakeConfig>({
 			...config,
 			keepBoundaryId: this.#readBoundaryId(entries),
+			prefixToolCalls: this.#prefixToolCalls,
 			thinkingSavings: message => this.#thinkingSavings(message, wire),
 		});
 	}
@@ -2739,8 +2755,7 @@ export class SessionMaintenance {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = this.#host.sessionManager.getLatestCompaction();
 				if (entry) {
-					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.patchEntries([{ entryId: entry.id, entry: { warning } }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -3386,7 +3401,7 @@ export class SessionMaintenance {
 		) {
 			return false;
 		}
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchView();
 		const leafIdx = findCompactionSnapshot(branch, armed.snapshotLeafId);
 		if (leafIdx < 0) return false;
 		const nativeAnthropic = isRecord(armed.result.preserveData?.anthropicCompaction);
@@ -3404,7 +3419,7 @@ export class SessionMaintenance {
 					? armed.snapshotLeafId
 					: undefined),
 		});
-		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+		const branchCurrentTokens = this.#projectCurrentBranchContextTokens();
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -3477,7 +3492,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model || !run.snapshotLeafId) return false;
 		if (run.modelKey !== `${model.provider}/${model.id}`) return false;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchView();
 		const leafIdx = findCompactionSnapshot(branch, run.snapshotLeafId);
 		if (leafIdx < 0) return false;
 		if (leafIdx < branch.length - 1) {
@@ -3511,7 +3526,7 @@ export class SessionMaintenance {
 				if (contextWindow > 0 && minProjectedWithPending >= contextWindow) return false;
 				return true;
 			}
-			const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+			const branchCurrentTokens = this.#projectCurrentBranchContextTokens();
 			const nonMessageTokens = computeNonMessageTokens(
 				this.#host.nonMessageTokenSource(),
 				this.#tokenizer,
@@ -3844,6 +3859,11 @@ export class SessionMaintenance {
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
 		this.clearCompactionFailure();
+	}
+
+	/** Releases what the passes keep of the history, once it is replaced or released. */
+	clearConversationCaches(): void {
+		this.#prefixToolCalls.clear();
 	}
 
 	/** Forget that context could not get under the ceiling, so automatic compaction runs again. */
@@ -4834,12 +4854,11 @@ export class SessionMaintenance {
 				if (this.#incompleteRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
 					const attempts = this.#incompleteRecoveryAttempts;
 					this.#incompleteRecoveryAttempts = 0;
-					const droppedEntryId = await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// Reparenting the live branch is insufficient when this terminal path
 					// appends no successor: on restart, the loader selects the last physical
 					// journal entry and revives the discarded length turn. Persist the branch
-					// marker/rewrite before blocking further continuation.
-					if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
+					// marker before blocking further continuation.
+					await this.#host.dropPersistedAssistantTurnDurably(assistantMessage);
 					const finalError = `Length-stop recovery gave up after ${attempts} consecutive \`length\` responses from ${assistantMessage.provider}/${assistantMessage.model} with no text or tool call. Try switching models or raising the model's max output tokens.`;
 					logger.warn("response.incomplete recovery cap reached; halting retries", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -4860,7 +4879,7 @@ export class SessionMaintenance {
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
+						const reminder: Message = {
 							role: "developer",
 							content: [
 								{
@@ -4874,7 +4893,9 @@ export class SessionMaintenance {
 							],
 							attribution: "agent",
 							timestamp: Date.now(),
-						});
+						};
+						this.#host.agent.appendMessage(reminder);
+						this.#host.sessionManager.appendMessage(reminder);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -5738,7 +5759,8 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
-		const branch = this.#host.sessionManager.getBranch();
+		// Its shakes are applied already: on the stored branch each build replays them all, over cold entries too.
+		const branch = this.#host.sessionManager.getModelBranchView();
 		const leaf = branch.at(-1);
 		const archive = snapcompact.getPreservedArchive(args.preserveData);
 		const blocks = archive
@@ -5823,7 +5845,9 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getModelBranchView(),
+	): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -6008,7 +6032,8 @@ export class SessionMaintenance {
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
 	overrunsNativeCompaction(reader: Model): boolean {
-		const entry = this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranch(), this.#model);
+		const entry =
+			this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranchFromCut(), this.#model);
 		return !!entry && !canReplayRemoteCompaction(entry.preserveData, reader) && !this.contextFitsModel(reader);
 	}
 
@@ -6060,16 +6085,18 @@ export class SessionMaintenance {
 		const storedExcludedTokens = activeExcludedMessage
 			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
 			: 0;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchView();
+		const fromCut = this.#host.sessionManager.getBranchFromCut();
 		if (
 			this.#model &&
-			getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, this.#model)
+			getReadableCompactionEntry(fromCut, model) !== getReadableCompactionEntry(fromCut, this.#model)
 		) {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
 			// active model cannot), so neither the provider usage nor the live
-			// messages describe what it would be sent: count its own context.
-			const readerMessages = this.#host.buildDisplaySessionContext(model).messages;
+			// messages describe what it would be sent: count its own context. Only
+			// counted: the session stays on its model, so the cut stays on it too.
+			const readerMessages = this.#host.buildDisplaySessionContext(model, { measureOnly: true }).messages;
 			// The rebuild can return copies (secret deobfuscation), so the failed turn also matches by what
 			// it holds; at most one message is dropped, newest first, so an earlier reply sharing its
 			// millisecond stays counted.
@@ -6711,20 +6738,23 @@ export class SessionMaintenance {
 	}
 
 	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
-	 *  without one is scanned once. */
+	 *  without one is scanned once until an entry changes in place, which can give a compaction its archive. The time
+	 *  is compared first: a cold compaction reads its summary back. */
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
-		if (this.#archivelessSummaries.get(message) === entries) return undefined;
+		const { bodyRevision: revision } = this.#host.sessionManager;
+		const missed = this.#archivelessSummaries.get(message);
+		if (missed?.entries === entries && missed.revision === revision) return undefined;
 		const entry = entries.findLast(
 			(entry): entry is CompactionEntry =>
 				entry.type === "compaction" &&
-				entry.summary === message.summary &&
 				new Date(entry.timestamp).getTime() === message.timestamp &&
+				entry.summary === message.summary &&
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
 		if (entry) this.#summaryEntries.set(message, entry);
-		else this.#archivelessSummaries.set(message, entries);
+		else this.#archivelessSummaries.set(message, { entries, revision });
 		return entry;
 	}
 
@@ -6899,14 +6929,19 @@ export class SessionMaintenance {
 		}
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
-			...preserveData,
-			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
-		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.patchEntries([
+				{
+					entryId: entry.id,
+					entry: {
+						preserveData: {
+							...preserveData,
+							[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+						},
+					},
+				},
+			]);
 		} catch (error) {
-			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -7586,8 +7621,9 @@ export class SessionMaintenance {
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = this.#host.sessionManager.getLatestCompaction();
 						if (stampEntry) {
-							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.patchEntries([
+								{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
+							]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -8500,8 +8536,9 @@ export class SessionMaintenance {
 			// eval state note appended after the entry when the compaction keeps no tail.
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.patchEntries([
+					{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } },
+				]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -8514,8 +8551,9 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
 			if (stampEntry) {
-				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.patchEntries([
+					{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
+				]);
 			}
 		}
 

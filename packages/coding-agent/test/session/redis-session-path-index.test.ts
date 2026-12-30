@@ -8,7 +8,7 @@ import {
 	type RedisSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -41,20 +41,16 @@ const BASE_SCRIPTS = new Set([
 	"OMP_READ_FULL",
 	"OMP_READ_SLICES",
 	"OMP_READ_FROM",
-	"OMP_READ_WINDOW",
-	"OMP_CHECK_WINDOWS",
 	"OMP_WRITE_FULL",
-	"OMP_STAGE_PART",
-	"OMP_WRITE_STAGED",
 	"OMP_APPEND",
 	"OMP_UPDATE_TITLE",
 	"OMP_REMOVE",
 	"OMP_MOVE",
 ]);
 /** The other commands the base build's client sends. */
-const BASE_COMMANDS = new Set(["hgetall", "scan", "strlen", "DEL"]);
+const BASE_COMMANDS = new Set(["hgetall", "scan", "strlen"]);
 /** The keys a build without the index writes under a prefix. */
-const BASE_KEY = /^(file:|staging:|meta$|title$|generation$)/;
+const BASE_KEY = /^(file:|meta$|title$)/;
 function delta(before: Record<string, number>, after: Record<string, number>, command: string): number {
 	return (after[command] ?? 0) - (before[command] ?? 0);
 }
@@ -367,7 +363,7 @@ it.skipIf(!URL)(
 );
 
 it.skipIf(!URL)(
-	"the old two-call resume composition sends 2 commands the base does not send and fails the CLI resume's at-most-one bound (control)",
+	"a global resume by a refresh of its directory and one of the whole list sends 2 commands the base does not send and fails the CLI resume's at-most-one bound (control)",
 	async () => {
 		const admin = new RedisClient(URL!);
 		const prefix = `omp-test:path-old-resume:${crypto.randomUUID()}:`;
@@ -376,16 +372,16 @@ it.skipIf(!URL)(
 			await admin.set(`${prefix}file:${file}`, bodyOf(idOf(1), "old composition"));
 			const trace: string[] = [];
 			const reader = await RedisSessionStorage.create({ client: tracing(admin, trace), prefix });
-			await reader.refresh({ dirs: [DIR] });
+			// Without the one operation that reads both scopes, the lookup refreshes the directory, then every path.
+			Object.defineProperty(reader, "refreshAndFindPathsById", { value: undefined });
 			const resumed = await resolveResumableSession(idOf(1), "/work", DIR, reader, {
 				exactId: true,
-				allowGlobalFallback: false,
-				refresh: false,
+				allowGlobalFallback: true,
 			});
 			expect(resumed?.session.path).toBe(file);
 			const extra = notInBase(trace);
 			console.log("REDIS_OLD_RESUME_CONTROL", JSON.stringify({ trace, extra, bound: 1 }));
-			expect(extra).toEqual(["OMP_SCOPE_ROWS", "OMP_ID_PATHS"]);
+			expect(extra).toEqual(["OMP_SCOPE_ROWS", "OMP_LOAD_INDEX"]);
 		} finally {
 			await cleanup(admin, prefix);
 		}
@@ -393,43 +389,37 @@ it.skipIf(!URL)(
 	60_000,
 );
 
-it.skipIf(!URL)(
-	"a fresh CLI resume after an earlier resume prepared the scope finds a differently named header-id file when another client enabled the prefix between them",
-	async () => {
-		const admin = new RedisClient(URL!);
-		const operator = new RedisClient(URL!);
-		const prefix = `omp-test:path-resume-enable:${crypto.randomUUID()}:`;
-		try {
-			// A generated name for another id is not an unnamed local candidate. Only a live id-table read finds it.
-			const file = fileOf(DIR, 2);
-			const body = bodyOf(idOf(1), "header id under another name");
-			await admin.set(`${prefix}file:${file}`, body);
-			const trace: string[] = [];
-			const reader = await RedisSessionStorage.create({ client: tracing(admin, trace), prefix });
-			await expect(cliSession(reader, ["--resume", idOf(1), "--session-dir", DIR])).rejects.toMatchObject({
-				name: "SessionResolutionError",
-				message: `Session "${idOf(1)}" not found.`,
-			});
-			expect(reader.isLoaded(file)).toBe(true);
-			expect(reader.listFilesSync(DIR, "*.jsonl")).toEqual([file]);
-			expect(await admin.get(`${prefix}path-index`)).toBeNull();
-			await RedisSessionStorage.enablePathIndex({ client: operator, prefix });
-			expect(await admin.get(`${prefix}path-index`)).toMatch(/^done:/);
-			trace.length = 0;
-			const before = await commandStats(admin);
-			expect(await cliSession(reader, ["--resume", idOf(1), "--session-dir", DIR])).toBe(file);
-			const after = await commandStats(admin);
-			expect(await reader.readText(file)).toBe(body);
-			expect(notInBase(trace).length).toBeLessThanOrEqual(1);
-			expect(delta(before, after, "scan")).toBe(0);
-			console.log("REDIS_RESUME_AFTER_ENABLE", JSON.stringify({ file, trace, scan: delta(before, after, "scan") }));
-		} finally {
-			operator.close();
-			await cleanup(admin, prefix);
-		}
-	},
-	60_000,
-);
+for (const enabled of [false, true]) {
+	it.skipIf(!URL)(
+		`on an ${enabled ? "enabled" : "off"} prefix a CLI resume by id reads the files named for the id and the unnamed ones of its directory, never one named for another id`,
+		async () => {
+			const admin = new RedisClient(URL!);
+			const prefix = `omp-test:path-resume-name:${crypto.randomUUID()}:`;
+			try {
+				const store = await RedisSessionStorage.create({ client: admin, prefix });
+				if (enabled) await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+				await store.writeText(fileOf(DIR, 2), bodyOf(idOf(1), "header id under another name"));
+				const resume = async () =>
+					cliSession(await RedisSessionStorage.create({ client: admin, prefix }), [
+						"--resume",
+						idOf(1),
+						"--session-dir",
+						DIR,
+					]);
+				await expect(resume()).rejects.toMatchObject({
+					name: "SessionResolutionError",
+					message: `Session "${idOf(1)}" not found.`,
+				});
+				const unnamed = `${DIR}/current.jsonl`;
+				await store.writeText(unnamed, bodyOf(idOf(1), "a session resumed by path"));
+				expect(await resume()).toBe(unnamed);
+			} finally {
+				await cleanup(admin, prefix);
+			}
+		},
+		60_000,
+	);
+}
 
 it.skipIf(!URL)(
 	"a writer whose ACL allows only the base's keys keeps working, one refused script more per operation, and writes no other key",
@@ -478,13 +468,9 @@ it.skipIf(!URL)(
 				await writer.append("appended\n");
 				await writer.close();
 			});
-			await step("staged", () => store.writeLinesAtomic(b, [bodyOf(idOf(2), "staged 😀")]));
+			await step("rewrite", () => store.writeLinesAtomic(b, [bodyOf(idOf(2), "rewritten 😀")]));
 			await step("move", () => store.rename(b, `${DIR}/moved.jsonl`));
 			await step("read", () => store.readText(a));
-			await step("chunks", async () => {
-				for await (const _ of store.readChunks(a)) {
-				}
-			});
 			await step("delete", () => store.unlink(`${DIR}/moved.jsonl`));
 			await step("whole list", () => store.refresh());
 			console.log(
@@ -664,9 +650,6 @@ it.skipIf(!URL)(
 			});
 			expect(found?.session.path).toBe(files[1]);
 			expect(await reader.readText(files[1])).toBe(bodyOf(idOf(2), "stored 1"));
-			const chunks: Uint8Array[] = [];
-			for await (const chunk of reader.readChunks(files[1])) chunks.push(chunk);
-			expect(Buffer.concat(chunks).toString("utf8")).toBe(bodyOf(idOf(2), "stored 1"));
 			const after = await commandStats(admin);
 			const counts = { scan: delta(before, after, "scan"), strlen: delta(before, after, "strlen") };
 			const keys = await keyState(admin, prefix);
@@ -1205,7 +1188,7 @@ it.skipIf(!URL)(
 			const scripts: Record<string, string> = {
 				write: "OMP_WRITE_FULL",
 				append: "OMP_APPEND",
-				staged: "OMP_WRITE_STAGED",
+				rewrite: "OMP_WRITE_FULL",
 				move: "OMP_MOVE",
 				delete: "OMP_REMOVE",
 			};
@@ -1227,7 +1210,7 @@ it.skipIf(!URL)(
 				await writer.append("appended\n");
 				await writer.close();
 			});
-			await step("staged", () => store.writeLinesAtomic(b, [bodyOf(idOf(2), "staged")]));
+			await step("rewrite", () => store.writeLinesAtomic(b, [bodyOf(idOf(2), "rewritten")]));
 			await step("move", () => store.rename(b, moved));
 			await step("delete", () => store.unlink(moved));
 			console.log("REDIS_NARROWED_WRITER", JSON.stringify(operations));
@@ -1499,13 +1482,10 @@ it.skipIf(!URL)(
 				await store.refresh();
 				answers.listed = store.listAllSync().sort();
 				for (const path of files) {
-					const chunks: Uint8Array[] = [];
-					for await (const chunk of store.readChunks(path)) chunks.push(chunk);
 					answers[path] = {
 						text: await store.readText(path),
 						slices: await store.readTextSlices(path, 16, 8),
 						from: await store.readTextFrom(path, 0, 10),
-						chunks: Buffer.concat(chunks).toString("utf8"),
 					};
 				}
 			})().then(
@@ -1533,7 +1513,6 @@ it.skipIf(!URL)(
 							text: bodies[n],
 							slices: [bodies[n].slice(0, 16), bodies[n].slice(-8)],
 							from: { text: bodies[n].slice(0, 10), size: Buffer.byteLength(bodies[n]) },
-							chunks: bodies[n],
 						},
 					]),
 				),
@@ -1606,13 +1585,7 @@ it.skipIf(!URL)(
 	async () => {
 		const admin = new RedisClient(URL!);
 		const prefix = `omp-test:path-partial-acl:${crypto.randomUUID()}:`;
-		const limited = await userClient(admin, [
-			...baseKeyRules(prefix),
-			`~${prefix}paths`,
-			`~${prefix}sizes`,
-			`~${prefix}path-index`,
-			"+@all",
-		]);
+		const limited = await userClient(admin, [...baseKeyRules(prefix), `~${prefix}paths`, `~${prefix}sizes`, "+@all"]);
 		try {
 			const trace: string[] = [];
 			const store = await RedisSessionStorage.create({ client: tracing(limited.client, trace), prefix });
@@ -1779,9 +1752,9 @@ for (const unsafeOrder of [false, true]) {
 }
 
 for (const enabled of [false, true]) {
-	for (const streamed of [false, true]) {
+	for (const large of [false, true]) {
 		it.skipIf(!URL)(
-			`CLI resume reads fresh ${streamed ? "streamed" : "small"} transcript bytes and point metadata together after lookup on an ${enabled ? "enabled" : "off"} prefix`,
+			`CLI resume reads fresh ${large ? "8 MiB" : "small"} transcript bytes and point metadata together after lookup on an ${enabled ? "enabled" : "off"} prefix`,
 			async () => {
 				const admin = new RedisClient(URL!);
 				const other = new RedisClient(URL!);
@@ -1789,7 +1762,7 @@ for (const enabled of [false, true]) {
 				try {
 					const file = fileOf(DIR, 1);
 					const writer = await RedisSessionStorage.create({ client: other, prefix });
-					const oldText = streamed ? "a".repeat(8 * 1024 * 1024) : "before";
+					const oldText = large ? "a".repeat(8 * 1024 * 1024) : "before";
 					const newText = `${oldText} rewritten after lookup €`;
 					const freshBody = bodyOf(idOf(1), newText);
 					await writer.writeText(file, bodyOf(idOf(1), oldText));
@@ -1800,13 +1773,10 @@ for (const enabled of [false, true]) {
 						get(target, property) {
 							if (property === "send")
 								return async (command: string, args: string[]) => {
-									const marker = streamed ? "-- OMP_READ_WINDOW\n" : "-- OMP_READ_FULL\n";
-									const argv = args.slice(2 + Number(args[1]));
 									if (
 										command === "EVAL" &&
-										args[0].startsWith(marker) &&
-										args[2] === `${prefix}file:${file}` &&
-										(!streamed || argv[0] === "0")
+										args[0].startsWith("-- OMP_READ_FULL\n") &&
+										args[2] === `${prefix}file:${file}`
 									) {
 										pointReads++;
 										if (!injected) {
@@ -1842,7 +1812,7 @@ for (const enabled of [false, true]) {
 					expect(pointReads).toBe(1);
 					expect(notInBase(trace).length).toBeLessThanOrEqual(1);
 					if (enabled) expect(delta(before, after, "scan")).toBe(0);
-					console.log("REDIS_RESUME_POINT_READ", JSON.stringify({ enabled, streamed, injected, trace }));
+					console.log("REDIS_RESUME_POINT_READ", JSON.stringify({ enabled, large, injected, trace }));
 				} finally {
 					other.close();
 					await cleanup(admin, prefix);
@@ -1853,48 +1823,33 @@ for (const enabled of [false, true]) {
 	}
 }
 
-it.skipIf(!URL)(
-	"a CLI session-id resume finds a differently named header-id file when another client enables after its scope preparation and before its fresh lookup",
-	async () => {
-		const admin = new RedisClient(URL!);
-		const operator = new RedisClient(URL!);
-		const prefix = `omp-test:resume-scope-enable:${crypto.randomUUID()}:`;
-		try {
-			const file = fileOf(DIR, 2);
-			const body = bodyOf(idOf(1), "enabled between preparation and lookup");
-			await admin.set(`${prefix}file:${file}`, body);
-			let enabledAtGate = false;
-			const observed = new Proxy(admin, {
-				get(target, property) {
-					if (property === "send")
-						return async (command: string, args: string[]) => {
-							const reply = await target.send(command, args);
-							if (!enabledAtGate && command === "EVAL" && args[0].startsWith("-- OMP_SCOPE_ROWS\n")) {
-								// The real scope read saw the disabled prefix. Its reply remains held while another client enables.
-								expect((reply as [number])[0]).toBe(0);
-								enabledAtGate = true;
-								await RedisSessionStorage.enablePathIndex({ client: operator, prefix });
-							}
-							return reply;
-						};
-					const value = Reflect.get(target, property, target);
-					return typeof value === "function" ? value.bind(target) : value;
-				},
-			}) as RedisSessionStorageClient;
-			const trace: string[] = [];
-			const reader = await RedisSessionStorage.create({ client: tracing(observed, trace), prefix });
-			expect(await cliSession(reader, ["--session-id", idOf(1), "--session-dir", DIR])).toBe(file);
-			expect(enabledAtGate).toBe(true);
-			expect(trace.filter(command => command === "OMP_ID_PATHS")).toHaveLength(1);
-			expect(await reader.readText(file)).toBe(body);
-			console.log("REDIS_RESUME_SCOPE_ENABLE", JSON.stringify({ file, trace, enabledAtGate }));
-		} finally {
-			operator.close();
-			await cleanup(admin, prefix);
-		}
-	},
-	60_000,
-);
+for (const enabled of [false, true]) {
+	it.skipIf(!URL)(
+		`a CLI start with the session id of a stored session resumes it on an ${enabled ? "enabled" : "off"} prefix`,
+		async () => {
+			const admin = new RedisClient(URL!);
+			const prefix = `omp-test:start-session-id:${crypto.randomUUID()}:`;
+			try {
+				const file = fileOf(DIR, 1);
+				const body = bodyOf(idOf(1), "stored under its id");
+				await admin.set(`${prefix}file:${file}`, body);
+				if (enabled) await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+				const trace: string[] = [];
+				const reader = await RedisSessionStorage.create({ client: tracing(admin, trace), prefix });
+				const before = await commandStats(admin);
+				expect(await cliSession(reader, ["--session-id", idOf(1), "--session-dir", DIR])).toBe(file);
+				const scans = delta(before, await commandStats(admin), "scan");
+				console.log("REDIS_START_SESSION_ID", JSON.stringify({ enabled, trace, scans }));
+				if (enabled) expect(scans).toBe(0);
+				expect(await admin.send("KEYS", [`${prefix}file:*`])).toEqual([`${prefix}file:${file}`]);
+				expect(await admin.get(`${prefix}file:${file}`)).toBe(body);
+			} finally {
+				await cleanup(admin, prefix);
+			}
+		},
+		60_000,
+	);
+}
 
 for (const enabled of [false, true]) {
 	for (const location of ["local", "global", "missing"] as const) {
@@ -1958,32 +1913,31 @@ for (const enabled of [false, true]) {
 	}
 }
 
-for (const streamed of [false, true]) {
+for (const large of [false, true]) {
 	for (const loaded of [false, true]) {
 		it.skipIf(!URL)(
-			`opening a ${loaded ? "loaded" : "previously unloaded"} ${streamed ? "8 MiB" : "small"} Redis session reads its first window only once`,
+			`opening a ${loaded ? "loaded" : "previously unloaded"} ${large ? "8 MiB" : "small"} Redis session reads it only once`,
 			async () => {
 				const admin = new RedisClient(URL!);
-				const prefix = `omp-test:open-window:${crypto.randomUUID()}:`;
+				const prefix = `omp-test:open-once:${crypto.randomUUID()}:`;
 				await using cleanupState = new AsyncDisposableStack();
-				using temp = TempDir.createSync("@redis-open-window-");
+				using temp = TempDir.createSync("@redis-open-once-");
 				useAgentDir(cleanupState, temp.join("agent"));
 				const file = fileOf(DIR, 1);
 				const cwd = temp.join(".");
-				const text = streamed ? "x".repeat(8 * 1024 * 1024) : "one mandatory fresh read";
+				const text = large ? "x".repeat(8 * 1024 * 1024) : "one mandatory fresh read";
 				const body = bodyOf(idOf(1), text).replace('"cwd":"/work"', `"cwd":${JSON.stringify(cwd)}`);
-				const windows: number[] = [];
 				let wholeReads = 0;
 				const observed = new Proxy(admin, {
 					get(target, property) {
 						if (property === "send")
 							return (command: string, args: string[]) => {
-								if (command === "EVAL" && args[2] === `${prefix}file:${file}`) {
-									if (args[0].startsWith("-- OMP_READ_WINDOW\n")) {
-										windows.push(Number(args[2 + Number(args[1])]));
-									} else if (args[0].startsWith("-- OMP_READ_FULL\n")) {
-										wholeReads++;
-									}
+								if (
+									command === "EVAL" &&
+									args[0].startsWith("-- OMP_READ_FULL\n") &&
+									args[2] === `${prefix}file:${file}`
+								) {
+									wholeReads++;
 								}
 								return target.send(command, args);
 							};
@@ -2010,16 +1964,7 @@ for (const streamed of [false, true]) {
 						if (!entry || entry.message.role !== "user") throw new Error("Expected the opened user message");
 						expect(entry.message.content).toBe(text);
 						expect(reader.statSync(file).size).toBe(Buffer.byteLength(body));
-						const expectedWindows =
-							streamed || !loaded
-								? Array.from(
-										{ length: Math.ceil(Buffer.byteLength(body) / (1024 * 1024)) },
-										(_, i) => i * 1024 * 1024,
-									)
-								: [];
-						console.log("REDIS_OPEN_WINDOWS", JSON.stringify({ streamed, loaded, windows, wholeReads }));
-						expect(windows).toEqual(expectedWindows);
-						expect(wholeReads).toBe(!streamed && loaded ? 1 : 0);
+						expect(wholeReads).toBe(1);
 					} finally {
 						await manager.close();
 					}
@@ -2032,31 +1977,28 @@ for (const streamed of [false, true]) {
 	}
 }
 
-for (const streamed of [false, true]) {
-	it.skipIf(!URL)(
-		`a refreshing public probe still returns the ${streamed ? "streamed" : "small"} session header`,
-		async () => {
-			const admin = new RedisClient(URL!);
-			const prefix = `omp-test:public-probe:${crypto.randomUUID()}:`;
-			try {
-				const file = fileOf(DIR, 1);
-				const writer = await RedisSessionStorage.create({ client: admin, prefix });
-				await writer.writeText(file, bodyOf(idOf(1), streamed ? "x".repeat(8 * 1024 * 1024) : "small probe"));
-				await writer.drain();
-				const reader = await RedisSessionStorage.create({ client: admin, prefix });
-				await reader.load({ paths: [file] });
-				const probed = await probeSessionFile(file, reader, { refresh: true, throwIfMissing: true });
-				expect(probed.header?.id).toBe(idOf(1));
-				expect(probed.header?.cwd).toBe("/work");
-				if (streamed) expect(probed.loaded).toBeUndefined();
-				else expect(probed.loaded?.entries.map(entry => entry.type)).toEqual(["session", "message"]);
-			} finally {
-				await cleanup(admin, prefix);
-			}
-		},
-		60_000,
-	);
-}
+it.skipIf(!URL)(
+	"a refreshing public probe returns the session header with the transcript it read",
+	async () => {
+		const admin = new RedisClient(URL!);
+		const prefix = `omp-test:public-probe:${crypto.randomUUID()}:`;
+		try {
+			const file = fileOf(DIR, 1);
+			const writer = await RedisSessionStorage.create({ client: admin, prefix });
+			await writer.writeText(file, bodyOf(idOf(1), "small probe"));
+			await writer.drain();
+			const reader = await RedisSessionStorage.create({ client: admin, prefix });
+			await reader.load({ paths: [file] });
+			const probed = await probeSessionFile(file, reader, { refresh: true, throwIfMissing: true });
+			expect(probed.header?.id).toBe(idOf(1));
+			expect(probed.header?.cwd).toBe("/work");
+			expect(probed.loaded?.entries.map(entry => entry.type)).toEqual(["session", "message"]);
+		} finally {
+			await cleanup(admin, prefix);
+		}
+	},
+	60_000,
+);
 
 for (const phase of ["filling", "done"] as const) {
 	it.skipIf(!URL)(
@@ -2114,104 +2056,6 @@ for (const phase of ["filling", "done"] as const) {
 				if (filling) await filling;
 				stepClient.close();
 				await writer.drop();
-				await cleanup(admin, prefix);
-			}
-		},
-		60_000,
-	);
-}
-
-for (const entryPoint of ["load", "visit", "probe", "open"] as const) {
-	it.skipIf(!URL)(
-		`a cached-small Redis path grown past 8 MiB by another client streams through ${entryPoint} without returning the large whole payload`,
-		async () => {
-			const admin = new RedisClient(URL!);
-			const peerClient = new RedisClient(URL!);
-			const prefix = `omp-test:grown-refresh:${crypto.randomUUID()}:`;
-			await using state = new AsyncDisposableStack();
-			using temp = TempDir.createSync("@redis-grown-refresh-");
-			useAgentDir(state, temp.join("agent"));
-			try {
-				const file = fileOf(DIR, 1);
-				const cwd = temp.path();
-				const writer = await RedisSessionStorage.create({ client: peerClient, prefix });
-				await writer.writeText(file, bodyOf(idOf(1), "small"));
-				await writer.drain();
-				let fullReplies = 0;
-				let wholeReplyBytes = 0;
-				const windows: number[] = [];
-				const windowBytes: number[] = [];
-				const observed = new Proxy(admin, {
-					get(target, property) {
-						if (property === "send")
-							return async (command: string, args: string[]) => {
-								const reply = await target.send(command, args);
-								if (command === "EVAL" && args[2] === `${prefix}file:${file}`) {
-									if (args[0].startsWith("-- OMP_READ_FULL\n")) {
-										fullReplies++;
-										if (Array.isArray(reply) && typeof reply[0] === "string")
-											wholeReplyBytes += Buffer.byteLength(reply[0]);
-									} else if (args[0].startsWith("-- OMP_READ_WINDOW\n") && Array.isArray(reply)) {
-										windows.push(Number(args[2 + Number(args[1])]));
-										windowBytes.push(Buffer.byteLength(String(reply[4] ?? "")));
-									}
-								}
-								return reply;
-							};
-						const value = Reflect.get(target, property, target);
-						return typeof value === "function" ? value.bind(target) : value;
-					},
-				}) as RedisSessionStorageClient;
-				const reader = await RedisSessionStorage.create({ client: observed, prefix });
-				await reader.load({ paths: [file] });
-				reader.holdPath(file);
-				state.defer(() => reader.releasePath(file));
-				expect(reader.statSync(file).size).toBeLessThan(8 * 1024 * 1024);
-				const body = bodyOf(idOf(1), "x".repeat(8 * 1024 * 1024));
-				await writer.writeText(file, body);
-				await writer.drain();
-
-				if (entryPoint === "load") {
-					const loaded = await loadSessionFile(file, reader, { refresh: true, throwIfMissing: true });
-					expect(loaded.sourceSize).toBe(Buffer.byteLength(body));
-					expect(loaded.entries[0]).toMatchObject({ type: "session", id: idOf(1) });
-				} else if (entryPoint === "visit") {
-					const seen: string[] = [];
-					await visitSessionFile(
-						file,
-						reader,
-						entry => {
-							seen.push(entry.type);
-							return false;
-						},
-						{ refresh: true, throwIfMissing: true },
-					);
-					expect(seen).toEqual(["session"]);
-				} else if (entryPoint === "probe") {
-					const probed = await probeSessionFile(file, reader, { refresh: true, throwIfMissing: true });
-					expect(probed.header?.id).toBe(idOf(1));
-					expect(probed.loaded).toBeUndefined();
-				} else {
-					const manager = await SessionManager.open(file, DIR, reader, {
-						initialCwd: cwd,
-						throwIfMissing: true,
-						suppressBreadcrumb: true,
-						coldStore: false,
-					});
-					try {
-						expect(manager.getSessionId()).toBe(idOf(1));
-					} finally {
-						await manager.close();
-					}
-				}
-				expect(reader.statSync(file).size).toBe(Buffer.byteLength(body));
-				expect(fullReplies).toBe(1);
-				expect(wholeReplyBytes).toBe(0);
-				expect(windows.filter(offset => offset === 0)).toHaveLength(1);
-				expect(windowBytes.length).toBeGreaterThan(0);
-				expect(windowBytes.every(bytes => bytes <= 1024 * 1024)).toBe(true);
-			} finally {
-				peerClient.close();
 				await cleanup(admin, prefix);
 			}
 		},

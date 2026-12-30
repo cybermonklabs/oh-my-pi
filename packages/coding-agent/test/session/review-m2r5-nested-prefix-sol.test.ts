@@ -3,8 +3,9 @@
  * `<role session directory>/parent/Sub.jsonl`, which the id table names, is found by a prefix of X as it is by X
  * itself. The first store is typed `SessionStorage`, so the type check accepts its optional `findPathsById` as a
  * condition.
- * SQLite always; PostgreSQL with and without the C index, MariaDB and Redis
- * where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
+ * SQLite always; PostgreSQL with and without the C index and MariaDB where `OMP_TEST_SQL_POSTGRES_URL` and
+ * `OMP_TEST_SQL_MYSQL_URL` name throwaway ones. Redis, where `OMP_TEST_REDIS_URL` names one, keeps no id rows: it
+ * runs the last case alone.
  *
  * A direct parent session and a newer nested subagent share an eight-character prefix, first in the role's
  * own directory, then in another project's directory. The id table names both, but the direct session wins within
@@ -78,7 +79,7 @@ async function fixture(
 	}
 }
 for (const c of configs) {
-	it.skipIf(!c.url)(
+	it.skipIf(!c.url || c.kind === "redis")(
 		`an id table candidate under an artifacts directory is reachable by a prefix too: ${c.name}`,
 		async () =>
 			fixture(c, async (reader, writer, cwd) => {
@@ -103,7 +104,7 @@ for (const c of configs) {
 	);
 
 	for (const scope of ["local", "global"] as const) {
-		it.skipIf(!c.url)(
+		it.skipIf(!c.url || c.kind === "redis")(
 			`a direct session wins over a newer nested subagent with the same prefix in ${scope} scope: ${c.name}`,
 			async () =>
 				fixture(c, async (reader, writer, cwd) => {

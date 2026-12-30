@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	registerArtifactsDir,
 	resetRegisteredArtifactDirsForTests,
-	sessionFilesFromDisk,
+	transcriptFiles,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -508,24 +508,22 @@ describe("subagent transcripts read through a scoped store", () => {
 		);
 
 		it.skipIf(!url)(
-			`a listing of artifacts directories reads each outermost one once and no other row, on ${adapter}`,
+			`a listing of a session's transcripts, and of a registered artifacts directory, reads it once and no other row, on ${adapter}`,
 			async () => {
 				const backend = await sqlBackend(adapter, url!);
 				await using _db = backend.db;
-				const { artifactsDir, worker, nested, otherArtifactsDir, helper, unrelated } = subagentTrees(
-					backend.db.dir,
-				);
+				const { root, worker, nested, otherArtifactsDir, helper, unrelated } = subagentTrees(backend.db.dir);
 				await seed(await backend.open(), [worker, nested, helper, unrelated]);
-				registerArtifactsDir(worker.slice(0, -".jsonl".length));
 				registerArtifactsDir(otherArtifactsDir);
 				const reader = await backend.open();
 				backend.loads.length = 0;
 
-				const files = await sessionFilesFromDisk(artifactsDir, { storage: reader });
+				expect(Object.fromEntries(await transcriptFiles(root, reader))).toEqual({ Worker: worker, Nested: nested });
+				// A caller without a session file has its children in the directory registered for them.
+				expect(Object.fromEntries(await transcriptFiles(undefined, reader))).toEqual({ Helper: helper });
 
-				expect(Object.fromEntries(files)).toEqual({ Worker: worker, Nested: nested, Helper: helper });
 				// The empty reads are the ranges of the same two directories as their paths from the cwd spell them.
-				expect(backend.loads.map(load => load.paths)).toEqual([[worker, nested], [helper], [], []]);
+				expect(backend.loads.map(load => load.paths)).toEqual([[], [worker, nested], [], [helper]]);
 				expectRefused(() => reader.statSync(unrelated), unrelated);
 			},
 		);
@@ -549,19 +547,18 @@ describe("subagent transcripts read through a scoped store", () => {
 		);
 
 		it.skipIf(!url)(
-			`a listing of artifacts directories finds what another store wrote after this one listed them, on ${adapter}`,
+			`a listing of a session's transcripts, and of a registered artifacts directory, finds what another store wrote after this one listed it, on ${adapter}`,
 			async () => {
 				const backend = await sqlBackend(adapter, url!);
 				await using _db = backend.db;
-				const { artifactsDir, worker, otherArtifactsDir, helper } = subagentTrees(backend.db.dir);
+				const { root, worker, otherArtifactsDir, helper } = subagentTrees(backend.db.dir);
 				registerArtifactsDir(otherArtifactsDir);
 				const reader = await backend.open();
-				expect(await sessionFilesFromDisk(artifactsDir, { storage: reader })).toEqual(new Map());
+				for (const caller of [root, undefined]) expect(await transcriptFiles(caller, reader)).toEqual(new Map());
 				await seed(await backend.open(), [worker, helper]);
 
-				const files = await sessionFilesFromDisk(artifactsDir, { storage: reader });
-
-				expect(Object.fromEntries(files)).toEqual({ Worker: worker, Helper: helper });
+				expect(Object.fromEntries(await transcriptFiles(root, reader))).toEqual({ Worker: worker });
+				expect(Object.fromEntries(await transcriptFiles(undefined, reader))).toEqual({ Helper: helper });
 			},
 		);
 	}

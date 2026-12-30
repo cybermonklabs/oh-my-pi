@@ -2,17 +2,20 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../../config/settings";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
+import { settingsStoreMask } from "../../secrets/session-store-mask";
 import type { AgentSession } from "../../session/agent-session";
 import { writeArtifact } from "../../session/artifacts";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import { defaultSessionStorage } from "../../session/session-storage";
 import {
 	createSubagentSettings,
 	followMCPTools,
@@ -102,13 +105,21 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
  * Publish a finished tan's report as its `<id>.md` in `dir`, which `agent://<id>` serves as a
  * subagent's output; `false` when the write failed or the tan was cancelled during it.
  */
-async function publishTanReport(dir: string, id: string, report: string, signal: AbortSignal): Promise<boolean> {
+async function publishTanReport(
+	dir: string,
+	id: string,
+	report: string,
+	signal: AbortSignal,
+	settings: Settings,
+	cwd: string,
+): Promise<boolean> {
 	const file = path.join(dir, `${id}.md`);
 	try {
 		// A message output has no sidecar; an orphan `<id>.json` left beside it would
 		// answer `agent://<id>/<field>` with another agent's data.
 		await fs.rm(path.join(dir, `${id}.json`), { force: true });
-		await writeArtifact(file, report);
+		const storedReport = settingsStoreMask(settings, cwd)?.maskText(report) ?? report;
+		await writeArtifact(file, storedReport);
 		// Cancelled while the report was written: the tan ends aborted and publishes nothing.
 		if (signal.aborted) {
 			await fs.rm(file, { force: true });
@@ -130,11 +141,30 @@ function tanRunEnd(last: AssistantMessage | undefined): SubagentRunEnd {
 	return last?.stopReason === "error" ? "failed" : "completed";
 }
 
-async function removeCloneSession(cloneFile: string): Promise<void> {
-	await Promise.allSettled([
-		fs.rm(cloneFile, { force: true }),
-		fs.rm(cloneFile.slice(0, -6), { recursive: true, force: true }),
-	]);
+/**
+ * Remove a clone whose dispatch failed. Its manager is sealed first, so
+ * closing it writes nothing more and only gives up the clone's claim and
+ * writer. Then its transcript goes from the store, with its local artifacts
+ * directory; a fork that failed before writing leaves at most the directory.
+ */
+async function removeCloneSession(cloneFile: string, clone: SessionManager | undefined): Promise<void> {
+	try {
+		clone?.seal();
+		await clone?.close();
+	} catch (error) {
+		logger.warn("/tan: failed to close the clone of a failed dispatch", { cloneFile, error: String(error) });
+	}
+	try {
+		await SessionManager.deleteSessionFile(cloneFile);
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("/tan: failed to remove the clone of a failed dispatch", { cloneFile, error: String(error) });
+			return;
+		}
+		await fs.rm(cloneFile.slice(0, -".jsonl".length), { recursive: true, force: true }).catch((rmError: unknown) => {
+			logger.warn("/tan: failed to remove the clone's artifacts", { cloneFile, error: String(rmError) });
+		});
+	}
 }
 
 export class TanCommandController {
@@ -239,12 +269,17 @@ export class TanCommandController {
 		// comes from the same allocator; registry ids cover agents not yet on disk.
 		const name = (await naming) ?? generateTaskName();
 		const ids =
-			session.agentOutputManager ?? new AgentOutputManager(() => sessionDir, { settings: this.ctx.settings });
+			session.agentOutputManager ??
+			new AgentOutputManager(() => sessionDir, {
+				settings: this.ctx.settings,
+				sessionStorage: defaultSessionStorage(),
+			});
 		await ids.reserve(agentRegistry.list().map(ref => ref.id));
 		const cloneId = await ids.allocate(name);
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
 		let jobId = "";
+		let forkedClone: SessionManager | undefined;
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
 				trigger: "tan",
@@ -261,6 +296,7 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			forkedClone = cloneManager;
 			// Share the parent's spill root and id space, as a subagent does, so the
 			// clone's own spills are the files `local://<N>.log` reads.
 			cloneManager.adoptArtifactManager(parentArtifactManager);
@@ -476,7 +512,7 @@ export class TanCommandController {
 							const report = observed.report()?.trim();
 							const agentOutputPublished =
 								ended === "completed" && !signal.aborted && report
-									? await publishTanReport(sessionDir, cloneId, report, signal)
+									? await publishTanReport(sessionDir, cloneId, report, signal, this.ctx.settings, cwd)
 									: false;
 							return { text: report || "(no output)", agentOutputPublished };
 						} finally {
@@ -506,7 +542,7 @@ export class TanCommandController {
 			);
 			card.start(cloneId);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			await removeCloneSession(cloneFile, forkedClone);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}

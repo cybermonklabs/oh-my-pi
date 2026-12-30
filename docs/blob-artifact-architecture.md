@@ -106,6 +106,8 @@ This keeps session JSONL compact while preserving recoverability.
 
 When opening a session (`setSessionFile`), after migrations, `SessionManager` runs `resolveBlobRefsInEntries()`.
 
+On SQL storage it first writes each referenced image or audio blob that the local store lacks from the session database to the local store, when its bytes hash to its reference (see [SQL session storage](./session.md#sql-session-storage)).
+
 For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`:
 
 - reads blob bytes from blob store,

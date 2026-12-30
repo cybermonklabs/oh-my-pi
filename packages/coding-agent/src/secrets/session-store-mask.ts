@@ -6,7 +6,7 @@ import {
 	observeAuthBrokerFileBearer,
 	observedAuthBrokerFileBearers,
 } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
-import { isEnoent, isEnotdir, isFsError, logger, toError } from "@oh-my-pi/pi-utils";
+import { isEnoent, isEnotdir, isFsError, isProjectTrusted, logger, toError } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { RACY_STAMP_WINDOW_MS } from "../tools/racy-stamp";
 import {
@@ -310,7 +310,10 @@ export class SessionStoreMasker {
 		return built.mask;
 	}
 
-	/** The part of cwd `dir`. Its file is read at once for a new cwd, then once per refresh, at the cwd's first write after it. */
+	/**
+	 * The part of cwd `dir`. Its file is read at once for a new cwd, then once per refresh, at the cwd's first write
+	 * after it; never in an untrusted project, whose rules could overwrite any text of the stored session.
+	 */
 	#project(dir: string): ProjectState {
 		let project = this.#projects.get(dir);
 		if (project === undefined) {
@@ -320,7 +323,9 @@ export class SessionStoreMasker {
 		const { held } = project;
 		if (project.round !== this.#round) {
 			project.round = this.#round;
-			collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
+			if (isProjectTrusted()) {
+				collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
+			}
 		}
 		return project;
 	}

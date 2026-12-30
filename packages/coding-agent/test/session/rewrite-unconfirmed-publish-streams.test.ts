@@ -4,10 +4,9 @@
  * whether the store holds the rewrite before it reports the write (FullBody.isStored in session-body.ts). No
  * step of a running session builds the whole transcript in memory as one value, so that check reads the
  * stored copy in parts too: no string or buffer the storage takes back from its backend may hold more than
- * 16 MiB of a 24 MiB transcript, on SQL storage and on Redis alike, with the spool usable and without it.
+ * 16 MiB of a 24 MiB transcript, on SQL storage, with the spool usable and without it.
  *
- * Runs on SQLite always, and on Redis when OMP_TEST_REDIS_URL names a throwaway server; each case uses a key
- * prefix or a database file of its own and removes it.
+ * Runs on SQLite, each case on a database file of its own that it removes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -47,59 +46,52 @@ function transcriptLines(title: string, words: string, bytes: number): string[] 
 const REWRITE = transcriptLines("Long session", "the session keeps working through the module tree; ", 24 * MiB);
 const OLDER = transcriptLines("Older title", "an older copy of the session; ", 2 * MiB).join("");
 
-const BACKENDS: ReadonlyArray<{ kind: "sqlite" | "redis"; url: string | undefined }> = [
-	{ kind: "sqlite", url: "sqlite" },
-	{ kind: "redis", url: process.env.OMP_TEST_REDIS_URL },
-];
-
 const originalTmpdir = process.env.TMPDIR;
 
-for (const { kind, url } of BACKENDS) {
-	describe.skipIf(!url)(`a full rewrite whose publish cannot be confirmed (${kind})`, () => {
-		const cleanups: Array<() => Promise<void> | void> = [];
-		afterEach(async () => {
-			if (originalTmpdir === undefined) delete process.env.TMPDIR;
-			else process.env.TMPDIR = originalTmpdir;
-			vi.restoreAllMocks();
-			for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-		});
-
-		for (const spool of ["usable", "under a regular file"] as const) {
-			it(
-				`checks the stored copy in parts, never as one value, with the spool ${spool}`,
-				async () => {
-					const watch = new BackendWatch();
-					const store = await openStore(kind, url ?? "", watch);
-					cleanups.push(() => store.close());
-					const { storage } = store;
-					await storage.writeText(SESSION, OLDER);
-					await storage.drain();
-					vi.spyOn(logger, "warn").mockImplementation(() => {});
-					vi.spyOn(logger, "error").mockImplementation(() => {});
-					if (spool !== "usable") {
-						const scratch = TempDir.createSync("@omp-unconfirmed-tmp-");
-						cleanups.push(() => scratch.removeSync());
-						process.env.TMPDIR = pathUnderRegularFile(scratch);
-					}
-
-					watch.start();
-					watch.loseAnswers.on = true;
-					const outcome = await storage
-						.writeLinesAtomic(SESSION, REWRITE, { expectedSize: Buffer.byteLength(OLDER) })
-						.then(
-							() => "stored",
-							(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
-						);
-					watch.loseAnswers.on = false;
-					const { bytes, what } = watch.stop();
-
-					// The write landed and its answer was lost; the check found it stored.
-					expect({ outcome, lost: watch.loseAnswers.lost }).toEqual({ outcome: "stored", lost: 1 });
-					// ... without taking the whole stored transcript back as one value.
-					expect({ bytes, what, bounded: bytes <= BOUND }).toMatchObject({ bounded: true });
-				},
-				TIMEOUT,
-			);
-		}
+describe("a full rewrite whose publish cannot be confirmed (sqlite)", () => {
+	const cleanups: Array<() => Promise<void> | void> = [];
+	afterEach(async () => {
+		if (originalTmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = originalTmpdir;
+		vi.restoreAllMocks();
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
-}
+
+	for (const spool of ["usable", "under a regular file"] as const) {
+		it(
+			`checks the stored copy in parts, never as one value, with the spool ${spool}`,
+			async () => {
+				const watch = new BackendWatch();
+				const store = await openStore("sqlite", "sqlite", watch);
+				cleanups.push(() => store.close());
+				const { storage } = store;
+				await storage.writeText(SESSION, OLDER);
+				await storage.drain();
+				vi.spyOn(logger, "warn").mockImplementation(() => {});
+				vi.spyOn(logger, "error").mockImplementation(() => {});
+				if (spool !== "usable") {
+					const scratch = TempDir.createSync("@omp-unconfirmed-tmp-");
+					cleanups.push(() => scratch.removeSync());
+					process.env.TMPDIR = pathUnderRegularFile(scratch);
+				}
+
+				watch.start();
+				watch.loseAnswers.on = true;
+				const outcome = await storage
+					.writeLinesAtomic(SESSION, REWRITE, { expectedSize: Buffer.byteLength(OLDER) })
+					.then(
+						() => "stored",
+						(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				watch.loseAnswers.on = false;
+				const { bytes, what } = watch.stop();
+
+				// The write landed and its answer was lost; the check found it stored.
+				expect({ outcome, lost: watch.loseAnswers.lost }).toEqual({ outcome: "stored", lost: 1 });
+				// ... without taking the whole stored transcript back as one value.
+				expect({ bytes, what, bounded: bytes <= BOUND }).toMatchObject({ bounded: true });
+			},
+			TIMEOUT,
+		);
+	}
+});

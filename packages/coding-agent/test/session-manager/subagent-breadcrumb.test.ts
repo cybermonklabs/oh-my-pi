@@ -54,7 +54,7 @@ describe("SessionManager subagent breadcrumb isolation", () => {
 		const previousStorage = defaultSessionStorage();
 		cleanup.defer(() => setDefaultSessionStorage(previousStorage));
 		setDefaultSessionStorage(new FileSessionStorage());
-		cleanup.defer(() => vi.restoreAllMocks());
+		cleanup.defer(() => void vi.restoreAllMocks());
 		cwd = path.join(testAgentDir, "project");
 		fs.mkdirSync(cwd, { recursive: true });
 

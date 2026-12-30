@@ -236,7 +236,6 @@ async function openWorld(backend: Backend, options: { claims?: boolean } = {}): 
 	setDefaultSessionStorage(storage);
 	const settings = Settings.isolated({
 		"marketplace.autoUpdate": "off",
-		"async.enabled": false,
 		"compaction.enabled": false,
 	});
 	return {

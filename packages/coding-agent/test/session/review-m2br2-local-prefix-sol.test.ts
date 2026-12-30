@@ -1,6 +1,6 @@
 // Two cases of a local id-prefix resume: a canonical prefix reads the id table, not unrelated sessions
-// (LOCAL_PREFIX), and the CLI never opens a file whose stored header names another id (LOCAL_REPLACED_CLI); the
-// `world` helper keeps only what the two use.
+// (LOCAL_PREFIX, not on Redis, which keeps no id rows), and the CLI never opens a file whose stored header names
+// another id (LOCAL_REPLACED_CLI); the `world` helper keeps only what the two use.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -113,66 +113,69 @@ async function world(kind: string) {
 }
 for (const kind of kinds)
 	describe(kind, () => {
-		test("a local canonical prefix reads the id table instead of unrelated sessions", async () => {
-			const w = await world(kind);
-			try {
-				const file = await w.put(path.join(w.dir, name(X)));
-				const unrelated = await w.put(path.join(w.dir, name(Y)), Y);
-				let idReads = 0;
-				const reads: string[] = [];
-				const originalId = w.storage.findPathsByIdPrefix?.bind(w.storage);
-				if (originalId)
-					w.storage.findPathsByIdPrefix = async p => {
-						idReads++;
-						return originalId(p);
-					};
-				const originalSlices = w.storage.readTextSlices.bind(w.storage);
-				const slices = spyOn(w.storage, "readTextSlices").mockImplementation((...args) => {
-					reads.push(args[0]);
-					return originalSlices(...args);
-				});
-				const originalStoredSlices = w.storage.readStoredSlices?.bind(w.storage);
-				const storedSlices = originalStoredSlices
-					? spyOn(w.storage, "readStoredSlices").mockImplementation((...args) => {
-							reads.push(args[0]);
-							return originalStoredSlices(...args);
-						})
-					: undefined;
-				const originalHeads = w.storage.readTextHeads?.bind(w.storage);
-				const heads = originalHeads
-					? spyOn(w.storage, "readTextHeads").mockImplementation((...args) => {
-							for (const file of args[0]) reads.push(file);
-							return originalHeads(...args);
-						})
-					: undefined;
-				const originalStoredHeads = w.storage.readStoredHeads?.bind(w.storage);
-				const storedHeads = originalStoredHeads
-					? spyOn(w.storage, "readStoredHeads").mockImplementation((...args) => {
-							for (const file of args[0]) reads.push(file);
-							return originalStoredHeads(...args);
-						})
-					: undefined;
-				const result = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.storage);
-				slices.mockRestore();
-				storedSlices?.mockRestore();
-				heads?.mockRestore();
-				storedHeads?.mockRestore();
-				console.log(
-					"LOCAL_PREFIX",
-					kind,
-					JSON.stringify({
-						opened: result?.session.path === file,
-						idReads,
-						unrelatedRead: reads.includes(unrelated),
-					}),
-				);
-				expect(result?.session.path).toBe(file);
-				expect(idReads).toBeGreaterThan(0);
-				expect(reads).not.toContain(unrelated);
-			} finally {
-				await w.close();
-			}
-		});
+		test.skipIf(kind === "redis")(
+			"a local canonical prefix reads the id table instead of unrelated sessions",
+			async () => {
+				const w = await world(kind);
+				try {
+					const file = await w.put(path.join(w.dir, name(X)));
+					const unrelated = await w.put(path.join(w.dir, name(Y)), Y);
+					let idReads = 0;
+					const reads: string[] = [];
+					const originalId = w.storage.findPathsByIdPrefix?.bind(w.storage);
+					if (originalId)
+						w.storage.findPathsByIdPrefix = async p => {
+							idReads++;
+							return originalId(p);
+						};
+					const originalSlices = w.storage.readTextSlices.bind(w.storage);
+					const slices = spyOn(w.storage, "readTextSlices").mockImplementation((...args) => {
+						reads.push(args[0]);
+						return originalSlices(...args);
+					});
+					const originalStoredSlices = w.storage.readStoredSlices?.bind(w.storage);
+					const storedSlices = originalStoredSlices
+						? spyOn(w.storage, "readStoredSlices").mockImplementation((...args) => {
+								reads.push(args[0]);
+								return originalStoredSlices(...args);
+							})
+						: undefined;
+					const originalHeads = w.storage.readTextHeads?.bind(w.storage);
+					const heads = originalHeads
+						? spyOn(w.storage, "readTextHeads").mockImplementation((...args) => {
+								for (const file of args[0]) reads.push(file);
+								return originalHeads(...args);
+							})
+						: undefined;
+					const originalStoredHeads = w.storage.readStoredHeads?.bind(w.storage);
+					const storedHeads = originalStoredHeads
+						? spyOn(w.storage, "readStoredHeads").mockImplementation((...args) => {
+								for (const file of args[0]) reads.push(file);
+								return originalStoredHeads(...args);
+							})
+						: undefined;
+					const result = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.storage);
+					slices.mockRestore();
+					storedSlices?.mockRestore();
+					heads?.mockRestore();
+					storedHeads?.mockRestore();
+					console.log(
+						"LOCAL_PREFIX",
+						kind,
+						JSON.stringify({
+							opened: result?.session.path === file,
+							idReads,
+							unrelatedRead: reads.includes(unrelated),
+						}),
+					);
+					expect(result?.session.path).toBe(file);
+					expect(idReads).toBeGreaterThan(0);
+					expect(reads).not.toContain(unrelated);
+				} finally {
+					await w.close();
+				}
+			},
+		);
 		test("a local prefix resume never opens a stable file whose stored header names another id", async () => {
 			const w = await world(kind);
 			try {

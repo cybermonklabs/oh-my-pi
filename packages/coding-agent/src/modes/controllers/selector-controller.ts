@@ -72,7 +72,7 @@ import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
-	findSessionContinuation,
+	findNewestSessionContinuation,
 	readFamilyTree,
 	readSessionInfo,
 	type SessionInfo,
@@ -80,7 +80,8 @@ import {
 import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { FileSessionStorage } from "../../session/session-storage";
+import { defaultSessionStorage } from "../../session/session-storage";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
@@ -662,6 +663,7 @@ export class SelectorController {
 			// A rejection leaves the dashboard up with "History unavailable" in place of the heatmap.
 			loadActivity: async (push, signal) => {
 				try {
+					assertSessionsOnDisk(defaultSessionStorage(), "/usage activity heatmap", STATS_DISK_ONLY_REASON);
 					await loadDailyActivity(push, signal);
 				} catch (error) {
 					logger.warn("Usage activity history unavailable", {
@@ -2283,9 +2285,15 @@ export class SelectorController {
 						// claim it; the live rename would then fork onto
 						// a sibling and still report success, leaving the
 						// row here pointing at the old path. Claim the
-						// lease up front and refuse while it is held by
-						// someone else.
-						const claim = new FileSessionStorage().claimSession(session.id, session.path);
+						// lease up front, waiting for SQL storage's answer,
+						// and refuse while it is held by someone else. A
+						// storage that claims nothing has no other owner to refuse for.
+						const storage = this.ctx.sessionManager.getStorage();
+						const claim = storage.acquireSessionClaim
+							? await storage.acquireSessionClaim(session.id, session.path)
+							: storage.claimSession
+								? storage.claimSession(session.id, session.path)
+								: () => {};
 						if (!claim) {
 							throw new Error("Failed to rename session: it is currently in use by another omp process");
 						}
@@ -2384,7 +2392,7 @@ export class SelectorController {
 	 * recaps, so their rows are purged there too.
 	 */
 	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath, {
+		await SessionManager.deleteSessionFile(sessionPath, undefined, {
 			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
 		});
 	}
@@ -2430,10 +2438,11 @@ export class SelectorController {
 				return false;
 			}
 		}
-		// The conversation may have gone on in a sibling file while another process held this one.
+		// The conversation may have gone on in a sibling file while another process held this one, or in a newer
+		// stored copy elsewhere: a pick names the conversation, so the newest copy of it opens.
 		const continuation =
 			options?.continuation ??
-			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
+			(options?.followContinuation ? await findNewestSessionContinuation(sessionPath) : undefined);
 		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
@@ -2537,8 +2546,7 @@ export class SelectorController {
 		}
 
 		// Check if session file exists (may not exist for brand new sessions)
-		const storage = new FileSessionStorage();
-		const fileExists = await storage.exists(sessionFile);
+		const fileExists = await defaultSessionStorage().exists(sessionFile);
 		if (!fileExists) {
 			this.ctx.showError("Session has not been saved yet");
 			return;
@@ -2997,6 +3005,8 @@ export class SelectorController {
 			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
+			// An unsaved session's store holds no transcript: its subagents write to the default one.
+			storage: sessionFile ? this.ctx.sessionManager.getStorage?.() : undefined,
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;

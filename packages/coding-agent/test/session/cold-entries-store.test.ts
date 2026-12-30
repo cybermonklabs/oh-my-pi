@@ -825,6 +825,40 @@ describe("cold entry store", () => {
 		await manager.close();
 	});
 
+	it("gives a mentioned file's recording back whole, cold and whole", async () => {
+		// If this regresses, a recording past the length a line keeps of any other text ends in the middle after a resume.
+		using dir = TempDir.createSync("@omp-cold-entries-");
+		const data = Buffer.alloc(401_000, 9).toString("base64");
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const mention = manager.appendMessage({
+			role: "fileMention",
+			files: [{ path: "sample.wav", content: "", audio: { type: "audio", data, mimeType: "audio/wav" } }],
+			timestamp: 1,
+		});
+		const kept = manager.appendMessage({ role: "user", content: "what is said?", timestamp: 2 });
+		manager.appendCompaction("summary", undefined, kept, 1000);
+		await manager.ensureOnDisk();
+		await manager.close();
+		for (const coldStore of [true, false]) {
+			const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				coldStore,
+			});
+			try {
+				const found = entry(resumed, mention);
+				expect(isColdEntry(found)).toBe(coldStore);
+				if (found.type !== "message" || found.message.role !== "fileMention")
+					throw new Error("Expected the mention");
+				// Compared as a boolean: a failure would print the recording.
+				expect(found.message.files[0]?.audio?.data === data).toBe(true);
+			} finally {
+				await resumed.close();
+			}
+		}
+	});
+
 	// /resume --from-claude persists an imported in-memory session; that live session must still free older bodies.
 	it("cools the entries before the cut of a copy persisted from an in-memory session", async () => {
 		using dir = TempDir.createSync("@omp-cold-entries-");

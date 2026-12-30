@@ -245,7 +245,9 @@ describe("whole-text open pacing", () => {
 		},
 	);
 
-	it("finishes an existing manager's reload before queued append, second open and close", async () => {
+	// A reload gives up the thread while it parses, as an open does. If this regresses, a turn recorded in that pause
+	// is lost, or stands twice, once the reload is done.
+	it("keeps an append, second open and close that land in an existing manager's reload, once", async () => {
 		using dir = TempDir.createSync("@omp-reload-pacing-");
 		const { storage, file } = storedSession(dir.path());
 		const owner = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
@@ -254,7 +256,7 @@ describe("whole-text open pacing", () => {
 		let second: SessionManager | undefined;
 		const queued = timers.setImmediate().then(async () => {
 			order.push("append");
-			added = owner.appendCustomEntry("test.after-reload", { kept: true });
+			added = owner.appendCustomEntry("test.during-reload", { kept: true });
 			second = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 			await owner.close();
 		});
@@ -262,12 +264,13 @@ describe("whole-text open pacing", () => {
 			await owner.setSessionFile(file);
 			order.push("reload");
 			await queued;
-			expect(order).toEqual(["reload", "append"]);
+			expect(order).toEqual(["append", "reload"]);
 			expect(owner.getLeafId()).toBe(added!);
 			expect(second?.getLeafId()).toBe(added);
 			expect(second?.getEntry(added!)?.parentId).toBe("p9999");
 			const stored = await loadSessionFile(file, storage);
 			expect(stored.entries.at(-1)).toMatchObject({ id: added, parentId: "p9999", data: { kept: true } });
+			expect(stored.entries.filter(entry => entry.id === added)).toHaveLength(1);
 		} finally {
 			await queued;
 			await second?.close();

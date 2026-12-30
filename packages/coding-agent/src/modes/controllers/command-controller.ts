@@ -74,6 +74,8 @@ import {
 	sameRuntimeIdentity,
 } from "../../session/runtime-identity";
 import type { NewSessionOptions } from "../../session/session-entries";
+import { defaultSessionStorage } from "../../session/session-storage";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import {
 	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
@@ -458,6 +460,7 @@ export class CommandController {
 			return;
 		}
 		try {
+			assertSessionsOnDisk(defaultSessionStorage(), "/trace", STATS_DISK_ONLY_REASON);
 			// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
@@ -658,6 +661,8 @@ export class CommandController {
 	async handleSessionCommand(): Promise<void> {
 		const session = this.ctx.commandSession();
 		if (!session) return;
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await session.hydratePersistedSubagents();
 		const stats = session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1029,6 +1034,8 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1683,9 +1690,8 @@ export class CommandController {
 			return;
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
-		try {
-			await fs.access(sourceSessionFile);
-		} catch {
+		const storage = this.ctx.sessionManager.getStorage();
+		if (!(await storage.exists(sourceSessionFile).catch(() => false))) {
 			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
 			return;
 		}

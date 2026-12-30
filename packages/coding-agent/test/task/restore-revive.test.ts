@@ -56,6 +56,8 @@ async function restoreInterruptedChild(
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
 		workPoolBatch?: boolean;
+		/** Resume the root in another directory than its transcript records. */
+		kept?: "by choice" | "chdir failed" | "child elsewhere";
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -67,6 +69,8 @@ async function restoreInterruptedChild(
 	// The process that spawned the subagent recorded its activation before the crash.
 	setSystemTime(new Date("2026-10-09T00:00:00Z"));
 	const main = SessionManager.create(cwd, workspace.join("sessions"));
+	const childCwd = options.kept === "child elsewhere" ? workspace.join("home", "child") : cwd;
+	if (childCwd !== cwd) await Bun.write(path.join(childCwd, "notes.txt"), "the child directory\n");
 	recordSessionActivation(main);
 	setSystemTime();
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
@@ -77,7 +81,7 @@ async function restoreInterruptedChild(
 		undefined,
 		undefined,
 		{
-			initialCwd: cwd,
+			initialCwd: childCwd,
 			parentSession: mainFile,
 			suppressBreadcrumb: true,
 		},
@@ -106,7 +110,9 @@ async function restoreInterruptedChild(
 	const servingModel = options.transcript === "handoff" ? HANDOFF_MODEL : SPAWN_MODEL;
 	child.appendMessage({
 		role: "assistant",
-		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: notes } }],
+		content: [
+			{ type: "toolCall", id: "call_read", name: "read", arguments: { path: options.kept ? "notes.txt" : notes } },
+		],
 		api: "mock",
 		provider: "mock",
 		model: servingModel,
@@ -126,6 +132,11 @@ async function restoreInterruptedChild(
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);
+	if (options.kept) {
+		const launch = workspace.join("home", "launch");
+		await Bun.write(path.join(launch, "notes.txt"), "the launch directory\n");
+		active.setCwdWithoutRelocation(launch, options.kept === "chdir failed" ? undefined : workspace.join("sessions"));
+	}
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -294,6 +305,19 @@ it.each(["async-result", "user-prompt"] as const)(
 
 		expect(deliveredIds).toEqual([AGENT_ID]);
 		expect(workspace.manager.getAllJobs().map(job => job.id)).not.toContain(`${AGENT_ID}-2`);
+	},
+	20_000,
+);
+
+it.each([
+	["by choice", "the launch directory"],
+	["chdir failed", "the answer is 42"],
+	["child elsewhere", "the child directory"],
+] as const)(
+	"revives a child of a root that runs outside its recorded project (%s) where it reads %s",
+	async (kept, expected) => {
+		const { readResults } = await restoreInterruptedChild({ kept });
+		expect(readResults[SPAWN_MODEL]![0]).toContain(expected);
 	},
 	20_000,
 );

@@ -94,8 +94,6 @@ async function runSession(maskSessionStore: boolean): Promise<Run> {
 		"compaction.enabled": false,
 		"todo.enabled": false,
 		"todo.reminders": false,
-		"async.enabled": false,
-		"bash.autoBackground.enabled": false,
 		"secrets.maskSessionStore": maskSessionStore,
 	});
 	const storage = new FileSessionStorage();

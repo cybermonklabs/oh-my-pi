@@ -13,9 +13,7 @@ const header = (n: number) => `${JSON.stringify({ type: "session", version: 3, i
 const refusal = /NOPERM|permissions|can't run|can't access/i;
 
 async function snapshot(admin: RedisClient, prefix: string) {
-	const keys = ((await admin.send("KEYS", [`${prefix}*`])) as string[])
-		.filter(key => !key.startsWith(`${prefix}staging:`))
-		.sort();
+	const keys = ((await admin.send("KEYS", [`${prefix}*`])) as string[]).sort();
 	const entries = await Promise.all(
 		keys.map(async key => {
 			const type = String(await admin.send("TYPE", [key]));
@@ -39,29 +37,25 @@ async function limitedUser(admin: RedisClient, prefix: string, rules: string[]) 
 
 for (const command of ["zadd", "zrem"] as const) {
 	it.skipIf(!endpoint)(
-		`a refused ${command.toUpperCase()} on the actual per-id key changes no key or index`,
+		`a refused ${command.toUpperCase()} on the actual path set changes no key or index`,
 		async () => {
 			const admin = new RedisClient(endpoint!);
-			const prefix = `omp-test:per-id-${command}:${crypto.randomUUID()}:`;
+			const prefix = `omp-test:path-set-${command}:${crypto.randomUUID()}:`;
 			const path = "/sessions/actual/current.jsonl";
-			const denied = `${prefix}id:${id(command === "zadd" ? 2 : 1)}`;
-			const limited = await limitedUser(admin, prefix, [
-				`-${command}`,
-				`+${command}|${prefix}paths`,
-				`+${command}|${prefix}id:`,
-				`+${command}|${prefix}id:unused`,
-			]);
+			// The user may run the command on another key, so only a check of the path set itself refuses it.
+			const limited = await limitedUser(admin, prefix, [`-${command}`, `+${command}|${prefix}unused`]);
 			try {
 				const seed = await RedisSessionStorage.create({ client: admin, prefix });
 				await seed.writeText(path, header(1));
 				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 				const storage = await RedisSessionStorage.create({ client: limited.client, prefix });
+				await storage.load({ paths: [path] });
 				const before = await snapshot(admin, prefix);
-				await expect(storage.writeText(path, header(2))).rejects.toThrow(refusal);
+				await expect(
+					command === "zadd" ? storage.writeText(path, header(2)) : storage.unlink(path),
+				).rejects.toThrow(refusal);
 				await storage.drain().catch(() => undefined);
 				expect(await snapshot(admin, prefix)).toEqual(before);
-				expect(await admin.get(`${prefix}file:${path}`)).toBe(header(1));
-				console.log("REDIS_ACTUAL_PER_ID_REFUSAL", JSON.stringify({ command, denied }));
 			} finally {
 				await limited.close();
 				await cleanup(admin, prefix);
@@ -71,31 +65,29 @@ for (const command of ["zadd", "zrem"] as const) {
 	);
 }
 
-for (const oldId of [false, true]) {
-	it.skipIf(!endpoint)(
-		`a wrong-type ${oldId ? "old" : "new"} per-id key is refused before file publication`,
-		async () => {
-			const admin = new RedisClient(endpoint!);
-			const prefix = `omp-test:per-id-type:${crypto.randomUUID()}:`;
-			const path = "/sessions/actual/current.jsonl";
-			try {
-				const storage = await RedisSessionStorage.create({ client: admin, prefix });
-				await storage.writeText(path, header(1));
-				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-				await admin.set(`${prefix}id:${id(oldId ? 1 : 2)}`, "wrong type");
-				const before = await snapshot(admin, prefix);
-				await expect(storage.writeText(path, header(2))).rejects.toThrow(/WRONGTYPE/);
-				expect(await snapshot(admin, prefix)).toEqual(before);
-			} finally {
-				await cleanup(admin, prefix);
-			}
-		},
-		60_000,
-	);
-}
+it.skipIf(!endpoint)(
+	"a wrong-type path set is refused before file publication",
+	async () => {
+		const admin = new RedisClient(endpoint!);
+		const prefix = `omp-test:path-set-type:${crypto.randomUUID()}:`;
+		const path = "/sessions/actual/current.jsonl";
+		try {
+			const storage = await RedisSessionStorage.create({ client: admin, prefix });
+			await storage.writeText(path, header(1));
+			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+			await admin.set(`${prefix}paths`, "wrong type");
+			const before = await snapshot(admin, prefix);
+			await expect(storage.writeText(path, header(2))).rejects.toThrow(/WRONGTYPE/);
+			expect(await snapshot(admin, prefix)).toEqual(before);
+		} finally {
+			await cleanup(admin, prefix);
+		}
+	},
+	60_000,
+);
 
 it.skipIf(!endpoint)(
-	"a new-header append with first-argument grants needs no SET, DEL, RENAME or removal grants",
+	"a new file's append with first-argument grants needs no SET, DEL, RENAME or removal grants",
 	async () => {
 		const admin = new RedisClient(endpoint!);
 		const prefix = `omp-test:narrow-zset:${crypto.randomUUID()}:`;
@@ -108,8 +100,6 @@ it.skipIf(!endpoint)(
 			"-append",
 			"-zadd",
 			`+append|${prefix}file:${path}`,
-			`+zadd|${prefix}id:${id(1)}`,
-			`+zadd|${prefix}id:`,
 			`+zadd|${prefix}paths`,
 		]);
 		try {
@@ -123,11 +113,10 @@ it.skipIf(!endpoint)(
 				await writer.close();
 			}
 			expect(await admin.get(`${prefix}file:${path}`)).toBe(header(1));
-			expect(await admin.send("ZRANGE", [`${prefix}id:${id(1)}`, "0", "-1"])).toEqual([path]);
-			const score = await admin.send("ZSCORE", [`${prefix}id:${id(1)}`, path]);
+			expect(await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])).toEqual([path]);
+			const score = await admin.send("ZSCORE", [`${prefix}paths`, path]);
 			expect(score).not.toBeNull();
 			expect(Number(score)).toBe(0);
-			expect(await admin.hget(`${prefix}ids`, path)).toBe(id(1));
 			expect(await admin.hget(`${prefix}sizes`, path)).toBe(String(Buffer.byteLength(header(1))));
 		} finally {
 			await limited.close();
@@ -136,32 +125,6 @@ it.skipIf(!endpoint)(
 	},
 	60_000,
 );
-
-for (const expiringDestination of [false, true]) {
-	it.skipIf(!endpoint)(
-		`a refused staged PERSIST preserves an ${expiringDestination ? "expiring" : "absent"} destination and every index`,
-		async () => {
-			const admin = new RedisClient(endpoint!);
-			const prefix = `omp-test:staged-persist:${crypto.randomUUID()}:`;
-			const path = "/sessions/actual/staged.jsonl";
-			const limited = await limitedUser(admin, prefix, ["-persist", `+persist|${prefix}unrelated`]);
-			try {
-				const seed = await RedisSessionStorage.create({ client: admin, prefix });
-				if (expiringDestination) await seed.writeText(path, header(1));
-				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-				if (expiringDestination) await admin.send("PEXPIRE", [`${prefix}file:${path}`, "3600000"]);
-				const storage = await RedisSessionStorage.create({ client: limited.client, prefix });
-				const before = await snapshot(admin, prefix);
-				await expect(storage.writeLinesAtomic(path, [header(2)])).rejects.toThrow(refusal);
-				expect(await snapshot(admin, prefix)).toEqual(before);
-			} finally {
-				await limited.close();
-				await cleanup(admin, prefix);
-			}
-		},
-		60_000,
-	);
-}
 
 for (const enabled of [false, true]) {
 	const label = enabled
@@ -184,7 +147,6 @@ for (const enabled of [false, true]) {
 				"-rename",
 				"-hset",
 				"-zadd",
-				"-persist",
 			]);
 			try {
 				const other = await RedisSessionStorage.create({ client: admin, prefix });
@@ -225,8 +187,6 @@ for (const enabled of [false, true]) {
 					expect(await admin.hgetall(`${prefix}sizes`)).toEqual({
 						[neighbor]: String(Buffer.byteLength(header(2))),
 					});
-					expect(await admin.hgetall(`${prefix}ids`)).toEqual({ [neighbor]: id(2) });
-					expect(await admin.send("ZRANGE", [`${prefix}id:`, "0", "-1"])).toEqual([id(2)]);
 				} else {
 					expect(attempts).toHaveLength(1);
 					expect(attempts[0].declared).not.toContain(`${prefix}file:${late}`);
@@ -282,7 +242,7 @@ async function prefixRows(admin: RedisClient, prefix: string): Promise<PrefixRow
 	return rows;
 }
 
-/** `rows` without any row of `paths`, a set or hash left empty, or the id order (its members are ids, not paths). */
+/** `rows` without any row of `paths`, or a set or hash left empty. */
 function withoutPaths(rows: PrefixRows, paths: readonly string[]): PrefixRows {
 	const drop = new Set(paths);
 	const hashes: PrefixRows["hashes"] = {};
@@ -293,7 +253,7 @@ function withoutPaths(rows: PrefixRows, paths: readonly string[]): PrefixRows {
 	const sets: PrefixRows["sets"] = {};
 	for (const [name, members] of Object.entries(rows.sets)) {
 		const left = members.filter(member => !drop.has(member));
-		if (name !== "id:" && left.length > 0) sets[name] = left;
+		if (left.length > 0) sets[name] = left;
 	}
 	const files = Object.fromEntries(Object.entries(rows.files).filter(([path]) => !drop.has(path)));
 	return { files, hashes, sets, strings: rows.strings };
@@ -302,45 +262,35 @@ function withoutPaths(rows: PrefixRows, paths: readonly string[]): PrefixRows {
 interface PathRows {
 	body: string | null;
 	title: string | null;
-	id: string | null;
 	size: string | null;
 	mtime: boolean;
-	generation: boolean;
 	listed: boolean;
-	idListed: boolean;
 }
 
-/** Each path's rows: its body, title, id and size rows, whether it has an mtime and a generation, and which sets list it. */
+/** Each path's rows: its body, title and size rows, whether it has an mtime, and whether the path set lists it. */
 function rowsAt(rows: PrefixRows, paths: readonly string[]): Record<string, PathRows> {
 	return Object.fromEntries(
-		paths.map(path => {
-			const sessionId = rows.hashes.ids?.[path] ?? null;
-			return [
-				path,
-				{
-					body: rows.files[path] ?? null,
-					title: rows.hashes.title?.[path] ?? null,
-					id: sessionId,
-					size: rows.hashes.sizes?.[path] ?? null,
-					mtime: path in (rows.hashes.meta ?? {}),
-					generation: path in (rows.hashes.generation ?? {}),
-					listed: rows.sets.paths?.includes(path) ?? false,
-					idListed: sessionId !== null && (rows.sets[`id:${sessionId}`]?.includes(path) ?? false),
-				},
-			];
-		}),
+		paths.map(path => [
+			path,
+			{
+				body: rows.files[path] ?? null,
+				title: rows.hashes.title?.[path] ?? null,
+				size: rows.hashes.sizes?.[path] ?? null,
+				mtime: path in (rows.hashes.meta ?? {}),
+				listed: rows.sets.paths?.includes(path) ?? false,
+			},
+		]),
 	);
 }
 
 // On Redis 6 a removal grant is proved by removing a field or member that a read showed absent. The name tried
-// first is `<mark key>:permission-probe`, and it takes another "." while a read shows it taken (see idRows). Those
-// names are ordinary session paths here: real sessions stored at the first two keep every row, while a user that
-// may not ZSCORE any per-id key, and may ZREM only the sorted sets the operation removes a member from, writes,
-// moves or deletes another session. The write takes the target out of the neighbors' id set; the move and the
-// delete also empty another id's set, so the id order loses that id.
+// first is `<mark key>:permission-probe`, and it takes another "." while a read shows it taken (see
+// permissionChecks). Those names are ordinary session paths here: real sessions stored at the first two keep every
+// row, while a user that may ZSCORE only the path set, and ZREM it only for an operation that removes a member,
+// writes, moves or deletes another session.
 for (const operation of ["write", "move", "remove"] as const) {
 	it.skipIf(!endpoint)(
-		`a ${operation} denied per-id ZSCORE steps past real sessions at its permission-probe names and keeps every other row`,
+		`a ${operation} steps past real sessions at its permission-probe names and keeps every other row`,
 		async () => {
 			const admin = new RedisClient(endpoint!);
 			// An absolute prefix makes each probe name an absolute session path.
@@ -351,17 +301,12 @@ for (const operation of ["write", "move", "remove"] as const) {
 			// The write leaves `other` alone, the move replaces it, and the delete removes it as the target's artifact.
 			const other = operation === "remove" ? `${prefix}target/artifact.jsonl` : `${prefix}other.jsonl`;
 			const touched = operation === "write" ? [target] : [target, other];
-			const shared = id(1);
-			const alone = id(2);
 			const rewritten = sessionBody(3, "rewritten");
-			// The sorted sets the operation removes a member from: the only keys its user may ZREM.
-			const shrunk = operation === "write" ? [`id:${shared}`] : ["paths", "id:", `id:${shared}`, `id:${alone}`];
 			const limited = await limitedUser(admin, prefix, [
 				"-zscore",
 				`+zscore|${prefix}paths`,
-				`+zscore|${prefix}id:`,
 				"-zrem",
-				...shrunk.map(key => `+zrem|${prefix}${key}`),
+				...(operation === "write" ? [] : [`+zrem|${prefix}paths`]),
 			]);
 			try {
 				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
@@ -377,13 +322,10 @@ for (const operation of ["write", "move", "remove"] as const) {
 				await seed.writeText(target, sessionBody(1, "target"));
 				await seed.writeText(other, sessionBody(2, "other"));
 				const before = await prefixRows(admin, prefix);
-				// Each probe of a hash field, of a path-set member and of a member of the shared id's set meets a real row.
+				// Each probe of a hash field and of a path-set member meets a real row.
 				for (const path of neighbors) {
-					for (const hash of ["meta", "title", "generation", "sizes", "ids"]) {
-						expect(before.hashes[hash]?.[path]).toBeDefined();
-					}
+					for (const hash of ["meta", "title", "sizes"]) expect(before.hashes[hash]?.[path]).toBeDefined();
 					expect(before.sets.paths).toContain(path);
-					expect(before.sets[`id:${shared}`]).toContain(path);
 				}
 				const storage = await RedisSessionStorage.create({ client: limited.client, prefix });
 				if (operation === "write") await storage.writeText(target, rewritten);
@@ -392,39 +334,18 @@ for (const operation of ["write", "move", "remove"] as const) {
 				await storage.drain();
 				const after = await prefixRows(admin, prefix);
 				expect(withoutPaths(after, touched)).toEqual(withoutPaths(before, touched));
-				const gone = {
-					body: null,
-					title: null,
-					id: null,
-					size: null,
-					mtime: false,
-					generation: false,
-					listed: false,
-					idListed: false,
-				};
-				const live = { title: null, mtime: true, generation: true, listed: true, idListed: true };
+				const gone = { body: null, title: null, size: null, mtime: false, listed: false };
+				const live = { title: null, mtime: true, listed: true };
 				const moved = before.files[target]!;
 				expect(rowsAt(after, touched)).toEqual(
 					operation === "write"
-						? {
-								[target]: { ...live, body: rewritten, id: id(3), size: String(Buffer.byteLength(rewritten)) },
-							}
+						? { [target]: { ...live, body: rewritten, size: String(Buffer.byteLength(rewritten)) } }
 						: operation === "move"
 							? {
 									[target]: gone,
-									[other]: { ...live, body: moved, id: shared, size: String(Buffer.byteLength(moved)) },
+									[other]: { ...live, body: moved, size: String(Buffer.byteLength(moved)) },
 								}
 							: { [target]: gone, [other]: gone },
-				);
-				// The id order lists exactly the ids whose sets still hold a path.
-				const listed = Object.keys(after.sets)
-					.filter(name => name.startsWith("id:") && name !== "id:")
-					.map(name => name.slice("id:".length));
-				expect(after.sets["id:"]).toEqual(listed.toSorted());
-				expect(after.sets["id:"]).toEqual(operation === "write" ? [shared, alone, id(3)] : [shared]);
-				const reader = await RedisSessionStorage.create({ client: admin, prefix });
-				expect((await reader.findPathsById(shared))?.map(row => row.path).toSorted()).toEqual(
-					(operation === "move" ? [...neighbors, other] : neighbors).toSorted(),
 				);
 				console.log(
 					"REDIS_PROBE_COLLISION",
@@ -432,7 +353,6 @@ for (const operation of ["write", "move", "remove"] as const) {
 						operation,
 						neighbors,
 						touched,
-						shrunk,
 						before: rowsAt(before, [...neighbors, ...touched]),
 						after: rowsAt(after, [...neighbors, ...touched]),
 					}),
@@ -451,12 +371,10 @@ for (const operation of ["write", "move", "remove"] as const) {
 const legacyMetadataCases = [
 	["write", "meta"],
 	["write", "title"],
-	["staged", "meta"],
-	["staged", "title"],
+	["rewrite", "meta"],
+	["rewrite", "title"],
 	["append-existing", "meta"],
-	["append-existing", "title"],
 	["append-missing", "meta"],
-	["append-missing", "title"],
 	["title", "title"],
 	["move", "meta"],
 	["move", "title"],
@@ -489,7 +407,6 @@ for (const [operation, profile] of legacyMetadataCases) {
 					if (operation !== "append-missing") {
 						await seed.writeText(path, original);
 						await admin.hset(`${prefix}meta`, path, "1");
-						await admin.hset(`${prefix}generation`, path, "original-token 1");
 					} else {
 						await admin.hset(`${prefix}title`, path, JSON.stringify(originalTitle));
 					}
@@ -520,7 +437,7 @@ for (const [operation, profile] of legacyMetadataCases) {
 							case "write":
 								await storage.writeText(path, replacement);
 								break;
-							case "staged":
+							case "rewrite":
 								await storage.writeLinesAtomic(path, [replacement]);
 								break;
 							case "append-existing":
@@ -545,11 +462,10 @@ for (const [operation, profile] of legacyMetadataCases) {
 						(error: unknown) => error as Error,
 					);
 					await storage.drain().catch(() => undefined);
-					// A staged legacy write whose bytes landed fulfills after its failed script's read-back.
-					if (!enabled && operation === "staged") expect(failure).toBeUndefined();
+					// A rewrite on an unmarked prefix whose bytes landed fulfills after its failed script's read-back.
+					if (!enabled && operation === "rewrite") expect(failure).toBeUndefined();
 					else expect(failure?.message).toMatch(refusal);
 					expect(failedScripts).toBe(1);
-					expect(await admin.send("KEYS", [`${prefix}staging:*`])).toEqual([]);
 					if (enabled) {
 						expect(await snapshot(admin, prefix)).toEqual(before);
 						return;
@@ -561,7 +477,7 @@ for (const [operation, profile] of legacyMetadataCases) {
 						expected[`${prefix}file:${destination}`] = stringRow(original);
 						delete expectedMeta[path];
 						if (profile === "title") delete expectedTitle[path];
-					} else if (operation === "write" || operation === "staged") {
+					} else if (operation === "write" || operation === "rewrite") {
 						expected[`${prefix}file:${path}`] = stringRow(replacement);
 					} else if (operation.startsWith("append")) {
 						expected[`${prefix}file:${path}`] = stringRow(
@@ -591,7 +507,7 @@ for (const [operation, profile] of legacyMetadataCases) {
 							};
 						}
 					}
-					// The generation and every neighbor row stay exactly as they were, including on a partial move.
+					// Every neighbor row stays exactly as it was, including on a partial move.
 					expect(await snapshot(admin, prefix)).toEqual(expected);
 				} finally {
 					await limited.close();
@@ -616,15 +532,12 @@ for (const fault of ["hget-denied", "wrongtype"] as const) {
 				const limited = await limitedUser(
 					admin,
 					prefix,
-					fault === "hget-denied"
-						? ["-hget", ...["meta", "generation", "ids", "sizes"].map(key => `+hget|${prefix}${key}`)]
-						: [],
+					fault === "hget-denied" ? ["-hget", ...["meta", "sizes"].map(key => `+hget|${prefix}${key}`)] : [],
 				);
 				try {
 					const seed = await RedisSessionStorage.create({ client: admin, prefix });
 					await seed.writeText(path, original);
 					await admin.hset(`${prefix}meta`, path, "1");
-					await admin.hset(`${prefix}generation`, path, "original-token 1");
 					await admin.hset(`${prefix}title`, path, JSON.stringify({ title: "Kept", updatedAt: "t1" }));
 					if (enabled) await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					if (fault === "wrongtype") await admin.set(`${prefix}title`, "not a hash");
@@ -645,12 +558,7 @@ for (const fault of ["hget-denied", "wrongtype"] as const) {
 						expect(Number(mtime)).toBeGreaterThan(1);
 						const expected = { ...before };
 						expected[`${prefix}file:${path}`] = { type: "string", value: original + line, persistent: true };
-						for (const [name, value] of [
-							["meta", mtime],
-							["generation", `original-token ${mtime}`],
-						]) {
-							expected[`${prefix}${name}`] = { type: "hash", value: [[path, value]], persistent: true };
-						}
+						expected[`${prefix}meta`] = { type: "hash", value: [[path, mtime]], persistent: true };
 						expect(await snapshot(admin, prefix)).toEqual(expected);
 					}
 				} finally {
@@ -691,3 +599,124 @@ for (const enabled of [false, true]) {
 		60_000,
 	);
 }
+
+/** The stored files that the path set lacks, or that have no size row equal to their length. */
+async function outsideIndex(admin: RedisClient, prefix: string): Promise<string[]> {
+	const rows = await prefixRows(admin, prefix);
+	return Object.entries(rows.files)
+		.filter(
+			([path, body]) =>
+				!rows.sets.paths?.includes(path) || rows.hashes.sizes?.[path] !== String(Buffer.byteLength(body ?? "")),
+		)
+		.map(([path]) => path);
+}
+
+it.skipIf(!endpoint)(
+	"scripts refuse before they change anything: a hash of another type, and a write or delete the user may not run",
+	async () => {
+		const admin = new RedisClient(endpoint!);
+		const prefix = `omp-test:refused-scripts:${crypto.randomUUID()}:`;
+		const file = "/sessions/actual/current.jsonl";
+		const limited = await limitedUser(admin, prefix, ["-zadd", "-hdel"]);
+		try {
+			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+			const storage = await RedisSessionStorage.create({ client: admin, prefix });
+			await storage.load({ paths: [file] });
+			// The meta hash holds a string: the first append fails at its read of it, before its APPEND.
+			await admin.set(`${prefix}meta`, "not a hash");
+			const empty = await snapshot(admin, prefix);
+			const writer = storage.openWriter(file);
+			await expect(writer.append(header(1))).rejects.toThrow(/WRONGTYPE/);
+			await writer.close().catch(() => undefined);
+			await storage.drain().catch(() => undefined);
+			expect(await snapshot(admin, prefix)).toEqual(empty);
+			await admin.del(`${prefix}meta`);
+			await storage.writeText(file, sessionBody(1, "kept"));
+			await storage.drain();
+			// A user that may not run ZADD or HDEL: a write that would add the path, and a delete that would drop the
+			// file's metadata, are refused whole.
+			const before = await snapshot(admin, prefix);
+			const refused = await RedisSessionStorage.create({ client: limited.client, prefix });
+			await expect(refused.writeText("/sessions/actual/other.jsonl", header(2))).rejects.toThrow(refusal);
+			await expect(refused.unlink(file)).rejects.toThrow(refusal);
+			await refused.drain().catch(() => undefined);
+			expect(await snapshot(admin, prefix)).toEqual(before);
+		} finally {
+			await limited.close();
+			await cleanup(admin, prefix);
+		}
+	},
+	60_000,
+);
+
+it.skipIf(!endpoint)(
+	"a script that fails at a write its user may not run changes nothing on an enabled prefix, and every stored file keeps its member and size",
+	async () => {
+		const admin = new RedisClient(endpoint!);
+		const [first, second, absent, present, free] = ["first", "second", "absent", "present", "free"].map(
+			name => `/sessions/actual/${name}.jsonl`,
+		);
+		const append = async (storage: RedisSessionStorage, path: string, line: string): Promise<void> => {
+			const writer = storage.openWriter(path);
+			try {
+				await writer.append(line);
+			} finally {
+				await writer.close().catch(() => undefined);
+			}
+		};
+		const operations: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
+			write: storage => storage.writeText(first, sessionBody(2, "b")),
+			rewrite: storage => storage.writeLinesAtomic(first, [header(3), '{"type":"custom","text":"c"}\n']),
+			appendToAbsent: storage => append(storage, absent, header(3)),
+			appendToPresent: storage => append(storage, present, '{"type":"custom","text":"more"}\n'),
+			move: storage => storage.rename(first, free),
+			replacingMove: storage => storage.rename(second, first),
+			unlink: storage => storage.unlink(first),
+			deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(first),
+		};
+		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del"];
+		const failures: string[] = [];
+		const refused = new Set<string>();
+		try {
+			for (const [name, operation] of Object.entries(operations)) {
+				for (const command of commands) {
+					const prefix = `omp-test:refused-command:${crypto.randomUUID()}:`;
+					const limited = await limitedUser(admin, prefix, [`-${command}`]);
+					try {
+						const seed = await RedisSessionStorage.create({ client: admin, prefix });
+						await seed.writeText(first, sessionBody(1, "a"));
+						await seed.writeText(first.replace(".jsonl", "/Sub.jsonl"), sessionBody(4, "sub"));
+						await seed.writeText(second, sessionBody(2, "second"));
+						await seed.writeText(present, header(5));
+						await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+						const before = await snapshot(admin, prefix);
+						const storage = await RedisSessionStorage.create({ client: limited.client, prefix });
+						await storage.load({ paths: [absent, present] });
+						const failed = await operation(storage).then(
+							() => false,
+							error => {
+								expect(String(error)).toMatch(refusal);
+								return true;
+							},
+						);
+						await storage.drain().catch(() => undefined);
+						if (failed) refused.add(name);
+						if (failed && !Bun.deepEquals(await snapshot(admin, prefix), before)) {
+							failures.push(`${name} -${command}: changed keys`);
+						}
+						const outside = await outsideIndex(admin, prefix);
+						if (outside.length > 0) failures.push(`${name} -${command}: outside the index: ${outside}`);
+					} finally {
+						await limited.close();
+						const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
+						if (keys.length > 0) await admin.send("DEL", keys);
+					}
+				}
+			}
+		} finally {
+			admin.close();
+		}
+		expect({ failures, refused: [...refused] }).toEqual({ failures: [], refused: Object.keys(operations) });
+	},
+	300_000,
+);

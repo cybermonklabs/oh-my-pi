@@ -4,13 +4,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { collectThreads } from "@oh-my-pi/pi-coding-agent/memories";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 describe("collectThreads", () => {
 	let tempDir: string;
 	const collect = (activeThreadId?: string) =>
 		collectThreads(
 			{
-				sessionManager: { getSessionDir: () => tempDir, getCwd: () => tempDir, getSessionId: () => "current" },
+				sessionManager: {
+					getSessionDir: () => tempDir,
+					getCwd: () => tempDir,
+					getSessionId: () => "current",
+					getStorage: () => new FileSessionStorage(),
+				},
 			} as unknown as AgentSession,
 			activeThreadId,
 		);

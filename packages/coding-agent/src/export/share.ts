@@ -30,6 +30,7 @@ import { obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
+import { maskSessionEntry, maskStoredData, type TextMask } from "../session/session-entry-mask";
 import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
@@ -77,7 +78,8 @@ export interface ShareSessionOptions {
 	 * separately); opaque provider-replay blobs (`providerPayload`,
 	 * `redactedThinking`, `compaction.preserveData`) and untyped extension payloads
 	 * (`details`/`data`/`outputSchema`) are dropped rather than walked. Pass
-	 * undefined to skip redaction entirely.
+	 * undefined to skip this redaction; the session's store mask
+	 * (`secrets.maskSessionStore`) applies either way.
 	 */
 	obfuscator?: SecretObfuscator;
 }
@@ -93,10 +95,31 @@ export interface ShareSessionResult {
 	sealedBytes: number;
 }
 
-/** Build the snapshot that gets sealed and uploaded, redacted when an obfuscator is provided. */
+/**
+ * Build the snapshot that gets sealed and uploaded: redacted when an obfuscator is provided, then masked as the
+ * session store is. The store's mask holds secrets the obfuscator may not (a `_FILE` variable's, or every
+ * environment one under `secrets.enabled: auto`), and the live entries hold their values.
+ */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
 	const data = buildSessionData(sm, options?.state);
-	return options?.obfuscator?.hasSecrets() ? redactSessionDataForShare(options.obfuscator, data) : data;
+	const redacted = options?.obfuscator?.hasSecrets() ? redactSessionDataForShare(options.obfuscator, data) : data;
+	const mask = sm.storeMask();
+	return mask ? maskEveryShareText(redacted, mask) : redacted;
+}
+
+/**
+ * `data` with `mask` applied to every text, whichever field holds it, so a field that the typed redaction does not
+ * name cannot carry a secret out. Kept is what the session store keeps at its place, such as ids, roles and image
+ * bytes. A snapshot of {@link buildSessionData} embeds no sub-sessions.
+ */
+function maskEveryShareText(data: SessionData, mask: TextMask): SessionData {
+	return {
+		...data,
+		header: maskSessionEntry(data.header, mask),
+		systemPrompt: maskStoredData(data.systemPrompt, mask),
+		tools: maskStoredData(data.tools, mask),
+		entries: data.entries.map(entry => maskSessionEntry(entry, mask)),
+	};
 }
 
 /**
@@ -265,7 +288,7 @@ function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): Sess
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
 	const sharedRegexSecretValues = collectShareRegexSecretValues(o, data);
-	return {
+	const redacted: SessionData = {
 		...data,
 		header: redactShareHeader(o, data.header, sharedRegexSecretValues),
 		systemPrompt:
@@ -284,6 +307,10 @@ function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): Session
 				)
 			: data.subSessions,
 	};
+	return maskEveryShareText(redacted, {
+		empty: false,
+		maskText: text => o.obfuscate(text, sharedRegexSecretValues),
+	});
 }
 
 function redactShareSubSession(

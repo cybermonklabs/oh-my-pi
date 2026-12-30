@@ -16,12 +16,24 @@ import {
 	isEnoent,
 	localDay,
 	logger,
+	relativePathWithinNormalizedRoot,
 	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
+import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
-import { readSessionHeaderId } from "../session/session-loader";
+import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import {
+	artifactsTreeKeys,
+	artifactsTreeScope,
+	artifactsTreeStems,
+	customSessionStorage,
+	defaultSessionStorage,
+	retryRacedRead,
+	type SessionStorage,
+} from "../session/session-storage";
+import { listTranscriptTree } from "../session/session-transcript-tree";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -57,6 +69,8 @@ async function readLastLines(filePath: string, n: number, maxBytes = MAX_LOG_BYT
 export interface ReportBundleOptions {
 	/** Session file path */
 	sessionFile: string | undefined;
+	/** Storage {@link sessionFile} and its subagent transcripts live in. Omitted: the default session storage. */
+	storage?: SessionStorage;
 	/** Settings to include */
 	settings?: Record<string, unknown>;
 	/** CPU profile (for performance reports) */
@@ -139,21 +153,43 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		}
 	}
 
+	const storage = options.storage ?? defaultSessionStorage();
 	// Session file
 	if (options.sessionFile) {
-		try {
-			const sessionContent = await Bun.file(options.sessionFile).text();
+		const artifactsDir = options.sessionFile.slice(0, -6);
+		await awaitSessionArtifactsCopied(options.sessionFile);
+		await storage.refresh?.({
+			paths: [options.sessionFile],
+			...artifactsTreeScope(...artifactsTreeStems(artifactsDir)),
+		});
+		const sessionContent = await readTranscript(storage, options.sessionFile);
+		if (sessionContent !== undefined) {
 			data["session.jsonl"] = sessionContent;
 			files.push("session.jsonl");
-		} catch {
-			// Session file might not exist yet
 		}
 
 		// Artifacts subtree (same path without .jsonl). Recursing captures the
 		// current session's nested subagent transcripts and their artifacts while
 		// staying inside this session's own directory — unrelated co-located
 		// sessions in the sessions root are never touched (#8648).
-		const artifactsDir = options.sessionFile.slice(0, -6);
+		// Outside plain files the subagent transcripts are not in that directory: the store lists them.
+		const stored = customSessionStorage(storage);
+		if (stored) {
+			const listUnder = stored.listUnderSync?.bind(stored);
+			const transcripts = listUnder
+				? artifactsTreeKeys(stored, artifactsDir, prefix => listUnder(prefix, "*.jsonl")).map(({ key }) => key)
+				: listTranscriptTree(stored, artifactsDir);
+			for (const transcript of transcripts) {
+				// A stored key is any text: one that names a place outside the tree has none in the archive.
+				const relativePath = relativePathWithinNormalizedRoot(artifactsDir, transcript);
+				if (relativePath === null || relativePath.split(path.sep).some(name => name.includes("\\"))) continue;
+				const content = await readTranscript(stored, transcript);
+				if (content === undefined) continue;
+				const archivePath = `artifacts/${relativePath.split(path.sep).join("/")}`;
+				data[archivePath] = content;
+				files.push(archivePath);
+			}
+		}
 		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
 	}
 
@@ -162,7 +198,10 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	// the crashed process's log, so read all of today's files, not just our own.
 	// Every record those files hold for this session or its subagents goes to
 	// session-logs.txt, however far back in the file it sits.
-	const { tails, sessionLines } = await collectSameDayLogs(1000, await collectSessionIds(options.sessionFile));
+	const { tails, sessionLines } = await collectSameDayLogs(
+		1000,
+		await collectSessionIds(options.sessionFile, storage),
+	);
 	if (tails) {
 		data["logs.txt"] = tails;
 		files.push("logs.txt");
@@ -204,7 +243,26 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	return { path: outputPath, files };
 }
 
-/** Recursively add every file under a directory to the archive. */
+/**
+ * A transcript's bytes, or `undefined` when it does not exist (yet) or cannot
+ * be read. They are read as the storage's chunks, so no storage read hands
+ * back the whole transcript as one string. A full rewrite between two chunks
+ * reads it again from its start, as often as {@link retryRacedRead} allows.
+ */
+async function readTranscript(storage: SessionStorage, transcript: string): Promise<Uint8Array | undefined> {
+	try {
+		return await retryRacedRead(async () => {
+			const chunks: Uint8Array[] = [];
+			// A file read hands out one buffer again and again.
+			for await (const chunk of transcriptByteChunks(transcript, storage)) chunks.push(Buffer.from(chunk));
+			return Buffer.concat(chunks);
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/** Recursively add every file under a directory that is not in the archive yet. */
 async function addDirectoryToArchive(
 	data: Record<string, string | Uint8Array>,
 	files: string[],
@@ -225,7 +283,7 @@ async function addDirectoryToArchive(
 			await addDirectoryToArchive(data, files, entryPath, archivePath);
 			continue;
 		}
-		if (!entry.isFile()) continue;
+		if (!entry.isFile() || archivePath in data) continue;
 		try {
 			data[archivePath] = await Bun.file(entryPath).text();
 			files.push(archivePath);
@@ -239,12 +297,12 @@ async function addDirectoryToArchive(
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
  */
-async function collectSessionIds(sessionFile: string | undefined): Promise<Set<string>> {
+async function collectSessionIds(sessionFile: string | undefined, storage: SessionStorage): Promise<Set<string>> {
 	const ids = new Set<string>();
 	if (!sessionFile) return ids;
-	const ownId = await readSessionHeaderId(sessionFile).catch(() => undefined);
+	const ownId = await readSessionHeaderId(sessionFile, storage).catch(() => undefined);
 	if (ownId) ids.add(ownId);
-	const subSessions = await collectSubSessions(sessionFile).catch(() => ({}));
+	const subSessions = await collectSubSessions(sessionFile, { storage }).catch(() => ({}));
 	for (const sub of Object.values(subSessions)) if (sub.header) ids.add(sub.header.id);
 	return ids;
 }
@@ -408,10 +466,11 @@ async function subdirectories(dir: string): Promise<string[]> {
  * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
  * project folders and transcripts are never artifacts.
  */
-async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
+async function listArtifactDirs(sessionsDir: string, storage: SessionStorage | undefined): Promise<ArtifactDir[]> {
 	const dirs: ArtifactDir[] = [];
 	for (const project of await subdirectories(sessionsDir)) {
 		const projectDir = path.join(sessionsDir, project);
+		await storage?.refresh?.({ dirs: [projectDir] });
 		for (const session of await subdirectories(projectDir)) {
 			const dirPath = path.join(projectDir, session);
 			let lastUsed: Date;
@@ -421,7 +480,10 @@ async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
 				continue;
 			}
 			try {
-				const transcriptMtime = (await fs.stat(`${dirPath}.jsonl`)).mtime;
+				const transcript = `${dirPath}.jsonl`;
+				const transcriptMtime = (
+					storage?.existsSync(transcript) ? storage.statSync(transcript) : await fs.stat(transcript)
+				).mtime;
 				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
 			} catch {
 				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
@@ -444,9 +506,10 @@ interface SpillDir {
 	pruneBoundary: string;
 }
 
-/** State one session's walk fills: its last use. */
+/** State one session's walk fills, its last use, and the store holding its transcripts when they are not plain files. */
 interface SessionWalk {
 	lastUsed: Date;
+	storage: SessionStorage | undefined;
 }
 
 /**
@@ -485,6 +548,14 @@ async function* sessionSpillDirs(
 			const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;
 			if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
 		}
+		for (const file of walk.storage?.listFilesSync(directory, `*${JSONL_SUFFIX}`) ?? []) {
+			const name = path.basename(file);
+			if (isSubSessionTranscriptName(name)) {
+				(transcriptStems ??= new Set()).add(name.slice(0, -JSONL_SUFFIX.length));
+			}
+			const mtime = walk.storage?.statSync(file).mtime;
+			if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
+		}
 	}
 
 	let spills: string[] | undefined;
@@ -513,16 +584,17 @@ interface SpillGroup {
 }
 
 /** Walk one session's folder whole: its spill directories, and its last use with every transcript in its spill roots. */
-async function walkSession(dir: ArtifactDir): Promise<SpillGroup> {
-	const walk: SessionWalk = { lastUsed: dir.lastUsed };
+async function walkSession(dir: ArtifactDir, storage: SessionStorage | undefined): Promise<SpillGroup> {
+	const walk: SessionWalk = { lastUsed: dir.lastUsed, storage };
 	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, walk, true));
 	return { spillDirs, lastUsed: walk.lastUsed };
 }
 
 /** Walk the folder of every session in the sessions folder: one group per session, with its spills and its last use. */
 async function collectSpillGroups(sessionsDir: string): Promise<SpillGroup[]> {
+	const storage = customSessionStorage(defaultSessionStorage());
 	const groups: SpillGroup[] = [];
-	for (const dir of await listArtifactDirs(sessionsDir)) groups.push(await walkSession(dir));
+	for (const dir of await listArtifactDirs(sessionsDir, storage)) groups.push(await walkSession(dir, storage));
 	return groups;
 }
 
