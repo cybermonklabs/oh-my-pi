@@ -1772,24 +1772,30 @@ export class SessionManager {
 
 	/**
 	 * Keep the entries another writer added to `#sessionFile`, whose bytes now
-	 * measure `diskSize`. They join this session's tree as a side branch (their
-	 * parents are entries both writers loaded), the active leaf stays this
-	 * session's, and the retried rewrite republishes them with the rest.
+	 * measure `diskSize`. The rewrite keeps their journal order and places them
+	 * after the last parent they share with this manager. A side branch does
+	 * not then become the active branch just because it was adopted last.
 	 */
 	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
 		const leaf = this.#index.leafId();
-		let adopted = 0;
+		const adopted = new Map<string, SessionEntry>();
 		for (const entry of foreign) {
 			// A recovery that raced this one may already have kept it.
-			if (this.#index.has(entry.id)) continue;
-			this.#entries.push(entry);
-			this.#index.insert(entry);
-			adopted++;
+			if (!this.#index.has(entry.id) && !adopted.has(entry.id)) adopted.set(entry.id, entry);
 		}
-		this.#index.setLeaf(leaf);
 		this.#expectedDiskSize = diskSize;
-		if (adopted > 0)
-			logger.warn("Kept session entries another writer added", { sessionFile: this.#sessionFile, adopted });
+		if (adopted.size === 0) return;
+
+		const kept = [...adopted.values()];
+		const parents = new Set(kept.map(entry => entry.parentId));
+		const at = this.#entries.findLastIndex(entry => parents.has(entry.id)) + 1;
+		this.#entries = [...this.#entries.slice(0, at), ...kept, ...this.#entries.slice(at)];
+		this.#index.rebuild(this.#entries);
+		this.#index.setLeaf(leaf);
+		logger.warn("Kept session entries another writer added", {
+			sessionFile: this.#sessionFile,
+			adopted: kept.length,
+		});
 	}
 
 	/**
