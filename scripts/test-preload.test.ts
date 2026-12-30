@@ -30,13 +30,20 @@ describe("the test preload", () => {
 	});
 
 	// A direct `bun test` starts without the marker, and Bun reads only the bunfig.toml of
-	// the directory it runs in, so each test root must preload the marker on its own.
+	// the directory it runs in, so each test root must preload the marker on its own. It starts
+	// with a name of the developer's machine and a blank server URL as well, which the preload
+	// removes from every read and every child (test-preload.report.ts).
 	it.each(roots)(
-		"marks every child a direct `bun test` in %s spawns",
+		"marks every child a direct `bun test` in %s spawns, and passes on no name the preload removes",
 		async root => {
 			const proc = Bun.spawn([process.execPath, "test", fixture], {
 				cwd: path.join(repoRoot, root),
-				env: { ...process.env, PI_TEST_RUNTIME: undefined },
+				env: {
+					...process.env,
+					PI_TEST_RUNTIME: undefined,
+					OMP_PRELOAD_PROBE: "machine",
+					OMP_TEST_SQL_MYSQL_URL: "  ",
+				},
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",
@@ -50,6 +57,8 @@ describe("the test preload", () => {
 			expect({ exitCode, received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)) }).toEqual({
 				exitCode: 0,
 				received: {
+					ownProcessEnv: "1",
+					ownBunEnv: "1",
 					bunSpawn: "1",
 					bunSpawnCmd: "1",
 					bunSpawnSync: "1",
@@ -57,12 +66,22 @@ describe("the test preload", () => {
 					processEnv: "1",
 					nodeChildProcess: "1",
 					bunShell: "1",
-					// The next four copy the environment of the process, not the test's JavaScript
-					// realm: native code reads it directly, and a Worker builds its children's from it.
+					// The next two copy the environment of the process, not the test's JavaScript
+					// realm: native code reads it directly.
 					nativeShell: "1",
 					nativePty: "1",
+					// A Worker's realm, which Bun starts from the environment Bun started with, and
+					// the children it spawns: from `Worker`, then from `node:worker_threads`.
+					workerProcessEnv: "1",
+					workerBunEnv: "1",
 					workerBunSpawn: "1",
 					workerBunSpawnSync: "1",
+					workerChildProcess: "1",
+					nodeWorkerProcessEnv: "1",
+					nodeWorkerBunEnv: "1",
+					nodeWorkerBunSpawn: "1",
+					nodeWorkerBunSpawnSync: "1",
+					nodeWorkerChildProcess: "1",
 					// A test that runs a child as production removes the marker itself.
 					removedByCaller: "unset",
 				},
