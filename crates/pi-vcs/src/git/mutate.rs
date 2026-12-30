@@ -2955,8 +2955,8 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 		.map_or(0, |since| since.as_nanos());
 	let staged = common.join(format!("{STAGED_REGISTRATION}{name}-{}-{stamp}", std::process::id()));
 	fs::create_dir(&staged)?;
-	let mut published =
-		fs::write(staged.join("locked"), locked).and_then(|()| rename_no_replace(&staged, admin));
+	// MUTANT: the registration is moved in before it is locked.
+	let mut published = rename_no_replace(&staged, admin);
 	if let Err(err) = &published
 		&& err.kind() == io::ErrorKind::NotFound
 		&& staged.is_dir()
@@ -2970,7 +2970,7 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 	published?;
 	#[cfg(test)]
 	test_hooks::after_registration_made(admin);
-	Ok(())
+	fs::write(admin.join("locked"), locked)
 }
 
 /// Renames `from` to `to` unless something is at `to`, which fails with
