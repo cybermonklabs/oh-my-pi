@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { existsSync, readdirSync } from "node:fs";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -7,6 +8,10 @@ import {
 	type EvalAgentResult,
 } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
+import {
+	artifactsDirsFromRegistry,
+	resetRegisteredArtifactDirsForTests,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as taskDiscovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -15,6 +20,7 @@ import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { postmortem } from "@oh-my-pi/pi-utils";
 
 import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 
@@ -197,5 +203,121 @@ describe("runEvalAgent", () => {
 		});
 
 		expect(recordEvalSubagentUsage).not.toHaveBeenCalled();
+	});
+});
+
+describe("runEvalAgent temporary lease", () => {
+	const agent: AgentDefinition = {
+		name: "task",
+		description: "Task agent",
+		systemPrompt: "Handle task",
+		source: "bundled",
+	};
+
+	// Each case owns the artifacts-dir set: an earlier case or test file can leave a lease in it.
+	beforeEach(resetRegisteredArtifactDirsForTests);
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await Promise.all([...jobManagers].map(manager => manager.dispose()));
+		jobManagers.clear();
+		resetRegisteredArtifactDirsForTests();
+	});
+
+	/** A parent with no session file that reports its disposal, as an SDK session does, with its own job manager. */
+	function disposableParent(): { session: ToolSession; dispose(): void } {
+		const callbacks = new Set<() => void>();
+		let disposed = false;
+		const asyncJobManager = new AsyncJobManager({});
+		jobManagers.add(asyncJobManager);
+		const session = {
+			...createBudgetSession(SessionManager.inMemory()),
+			asyncJobManager,
+			registerDisposeCallback: (callback: () => void) => {
+				callbacks.add(callback);
+				return () => callbacks.delete(callback);
+			},
+			isDisposed: () => disposed,
+		} as unknown as ToolSession;
+		return {
+			session,
+			dispose: () => {
+				disposed = true;
+				for (const callback of callbacks) callback();
+				callbacks.clear();
+			},
+		};
+	}
+
+	/** Each lease removal a process exit waits for, by lease, with what the lease held when its removal began. */
+	function captureRemovals(): Map<string, { held: string[]; wait: () => unknown }> {
+		const removals = new Map<string, { held: string[]; wait: () => unknown }>();
+		const register = postmortem.register;
+		vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+			const prefix = "artifacts-removal:";
+			if (id.startsWith(prefix)) {
+				const lease = id.slice(prefix.length);
+				removals.set(lease, {
+					held: existsSync(lease) ? readdirSync(lease) : [],
+					wait: () => callback(postmortem.Reason.EXIT),
+				});
+			}
+			return register(id, callback, options);
+		});
+		return removals;
+	}
+
+	it("removes a session-less eval agent's lease from disk when its parent session ends", async () => {
+		const parent = disposableParent();
+		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => createResult({ id: options.id }));
+		const removals = captureRemovals();
+
+		await runEvalAgentAndWait({ prompt: "do work", agent: "task" }, { session: parent.session });
+		const leases = artifactsDirsFromRegistry().filter(dir => /omp-eval-agent-[^/]+$/.test(dir));
+		expect(leases).toHaveLength(1);
+		const lease = leases[0]!;
+		expect(existsSync(lease)).toBe(true);
+		expect(removals.has(lease)).toBe(false);
+
+		parent.dispose();
+		await removals.get(lease)?.wait();
+		expect(removals.has(lease)).toBe(true);
+		expect(existsSync(lease)).toBe(false);
+		expect(artifactsDirsFromRegistry()).not.toContain(lease);
+	});
+
+	it("keeps an eval agent's lease for the recovery files its failure names, then removes it with its parent", async () => {
+		// The failure's recovery hint writes the run's nested patches into the lease after the run returns. A parent
+		// disposed before then must not have the lease removed under it, and must not leave it behind either.
+		const parent = disposableParent();
+		cfgTaskIsolationEnabled.set(parent.session.settings, true);
+		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" });
+		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async options => {
+			parent.dispose();
+			return createResult({
+				id: options.agentId,
+				exitCode: 1,
+				error: "agent failed",
+				nestedPatches: [{ relativePath: "sub", patch: "diff --git a/x b/x\n" }],
+			});
+		});
+		const removals = captureRemovals();
+
+		const handle = await runEvalAgent(
+			{ prompt: "do work", agent: "task", isolated: true },
+			{ session: parent.session },
+		);
+		const [snapshot] = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, { session: parent.session }))
+			.items;
+		const patch = `${handle.id}.nested-0-sub.patch`;
+		expect(snapshot).toMatchObject({ status: "failed", error: expect.stringContaining(patch) });
+		expect(removals.size).toBe(1);
+		const [[lease, removal]] = [...removals];
+		await removal.wait();
+		expect(removal.held).toEqual([patch]);
+		expect(existsSync(lease)).toBe(false);
+		expect(artifactsDirsFromRegistry()).not.toContain(lease);
 	});
 });

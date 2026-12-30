@@ -190,6 +190,33 @@ async function seanceSource(
 	};
 }
 
+/** A process exit's wait on a cleanup, as registered with postmortem. */
+interface ExitWait {
+	wait: () => unknown;
+	exitOnly?: boolean;
+	cancelled: boolean;
+}
+
+/** The waits registered with postmortem, by id; each records whether it was taken back. */
+function captureExitWaits(): Map<string, ExitWait> {
+	const waits = new Map<string, ExitWait>();
+	const register = postmortem.register;
+	vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+		const cancel = register(id, callback, options);
+		const entry: ExitWait = {
+			wait: () => callback(postmortem.Reason.EXIT),
+			exitOnly: options?.exitOnly,
+			cancelled: false,
+		};
+		waits.set(id, entry);
+		return () => {
+			entry.cancelled = true;
+			cancel();
+		};
+	});
+	return waits;
+}
+
 /**
  * Reset what `artifactsDirsFromRegistry` lists, which cases here expect empty: the registered artifacts dirs and
  * the agent registry's refs, which another test file run earlier in this process can leave (a restored subagent
@@ -1420,17 +1447,23 @@ describe("structured subagent primitive", () => {
 	});
 
 	describe("a temporary lease's registration ends with its owners", () => {
-		/** A session-less parent that reports its disposal, as an SDK session does: `dispose()` runs the callbacks. */
+		/**
+		 * A session-less parent that reports its disposal, as an SDK session does: `dispose()` marks it disposed, then runs
+		 * the callbacks.
+		 */
 		function disposableParent(): { session: ToolSession; dispose(): void; callbacks(): number } {
 			const callbacks = new Set<() => void>();
+			let disposed = false;
 			const parent = session();
 			parent.registerDisposeCallback = callback => {
 				callbacks.add(callback);
 				return () => callbacks.delete(callback);
 			};
+			parent.isDisposed = () => disposed;
 			return {
 				session: parent,
 				dispose: () => {
+					disposed = true;
 					for (const callback of callbacks) callback();
 					callbacks.clear();
 				},
@@ -1604,36 +1637,95 @@ describe("structured subagent primitive", () => {
 				}
 			},
 		);
+
+		/** Whether the lease's removal started; when it did, this waits for it to end. */
+		async function removalStarted(waits: Map<string, ExitWait>, lease: string): Promise<boolean> {
+			const removal = waits.get(`artifacts-removal:${lease}`);
+			if (!removal) return false;
+			await removal.wait();
+			return true;
+		}
+
+		it.each(["its parent ends", "its agent is released"] as const)(
+			"removes a kept-alive agent's retained lease from disk only once both have let go, when first %s",
+			async first => {
+				mockDiscovery();
+				const waits = captureExitWaits();
+				const parent = disposableParent();
+				const leases = runChildren(true);
+				const run = await runStructuredSubagent(keptAliveEval(parent.session));
+				const endParent = async () => parent.dispose();
+				const releaseAgent = () => AgentLifecycleManager.global().release(run.result.id);
+				try {
+					await (first === "its parent ends" ? endParent() : releaseAgent());
+					expect(await removalStarted(waits, leases[0]!)).toBe(false);
+					expect(await fs.stat(leases[0]!)).toBeDefined();
+					await (first === "its parent ends" ? releaseAgent() : endParent());
+					expect(await removalStarted(waits, leases[0]!)).toBe(true);
+					await expect(fs.stat(leases[0]!)).rejects.toThrow();
+				} finally {
+					await fs.rm(leases[0]!, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it("removes an unadopted agent's retained lease from disk when its parent ends", async () => {
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const parent = disposableParent();
+			const leases = runChildren(false);
+			await runStructuredSubagent(keptAliveEval(parent.session));
+			try {
+				expect(await removalStarted(waits, leases[0]!)).toBe(false);
+				parent.dispose();
+				expect(await removalStarted(waits, leases[0]!)).toBe(true);
+				await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		it("removes a retained lease at once when its parent's disposal began before the run ended", async () => {
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const parent = disposableParent();
+			const leases: string[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				leases.push(options.artifactsDir ?? "");
+				parent.dispose();
+				return { ...result(), id: options.id };
+			});
+			await runStructuredSubagent(keptAliveEval(parent.session));
+			try {
+				expect(await removalStarted(waits, leases[0]!)).toBe(true);
+				await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		it("keeps a kept-alive child's lease on disk after its run, until its agent is released", async () => {
+			// The child goes on writing its transcript (`<Id>.jsonl`) there: a removal at the run's end made the
+			// directory again under it, and nothing removed it after that.
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const parent = disposableParent();
+			const leases = runChildren(true);
+			const run = await runStructuredSubagent(request({ session: parent.session, keepAlive: true }));
+			try {
+				expect(await removalStarted(waits, leases[0]!)).toBe(false);
+				expect(await fs.stat(leases[0]!)).toBeDefined();
+				await AgentLifecycleManager.global().release(run.result.id);
+				expect(await removalStarted(waits, leases[0]!)).toBe(true);
+				await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
 	});
 
 	describe("a temporary lease's removal holds a process exit", () => {
 		// A removal often starts as its session ends, just before the process exits (print mode quits at once).
-		interface ExitWait {
-			wait: () => unknown;
-			exitOnly?: boolean;
-			cancelled: boolean;
-		}
-
-		/** The waits registered with postmortem, by id; each records whether it was taken back. */
-		function captureExitWaits(): Map<string, ExitWait> {
-			const waits = new Map<string, ExitWait>();
-			const register = postmortem.register;
-			vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
-				const cancel = register(id, callback, options);
-				const entry: ExitWait = {
-					wait: () => callback(postmortem.Reason.EXIT),
-					exitOnly: options?.exitOnly,
-					cancelled: false,
-				};
-				waits.set(id, entry);
-				return () => {
-					entry.cancelled = true;
-					cancel();
-				};
-			});
-			return waits;
-		}
-
 		/** Whether `promise` settles within the current turn of the event loop. */
 		async function settlesNow(promise: Promise<unknown>): Promise<boolean> {
 			let settled = false;
