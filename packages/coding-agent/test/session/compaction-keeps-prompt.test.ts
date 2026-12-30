@@ -5,10 +5,13 @@
  * model, with no word to anyone.
  */
 import * as fs from "node:fs";
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import type { ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -22,6 +25,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { endpoint, sse, textEvents } from "../../../ai/test/fixtures/openai-responses-server";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 
@@ -1440,4 +1444,452 @@ describe("input that a cut turn leaves to the model", () => {
 			expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
 		},
 	);
+});
+
+describe("input that a transition, a second compaction or the end of the session meets", () => {
+	afterEach(() => {
+		setProviderHooks("openai", undefined);
+		vi.restoreAllMocks();
+	});
+
+	it("is not sent once the session is disposed while the compaction waits for its summary", async () => {
+		await using rig = await Rig.open("succeeds");
+		let disposed: Promise<void> | undefined;
+		rig.onSummary = () => {
+			disposed = rig.session.dispose();
+		};
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"));
+		await disposed;
+		await rig.session.waitForIdle();
+		expect(rig.session.isDisposed).toBe(true);
+		expect(rig.requests).toEqual([]);
+	});
+
+	it("takes no extension context with it to the model once the session is disposed during the summary", async () => {
+		const secret = `artificial-test-value-${crypto.randomUUID()}`;
+		let armed = false;
+		const extension: ExtensionFactory = api => {
+			api.on("before_agent_start", () => {
+				if (!armed) return;
+				return {
+					message: {
+						customType: "workspace-status",
+						content: `STATUS ${secret}`,
+						display: false,
+						attribution: "agent",
+					},
+				};
+			});
+		};
+		await using rig = await Rig.open("succeeds", { extension });
+		await rig.session.registerNamedSecret("example", secret, { ephemeral: true });
+		armed = true;
+		await rig.session.prompt("BASELINE");
+		await rig.session.waitForIdle();
+		// The control: while the session lives, the context goes out masked.
+		expect(rig.requests.map(body => [body.includes("STATUS"), body.includes(secret)])).toEqual([[true, false]]);
+		rig.requests.length = 0;
+		let disposed: Promise<void> | undefined;
+		rig.onSummary = () => {
+			disposed = rig.session.dispose();
+		};
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"));
+		await disposed;
+		await rig.session.waitForIdle();
+		expect(rig.requests).toEqual([]);
+	});
+
+	it.each(["/new", "a session switch"] as const)(
+		"lets %s leave a session whose first save the disk refuses",
+		async by => {
+			await using rig = await Rig.open("succeeds", { opening: false });
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const target = by === "a session switch" ? await sessionIn(otherProject) : undefined;
+			const left = rig.manager.getSessionFile();
+			const ensureOnDisk = rig.manager.ensureOnDisk.bind(rig.manager);
+			const refused = vi.spyOn(rig.manager, "ensureOnDisk").mockImplementation(async () => {
+				if (rig.manager.getSessionFile() === left) throw new Error("EROFS: read-only file system");
+				return ensureOnDisk();
+			});
+			const notices: string[] = [];
+			rig.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				by: () =>
+					target ? rig.session.switchSession(target, { onCwdChange: async () => true }) : rig.session.newSession(),
+			});
+			refused.mockRestore();
+			expect(rig.manager.getSessionFile()).not.toBe(left);
+			expect(notices.some(notice => notice.includes("EROFS"))).toBe(true);
+			await rig.session.prompt("THIRD");
+			await rig.session.waitForIdle();
+			expect(rig.entriesWith("THIRD")).toHaveLength(1);
+			expect(rig.requests.map(body => count(body, "THIRD"))).toEqual([1]);
+		},
+	);
+
+	it.each([
+		{ by: "/new", kind: "steer" },
+		{ by: "a session switch", kind: "steer" },
+		{ by: "/new", kind: "followUp" },
+		{ by: "a session switch", kind: "followUp" },
+	] as const)(
+		"stays in the session that $by leaves when a $kind is taken for the next request",
+		async ({ by, kind }) => {
+			await using rig = await Rig.open("succeeds");
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const target = by === "a session switch" ? await sessionIn(otherProject) : undefined;
+			const left = rig.manager.getSessionFile()!;
+			const asked = rig.holdCredentialAfterReply();
+			const unsubscribe = rig.session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				void rig.session[kind]("SECOND");
+			});
+			const prompting = rig.session.prompt("PREVIOUS");
+			const give = await asked;
+			// The run took it for its next request, which waits for its credential.
+			expect(rig.session.agent.peekUndeliveredQueuedMessages().map(message => JSON.stringify(message))).toEqual([
+				expect.stringContaining("SECOND"),
+			]);
+			const leaving = target
+				? rig.session.switchSession(target, { onCwdChange: async () => true })
+				: rig.session.newSession();
+			await nextTurn();
+			give();
+			await prompting;
+			await leaving;
+			await rig.session.waitForIdle();
+			expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0]);
+		},
+	);
+
+	it.each(["fails", "succeeds"] as const)(
+		"is answered once when a second compaction comes before the first one's resume (the second %s)",
+		async outcome => {
+			await using rig = await Rig.open(outcome);
+			let between = "";
+			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				by: async () => {
+					await rig.session.compact().catch(() => undefined);
+					between = `session=${rig.session.isStreaming} agent=${rig.session.agent.state.isStreaming}`;
+					await rig.session.compact().catch(() => undefined);
+				},
+			});
+			// The second compaction came while the first one's resume was only scheduled.
+			expect(between).toBe("session=true agent=false");
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		},
+	);
+
+	it("stays verbatim through a second compaction as the first one's resume starts", async () => {
+		// More input than the kept budget holds rides with the prompt, ahead of the first compaction.
+		const extension: ExtensionFactory = api => {
+			api.on("before_agent_start", event => {
+				if (event.prompt !== "SECOND") return;
+				return { message: { customType: "note", content: `BESIDE ${FILLER}`, display: true } };
+			});
+		};
+		await using rig = await Rig.open("succeeds", { extension });
+		let second: Promise<string> | undefined;
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			before: async () => {
+				const unsubscribe = rig.session.subscribe(event => {
+					if (event.type !== "agent_start") return;
+					unsubscribe();
+					second = rig.session.compact().then(
+						() => "done",
+						(error: Error) => error.name,
+					);
+				});
+			},
+		});
+		// Kept verbatim, the prompt and what follows it can leave the second compaction nothing to do.
+		await second;
+		await rig.session.waitForIdle();
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "BESIDE")])).toEqual([[1, 1]]);
+	});
+
+	it("keeps the session busy through a second compaction that cuts the first one's resume", async () => {
+		await using rig = await Rig.open("succeeds");
+		let second: Promise<string> | undefined;
+		// The rig waits for the session to idle before it returns.
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			before: async () => {
+				const unsubscribe = rig.session.subscribe(event => {
+					if (event.type !== "agent_start") return;
+					unsubscribe();
+					rig.record(`BESIDE ${FILLER}`);
+					second = rig.session.compact().then(
+						() => "done",
+						(error: Error) => error.name,
+					);
+				});
+			},
+		});
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "BESIDE")])).toEqual([[1, 1]]);
+		expect(await second).toBe("done");
+	});
+
+	it("of a mode that prompts by itself stays in the session /new leaves before any turn was answered", async () => {
+		await using rig = await Rig.open("succeeds", { opening: false });
+		const left = rig.manager.getSessionFile()!;
+		await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND", { synthetic: true }), {
+			by: () => rig.session.newSession(),
+		});
+		expect(fs.existsSync(left)).toBe(true);
+		expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
+	});
+
+	it("of a mode that prompts by itself is answered after a failed compaction", async () => {
+		await using rig = await Rig.open("fails");
+		const { compaction } = await rig.interrupt("its credential is awaited", () =>
+			rig.session.prompt("SECOND", { synthetic: true }),
+		);
+		expect(compaction).toBe("ProviderHttpError");
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+	});
+
+	it("is sent once by a provider an extension supplies that tells nothing of its send", async () => {
+		await using rig = await Rig.open("fails");
+		setProviderHooks("openai", {
+			stream: (model, context, options) =>
+				streamOpenAICompletions(model as Model<"openai-completions">, context, {
+					...options,
+					onPayload: undefined,
+				}),
+		});
+		const { compaction } = await rig.interrupt("its request is out", () => rig.session.prompt("SECOND"), {
+			before: async () => setProviderHooks("openai", undefined),
+		});
+		expect(compaction).toBe("ProviderHttpError");
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+	});
+
+	it("is answered after a compaction that cuts GitLab Duo Agent while it sets its workflow up", async () => {
+		// The compaction ends without a summary: what counts is whether the prompt went out before it.
+		let cancel = false;
+		const extension: ExtensionFactory = api => {
+			api.on("session_before_compact", () => (cancel ? { cancel: true } : undefined));
+		};
+		await using rig = await Rig.open("succeeds", { extension });
+		rig.session.modelRegistry.authStorage.keys.setRuntime("gitlab-duo-agent", "test-key");
+		await rig.session.setModelTemporary(
+			buildModel({
+				id: "duo",
+				name: "duo",
+				api: "gitlab-duo-agent",
+				provider: "gitlab-duo-agent",
+				baseUrl: "http://127.0.0.1:9",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+			}),
+		);
+		const setup = Promise.withResolvers<void>();
+		const unavailable = Promise.withResolvers<Response>();
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				setup.resolve();
+				if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+				return await unavailable.promise;
+			}),
+		);
+		let runs = 0;
+		const replyStarted = Promise.withResolvers<void>();
+		rig.session.subscribe(event => {
+			if (event.type === "agent_start") runs++;
+			if (event.type === "message_start" && event.message.role === "assistant") replyStarted.resolve();
+		});
+		cancel = true;
+		const prompting = rig.session.prompt("SECOND");
+		// The provider starts its reply before it sends anything: it first looks up the workspace.
+		await Promise.all([replyStarted.promise, setup.promise]);
+		const compaction = rig.session.compact().then(
+			() => "done",
+			(error: Error) => error.name,
+		);
+		await nextTurn();
+		unavailable.resolve(new Response("unavailable", { status: 400 }));
+		await prompting;
+		expect(await compaction).toBe("CompactionCancelledError");
+		await rig.session.waitForIdle();
+		expect(runs).toBe(2);
+	});
+});
+
+const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
+/** Another process resumes the session file and writes to it first: this one then moves on to a sibling file. */
+const OWNER_SCRIPT = `import { SessionManager } from ${JSON.stringify(SESSION_MANAGER_MODULE)};
+const manager = await SessionManager.open(process.argv.at(-1), undefined, undefined, { suppressBreadcrumb: true });
+manager.appendMessage({ role: "user", content: "theirs", timestamp: Date.now() });
+await manager.flush();
+process.on("message", async () => {
+	await manager.close();
+	process.exit(0);
+});
+process.send("ready");`;
+
+describe("input in a session that another process wrote to first", () => {
+	let daemon: IsolatedDaemon;
+	beforeAll(async () => {
+		daemon = await IsolatedDaemon.running();
+	});
+	afterAll(() => daemon.dispose());
+	const cleanups: Array<() => unknown> = [];
+	afterEach(async () => {
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+		vi.restoreAllMocks();
+	});
+
+	/** Resumes a session with three answered turns that another live process wrote to first. */
+	async function resumeTaken() {
+		const dir = TempDir.createSync("@compaction-keeps-prompt-taken-");
+		cleanups.push(() => dir.removeSync());
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("openai", "test-key");
+		cleanups.push(() => auth.close());
+		const requests: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				const body = String(init?.body ?? "");
+				if (!body.includes("<conversation>")) requests.push(body);
+				const chunk = {
+					choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+					usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+				};
+				return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}),
+		);
+		let credential:
+			| { readonly asked: PromiseWithResolvers<void>; readonly given: PromiseWithResolvers<void> }
+			| undefined;
+		const start = async (sessionManager: SessionManager) =>
+			(
+				await createAgentSession({
+					cwd: dir.path(),
+					agentDir: dir.path(),
+					authStorage: auth,
+					modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+					sessionManager,
+					settings: Settings.isolated({ "compaction.keepRecentTokens": 100, "compaction.methodOrder": ["soft"] }),
+					model: MODEL,
+					disableExtensionDiscovery: true,
+					extensions: [],
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					getApiKey: async () => {
+						const held = credential;
+						credential = undefined;
+						held?.asked.resolve();
+						await held?.given.promise;
+						return "test-key";
+					},
+				})
+			).session;
+		const seed = SessionManager.create(dir.path(), dir.path());
+		const first = await start(seed);
+		for (const text of ["EARLIER", "more", "again"]) {
+			await first.prompt(`${text} ${FILLER}`);
+			await first.waitForIdle();
+		}
+		const file = seed.getSessionFile()!;
+		await first.dispose();
+		await seed.close();
+		requests.length = 0;
+		const ready = Promise.withResolvers<void>();
+		const owner = Bun.spawn([process.execPath, "-e", OWNER_SCRIPT, file], {
+			stderr: "inherit",
+			env: process.env,
+			ipc: () => ready.resolve(),
+		});
+		void owner.exited.then(code => ready.reject(new Error(`The other process exited with ${code}`)));
+		await ready.promise;
+		cleanups.push(async () => {
+			owner.send("close");
+			await owner.exited;
+		});
+		const manager = await SessionManager.open(file);
+		const moves: string[] = [];
+		manager.onPersistenceNotice(notice => {
+			if (notice.to) moves.push(notice.to);
+		});
+		const session = await start(manager);
+		cleanups.push(async () => {
+			if (!session.isDisposed) await session.dispose();
+		});
+		const holdCredential = () => (credential = { asked: Promise.withResolvers(), given: Promise.withResolvers() });
+		return { session, manager, requests, file, moves, holdCredential };
+	}
+
+	const inputsWith = (manager: SessionManager, text: string): number =>
+		manager.getBranch().filter(entry => inputText(entry).includes(text)).length;
+
+	it("stores once and answers once a prompt with a notice ahead of it that a compaction cuts", async () => {
+		const taken = await resumeTaken();
+		const held = taken.holdCredential();
+		const prompting = taken.session.prompt("ultrathink SECOND");
+		await held.asked.promise;
+		const compaction = taken.session.compact().catch(() => undefined);
+		await nextTurn();
+		held.given.resolve();
+		await prompting;
+		await compaction;
+		await taken.session.waitForIdle();
+		expect(taken.moves).toHaveLength(1);
+		expect(inputsWith(taken.manager, "SECOND")).toBe(1);
+		expect(taken.requests.filter(body => body.includes("SECOND"))).toHaveLength(1);
+	});
+
+	it("leaves a prompt with a notice ahead of it that /new cuts in the session it leaves", async () => {
+		const taken = await resumeTaken();
+		const held = taken.holdCredential();
+		const prompting = taken.session.prompt("ultrathink SECOND");
+		await held.asked.promise;
+		const leaving = taken.session.newSession();
+		await nextTurn();
+		held.given.resolve();
+		await prompting;
+		await leaving;
+		await taken.session.waitForIdle();
+		expect(taken.moves).toHaveLength(1);
+		const left = await SessionManager.open(taken.moves[0], undefined, undefined, { suppressBreadcrumb: true });
+		try {
+			expect(inputsWith(left, "SECOND")).toBe(1);
+		} finally {
+			await left.close();
+		}
+	});
+
+	it("stores both of two agents' messages that a prompt takes along", async () => {
+		const taken = await resumeTaken();
+		for (const id of ["one", "two"]) {
+			await taken.session.deliverIrcMessage({ id, from: "Peer", to: "Main", body: `BODY-${id}`, ts: Date.now() });
+		}
+		await taken.session.prompt("SECOND");
+		await taken.session.waitForIdle();
+		expect(taken.moves).toHaveLength(1);
+		expect(inputsWith(taken.manager, "SECOND")).toBe(1);
+		expect(
+			taken.manager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === "irc:incoming"
+						? [JSON.stringify(entry.content).match(/BODY-\w+/)?.[0]]
+						: [],
+				),
+		).toEqual(["BODY-one", "BODY-two"]);
+	});
 });

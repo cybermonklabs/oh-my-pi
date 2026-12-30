@@ -164,6 +164,9 @@
 - When a service's process outlives the stop's wait, `omp ps stop`, `omp ps kill` and the `omp ps` board report `Still stopping <name>` instead of stopped, and the commands exit with status 1. A `proc://<service>/kill` write also says `Still stopping`, and `o2ctl services stop` exits with status 1.
 - A subagent without a `yield` tool that goes idle with no final message is now asked for it up to two times, with its tools, and returns the answer it then gives, instead of ending with "Subagent ended without a final message". A rate-limited turn that the session's retry removed left exactly this end, and the parent re-dispatched work one message would have resumed. A run whose last turn failed or was stopped is not asked again. (INFRA-9191)
 - A message whose turn `/compact` (or RPC `compact`, or an extension's `ctx.compact()`), `/new` or a session switch cuts stays in the session, once; for `/new` and a switch, in the session you leave. Before, it could be lost while the prompt reported success. After a manual compaction, the message is answered when its request had not gone to the provider yet, also when the compaction fails or is cancelled, and a soft or native Anthropic compaction that succeeds keeps it verbatim. An explicit abort, or a caller that suppresses the continuation, still stops the turn; the next prompt carries the message.
+- A steer or follow-up that the run had already taken for its next request stays in the session that `/new` or a session switch leaves.
+- If the disk refuses to save the session that `/new` or a switch leaves, a warning says so, and you still leave.
+- `AgentSession.waitForIdle()` also waits for a manual compaction that cut the turn, until the compaction resumes it.
 
 ## [19.9.0] - 2026-12-29
 

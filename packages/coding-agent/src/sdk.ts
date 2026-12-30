@@ -5933,6 +5933,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const noteSent = () => {
 					if (!merged.signal?.aborted) session.noteRequestSent();
 				};
+				session.noteRequestOpening(reportsSend(streamModel));
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);

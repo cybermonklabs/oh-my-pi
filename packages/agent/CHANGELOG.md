@@ -6,6 +6,7 @@
 
 - `CustomMessage` has an optional `tag`, a caller's correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.removePendingQueuedMessages()` and a filter on `Agent.withdrawUndeliveredQueuedMessages()` remove chosen queued messages; `Agent.steer()` and `Agent.followUp()` accept a group of messages ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- `Agent.detachTools()` raises the running tool batch's `detachSignal` without aborting the run.
 
 ### Fixed
 

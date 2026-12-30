@@ -1714,6 +1714,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runRequested = false;
 	/** Whether the request the run prepares now went out: set as it goes, cleared as its reply ends. */
 	#requestSent = false;
+	/** Whether the request the run prepares now tells its send itself; a provider that does can start its reply first. */
+	#sendReported = false;
 	/**
 	 * Whether the transcript holds input that no request carried to the model yet: a prompt that opened a run, or a
 	 * person's steer or follow-up that a later request of the run takes. It stays set across runs until a request goes.
@@ -6200,9 +6202,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
-	/** The conversation a message belongs to. An abort keeps it; another session, a reset or another branch does not. */
-	#transcriptOwner(): string {
-		return `${this.sessionManager.getSessionId()}:${this.#promptGeneration - this.#abortGenerations}`;
+	/**
+	 * Whether the conversation a message belongs to goes on. An abort keeps it, and so does a move to a new file after a
+	 * write conflict; another session, a reset or another branch does not.
+	 */
+	#transcriptOwner(): () => boolean {
+		const sessionId = this.sessionManager.getSessionId();
+		const generation = this.#promptGeneration - this.#abortGenerations;
+		return () =>
+			this.sessionManager.continuesSession(sessionId) &&
+			generation === this.#promptGeneration - this.#abortGenerations;
 	}
 
 	/** Commit messages in emission order without waiting for notification listeners. */
@@ -6214,11 +6223,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.role === "assistant" && message.content.length > 0 ? this.#sentImages?.takePending() : undefined;
 		// Read now: the next request may replace it before this reply is saved.
 		const archiveFrames = this.#sentImages?.archiveFrames;
-		const owner = this.#transcriptOwner();
+		const owned = this.#transcriptOwner();
 		const pending = this.#messageEndPersistenceTail
 			.then(() => {
 				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
-				return this.#persistMessageEnd(message, promptGeneration, owner, archiveFrames);
+				return this.#persistMessageEnd(message, promptGeneration, owned, archiveFrames);
 			})
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
@@ -6354,6 +6363,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The session streamFn opens a request. One that tells its send itself goes out at that word; for any other, a reply
+	 * that starts also tells it.
+	 */
+	noteRequestOpening(sendReported: boolean): void {
+		this.#sendReported = sendReported;
+	}
+
+	/**
 	 * Notes input the transcript takes. The run's next request carries it, unless the current one already went out: the
 	 * provider can tell that before the session hears of the input. Later in a run, only a person's input counts; an aside
 	 * rides the next request without a turn of its own.
@@ -6377,15 +6394,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let event = run.missed.shift(); event; event = run.missed.shift()) void this.#handleAgentEvent(event);
 		run.unsubscribe();
 		await this.#messageEndPersistenceTail;
-		// A session with no reply yet has no file until one comes. `/new` and a switch leave it now, so one that holds
-		// input, taken now or before the disconnect, gets one.
+	}
+
+	/**
+	 * Input a run took for its next request is part of the conversation even though no request carried it yet. `/new`
+	 * and a switch take it back before they stop the run, which would otherwise return it to the queue they clear, and
+	 * write it to the transcript they leave.
+	 */
+	async #recordTakenInput(taken: { steering: AgentMessage[]; followUp: AgentMessage[] }): Promise<void> {
+		for (const message of [...taken.steering, ...taken.followUp]) {
+			this.agent.appendMessage(message);
+			await this.#persistMessageEnd(message, this.#promptGeneration, () => true);
+		}
+	}
+
+	/**
+	 * A session with no reply yet has no file until one comes. `/new` and a switch leave it, so one that holds input, a
+	 * person's or one that a mode sent by itself, gets one. A disk that refuses the write does not keep anyone in the
+	 * session: the input then stays only in memory.
+	 */
+	async #saveUnansweredInput(): Promise<void> {
 		const branch = this.sessionManager.getBranch();
 		const isMessage = (entry: SessionEntry, role: AgentMessage["role"]) =>
 			entry.type === "message" && entry.message.role === role;
 		const unanswered =
 			!branch.some(entry => isMessage(entry, "assistant")) &&
-			branch.some(entry => entry.type === "custom_message" || isMessage(entry, "user"));
-		if (unanswered) await this.sessionManager.ensureOnDisk();
+			branch.some(
+				entry => entry.type === "custom_message" || isMessage(entry, "user") || isMessage(entry, "developer"),
+			);
+		if (!unanswered) return;
+		try {
+			await this.sessionManager.ensureOnDisk();
+		} catch (error) {
+			const message = toError(error).message;
+			logger.warn("Failed to save the session left with input no reply answered", { error: message });
+			this.emitNotice("warning", `The session you left could not be saved: ${message}`, "session");
+		}
 	}
 
 	/**
@@ -6419,14 +6463,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #persistMessageEnd(
 		message: AgentMessage,
 		promptGeneration: number,
-		owner: string,
+		owned: () => boolean,
 		archiveFrames?: number,
 	): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		// An abort ends the prompt, not the conversation: input the run took stays part of it.
 		const runOutput = message.role === "assistant" || message.role === "toolResult";
-		if (runOutput ? this.#promptGeneration !== promptGeneration : this.#transcriptOwner() !== owner) {
+		if (runOutput ? this.#promptGeneration !== promptGeneration : !owned()) {
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -6674,11 +6718,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
-		// Not every provider tells when it sends; a reply that starts tells too.
-		if (event.type === "message_start" && event.message.role === "assistant") this.noteRequestSent();
+		// Not every provider tells when it sends; for one that does not, a reply that starts tells too.
+		if (event.type === "message_start" && event.message.role === "assistant" && !this.#sendReported) {
+			this.noteRequestSent();
+		}
 		// Input after a reply goes in the run's next request.
 		if (event.type === "message_end" && event.message.role === "assistant") this.#requestSent = false;
-		if (event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
+		if (
+			event.type === "message_end" &&
+			(event.message.role === "user" || event.message.role === "developer" || event.message.role === "custom")
+		) {
 			this.#noteInput(event.message);
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
@@ -10438,6 +10487,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// rewriting entries before it publishes auto_retry_end.
 			await this.#drainInFlightEventHandlers();
 			await this.#waitForPostPromptRecovery();
+			// A compaction that cut the turn resumes it as it ends: the turn is not over before that.
+			const cutTurn = this.#maintenance.waitForCutTurn();
+			if (cutTurn) {
+				await cutTurn;
+				continue;
+			}
 			// An abort can finish (and schedule its drain) after the waits above returned.
 			if (
 				!this.agent.state.isStreaming &&
@@ -17162,11 +17217,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
 		try {
+			const taken = this.agent.withdrawUndeliveredQueuedMessages();
 			await this.abort();
+			await this.#recordTakenInput(taken);
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
-			if (options?.drop !== true) await this.sessionManager.saveBeforeNewSession();
+			if (options?.drop !== true) {
+				await this.sessionManager.saveBeforeNewSession();
+				await this.#saveUnansweredInput();
+			}
 			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
 			this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
@@ -19701,12 +19761,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using heldInput = this.#holdTransitionInput();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		try {
+			const taken = this.agent.withdrawUndeliveredQueuedMessages();
 			await this.abort({ goalReason: "internal" });
+			await this.#recordTakenInput(taken);
 			await this.#sessionBeforeSwitchReconciler?.();
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Flush pending writes before switching so restore snapshots reflect committed state.
 			await this.sessionManager.flushBeforeLeaving();
+			await this.#saveUnansweredInput();
 		} catch (error) {
 			// Nothing of the session was given up yet: it goes on, with the agent records that the abort left queued.
 			this.#reconnectToAgent(disconnectGeneration);

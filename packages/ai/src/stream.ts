@@ -603,10 +603,13 @@ function streamDispatch<TApi extends Api>(
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
-		const prepared = prepareProviderRequest(model, requestOptions as StreamOptions);
-		return hooks.stream(prepared.model, context, {
-			...prepared.options,
-			apiKey: prepared.options.apiKey || getEnvApiKey(prepared.model.provider),
+		const { model: hookModel, options: prepared } = prepareProviderRequest(model, requestOptions as StreamOptions);
+		const { onSend, ...hookOptions } = prepared;
+		// What the hook does with the request is out of view, so handing it over is its send.
+		if (!prepared.signal?.aborted) onSend?.(hookModel);
+		return hooks.stream(hookModel, context, {
+			...hookOptions,
+			apiKey: hookOptions.apiKey || getEnvApiKey(hookModel.provider),
 			waitForTerminalDrain: limited,
 		});
 	}
@@ -1643,12 +1646,13 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 
 /**
  * Whether a request to `model` reports its send through `onSend`. OpenAI Responses calls `onPayload` before the
- * WebSocket handshake it may await, and a pi-native request never calls it on this side of the wire. A provider hook
- * that takes over OpenAI Responses requests reports nothing.
+ * WebSocket handshake it may await, GitLab Duo Agent starts its reply while it still sets its workflow up, and a
+ * pi-native request never calls it on this side of the wire. A provider hook takes the request out of view, so the
+ * hand-over is its send.
  */
 export function reportsSend(model: Model<Api>): boolean {
-	if (model.transport === "pi-native") return true;
-	return model.api === "openai-responses" && !getProviderHooks(model.provider)?.stream;
+	if (model.transport === "pi-native" || getProviderHooks(model.provider)?.stream) return true;
+	return model.api === "openai-responses" || model.api === "gitlab-duo-agent";
 }
 
 function mapOptionsForApi<TApi extends Api>(
