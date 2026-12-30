@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { OmpErrors, type } from "@oh-my-pi/omptype";
 import type { ProviderFileReference } from "@oh-my-pi/pi-ai";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import type { SendTicket } from "../session/provider-send";
 import { writeFileAtomicallySync } from "../utils/atomic-file";
 import type { RemoteDeleteAction } from "./publication";
 
@@ -39,14 +40,18 @@ export interface ProviderFileHandle {
 	readonly delete: RemoteDeleteAction;
 }
 
-/** Provider-specific upload/delete implementation selected for a model and account. */
+/**
+ * Provider-specific upload/delete implementation selected for a model and account. Each call sends under `ticket`
+ * (`ticketedFetch` in `session/provider-send.ts`): the call waits out `/pause`, and a refused ticket fails it with
+ * nothing sent.
+ */
 export interface ProviderFileClient {
 	/** Provider implemented by this client. */
 	readonly provider: ProviderFileProvider;
-	/** Upload bytes once and return their durable provider-native handle. */
-	upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle>;
-	/** Delete a handle previously produced by this provider client. */
-	delete(handle: ProviderFileHandle): Promise<void>;
+	/** Upload bytes once and return their durable provider-native handle; the model request it serves owns `ticket`. */
+	upload(request: ProviderFileUploadRequest, ticket: SendTicket): Promise<ProviderFileHandle>;
+	/** Delete a handle previously produced by this provider client, sending under `ticket`. */
+	delete(handle: ProviderFileHandle, ticket: SendTicket): Promise<void>;
 }
 
 /** One account- and content-scoped cache record safe to persist to disk. */

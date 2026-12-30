@@ -7,6 +7,7 @@ import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
+	gatewayModelFetch,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	recordGatewayUsage,
@@ -75,7 +76,7 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 	try {
 		const result = await synthesizeSpeech(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
-			fetch: bootOpts.fetch,
+			fetch: gatewayModelFetch(bootOpts, model),
 			signal: controller.signal,
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);

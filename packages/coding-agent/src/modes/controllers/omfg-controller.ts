@@ -182,10 +182,16 @@ export class OmfgController {
 
 			request.component.setRule(parsed.fileContent);
 			request.component.setStatus("validating", `Attempt ${attempt}/${MAX_ATTEMPTS} · validating…`);
-			const validated = await validateParsedRuleAgainstAssistantHistory(
-				parsed,
-				historyOutputs(this.ctx.session.messages, this.#inspector),
-				parsed.rule.question !== undefined ? this.ctx.session.ruleJudge() : undefined,
+			// The outputs come from the request builder: the committed conversation, never a history a committed
+			// transition left behind. The judge's requests go out under that build's ticket; a second stale refusal
+			// rejects, and the panel shows its cause.
+			const validated = await this.ctx.session.sendFromCommitted("omfg-validation", conversation =>
+				validateParsedRuleAgainstAssistantHistory(
+					parsed,
+					historyOutputs(conversation.messages, this.#inspector),
+					parsed.rule.question !== undefined ? this.ctx.session.ruleJudge(conversation.ticket) : undefined,
+					{ signal: request.abortController.signal },
+				),
 			);
 			if (this.#shouldStop(request)) return undefined;
 			if (validated.repairedCondition) {

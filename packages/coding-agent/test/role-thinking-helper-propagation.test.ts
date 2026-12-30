@@ -5,6 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateCommitMessage } from "@oh-my-pi/pi-coding-agent/utils/commit-message-generator";
 import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 function getModelOrThrow(id: string) {
 	const model = getBundledModel("anthropic", id);
@@ -83,7 +84,12 @@ describe("role thinking helper propagation", () => {
 			content: [{ type: "text", text: "<title>Investigate resolver</title>" }],
 		} as never);
 
-		const title = await generateSessionTitle("Investigate resolver", registry as never, settings);
+		const title = await generateSessionTitle(
+			"Investigate resolver",
+			sessionlessTicket(),
+			registry as never,
+			settings,
+		);
 		expect(title).toBe("Investigate resolver");
 		expect(completeSimpleMock.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true });
 	});

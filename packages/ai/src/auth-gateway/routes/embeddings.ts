@@ -6,6 +6,7 @@ import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
+	gatewayModelFetch,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	recordGatewayUsage,
@@ -66,7 +67,7 @@ export async function handleEmbeddings(
 	try {
 		const result = await embed(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "embeddings", peer),
-			fetch: bootOpts.fetch,
+			fetch: gatewayModelFetch(bootOpts, model),
 			signal: controller.signal,
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);

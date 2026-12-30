@@ -33,6 +33,7 @@ import {
 } from "./rpc-messages";
 import type {
 	RpcAbortAndRestoreQueueResult,
+	RpcBranchResult,
 	RpcAvailableCommandsUpdateFrame,
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
@@ -54,6 +55,7 @@ import type {
 	RpcPromptResultFrame,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
+	RpcSessionChangeData,
 	RpcSessionSettledFrame,
 	RpcSessionState,
 	RpcSubagentEventFrame,
@@ -723,7 +725,12 @@ export class RpcClient {
 	}
 
 	/**
-	 * Subscribe to agent events.
+	 * Subscribe to agent events: the agent loop's turn, message and tool execution events ({@link AgentEvent}), and
+	 * nothing else. No session-specific event comes here: no `notice`, no model, thinking level, compaction, retry or
+	 * queue event; {@link onSessionEvent} carries those.
+	 *
+	 * A step that failed after a session transition committed is not an event on either listener: the transition
+	 * command's own response carries it, in `failuresAfterCommit`.
 	 */
 	onEvent(listener: RpcEventListener): () => void {
 		this.#eventListeners.push(listener);
@@ -736,7 +743,13 @@ export class RpcClient {
 	}
 
 	/**
-	 * Subscribe to all top-level session events, including non-core session state events.
+	 * Subscribe to all top-level session events: the agent events {@link onEvent} delivers, and the session's own
+	 * (notices, model and thinking level changes, compaction, retries, queue updates).
+	 *
+	 * A step that failed after a transition this client asked for (`new_session`, `switch_session`, `open_session`,
+	 * `branch`, `fork`, `navigate_tree`, `handoff`) is not a notice here: the command's response carries it, in
+	 * `failuresAfterCommit`. A transition an extension starts has no response, so its failures still arrive here as
+	 * `error` notices.
 	 */
 	onSessionEvent(listener: RpcSessionEventListener): () => void {
 		this.#sessionEventListeners.push(listener);
@@ -917,6 +930,8 @@ export class RpcClient {
 	 * Lets a pre-spawned process bind to a host-keyed conversation. With `model`,
 	 * the session uses it instead of its saved model; otherwise a saved model that
 	 * cannot be restored rejects with `Could not restore model <provider/id>`.
+	 * The model of a fresh session is selected after it is started: a selection
+	 * that fails leaves it open and is reported in `failuresAfterCommit`.
 	 */
 	async openSession(sessionDir: string, model?: { provider: string; modelId: string }): Promise<RpcOpenSessionResult> {
 		const response = await this.#send({ type: "open_session", sessionDir, ...model });
@@ -935,9 +950,10 @@ export class RpcClient {
 	/**
 	 * Start a new session, optionally with parent tracking.
 	 * @param parentSession - Optional parent session path for lineage tracking
-	 * @returns Object with `cancelled: true` if an extension cancelled the new session
+	 * @returns Object with `cancelled: true` if an extension cancelled the new session, and the steps that failed after
+	 *   it started in `failuresAfterCommit`
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
+	async newSession(parentSession?: string): Promise<RpcSessionChangeData> {
 		const response = await this.#send({ type: "new_session", parentSession });
 		return this.#getData(response);
 	}
@@ -1371,7 +1387,8 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place. The handoff commits when the compaction
+	 * is appended; a step after that which failed is reported in `failuresAfterCommit`.
 	 */
 	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
 		const response = await this.#send({ type: "handoff", customInstructions });
@@ -1388,12 +1405,13 @@ export class RpcClient {
 
 	/**
 	 * Switch to a different session file, optionally with `model` instead of its saved one.
-	 * @returns Object with `cancelled: true` if an extension cancelled the switch
+	 * @returns Object with `cancelled: true` if an extension cancelled the switch, and the steps that failed after it
+	 *   committed in `failuresAfterCommit`
 	 */
 	async switchSession(
 		sessionPath: string,
 		model?: { provider: string; modelId: string },
-	): Promise<{ cancelled: boolean }> {
+	): Promise<RpcSessionChangeData> {
 		const response = await this.#send({ type: "switch_session", sessionPath, ...model });
 		return this.#getData(response);
 	}
@@ -1409,9 +1427,10 @@ export class RpcClient {
 
 	/**
 	 * Branch from a specific message.
-	 * @returns Object with `text` (the message text) and `cancelled` (if extension cancelled)
+	 * @returns Object with `text` (the message text), `cancelled` (if extension cancelled), and the steps that failed
+	 *   after the branch committed in `failuresAfterCommit`
 	 */
-	async branch(entryId: string): Promise<{ text: string; cancelled: boolean }> {
+	async branch(entryId: string): Promise<RpcBranchResult> {
 		const response = await this.#send({ type: "branch", entryId });
 		return this.#getData(response);
 	}
@@ -1419,14 +1438,18 @@ export class RpcClient {
 	/**
 	 * Fork into a new session file and switch to it: history up to and including
 	 * `entryId`, or the whole session when omitted.
-	 * @returns Object with `cancelled: true` if an extension cancelled the fork
+	 * @returns Object with `cancelled: true` if an extension cancelled the fork, and the steps that failed after it
+	 *   committed in `failuresAfterCommit`
 	 */
-	async fork(entryId?: string): Promise<{ cancelled: boolean }> {
+	async fork(entryId?: string): Promise<RpcSessionChangeData> {
 		const response = await this.#send({ type: "fork", entryId });
 		return this.#getData(response);
 	}
 
-	/** Move the leaf to `entryId` in the same session file, optionally summarizing the branch it leaves. */
+	/**
+	 * Move the leaf to `entryId` in the same session file, optionally summarizing the branch it leaves. The steps that
+	 * failed after the leaf moved are in `failuresAfterCommit`.
+	 */
 	async navigateTree(
 		entryId: string,
 		options: { summarize?: boolean; customInstructions?: string } = {},

@@ -418,6 +418,15 @@ async function runPrintModeCore(
 			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
 		},
 		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+		// Text mode renders few session notices (above), so a step that failed after a transition an extension command
+		// started committed is written to stderr here, once; the JSON stream already carries it as the session's
+		// `error` notice, so JSON mode leaves it there.
+		showFailuresAfterCommit:
+			mode === "json"
+				? undefined
+				: messages => {
+						for (const message of messages) writeStderrLine(`Error: ${singleLine(message)}`);
+					},
 	});
 
 	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a

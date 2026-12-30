@@ -187,6 +187,11 @@ export async function retryTransientCompletion(
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;
 		}
+		// A dispatch hold's refusal sent nothing, and no attempt sends it again.
+		if (AIError.isDispatchRefusal(thrown ?? message)) {
+			if (thrown !== undefined) throw thrown;
+			return message as AssistantMessage;
+		}
 
 		const errorId =
 			thrown !== undefined ? AIError.classify(thrown) : AIError.classifyMessage(message as AssistantMessage);

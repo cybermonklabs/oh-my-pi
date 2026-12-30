@@ -16,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 import {
 	cfgCompaction,
@@ -118,6 +119,8 @@ describe("async speculative compaction", () => {
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
+			// Each compaction takes the request builder's ticket when it starts; here the conversation never moves.
+			requestTicket: sessionlessTicket,
 			providerSessionState: new Map(),
 			requiresVisibleCompaction: options.requiresVisibleCompaction,
 			buildVisibleCompactionContext: async () =>

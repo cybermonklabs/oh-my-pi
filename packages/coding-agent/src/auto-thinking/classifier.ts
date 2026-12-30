@@ -25,6 +25,7 @@ import { clampAutoThinkingEffort } from "@oh-my-pi/pi-tui/thinking";
 import { preprocessTinyMessage } from "../tiny/message-preproc";
 
 import { cfgProvidersAutoThinkingMaxEffort } from "../session/settings";
+import type { SendTicket } from "../session/provider-send";
 
 type Level = "low" | "medium" | "high" | "xhigh" | "max";
 type Bucket = "trivial" | "moderate" | "hard";
@@ -116,6 +117,8 @@ export interface DifficultyInput {
 }
 
 export interface ClassifyDifficultyDeps {
+	/** The ticket every request of the judgment carries to the send point (`JudgeDeps.ticket`). */
+	ticket: SendTicket;
 	settings: Settings;
 	registry: ModelRegistry;
 	model: Model;
@@ -158,6 +161,7 @@ export async function classifyDifficulty(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		ticket: deps.ticket,
 	});
 	const solutionSpace = input.solutionSpace?.trim();
 	const state: Record<string, string> = solutionSpace

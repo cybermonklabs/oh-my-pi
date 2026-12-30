@@ -14,7 +14,8 @@ import {
 	getAntigravityModelWireProfile,
 	getGeminiCliHeaders,
 } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
-import { extractHttpStatusFromError, fetchWithRetry, readSseJson } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, readSseJson } from "@oh-my-pi/pi-utils";
+import { fetchWithRetryUnlessRefused } from "../utils/dispatch-hold";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardedRequestUrl } from "../model-call-guard";
 import { oauthAccountKey } from "../auth/types";
@@ -974,7 +975,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					try {
 						// Each attempt (every endpoint, and each retry on the last after its backoff) reads the
 						// model-call guards first.
-						response = await fetchWithRetry(
+						response = await fetchWithRetryUnlessRefused(
 							guardedRequestUrl(model, `${endpoint}/v1internal:streamGenerateContent?alt=sse`),
 							{
 								method: "POST",
@@ -1141,9 +1142,11 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					break;
 				} catch (error) {
 					const status = extractHttpStatusFromError(error);
+					// A dispatch hold's refusal sent nothing and goes to no other endpoint (`isDispatchRefusal`).
 					if (
 						!isLastEndpoint &&
 						!started &&
+						!AIError.isDispatchRefusal(error) &&
 						(AIError.isTransientStatus(status) ||
 							(status === undefined &&
 								!(error instanceof AIError.ProviderResponseError && error.kind === "output") &&

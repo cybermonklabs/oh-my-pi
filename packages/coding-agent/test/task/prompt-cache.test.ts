@@ -892,11 +892,16 @@ describe("task sibling prompt-cache routing", () => {
 			await session.agent.prompt("Review third.");
 			await session.setModelTemporary(muse);
 			await session.agent.prompt("Review fourth.");
+			// A run's admission issues each model call its ticket (`model-call`): each direct request below stands in for
+			// a call of a run it admitted, and the send point checks that ticket.
+			const admitted = () => session.requestSend("model-call").ticket;
+			vi.spyOn(session, "takeModelCallTicket").mockImplementationOnce(admitted);
 			const fallback = await session.agent.streamFn(luna, { messages: [] }, { sessionId: "fallback-conversation" });
 			await fallback.result();
 			session.agent.promptCacheKey = "explicit-child";
 			await session.setModelTemporary(luna);
 			await session.agent.prompt("Review fifth.");
+			vi.spyOn(session, "takeModelCallTicket").mockImplementationOnce(admitted);
 			const explicit = await session.agent.streamFn(
 				luna,
 				{ messages: [] },

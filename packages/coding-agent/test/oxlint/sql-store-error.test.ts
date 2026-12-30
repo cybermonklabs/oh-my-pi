@@ -1,0 +1,310 @@
+/**
+ * omp/sql-store-error (scripts/oxlint/rules/sql-store-error.mjs), read by an allowlist: in the store module a
+ * `throw` (or a promise's rejection) carries only a listed error, any construction or builder read the rule does not
+ * list is a finding, and the store's message prefix is spelled only in StoreError's constructor, its one factory.
+ * Real oxlint over scripts/oxlint/fixtures/sql-store-error: each planted row of `bad` is found at its line with the
+ * kind of finding its form gives; `good`, which holds each listed form at least once and imports every listed name of
+ * every listed module, is clean; and a store module whose StoreError writes no prefix, with no listed helper, is found.
+ */
+import { describe, expect, it } from "bun:test";
+import { type OxlintFinding, lintFixture } from "./oxlint";
+
+const STORE = "packages/coding-agent/src/session/sql-session-storage.ts";
+const OTHER = "packages/coding-agent/src/session/other-store-error.ts";
+const USER = "packages/coding-agent/src/session/store-user.ts";
+
+/** Each finding's kind, read off its message: the rule's message ids. */
+const KINDS: ReadonlyArray<readonly [string, RegExp]> = [
+	["prefix", /spells the store's message prefix/],
+	["noFactory", /^The store module declares no/],
+	["throwOperand", /: the store throws only/],
+	["construction", /builds what the rule does not list/],
+	["builder", /can build an error, or anything/],
+	["globalObject", /is the global object/],
+	["rejectName", /binds a promise's reject function/],
+	["constructorCall", /calls an object's constructor/],
+	["helper", /is listed as a helper/],
+	["importModule", /is imported by the store module but not listed in/],
+	["importName", /is imported by the store module but not listed for that module/],
+	["namespaceRead", /reads the namespace import of/],
+	["dynamicImport", /loads a module at run time/],
+	["loader", /other than through a member the rule lists/],
+	["abortThrow", /throws an abort signal's reason/],
+	["unresolvedKey", /reads a computed key the rule cannot resolve/],
+];
+
+/** `<file>:<line> <kind>` of each finding, sorted by file, line and kind. */
+function rows(findings: OxlintFinding[]): string[] {
+	return findings
+		.map(({ rule, file, line, message }) => {
+			expect(rule).toBe("omp/sql-store-error");
+			const kind = KINDS.find(([, pattern]) => pattern.test(message))?.[0] ?? message;
+			return { file, line, kind };
+		})
+		.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
+		.map(({ file, line, kind }) => `${file}:${line} ${kind}`);
+}
+
+describe("omp/sql-store-error", () => {
+	it("finds each row the store may not throw, build or spell", async () => {
+		expect(rows(await lintFixture("sql-store-error", "bad"))).toEqual([
+			// The prefix spelled in another file than the store module, by a StoreError that is not the store's.
+			`${OTHER}:5 prefix`,
+			// The listed helper `#sqliteRollbackFailure` is missing (reported at the module's first line).
+			`${STORE}:3 helper`,
+			// Round 7: imports of modules the rule does not list.
+			`${STORE}:4 importModule`,
+			`${STORE}:6 importModule`,
+			// Subclasses of Error that are not StoreError's: the superclass read is a builder read, and their
+			// `super(...)` spells the prefix.
+			`${STORE}:17 builder`,
+			`${STORE}:19 prefix`,
+			`${STORE}:23 builder`,
+			`${STORE}:27 prefix`,
+			// An alias of Error: its declaration reads the builder.
+			`${STORE}:32 builder`,
+			// Rounds 1 to 4: bare errors, errors read off globalThis, aliases called with and without `new`,
+			// AggregateError and SuppressedError, `.call`, `.apply`, `.bind`, a comma expression, a tagged template; each spells the prefix.
+			`${STORE}:37 construction`,
+			`${STORE}:37 prefix`,
+			`${STORE}:38 construction`,
+			`${STORE}:38 prefix`,
+			`${STORE}:39 construction`,
+			`${STORE}:39 prefix`,
+			`${STORE}:40 construction`,
+			`${STORE}:40 prefix`,
+			`${STORE}:41 construction`,
+			`${STORE}:41 construction`,
+			`${STORE}:41 prefix`,
+			`${STORE}:42 construction`,
+			`${STORE}:43 construction`,
+			`${STORE}:44 construction`,
+			`${STORE}:44 globalObject`,
+			`${STORE}:44 prefix`,
+			`${STORE}:45 builder`,
+			`${STORE}:45 prefix`,
+			`${STORE}:46 globalObject`,
+			`${STORE}:46 prefix`,
+			`${STORE}:47 construction`,
+			`${STORE}:47 prefix`,
+			`${STORE}:48 prefix`,
+			`${STORE}:49 construction`,
+			`${STORE}:49 construction`,
+			`${STORE}:49 prefix`,
+			`${STORE}:50 prefix`,
+			`${STORE}:51 construction`,
+			`${STORE}:51 construction`,
+			`${STORE}:51 construction`,
+			`${STORE}:51 prefix`,
+			`${STORE}:52 construction`,
+			`${STORE}:52 prefix`,
+			`${STORE}:53 prefix`,
+			`${STORE}:54 prefix`,
+			`${STORE}:55 prefix`,
+			`${STORE}:56 builder`,
+			`${STORE}:56 prefix`,
+			`${STORE}:57 builder`,
+			`${STORE}:57 prefix`,
+			`${STORE}:58 builder`,
+			`${STORE}:58 prefix`,
+			`${STORE}:59 builder`,
+			`${STORE}:59 prefix`,
+			`${STORE}:60 construction`,
+			`${STORE}:60 prefix`,
+			// The aliases' declarations, a `let` assigned Error, and subclasses of AggregateError.
+			`${STORE}:65 builder`,
+			`${STORE}:67 globalObject`,
+			`${STORE}:69 builder`,
+			`${STORE}:71 builder`,
+			`${STORE}:73 builder`,
+			`${STORE}:75 prefix`,
+			// A const chosen by a condition or by `??`, a StoreError of a function's own, a global StoreError, constructors
+			// chosen by a condition or a logical operator, and the prefix split over a concatenation.
+			`${STORE}:82 builder`,
+			`${STORE}:82 builder`,
+			`${STORE}:83 builder`,
+			`${STORE}:83 globalObject`,
+			`${STORE}:86 builder`,
+			`${STORE}:87 construction`,
+			`${STORE}:87 prefix`,
+			`${STORE}:92 construction`,
+			`${STORE}:92 globalObject`,
+			`${STORE}:93 prefix`,
+			`${STORE}:95 builder`,
+			`${STORE}:95 builder`,
+			`${STORE}:95 prefix`,
+			`${STORE}:96 prefix`,
+			`${STORE}:97 prefix`,
+			`${STORE}:98 builder`,
+			`${STORE}:98 globalObject`,
+			`${STORE}:98 prefix`,
+			`${STORE}:99 builder`,
+			`${STORE}:99 builder`,
+			`${STORE}:99 prefix`,
+			`${STORE}:100 builder`,
+			`${STORE}:100 construction`,
+			`${STORE}:100 prefix`,
+			`${STORE}:101 construction`,
+			`${STORE}:101 prefix`,
+			`${STORE}:102 construction`,
+			`${STORE}:102 prefix`,
+			// Round 4: a bound Error, an object member, globalThis held and read with `?.`, a destructuring assignment, `??=`;
+			// the prefix held by a name, exported, returned, handed to a logger or a function; a `.concat`, an interpolation,
+			// a split, a message the rule cannot read, a tag that is not String.raw, Error as a tag, a thrown string.
+			`${STORE}:115 builder`,
+			`${STORE}:116 builder`,
+			`${STORE}:117 globalObject`,
+			`${STORE}:119 globalObject`,
+			`${STORE}:121 globalObject`,
+			`${STORE}:123 builder`,
+			`${STORE}:124 prefix`,
+			`${STORE}:125 prefix`,
+			`${STORE}:132 prefix`,
+			`${STORE}:137 prefix`,
+			`${STORE}:138 prefix`,
+			`${STORE}:139 prefix`,
+			`${STORE}:140 prefix`,
+			`${STORE}:141 globalObject`,
+			`${STORE}:141 prefix`,
+			`${STORE}:142 prefix`,
+			`${STORE}:143 prefix`,
+			`${STORE}:144 prefix`,
+			`${STORE}:145 prefix`,
+			`${STORE}:146 prefix`,
+			`${STORE}:148 construction`,
+			`${STORE}:148 prefix`,
+			`${STORE}:149 construction`,
+			`${STORE}:150 construction`,
+			`${STORE}:150 prefix`,
+			`${STORE}:151 construction`,
+			`${STORE}:152 construction`,
+			`${STORE}:153 construction`,
+			`${STORE}:153 prefix`,
+			`${STORE}:154 construction`,
+			`${STORE}:155 builder`,
+			`${STORE}:156 builder`,
+			`${STORE}:156 prefix`,
+			`${STORE}:157 prefix`,
+			`${STORE}:162 prefix`,
+			`${STORE}:162 throwOperand`,
+			`${STORE}:166 prefix`,
+			// Rebinding by a destructuring assignment and by `&&=`.
+			`${STORE}:172 globalObject`,
+			`${STORE}:174 builder`,
+			`${STORE}:178 construction`,
+			`${STORE}:178 prefix`,
+			`${STORE}:179 construction`,
+			`${STORE}:179 prefix`,
+			// Round 6, the store's name held in a constant.
+			`${STORE}:188 prefix`,
+			// Round 6, the readers' rows: `await Promise.reject` of a string with the prefix (S5a) and without it, and of a
+			// built-in Error; an imported class handed an imported name (S5b); an inherited `toString` (Sol); a message of
+			// char codes; `new globalThis[key](...)` (Sol); an import that is not listed; classes of the module that are not
+			// StoreError's; unlisted globals (`Date`, `Promise`); an AggregateError with no cause or another cause; a condition;
+			// `.constructor(...)`; `Reflect.construct`; `structuredClone`; `Function`; members of Error and globalThis; a listed
+			// class handed the prefix; the store's name before a spaced colon.
+			`${STORE}:198 prefix`,
+			`${STORE}:198 throwOperand`,
+			`${STORE}:199 throwOperand`,
+			`${STORE}:200 construction`,
+			`${STORE}:200 throwOperand`,
+			`${STORE}:201 construction`,
+			`${STORE}:202 construction`,
+			`${STORE}:203 construction`,
+			`${STORE}:204 construction`,
+			`${STORE}:204 globalObject`,
+			`${STORE}:205 construction`,
+			`${STORE}:206 construction`,
+			`${STORE}:207 construction`,
+			`${STORE}:208 construction`,
+			`${STORE}:209 construction`,
+			`${STORE}:210 construction`,
+			`${STORE}:211 construction`,
+			`${STORE}:212 builder`,
+			`${STORE}:212 construction`,
+			`${STORE}:213 constructorCall`,
+			`${STORE}:214 builder`,
+			`${STORE}:215 builder`,
+			`${STORE}:216 construction`,
+			`${STORE}:217 builder`,
+			`${STORE}:218 globalObject`,
+			`${STORE}:219 prefix`,
+			`${STORE}:221 prefix`,
+			// Round 6, throws and rejections: `reject` renamed; a string; an unlisted call; a held name; a condition; an
+			// imported class with the prefix; a rethrow of a catch name written again, of a destructured catch, of a fulfilment
+			// handler's parameter; `reject` handed on; `toError` handed an imported name (S5b); a `reject` of a string.
+			`${STORE}:226 rejectName`,
+			`${STORE}:230 throwOperand`,
+			`${STORE}:232 throwOperand`,
+			`${STORE}:234 throwOperand`,
+			`${STORE}:236 throwOperand`,
+			`${STORE}:238 construction`,
+			`${STORE}:238 prefix`,
+			`${STORE}:238 throwOperand`,
+			`${STORE}:244 throwOperand`,
+			`${STORE}:251 throwOperand`,
+			`${STORE}:256 throwOperand`,
+			`${STORE}:263 rejectName`,
+			`${STORE}:266 throwOperand`,
+			`${STORE}:268 throwOperand`,
+			// Round 6, forms the store does not use, which the rule allows nowhere: `Error.captureStackTrace`, a member of
+			// the global object that is no error builder, a `reject` handed on uncalled.
+			`${STORE}:276 builder`,
+			`${STORE}:277 globalObject`,
+			`${STORE}:278 rejectName`,
+			// Round 7: `node:assert` and a re-export from a module the rule does not list; an abort's reason that is no
+			// StoreError, and `throwIfAborted`; `Promise.reject` through a const key and a template key; `reject`
+			// destructured through a computed key; keys the rule cannot read; `import()` and `require`.
+			`${STORE}:283 importModule`,
+			`${STORE}:284 importModule`,
+			`${STORE}:290 abortThrow`,
+			`${STORE}:290 throwOperand`,
+			`${STORE}:291 throwOperand`,
+			`${STORE}:292 abortThrow`,
+			`${STORE}:294 throwOperand`,
+			`${STORE}:295 throwOperand`,
+			`${STORE}:296 rejectName`,
+			`${STORE}:298 unresolvedKey`,
+			`${STORE}:299 unresolvedKey`,
+			`${STORE}:300 unresolvedKey`,
+			`${STORE}:301 dynamicImport`,
+			`${STORE}:302 dynamicImport`,
+			// Round 8: names of listed modules the rule does not list for them (pi-utils' `withTimeout` by name, renamed,
+			// as a string; a default import; `export { ... } from` and `export *`), loads by `import ... = require`;
+			// a namespace import read through an unlisted name, a static key, and held whole; `import.meta.require`,
+			// `process.getBuiltinModule` read and destructured, and `require` held.
+			`${STORE}:309 importName`,
+			`${STORE}:310 importName`,
+			`${STORE}:311 importName`,
+			`${STORE}:312 importName`,
+			`${STORE}:315 importName`,
+			`${STORE}:316 importName`,
+			`${STORE}:317 dynamicImport`,
+			`${STORE}:321 importName`,
+			`${STORE}:322 importName`,
+			`${STORE}:323 namespaceRead`,
+			`${STORE}:324 importName`,
+			`${STORE}:325 loader`,
+			`${STORE}:326 loader`,
+			`${STORE}:327 loader`,
+			`${STORE}:328 dynamicImport`,
+			// Round 9: CommonJS `module.require`.
+			`${STORE}:330 loader`,
+			// The prefix spelled in a file that imports the store's StoreError.
+			`${USER}:5 prefix`,
+		]);
+	});
+
+	it("finds a store module whose StoreError writes no prefix and that declares no listed helper", async () => {
+		expect(rows(await lintFixture("sql-store-error", "no-factory"))).toEqual([
+			`${STORE}:2 builder`,
+			`${STORE}:2 helper`,
+			`${STORE}:2 noFactory`,
+			`${STORE}:5 construction`,
+		]);
+	});
+
+	it("passes each listed throw, construction, builder read and import name, and the factory's prefix", async () => {
+		expect(await lintFixture("sql-store-error", "good")).toEqual([]);
+	});
+});

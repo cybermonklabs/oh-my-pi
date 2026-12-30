@@ -3,6 +3,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { modelHeaders } from "../images/shared";
 import { mergeHeaders } from "../providers/anthropic-headers";
 import { requestBaseUrl } from "../utils/request-base-url";
@@ -83,7 +84,8 @@ export async function rerankOpenRouter(
 		...(request.topN !== undefined && { top_n: request.topN }),
 		...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
 	});
-	const fetchImpl = options.fetch ?? fetch;
+	// The send reads the model-call guards in its own step, after the key resolution `withAuth` waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const url = `${requestBaseUrl(model)}/rerank`;
 	const response = await withAuth(
 		options.apiKey,

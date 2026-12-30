@@ -1,4 +1,4 @@
-import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import type { ModelRegistry } from "../../../config/model-registry";
@@ -7,6 +7,7 @@ import { roleCandidatePool } from "../../../config/model-roles";
 import { cfgModelProviderOrder } from "../../../config/model-settings";
 import type { Settings } from "../../../config/settings";
 import type { XAIHttpTransport } from "../../../lib/xai-http";
+import { noConversation, type SendTicket, sendModelRequest } from "../../../session/provider-send";
 import { resolveConfiguredModelTarget } from "../../../session/role-models";
 import { isXHost, xHandle } from "../../x";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
@@ -28,6 +29,8 @@ const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 30;
 /** Messages at least this long are treated as substantive content, not relay narration. */
 const SUBSTANTIVE_MIN_CHARS = 300;
+/** The web search request's ticket: it carries the tool call's query, no conversation text. */
+const TICKET = noConversation("web-search-xai");
 
 interface XAIUrlCitationAnnotation {
 	type?: string;
@@ -266,8 +269,9 @@ async function postXAIResponses(
 	request: XAIRequest,
 	body: Record<string, unknown>,
 	transport: XAIHttpTransport,
+	fetchImpl: FetchImpl,
 ): Promise<Response> {
-	return (request.fetch ?? fetch)(`${transport.baseURL.replace(/\/+$/, "")}/responses`, {
+	return fetchImpl(`${transport.baseURL.replace(/\/+$/, "")}/responses`, {
 		method: "POST",
 		headers: {
 			...transport.headers,
@@ -290,8 +294,9 @@ async function callXAIResponses(
 	request: XAIRequest,
 	body: Record<string, unknown>,
 	transport: XAIHttpTransport,
+	fetchImpl: FetchImpl,
 ): Promise<XAIResponsesResponse> {
-	const response = await postXAIResponses(apiKey, request, body, transport);
+	const response = await postXAIResponses(apiKey, request, body, transport, fetchImpl);
 
 	if (!response.ok) {
 		throwXAIResponsesError(response.status, await response.text());
@@ -528,15 +533,18 @@ function parseResponse(
 /**
  * POST one Responses request with `request.model`'s provider credentials,
  * resolved through the model registry. Shared by xAI search and the X reader
- * (`web/scrapers/twitter.ts`).
+ * (`web/scrapers/twitter.ts`); each caller passes its own `ticket`. The request
+ * passes the model-call checkpoint and goes out through the send point's fetch,
+ * which waits out `/pause` and checks `ticket` in the step that sends.
  *
  * @throws SearchProviderError when the model is not an xAI model, when official
  * xAI OAuth credentials would reach a custom endpoint, on HTTP errors, and on
- * invalid JSON.
+ * invalid JSON; the ticket's refusal when it refuses.
  */
 export async function requestXAIResponses(
 	request: XAIRequest,
 	body: Record<string, unknown>,
+	ticket: SendTicket,
 ): Promise<{ response: XAIResponsesResponse; authMode: "api_key" | "oauth" }> {
 	const { model, modelRegistry } = request;
 	if (model.provider !== "xai" && model.provider !== "xai-oauth") {
@@ -566,7 +574,12 @@ export async function requestXAIResponses(
 					: (resolveXaiBaseUrl(model.provider, model.baseUrl, key) ?? model.baseUrl),
 				headers: await modelRegistry.resolveModelHeaders(model, request.signal),
 			};
-			return callXAIResponses(key, request, body, transport);
+			return sendModelRequest(
+				model,
+				ticket,
+				fetchImpl => callXAIResponses(key, request, body, transport, fetchImpl),
+				request.fetch,
+			);
 		},
 		{
 			signal: request.signal,
@@ -615,10 +628,13 @@ export function xaiModelChain(modelRegistry: ModelRegistry, settings: Settings):
 	return rankXAIProviders(models, model => model, settings);
 }
 
-/** Execute xAI Responses API web and X search. */
-export async function searchXAI(params: SearchParams): Promise<SearchResponse> {
+/**
+ * Execute xAI Responses API web and X search. `ticket` is the one the request goes out with: the search's
+ * no-conversation ticket unless a test passes one.
+ */
+export async function searchXAI(params: SearchParams, ticket: SendTicket = TICKET): Promise<SearchResponse> {
 	const resultCap = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	const { response, authMode } = await requestXAIResponses(params, buildRequestBody(params));
+	const { response, authMode } = await requestXAIResponses(params, buildRequestBody(params), ticket);
 	const parsed = parseResponse(response, resultCap, authMode);
 	if (!parsed.answer && parsed.sources.length === 0) {
 		throw new SearchProviderError("xai", "xAI web_search returned no answer or sources", 502);

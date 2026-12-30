@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { CostGateApi, CostLedger } from "../session/cost-gate";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
@@ -188,21 +189,25 @@ export class SpotlightExperiment implements SpotlightSession {
 
 /**
  * Starts the experiment for a session when `spotlight.experiment.enabled`: journals the `spotlight:session` entry
- * and wakes Spotlight, which ranks both shaping and `find`.
+ * and wakes Spotlight, which ranks both shaping and `find`. `costGate` is the session tree's current gate, read
+ * before each ranking; each ranking's cost is charged to it and written to `sessionManager`'s journal. A caller whose
+ * gate is not built yet passes `warm: false` and wakes the client itself once it is: no ranking leaves before then.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
+	costGate?: () => CostGateApi | undefined,
+	options: { warm?: boolean } = {},
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = spotlightClient(settings);
+	const client = spotlightClient(settings, costGate, sessionManager);
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
 		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
 		tools: cfgSpotlightExperimentTools.get(settings),
 	});
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
-	client.warm();
+	if (options.warm !== false) client.warm();
 	return experiment;
 }
 
@@ -215,11 +220,17 @@ export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSessi
 	return { client: spotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 
-function spotlightClient(settings: Settings): SpotlightClient {
+function spotlightClient(
+	settings: Settings,
+	costGate?: () => CostGateApi | undefined,
+	ledger?: CostLedger,
+): SpotlightClient {
 	return new SpotlightClient({
 		url: cfgSpotlightUrl.get(settings),
 		model: cfgSpotlightModel.get(settings),
 		timeoutMs: cfgSpotlightTimeoutMs.get(settings),
+		costGate,
+		ledger,
 	});
 }
 

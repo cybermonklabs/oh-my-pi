@@ -348,11 +348,104 @@ const DEFAULT_MAX_DELAY_MS = 60_000;
 const DEFAULT_MAX_ATTEMPTS = 5;
 
 /**
+ * Whether `error`, or a cause it wraps, is a request a check before its send held: pi-ai's model-call guards mark
+ * their refusal with the field `heldByModelCallGuard` (`markHeldModelCall`). Nothing went out, and the check that held
+ * it holds a resend too, so the refusal is final and is not retried.
+ */
+function isHeldRequest(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if ("heldByModelCallGuard" in link && link.heldByModelCallGuard === true) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/** The redirects {@link fetchWithRetry} follows itself for a URL read before each request. */
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+/** The hops one attempt follows, as native fetch allows. */
+const MAX_REDIRECTS = 20;
+/** The request headers that describe a body: a redirect that turns the request into a GET drops them. */
+const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-length", "content-type"];
+
+/** Carries what the read of a request's URL threw before a redirect hop: the request ends on it, as on the first. */
+class UrlReadFailure extends Error {
+	constructor(readonly failure: unknown) {
+		super("The read of the request's URL before a redirect hop failed");
+	}
+}
+
+/** Where `response` redirects a request sent to `from`, or `undefined` when it is no redirect. */
+function redirectTarget(response: Response, from: string | URL): URL | undefined {
+	if (!REDIRECT_STATUSES.has(response.status)) return undefined;
+	const location = response.headers.get("location");
+	return location === null ? undefined : new URL(location, from);
+}
+
+/**
+ * The request a redirect with `status` sends from `from` to `to`, as native fetch builds it: a 303, and a 301 or 302
+ * of a POST, become a GET without the body; a hop to another origin drops `Authorization`.
+ */
+function redirectInit(init: RequestInit, status: number, from: string | URL, to: URL): RequestInit {
+	const method = (init.method ?? "GET").toUpperCase();
+	const toGet =
+		(status === 303 && method !== "GET" && method !== "HEAD") ||
+		((status === 301 || status === 302) && method === "POST");
+	const crossOrigin = new URL(from).origin !== to.origin;
+	if (!toGet && !crossOrigin) return init;
+	const headers = new Headers(init.headers);
+	if (toGet) for (const name of BODY_HEADERS) headers.delete(name);
+	if (crossOrigin) headers.delete("authorization");
+	return toGet ? { ...init, headers, method: "GET", body: undefined } : { ...init, headers };
+}
+
+/**
+ * Sends `init` to `requestUrl`. With `readUrl` (the read of a URL read before each request), the request goes out with
+ * `redirect: "manual"` and each redirect is followed here, at most {@link MAX_REDIRECTS} hops: `readUrl` is read before
+ * each hop, and what it throws ends the request ({@link UrlReadFailure}). Without it, native fetch follows redirects.
+ */
+async function sendFollowingRedirects(
+	fetchImpl: NonNullable<FetchWithRetryOptions["fetch"]>,
+	requestUrl: string | URL,
+	init: RequestInit,
+	readUrl: (() => void) | undefined,
+): Promise<Response> {
+	if (!readUrl) return fetchImpl(requestUrl, init);
+	let target = requestUrl;
+	let hopInit: RequestInit = { ...init, redirect: "manual" };
+	for (let hop = 0; ; hop++) {
+		const response = await fetchImpl(target, hopInit);
+		const next = redirectTarget(response, target);
+		if (next === undefined) return response;
+		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
+		if (hop === MAX_REDIRECTS) throw new TypeError(`Redirect count exceeded: more than ${MAX_REDIRECTS} redirects`);
+		try {
+			readUrl();
+		} catch (error) {
+			throw new UrlReadFailure(error);
+		}
+		hopInit = redirectInit(hopInit, response.status, target, next);
+		target = next;
+	}
+}
+
+/**
  * Fetch with bounded retries and sensible defaults. Retries on any
  * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
  * `Retry-After`/quota hints are honoured up to `maxDelayMs`; a hint that exceeds
  * the cap returns the current response so the caller can fail fast. Aborts on
- * `init.signal` propagate as `"Request was aborted"`.
+ * `init.signal` propagate as `"Request was aborted"`. A request a model-call
+ * guard held as it was sent (pi-ai's transport reads the guards in the step that
+ * sends) is thrown at once, unretried: nothing went out, and the hold is final.
+ *
+ * A `url` function is read before each request that goes out: each attempt, and
+ * each hop of a redirect, which this function follows itself (`redirect:
+ * "manual"`, as native fetch would follow it, up to 20 hops) unless the caller
+ * set `redirect`. A guarded URL (pi-ai's `guardedRequestUrl`) thus refuses a
+ * redirected POST that a hold began for while the redirect came back: what its
+ * read throws ends the request, and nothing more goes out.
  *
  * The caller is responsible for inspecting `!response.ok` once the call returns.
  */
@@ -371,6 +464,7 @@ export async function fetchWithRetry(
 		...baseInit
 	} = options;
 	const signal = baseInit.signal as AbortSignal | undefined;
+	const readsUrl = typeof url === "function" && (baseInit.redirect === undefined || baseInit.redirect === "follow");
 
 	for (let attempt = 0; ; attempt++) {
 		if (signal?.aborted) throw new Error("Request was aborted");
@@ -390,11 +484,17 @@ export async function fetchWithRetry(
 
 		let response: Response;
 		try {
-			response = await fetchImpl(requestUrl, init);
+			response = await sendFollowingRedirects(
+				fetchImpl,
+				requestUrl,
+				init,
+				readsUrl ? () => (url as (attempt: number) => string | URL)(attempt) : undefined,
+			);
 		} catch (error) {
+			if (error instanceof UrlReadFailure) throw error.failure;
 			if (signal?.aborted) throw new Error("Request was aborted");
 			const wrapped = wrapNetworkError(error);
-			if (attempt + 1 >= maxAttempts) throw wrapped;
+			if (attempt + 1 >= maxAttempts || isHeldRequest(error)) throw wrapped;
 			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
 			continue;
 		}
