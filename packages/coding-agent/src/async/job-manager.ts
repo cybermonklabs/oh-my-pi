@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, postmortem, truncate } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -80,9 +80,29 @@ const RETAINED_ARTIFACTS_CLEANUP_GRACE_MS = 60_000;
  * the model to still read the advertised `agent://` pointer.
  */
 const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
+/**
+ * How long a cleanup pass (a process exit, a restart's) waits for a retained cleanup that
+ * {@link AsyncJobManager.dispose} left pending, its delivery not yet settled. A delivery that
+ * never settles must not hold the exit for the pass's whole deadline.
+ */
+export const RETAINED_CLEANUP_EXIT_WAIT_MS = 2_000;
 const DEFAULT_MAX_RUNNING_JOBS = 15;
 /** Abort reason used only when the owning session shuts down the entire manager. */
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
+
+/** Keep cleanup passes waiting for `work` until it settles, for {@link RETAINED_CLEANUP_EXIT_WAIT_MS} at most. */
+function holdCleanupPassesFor(work: Promise<void>): void {
+	const stop = postmortem.register("async-job-retained-cleanup", async () => {
+		const elapsed = Promise.withResolvers<void>();
+		const timer = setTimeout(elapsed.resolve, RETAINED_CLEANUP_EXIT_WAIT_MS);
+		try {
+			await Promise.race([work, elapsed.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	});
+	void work.then(stop, stop);
+}
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
 export type AsyncJobType = "bash" | "task" | "eval" | "extension";
@@ -666,6 +686,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retentionMs: number;
 	readonly #retainedArtifactsCleanupGraceMs: number;
 	readonly #retainedArtifactsCleanupMaxWaitMs: number;
+	/** Ends, at once, the grace wait of each retained cleanup still waiting one out (see {@link dispose}). */
+	readonly #retainedCleanupGraces = new Set<() => void>();
+	/**
+	 * Each retained cleanup not yet settled, from its delivery wait to its end, until {@link dispose} holds cleanup
+	 * passes for it: once, so a second dispose does not start its bounded wait again.
+	 */
+	readonly #pendingRetainedCleanups = new Set<Promise<void>>();
 	readonly #consumedResultEvictionMs: number;
 	readonly #waveHoldMs: (runMs: number) => number;
 	/** Release timer of each wave holding pushes, keyed by owner and wave key. */
@@ -1478,12 +1505,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const jobsSettled = await this.#waitForAllUntil(deadline);
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
-		// Bypass the grace-period sleep: dispose has already drained/cancelled
+		// Bypass the grace-period wait: dispose has already drained/cancelled
 		// deliveries above, so there is nothing left for the model to read via
-		// `agent://<id>` — sleeping the retention window here would only leak
+		// `agent://<id>` — waiting out the retention window here would only leak
 		// temp dirs for up to `retainedArtifactsCleanupGraceMs` (or past
-		// process exit, since dispose does not await these cleanups).
+		// process exit, since dispose does not await these cleanups). That holds
+		// too for a job evicted earlier whose cleanup is waiting out its grace.
+		for (const endGrace of this.#retainedCleanupGraces) endGrace();
 		for (const job of this.#jobs.values()) this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
+		// The process often exits as soon as its session is disposed (print mode, a restart), and a cleanup still
+		// waiting for its delivery would start only after that exit's cleanup pass.
+		for (const pending of this.#pendingRetainedCleanups) holdCleanupPassesFor(pending);
+		this.#pendingRetainedCleanups.clear();
 		for (const id of this.#jobs.keys()) this.#evictJob(id);
 		this.#deliveries.length = 0;
 		this.#notifyDeliveryQueueChanged();
@@ -1616,7 +1649,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * the commit hook, then starts the call). Running cleanup immediately
 	 * on settlement would delete the artifacts before the model's very next
 	 * turn has any chance to read the pointer via a tool call, so a grace
-	 * period covers that round trip.
+	 * period covers that round trip. {@link dispose} ends that period: after
+	 * it, nobody is left to read the pointer.
 	 * Errors are logged, not thrown — a failed disposal must not block job
 	 * eviction or manager teardown.
 	 */
@@ -1627,10 +1661,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const jobId = job.id;
 		this.#artifactCleanups.add(job);
 		const bypassGrace = options?.bypassGrace === true;
-		void this.#waitForJobDeliverySettledBounded(jobId)
+		const done = this.#waitForJobDeliverySettledBounded(jobId)
 			.then(() =>
-				!bypassGrace && this.#retainedArtifactsCleanupGraceMs > 0
-					? Bun.sleep(this.#retainedArtifactsCleanupGraceMs)
+				// A cleanup whose delivery settled after dispose has nothing left to wait for.
+				!bypassGrace && !this.#disposed && this.#retainedArtifactsCleanupGraceMs > 0
+					? this.#retainedCleanupGrace(this.#retainedArtifactsCleanupGraceMs)
 					: undefined,
 			)
 			.then(cleanup)
@@ -1641,6 +1676,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				});
 			})
 			.finally(() => this.#artifactCleanups.delete(job));
+		this.#pendingRetainedCleanups.add(done);
+		void done.finally(() => this.#pendingRetainedCleanups.delete(done));
+	}
+
+	/** Wait `ms`, or less once {@link dispose} ends the wait and clears its timer, which then keeps no process alive. */
+	#retainedCleanupGrace(ms: number): Promise<void> {
+		const ended = Promise.withResolvers<void>();
+		const end = (): void => {
+			clearTimeout(timer);
+			this.#retainedCleanupGraces.delete(end);
+			ended.resolve();
+		};
+		const timer = setTimeout(end, ms);
+		this.#retainedCleanupGraces.add(end);
+		return ended.promise;
 	}
 
 	/**

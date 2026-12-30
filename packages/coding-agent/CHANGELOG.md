@@ -8,6 +8,7 @@
 - With `--no-session` or an SDK session on `SessionManager.inMemory()`, a vibe worker's temporary directory leaves the `agent://` and `history://` search list when its parent session ends.
 - An SDK session whose disposal is refused because a project move is under way stays fully in use: it keeps its agent, listeners and tool cleanup until the disposal that ends it.
 - A cleanup that a tool registers with `ToolSession.registerDisposeCallback` after its session or advisor slate has ended now runs at once, and one cleanup that throws no longer stops the others.
+- A finished background task's retained temporary directory is removed when its session ends, also when its job row was evicted earlier, instead of after a 60 s grace period that a process exiting at once never reaches; the exit's cleanup waits up to 2 s for one still waiting on its delivery.
 
 ## [19.9.0] - 2026-12-29
 
