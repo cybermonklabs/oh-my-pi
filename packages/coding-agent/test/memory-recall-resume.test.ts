@@ -997,4 +997,61 @@ describe("Hindsight recall across a resume", () => {
 		});
 		expect(await hindsightFirstTurn(resumed)).toBe(sent);
 	});
+
+	// Earlier releases recorded the recall under a scope that named `hindsight.apiUrl` as configured
+	// and a hash of the API token. A transcript they wrote must resume with the recall its first
+	// prompt sent, and only for the server, token, bank and tag filter that recorded it.
+	describe("a transcript an earlier release wrote", () => {
+		const hindsightApiUrl = "http://u:p@localhost:8888/v1?key=one";
+		const hindsightApiToken = "hsk-earlier-release-token";
+		const recorded = "The deploy host is alpha-7.";
+
+		/** The scope an earlier release recorded for a recall from bank `project` with no tag filter. */
+		function earlierScope(url: string, token: string): string {
+			return JSON.stringify(["hindsight", url, Bun.hash(token).toString(16), "project", [], null]);
+		}
+
+		async function earlierTranscript(dir: TempDir): Promise<string> {
+			const sessionManager = newSession(dir);
+			persistRecall(sessionManager, earlierScope(hindsightApiUrl, hindsightApiToken), {
+				text: recorded,
+				memories: [],
+			});
+			return writeTranscript(sessionManager);
+		}
+
+		it("reuses its recall for the server and token that recorded it", async () => {
+			const dir = tempDir();
+			const sessionFile = await earlierTranscript(dir);
+			const resumed = startHindsight(
+				await SessionManager.open(sessionFile, dir.join("sessions")),
+				"project",
+				"beta-9",
+				{
+					hindsightApiUrl,
+					hindsightApiToken,
+				},
+			);
+			expect(await hindsightFirstTurn(resumed)).toBe(recorded);
+		});
+
+		it.each([
+			["another token", { hindsightApiUrl, hindsightApiToken: "hsk-other-token" }],
+			["another server", { hindsightApiUrl: "http://u:p@localhost:9999/v1?key=one", hindsightApiToken }],
+			["another tag filter", { hindsightApiUrl, hindsightApiToken, recallTags: ["project:other"] }],
+		] as const)("recalls again for %s", async (_label, scope) => {
+			const dir = tempDir();
+			const sessionFile = await earlierTranscript(dir);
+			const resumed = startHindsight(
+				await SessionManager.open(sessionFile, dir.join("sessions")),
+				"project",
+				"beta-9",
+				{
+					...scope,
+					recallTags: "recallTags" in scope ? [...scope.recallTags] : undefined,
+				},
+			);
+			expect(await hindsightFirstTurn(resumed)).toContain("beta-9");
+		});
+	});
 });

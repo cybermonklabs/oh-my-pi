@@ -877,7 +877,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const generation = ++this.#recallGeneration;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported.
-		const persisted = findPersistedRecall(this.session.sessionManager, this.#recallScope());
+		const persisted = findPersistedRecall(this.session.sessionManager, [
+			this.#recallScope(),
+			this.#earlierRecallScope(),
+		]);
 		if (persisted !== undefined) {
 			return {
 				context: persisted.text || undefined,
@@ -951,6 +954,22 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		return JSON.stringify([
 			"hindsight",
 			this.config.hindsightApiUrl === null ? null : endpointUrlWithoutCredentials(this.config.hindsightApiUrl),
+			this.bankId,
+			this.recallTags ?? [],
+			this.recallTagsMatch ?? null,
+		]);
+	}
+
+	/**
+	 * The scope earlier releases recorded for the same recall: `hindsight.apiUrl` as configured and a hash of the
+	 * API token, then the bank and tag filter. Matched so that a transcript they wrote resumes with the recall its
+	 * first prompt sent; never written ({@link #recallScope} is).
+	 */
+	#earlierRecallScope(): string {
+		return JSON.stringify([
+			"hindsight",
+			this.config.hindsightApiUrl,
+			Bun.hash(this.config.hindsightApiToken ?? "").toString(16),
 			this.bankId,
 			this.recallTags ?? [],
 			this.recallTagsMatch ?? null,
