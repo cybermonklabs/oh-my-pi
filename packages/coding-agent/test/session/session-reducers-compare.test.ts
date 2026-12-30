@@ -15,11 +15,14 @@
  * `OMP_TEST_REDUCER_COMPARE_CHILD=1`. Each row here reads its own row of that process's JUnit report. Two bounds hold
  * in that process, so that what its imports and setup keep counts, and no file that ran before this one in the same
  * `bun test` (sami-checks runs a whole ts-ca shard in one) can spend them:
- * - its RSS high-water mark (`maxRss`, read after every compaction and checked against its own `VmHWM`) stays within
- *   `RSS_BUDGET`, so memory a compaction takes and gives back between two reads counts as well;
+ * - its RSS high-water mark (`maxRss`, read after every compaction, at each case's end and at the end of the process's
+ *   `afterAll`, and checked against its own `VmHWM`) stays within `RSS_BUDGET`, so memory taken and given back
+ *   between two reads counts as well;
  * - after a full collection at every 25th seed and after the last, the resume records still reachable
- *   (`reachableRecords`) stay within `RETAINED_RECORD_LIMIT`: a session's records die with it, so a store that keeps
- *   them fails however little memory they take.
+ *   (`reachableRecords`) stay within `RETAINED_RECORD_LIMIT`. The count follows each record's reducer states
+ *   (`resume.reducers`), not what they hold: a store that keeps copies of records is bounded by `RSS_BUDGET` alone,
+ *   and one that keeps the records themselves passes while it keeps 40 or fewer (the limit, less the 24 that a clean
+ *   run leaves reachable).
  */
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -147,13 +150,15 @@ const retention = { max: 0, last: 0 };
 /**
  * The most resume records that may stay reachable after a full collection. In the same 12 runs at most 24 stayed
  * reachable (13 in the r3 case, 8 to 10 after the last collection), of 35,172 written. A session manager that keeps
- * every 32nd record fails at r3 seed 125, with 69 reachable.
+ * every 32nd record fails at r3 seed 125, with 69 reachable; over the 1,000 seeds, one that keeps every 512th fails at
+ * fable seed 650, with 66, and one that keeps every 1,024th (34 records) passes, with at most 48.
  */
 const RETAINED_RECORD_LIMIT = 64;
 /**
  * How long the comparison process's `afterAll` waits at its end. bun test exits once its hooks end, so a timer the
  * cases or the hook left behind would never run, and one that throws would fail nothing. A timer due within this
- * window runs, and a throw from it fails the process, which fails both rows; one due later is not seen.
+ * window runs, and a throw from it fails the process, which fails both rows and names the error; one due later is not
+ * seen.
  */
 const TIMER_DRAIN_MS = 1_000;
 
@@ -190,6 +195,16 @@ if (inComparisonProcess) {
 			await Bun.write(process.env.REDUCER_REPORT, `${JSON.stringify(summary, null, 2)}\n`);
 		// The timers the comparison left behind run here (`TIMER_DRAIN_MS`); no condition to await can say when.
 		await Bun.sleep(TIMER_DRAIN_MS);
+		// The process's high-water mark over its whole life: what the hook and those timers took counts too. A mark no
+		// higher than the cases' highest reading (`peakRss`) is one that a case has already checked and named.
+		const lifeMaxRss = maxRss();
+		const lifeVmHwm = vmHwm();
+		const lifePeak = Math.max(lifeMaxRss, lifeVmHwm ?? 0);
+		if (lifePeak > RSS_BUDGET && lifePeak > peakRss) {
+			throw new Error(
+				`Reducer comparison process's RSS high-water mark was ${lifePeak} B (maxRSS ${lifeMaxRss} B; VmHWM ${lifeVmHwm ?? "unread"} B) at the end of its afterAll, over its budget of ${RSS_BUDGET} B`,
+			);
+		}
 	});
 }
 
@@ -339,6 +354,14 @@ async function compareSeeds(generator: Generator, name: string): Promise<void> {
 			`UNKNOWN: this process's maxRSS (${own.maxRssAtEnd} B) and VmHWM (${own.vmHwmAtEnd} B) differ by more than ${OWN_PEAK_SLACK} B`,
 		);
 	}
+	// What the case took after its last compaction (its last collection, the registration loop) counts too.
+	const endPeak = Math.max(own.maxRssAtEnd, own.vmHwmAtEnd ?? 0);
+	peakRss = Math.max(peakRss, endPeak);
+	if (endPeak > RSS_BUDGET) {
+		throw new Error(
+			`Reducer comparison process's RSS high-water mark was ${endPeak} B (maxRSS ${own.maxRssAtEnd} B; VmHWM ${own.vmHwmAtEnd ?? "unread"} B) at the end of the ${name} case, over its budget of ${RSS_BUDGET} B (${rssAtLoad} B at load, ${process.memoryUsage.rss()} B now)`,
+		);
+	}
 	console.log(JSON.stringify({ generator: name, first, last, ...comparisons, peakRss, records, retention, own }));
 }
 
@@ -441,10 +464,34 @@ function junitFailure(body: string): string | undefined {
 }
 
 /**
- * Passes when the comparison process's row `row` passed, and its case read the process's high-water mark and counted
- * its sessions' resume records after a full collection. A row the report lacks, or a case that read either none, is
- * UNKNOWN and fails. A process that exits non-zero with neither named row failed fails both rows: bun writes a hook
- * that throws, or an error outside any case, as a failed testcase of another name (`(unnamed)`).
+ * The comparison process's failures outside its named rows: its failed JUnit rows of other names (bun writes a hook
+ * that throws as `(unnamed)`), and the errors thrown while no test ran (a timer the cases left behind), which bun
+ * writes as no testcase, only in its output under "# Unhandled error between tests" and in its count of errors.
+ */
+function failuresOutsideRows(run: ComparisonRun): string[] {
+	const rows = [...run.rows]
+		.filter(([name, text]) => text !== undefined && !CASES.some(named => named.row === name))
+		.map(([name, text]) => `"${name}": ${text?.slice(0, 2000)}`);
+	const unhandled = run.output
+		.split(/^# Unhandled error between tests$/m)
+		.slice(1)
+		.map(block => {
+			const body = block.split(/^-+$/m)[1] ?? block;
+			return `an error outside any test: ${(/^error: (.*)$/m.exec(body)?.[1] ?? body.trim()).slice(0, 2000)}`;
+		});
+	const counted = Number(/^ (\d+) errors?$/m.exec(run.output)?.[1] ?? 0);
+	for (let n = unhandled.length; n < counted; n++) {
+		unhandled.push("UNKNOWN: an error outside any test that bun counted and whose output this could not find");
+	}
+	return [...rows, ...unhandled];
+}
+
+/**
+ * Passes when the comparison process's row `row` passed, nothing in that process failed outside its named rows, and
+ * its case read the process's high-water mark and counted its sessions' resume records after a full collection. A row
+ * the report lacks, or a case that read either none, is UNKNOWN and fails. A failure outside the named rows
+ * (`failuresOutsideRows`) fails both rows and each names it, whatever else failed; a named row's own failure fails that
+ * row alone. A process that exits non-zero with no failure found fails both rows too.
  */
 async function expectComparisonRow(row: string, generator: string): Promise<void> {
 	comparisonRun ??= runComparison();
@@ -458,13 +505,17 @@ async function expectComparisonRow(row: string, generator: string): Promise<void
 		throw new Error(`UNKNOWN: the comparison process's report holds no row "${row}" (exit ${run.exitCode}): ${tail}`);
 	}
 	const failure = run.rows.get(row);
-	if (failure !== undefined) throw new Error(`"${row}" failed in the comparison process: ${failure.slice(0, 4000)}`);
+	const outside = failuresOutsideRows(run);
+	const alsoOutside = outside.length > 0 ? `; it also failed outside the named rows: ${outside.join("; ")}` : "";
+	if (failure !== undefined) {
+		throw new Error(`"${row}" failed in the comparison process: ${failure.slice(0, 4000)}${alsoOutside}`);
+	}
+	if (outside.length > 0) {
+		throw new Error(`The comparison process failed outside the named rows: ${outside.join("; ")}: ${tail}`);
+	}
 	if (run.exitCode !== 0 && CASES.every(named => run.rows.get(named.row) === undefined)) {
-		const others = [...run.rows]
-			.filter(([name, text]) => text !== undefined && !CASES.some(named => named.row === name))
-			.map(([name, text]) => `"${name}": ${text?.slice(0, 2000)}`);
 		throw new Error(
-			`The comparison process exited ${run.exitCode} with neither named row failed (other failed rows: ${others.join("; ") || "none"}): ${tail}`,
+			`The comparison process exited ${run.exitCode} with neither named row failed and no other failure found: ${tail}`,
 		);
 	}
 	const own = run.summary?.cases?.[generator];
