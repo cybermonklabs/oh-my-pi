@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A thinking block that joins healed markup and native reasoning keeps the time measured for the whole block, not the native part's
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
