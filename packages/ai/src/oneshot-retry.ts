@@ -123,6 +123,20 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 	return Math.round(growth * (0.75 + Math.random() * 0.25));
 }
 
+/**
+ * The wait {@link retryTransientCompletion} makes after failed attempt `attempt` when the provider names none, for a
+ * caller that runs its own loop under the same policy.
+ */
+export function oneshotRetryDelayMs(
+	attempt: number,
+	options?: Pick<OneshotRetryOptions, "baseDelayMs" | "maxDelayMs">,
+): number {
+	return Math.min(
+		backoffDelayMs(attempt, options?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS),
+		options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+	);
+}
+
 /** Retryable when the provider says transient, or when it says "wait, then retry". */
 function isRetryableOneshotFailure(errorId: number, errorStatus: number | undefined, errorMessage: string): boolean {
 	// llama.cpp reports deterministic tool-call JSON parse failures as HTTP 500.

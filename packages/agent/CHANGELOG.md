@@ -34,6 +34,7 @@
 - `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.
 - A tool with `lenientArgValidation` receives the unknown fields of its arguments at every depth. Before, only those of the arguments object itself reached it.
 - OpenAI V1 remote compaction removes excess JSON whitespace from oversized stored tool call arguments before it checks whether the request fits.
+- A model that answers a summary request without text no longer empties the conversation: `compact()`, `generateSummary()` and `generateBranchSummary()` take such an answer for a transient failure, from a local model and from a configured `remoteEndpoint`, instead of returning an empty summary. The `remoteEndpoint` request is sent again within the summary's retry budget and after its backoff, a `/chat/completions` reply whose message has no content counts as such an answer, one that a content filter stopped fails as blocked without a new try, and `generateBranchSummary()` returns the failed answer's `errorId`. An Anthropic compaction block with only spaces is a failed native compaction.
 
 ## [19.8.16] - 2026-12-29
 

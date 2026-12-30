@@ -91,7 +91,7 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { formatNumber, isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { formatNumber, isRecord, logger, prompt, toError, untilAborted, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { createSpotlightClient, forgetSpotlightDenial } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
@@ -5694,10 +5694,13 @@ export class SessionMaintenance {
 
 		const walk = new RefusalWalk();
 		let refusal: unknown;
+		/** The last answer without text: each one sends the summary on to the next model, as an automatic pass does. */
+		let emptyAnswer: unknown;
 		for (const candidate of candidates) {
 			if (walk.skips(candidate)) continue;
-			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-			if (!apiKey) continue;
+			// A candidate the session's accounts cannot serve is passed over, so an earlier empty answer is what fails.
+			// A cancel ends the wait for the key: a key command does not stop for it.
+			if (!(await untilAborted(signal, () => this.#withKey(candidate)))) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 			const summarize = async (signal: AbortSignal, remote?: RemoteRequest): Promise<CompactionResult> => {
@@ -5747,12 +5750,17 @@ export class SessionMaintenance {
 					refusal ??= error;
 					continue;
 				}
+				if (AIError.is(id, AIError.Flag.EmptyResponse) && !signal.aborted) {
+					emptyAnswer = error;
+					continue;
+				}
 				throw error;
 			}
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
 		if (refusal) throw refusal;
+		if (emptyAnswer !== undefined) throw emptyAnswer;
 		throw this.#buildCompactionAuthError();
 	}
 
@@ -8552,11 +8560,17 @@ export class SessionMaintenance {
 				const summarized = preparation;
 				const walk = new RefusalWalk();
 				// Whether a candidate after `from` resolves a key now: a later candidate
-				// that can serve makes a provider resend of a rate limit pure latency.
+				// that can serve makes a provider resend of a rate limit pure latency. A
+				// cancel ends the wait for a key: a key command does not stop for it.
 				const laterCandidateUsable = async (from: number): Promise<boolean> => {
 					for (let index = from; index < candidates.length; index++) {
+						const later = candidates[index];
 						try {
-							if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId()))
+							if (
+								await untilAborted(autoCompactionSignal, () =>
+									this.#host.modelRegistry.getApiKey(later, this.#host.sessionId()),
+								)
+							)
 								return true;
 						} catch {
 							autoCompactionSignal.throwIfAborted();
@@ -8570,8 +8584,8 @@ export class SessionMaintenance {
 					if (walk.skips(candidate)) continue;
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-					if (!apiKey) continue;
+					// A cancel ends the wait for the key: a key command does not stop for it.
+					if (!(await untilAborted(autoCompactionSignal, () => this.#withKey(candidate)))) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 					// A later candidate that can serve makes a provider resend of a rate
 					// limit on a plain summarization request pure latency: fast-fail and
