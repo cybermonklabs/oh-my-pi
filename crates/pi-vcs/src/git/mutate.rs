@@ -2977,7 +2977,10 @@ fn staging_process(name: &str) -> Option<u32> {
 /// instead ([`make_registration_in_place`]), and there the prune window is
 /// only as small as git's own.
 fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result<()> {
-	let staged = common.join(staged_registration_name());
+	let name = admin
+		.file_name()
+		.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+	let staged = common.join(format!("{}-{name}", staged_registration_name()));
 	fs::create_dir(&staged)?;
 	let mut published =
 		fs::write(staged.join("locked"), locked).and_then(|()| rename_no_replace(&staged, admin));
