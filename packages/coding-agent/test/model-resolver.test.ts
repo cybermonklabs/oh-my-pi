@@ -953,6 +953,36 @@ describe("resolveCliModel", () => {
 		expect(result).toMatchObject({ model: authenticated, error: undefined });
 	});
 
+	describe("a role's id that the named provider lacks and another provider lists as its own", () => {
+		const SELECTOR = "openai/gpt-unbundled-9";
+		/** Resolves the role where `owner` lists SELECTOR as a flat id and only `keyed` providers have credentials. */
+		function resolve(owner: string, keyed: readonly string[]) {
+			const named = mk("openai", "gpt-listed");
+			const modelRegistry = {
+				...registryOf([named, mk(owner, SELECTOR)], [named]),
+				hasConfiguredAuth: ({ provider }: { provider: string }) => keyed.includes(provider),
+			};
+			return cli("@review", { modelRegistry, settings: roles({ review: SELECTOR }) });
+		}
+
+		test("is not found when only the named provider has credentials", () => {
+			const result = resolve("openrouter", ["openai"]);
+			expect(result.model).toBeUndefined();
+			expect(result.configuredPatterns).toEqual([SELECTOR]);
+			expect(result.error).toContain(
+				`Model "@review" not found: openai does not list "${SELECTOR}", and openrouter's copy has no credentials.`,
+			);
+		});
+
+		test.each([
+			{ when: "that provider has credentials", owner: "openrouter", keyed: ["openai", "openrouter"] },
+			{ when: "neither provider has credentials", owner: "openrouter", keyed: [] },
+			{ when: "models.yml declares that provider", owner: "my-proxy", keyed: ["openai"] },
+		])("is found when $when", ({ owner, keyed }) => {
+			expect(resolve(owner, keyed).model?.provider).toBe(owner);
+		});
+	});
+
 	test("prefers decomposed provider+id over a flat id match when ambiguous", () => {
 		// vercel-ai-gateway carries id "zai/glm-5"; zai carries "glm-5".
 		const zai = mk("zai", "glm-5");

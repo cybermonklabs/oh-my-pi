@@ -89,6 +89,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
 import {
+	describeUnusableForeignCopy,
 	disabledProviderIds,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -4063,9 +4064,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					health,
 				});
 			};
+			let refusedCopy: { pattern: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
+				if (!retryFallback) {
+					const listed = primary.model ?? parseModelPattern(pattern, allEnabledModels, matchPreferences).model;
+					const reason = listed && describeUnusableForeignCopy(pattern, listed, modelRegistry);
+					if (reason) {
+						refusedCopy ??= { pattern, reason };
+						continue;
+					}
+				}
 				// A host that resolves credentials itself is the only judge of them.
 				const heldToList = options.exclusiveRetryFallbackRole !== undefined && !options.getApiKey;
 				const needsAuth = retryFallback !== undefined || heldToList;
@@ -4215,17 +4225,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
 				adoptThinkingForModel(selectedModel);
+				const target = formatModelSelectorValue(
+					formatModelStringWithRouting(selectedModel),
+					effectiveThinkingLevel,
+				);
 				if (usageFallbackReason) {
-					const target = formatModelSelectorValue(
-						formatModelStringWithRouting(selectedModel),
-						effectiveThinkingLevel,
-					);
 					const reason = describeUsageFallback(
 						usageFallbackReason.health,
 						cfgRetryUsageReservePct.get(settings),
 						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
+				} else if (refusedCopy) {
+					modelFallbackMessage = `Fallback: ${refusedCopy.pattern} -> ${target}\n${refusedCopy.reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -4241,7 +4253,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				const unusable =
 					options.exclusiveRetryFallbackRole === undefined ? "not found" : "not found or without credentials";
-				modelFallbackMessage = `Model ${requested} ${unusable}${hint ? `.${hint}` : ""}`;
+				const reason = refusedCopy ? `: ${refusedCopy.reason}` : "";
+				modelFallbackMessage = `Model ${requested} ${unusable}${reason}${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
