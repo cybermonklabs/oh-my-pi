@@ -25066,4 +25066,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	omitsDemotedReasoning(model: Model): boolean {
 		return this.#recovery.omitsDemotedReasoning(model);
 	}
+
+	/** Whether a rate limit on `model` would give the turn to another route now ({@link TurnRecovery.hasRateLimitFallback}). */
+	hasRateLimitFallback(model: Model): boolean {
+		return this.#recovery.hasRateLimitFallback(model);
+	}
 }

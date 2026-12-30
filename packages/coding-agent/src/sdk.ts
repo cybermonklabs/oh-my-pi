@@ -6041,6 +6041,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const send = () =>
 					conversationStreamFn(streamModel, requestContext, {
 						...merged,
+						...(session.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 						onPayload: async (payload, payloadModel, signal) => {

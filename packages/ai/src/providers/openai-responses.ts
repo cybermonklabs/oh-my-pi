@@ -1084,6 +1084,7 @@ const streamOpenAIResponsesOnce = (
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
+						retryRateLimits: options?.retryRateLimits,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							// Each attempt reports its send as it goes out, after the compression that it can wait on.
@@ -1581,6 +1582,7 @@ const streamOpenAIResponsesOnce = (
 						(replaySafe &&
 							options?.maxHttpAttempts === undefined &&
 							transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+							!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
 							isRetryableOpenAIResponsesStreamFailure(streamFailure));
 					if (!canRetry) {
 						forwardAttemptEvents();

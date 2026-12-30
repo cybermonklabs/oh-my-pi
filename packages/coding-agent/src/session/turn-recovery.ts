@@ -291,6 +291,21 @@ function isCutOffAssistant(message: AgentMessage): boolean {
 	return message.role === "assistant" && shouldDropTruncatedThinkingOnlyAssistant(message);
 }
 
+/** Whether `model` is another Claude model of the provider that signed thinking in `reply`: it cannot read that thinking. */
+function losesSignedThinking(reply: AssistantMessage, model: Model): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		reply.api === "anthropic-messages" &&
+		reply.provider === model.provider &&
+		reply.model !== model.id &&
+		reply.content.some(
+			block =>
+				(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+				block.type === "redactedThinking",
+		)
+	);
+}
+
 /**
  * The last prompt in `messages[0, end)` that no replayed assistant turn has
  * answered yet: a user prompt, or the operator's `.`/`c` continue directive.
@@ -722,6 +737,11 @@ export class TurnRecovery {
 	 * Cleared in `resolveRetry()`, and by a long usage limit ({@link #walkStartedOver}).
 	 */
 	readonly #heldRoutes = new Set<string>();
+	/**
+	 * Routes the saga's last choice found without a key, so a rate limit has no way to them ({@link hasRateLimitFallback}).
+	 * Cleared in `resolveRetry()`.
+	 */
+	readonly #keylessRoutes = new Set<string>();
 	/**
 	 * Whether a long usage limit started the saga's walk over: as the last resort, it may then go back to the models
 	 * the saga left and to the requested model. Their cooldowns keep that walk finite. Cleared in `resolveRetry()`.
@@ -1563,6 +1583,7 @@ export class TurnRecovery {
 		this.#refusedIdentities.clear();
 		this.#cyberPolicyWalk = new RefusalWalk();
 		this.#heldRoutes.clear();
+		this.#keylessRoutes.clear();
 		this.#walkStartedOver = false;
 		this.#accountPolicyRotationsRemaining.clear();
 		this.#usageLimitFailedCredentialIds.clear();
@@ -3282,6 +3303,40 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether a rate limit on `model` would give the turn to another route now. The provider is then asked to hand a
+	 * 429 back after one request (`StreamOptions.retryRateLimits`) instead of repeating it. It asks the router what the
+	 * failed turn would ask ({@link #routeAfterFailure}), but reads no key, so a chain without one is found out by the
+	 * first failure of a saga.
+	 */
+	hasRateLimitFallback(model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false) || this.#staysOnRateLimit()) return false;
+		const route = formatModelStringWithRouting(model);
+		const latest = this.#host.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const signer =
+			!retrySettings.rateLimitWalksChain && latest?.provider === model.provider && latest.model === model.id
+				? latest
+				: undefined;
+		const request = this.routeRequest(this.#host.requestedModel() ?? model);
+		const answer = this.#host.modelRouter().chooseNow({
+			...request,
+			excludes: candidate => {
+				const candidateRoute = formatModelStringWithRouting(candidate.model);
+				return (
+					candidateRoute === route ||
+					this.#keylessRoutes.has(candidateRoute) ||
+					(signer !== undefined && losesSignedThinking(signer, candidate.model)) ||
+					request.excludes?.(candidate) === true
+				);
+			},
+		});
+		return answer.kind === "model";
+	}
+
+	/**
 	 * The usage test of a route choice. The check before a model call judges the requested model
 	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here as well, and after a move for
 	 * its usage it is back as before only on a healthy reading. A model whose accounts have all spent their usage gets
@@ -3871,15 +3926,8 @@ export class TurnRecovery {
 		const held = (model: Model): boolean =>
 			(signerRetryRemains || refusalKeepsCredit()) &&
 			!canRedeem(model) &&
-			model.api === "anthropic-messages" &&
-			latestAssistant?.api === "anthropic-messages" &&
-			latestAssistant.provider === model.provider &&
-			latestAssistant.model !== model.id &&
-			latestAssistant.content.some(
-				block =>
-					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-					block.type === "redactedThinking",
-			);
+			!!latestAssistant &&
+			losesSignedThinking(latestAssistant, model);
 		const controller = this.#armRetryWait();
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
@@ -3903,6 +3951,9 @@ export class TurnRecovery {
 			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
 		}
 		if (answer.kind === "aborted" || controller.signal.aborted) return "cancelled";
+		if (answer.kind === "none") {
+			for (const { model } of answer.keyless ?? []) this.#keylessRoutes.add(formatModelStringWithRouting(model));
+		}
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"

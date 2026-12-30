@@ -52,6 +52,9 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+/** What {@link AdvisorRuntimeHost.onTurnError} answers for a failed batch; see there. */
+export type AdvisorTurnRecovery = boolean | "replay";
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -89,15 +92,17 @@ export interface AdvisorRuntimeHost {
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
 	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * immediately with a fresh failure budget, or `"replay"` to resend the batch
+	 * on the same route with the provider's own retries it skipped: the failure
+	 * count stays as it was, so the resend's own outcome is the one that counts.
+	 * `failedMessages` contains the failed prompt's appended turns before
+	 * rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<AdvisorTurnRecovery | undefined> | AdvisorTurnRecovery | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -1702,12 +1707,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let replay = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						replay = answer === "replay";
+						recovered = answer === true || replay;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1740,8 +1747,11 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
-						this.#failureNotified = false;
+						// A same-route replay with the provider's own retries leaves the count as it was.
+						if (!replay) {
+							this.#consecutiveFailures = 0;
+							this.#failureNotified = false;
+						}
 						this.#pending.unshift({
 							text: batch(),
 							rawMessages,

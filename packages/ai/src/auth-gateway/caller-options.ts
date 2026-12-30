@@ -52,6 +52,9 @@ const OPTION_TIERS = {
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
 	textVerbosity: "client",
+	// Changes only the caller's own request: a client behind the gateway needs a 429
+	// to reach its fallback chain after one request, not after the gateway's retries.
+	retryRateLimits: "client",
 
 	// Attribution.
 	headers: "gateway",
