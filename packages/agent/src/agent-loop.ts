@@ -1321,7 +1321,7 @@ async function runLoop(
 	const telemetry = resolveTelemetry(config.telemetry, config.sessionId);
 	const invokeAgentSpan = startInvokeAgentSpan(telemetry, config.model);
 	const stepCounter = { count: 0 };
-	let caughtError: unknown;
+	let caughtError: Error | undefined;
 	try {
 		await runInActiveSpan(invokeAgentSpan, () =>
 			runLoopBody(
@@ -1338,7 +1338,7 @@ async function runLoop(
 			),
 		);
 	} catch (err) {
-		caughtError = err;
+		caughtError = invokeAgentSpan ? toError(err) : undefined;
 		throw err;
 	} finally {
 		finishInvokeAgentSpan(telemetry, invokeAgentSpan, {
@@ -1405,14 +1405,35 @@ function injectExecutionAdditionalContext(
 function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 	if (!entries || entries.length === 0) return [];
 	const out: AgentMessage[] = [];
-	try {
-		for (const entry of entries) {
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		let message: AgentMessage | null;
+		try {
+			message = typeof entry === "function" ? entry() : entry;
+		} catch (error) {
+			// The producer handed over the whole batch. Resolve the remaining
+			// entries so their receipts can also be discarded with this error.
+			const failure = toError(error);
+			discardAsides(out, failure);
+			discardAsides(resolveAsidesForDiscard(entries, index + 1), failure);
+			throw error;
+		}
+		if (message) out.push(message);
+	}
+	return out;
+}
+
+/** Resolves the rest of a failed batch for discard even if another thunk throws. */
+function resolveAsidesForDiscard(entries: readonly AsideMessage[], start: number): AgentMessage[] {
+	const out: AgentMessage[] = [];
+	for (let index = start; index < entries.length; index++) {
+		const entry = entries[index]!;
+		try {
 			const message = typeof entry === "function" ? entry() : entry;
 			if (message) out.push(message);
+		} catch (error) {
+			logger.error("Aside thunk threw while its failed batch was discarded", { error });
 		}
-	} catch (error) {
-		discardAsides(out, toError(error));
-		throw error;
 	}
 	return out;
 }
@@ -1601,11 +1622,21 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					for (const message of pendingMessages) {
-						currentContext.messages.push(message);
-						newMessages.push(message);
-						turnMessages.push(message);
-						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+					const adopted = pendingMessages;
+					let committed = 0;
+					try {
+						for (const message of adopted) {
+							currentContext.messages.push(message);
+							newMessages.push(message);
+							turnMessages.push(message);
+							(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+							committed++;
+						}
+					} catch (error) {
+						// The finally discards the aside whose commit threw and the remaining
+						// asides. The successful prefix has already settled.
+						pendingMessages = adopted.slice(committed);
+						throw error;
 					}
 					pendingMessages = [];
 					// New input is progress.
