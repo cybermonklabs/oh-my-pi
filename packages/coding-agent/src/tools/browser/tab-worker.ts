@@ -972,6 +972,14 @@ class NavigationTimeoutError extends ToolError {}
 /** The page's renderer crashed; every later call on the page stalls until its timeout. */
 class RendererCrashedError extends ToolError {}
 
+/** The page's target went away: Chrome destroyed it, or ended this worker's session on it. Nothing can drive it again. */
+class PageClosedError extends ToolError {}
+
+/** Where a run was when its page failed under it: input its code sent may have landed only `during` it. */
+function runStage(run: { codeStarted: boolean }): string {
+	return run.codeStarted ? "during this run" : "before this run's code started, so its code did not run";
+}
+
 /** Chrome ended the debugger attachment the page is driven through (omp browser relay); the page itself lives on. */
 class DebuggerDetachedError extends ToolError {
 	constructor(
@@ -1192,6 +1200,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 	const recoverTab = error instanceof RequestInterceptionCleanupError || undefined;
 	const navigationTimeout = error instanceof NavigationTimeoutError || undefined;
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
+	const pageClosed = error instanceof PageClosedError || undefined;
 	const debuggerDetached =
 		error instanceof DebuggerDetachedError ? { when: error.when, reason: error.reason } : undefined;
 	if (error instanceof ToolAbortError) {
@@ -1207,6 +1216,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 			recoverTab,
 			navigationTimeout,
 			rendererCrashed,
+			pageClosed,
 			debuggerDetached,
 		};
 	}
@@ -1629,7 +1639,7 @@ export class WorkerCore {
 		if (!run) return;
 		this.#unanswered = null;
 		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser tab's renderer crashed")));
-		const error = new RendererCrashedError("Browser tab's renderer crashed during this run");
+		const error = new RendererCrashedError(`Browser tab's renderer crashed ${runStage(run)}`);
 		this.#transport.send({ type: "result", id: run.id, ok: false, error: errorPayload(error) });
 	};
 
@@ -1651,6 +1661,45 @@ export class WorkerCore {
 		const error = new DebuggerDetachedError(reason, run.codeStarted ? "during" : "before");
 		this.#transport.send({ type: "result", id: run.id, ok: false, error: errorPayload(error) });
 	};
+
+	/**
+	 * How the page's target went away (Chrome destroyed it, or ended this worker's session on it); `undefined` while
+	 * it is there. Every later page call fails, so this worker runs nothing more. Without this a run whose page went
+	 * away before its code touched the page, or whose code never touches it, returned as if nothing happened.
+	 */
+	#pageClosed: string | undefined;
+	readonly #onTargetDestroyed = (params: unknown): void => {
+		// The page's target now: Puppeteer moves the page to the new target of a prerender it activates.
+		const page = this.#page;
+		const targetId = page ? (privateTargetId(page.target()) ?? this.#targetId) : this.#targetId;
+		if (isRecord(params) && targetId !== undefined && params.targetId === targetId)
+			this.#onPageClosed("Chrome destroyed its target");
+	};
+	/**
+	 * Puppeteer reports here each session Chrome detaches, at any depth (a page's session is a child of its tab's),
+	 * after it fails the commands still waiting on the session and before their callers resume. A prerender it
+	 * activates moves the main frame to the new session first, so only the session the page still uses counts.
+	 */
+	readonly #onSessionDetached = (session: CDPSession): void => {
+		let current: CDPSession | undefined;
+		try {
+			current = this.#page?.mainFrame().client;
+		} catch {
+			current = undefined;
+		}
+		if (current !== undefined && session === current) this.#onPageClosed("Chrome ended omp's session on it");
+	};
+	#onPageClosed(how: string): void {
+		// A crash or a relay detach already answered for the page, with its own report.
+		if (this.#pageClosed !== undefined || this.#crashed || this.#debuggerDetached !== undefined) return;
+		this.#pageClosed = how;
+		const run = this.#started ? this.#unanswered : null;
+		if (!run) return;
+		this.#unanswered = null;
+		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser tab's page was closed")));
+		const error = new PageClosedError(`Browser tab's page was closed (${how}) ${runStage(run)}`);
+		this.#transport.send({ type: "result", id: run.id, ok: false, error: errorPayload(error) });
+	}
 
 	constructor(transport: Transport, isolated: boolean) {
 		this.#transport = transport;
@@ -1817,6 +1866,10 @@ export class WorkerCore {
 			client.on("Page.javascriptDialogClosed", this.#onDialogClosed);
 			client.on("OMP.debuggerDetached", this.#onDebuggerDetached);
 			this.#page.on("error", this.#onPageCrashed);
+			// Events of this worker's whole connection: target discovery, and each session Chrome detaches.
+			const connection = client.connection();
+			connection?.on("Target.targetDestroyed", this.#onTargetDestroyed);
+			connection?.on("sessiondetached", this.#onSessionDetached);
 			if (this.#ownsPage || (payload.mode === "attach" && payload.userDriven)) {
 				// Background Chromium tabs stop producing frames, stalling rAF,
 				// IntersectionObserver, and input acknowledgements; in a visible browser a tab
@@ -2024,6 +2077,13 @@ export class WorkerCore {
 			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
 			return;
 		}
+		if (this.#pageClosed !== undefined) {
+			const error = new PageClosedError(
+				`Browser tab's page had been closed (${this.#pageClosed}) before this run, so its code did not run`,
+			);
+			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
 		if (this.#active) {
 			this.#transport.send({
 				type: "result",
@@ -2070,8 +2130,10 @@ export class WorkerCore {
 			// order, so a crash it has already reported reaches this worker ahead of the answer to a command sent
 			// now. Reading that answer first lets the crash answer this run (#onPageCrashed) before its code drives
 			// the dead page: a run whose message came in ahead of the report navigated the crashed page, and
-			// Chromium then exited (SIGTRAP) before the tab could be reattached. The command's own failure is left
-			// to the code's first page call.
+			// Chromium then exited (SIGTRAP) before the tab could be reattached. The browser answers
+			// Target.getTargetInfo itself, so a renderer that is busy or held by a dialog does not delay the run.
+			// A crash reported after the answer still answers the run, as does the page going away (#onPageClosed),
+			// so the command's own failure is left to them and to the code's first page call.
 			await untilAborted(signal, () =>
 				this.#requirePage()
 					.mainFrame()

@@ -1187,23 +1187,12 @@ function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_
 				const Page_WeakMap = WeakMap;
 				const Page_WeakMap_get = Page_WeakMap.prototype.get;
 				const Page_WeakMap_set = Page_WeakMap.prototype.set;
-				// Native function cache - captured before any tampering.
-				// A same-origin iframe yields natives uncontaminated by page-level
-				// tampering, but at document-start (when this preload runs) there is
-				// no documentElement to attach it to. In that case the page itself
-				// hasn't executed yet, so window's own natives are still pristine —
-				// fall back to window instead of bailing, otherwise none of the
-				// fingerprint patches below would ever run.
-				let iframe = null;
-				const container = document.head ?? document.documentElement;
-				if (container) {
-					iframe = document.createElement("iframe");
-					iframe.style.display = "none";
-					container.appendChild(iframe);
-					if (!iframe.contentWindow) iframe = null;
-				}
-				try {
-					const nativeWindow = iframe ? iframe.contentWindow : window;
+				// Native function cache - captured before any tampering. Chromium runs this script as it creates each
+				// new document's window, ahead of every script of that document, so the window's own natives are still
+				// pristine. It adds no hidden iframe to read them from: a frame it added while a navigation reloaded a
+				// crashed tab took the whole headless Chromium down (SIGTRAP).
+				{
+					const nativeWindow = window;
 
 					// Cache pristine native functions
 					const Function_toString = nativeWindow.Function.prototype.toString;
@@ -1273,8 +1262,6 @@ function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_
 					}
 
 					${joint}
-				} finally {
-					if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe);
 				}})();`;
 }
 

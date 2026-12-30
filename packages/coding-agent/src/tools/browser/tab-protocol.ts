@@ -152,6 +152,8 @@ export interface RunErrorPayload {
 	navigationTimeout?: boolean;
 	/** The page's renderer crashed; the worker runs nothing more and must be recycled. */
 	rendererCrashed?: boolean;
+	/** The page's target went away (Chrome destroyed it, or ended the worker's session on it); the tab is released. */
+	pageClosed?: boolean;
 	/**
 	 * Chrome ended the debugger attachment the page is driven through (omp browser relay) `during` this run, after
 	 * its code started, or `before` it, so nothing ran; the worker runs nothing more. `reason` is Chrome's

@@ -301,6 +301,8 @@ class DebuggerReattachedError extends ToolError {
 }
 /** The page's renderer crashed; the run that reports it recycles the worker. */
 class RendererCrashedError extends ToolError {}
+/** The page's target went away under a run; no worker can drive it again, so the run that reports it releases the tab. */
+class PageClosedError extends ToolError {}
 /** Chrome ended the debugger attachment of a relay tab; the worker runs nothing more and the tab is re-adopted. */
 class DebuggerDetachedError extends ToolError {
 	constructor(
@@ -1150,6 +1152,10 @@ async function runInTabWithSnapshot(
 						? `${error.message}. The tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`
 						: `${error.message}; the tab could not be reattached and was closed${notReattached ? ` (${notReattached})` : ""}.`,
 				);
+			}
+			if (error instanceof PageClosedError) {
+				if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, error.message);
+				throw new ToolError(`${error.message}; omp released the tab, so open it again to go on.`);
 			}
 			if (error instanceof DebuggerDetachedError) {
 				const landed =
@@ -2444,15 +2450,17 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
-		: payload.recoverTab
-			? new RecoverableWorkerError(payload.message)
-			: payload.isAbort
-				? new ToolAbortError()
-				: payload.navigationTimeout
-					? new NavigationTimeoutError(payload.message)
-					: payload.isToolError
-						? new ToolError(payload.message)
-						: new Error(payload.message);
+		: payload.pageClosed
+			? new PageClosedError(payload.message)
+			: payload.recoverTab
+				? new RecoverableWorkerError(payload.message)
+				: payload.isAbort
+					? new ToolAbortError()
+					: payload.navigationTimeout
+						? new NavigationTimeoutError(payload.message)
+						: payload.isToolError
+							? new ToolError(payload.message)
+							: new Error(payload.message);
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	return error;

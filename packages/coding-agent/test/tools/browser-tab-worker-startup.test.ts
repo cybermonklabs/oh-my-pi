@@ -22,6 +22,8 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ServerWebSocket } from "bun";
 import type { CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
@@ -464,26 +466,55 @@ describe("browser tabs whose renderer crashed", () => {
 		await crashed;
 	}
 
+	/** The id, method and session a relayed CDP frame names; empty for a frame that is not a JSON object. */
+	function frameHeader(frame: string | ArrayBuffer | Buffer): { id?: number; method?: string; sessionId?: string } {
+		if (frame instanceof ArrayBuffer) return {};
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(String(frame));
+		} catch {
+			return {};
+		}
+		if (!isRecord(parsed)) return {};
+		return {
+			id: typeof parsed.id === "number" ? parsed.id : undefined,
+			method: typeof parsed.method === "string" ? parsed.method : undefined,
+			sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
+		};
+	}
+
 	/**
-	 * Route the tab workers `browser` starts through a WebSocket relay in this thread, so that one of them reads its
-	 * socket late, as on a busy host. After `hold()`, what Chromium sends the first worker from its next
-	 * `Inspector.targetCrashed` on waits, in order, until that worker sends a command, which `releasedBy` names.
+	 * Route the tab workers `browser` starts through a WebSocket relay in this thread, so a test can give the first
+	 * of them the message order a busy host can give it. One hold at a time, on that first worker only:
+	 * - `holdCrashReport()`: from Chromium's next `Inspector.targetCrashed` on, what Chromium sends the worker waits,
+	 *   in order, until the worker sends a command (`releasedBy` names it); `crashReportHeld` resolves once it waits.
+	 * - `holdNavigation()`: the worker's next `Page.navigate` and what it sends after it wait, and so does what Chromium
+	 *   sends it from its next `Inspector.targetCrashed` on; `release()` sends the held commands to Chromium, then the
+	 *   held frames to the worker. `navigationHeld` and `crashReportHeld` resolve as each starts waiting.
+	 * - `dropBarrierAnswer()`: Chromium's answer to the worker's next page-session `Target.getTargetInfo` never reaches
+	 *   the worker; `barrierSent` resolves once that command went to Chromium.
 	 */
-	function relayWorkerSockets(browser: PuppeteerBrowserHandle): {
-		hold(): void;
-		readonly releasedBy: string | undefined;
-		close(): void;
-	} {
+	function relayWorkerSockets(browser: PuppeteerBrowserHandle) {
 		interface Link {
 			first: boolean;
 			chromium: WebSocket;
 			outbox: (string | Buffer)[];
-			held?: (string | ArrayBuffer)[];
 		}
 		const endpoint = browser.wsEndpoint;
 		let links = 0;
-		let armed = false;
+		let mode: "pass" | "crash-report" | "navigation" | "barrier-answer" = "pass";
+		let toWorker: (string | ArrayBuffer)[] | undefined;
+		let toChromium: (string | Buffer)[] | undefined;
+		let droppedId: number | undefined;
 		let releasedBy: string | undefined;
+		let first: { link: Link; worker: ServerWebSocket<Link> } | undefined;
+		const crashReportHeld = Promise.withResolvers<void>();
+		const navigationHeld = Promise.withResolvers<void>();
+		const barrierSent = Promise.withResolvers<void>();
+		const sendToChromium = (link: Link, frame: string | Buffer): void => {
+			if (link.chromium.readyState === WebSocket.OPEN) link.chromium.send(frame);
+			else link.outbox.push(frame);
+		};
 		const server = Bun.serve<Link>({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -497,33 +528,67 @@ describe("browser tabs whose renderer crashed", () => {
 			websocket: {
 				open(worker) {
 					const link = worker.data;
+					if (link.first) first = { link, worker };
 					link.chromium.onopen = () => {
 						for (const frame of link.outbox.splice(0)) link.chromium.send(frame);
 					};
 					link.chromium.onmessage = event => {
 						const data: string | ArrayBuffer = event.data;
-						if (link.held) link.held.push(data);
-						else if (
-							armed &&
-							link.first &&
-							typeof data === "string" &&
-							data.includes('"method":"Inspector.targetCrashed"')
-						) {
-							armed = false;
-							link.held = [data];
-						} else worker.send(data);
+						if (!link.first) {
+							worker.send(data);
+							return;
+						}
+						if (toWorker) {
+							toWorker.push(data);
+							return;
+						}
+						const { id, method } = frameHeader(data);
+						const holding = mode === "crash-report" || (mode === "navigation" && toChromium !== undefined);
+						if (holding && method === "Inspector.targetCrashed") {
+							toWorker = [data];
+							crashReportHeld.resolve();
+							return;
+						}
+						if (mode === "barrier-answer" && id !== undefined && id === droppedId) return;
+						worker.send(data);
 					};
 					link.chromium.onclose = () => worker.close();
 				},
 				message(worker, frame) {
 					const link = worker.data;
-					if (link.chromium.readyState === WebSocket.OPEN) link.chromium.send(frame);
-					else link.outbox.push(frame);
-					const held = link.held;
-					if (!held) return;
-					link.held = undefined;
-					releasedBy = /"method":"([^"]+)"/.exec(String(frame))?.[1];
-					for (const data of held) worker.send(data);
+					if (!link.first) {
+						sendToChromium(link, frame);
+						return;
+					}
+					const { id, method, sessionId } = frameHeader(frame);
+					if (mode === "navigation") {
+						if (toChromium) {
+							toChromium.push(frame);
+							return;
+						}
+						if (method === "Page.navigate") {
+							toChromium = [frame];
+							navigationHeld.resolve();
+							return;
+						}
+					}
+					sendToChromium(link, frame);
+					if (
+						mode === "barrier-answer" &&
+						droppedId === undefined &&
+						method === "Target.getTargetInfo" &&
+						sessionId
+					) {
+						droppedId = id;
+						barrierSent.resolve();
+					}
+					if (mode === "crash-report" && toWorker) {
+						releasedBy = method;
+						mode = "pass";
+						const held = toWorker;
+						toWorker = undefined;
+						for (const data of held) worker.send(data);
+					}
 				},
 				close(worker) {
 					worker.data.chromium.close();
@@ -532,13 +597,32 @@ describe("browser tabs whose renderer crashed", () => {
 		});
 		browser.wsEndpoint = `ws://127.0.0.1:${server.port}${new URL(endpoint).pathname}`;
 		return {
-			hold: () => {
-				armed = true;
+			holdCrashReport: (): void => {
+				mode = "crash-report";
 			},
-			get releasedBy() {
+			holdNavigation: (): void => {
+				mode = "navigation";
+			},
+			dropBarrierAnswer: (): void => {
+				mode = "barrier-answer";
+			},
+			crashReportHeld: crashReportHeld.promise,
+			navigationHeld: navigationHeld.promise,
+			barrierSent: barrierSent.promise,
+			get releasedBy(): string | undefined {
 				return releasedBy;
 			},
-			close: () => {
+			release: (): void => {
+				if (!first) throw new Error("No tab worker connected through the relay");
+				mode = "pass";
+				const commands = toChromium ?? [];
+				const frames = toWorker ?? [];
+				toChromium = undefined;
+				toWorker = undefined;
+				for (const frame of commands) sendToChromium(first.link, frame);
+				for (const data of frames) first.worker.send(data);
+			},
+			close: (): void => {
 				browser.wsEndpoint = endpoint;
 				server.stop(true);
 			},
@@ -752,13 +836,14 @@ describe("browser tabs whose renderer crashed", () => {
 			const relay = relayWorkerSockets(browser);
 			try {
 				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				relay.hold();
+				relay.holdCrashReport();
 				await crashRenderer(browser, url);
+				// The worker's copy of the report waits in the relay before the open starts.
+				await relay.crashReportHeld;
 				const reopened = await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				// The worker sent a command while the crash report waited for it, so the open's run reached it first.
-				// That command must not drive the dead page: a navigation sent there took Chromium down (SIGTRAP).
-				expect(relay.releasedBy).toBeDefined();
-				expect(relay.releasedBy).not.toBe("Page.navigate");
+				// The open's run reached the worker first. Its first command is the browser-answered barrier, which the
+				// report then answers; a navigation sent to the dead page instead took Chromium down (SIGTRAP).
+				expect(relay.releasedBy).toBe("Target.getTargetInfo");
 				expect(reopened.created).toBe(false);
 				expect(reopened.note).toContain("This tab's renderer had crashed");
 				expect(reopened.tab.info.title).toBe(name);
@@ -768,6 +853,145 @@ describe("browser tabs whose renderer crashed", () => {
 			}
 		},
 		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"says a call that reaches the tab before the crash report did not run its code",
+		async () => {
+			const browser = headless();
+			const name = `crashed-before-code-${process.pid}`;
+			const url = `data:text/html,<title>${name}</title>`;
+			const relay = relayWorkerSockets(browser);
+			try {
+				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+				relay.holdCrashReport();
+				await crashRenderer(browser, url);
+				await relay.crashReportHeld;
+				const failure = String(
+					await runInTab(name, { code: "return 1;", timeoutMs: 10_000, session }).catch((error: unknown) => error),
+				);
+				expect(relay.releasedBy).toBe("Target.getTargetInfo");
+				// The report answered the barrier, so the code never started (a crash under running code says "during").
+				expect(failure).toContain(
+					"Browser tab's renderer crashed before this run's code started, so its code did not run",
+				);
+				expect(failure).toContain("its page reloaded");
+				const next = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
+				expect(next.returnValue).toBe(name);
+			} finally {
+				await releaseTab(name, { kill: true });
+				relay.close();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"reports the crash when a run's navigation reaches Chromium after the renderer crashed",
+		async () => {
+			const browser = headless();
+			const name = `crashed-under-navigation-${process.pid}`;
+			const url = `data:text/html,<title>${name}</title>`;
+			const next = `data:text/html,<title>${name}-next</title>`;
+			const relay = relayWorkerSockets(browser);
+			try {
+				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+				relay.holdNavigation();
+				const call = runInTab(name, {
+					code: `await tab.goto(${JSON.stringify(next)});`,
+					timeoutMs: 20_000,
+					session,
+				}).catch((error: unknown) => error);
+				// The run's barrier was answered and its code sent the navigation; the renderer crashes after both.
+				await relay.navigationHeld;
+				await crashRenderer(browser, url);
+				await relay.crashReportHeld;
+				// Chromium gets the navigation after the crash, and the worker gets the crash report after that.
+				relay.release();
+				const failure = String(await call);
+				expect(failure).toContain("Browser tab's renderer crashed during this run");
+				expect(failure).toContain("its page reloaded");
+				// Before, this order took the whole headless Chromium down (SIGTRAP).
+				expect(browser.browser.connected).toBe(true);
+				const reloaded = await runInTab(name, { code: "return await page.title();", timeoutMs: 10_000, session });
+				expect([name, `${name}-next`]).toContain(reloaded.returnValue as string);
+			} finally {
+				await releaseTab(name, { kill: true });
+				relay.close();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"fails a call whose page is closed while it waits for its first answer, and releases the tab",
+		async () => {
+			const browser = headless();
+			const name = `closed-before-code-${process.pid}`;
+			const url = `data:text/html,<title>${name}</title>`;
+			const relay = relayWorkerSockets(browser);
+			try {
+				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+				// Control: the same call through the relay, with nothing held, returns its value.
+				const control = await runInTab(name, { code: "return 714;", timeoutMs: 10_000, session });
+				expect(control.returnValue).toBe(714);
+				relay.dropBarrierAnswer();
+				const call = runInTab(name, { code: "return 714;", timeoutMs: 20_000, session }).catch(
+					(error: unknown) => error,
+				);
+				// The run waits for the answer the relay drops; a run that sent no such command has already finished.
+				const waiting = await Promise.race([relay.barrierSent.then(() => true), call.then(() => false)]);
+				expect(waiting).toBe(true);
+				const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+					timeout: 5_000,
+				});
+				await (await target.page())?.close();
+				// Chromium ends the worker's session and destroys the target; the code must not run as if nothing happened.
+				const failure = String(await call);
+				expect(failure).toContain("Browser tab's page was closed (");
+				expect(failure).toContain("before this run's code started, so its code did not run");
+				expect(failure).toContain("omp released the tab");
+				expect(getTab(name)).toBeUndefined();
+			} finally {
+				await releaseTab(name, { kill: true });
+				relay.close();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"starts a call's code at once while the page's renderer is busy in script",
+		async () => {
+			const browser = headless();
+			const name = `busy-renderer-${process.pid}`;
+			try {
+				await acquireTab(name, browser, { url: `data:text/html,<title>${name}</title>`, timeoutMs: 30_000 });
+				// Tab workers run on real clocks: each time below is the worker's `Date.now()`.
+				const scheduled = await runInTab(name, {
+					code: "await page.evaluate(() => { setTimeout(() => { const end = Date.now() + 6000; while (Date.now() < end) {} }, 300); }); return Date.now();",
+					timeoutMs: 10_000,
+					session,
+				});
+				// Let the busy loop start. This thread's clock is fake here, and Bun.sleep follows it.
+				vi.useRealTimers();
+				await Bun.sleep(900);
+				vi.useFakeTimers();
+				const timed = await runInTab(name, {
+					code: "const started = Date.now(); await page.evaluate(() => 1); return [started, Date.now()];",
+					timeoutMs: 30_000,
+					session,
+				});
+				const [started, answered] = timed.returnValue as [number, number];
+				// The run's barrier is answered by the browser, not by the busy renderer, so the code started at once.
+				expect(started - (scheduled.returnValue as number)).toBeLessThan(2_500);
+				// Control: the renderer was busy when the code started, so its own page call waited.
+				expect(answered - started).toBeGreaterThan(2_500);
+			} finally {
+				await releaseTab(name, { kill: true });
+			}
+		},
+		60_000,
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
