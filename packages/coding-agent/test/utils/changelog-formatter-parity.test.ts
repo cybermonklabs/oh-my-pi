@@ -1532,6 +1532,8 @@ describe("a changelog whose history is not UTF-8 text is UNKNOWN, and stays as i
 });
 
 describe("the size ceiling is that of the file as written, in its line break", () => {
+	// A changelog whose retention floor is one release (coding-agent's keeps four).
+	const aiChangelogPath = "packages/ai/CHANGELOG.md";
 	const oldNote = "- A note of an old release.";
 	const withOldRelease = `${shipped}\n## [0.9.0] - 2025-02-01\n\n### Fixed\n\n${oldNote}\n${"A paragraph on release history.\n".repeat(160)}`;
 	// LF: 3 bytes below the file. CRLF: 3 bytes above the file's LF copy, so only a collapse fits.
@@ -1544,25 +1546,29 @@ describe("the size ceiling is that of the file as written, in its line break", (
 		test(`a file over the ceiling collapses its oldest release: ${name}`, async () => {
 			const input = withOldRelease.replaceAll("\n", lineBreak);
 			expect(Buffer.byteLength(input)).toBeGreaterThan(maxBytes);
-			await withChangelogRepo(input, async (repoRoot, file) => {
-				const result = await runChangelogFixer({ repoRoot, maxBytes });
+			await withChangelogRepo(
+				input,
+				async repoRoot => {
+					const result = await runChangelogFixer({ repoRoot, maxBytes });
 
-				const written = await Bun.file(file).text();
-				expect({
-					collapsed: result.changedFiles.map(changed => changed.collapsedReleases),
-					withinCeiling: Buffer.byteLength(written) <= maxBytes,
-					oldRelease: written.includes(oldNote),
-					keptRelease: written.includes("- Already-shipped note 25 with"),
-					footer: written.includes("Older entries are archived in"),
-				}).toEqual({
-					collapsed: [1],
-					withinCeiling: maxBytes > 100,
-					oldRelease: false,
-					keptRelease: true,
-					footer: true,
-				});
-				expect(lineBreak === "\r\n" ? /\r(?!\n)|(?<!\r)\n/.test(written) : written.includes("\r")).toBe(false);
-			});
+					const written = await Bun.file(path.join(repoRoot, aiChangelogPath)).text();
+					expect({
+						collapsed: result.changedFiles.map(changed => [changed.path, changed.collapsedReleases]),
+						withinCeiling: Buffer.byteLength(written) <= maxBytes,
+						oldRelease: written.includes(oldNote),
+						keptRelease: written.includes("- Already-shipped note 25 with"),
+						footer: written.includes("Older entries are archived in"),
+					}).toEqual({
+						collapsed: [[aiChangelogPath, 1]],
+						withinCeiling: maxBytes > 100,
+						oldRelease: false,
+						keptRelease: true,
+						footer: true,
+					});
+					expect(lineBreak === "\r\n" ? /\r(?!\n)|(?<!\r)\n/.test(written) : written.includes("\r")).toBe(false);
+				},
+				aiChangelogPath,
+			);
 		}, 60_000);
 	}
 });
