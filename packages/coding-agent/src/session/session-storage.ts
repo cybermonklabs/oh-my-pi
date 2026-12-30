@@ -261,9 +261,11 @@ const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
- * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a store's
- * explicit temporary refusal ({@link storeUnavailable}).
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL or MySQL connection
+ * refused, closed or not answered; a SQLite database that is full, or read-only; and a store's
+ * explicit temporary refusal ({@link storeUnavailable}). A busy SQLite database (`SQLITE_BUSY`) is
+ * none: another connection holds the write lock, which is contention between writers, not a store
+ * that is down.
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -274,10 +276,22 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_REFUSED: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
+	ERR_MYSQL_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
 };
+
+/**
+ * MySQL server errors, by number, of a server that drops the connection for now (see {@link refusalOf}):
+ * a server shutting down (1053, `ER_SERVER_SHUTDOWN`) and a connection the server ended for inactivity
+ * past `wait_timeout` (4031, `ER_CLIENT_INTERACTION_TIMEOUT`, MySQL 8.0.24 and later). Bun's client gives
+ * each as `ERR_MYSQL_SERVER_ERROR` with the number as `errno`. MySQL 5.7 and MariaDB end the connection
+ * without a message in both cases, and the client gives `ERR_MYSQL_CONNECTION_CLOSED`.
+ */
+const STORE_REFUSED_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1053, 4031]);
 
 /**
  * A store can report a temporary refusal when a write must wait, such as
@@ -426,7 +440,8 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
-	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error) ? "outage" : undefined;
+	return code === "ERR_MYSQL_SERVER_ERROR" && mysqlErrnoRefusal(error) ? "outage" : undefined;
 }
 
 /** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
@@ -435,6 +450,11 @@ function pgSqlStateRefusal(error: Error): boolean {
 	if (typeof errno !== "string") return false;
 	if (errno === "08P01") return isPgBouncerRefusal(error.message);
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+}
+
+/** Whether a MySQL server error, as Bun's client gives it, drops the connection for now (its number is `errno`). */
+function mysqlErrnoRefusal(error: Error): boolean {
+	return "errno" in error && typeof error.errno === "number" && STORE_REFUSED_MYSQL_ERRNOS.has(error.errno);
 }
 
 /**

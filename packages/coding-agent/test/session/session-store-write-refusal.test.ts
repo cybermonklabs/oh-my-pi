@@ -4,7 +4,11 @@
  * also waits for another session's write to land on the same store; a permission refusal waits only on
  * the session's own writes. Every other error rejects or latches as before. The SQL shapes are the ones
  * Bun 1.4.4's client gives against PostgreSQL 16, PgBouncer 1.22.0 and 1.26.1 in front of it, and
- * SQLite; PgBouncer's texts are read from its source at every release from 1.22.0 to 1.26.1.
+ * SQLite; PgBouncer's texts are read from its source at every release from 1.22.0 to 1.26.1. The MySQL
+ * shapes are the ones Bun 1.4.5's client gives against MySQL 8.4.13, MySQL 5.7.44 and MariaDB 11.8.10:
+ * a connection refused (no listener, or a new one after a shutdown), not answered, or closed (a killed
+ * connection or query, a proxy that ends or resets it, a shutdown, and on MySQL 5.7 and MariaDB an idle
+ * timeout); MySQL 8's shutdown and idle-timeout errors; a duplicate key; and MariaDB's killed query.
  */
 import { describe, expect, it } from "bun:test";
 import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -31,6 +35,11 @@ function pgServerError(sqlState: string, message: string): Error {
 
 type Kind = "outage" | "permission" | "none";
 
+/** A MySQL server error as Bun's client gives it: the error number is `errno`, the SQLSTATE `sqlState`. */
+function mysqlServerError(errno: number, sqlState: string, message: string): Error {
+	return shaped({ name: "MySQLError", code: "ERR_MYSQL_SERVER_ERROR", errno, sqlState }, message);
+}
+
 const cases: Array<[string, unknown, Kind]> = [
 	["a full disk (ENOSPC)", shaped({ code: "ENOSPC" }), "outage"],
 	["an exceeded quota (EDQUOT)", shaped({ code: "EDQUOT" }), "outage"],
@@ -51,6 +60,46 @@ const cases: Array<[string, unknown, Kind]> = [
 		"a PostgreSQL connection that is not answered",
 		shaped({ name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_TIMEOUT" }, "Connection timeout after 2s"),
 		"outage",
+	],
+	[
+		"a refused MySQL connection",
+		shaped({ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_REFUSED" }, "Failed to connect"),
+		"outage",
+	],
+	[
+		"a MySQL connection closed (killed, reset, shut down, or idle past wait_timeout on MySQL 5.7 and MariaDB)",
+		shaped({ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" }, "Connection closed"),
+		"outage",
+	],
+	[
+		"a MySQL connection that is not answered",
+		shaped(
+			{ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_TIMEOUT" },
+			"Connection timeout after 2s (during authentication)",
+		),
+		"outage",
+	],
+	["a MySQL 8 server shutting down (1053)", mysqlServerError(1053, "08S01", "Server shutdown in progress"), "outage"],
+	[
+		"a MySQL 8 connection the server ended for inactivity (4031)",
+		mysqlServerError(
+			4031,
+			"HY000",
+			"The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior.",
+		),
+		"outage",
+	],
+	["a MySQL duplicate key (1062)", mysqlServerError(1062, "23000", "Duplicate entry '1' for key 'PRIMARY'"), "none"],
+	["a query MariaDB killed (1317)", mysqlServerError(1317, "70100", "Query execution was interrupted"), "none"],
+	[
+		"a MySQL deadlock (1213)",
+		mysqlServerError(1213, "40001", "Deadlock found when trying to get lock; try restarting transaction"),
+		"none",
+	],
+	[
+		"a MySQL error number that is a drop, given as a string",
+		shaped({ name: "MySQLError", code: "ERR_MYSQL_SERVER_ERROR", errno: "1053" }, "Server shutdown in progress"),
+		"none",
 	],
 	[
 		"a read-only transaction (25006)",
@@ -172,6 +221,11 @@ const cases: Array<[string, unknown, Kind]> = [
 		"a full SQLite database",
 		shaped({ name: "SQLiteError", code: "SQLITE_FULL", errno: 13 }, "database or disk is full"),
 		"outage",
+	],
+	[
+		"a busy SQLite database: another connection holds the write lock, which is contention, not an outage",
+		shaped({ name: "SQLiteError", code: "SQLITE_BUSY", errno: 5 }, "database is locked"),
+		"none",
 	],
 	[
 		"a failed repair whose failures include an outage",
