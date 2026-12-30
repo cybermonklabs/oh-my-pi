@@ -672,7 +672,8 @@ impl Report {
 			return (direct(fds), None);
 		};
 		let mut errno = [0; 4];
-		// End of file: the helper died before the exec; its status tells.
+		// End of file: the helper died before it reported the exec, which may
+		// be over; its status tells.
 		if (&self.reader).read_exact(&mut errno).is_ok() {
 			let errno = i32::from_ne_bytes(errno);
 			if errno != 0 {
