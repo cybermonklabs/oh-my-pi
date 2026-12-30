@@ -5,6 +5,7 @@ import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-uti
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
 import { AcpAgent, type AcpAgentOptions } from "./acp-agent";
+import { boundAcpTransport } from "./acp-line-limit";
 
 /** Session and deferred tool UI hook created for an ACP client workspace. */
 export interface AcpSessionHandle {
@@ -31,11 +32,15 @@ export function createAcpConnection(
 	onAgent?: (agent: AcpAgent) => void,
 	options?: AcpAgentOptions,
 ): AgentSideConnection {
-	return new AgentSideConnection(connection => {
-		const agent = new AcpAgent(connection, createSession, initialSession, options);
-		onAgent?.(agent);
-		return agent;
-	}, transport);
+	return new AgentSideConnection(
+		connection => {
+			const agent = new AcpAgent(connection, createSession, initialSession, options);
+			onAgent?.(agent);
+			return agent;
+		},
+		// A client may stop at a long line: keep each one within the limit.
+		boundAcpTransport(transport),
+	);
 }
 
 /**

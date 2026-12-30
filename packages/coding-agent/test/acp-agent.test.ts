@@ -2114,6 +2114,81 @@ describe("ACP agent", () => {
 				await client.closed;
 			}
 		});
+
+		it("keeps each line to the client within 4 MiB and gives the model the whole tool result", async () => {
+			const cwd = harnessDir().path();
+			const lineLimit = 4 * 1024 * 1024;
+			const tail = "END-OF-LONG-RESULT";
+			const longText = `${"x".repeat(5 * 1024 * 1024)}${tail}`;
+			const probe: AgentTool = {
+				name: "probe",
+				label: "Probe",
+				description: "Return a long result",
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: longText }], details: undefined }),
+			};
+			const { session, mock } = createTestSession({
+				responses: [toolCall("probe"), answer],
+				sessionManager: SessionManager.inMemory(cwd),
+				tools: [probe],
+				config: { toolRegistry: new Map([[probe.name, probe]]) },
+			});
+			const updates: SessionUpdate[] = [];
+			const lineLengths: number[] = [];
+			let lineLength = 0;
+			const clientToAgent = new TransformStream<Uint8Array>();
+			const agentToClient = new TransformStream<Uint8Array>();
+			// Measures each line that the agent writes, newline included, on its way to the client.
+			const measured = agentToClient.readable.pipeThrough(
+				new TransformStream<Uint8Array, Uint8Array>({
+					transform(chunk, controller) {
+						let start = 0;
+						for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+							lineLengths.push(lineLength + end - start + 1);
+							lineLength = 0;
+							start = end + 1;
+						}
+						lineLength += chunk.length - start;
+						controller.enqueue(chunk);
+					},
+				}),
+			);
+			const client = new ClientSideConnection(
+				() => ({
+					requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+					sessionUpdate: async ({ update }) => void updates.push(update),
+				}),
+				ndJsonStream(clientToAgent.writable, measured),
+			);
+			const server = createAcpConnection(
+				ndJsonStream(agentToClient.writable, clientToAgent.readable),
+				async () => session,
+			);
+			try {
+				await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				const response = await client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] });
+				expect(response.stopReason).toBe("end_turn");
+				expect(Math.max(...lineLengths)).toBeLessThanOrEqual(lineLimit);
+				const settled = toolUpdates(updates, "toolu_probe").at(-1);
+				expect(settled?.status).toBe("completed");
+				const truncation = settled?._meta?.["omp/wireTruncated"] as
+					| { limit: number; originalBytes: number; parts: Array<{ path: string; bytes: number }> }
+					| undefined;
+				expect(truncation?.limit).toBe(lineLimit);
+				expect(truncation?.originalBytes).toBeGreaterThan(longText.length);
+				expect(truncation?.parts[0]?.path).toStartWith("rawOutput");
+				// Only the client's copy is cut: the model reads the whole result.
+				expect(mock.calls).toHaveLength(2);
+				expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(`${"x".repeat(1024)}${tail}`);
+				await client.closeSession({ sessionId });
+			} finally {
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			}
+		});
 	});
 
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
