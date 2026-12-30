@@ -260,6 +260,9 @@
 ### Fixed
 
 - `omp auth import` keeps a login it can refresh when the export also holds a login of the same account that this omp cannot refresh, such as an Anthropic Console sign-in from a newer omp, and warns about each login it skipped.
+### Fixed
+
+- Cache warming no longer lets go of the prompt cache the next request reads after `/force`: a turn that forces a tool or turns tools off is neither tracked nor refreshed, so the cache of the turn before it stays warm and the next prompt reads it instead of writing it again.
 
 ## [19.9.0] - 2026-12-29
 

@@ -64,6 +64,7 @@ import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStrea
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
+import { bedrockSendsForcedToolChoice, bedrockSendsThinkingDisabled } from "./bedrock-tool-choice";
 import { transformMessages } from "./transform-messages";
 import { flattenFallbackMediaBlocks } from "./vision-guard";
 import { failStream, finishStream } from "./assistant-stream";
@@ -944,17 +945,15 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					? (options.anthropicPrefixMismatchBehavior ?? "drop_block")
 					: undefined;
 
-			// Some models (Opus/Sonnet 5.5) reject forced tool use outright; keep the
-			// tools offered under `auto` and leave thinking intact.
+			// Some models (Opus/Sonnet 5.5) reject forced tool use outright, and Bedrock rejects thinking with a forced
+			// tool_choice: prefix-bound lines (Fable) think adaptively even when no thinking field is sent. Those keep
+			// the tools offered under `auto` and their thinking intact (`bedrockSendsForcedToolChoice`); elsewhere the
+			// forced choice goes out and the request drops its thinking.
 			const forcedChoice = toolConfig?.toolChoice?.any || toolConfig?.toolChoice?.tool;
-			if (toolConfig && forcedChoice && !model.compat.supportsForcedToolChoice) {
+			if (toolConfig && forcedChoice && !bedrockSendsForcedToolChoice(model, options.reasoning)) {
 				toolConfig = { ...toolConfig, toolChoice: { auto: {} } };
 			} else if (toolConfig && forcedChoice && !thinkingDisabled) {
-				// Bedrock rejects thinking + forced tool_choice. Prefix-bound lines (Fable)
-				// think adaptively even when no thinking field is sent, so downgrade their
-				// forced choice regardless of the binding controls; elsewhere drop thinking.
-				if (model.thinking?.prefixBinding) toolConfig = { ...toolConfig, toolChoice: { auto: {} } };
-				else additionalModelRequestFields = undefined;
+				additionalModelRequestFields = undefined;
 			}
 			if (prefixMismatchBehavior) {
 				additionalModelRequestFields = applyBedrockThinkingBinding(
@@ -1811,7 +1810,7 @@ function buildAdditionalModelRequestFields(
 	const reasoning = options.reasoning;
 	if (!model.reasoning) return undefined;
 	if (!reasoning) {
-		if (model.compat.disabledThinking === "disabled") {
+		if (bedrockSendsThinkingDisabled(model, reasoning)) {
 			return { thinking: { type: "disabled" }, output_config: { effort: "low" } };
 		}
 		if (model.compat.disabledThinking === "low-effort") return { output_config: { effort: "low" } };
