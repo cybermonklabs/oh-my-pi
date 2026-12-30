@@ -3246,7 +3246,8 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The captured header is
+	 * sibling candidate the forward move dropped. The entries stay as they are,
+	 * those the journal accepted after the snapshot included. The captured header is
 	 * persisted after relocation so a fresh open of the source session sees the
 	 * pre-move metadata, including workspace roots the move filtered out.
 	 * Rollbacks must not re-enter forward-move hooks, so this bypasses
@@ -3272,7 +3273,13 @@ export class SessionManager {
 		// reapply it — otherwise the final rewrite would compare a stale size and
 		// reject an otherwise successful rollback.
 		const relocatedDiskSize = this.#expectedDiskSize;
-		this.restoreState(snapshot);
+		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// runtime-only fallback and stashed sibling candidate it dropped. The entries stay as the move back left
+		// them. Between the snapshot and this rollback an entry can be appended at the destination and flushed; the
+		// inverse move carried it back to the source file, and the final rewrite below publishes the entries held
+		// here, so restoring the snapshot's older entry list would erase a landed entry while flush and close
+		// still succeed.
+		this.restoreState({ ...snapshot, entries: [...this.#entries] });
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
 			this.#expectedDiskSize = relocatedDiskSize;
