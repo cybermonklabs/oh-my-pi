@@ -7295,8 +7295,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						},
 						UnitAdmission::Refused { mut message } => {
 							message.push(b'\n');
-							vp.out
-								.push_back(PendingWrite { fd: 2, bytes: message, off: 0 });
+							vp.out.push_back(PendingWrite::new(2, message));
 							super::jobctl::forget_vproc(k, vpid);
 							k.debug_skips.retain(|skip| skip.vproc != vpid);
 							vp.status = 1;
