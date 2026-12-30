@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, isProjectTrusted, logger } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import { readAuthBrokerFileBearers } from "./auth-broker-file-secret";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";
@@ -188,7 +189,7 @@ export async function loadSecrets(cwd: string, agentDir: string): Promise<Secret
 /** Minimum env var value length to consider as a secret. */
 const MIN_ENV_VALUE_LENGTH = 8;
 
-/** Collect environment variable values that look like secrets. */
+/** Collect secret environment values, including observed broker credential-file bearers. */
 export function collectEnvSecrets(): SecretEntry[] {
 	const entries: SecretEntry[] = [];
 	const seen = new Set<string>();
@@ -218,6 +219,11 @@ export function collectEnvSecrets(): SecretEntry[] {
 		} catch {
 			// Malformed percent-encoding — the raw password is already registered.
 		}
+	}
+	for (const bearer of readAuthBrokerFileBearers()) {
+		if (seen.has(bearer)) continue;
+		seen.add(bearer);
+		entries.push({ type: "plain", content: bearer, mode: "obfuscate" });
 	}
 	return entries;
 }
@@ -281,7 +287,11 @@ export async function buildSecretObfuscator({
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	const obfuscator = new SecretObfuscator(
+		entries,
+		placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
+		includeScanner ? readAuthBrokerFileBearers : undefined,
+	);
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }

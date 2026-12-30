@@ -31,6 +31,7 @@
 - A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+- `OMP_AUTH_BROKER_TOKEN_FILE` accepts a private JSON file with the broker URL and bearer, without exporting the bearer. For bearers at least eight characters long, with the corresponding masking enabled, transcript masking, provider obfuscation and terminal-stream redaction protect the bare bearer across rotations, including previous values, at the next masking boundary after the value is read or observed.
 
 ### Changed
 

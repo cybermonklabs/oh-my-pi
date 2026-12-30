@@ -2,12 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Context } from "@oh-my-pi/pi-ai";
+import { buildSecretObfuscator, collectEnvSecrets } from "@oh-my-pi/pi-coding-agent/secrets";
+import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { loadSecretsFile } from "@oh-my-pi/pi-coding-agent/secrets/secrets-file";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { StreamPaintEncoder } from "@oh-my-pi/pi-coding-agent/stream/paint-encoder";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 import { __saveDirsForTests, isRecord, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
@@ -199,6 +203,22 @@ describe("SessionStoreMasker sources", () => {
 		const replacement = await writeFile("credential.next", JSON.stringify({ url, token: next }));
 		await fs.promises.rename(replacement, file);
 		expect(masker.snapshot(cwd).maskText(`${FILE_VALUE} ${next}`)).toBe(`${marker} ${marker}`);
+	});
+
+	it("obfuscates the bare broker bearer before provider calls", async () => {
+		const url = "https://fixture-broker.example";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const entries = collectEnvSecrets().filter(entry => entry.content === FILE_VALUE);
+			const sent = new SecretObfuscator(entries).obfuscate(`${url} Authorization: Bearer ${FILE_VALUE}`);
+			expect(sent).not.toContain(FILE_VALUE);
+			expect(sent).toStartWith(`${url} Authorization: Bearer `);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
 	});
 
 	it("follows a symbolic link to the _FILE target", async () => {
@@ -677,6 +697,49 @@ describe("a broker credential rewritten in place in the clock tick of its read",
 
 		await rewrite();
 		expect(masker.snapshot(cwd).maskText(`after ${first} ${next}`)).toBe(`after ${marker} ${marker}`);
+	});
+
+	it("the provider obfuscator masks the rewritten bearer", async () => {
+		const { file, rewrite } = await credentialRewrittenInTick();
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true });
+			const before: Context = { messages: [{ role: "user", content: `before ${first}`, timestamp: 1 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, before))).not.toContain(first);
+
+			await rewrite();
+			const after: Context = { messages: [{ role: "user", content: `after ${next}`, timestamp: 2 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, after))).not.toContain(next);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
+	});
+
+	it("the stream redactor masks the rewritten bearer", async () => {
+		const { file, rewrite } = await credentialRewrittenInTick();
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const size = { columns: 40, rows: 1 };
+		const paint = (row: string) => ({
+			history: [],
+			viewport: [row],
+			reset: false,
+			alt: false,
+			cursor: null,
+			...size,
+		});
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const encoder = new StreamPaintEncoder(size, await StreamRedactor.load(cwd, []));
+			encoder.push(paint(`first ${first}`));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["first ••••••"] }]);
+
+			await rewrite();
+			encoder.push(paint(`next ${next}`));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["next ••••••"] }]);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
 	});
 });
 
