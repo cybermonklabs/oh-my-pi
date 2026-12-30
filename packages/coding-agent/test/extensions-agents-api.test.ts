@@ -441,6 +441,43 @@ describe("ExtensionAPI agents", () => {
 		expect(await agents.ensureLive("Worker")).toMatchObject({ id: newRevived.id, sessionFile: newChildFile });
 	});
 
+	it.each(["after", "during"] as const)(
+		"keeps one agent for a transcript that a roster scan meets, started %s the extension's own scan",
+		async start => {
+			using tempDir = TempDir.createSync("@omp-extension-agents-roster-");
+			const cwd = tempDir.path();
+			const oldSessionFile = path.join(cwd, "before.jsonl");
+			const oldChildFile = path.join(cwd, "before", "Worker.jsonl");
+			const newSessionFile = path.join(cwd, "after.jsonl");
+			const newChildFile = path.join(cwd, "after", "Worker.jsonl");
+			await Bun.write(oldSessionFile, "");
+			await Bun.write(oldChildFile, `${persistedWorkerTranscript()}\n`);
+			await Bun.write(newSessionFile, "");
+			await Bun.write(newChildFile, `${persistedWorkerTranscript()}\n`);
+			AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+				async () => async () => sessionStub(),
+				() => 0,
+			);
+			let currentSessionFile = oldSessionFile;
+			const agents = await loadAgentsApi(cwd, MAIN_AGENT_ID, () => currentSessionFile);
+			await agents.ensureLive("Worker", { parentSessionFile: oldSessionFile });
+			await AgentLifecycleManager.global().park("Worker");
+			currentSessionFile = newSessionFile;
+
+			const registry = AgentRegistry.global();
+			const rosterScan = () => persistedAgentsModule.registerPersistedSubagents(registry, newSessionFile);
+			const during = start === "during" ? rosterScan() : undefined;
+			const woken = await agents.ensureLive("Worker", { parentSessionFile: newSessionFile });
+			await during;
+			await rosterScan();
+
+			expect(woken).toMatchObject({ status: "idle", sessionFile: newChildFile });
+			expect(registry.list().filter(ref => ref.sessionFile === newChildFile)).toHaveLength(1);
+			expect(agents.get("Worker")).toEqual(woken);
+			expect(registry.get(woken.id)?.session).not.toBeNull();
+		},
+	);
+
 	it("resolves a bare persisted id that collides with an unrelated session's same-named agent", async () => {
 		using tempDir = TempDir.createSync("@omp-extension-agents-collision-");
 		const cwd = tempDir.path();
