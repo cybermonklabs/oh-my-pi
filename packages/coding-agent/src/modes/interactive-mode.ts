@@ -2974,6 +2974,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				);
 			}),
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
+			// A close, a flush or a switch that waits for writes says so from SESSION_WAIT_NOTICE_AFTER_MS, long
+			// before its bound: a user who sees nothing takes a wait for a hang and kills the process.
+			this.sessionManager.onWaitNotice(line => this.showWarning(`Session: ${line}`)),
 			// The storage provider's warnings, the ones it raised before this mode started first.
 			attachStorageUserWarnings(message => this.showWarning(message)),
 			this.sessionManager.onSessionNameChanged(() => {

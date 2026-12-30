@@ -137,6 +137,7 @@ import {
 	isSessionExclusive,
 	SessionManager,
 	SessionMoveRefusedError,
+	sessionWritesNotLanded,
 } from "./session/session-manager";
 import {
 	defaultSessionStorage,
@@ -2143,6 +2144,29 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
+/**
+ * {@link disposeSessionQuietly}, except that a dispose which gave up on writes says so and makes the exit status
+ * non-zero: the process is about to end, and those writes are the user's words. Returns the status to exit with,
+ * `exitCode` itself for every other failure, which print mode has already reported (issue #11493).
+ */
+export async function disposeSessionReportingLoss(
+	session: AgentSession,
+	exitCode: number,
+	write: (line: string) => void = line => process.stderr.write(line),
+): Promise<number> {
+	try {
+		await session.dispose();
+		return exitCode;
+	} catch (error) {
+		const paths = sessionWritesNotLanded(error);
+		if (paths.length === 0) return exitCode;
+		write(
+			`Error: exiting with writes that may not have landed on ${paths.join(", ")}: ${error instanceof Error ? error.message : String(error)}\n`,
+		);
+		return exitCode === 0 ? 1 : exitCode;
+	}
+}
+
 export async function runRootCommand(
 	parsed: Args,
 	rawArgs: string[],
@@ -3321,9 +3345,9 @@ export async function runRootCommand(
 				if ($env.PI_TIMING) {
 					logger.printTimings();
 				}
-				await disposeSessionQuietly(session);
+				const exitAfterDispose = await disposeSessionReportingLoss(session, exitCode);
 				stopThemeWatcher();
-				await postmortem.quit(exitCode);
+				await postmortem.quit(exitAfterDispose);
 			}
 		}
 	} catch (error) {

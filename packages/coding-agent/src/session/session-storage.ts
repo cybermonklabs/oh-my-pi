@@ -1020,6 +1020,12 @@ export interface TranscriptDirectorySnapshot {
  */
 export type SessionStoragePresence = "present" | "absent" | "unknown";
 
+/** A store operation long enough to be worth saying while it waits: see {@link SessionStorage.saysOwnWaits}. */
+export type SessionStoreWait = "drain" | "drainSessions";
+
+/** Which {@link SessionStoreWait}s a store says itself; an operation it leaves out is said by its caller. */
+export type SessionStoreWaitsSaid = Partial<Record<SessionStoreWait, true>>;
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -1510,6 +1516,59 @@ export interface SessionStorage {
 	 * reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
+	/**
+	 * Wait until one look at the store finds no write queued on the session files that `files` returns, nor on their
+	 * subagents' transcripts. `files` is called again at each look, so a session or a write added during a wait
+	 * counts too. A write of any other session is not waited for. Reports no failure and takes none: each stays for
+	 * its own path's {@link drain}. For an owner that closes, after which the process may exit, so the wait is
+	 * bounded: `boundMs` ends it, and so does `giveUp` (the caller's claim on the session is gone, so no write of
+	 * it can land validly). The result names the session files that still had a write queued then (empty when the
+	 * look found none). A store whose writes are complete when the call returns omits this method, and a store that
+	 * queues writes and omits it is drained as a whole at a close.
+	 */
+	drainSessions?(
+		files: () => readonly string[],
+		options?: {
+			boundMs?: number;
+			giveUp?: () => boolean;
+			/**
+			 * A path this scan may not WAIT for, although it is under one of `files`'s trees: the caller reports it
+			 * rather than waiting (a session this manager left, which another writer now holds). Its writes still
+			 * run; this scan simply does not stand behind them.
+			 */
+			skip?: (path: string) => boolean;
+		},
+	): Promise<readonly string[]>;
+	/**
+	 * The paths with a write queued now that has not settled, for an operator or a session to read before it ends
+	 * anything. Read-only: it waits for nothing and takes no failure. A store whose writes are complete when the
+	 * call returns omits it.
+	 */
+	pendingWritePaths?(): readonly string[];
+	/**
+	 * The paths holding a write failure that no {@link drain} has reported yet, read without taking it: the
+	 * manager that owns the session must still learn of it from its own drain. For a close, which can then say
+	 * that a refusal is there without taking the report away from that manager, and for an operator asking what
+	 * the store is holding. A store whose writes are complete when the call returns omits it.
+	 */
+	refusedWritePaths?(): readonly string[];
+	/**
+	 * The path this store recorded `error` under, for a caller that caught it from the drain of ANOTHER path:
+	 * {@link drain} reports a failure on another path while no write has landed since it, and a close that
+	 * reported such a hint under its own key named a session that had refused nothing. `undefined` for an error
+	 * this store never recorded. A store that keeps no such record omits it.
+	 */
+	refusalPath?(error: unknown): string | undefined;
+	/**
+	 * The store operations whose waits this store says itself, so a caller does not log them a second time. A
+	 * store that leaves one out gets its caller's line instead: a close waiting in a store nobody speaks for is
+	 * the fault this record exists to stop, and silence is the one failure nobody can notice.
+	 *
+	 * Per OPERATION, not per store: a subclass can override one drain and add a wait of its own inside it (the
+	 * SQL store waits for a claim release after the indexed drain), so a store that says one and not the other
+	 * names only the one it says. Omitted entirely by a store that says nothing, which is the safe default.
+	 */
+	readonly saysOwnWaits?: SessionStoreWaitsSaid;
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start

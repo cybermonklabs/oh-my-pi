@@ -114,7 +114,7 @@ export function liveLeaseClients(): number {
  * (`caching_sha2_password`) needs for its first login there: only a client of a
  * login the test made and drops gets it, never one of the URL's own login.
  */
-function leaseClient(
+export function leaseClient(
 	dsn: string,
 	max: number = SESSION_SQL_POOL_MAX,
 	{
@@ -717,6 +717,12 @@ export interface LeaseDb extends AsyncDisposable {
 			 * and says why; such a case is not evidence about behaviour at the deployed width.
 			 */
 			poolMax?: number;
+			/**
+			 * With it, the store's reads get a client of their own of this many connections
+			 * (`SqlSessionStorageOptions.readClient`), wrapped by `wrap` too, as the CLI opens it at
+			 * `SESSION_SQL_READ_POOL_MAX`. Without it the reads share the store's client.
+			 */
+			readPoolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -964,7 +970,7 @@ function startLeaseDb(
 		() => true,
 		() => false,
 	);
-	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
+	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient; readClient: SqlClient | undefined }> = [];
 	const placeholder = (index: number): string => (adapter === "postgres" ? `$${index}` : "?");
 	const sql = async (query: string, values: unknown[] = []): Promise<Array<Record<string, unknown>>> =>
 		(await adminClient().unsafe(
@@ -983,12 +989,15 @@ function startLeaseDb(
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const { dsn: storeDsn, wrap, load, poolMax, readPoolMax, ...storeOptions } = options;
 			const client = fixtureClient(storeDsn ?? dsn, poolMax);
+			const readClient =
+				readPoolMax === undefined || adapter === "sqlite" ? undefined : fixtureClient(storeDsn ?? dsn, readPoolMax);
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
 					client: wrap ? wrap(client) : client,
+					readClient: readClient && wrap ? wrap(readClient) : readClient,
 					table,
 					leaseTable,
 					claims: true,
@@ -996,9 +1005,10 @@ function startLeaseDb(
 				});
 			} catch (error) {
 				await endLeaseClient(client);
+				if (readClient) await endLeaseClient(readClient);
 				throw error;
 			}
-			stores.push({ storage, client });
+			stores.push({ storage, client, readClient });
 			if (load !== false) await storage.refresh();
 			return storage;
 		},
@@ -1101,13 +1111,14 @@ function startLeaseDb(
 			// Disposed last: the admin connection, the fixture's login and the fixture's directory.
 			cleanup.defer(() => resources.disposeAsync());
 			cleanup.defer(() => dropSessionStoreTables(adminClient(), table, leaseTable));
-			for (const { storage, client } of stores) {
+			for (const { storage, client, readClient } of stores) {
 				cleanup.defer(async () => {
 					try {
 						await storage.releaseHeldClaims?.();
 						await storage.drain().catch(() => undefined);
 					} finally {
 						await endLeaseClient(client);
+						if (readClient) await endLeaseClient(readClient);
 					}
 				});
 			}
@@ -1451,25 +1462,27 @@ export interface GatedClient {
  * `client`, whose transactions (on PostgreSQL, its reserved connections)
  * pause right after (or, with `when: "before"`, right before) the statement
  * `pause` matches, until the test opens the gate: so a write transaction
- * stays open with the test choosing how long.
+ * stays open with the test choosing how long. A function `pause` sees the
+ * statement's values too, so one row's insert can be held and another's not.
  */
 export function gatedClient(
 	client: SqlSessionStorageClient,
-	pause: RegExp,
+	pause: RegExp | ((query: string, values: unknown[] | undefined) => boolean),
 	when: "before" | "after" = "after",
 ): GatedClient {
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
-	const hold = async (query: string): Promise<void> => {
-		if (!gate || !pause.test(query)) return;
+	const matches = typeof pause === "function" ? pause : (query: string) => pause.test(query);
+	const hold = async (query: string, values: unknown[] | undefined): Promise<void> => {
+		if (!gate || !matches(query, values)) return;
 		reached.resolve();
 		await gate.promise;
 	};
 	const gated = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
-			if (when === "before") await hold(query);
+			if (when === "before") await hold(query, values);
 			const result = await executor.unsafe(query, values);
-			if (when === "after") await hold(query);
+			if (when === "after") await hold(query, values);
 			return result;
 		},
 	});
