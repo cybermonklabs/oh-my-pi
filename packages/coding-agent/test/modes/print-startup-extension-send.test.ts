@@ -376,4 +376,39 @@ describe("print mode extension startup with a real session", () => {
 		expect(((await sent) as Error).message).toBe(STOPPED);
 		expect(session.sessionName).toBeUndefined();
 	}, 60_000);
+
+	test("P7: a deadline already past does not cut a startup that left nothing running", async () => {
+		let started = false;
+		const { mock, stderr, stdout, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", async () => {
+					await Promise.resolve();
+					started = true;
+				});
+			},
+		);
+		const exitCode = await run({ messages: ["first prompt"], deadline: Date.now() - 1 });
+		expect(started).toBe(true);
+		expect(stderr.join("")).not.toContain("made at startup");
+		// The command-line prompt meets --max-time as it does without extensions.
+		expect(mock.calls).toHaveLength(1);
+		expect({ exitCode, stdout: stdout.join("") }).toEqual({ exitCode: 0, stdout: "answered\n" });
+	}, 60_000);
+
+	test("P8: a deadline already past stops a startup send and fails the run", async () => {
+		let sent: Promise<unknown> | undefined;
+		const { mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", () => {
+					sent = pi.sendUserInput("startup task").catch((error: unknown) => error);
+				});
+			},
+		);
+		expect(await run({ messages: ["first prompt"], deadline: Date.now() - 1 })).toBe(1);
+		expect(stderr.join("")).toContain("--max-time reached before the extension sends made at startup ended");
+		expect(((await sent) as Error).message).toBe(STOPPED);
+		expect(mock.calls).toHaveLength(0);
+	}, 60_000);
 });
