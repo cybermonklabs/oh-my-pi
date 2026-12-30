@@ -332,6 +332,12 @@ interface DialectQueries {
 	 * - `size`, when `@expected` is not null (a store that claims sessions):
 	 *   the session row's `byte_len`, row-locked, waiting for another
 	 *   writer's lock of the row as {@link lockSize} does;
+	 * - with `idRows`, `held`: the session row's `ctid`, locked `FOR NO KEY
+	 *   UPDATE`, the lock `grown`'s update takes, when the snapshot's version
+	 *   of the row holds at most {@link SESSION_HEADER_PREFIX_BYTES} bytes (no
+	 *   other append reads `earlier`). At READ COMMITTED the lock follows the
+	 *   row to its newest version, so `held` is where the version `grown`
+	 *   updates is;
 	 * - `grown`: the session row grown by `@len` bytes, with `mtime_ms` set to
 	 *   `@mtime` (inserted when missing), when no size was expected or `size`
 	 *   found it (a missing row counting as 0);
@@ -353,11 +359,14 @@ interface DialectQueries {
 	 *   reads it ({@link pgSessionHeader}). Those bytes, and their newlines,
 	 *   are read from the snapshot, which the statement takes before it waits
 	 *   for the session row's lock, so they count only when the snapshot holds
-	 *   the version of the row `grown` updated (`fresh`: that version's `xmax`
-	 *   is the `xmin` of the version `grown` wrote, the transaction ID of the
-	 *   opening's savepoint; `pg_current_xact_id()` names the top transaction,
-	 *   never the savepoint). Otherwise another writer changed the file
-	 *   meanwhile, and the statement answers `stale`; where a line the rule
+	 *   the version of the row `grown` updated (`fresh`: the snapshot's version
+	 *   is at `held`). Not by `xmax`: when another transaction held a key-share
+	 *   lock of that version, or a released savepoint a lock, the update keeps
+	 *   that lock with itself in a MultiXact, whose ID is no transaction's, and
+	 *   PostgreSQL counts MultiXact IDs apart from transaction IDs, so one can
+	 *   equal the ID of the transaction that writes the new version while
+	 *   another writer's update set it. Otherwise another writer changed the
+	 *   file meanwhile, and the statement answers `stale`; where a line the rule
 	 *   reads is one the statement cannot read as `JSON.parse` does (nested
 	 *   more than {@link PG_HEADER_PARSE_NESTING} levels, or JSON `jsonb`
 	 *   refuses), or names an id whose length it cannot tell, and on a
@@ -368,15 +377,16 @@ interface DialectQueries {
 	 *   share-locked in `sha256` order (as {@link lockBlobs} locks them), and
 	 *   `referenced`: the references of `@path` to those blobs.
 	 * A step runs after each step it reads. The row it returns reads `size`,
-	 * `grown` and `locked`, in that order, so the session row's lock comes
-	 * first and the blob rows' share locks next; the steps no other step reads
-	 * (`appended`, the id row's and `referenced`) run after it, in an order
-	 * PostgreSQL leaves open (PostgreSQL 18 runs `referenced`, then the id
-	 * row's, then `appended`). So the references follow the blob locks, and
-	 * the id row and the parts follow the session row's lock, as the store's
-	 * lock order asks (docs/session.md, "Races"), and come after the blob
-	 * locks too: every writer of a path's id row and parts holds the path's
-	 * session row first, which the statement holds, so it never waits for them.
+	 * `grown` (which reads `held`) and `locked`, in that order, so the session
+	 * row's lock comes first and the blob rows' share locks next; the steps no
+	 * other step reads (`appended`, the id row's and `referenced`) run after
+	 * it, in an order PostgreSQL leaves open (PostgreSQL 18 runs `referenced`,
+	 * then the id row's, then `appended`). So the references follow the blob
+	 * locks, and the id row and the parts follow the session row's lock, as
+	 * the store's lock order asks (docs/session.md, "Races"), and come after
+	 * the blob locks too: every writer of a path's id row and parts holds the
+	 * path's session row first, which the statement holds, so it never waits
+	 * for them.
 	 * Nothing changes when the row did not grow. The one row it returns holds
 	 * `size` (null with no size check, or no row), `byte_len` (the grown
 	 * size, null when the size check refused the append), `locked` (the
@@ -2420,23 +2430,30 @@ function buildQueries(
 		// The id row rule, for bytes that land inside the header window, read after `grown` locked and updated the
 		// session row: the bytes before them as the statement's snapshot holds them (the row's own content, then its
 		// parts), and their newlines, which count only when that snapshot holds the version of the row `grown`
-		// updated (`fresh`: that version's `xmax` is the `xmin` of the version `grown` wrote, the transaction ID of
-		// the opening's savepoint; `pg_current_xact_id()` names the top transaction, never the savepoint). The
-		// snapshot is taken before the upsert waits for the row's lock, so a write another store commits meanwhile
-		// changes bytes it still shows; then the statement answers `stale` and the store reads them in statements of
-		// their own, after the lock. With fewer than two newlines, the header they and the start of the new bytes
-		// (the parts that start within the window) make, read on a UTF8 database only (see pgSessionHeader), unless
-		// a line the rule reads is one the statement cannot read as `JSON.parse` does: then, as on any other
-		// database, it answers `undecided`, and the store applies the rule after it, as for `stale`. `named` is the
-		// id the bytes give the file: the store's `@sid` for bytes that land at offset 0 where it read one
-		// (`@sid_read`: it expected them there), else the header's when they complete the header line the bytes
-		// before them left incomplete (no newline in them, or one that ends a title slot). Bytes that land at
-		// offset 0 where the store read no `@sid` answer `undecided` too.
+		// updated (`fresh`: the snapshot's version is at `held`'s `ctid`). `held` locks the row as `grown`'s update
+		// does (FOR NO KEY UPDATE) before that update (`grown` reads it); at READ COMMITTED the lock follows the row
+		// to its newest version, which `grown` then updates. Not by `xmax`: where another transaction holds a
+		// key-share lock of the version updated, or a released savepoint a lock, the update leaves a MultiXact ID
+		// there, which PostgreSQL counts apart from transaction IDs, so it can equal the ID of the savepoint that
+		// writes the new version after another writer's update. `held` locks only a row whose snapshot version holds
+		// at most the header window: no other append reads `earlier`. The snapshot is taken before the statement
+		// waits for the row's lock, so a write another store commits meanwhile changes bytes it still shows; then
+		// the statement answers `stale` and the store reads them in statements of their own, after the lock. With
+		// fewer than two newlines, the header they and the start of the new bytes (the parts that start within the
+		// window) make, read on a UTF8 database only (see pgSessionHeader), unless a line the rule reads is one the
+		// statement cannot read as `JSON.parse` does: then, as on any other database, it answers `undecided`, and
+		// the store applies the rule after it, as for `stale`. `named` is the id the bytes give the file: the
+		// store's `@sid` for bytes that land at offset 0 where it read one (`@sid_read`: it expected them there),
+		// else the header's when they complete the header line the bytes before them left incomplete (no newline in
+		// them, or one that ends a title slot). Bytes that land at offset 0 where the store read no `@sid` answer
+		// `undecided` too.
+		const held =
+			`held AS MATERIALIZED (SELECT ctid FROM ${table} WHERE path = @path ` +
+			`AND byte_len <= ${SESSION_HEADER_PREFIX_BYTES} FOR NO KEY UPDATE), `;
 		const sidRead = "CAST(@sid_read AS boolean)";
 		const idRule =
 			`earlier AS (SELECT b.fresh, b.bytes, ${newlineCount("b.bytes")} AS newlines FROM (SELECT ` +
-			`EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = @path ` +
-			"AND r.xmax = grown.row_xid) AS fresh, " +
+			`EXISTS (SELECT 1 FROM ${table} AS r, held AS h WHERE r.path = @path AND r.ctid = h.ctid) AS fresh, ` +
 			`coalesce((SELECT r.content FROM ${table} AS r WHERE r.path = @path), '') || ` +
 			`coalesce((SELECT string_agg(p.content, '' ORDER BY p.start_offset) FROM ${parts} AS p ` +
 			`WHERE p.path = @path AND p.start_offset < ${start}), '') AS bytes FROM grown WHERE ${len} > 0 ` +
@@ -2458,10 +2475,12 @@ function buildQueries(
 		const made = sql(
 			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
 				"FOR UPDATE), " +
+				(idRows ? held : "") +
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
+				(idRows ? "FROM (SELECT) AS one LEFT JOIN held ON true " : "") +
 				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
-				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
+				`${growOnConflict} RETURNING byte_len), ` +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
