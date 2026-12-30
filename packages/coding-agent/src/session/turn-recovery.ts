@@ -80,6 +80,7 @@ import {
 	parseComposerPrediction,
 	renderComposerPredictionPrompt,
 } from "./composer-prediction";
+import { cfgCompactionEnabled } from "./context-settings";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
 	classifyPreciseStop,
@@ -2871,21 +2872,33 @@ export class TurnRecovery {
 					getModelPricingStatus(model) === "fixed")
 			);
 		};
-		// A fallback whose window cannot hold the context is never moved to (issue #8065). The requested model and the
-		// route that serves are asked whatever their occupancy: a context over their window compacts for them.
+		// A fallback whose window cannot hold the context is not moved to (issue #8065). The requested model and the
+		// route that serves are asked whatever their occupancy: a context over their window compacts for them. A new
+		// turn that no fitting model can serve now goes to another one too, where automatic compaction makes room.
+		const router = this.#host.modelRouter();
+		const mayCompact = !this.isRetrying && cfgCompactionEnabled.get(this.#host.settings);
 		const fitting = new Map<RouteCandidate, boolean>();
-		const unfit = (candidate: RouteCandidate): boolean => {
-			if (candidate.requested || formatModelStringWithRouting(candidate.model) === servingRoute) return false;
-			let fits = fitting.get(candidate);
-			if (fits === undefined) {
-				fits = this.#host.contextFitsModel(candidate.model, failed);
-				fitting.set(candidate, fits);
+		const fits = (candidate: RouteCandidate): boolean => {
+			if (candidate.requested || formatModelStringWithRouting(candidate.model) === servingRoute) return true;
+			let fit = fitting.get(candidate);
+			if (fit === undefined) {
+				fit = this.#host.contextFitsModel(candidate.model, failed);
+				fitting.set(candidate, fit);
 			}
-			if (!fits && this.#retryAttempt > 0) {
+			return fit;
+		};
+		let anotherFits: boolean | undefined;
+		const unfit = (candidate: RouteCandidate): boolean => {
+			if (fits(candidate)) return false;
+			if (this.isRetrying) {
 				const skipped = `${candidate.model.provider}/${candidate.model.id}`;
 				if (!this.#contextFitRejections.includes(skipped)) this.#contextFitRejections.push(skipped);
 			}
-			return !fits;
+			if (!mayCompact) return true;
+			anotherFits ??= candidates.some(
+				other => !turnExcludes(other) && router.cooldownOf(other) === undefined && fits(other),
+			);
+			return anotherFits;
 		};
 		return {
 			candidates,
@@ -2899,8 +2912,9 @@ export class TurnRecovery {
 
 	/**
 	 * The usage test of a route choice. The check before a model call judges the requested model
-	 * ({@link maybeApplyUsageAwareFallback}); once a fallback stands in for it, it serves again only on a healthy
-	 * reading. A fallback at its reserve or spent serves only when no candidate after it can.
+	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here: it serves again once no
+	 * reading shows its usage spent or at the reserve, and after a move for its usage only on a healthy reading.
+	 * A fallback at its reserve or spent serves only when no candidate after it can.
 	 */
 	async #admitsUsage(
 		candidate: RouteCandidate,
@@ -2909,8 +2923,9 @@ export class TurnRecovery {
 		const route = formatModelStringWithRouting(candidate.model);
 		if (candidate.requested) {
 			const left = this.#usageLeft?.route === route ? this.#usageLeft : undefined;
-			if (!left) return true;
+			if (!left && !candidate.returning) return true;
 			const health = await this.#readCandidateUsage(candidate.model, signal);
+			if (!left) return health?.state === "depleted" || health?.state === "reserve" ? "spent" : true;
 			if (health) left.resetsAt = earliestUsageReset(health, Date.now());
 			left.recovered = health?.state === "healthy";
 			return left.recovered || "spent";

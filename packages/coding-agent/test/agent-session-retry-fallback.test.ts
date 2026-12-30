@@ -3196,6 +3196,26 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it.each([
+		{ name: "goes to the only fallback that can serve, too small for the context, with", compacts: true },
+		{ name: "stops rather than send a fallback a context too large for it, without", compacts: false },
+	])("a new turn on a cooling model $name automatic compaction", async ({ compacts }) => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "compaction.enabled": compacts, "contextPromotion.enabled": false },
+			respond: { [SONNET]: [{ content: [BIG_TEXT] }] },
+		});
+		await turn(session, "Grow the context past the fallback's window");
+		h.registry.suppressSelector(SONNET, Date.now() + 3_600_000, { cause: "error: overloaded" });
+
+		await turn(session, "Continue");
+
+		expect(requested.slice(1)).toEqual(compacts ? [MINI] : []);
+		expect(events("agent_end").at(-1)?.stop?.code).toBe(compacts ? undefined : "model_cooldown");
+	});
+
+	it.each([
 		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
 		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
 	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back }) => {

@@ -17384,15 +17384,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Takes the requested model's row from the catalog again, so a return to it serves with the current window. */
+	/**
+	 * Takes the requested model's row from the catalog again when its window, inputs, price class or pass speeds changed,
+	 * so a return to it serves with the current ones.
+	 */
 	#refreshRequestedModel(): void {
 		const requested = this.#requestedModel;
 		const found = requested && this.#modelRegistry.find(requested.provider, requested.id);
-		if (found) {
-			this.#requestedModel = this.#modelRegistry.fitContextWindow(
-				withUpstreamPinOf(found, requested),
-				this.settings,
-			);
+		if (!found) return;
+		const refreshed = this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, requested), this.settings);
+		if (
+			refreshed.contextWindow !== requested.contextWindow ||
+			refreshed.input.join() !== requested.input.join() ||
+			refreshed.pricingStatus !== requested.pricingStatus ||
+			refreshed.serviceTiers?.join() !== requested.serviceTiers?.join()
+		) {
+			this.#requestedModel = refreshed;
 		}
 	}
 
@@ -17659,6 +17666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!cfgRetryUsageAwareFallback.get(this.settings) && !leaves(this.#router.chooseNow(request))) return false;
 			const generation = this.#promptGeneration;
 			const answer = await this.#router.choose({ ...request, signal });
+			if (this.requestedModel !== requested) return this.#leavesRunRoute(signal);
 			if (!leaves(answer) || this.#promptGeneration !== generation || !mayStart()) return false;
 		}
 		this.#routeLeftInRun = this.#runEpoch;
@@ -19369,9 +19377,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * once and retry.
 	 */
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
+		const keyless = this.sessionManager.servedByFallback();
 		const resolve = (): Model | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+				const restored = resolveSessionModelSelector(this.#modelRegistry, selector, { keyless });
 				if (restored) return restored.model;
 			}
 			return undefined;

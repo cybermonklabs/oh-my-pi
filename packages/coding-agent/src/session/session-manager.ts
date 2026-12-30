@@ -5229,6 +5229,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether the branch's newest model change is the router's move to a fallback: the requested model may then have
+	 * no credential, and a restore keeps it, since the next run's route serves the session.
+	 */
+	servedByFallback(): boolean {
+		const newest = this.#index.branchView().findLast(entry => entry.type === "model_change");
+		return newest?.type === "model_change" && isRouterModelChange(newest) && newest.resolvedModelIsFallback === true;
+	}
+
+	/**
 	 * The newest model change on the current branch when it selected a model for
 	 * this session only (`temporary`, or a prewalk handoff); undefined when the
 	 * newest change assigned a role, was a context promotion, or none was recorded.

@@ -985,6 +985,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(PICKED);
 	});
 
+	test.each(["default", "slow"])(
+		"a session of the %s role that starts on a fallback saves the model asked for, and a resume asks for it again",
+		async role => {
+			const fallback = "openai/gpt-4o";
+			const roles = { default: role === "default" ? `${SONNET}:high` : fallback, [role]: `${SONNET}:high` };
+			const settings = () => withRoles(roles, { "retry.fallbackChains": { [role]: [fallback] } });
+			const modelPattern = role === "default" ? undefined : role;
+			const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			const keyless = authed(["openai"]);
+			const first = await start({ ...keyless, settings: settings(), modelPattern, sessionManager });
+			expect(modelKey(first.session.model)).toBe(fallback);
+			expect(modelKey(first.session.requestedModel)).toBe(SONNET);
+			expect(sessionManager.buildSessionContext()).toMatchObject({
+				models: { default: SONNET },
+				configuredThinkingLevel: Effort.High,
+			});
+
+			const resumed = await start({ ...keyless, settings: settings(), sessionManager });
+			expect(modelKey(resumed.session.requestedModel)).toBe(SONNET);
+			expect(resumed.session.configuredThinkingLevel()).toBe(Effort.High);
+		},
+	);
+
 	test.each(["pending", "failed"])(
 		"selects the settings default model without waiting for %s usage prefetch or validating auth",
 		async prefetchState => {

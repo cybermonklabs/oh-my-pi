@@ -236,6 +236,32 @@ describe("a return to the requested model inside a run", () => {
 		expect(lastAssistant(session).content).toMatchObject([{ type: "text", text: "done" }]);
 	});
 
+	it("does not happen when the fallback that serves is picked while the return reads its key", async () => {
+		const advance = frozenClock();
+		let stepped = false;
+		const { call, ...tools } = stepTool(() => {
+			advance(HOUR);
+			stepped = true;
+		});
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: NO_RETRY,
+			...tools,
+			respond: { [SONNET]: [LONG_LIMIT], [MINI]: [{ content: [call("one")] }] },
+		});
+		const getApiKey = h.registry.getApiKey.bind(h.registry);
+		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (stepped && sel(model) === SONNET) {
+				stepped = false;
+				await session.setModelTemporary(bundled(MINI));
+			}
+			return getApiKey(model, sessionId, options);
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI, MINI]);
+		expect(events("agent_start")).toHaveLength(2);
+	});
+
 	it("waits for the next turn when a turn on the fallback fails, however long ago the cooldown ended", async () => {
 		const advance = frozenClock();
 		const { session, requested } = h.fallback({
@@ -655,6 +681,24 @@ describe("the usage check of a run", () => {
 		await turn(run.session);
 		expect(preparedOn).toEqual([SONNET]);
 		expect(run.requested).toEqual([MINI]);
+	});
+
+	it("a return waits until the requested model's usage is no longer spent", async () => {
+		const advance = frozenClock();
+		let spent = false;
+		stubUsage(provider => (spent && provider === "anthropic" ? "depleted" : "healthy"));
+		const { call, ...tools } = stepTool(step => {
+			advance(HOUR);
+			spent = step === "one";
+		});
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...NO_RETRY, "retry.usageAwareFallback": true },
+			...tools,
+			respond: { [SONNET]: [LONG_LIMIT], [MINI]: [{ content: [call("one")] }, { content: [call("two")] }] },
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
 	});
 
 	it("a refused prompt gives back the context it took for its turn", async () => {

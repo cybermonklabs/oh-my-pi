@@ -344,6 +344,11 @@ The return to the requested model after such an entry is one more entry under th
 role `fallback`, marked `fallbackReturn: true` and without
 `resolvedModelIsFallback`. Restores pass over both.
 
+A session that starts on a fallback records the requested model under its own role
+first, with its thinking level, and then the move. While a move is the newest
+`model_change`, a restore keeps a requested model without credentials: its fallback
+chain serves the next run.
+
 Anonymized exports keep `from` with the same model-identity rule as `model`,
 keep `trigger`, and redact `reason` like `errorMessage`, since a provider error
 can echo request content.

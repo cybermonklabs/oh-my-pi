@@ -51,6 +51,7 @@ import {
 	writesToolCallsAsText,
 } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -300,6 +301,7 @@ import {
 import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "./session/session-entries";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
@@ -366,10 +368,12 @@ import type { StructuredSubagentSchemaMode } from "./task/task-details";
 import {
 	AUTO_THINKING,
 	concreteThinkingLevel,
+	effortCeilingFor,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	parseThinkingLevel,
 	resolveConfiguredThinkingLevel,
+	resolveThinkingLevelForModelWithinCeiling,
 	shouldDisableReasoning,
 	type ThinkingLevelCeiling,
 	toReasoningEffort,
@@ -2647,6 +2651,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					sessionManager.getLastModelChangeRole({ skipRouterMoves: true }),
 				)
 			: [];
+	const restoreKeyless = { keyless: sessionManager.servedByFallback() };
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
@@ -2719,7 +2724,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
-				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
+				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr, restoreKeyless);
 				if (restored) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
@@ -3821,7 +3826,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i], restoreKeyless);
 					if (restored) {
 						const restoredModel = restored.model;
 						model = restoredModel;
@@ -6064,9 +6069,41 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The retry role follows the explicit default entry, as the task executor records it,
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
 		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole;
-		const recordInitialModelChange = (initialModel: string) => {
-			sessionManager.appendModelChange(initialModel);
-			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
+		// A session that starts on a fallback records the model it stands in for, then the move, as a run's route does.
+		const requestedModel = initialFallbackPrimary ?? model;
+		const requestedThinkingLevel =
+			initialFallbackPrimary && initialRetryFallback?.originalThinkingLevel !== undefined
+				? resolveThinkingLevelForModelWithinCeiling(
+						initialFallbackPrimary,
+						initialRetryFallback.originalThinkingLevel,
+						effortCeilingFor(options.thinkingLevelCeiling, initialFallbackPrimary),
+					)
+				: autoThinking
+					? AUTO_THINKING
+					: effectiveThinkingLevel;
+		const recordInitialModelChange = (initialModel: Model) => {
+			const route = formatModelStringWithRouting(initialModel);
+			sessionManager.appendModelChange(route);
+			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(route, retryRole);
+		};
+		// Do not write the `auto` selector before the first turn resolves; auto
+		// classification persists its concrete effort once a real user turn runs.
+		const recordInitialThinkingLevel = () => {
+			if (requestedThinkingLevel !== AUTO_THINKING) sessionManager.appendThinkingLevelChange(requestedThinkingLevel);
+		};
+		const recordInitialFallback = () => {
+			if (!initialRetryFallback || !initialFallbackPrimary || !model) return;
+			if (routedModelsAreEqual(initialFallbackPrimary, model)) return;
+			const from = formatModelStringWithRouting(initialFallbackPrimary);
+			const spent = initialRetryFallback.usageResetAt !== undefined;
+			sessionManager.appendModelChange(formatModelStringWithRouting(model), EPHEMERAL_MODEL_CHANGE_ROLE, {
+				fallback: {
+					from: formatModelSelectorValue(from, requestedThinkingLevel),
+					trigger: spent ? "usage-preflight" : "missing-credential",
+				},
+			});
+			// Directly after a move a thinking entry reads as the fallback's own, so the person's next one must not stand there.
+			recordInitialThinkingLevel();
 		};
 
 		// Restore messages if session has existing data
@@ -6084,7 +6121,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			if (requestedModel && options.modelRole) {
+				recordInitialModelChange(requestedModel);
+				recordInitialFallback();
+			}
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
@@ -6092,12 +6132,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
-			if (model) recordInitialModelChange(formatModelStringWithRouting(model));
-			if (!autoThinking) {
-				// Do not write the `auto` selector before the first turn resolves; auto
-				// classification persists its concrete effort once a real user turn runs.
-				sessionManager.appendThinkingLevelChange(effectiveThinkingLevel);
-			}
+			if (requestedModel) recordInitialModelChange(requestedModel);
+			recordInitialThinkingLevel();
+			recordInitialFallback();
 			if (persistInitialServiceTier || Object.keys(initialServiceTierByFamily).length > 0) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,

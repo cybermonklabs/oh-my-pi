@@ -44,7 +44,7 @@ The agent asks the session once per run, before the run sends or records anythin
 
 - the turn has not left already (a model whose retries failed, the requested one included; a model that refused the content; a provider whose quota a long usage limit spent),
 - has a thinking level within the session's ceiling,
-- holds the conversation in its context window, for a fallback that does not serve the session yet,
+- holds the conversation in its context window. The requested model and the one that serves compact when they do not; another fallback is taken over its window only for a new turn that no fitting model can serve, with automatic compaction on,
 - is not cooling,
 - passes `retry.usageAwareFallback`, and
 - has a credential.
@@ -57,7 +57,7 @@ A session on a fallback goes back as soon as the requested model can serve again
 
 The retries of a failed turn are that same turn, so none of them goes back, even when the requested model's cooldown ends between two of them: a chain whose models all fail ends the turn instead of starting over. After a long usage limit alone, when the chain has no model left, the turn goes on with the first of the models it left that stops cooling, within `retry.maxDelayMs`.
 
-`retry.fallbackRevertPolicy: never` keeps the session on the fallback that serves.
+With `retry.usageAwareFallback`, the return also waits while a report shows the requested model's usage spent or at the reserve. `retry.fallbackRevertPolicy: never` keeps the session on the fallback that serves.
 
 ### Cooldowns
 
