@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterAll, expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,14 +15,30 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import {
 	cleanupRedisPrefix as cleanup,
-	createRedisUserClient as userClient,
+	createRedisUserClient,
 	REDIS_KEY_REFUSAL as KEY_REFUSAL,
 	redisBaseKeyRules as baseKeyRules,
 	redisCommandStats as commandStats,
 	redisKeyState as keyState,
+	redisSentCount,
+	startPrivateRedis,
 } from "../helpers/redis-session-fixture";
 
-const URL = process.env.OMP_TEST_REDIS_URL;
+/**
+ * A row that counts SCANs counts the ones its own client sends: the storage sends SCAN from its client
+ * alone, never from a script, so that is this test's count wherever it runs. A row that counts a command
+ * a script calls (ZRANGEBYLEX, the STRLEN a read script falls back on) can read it only in the server's
+ * `INFO commandstats`, which holds every client's commands: ours and, in our pod, the 12 other test
+ * chunks' on the same Redis. Those rows are ONLY_OURS: they run on a server of this process's own, which
+ * {@link startPrivateRedis} starts whenever a shared Redis is configured, or fails the file. Every row in
+ * this file then uses that server, and the ACL users and worker processes get its URL.
+ */
+const SHARED = process.env.OMP_TEST_REDIS_URL;
+const ONLY_OURS = await startPrivateRedis(SHARED);
+afterAll(() => ONLY_OURS?.stop());
+const URL = ONLY_OURS?.url ?? SHARED;
+/** A disposable ACL user on this file's server. */
+const userClient = (admin: RedisClient, rules: readonly string[]) => createRedisUserClient(admin, rules, URL ?? "");
 const DIR = "/sessions/p";
 const idOf = (n: number) => `01a1f600-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
 const bodyOf = (id: string, text: string) =>
@@ -262,7 +278,9 @@ async function cliSession(
 	}
 }
 
-it.skipIf(!URL)(
+// A row of ONLY_OURS: `whole.strlen` counts the STRLENs of a read with no index, which a read script
+// makes as well as the client, so it needs a server nobody else sends commands to.
+it.skipIf(!ONLY_OURS)(
 	"on a prefix nobody enabled, the head reads with SCAN and STRLEN as the base does, sends at most one command per operation the base does not send, and writes no key the base does not write",
 	async () => {
 		const admin = new RedisClient(URL!);
@@ -407,13 +425,18 @@ it.skipIf(!URL)(
 			await RedisSessionStorage.enablePathIndex({ client: operator, prefix });
 			expect(await admin.get(`${prefix}path-index`)).toMatch(/^done:/);
 			trace.length = 0;
-			const before = await commandStats(admin);
 			expect(await cliSession(reader, ["--resume", idOf(1), "--session-dir", DIR])).toBe(file);
-			const after = await commandStats(admin);
+			// The resume's own SCANs; the server's counter holds every test chunk's. A resume sends commands, so
+			// an empty record would mean the recorder is not the reader's client.
+			const resumed = [...trace];
+			expect(resumed.length).toBeGreaterThan(0);
 			expect(await reader.readText(file)).toBe(body);
 			expect(notInBase(trace).length).toBeLessThanOrEqual(1);
-			expect(delta(before, after, "scan")).toBe(0);
-			console.log("REDIS_RESUME_AFTER_ENABLE", JSON.stringify({ file, trace, scan: delta(before, after, "scan") }));
+			expect(redisSentCount(resumed, "scan")).toBe(0);
+			console.log(
+				"REDIS_RESUME_AFTER_ENABLE",
+				JSON.stringify({ file, trace, scan: redisSentCount(resumed, "scan") }),
+			);
 		} finally {
 			operator.close();
 			await cleanup(admin, prefix);
@@ -497,7 +520,9 @@ it.skipIf(!URL)(
 	60_000,
 );
 
-it.skipIf(!URL)(
+// A row of ONLY_OURS: it counts ZRANGEBYLEX and the STRLEN a read script falls back on, which a client
+// cannot see itself, so it needs a server nobody else sends commands to.
+it.skipIf(!ONLY_OURS)(
 	"an enabled prefix: a directory is one ZRANGEBYLEX of its own paths, the whole list one read of the set and the size hash, and no step runs SCAN",
 	async () => {
 		const admin = new RedisClient(URL!);
@@ -616,7 +641,9 @@ it.skipIf(!URL)(
 	60_000,
 );
 
-it.skipIf(!URL)(
+// A row of ONLY_OURS: `strlen: 0` counts the STRLEN a read script falls back on as well as the
+// client's own, so it needs a server nobody else sends commands to.
+it.skipIf(!ONLY_OURS)(
 	"on an enabled prefix a user that cannot write starts and resumes with the stored contents and no SCAN or STRLEN, and its writes stay refused",
 	async () => {
 		const admin = new RedisClient(URL!);
@@ -678,7 +705,9 @@ it.skipIf(!URL)(
 	60_000,
 );
 
-it.skipIf(!URL)(
+// A row of ONLY_OURS: the completed read's `strlen: 0` counts the STRLEN a read script falls back
+// on as well as the client's own, so it needs a server nobody else sends commands to.
+it.skipIf(!ONLY_OURS)(
 	"a paused fill: readers stay complete with SCAN while a writer keeps the index; a stopped fill counts as not done; the step run again finishes it",
 	async () => {
 		const admin = new RedisClient(URL!);
@@ -783,7 +812,9 @@ it.skipIf(!URL)(
 			const files = Array.from({ length: 6 }, (_, n) => fileOf(DIR, n));
 			for (const [n, path] of files.entries()) await older.create(path, bodyOf(idOf(n), `seeded ${n}`));
 			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-			const opened = await RedisSessionStorage.create({ client: admin, prefix });
+			// The readers' own SCANs, not the server's counter, which every test chunk on the Redis moves.
+			const trace: string[] = [];
+			const opened = await RedisSessionStorage.create({ client: tracing(admin, trace), prefix });
 			await opened.refresh();
 			expect(opened.listAllSync().sort()).toEqual([...files].sort());
 			await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
@@ -793,21 +824,21 @@ it.skipIf(!URL)(
 			await older.remove(files[1]);
 			await older.rename(files[2], `${DIR}/older-renamed.jsonl`);
 			const answer = await stored(admin, prefix);
-			let before = await commandStats(admin);
+			trace.length = 0;
 			await opened.refresh();
 			const fromOpened: Record<string, string> = {};
 			for (const path of opened.listAllSync().sort()) fromOpened[path] = await opened.readText(path);
-			const fromNew = await readAll(admin, prefix);
-			let after = await commandStats(admin);
+			const fromNew = await readAll(tracing(admin, trace), prefix);
 			expect(fromOpened).toEqual(answer);
 			expect(fromNew).toEqual(answer);
-			expect(delta(before, after, "scan")).toBeGreaterThan(0);
+			expect(redisSentCount(trace, "scan")).toBeGreaterThan(0);
 			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 			await consistent(admin, prefix);
-			before = await commandStats(admin);
-			expect(await readAll(admin, prefix)).toEqual(answer);
-			after = await commandStats(admin);
-			expect(delta(before, after, "scan")).toBe(0);
+			trace.length = 0;
+			expect(await readAll(tracing(admin, trace), prefix)).toEqual(answer);
+			// A whole read sends commands, so an empty record would mean the recorder is not the reader's client.
+			expect(trace.length).toBeGreaterThan(0);
+			expect(redisSentCount(trace, "scan")).toBe(0);
 		} finally {
 			await cleanup(admin, prefix);
 		}
@@ -862,10 +893,10 @@ it.skipIf(!URL)(
 			expect(await keyState(admin, prefix)).toEqual(derived);
 			expect(await admin.get(`${prefix}path-index`)).toBeNull();
 			const answer = await stored(admin, prefix);
-			const before = await commandStats(admin);
-			expect(await readAll(admin, prefix)).toEqual(answer);
-			const after = await commandStats(admin);
-			expect(delta(before, after, "scan")).toBeGreaterThan(0);
+			// This reader's own SCANs, not the server's counter, which every test chunk on the Redis moves.
+			const trace: string[] = [];
+			expect(await readAll(tracing(admin, trace), prefix)).toEqual(answer);
+			expect(redisSentCount(trace, "scan")).toBeGreaterThan(0);
 			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 			await consistent(admin, prefix);
 			console.log("REDIS_OVERTAKEN_STEP", JSON.stringify({ batches: pause.control.batches, error: String(error) }));
@@ -1026,7 +1057,7 @@ it.skipIf(!URL)(
 							submitDelayMs,
 							splitControl: process.env.OMP_TEST_REDIS_SPLIT_CONTROL === "1",
 						};
-						const env = { ...process.env };
+						const env: NodeJS.ProcessEnv = { ...process.env, OMP_TEST_REDIS_URL: URL };
 						delete env.OMP_SESSION_STORAGE;
 						delete env.OMP_SESSION_SQL_DSN_FILE;
 						delete env.OMP_SESSION_SQL_CREATE_TABLE;
@@ -1424,7 +1455,9 @@ it.skipIf(!URL)(
 	60_000,
 );
 
-it.skipIf(!URL)(
+// A row of ONLY_OURS: `strlen: 0` counts the STRLEN a read script falls back on as well as the
+// client's own, so it needs a server nobody else sends commands to.
+it.skipIf(!ONLY_OURS)(
 	"on an enabled prefix a Redis 7 reader whose key grant is read-only reads every session by EVAL_RO after one refused EVAL, with no SCAN or STRLEN, and Redis 6's reader sends no EVAL_RO",
 	async () => {
 		const admin = new RedisClient(URL!);
@@ -1799,7 +1832,7 @@ for (const enabled of [false, true]) {
 						client: tracing(observed, trace),
 						prefix,
 					});
-					const before = await commandStats(admin);
+					trace.length = 0;
 					expect(
 						await cliSession(reader, ["--resume", idOf(1), "--session-dir", DIR], async manager => {
 							expect(manager.getSessionId()).toBe(idOf(1));
@@ -1810,11 +1843,13 @@ for (const enabled of [false, true]) {
 							expect(reader.statSync(file).mtimeMs).toBe(Number(await admin.hget(`${prefix}meta`, file)));
 						}),
 					).toBe(file);
-					const after = await commandStats(admin);
 					expect(injected).toBe(true);
 					expect(pointReads).toBe(1);
 					expect(notInBase(trace).length).toBeLessThanOrEqual(1);
-					if (enabled) expect(delta(before, after, "scan")).toBe(0);
+					// This reader's own SCANs; see REDIS_DEFAULT_DIR_RESUME below for why the server's are not read.
+					// The resume sends commands, so an empty record would mean the recorder is not the reader's client.
+					expect(trace.length).toBeGreaterThan(0);
+					if (enabled) expect(redisSentCount(trace, "scan")).toBe(0);
 					console.log("REDIS_RESUME_POINT_READ", JSON.stringify({ enabled, streamed, injected, trace }));
 				} finally {
 					other.close();
@@ -1882,7 +1917,6 @@ for (const enabled of [false, true]) {
 					const reader = await RedisSessionStorage.create({ client: tracing(admin, trace), prefix });
 					const peer = await RedisSessionStorage.create({ client: peerClient, prefix });
 					let expected: string | undefined;
-					let before: Record<string, number> = {};
 					const run = cliSession(
 						reader,
 						["--resume", idOf(1)],
@@ -1903,7 +1937,6 @@ for (const enabled of [false, true]) {
 							}
 							if (enabled) await RedisSessionStorage.enablePathIndex({ client: peerClient, prefix });
 							trace.length = 0;
-							before = await commandStats(admin);
 						},
 					);
 					if (location === "missing") {
@@ -1914,12 +1947,17 @@ for (const enabled of [false, true]) {
 					} else {
 						expect(await run).toBe(expected);
 					}
-					const after = await commandStats(admin);
+					// The reader's own SCANs: `INFO commandstats` counts every client on the server, and our pod
+					// gives 13 test chunks one Redis. The storage sends SCAN from its client alone, never from a
+					// script, so this count is the server's own figure for this reader. Every resume, the missing
+					// session's too, sends a scope read, so an empty record would mean the recorder is not its client.
+					const scans = redisSentCount(trace, "scan");
+					expect(trace.length).toBeGreaterThan(0);
 					expect(notInBase(trace).length).toBeLessThanOrEqual(1);
-					if (enabled) expect(delta(before, after, "scan")).toBe(0);
+					if (enabled) expect(scans).toBe(0);
 					console.log(
 						"REDIS_DEFAULT_DIR_RESUME",
-						JSON.stringify({ enabled, location, expected, trace, scan: delta(before, after, "scan") }),
+						JSON.stringify({ enabled, location, expected, trace, scan: scans }),
 					);
 				} finally {
 					peerClient.close();
