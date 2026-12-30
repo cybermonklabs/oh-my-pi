@@ -1717,8 +1717,10 @@ export class TrayFeed {
 				return;
 			}
 			case "tray.stop": {
-				const input = this.#source();
-				const agent = this.#agent(ref, item, input);
+				// Whether it runs is read now, not from the last build: a tangent's card draws Stop it from the agent's
+				// session as its turn starts, and the tray shows that turn only at its next rebuild.
+				const input = this.#host.input();
+				const agent = this.#agent(ref, undefined, input);
 				if (agent) {
 					if (agent.status && isActive(agent.status)) this.#host.stopTurn(ref);
 					return;
@@ -1795,7 +1797,7 @@ export class TrayFeed {
 		this.#tapeTimer.unref?.();
 	}
 
-	/** What acts read: the last build's input while the tray shows, the host's input now once it is released. */
+	/** What acts other than a Stop read: the last build's input while the tray shows, the host's input now once it is released. */
 	#source(): TrayInput {
 		return this.#input ?? this.#host.input();
 	}

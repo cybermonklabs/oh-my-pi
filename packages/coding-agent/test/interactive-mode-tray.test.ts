@@ -24,7 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createRoot, isUiNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isUiNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -281,6 +281,33 @@ describe("InteractiveMode tray", () => {
 		const node = mode.shell.dock.slot("tray").view();
 		if (!isUiNode(node)) throw new Error("no tray in the dock");
 		hostAction(node, act, value);
+	}
+
+	/** An action Tern raises on the running tangents' cards. */
+	function tangentAction(act: string, value: string): void {
+		createRoot(dispose => {
+			try {
+				const node = resolveChildren(mode.shell.dock.slot("tangents").view)().find(isUiNode);
+				if (!node) throw new Error("no tangent cards in the dock");
+				hostAction(node, act, value);
+			} finally {
+				dispose();
+			}
+		});
+	}
+
+	/** Resolves once the tray lists agent `ref`'s card. A test that times out still lets go of the wait. */
+	async function trayDrew(ref: string): Promise<void> {
+		const drawn = Promise.withResolvers<void>();
+		const stop = createRoot(dispose => {
+			effect(() => {
+				if (mode.hud.tray.items().some(item => item.ref === ref)) drawn.resolve();
+			});
+			return dispose;
+		});
+		pending.push(stop);
+		await drawn.promise;
+		stop();
 	}
 
 	/** The first dock node with role `name`. */
@@ -772,6 +799,50 @@ describe("InteractiveMode tray", () => {
 		expect(warned.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("TrayNext")]);
 		mode.composer.field.handlers.onKey?.(keyEvent("up"));
 		expect(mode.composer.text()).toBe("one more thing");
+	});
+
+	it("stops a tangent from its card's Stop it before the tray shows its new turn", async () => {
+		const mode = await open();
+		const child = await working();
+		const agent = child.built;
+		sessions.push(agent);
+		sub("TrayNext", { session: agent });
+		pending.push(AgentRegistry.global().syncSessionStatus("TrayNext", agent));
+		// Its `/tan` job is over, and the tray shows it done.
+		for (const status of ["started", "completed"] as const) {
+			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, status, "Scan the configs"));
+		}
+		manager.register("task", "scan", async () => "scanned", {
+			id: "tan_1",
+			agentId: "TrayNext",
+			request: "Scan the configs",
+		});
+		await manager.getJob("tan_1")?.promise;
+		// Another tangent still runs; its card rides the transcript's end.
+		manager.register("task", "review", hold, { id: "tan_2", agentId: "TrayScan", request: "Review the diff" });
+		await trayDrew("TrayNext");
+		expect(mode.hud.tray.items().find(item => item.ref === "TrayNext")?.status).toBe("done");
+
+		// A message from the user starts its next turn. A click on the other tangent's card redraws the cards from
+		// the sessions at once; the tray shows the turn only at its next rebuild.
+		const started = Promise.withResolvers<void>();
+		pending.push(agent.subscribeRunState(state => state === "running" && started.resolve()));
+		const turn = agent.prompt("one more thing");
+		await started.promise;
+		tangentAction("tan.fold", "TrayScan");
+		const stopIt = describeDock(mode, NATIVE_TAIL)
+			.flatMap(nodes)
+			.filter(node => role(node) === "omp.tan.note" && node.key === "TrayNext")
+			.flatMap(nodes)
+			.find(node => role(node) === "omp.tan.note.tool" && node.p?.title === "Stop it");
+		expect(stopIt).toBeDefined();
+		expect(mode.hud.tray.items().find(item => item.ref === "TrayNext")?.status).toBe("done");
+		const stopped = spyOn(agent, "abort");
+
+		tangentAction("tan.stop", "TrayNext");
+		expect(stopped).toHaveBeenCalledTimes(1);
+		await turn;
+		expect(agent.isStreaming).toBe(false);
 	});
 
 	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
