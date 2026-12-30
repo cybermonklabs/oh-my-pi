@@ -3440,11 +3440,13 @@ export class ExtensionRunner {
 		}
 	}
 
+	/** `signal` ends the wait for a handler that is still pending; it and the handlers after it then answer nothing. */
 	async emitBeforeAgentStart(
 		prompt: string,
 		images: ImageContent[] | undefined,
 		systemPrompt: string[],
 		reason: BeforeAgentStartEvent["reason"] = "prompt",
+		signal?: AbortSignal,
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
@@ -3470,6 +3472,8 @@ export class ExtensionRunner {
 					ctx,
 					ext,
 					extensionHandlerTimeoutMs,
+					undefined,
+					signal,
 				);
 
 				if (handlerResult) {

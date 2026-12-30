@@ -1859,7 +1859,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		"was refused by /new and ended after it failed",
 		"was stopped",
 	] as const)(
-		"starts an agent's turn with the system prompt last sent, not with that of a prompt that %s",
+		"starts an agent's turn with the system prompt prepared for it, not with that of a prompt that %s",
 		async ending => {
 			const answered = Promise.withResolvers<void>();
 			const { session, mock } = await createSession({
@@ -1871,7 +1871,9 @@ describe("AgentSession run starts inside a session reset", () => {
 					},
 				],
 				on: pi => {
-					pi.on("before_agent_start", event => ({ systemPrompt: [`system prompt of the ${event.prompt}`] }));
+					pi.on("before_agent_start", event => ({
+						systemPrompt: [`system prompt of the ${event.prompt || event.reason}`],
+					}));
 				},
 			});
 			await session.prompt("first task");
@@ -1915,7 +1917,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			await session.waitForIdle();
 			expect(mock.calls.map(call => call.context.systemPrompt)).toEqual([
 				["system prompt of the first task"],
-				["system prompt of the first task"],
+				["system prompt of the wake"],
 			]);
 		},
 	);
