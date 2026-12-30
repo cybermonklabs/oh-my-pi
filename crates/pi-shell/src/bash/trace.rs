@@ -428,6 +428,8 @@ struct Inner {
 	root_vpid:       Option<Vpid>,
 	/// Exact membership learned from engine fork events. Engine forks
 	/// emit `run: None`; API-created subshells have their own `RunId`.
+	/// This table and the three after it hold every segment's processes
+	/// and runs, so a child an earlier segment started still folds.
 	vpids:           HashSet<Vpid>,
 	vpid_order:      VecDeque<Vpid>,
 	runs:            HashSet<RunId>,
@@ -504,15 +506,11 @@ impl EventSink for SegmentObserver {
 		if inner.sealed.is_some() {
 			return;
 		}
+		// The lineage tables span the trace, not the segment: a background
+		// child an earlier segment started may write while this one runs.
 		inner.run = Some(run);
 		inner.status = None;
 		inner.root_vpid = None;
-		inner.vpids.clear();
-		inner.vpid_order.clear();
-		inner.runs.clear();
-		inner.run_order.clear();
-		inner.forgotten.clear();
-		inner.forgotten_runs.clear();
 		inner.segment = Some(SegmentState { index: self.index, source: self.source, mapped: None });
 	}
 
@@ -608,7 +606,7 @@ impl RunTrace {
 			}
 		}
 		inner.seq += 1;
-		self.version.store(inner.seq, Ordering::Release);
+		self.version.store(inner.revision(), Ordering::Release);
 	}
 
 	/// Semantic/output revision: unchanged ⇒ the snapshot is unchanged.
@@ -742,40 +740,40 @@ impl EventSink for RunTrace {
 				inner.root_vpid = Some(ev.vpid);
 				inner.vpids.insert(ev.vpid);
 			}
-			match ev.run() {
-				Some(id) if Some(id) == inner.run || inner.runs.contains(&id) => {},
+			let forgotten = match ev.run() {
+				Some(id) if Some(id) == inner.run || inner.runs.contains(&id) => false,
 				Some(id)
 					if matches!(ev.data, EventData::RunStart { .. })
 						&& Some(ev.vpid) != inner.root_vpid
 						&& inner.vpids.contains(&ev.vpid) =>
 				{
 					inner.descendant_run(id);
+					false
 				},
-				None if inner.vpids.contains(&ev.vpid) => {},
+				None if inner.vpids.contains(&ev.vpid) => false,
 				// A run or process the lineage tables forgot, or one a
 				// forgotten process started: counted, never folded.
-				Some(id) if inner.forgotten_runs.contains(id.0) => {
-					inner.forgotten_event(ev);
-					return;
-				},
+				Some(id) if inner.forgotten_runs.contains(id.0) => true,
 				Some(id)
 					if matches!(ev.data, EventData::RunStart { .. })
 						&& inner.forgotten.contains(u64::from(ev.vpid.0)) =>
 				{
 					inner.forget_run(id);
-					inner.forgotten_event(ev);
-					return;
+					true
 				},
-				None if inner.forgotten.contains(u64::from(ev.vpid.0)) => {
-					inner.forgotten_event(ev);
-					return;
-				},
+				None if inner.forgotten.contains(u64::from(ev.vpid.0)) => true,
 				_ => return,
+			};
+			if forgotten {
+				inner.forgotten_event(ev);
+				// The counts are in the snapshot: a poll must see them move.
+				self.version.store(inner.revision(), Ordering::Release);
+				return;
 			}
 		}
 		inner.descendants(ev);
 		inner.fold(ev);
-		self.version.store(inner.seq, Ordering::Release);
+		self.version.store(inner.revision(), Ordering::Release);
 	}
 
 	fn output(&self, tag: Option<crate::bash::ids::CmdTag>, t_ns: u64, fd: i32, bytes: &[u8]) {
@@ -795,7 +793,7 @@ impl EventSink for RunTrace {
 		let t = inner.t_ns;
 		let segment = inner.segment_index();
 		inner.journal.output(seq, t, tag, fd, bytes, segment);
-		self.version.store(seq, Ordering::Release);
+		self.version.store(inner.revision(), Ordering::Release);
 	}
 
 	fn output_end(&self, t_ns: u64, fd: i32) {
@@ -808,7 +806,7 @@ impl EventSink for RunTrace {
 		if inner.journal.finish_output(seq, t, fd) {
 			inner.seq = seq;
 			inner.t_ns = t;
-			self.version.store(seq, Ordering::Release);
+			self.version.store(inner.revision(), Ordering::Release);
 		}
 	}
 }
@@ -891,6 +889,17 @@ impl Inner {
 		if !self.runs.contains(&run) && self.forgotten_runs.insert(run.0) {
 			self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 		}
+	}
+
+	/// The poll revision [`RunTrace::version`] publishes: `seq` plus the
+	/// lineage counts. All three only grow, and the snapshot holds each, so
+	/// the sum changes whenever one of them does; a forgotten process's
+	/// event moves a count and not `seq`.
+	const fn revision(&self) -> u64 {
+		self
+			.seq
+			.saturating_add(self.lineage_events)
+			.saturating_add(self.lineage_dropped)
 	}
 
 	fn segment_index(&self) -> Option<u32> {

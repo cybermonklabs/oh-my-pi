@@ -15,9 +15,9 @@ export async function readArtifactText(
 	const id = ref.startsWith("artifact://") ? ref.slice("artifact://".length) : ref;
 	const inMemory = await sessionManager.getArtifactContent(id);
 	if (inMemory !== null) return inMemory;
-	const artifactPath = await sessionManager.getArtifactPath(id);
-	if (!artifactPath) return null;
 	try {
+		const artifactPath = await sessionManager.getArtifactPath(id);
+		if (!artifactPath) return null;
 		return await Bun.file(artifactPath).text();
 	} catch (error) {
 		logger.debug("spotlight: artifact unreadable", { id, error: String(error) });

@@ -229,7 +229,7 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
-	/** Path of a session artifact, or null when it is gone. */
+	/** Path of a session artifact, or null when it is gone; rejects when the system refuses the artifact store's read. */
 	getArtifactPath(id: string): Promise<string | null>;
 	/** In-memory content of a session artifact (non-persistent sessions), or null; a worker-homed session answers asynchronously. */
 	getArtifactContent(id: string): string | null | Promise<string | null>;

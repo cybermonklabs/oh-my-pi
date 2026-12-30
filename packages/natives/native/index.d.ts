@@ -726,7 +726,9 @@ export declare class ShellHistoryReplay {
    * one a byte, the comma, after the one before ends, `seq` never
    * decreases), and their digest must equal the trailer's `indexDigest`,
    * so a change to any field of the index is refused. Reads the index and
-   * bounded windows of the artifact, no event. Throws naming the damage.
+   * bounded windows of the artifact, no event. Throws a `ShellTraceError`
+   * naming the damage, its `code` `TRACE_DAMAGED`, or `TRACE_UNREADABLE`
+   * when the system refused a read.
    */
   constructor(historyPath: string, indexPath: string)
   /**
@@ -739,8 +741,8 @@ export declare class ShellHistoryReplay {
    * other fields. Then, still off the JS thread, one pass reduces every
    * event and takes the replay's checkpoints (`prepared`), so no later
    * `present` (a first seek to the end included) reduces more than one
-   * checkpoint stride. Rejects only when the artifact is not one whole
-   * trace, naming the damage.
+   * checkpoint stride. Rejects only when the artifact cannot be read as
+   * one whole trace, with a `ShellTraceError` as the constructor throws.
    */
   static open(historyPath: string, indexPath?: string | undefined | null): Promise<ShellHistoryReplay>
   /** Events in the artifact. */

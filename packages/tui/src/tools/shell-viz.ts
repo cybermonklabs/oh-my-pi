@@ -117,13 +117,14 @@ function errorText(error: unknown): string {
 }
 
 /**
- * The native reader's error as a fault. Its message holds the OS error's own text when the system refused the read: a
- * Rust `io::Error` from the OS prints as `<description> (os error <code>)`, and the reader writes no such text for
- * bytes it cannot parse.
+ * The native reader's error as a fault, by its `code`, never its message: a file name can hold any text. The reader
+ * throws a `ShellTraceError` whose `code` is `TRACE_UNREADABLE` when the system refused a read (an OS error, such as no
+ * free file handles or no such file); any other error, `TRACE_DAMAGED` included, is damage.
  */
 export function shellHistoryFault(error: unknown): ShellHistoryFault {
 	const text = errorText(error);
-	return /\(os error -?[0-9]+\)/.test(text) ? { kind: "unreadable", error: text } : { kind: "damaged", damage: text };
+	const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+	return code === "TRACE_UNREADABLE" ? { kind: "unreadable", error: text } : { kind: "damaged", damage: text };
 }
 
 /** `source` when its header is the run `stored` previews (same script, same last revision); closes it otherwise. */

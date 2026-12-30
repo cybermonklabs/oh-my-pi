@@ -49,7 +49,10 @@ export function createToolCallBlock(ctx: InteractiveModeContext, call: ToolCallB
 	return component;
 }
 
-/** The file of a session artifact (`artifact://<id>`, or its bare id) in `sessionManager`'s store, or null when gone. */
+/**
+ * The file of a session artifact (`artifact://<id>`, or its bare id) in `sessionManager`'s store, or null when gone;
+ * rejects when the system refuses the store's read, which a replay reads again later.
+ */
 export function sessionArtifactPath(
 	sessionManager: Pick<SessionManager, "getArtifactPath">,
 	url: string,

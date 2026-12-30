@@ -66,11 +66,6 @@ impl Ranges {
 		}
 		true
 	}
-
-	/// Hold no id.
-	pub(super) fn clear(&mut self) {
-		self.ranges.clear();
-	}
 }
 
 #[cfg(test)]
@@ -126,7 +121,5 @@ mod tests {
 		assert!(set.insert(u64::MAX - 1));
 		assert_eq!(set.ranges, [(u64::MAX - 1, u64::MAX)]);
 		assert!(set.contains(u64::MAX) && !set.contains(u64::MAX - 2));
-		set.clear();
-		assert!(!set.contains(u64::MAX));
 	}
 }

@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use super::{
 	Inner, Node,
+	artifact_read::{Fault, ReadError},
 	history::{HistoryData, HistoryDrop, HistoryEvent},
 	syntax::{RootKind, SyntaxTree, UnitSyntax},
 };
@@ -28,18 +29,40 @@ use crate::bash::{
 #[cfg(test)]
 mod runtime_tests;
 
-/// Invalid persisted syntax, trace JSON, or presentation serialization.
+/// Invalid persisted syntax, trace JSON, or presentation serialization; or
+/// a trace artifact read that failed ([`Self::unreadable`] says how).
 #[derive(Debug)]
-pub struct VizError(String);
+pub struct VizError {
+	message: String,
+	fault:   Fault,
+}
+impl VizError {
+	/// The damage `message` names.
+	pub(crate) const fn damaged(message: String) -> Self {
+		Self { message, fault: Fault::Damaged }
+	}
+
+	/// Whether the system refused a read of the trace artifact or its index
+	/// (an OS error: no such file, no free file handles), so another read
+	/// may succeed; false when the bytes are not a whole trace.
+	pub fn unreadable(&self) -> bool {
+		self.fault == Fault::Unreadable
+	}
+}
 impl std::fmt::Display for VizError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(&self.0)
+		f.write_str(&self.message)
 	}
 }
 impl std::error::Error for VizError {}
 impl From<serde_json::Error> for VizError {
 	fn from(error: serde_json::Error) -> Self {
-		Self(error.to_string())
+		Self::damaged(error.to_string())
+	}
+}
+impl From<ReadError> for VizError {
+	fn from(error: ReadError) -> Self {
+		Self { message: error.message, fault: error.fault }
 	}
 }
 
@@ -255,21 +278,20 @@ impl StoredVisualization {
 				None => None,
 			};
 			if unit.source.is_none() {
-				let at = unit
-					.at
-					.ok_or_else(|| VizError("trace unit has neither source nor script origin".into()))?
-					as usize;
+				let at = unit.at.ok_or_else(|| {
+					VizError::damaged("trace unit has neither source nor script origin".into())
+				})? as usize;
 				let available = trace
 					.script
 					.get(at..)
-					.ok_or_else(|| VizError("trace unit lies outside script".into()))?;
+					.ok_or_else(|| VizError::damaged("trace unit lies outside script".into()))?;
 				let bytes = if let Some(bytes) = unit.bytes {
 					bytes as usize
 				} else if unit.syntax.is_none() {
 					let (syntax, bytes) =
 						UnitSyntax::parse_boundary(available, unit.features, &unit.aliases, unit.line)
 							.ok_or_else(|| {
-								VizError(
+								VizError::damaged(
 									"legacy trace cannot restore its announced command without its \
 									 original parser context"
 										.into(),
@@ -288,7 +310,7 @@ impl StoredVisualization {
 				unit.source = Some(BString::from(
 					available
 						.get(..bytes)
-						.ok_or_else(|| VizError("trace unit lies outside script".into()))?,
+						.ok_or_else(|| VizError::damaged("trace unit lies outside script".into()))?,
 				));
 			}
 			if unit.syntax.is_none() {
@@ -307,7 +329,7 @@ impl StoredVisualization {
 						input.line = unit.line;
 						unit.syntax = UnitSyntax::restore(&input);
 						if unit.syntax.is_none() && !unit.nodes.is_empty() && other.is_none() {
-							return Err(VizError(
+							return Err(VizError::damaged(
 								"legacy trace cannot restore its announced command without its original \
 								 parser context"
 									.into(),

@@ -39,7 +39,7 @@ import { getImageDimensions, ImageProtocol, imageFallback, TERMINAL } from "../t
 import { type Component, Container, type TUI } from "../tui";
 import { truncateToWidth } from "../utils";
 import { isReduceMotion } from "../reduce-motion";
-import { getProjectDir, isRecord, logger, sanitizeText, sanitizeTextDeep } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isRecord, logger, sanitizeText, sanitizeTextDeep, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "../theme/theme";
 import type { BashToolDetails } from "../tools/bash";
 import { ensureThemeSync, getThemeEpoch, theme } from "../theme/theme";
@@ -916,7 +916,8 @@ export class ToolExecutionComponent extends Container {
 	/**
 	 * Resolve the trace artifact's path and its index's (when the result names one) for the load `link` names, and start
 	 * its bound. A static method, so the reactions and the timer it creates close over `link` alone, never the card that
-	 * started the load.
+	 * started the load. A null path is an artifact that is gone; a lookup that rejects is a store the system refused to
+	 * read, which the next play, step or seek reads again.
 	 */
 	static #startShellHistoryLoad(
 		link: ShellHistoryLoadLink,
@@ -935,8 +936,8 @@ export class ToolExecutionComponent extends Container {
 			([historyPath, indexPath]) => {
 				if (link.card) link.card.#shellHistoryResolved(link.epoch, historyPath, indexPath);
 			},
-			() => {
-				if (link.card) link.card.#shellHistoryResolved(link.epoch, null, null);
+			error => {
+				if (link.card) link.card.#shellHistoryRefused(link.epoch, error);
 			},
 		);
 		const timer = setTimeout(() => {
@@ -1166,6 +1167,18 @@ export class ToolExecutionComponent extends Container {
 				ToolExecutionComponent.#startShellHistoryPrepare(prepare, historyPath, indexPath, stored);
 			}
 		} else ToolExecutionComponent.#startShellHistoryRebuild(link, historyPath, indexPath, stored);
+	}
+
+	/**
+	 * The paths did not resolve: the system refused to read the artifact store (no permission, no free file handles).
+	 * Like an open the system refused, the replay keeps the preview with a notice, and the next play, step or seek loads
+	 * the history again.
+	 */
+	#shellHistoryRefused(epoch: number, error: unknown): void {
+		if (epoch !== this.#shellHistoryEpoch || this.#shellHistoryLoad !== "loading") return;
+		const reason = toError(error).message;
+		logger.warn("Trace artifact lookup was refused; the next play, step or seek reads it again", { error: reason });
+		this.#shellHistorySettled({ kind: "unreadable", error: `its lookup was refused: ${reason}` });
 	}
 
 	#shellHistoryRebuilt(epoch: number, opened: ShellHistoryOpening): void {

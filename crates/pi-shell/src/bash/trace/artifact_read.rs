@@ -58,27 +58,112 @@ const INDEX_BUFFER: usize = 64 * 1024;
 /// Why an index was rebuilt when the artifact predates seek indexes.
 pub const PRE_INDEX: &str = "pre-index artifact";
 
+/// Why a read of a trace artifact or its index failed, told by the error's
+/// kind, never by its text: a file name can hold any text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+	/// The system refused the read (an OS error: no such file, no free file
+	/// handles, no permission): another read may succeed.
+	Unreadable,
+	/// The bytes are not a whole trace (a file shorter than its index says,
+	/// a malformed field): every read meets the same bytes.
+	Damaged,
+}
+
+impl Fault {
+	/// The fault of `error`: [`Self::Unreadable`] for an error the OS
+	/// returned, the fault of a [`ReadError`] it wraps, else
+	/// [`Self::Damaged`] (as `UnexpectedEof`, a short read).
+	pub fn of(error: &io::Error) -> Self {
+		if error.raw_os_error().is_some() {
+			return Self::Unreadable;
+		}
+		error
+			.get_ref()
+			.and_then(|inner| inner.downcast_ref::<ReadError>())
+			.map_or(Self::Damaged, |read| read.fault)
+	}
+}
+
+/// A failed read of a trace artifact or its index: what failed, and its
+/// [`Fault`].
+#[derive(Debug)]
+pub struct ReadError {
+	pub fault:   Fault,
+	pub message: String,
+}
+
+impl ReadError {
+	/// `error`, met while reading, as `message` says.
+	pub fn io(error: &io::Error, message: String) -> Self {
+		Self { fault: Fault::of(error), message }
+	}
+
+	/// The damage `message` names.
+	pub const fn damaged(message: String) -> Self {
+		Self { fault: Fault::Damaged, message }
+	}
+
+	/// The same fault, as `message` says.
+	fn with(self, message: String) -> Self {
+		Self { message, ..self }
+	}
+}
+
+impl std::fmt::Display for ReadError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.message)
+	}
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<String> for ReadError {
+	fn from(message: String) -> Self {
+		Self::damaged(message)
+	}
+}
+
+impl From<&str> for ReadError {
+	fn from(message: &str) -> Self {
+		Self::damaged(message.to_owned())
+	}
+}
+
+impl From<io::Error> for ReadError {
+	fn from(error: io::Error) -> Self {
+		Self::io(&error, error.to_string())
+	}
+}
+
 /// Why an artifact and its index did not open as given.
 #[derive(Debug)]
 pub enum OpenError {
 	/// The artifact is unreadable, or is not a sealed trace artifact: its
 	/// start, or the trailer after its history.
-	Artifact(String),
+	Artifact(ReadError),
 	/// The artifact holds a second `history`: damage a rebuilt index does
 	/// not repair, so a reopen refuses it rather than rebuilding.
 	Duplicate(String),
 	/// The index is unreadable or does not describe the artifact.
-	Index(String),
+	Index(ReadError),
 }
 
 impl OpenError {
-	/// The error as a message naming the file it is about.
-	pub fn message(&self, history_path: &Path, index_path: &Path) -> String {
+	/// The error naming the file it is about, with its fault.
+	pub fn read_error(self, history_path: &Path, index_path: &Path) -> ReadError {
 		match self {
-			Self::Artifact(what) | Self::Duplicate(what) => {
-				format!("trace artifact {}: {what}", history_path.display())
+			Self::Artifact(what) => {
+				let message = format!("trace artifact {}: {}", history_path.display(), what.message);
+				what.with(message)
 			},
-			Self::Index(what) => format!("trace index {}: {what}", index_path.display()),
+			Self::Duplicate(what) => {
+				ReadError::damaged(format!("trace artifact {}: {what}", history_path.display()))
+			},
+			Self::Index(what) => {
+				let message = format!("trace index {}: {}", index_path.display(), what.message);
+				what.with(message)
+			},
 		}
 	}
 }
@@ -192,9 +277,8 @@ impl ArtifactSource {
 	/// second `history`; [`OpenError::Index`] when the index is unreadable or
 	/// a record does not match the artifact.
 	pub fn open(history_path: &Path, index_path: &Path) -> Result<Self, OpenError> {
-		let history =
-			File::open(history_path).map_err(|error| OpenError::Artifact(error.to_string()))?;
-		let index = File::open(index_path).map_err(|error| OpenError::Index(error.to_string()))?;
+		let history = File::open(history_path).map_err(|error| OpenError::Artifact(error.into()))?;
+		let index = File::open(index_path).map_err(|error| OpenError::Index(error.into()))?;
 		Self::validated(history, index).map(|source| source.named(history_path))
 	}
 
@@ -208,26 +292,30 @@ impl ArtifactSource {
 	///
 	/// # Errors
 	/// The artifact is unreadable or is not one whole trace; the message
-	/// names the damage.
-	pub fn open_or_rebuild(history_path: &Path, index_path: Option<&Path>) -> Result<Self, String> {
-		let artifact = |what: &dyn std::fmt::Display| {
-			format!("trace artifact {}: {what}", history_path.display())
+	/// names the damage, and the fault says which.
+	pub fn open_or_rebuild(
+		history_path: &Path,
+		index_path: Option<&Path>,
+	) -> Result<Self, ReadError> {
+		let artifact = |what: ReadError| {
+			let message = format!("trace artifact {}: {}", history_path.display(), what.message);
+			what.with(message)
 		};
 		let reason = match index_path.map(File::open) {
 			None => "absent".to_owned(),
 			Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => "absent".to_owned(),
 			Some(Err(error)) => error.to_string(),
 			Some(Ok(index)) => {
-				let history = File::open(history_path).map_err(|error| artifact(&error))?;
+				let history = File::open(history_path).map_err(|error| artifact(error.into()))?;
 				match Self::validated(history, index) {
 					Ok(source) => return Ok(source.named(history_path)),
-					Err(OpenError::Duplicate(what)) => return Err(artifact(&what)),
-					Err(OpenError::Index(what) | OpenError::Artifact(what)) => what,
+					Err(OpenError::Duplicate(what)) => return Err(artifact(what.into())),
+					Err(OpenError::Index(what) | OpenError::Artifact(what)) => what.message,
 				}
 			},
 		};
-		let history = File::open(history_path).map_err(|error| artifact(&error))?;
-		let rebuilt = rebuild(&history, history_path).map_err(|what| artifact(&what))?;
+		let history = File::open(history_path).map_err(|error| artifact(error.into()))?;
+		let rebuilt = rebuild(&history, history_path).map_err(artifact)?;
 		Ok(Self {
 			history,
 			index: rebuilt.index,
@@ -253,42 +341,53 @@ impl ArtifactSource {
 	fn validated(history: File, index: File) -> Result<Self, OpenError> {
 		let history_len = history
 			.metadata()
-			.map_err(|error| OpenError::Artifact(error.to_string()))?
+			.map_err(|error| OpenError::Artifact(error.into()))?
 			.len();
 		let first = PREFIX.len() as u64;
 		let mut prefix = [0; PREFIX.len()];
-		if history_len < first || read_at(&history, 0, &mut prefix).is_err() || prefix != PREFIX {
-			return Err(OpenError::Artifact("does not start with {\"history\":[".into()));
+		let not_trace = || OpenError::Artifact("does not start with {\"history\":[".into());
+		if history_len < first {
+			return Err(not_trace());
+		}
+		read_at(&history, 0, &mut prefix).map_err(|error| {
+			OpenError::Artifact(ReadError::io(&error, format!("its start cannot be read: {error}")))
+		})?;
+		if prefix != PREFIX {
+			return Err(not_trace());
 		}
 		let index_len = index
 			.metadata()
-			.map_err(|error| OpenError::Index(error.to_string()))?
+			.map_err(|error| OpenError::Index(error.into()))?
 			.len();
 		if !index_len.is_multiple_of(RECORD_BYTES) {
-			return Err(OpenError::Index(format!(
-				"index is {index_len} bytes, not a multiple of {RECORD_BYTES}"
-			)));
+			return Err(OpenError::Index(
+				format!("index is {index_len} bytes, not a multiple of {RECORD_BYTES}").into(),
+			));
 		}
 		let length = index_len / RECORD_BYTES;
 		let claimed = match length.checked_sub(1) {
 			None => first,
-			Some(last) => read_records(&index, last, 1)
-				.map_err(|error| OpenError::Index(error.to_string()))?[0]
-				.end(),
+			Some(last) => {
+				read_records(&index, last, 1).map_err(|error| OpenError::Index(error.into()))?[0].end()
+			},
 		};
 		let (trailer_at, header, expected) = trailer(&history, history_len, claimed, length)?;
 		let (digest, pages) = check_records(&index, length, first, trailer_at)?;
 		match expected {
 			None => {
-				return Err(OpenError::Index(format!(
-					"the artifact's trailer holds no `{DIGEST_KEY}` to check the index against"
-				)));
+				return Err(OpenError::Index(
+					format!("the artifact's trailer holds no `{DIGEST_KEY}` to check the index against")
+						.into(),
+				));
 			},
 			Some(expected) if expected != digest => {
-				return Err(OpenError::Index(format!(
-					"the index's records digest to {digest:016x}, but the artifact's trailer says \
-					 {expected:016x}: the index does not describe this artifact"
-				)));
+				return Err(OpenError::Index(
+					format!(
+						"the index's records digest to {digest:016x}, but the artifact's trailer says \
+						 {expected:016x}: the index does not describe this artifact"
+					)
+					.into(),
+				));
 			},
 			Some(_) => {},
 		}
@@ -419,8 +518,9 @@ impl ArtifactSource {
 					previous_end = record.end();
 				}
 				buffer.resize((previous_end - first.offset) as usize, 0);
-				read_at(&self.history, first.offset, &mut buffer)
-					.map_err(|error| io::Error::other(format!("{}: {error}", self.name)))?;
+				read_at(&self.history, first.offset, &mut buffer).map_err(|error| {
+					io::Error::other(ReadError::io(&error, format!("{}: {error}", self.name)))
+				})?;
 				for record in &records[group..stop] {
 					let at = (record.offset - first.offset) as usize;
 					let event: HistoryEvent = serde_json::from_slice(
@@ -459,28 +559,35 @@ fn trailer(
 	records: u64,
 ) -> Result<(u64, String, Option<u64>), OpenError> {
 	let mismatch = || {
-		OpenError::Index(match records.checked_sub(1) {
-			None => "empty".to_owned(),
-			Some(last) => {
-				format!("record {last} ends at byte {claimed}, where the trailer does not start")
-			},
-		})
+		OpenError::Index(
+			match records.checked_sub(1) {
+				None => "empty".to_owned(),
+				Some(last) => {
+					format!("record {last} ends at byte {claimed}, where the trailer does not start")
+				},
+			}
+			.into(),
+		)
 	};
-	let damaged = |what: String| OpenError::Artifact(format!("the trailer {what}"));
+	let damaged = |what: ReadError| {
+		let message = format!("the trailer {}", what.message);
+		OpenError::Artifact(what.with(message))
+	};
 	if claimed > history_len {
 		return Err(mismatch());
 	}
 	let end_start = history_len.saturating_sub(TRAILER_PAGE);
 	let mut end = vec![0; (history_len - end_start) as usize];
-	read_at(history, end_start, &mut end).map_err(|error| OpenError::Artifact(error.to_string()))?;
+	read_at(history, end_start, &mut end).map_err(|error| OpenError::Artifact(error.into()))?;
 	if end.iter().rev().find(|&&byte| !is_space(byte)) != Some(&b'}') {
 		return Err(damaged("does not end with `}`".into()));
 	}
 	let mut start = [0; BOUNDARY.len()];
-	if claimed + BOUNDARY.len() as u64 > history_len
-		|| read_at(history, claimed, &mut start).is_err()
-		|| start != BOUNDARY
-	{
+	if claimed + BOUNDARY.len() as u64 > history_len {
+		return Err(mismatch());
+	}
+	read_at(history, claimed, &mut start).map_err(|error| OpenError::Artifact(error.into()))?;
+	if start != BOUNDARY {
 		return Err(mismatch());
 	}
 	// `],"v":...}` becomes `{"v":...}`: the trailer's own `],` is not a field.
@@ -493,14 +600,14 @@ fn trailer(
 		let at = stream.position();
 		let found = stream.peek().map_err(damaged)?;
 		if found != Some(b'"') {
-			return Err(damaged(unexpected(found, at, "a field name")));
+			return Err(damaged(unexpected(found, at, "a field name").into()));
 		}
 		key.clear();
 		stream
 			.value(&mut key, KEY_LIMIT, "a field name")
 			.map_err(damaged)?;
 		let name: String = serde_json::from_slice(&key).map_err(|error| {
-			damaged(format!("has a field name at byte {at} that does not parse: {error}"))
+			damaged(format!("has a field name at byte {at} that does not parse: {error}").into())
 		})?;
 		stream.skip_space().map_err(damaged)?;
 		stream.expect(b':', "`:`").map_err(damaged)?;
@@ -519,16 +626,19 @@ fn trailer(
 		let room = FIELDS_LIMIT.saturating_sub(header.len() as u64);
 		stream
 			.value(&mut header, room, "its value")
-			.map_err(|what| damaged(format!("holds {what}; at most {FIELDS_LIMIT} bytes are read")))?;
+			.map_err(|what| {
+				let message = format!("holds {}; at most {FIELDS_LIMIT} bytes are read", what.message);
+				damaged(what.with(message))
+			})?;
 		if name == DIGEST_KEY {
 			digest = serde_json::from_slice::<String>(&header[value_at..])
 				.ok()
 				.filter(|hex| hex.len() == 16)
 				.and_then(|hex| u64::from_str_radix(&hex, 16).ok());
 			if digest.is_none() {
-				return Err(damaged(format!(
-					"holds a `{DIGEST_KEY}` at byte {at} that is not 16 hex digits"
-				)));
+				return Err(damaged(
+					format!("holds a `{DIGEST_KEY}` at byte {at} that is not 16 hex digits").into(),
+				));
 			}
 		}
 		stream.skip_space().map_err(damaged)?;
@@ -536,21 +646,20 @@ fn trailer(
 		match stream.next().map_err(damaged)? {
 			Some(b',') => {},
 			Some(b'}') => break,
-			found => return Err(damaged(unexpected(found, at, "`,` or `}` after a field"))),
+			found => return Err(damaged(unexpected(found, at, "`,` or `}` after a field").into())),
 		}
 	}
 	stream.skip_space().map_err(damaged)?;
 	if stream.peek().map_err(damaged)?.is_some() {
-		return Err(damaged(format!(
-			"holds bytes past the trace's end, from byte {}",
-			stream.position()
-		)));
+		return Err(damaged(
+			format!("holds bytes past the trace's end, from byte {}", stream.position()).into(),
+		));
 	}
 	header.push(b'}');
-	let header =
-		String::from_utf8(header).map_err(|error| damaged(format!("is not UTF-8: {error}")))?;
+	let header = String::from_utf8(header)
+		.map_err(|error| damaged(format!("is not UTF-8: {error}").into()))?;
 	serde_json::from_str::<serde::de::IgnoredAny>(&header)
-		.map_err(|error| damaged(format!("does not parse: {error}")))?;
+		.map_err(|error| damaged(format!("does not parse: {error}").into()))?;
 	Ok((claimed, header, digest))
 }
 
@@ -572,7 +681,7 @@ fn check_records(
 	while start < length {
 		let count = RECORD_PAGE.min(length - start);
 		let records =
-			read_records(index, start, count).map_err(|error| OpenError::Index(error.to_string()))?;
+			read_records(index, start, count).map_err(|error| OpenError::Index(error.into()))?;
 		pages.push(records.iter().map(|record| record.t_ns).max().unwrap_or(0));
 		for (offset, record) in records.into_iter().enumerate() {
 			let at = start + offset as u64;
@@ -599,7 +708,7 @@ fn check_records(
 				}
 			};
 			if let Some(damage) = damage {
-				return Err(OpenError::Index(damage));
+				return Err(OpenError::Index(damage.into()));
 			}
 			digest = digest_step(digest, &record.encode());
 			previous = Some(record);
@@ -609,11 +718,14 @@ fn check_records(
 	if let Some(last) = previous
 		&& last.end() != trailer_at
 	{
-		return Err(OpenError::Index(format!(
-			"record {} ends at byte {}, but the trailer starts at byte {trailer_at}",
-			length - 1,
-			last.end()
-		)));
+		return Err(OpenError::Index(
+			format!(
+				"record {} ends at byte {}, but the trailer starts at byte {trailer_at}",
+				length - 1,
+				last.end()
+			)
+			.into(),
+		));
 	}
 	Ok((digest, pages))
 }
@@ -654,16 +766,14 @@ struct Stream<'f> {
 }
 
 impl<'f> Stream<'f> {
-	fn new(file: &'f File) -> Result<Self, String> {
+	fn new(file: &'f File) -> Result<Self, ReadError> {
 		Self::at(file, 0, STREAM_BUFFER)
 	}
 
 	/// The artifact from byte `offset`, read `buffer` bytes at a time.
-	fn at(file: &'f File, offset: u64, buffer: usize) -> Result<Self, String> {
+	fn at(file: &'f File, offset: u64, buffer: usize) -> Result<Self, ReadError> {
 		let mut rewind = file;
-		rewind
-			.seek(SeekFrom::Start(offset))
-			.map_err(|error| error.to_string())?;
+		rewind.seek(SeekFrom::Start(offset))?;
 		Ok(Self { file, buffer: vec![0; buffer], base: offset, at: 0, filled: 0 })
 	}
 
@@ -671,7 +781,7 @@ impl<'f> Stream<'f> {
 		self.base + self.at as u64
 	}
 
-	fn peek(&mut self) -> Result<Option<u8>, String> {
+	fn peek(&mut self) -> Result<Option<u8>, ReadError> {
 		if self.at == self.filled {
 			self.base += self.filled as u64;
 			self.at = 0;
@@ -680,14 +790,14 @@ impl<'f> Stream<'f> {
 				match file.read(&mut self.buffer) {
 					Ok(read) => break read,
 					Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-					Err(error) => return Err(error.to_string()),
+					Err(error) => return Err(error.into()),
 				}
 			};
 		}
 		Ok((self.at < self.filled).then(|| self.buffer[self.at]))
 	}
 
-	fn next(&mut self) -> Result<Option<u8>, String> {
+	fn next(&mut self) -> Result<Option<u8>, ReadError> {
 		let byte = self.peek()?;
 		if byte.is_some() {
 			self.at += 1;
@@ -695,7 +805,7 @@ impl<'f> Stream<'f> {
 		Ok(byte)
 	}
 
-	fn skip_space(&mut self) -> Result<(), String> {
+	fn skip_space(&mut self) -> Result<(), ReadError> {
 		while let Some(byte) = self.peek()? {
 			if !is_space(byte) {
 				break;
@@ -705,18 +815,18 @@ impl<'f> Stream<'f> {
 		Ok(())
 	}
 
-	fn expect(&mut self, want: u8, wanted: &str) -> Result<(), String> {
+	fn expect(&mut self, want: u8, wanted: &str) -> Result<(), ReadError> {
 		let at = self.position();
 		match self.next()? {
 			Some(byte) if byte == want => Ok(()),
-			found => Err(unexpected(found, at, wanted)),
+			found => Err(unexpected(found, at, wanted).into()),
 		}
 	}
 
 	/// Copy one JSON value, its first byte next, to `out`: an object or an
 	/// array whole, a string, or a scalar. serde validates what it copied;
 	/// this only finds where the value ends.
-	fn value(&mut self, out: &mut Vec<u8>, limit: u64, what: &str) -> Result<(), String> {
+	fn value(&mut self, out: &mut Vec<u8>, limit: u64, what: &str) -> Result<(), ReadError> {
 		let start = self.position();
 		let first = out.len();
 		let mut depth: u32 = 0;
@@ -728,7 +838,7 @@ impl<'f> Stream<'f> {
 				return if depth == 0 && !string && out.len() > first {
 					Ok(())
 				} else {
-					Err(format!("ends at byte {at}, inside {what} that starts at byte {start}"))
+					Err(format!("ends at byte {at}, inside {what} that starts at byte {start}").into())
 				};
 			};
 			if string {
@@ -760,7 +870,7 @@ impl<'f> Stream<'f> {
 			out.push(byte);
 			self.at += 1;
 			if (out.len() - first) as u64 > limit {
-				return Err(format!("{what} at byte {start} is longer than {limit} bytes"));
+				return Err(format!("{what} at byte {start} is longer than {limit} bytes").into());
 			}
 			if depth == 0 && !string && matches!(byte, b'}' | b']' | b'"') {
 				return Ok(());
@@ -772,9 +882,9 @@ impl<'f> Stream<'f> {
 /// Rebuild the index of the artifact `history` by one streaming pass: each
 /// event of its `history` array (at any key position) gets a record in an
 /// unlinked temporary file; the other fields make the header.
-fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
-	let index =
-		unlinked_temp(near).map_err(|error| format!("cannot make a temporary index: {error}"))?;
+fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, ReadError> {
+	let index = unlinked_temp(near)
+		.map_err(|error| ReadError::io(&error, format!("cannot make a temporary index: {error}")))?;
 	let mut writer = BufWriter::with_capacity(INDEX_BUFFER, index);
 	let mut stream = Stream::new(history)?;
 	let mut header = vec![b'{'];
@@ -796,7 +906,7 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 		stream.skip_space()?;
 		let at = stream.position();
 		if stream.peek()? != Some(b'"') {
-			return Err(unexpected(stream.peek()?, at, "a field name"));
+			return Err(unexpected(stream.peek()?, at, "a field name").into());
 		}
 		key.clear();
 		stream.value(&mut key, KEY_LIMIT, "a field name")?;
@@ -807,7 +917,7 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 		stream.skip_space()?;
 		if name == "history" {
 			if found.is_some() {
-				return Err(format!("holds a second history at byte {at}"));
+				return Err(format!("holds a second history at byte {at}").into());
 			}
 			array_at = stream.position();
 			found = Some((keys, events(&mut stream, &mut writer, &mut pages)?));
@@ -831,12 +941,14 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 		match stream.next()? {
 			Some(b',') => {},
 			Some(b'}') => break,
-			found => return Err(unexpected(found, at, "`,` or `}` after a field")),
+			found => return Err(unexpected(found, at, "`,` or `}` after a field").into()),
 		}
 	}
 	stream.skip_space()?;
 	if stream.peek()?.is_some() {
-		return Err(format!("holds bytes past the trace's end, from byte {}", stream.position()));
+		return Err(
+			format!("holds bytes past the trace's end, from byte {}", stream.position()).into(),
+		);
 	}
 	let Some((history_key, (length, events))) = found else {
 		return Err("holds no history".into());
@@ -846,12 +958,12 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 		String::from_utf8(header).map_err(|error| format!("its fields are not UTF-8: {error}"))?;
 	serde_json::from_str::<serde::de::IgnoredAny>(&header)
 		.map_err(|error| format!("its fields besides history do not parse: {error}"))?;
-	writer
-		.flush()
-		.map_err(|error| format!("cannot write the temporary index: {error}"))?;
-	let index = writer
-		.into_inner()
-		.map_err(|error| format!("cannot write the temporary index: {}", error.error()))?;
+	writer.flush().map_err(|error| {
+		ReadError::io(&error, format!("cannot write the temporary index: {error}"))
+	})?;
+	let index = writer.into_inner().map_err(|error| {
+		ReadError::io(error.error(), format!("cannot write the temporary index: {}", error.error()))
+	})?;
 	let sealed = history_key == 0 && array_at + 1 == PREFIX.len() as u64 && v_next;
 	Ok(Rebuilt { index, length, events, header, sealed, pages })
 }
@@ -863,7 +975,7 @@ fn events(
 	stream: &mut Stream<'_>,
 	writer: &mut BufWriter<File>,
 	pages: &mut Vec<u64>,
-) -> Result<(u64, Range<u64>), String> {
+) -> Result<(u64, Range<u64>), ReadError> {
 	stream.expect(b'[', "the history's `[`")?;
 	let mut events = stream.position()..stream.position();
 	let mut length: u64 = 0;
@@ -882,9 +994,9 @@ fn events(
 			format!("event {length} at byte {offset} is not a trace event: {error}")
 		})?;
 		let record = Record { offset, len: event.len() as u64, t_ns: parsed.t_ns, seq: parsed.seq };
-		writer
-			.write_all(&record.encode())
-			.map_err(|error| format!("cannot write the temporary index: {error}"))?;
+		writer.write_all(&record.encode()).map_err(|error| {
+			ReadError::io(&error, format!("cannot write the temporary index: {error}"))
+		})?;
 		if length.is_multiple_of(RECORD_PAGE) {
 			pages.push(record.t_ns);
 		} else if let Some(page) = pages.last_mut() {
@@ -900,7 +1012,7 @@ fn events(
 		match stream.next()? {
 			Some(b',') => {},
 			Some(b']') => return Ok((length, events)),
-			found => return Err(unexpected(found, at, "`,` or `]` after an event")),
+			found => return Err(unexpected(found, at, "`,` or `]` after an event").into()),
 		}
 	}
 }
@@ -978,5 +1090,81 @@ mod clock_tests {
 				assert_eq!(clock.first_past(page, ns), walked(&pages, page, ns));
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod fault_tests {
+	use std::{fs, io, path::PathBuf};
+
+	use super::{ArtifactSource, Fault, OpenError, ReadError};
+
+	/// A new empty directory for one test.
+	fn scratch(name: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("omp-fault-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).expect("scratch directory");
+		dir
+	}
+
+	#[test]
+	fn the_kind_decides_never_the_text() {
+		assert_eq!(Fault::of(&io::Error::from_raw_os_error(24)), Fault::Unreadable);
+		assert_eq!(
+			Fault::of(&io::Error::from(io::ErrorKind::UnexpectedEof)),
+			Fault::Damaged,
+			"a short read is damage"
+		);
+		assert_eq!(
+			Fault::of(&io::Error::other("inbox (os error 2).json: the trailer does not end")),
+			Fault::Damaged,
+			"OS-error text in a message is not an OS error"
+		);
+		let refused = io::Error::from_raw_os_error(13);
+		let wrapped =
+			io::Error::other(ReadError::io(&refused, format!("trace artifact x: {refused}")));
+		assert_eq!(Fault::of(&wrapped), Fault::Unreadable, "a wrapped read error keeps its fault");
+		let damaged = io::Error::other(ReadError::damaged("(os error 13)".into()));
+		assert_eq!(Fault::of(&damaged), Fault::Damaged);
+	}
+
+	#[test]
+	fn a_truncated_trailer_under_an_os_error_name_is_damaged() {
+		let dir = scratch("truncated");
+		let history = dir.join("inbox (os error 2).json");
+		let index = dir.join("inbox (os error 2).idx");
+		fs::write(&history, br#"{"history":[{"seq":1,"#).expect("artifact");
+		fs::write(&index, b"").expect("index");
+		match ArtifactSource::open(&history, &index) {
+			Err(error @ OpenError::Artifact(_)) => {
+				let error = error.read_error(&history, &index);
+				assert!(error.message.contains("(os error 2)"), "{}", error.message);
+				assert_eq!(error.fault, Fault::Damaged, "{}", error.message);
+			},
+			other => panic!("expected artifact damage, got {other:?}"),
+		}
+		let error = ArtifactSource::open_or_rebuild(&history, Some(&index))
+			.expect_err("a truncated artifact does not rebuild");
+		assert!(error.message.contains("(os error 2)"), "{}", error.message);
+		assert_eq!(error.fault, Fault::Damaged, "{}", error.message);
+		fs::remove_dir_all(&dir).expect("cleanup");
+	}
+
+	#[test]
+	fn a_missing_artifact_is_unreadable() {
+		let dir = scratch("missing");
+		let history = dir.join("gone.json");
+		let index = dir.join("gone.idx");
+		fs::write(&index, b"").expect("index");
+		match ArtifactSource::open(&history, &index) {
+			Err(error @ OpenError::Artifact(_)) => {
+				assert_eq!(error.read_error(&history, &index).fault, Fault::Unreadable);
+			},
+			other => panic!("expected an unreadable artifact, got {other:?}"),
+		}
+		let error = ArtifactSource::open_or_rebuild(&history, None)
+			.expect_err("a missing artifact does not open");
+		assert_eq!(error.fault, Fault::Unreadable, "{}", error.message);
+		fs::remove_dir_all(&dir).expect("cleanup");
 	}
 }

@@ -183,8 +183,26 @@ impl ShellHistoryReplay {
 	}
 }
 
-fn viz_error(error: viz::VizError) -> Error {
-	Error::from_reason(error.to_string())
+/// A replay's failure as the JS `ShellTraceError`, built on the JS thread: an
+/// `Error` whose `code` says how a read failed, from the error's kind, never
+/// its text. `TRACE_UNREADABLE`: the system refused a read of the artifact
+/// or its index (no such file, no free file handles), so another read may
+/// succeed. `TRACE_DAMAGED`: the bytes are not a whole trace, so every read
+/// meets the same bytes.
+fn viz_error(env: Env, error: viz::VizError) -> Error {
+	let code = if error.unreadable() {
+		"TRACE_UNREADABLE"
+	} else {
+		"TRACE_DAMAGED"
+	};
+	let message = error.to_string();
+	let built: Result<Error> = (|| {
+		let mut object = env.create_error(Error::from_reason(message.clone()))?;
+		object.set_named_property("name", "ShellTraceError")?;
+		object.set_named_property("code", code)?;
+		Ok(Error::from(object.to_unknown()))
+	})();
+	built.unwrap_or_else(|_| Error::from_reason(message))
 }
 
 #[napi]
@@ -198,13 +216,15 @@ impl ShellHistoryReplay {
 	/// one a byte, the comma, after the one before ends, `seq` never
 	/// decreases), and their digest must equal the trailer's `indexDigest`,
 	/// so a change to any field of the index is refused. Reads the index and
-	/// bounded windows of the artifact, no event. Throws naming the damage.
+	/// bounded windows of the artifact, no event. Throws a `ShellTraceError`
+	/// naming the damage, its `code` `TRACE_DAMAGED`, or `TRACE_UNREADABLE`
+	/// when the system refused a read.
 	#[napi(constructor)]
-	pub fn new(history_path: String, index_path: String) -> Result<Self> {
+	pub fn new(env: Env, history_path: String, index_path: String) -> Result<Self> {
 		Ok(Self {
 			inner: Some(
 				viz::HistoryReplay::open(history_path.as_ref(), index_path.as_ref())
-					.map_err(viz_error)?,
+					.map_err(|error| viz_error(env, error))?,
 			),
 		})
 	}
@@ -218,22 +238,27 @@ impl ShellHistoryReplay {
 	/// other fields. Then, still off the JS thread, one pass reduces every
 	/// event and takes the replay's checkpoints (`prepared`), so no later
 	/// `present` (a first seek to the end included) reduces more than one
-	/// checkpoint stride. Rejects only when the artifact is not one whole
-	/// trace, naming the damage.
+	/// checkpoint stride. Rejects only when the artifact cannot be read as
+	/// one whole trace, with a `ShellTraceError` as the constructor throws.
 	#[napi(ts_return_type = "Promise<ShellHistoryReplay>")]
 	pub fn open(
 		history_path: String,
 		index_path: Option<String>,
-	) -> task::Promise<ShellHistoryReplay> {
-		task::blocking("shell.history_replay.open", (), move |_| {
-			let mut replay = viz::HistoryReplay::open_rebuilding(
-				Path::new(&history_path),
-				index_path.as_deref().map(Path::new),
-			)
-			.map_err(viz_error)?;
-			replay.prepare().map_err(viz_error)?;
-			Ok(Self { inner: Some(replay) })
-		})
+	) -> task::MappedPromise<ShellHistoryReplay, viz::VizError> {
+		task::blocking_mapped(
+			"shell.history_replay.open",
+			(),
+			viz_error,
+			task::abort_error,
+			move |_| {
+				let mut replay = viz::HistoryReplay::open_rebuilding(
+					Path::new(&history_path),
+					index_path.as_deref().map(Path::new),
+				)?;
+				replay.prepare()?;
+				Ok(Self { inner: Some(replay) })
+			},
+		)
 	}
 
 	/// Events in the artifact.
@@ -259,31 +284,43 @@ impl ShellHistoryReplay {
 
 	/// Measured ns since `RunStart` of event `index`.
 	#[napi]
-	pub fn t_ns(&self, index: f64) -> Result<f64> {
+	pub fn t_ns(&self, env: Env, index: f64) -> Result<f64> {
 		let index = self.index(index)?;
-		Ok(self.replay()?.t_ns(index).map_err(viz_error)? as f64)
+		Ok(self
+			.replay()?
+			.t_ns(index)
+			.map_err(|error| viz_error(env, error))? as f64)
 	}
 
 	/// The trace revision of event `index`.
 	#[napi]
-	pub fn seq(&self, index: f64) -> Result<f64> {
+	pub fn seq(&self, env: Env, index: f64) -> Result<f64> {
 		let index = self.index(index)?;
-		Ok(self.replay()?.seq(index).map_err(viz_error)? as f64)
+		Ok(self
+			.replay()?
+			.seq(index)
+			.map_err(|error| viz_error(env, error))? as f64)
 	}
 
 	/// How many events have seq <= `seq` (binary search over the index).
 	#[napi]
-	pub fn count_through_seq(&self, seq: f64) -> Result<f64> {
+	pub fn count_through_seq(&self, env: Env, seq: f64) -> Result<f64> {
 		let seq = whole(seq, "seq")?;
-		Ok(self.replay()?.count_through_seq(seq).map_err(viz_error)? as f64)
+		Ok(self
+			.replay()?
+			.count_through_seq(seq)
+			.map_err(|error| viz_error(env, error))? as f64)
 	}
 
 	/// From `cursor`, the cursor past every following event whose `t_ns` <=
 	/// `ns`; it seeks by the index, reading at most two pages of it.
 	#[napi]
-	pub fn advance(&self, cursor: f64, ns: f64) -> Result<f64> {
+	pub fn advance(&self, env: Env, cursor: f64, ns: f64) -> Result<f64> {
 		let (cursor, ns) = (whole(cursor, "cursor")?, whole(ns, "ns")?);
-		Ok(self.replay()?.advance(cursor, ns).map_err(viz_error)? as f64)
+		Ok(self
+			.replay()?
+			.advance(cursor, ns)
+			.map_err(|error| viz_error(env, error))? as f64)
 	}
 
 	/// As `ShellVisualization.present`; `cursor` counts events of the whole
@@ -299,14 +336,14 @@ impl ShellHistoryReplay {
 	/// The presentation's `output` is the newest 2 MiB
 	/// (`HISTORY_OUTPUT_BYTES`).
 	#[napi]
-	pub fn present(&mut self, options: ShellVizOptions) -> Result<String> {
+	pub fn present(&mut self, env: Env, options: ShellVizOptions) -> Result<String> {
 		let options = options.try_into()?;
 		self
 			.inner
 			.as_mut()
 			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
 			.presentation_json(&options)
-			.map_err(viz_error)
+			.map_err(|error| viz_error(env, error))
 	}
 
 	/// As `present`, of the newest checkpoint at or before the cursor
@@ -316,14 +353,14 @@ impl ShellHistoryReplay {
 	/// meanwhile. Its `timeline.cursor` is the checkpoint's, not the one
 	/// asked for.
 	#[napi]
-	pub fn present_checkpoint(&mut self, options: ShellVizOptions) -> Result<String> {
+	pub fn present_checkpoint(&mut self, env: Env, options: ShellVizOptions) -> Result<String> {
 		let options = options.try_into()?;
 		self
 			.inner
 			.as_mut()
 			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
 			.checkpoint_presentation_json(&options)
-			.map_err(viz_error)
+			.map_err(|error| viz_error(env, error))
 	}
 
 	/// Reduce toward `cursor` from where `present` at `cursor` would start,
@@ -335,7 +372,13 @@ impl ShellHistoryReplay {
 	/// calls this until it does, presenting the checkpoint before it
 	/// (`presentCheckpoint`) meanwhile.
 	#[napi]
-	pub fn reduce_toward(&mut self, cursor: f64, max_weight: f64, max_events: f64) -> Result<bool> {
+	pub fn reduce_toward(
+		&mut self,
+		env: Env,
+		cursor: f64,
+		max_weight: f64,
+		max_events: f64,
+	) -> Result<bool> {
 		let cursor = whole(cursor, "cursor")?;
 		let limit = viz::Work {
 			weight: whole(max_weight, "maxWeight")?,
@@ -346,7 +389,7 @@ impl ShellHistoryReplay {
 			.as_mut()
 			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
 			.reduce_toward(cursor, limit)
-			.map_err(viz_error)
+			.map_err(|error| viz_error(env, error))
 	}
 
 	/// Events the last `present` or `reduceToward` reduced (applied to the
@@ -379,9 +422,12 @@ impl ShellHistoryReplay {
 	/// JSON bytes plus 64 each, the measure checkpoints are spaced by. Reads
 	/// two index records.
 	#[napi]
-	pub fn pending_weight(&self, cursor: f64) -> Result<f64> {
+	pub fn pending_weight(&self, env: Env, cursor: f64) -> Result<f64> {
 		let cursor = whole(cursor, "cursor")?;
-		Ok(self.replay()?.pending_weight(cursor).map_err(viz_error)? as f64)
+		Ok(self
+			.replay()?
+			.pending_weight(cursor)
+			.map_err(|error| viz_error(env, error))? as f64)
 	}
 
 	/// Drop file handles and buffers; later calls throw.

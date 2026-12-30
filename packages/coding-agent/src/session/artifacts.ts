@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { artifactIdFromName } from "./artifact-filenames";
 
@@ -83,9 +83,9 @@ export interface ArtifactManagerApi {
 	/** Save `content` as a new artifact; returns its id. */
 	save(content: string, toolType: string): Promise<string>;
 	exists(id: string): Promise<boolean>;
-	/** Every artifact file name in the directory; empty when it does not exist. */
+	/** Every artifact file name in the directory; empty when it does not exist. Rejects when the system refuses the read. */
 	listFiles(): Promise<string[]>;
-	/** Full path of an artifact file, or null when it does not exist. */
+	/** Full path of an artifact file, or null when it does not exist. Rejects when the system refuses the read. */
 	getPath(id: string): Promise<string | null>;
 }
 
@@ -139,7 +139,12 @@ export class ArtifactManager implements ArtifactManagerApi {
 		// Memoize the first-use scan so it runs exactly once. Concurrent callers
 		// share the in-flight promise instead of each re-seeding #nextId across
 		// the readdir yield in #scanExistingIds (which would hand duplicate ids).
-		this.#initPromise ??= this.#scanExistingIds();
+		// A scan the system refused is not kept: the next use scans again, and no
+		// id is handed out before one succeeds, so none can reuse an existing file.
+		this.#initPromise ??= this.#scanExistingIds().catch(error => {
+			this.#initPromise = null;
+			throw error;
+		});
 		await this.#initPromise;
 	}
 
@@ -211,20 +216,22 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/**
 	 * List all artifact files in the directory.
-	 * Returns empty array if directory doesn't exist.
+	 * Returns empty array if directory doesn't exist; rejects when the system refuses the read (no permission, no free
+	 * file handles), which a caller must not take for an empty directory.
 	 */
 	async listFiles(): Promise<string[]> {
 		await this.#ready;
 		try {
 			return await fs.readdir(this.#dir);
-		} catch {
-			return [];
+		} catch (error) {
+			if (isEnoent(error)) return [];
+			throw error;
 		}
 	}
 
 	/**
 	 * Get the full path to an artifact file.
-	 * Returns null if artifact doesn't exist.
+	 * Returns null if artifact doesn't exist; rejects when the system refuses the directory read.
 	 *
 	 * @param id Artifact ID (numeric string)
 	 */

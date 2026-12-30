@@ -19,7 +19,11 @@ use super::{
 };
 use crate::bash::{
 	ids::Vpid,
-	trace::{artifact::Record, artifact_read::ArtifactSource, history::HistoryData},
+	trace::{
+		artifact::Record,
+		artifact_read::{ArtifactSource, Fault},
+		history::HistoryData,
+	},
 };
 
 /// The weight of the events between two checkpoints at first: each event
@@ -42,7 +46,7 @@ pub const CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
 
 impl From<std::io::Error> for VizError {
 	fn from(error: std::io::Error) -> Self {
-		Self(error.to_string())
+		Self { message: error.to_string(), fault: Fault::of(&error) }
 	}
 }
 
@@ -192,7 +196,7 @@ impl HistoryReplay {
 	/// is not a trace; the message names the damage.
 	pub fn open(history_path: &Path, index_path: &Path) -> Result<Self, VizError> {
 		let source = ArtifactSource::open(history_path, index_path)
-			.map_err(|error| VizError(error.message(history_path, index_path)))?;
+			.map_err(|error| VizError::from(error.read_error(history_path, index_path)))?;
 		Self::new(source, history_path)
 	}
 
@@ -207,13 +211,14 @@ impl HistoryReplay {
 		history_path: &Path,
 		index_path: Option<&Path>,
 	) -> Result<Self, VizError> {
-		let source = ArtifactSource::open_or_rebuild(history_path, index_path).map_err(VizError)?;
+		let source =
+			ArtifactSource::open_or_rebuild(history_path, index_path).map_err(VizError::from)?;
 		Self::new(source, history_path)
 	}
 
 	fn new(source: ArtifactSource, history_path: &Path) -> Result<Self, VizError> {
 		let stored = StoredVisualization::from_snapshot_json(source.header()).map_err(|error| {
-			VizError(format!(
+			VizError::damaged(format!(
 				"trace artifact {}: its fields besides history are not a trace: {error}",
 				history_path.display()
 			))
@@ -321,7 +326,7 @@ impl HistoryReplay {
 	/// Events in the artifact, as a count this platform holds.
 	fn length(&self) -> Result<usize, VizError> {
 		usize::try_from(self.source.len())
-			.map_err(|_| VizError("trace artifact is too long for this platform".into()))
+			.map_err(|_| VizError::damaged("trace artifact is too long for this platform".into()))
 	}
 
 	/// The cursor `options` asks for: its `cursor_seq` counted through the
@@ -387,7 +392,7 @@ impl HistoryReplay {
 				!stopped
 			})?;
 		if !stopped && reducer.applied() != cursor {
-			return Err(VizError(format!(
+			return Err(VizError::damaged(format!(
 				"trace artifact ended at event {} of {cursor}",
 				reducer.applied()
 			)));
