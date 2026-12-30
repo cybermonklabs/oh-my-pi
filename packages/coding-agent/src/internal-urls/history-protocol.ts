@@ -33,7 +33,7 @@ import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompa
 import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
-import { requirePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, requirePersistedRoster } from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
