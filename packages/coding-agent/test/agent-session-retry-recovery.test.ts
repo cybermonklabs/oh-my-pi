@@ -8,14 +8,8 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-<<<<<<< HEAD
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-||||||| 571236a1085b
-import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
-=======
-import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
->>>>>>> 899836acd5f0
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -486,25 +480,11 @@ describe("AgentSession retry recovery", () => {
 	type Route = "primary" | "fallback";
 	type RecoveryRow = [string, typeof codex, MockResponse[], number, Route[], number[]?];
 
-<<<<<<< HEAD
-	// A transport drop, gateway truncation, or Codex steering rejection after streamed reasoning
-	// says nothing about model health, so the first attempt replays the primary; the chain
-	// applies once that same-model retry is spent or unavailable (`maxRetries: 0`). A drop with
-	// no streamed progress switches routes immediately.
-	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
-||||||| 571236a1085b
-	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
-	// model health, so the first attempt replays the primary; the chain applies once that
-	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
-	// progress switches routes immediately.
-	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
-=======
-	// Statusless wire cuts keep two retries on the model. Classifier refusals have their own
-	// bounded same-model retries before walking the chain. Capacity, timeout and failures
-	// already retried by a provider still advance the chain immediately.
+	// Statusless wire cuts, a gateway truncation after output among them, keep two retries on the
+	// model. Classifier refusals have their own bounded same-model retries before walking the chain.
+	// Capacity, timeout and failures already retried by a provider still advance the chain immediately.
 	// Rest-tuple params keep fn.length 0 so Bun cannot use done for an absent expectedDelays column.
 	it.each<RecoveryRow>([
->>>>>>> 899836acd5f0
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
 		[
 			"third socket drop falls through to the chain",
@@ -599,7 +579,6 @@ describe("AgentSession retry recovery", () => {
 		),
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
-<<<<<<< HEAD
 		[
 			"Codex gateway truncation after reasoning retries the same model",
 			codex,
@@ -608,11 +587,11 @@ describe("AgentSession retry recovery", () => {
 			["primary"],
 		],
 		[
-			"second Codex gateway truncation falls through to the chain",
+			"third Codex gateway truncation falls through to the chain",
 			codex,
-			[truncation(thinking), truncation(thinking)],
+			[truncation(thinking), truncation(thinking), truncation(thinking)],
 			2,
-			["primary", "fallback"],
+			["primary", "primary", "fallback"],
 		],
 		[
 			"Codex gateway truncation with no streamed content falls back immediately",
@@ -621,13 +600,8 @@ describe("AgentSession retry recovery", () => {
 			2,
 			["fallback"],
 		],
-	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
-||||||| 571236a1085b
-	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
-=======
 	])("%s", async (...[_title, models, failures, maxRetries, retryRoutes, expectedDelays]: RecoveryRow) => {
 		if (expectedDelays) vi.spyOn(Math, "random").mockReturnValue(0);
->>>>>>> 899836acd5f0
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
 			fallback: `${models.fallback.provider}/${models.fallback.id}`,
@@ -704,7 +678,6 @@ describe("AgentSession retry recovery", () => {
 		});
 	});
 
-<<<<<<< HEAD
 	it("does not replay a Codex gateway truncation after visible text", async () => {
 		const routes = [codex.primary, codex.fallback].map(model => `${model.provider}/${model.id}`);
 		harness.auth.keys.setRuntime(codex.primary.provider, "primary-test-key");
@@ -732,8 +705,8 @@ describe("AgentSession retry recovery", () => {
 		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
 		expect(errors).toHaveLength(1);
 		expect(errors[0].content).toEqual([expect.objectContaining({ type: "text", text: "The answer is" })]);
-||||||| 571236a1085b
-=======
+	});
+
 	it("ends on the retry budget when wire cuts persist past the fallback chain", async () => {
 		harness.auth.keys.setRuntime(sonnetToGpt.fallback.provider, "fallback-test-key");
 		const primary = `${sonnetToGpt.primary.provider}/${sonnetToGpt.primary.id}`;
@@ -767,7 +740,6 @@ describe("AgentSession retry recovery", () => {
 		});
 		await prompt("Keep failing on the wire");
 		expect(requested).toEqual([primary, primary, primary, fallback, fallback]);
->>>>>>> 899836acd5f0
 	});
 
 	const recovered = (note: string, model?: string): AssistantRetryRecovery => ({
