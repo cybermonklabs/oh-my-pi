@@ -2083,6 +2083,24 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
+	/**
+	 * Whether {@link continue} with `options` opens its run with queued input, whose preparation then governs the
+	 * run's first model call, rather than making a model call on the current context first. Also true when it would
+	 * make no model call at all.
+	 */
+	continueOpensWithQueuedInput(options?: AgentContinueOptions): boolean {
+		if (!this.hasQueuedMessages()) return false;
+		const messages = this.#state.messages;
+		// A follow-up wake runs unanswered tool calls only for a queued steer; without one it makes no call.
+		if (options?.accept && !(unpairedToolCallTail(messages) && this.#steeringQueue.length > 0)) return true;
+		// A run the loop opens polls queued steering before its first model call, also after it runs unanswered tool calls.
+		if (this.#steeringQueue.length > 0) return true;
+		const tail = lastContextMessage(messages);
+		if (!(options?.queuedOnly || !tail || tail.role === "assistant")) return false;
+		// Unanswered tool calls run before the queued input.
+		return !(tail?.role === "assistant" && unpairedToolCallTail([tail]));
+	}
+
 	hasQueuedMessages(): boolean {
 		return (
 			this.#steeringQueue.length > 0 ||
