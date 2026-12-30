@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, the shared daemon keeps its `omp daemon` process name during startup, and CLI worker threads preserve their host's process title ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
