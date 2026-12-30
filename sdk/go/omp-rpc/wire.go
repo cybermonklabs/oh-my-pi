@@ -5622,7 +5622,7 @@ type PromptError struct {
 	Provider   *string `json:"provider,omitempty"`
 	Model      *string `json:"model,omitempty"`
 	HTTPStatus *int64  `json:"httpStatus,omitempty"`
-	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
+	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
 	Code *PromptErrorCode `json:"code,omitempty"`
 	// For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for.
 	Route *string `json:"route,omitempty"`
@@ -5656,6 +5656,8 @@ type PromptErrorCode string
 
 const (
 	PromptErrorCodeCostCap       PromptErrorCode = "cost_cap"
+	PromptErrorCodeSessionBusy   PromptErrorCode = "session_busy"
+	PromptErrorCodeCyberPolicy   PromptErrorCode = "cyber_policy"
 	PromptErrorCodeModelCooldown PromptErrorCode = "model_cooldown"
 	PromptErrorCodeNoRoute       PromptErrorCode = "no_route"
 )
@@ -5666,7 +5668,7 @@ func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := PromptErrorCode(s); value {
-	case PromptErrorCodeCostCap, PromptErrorCodeModelCooldown, PromptErrorCodeNoRoute:
+	case PromptErrorCodeCostCap, PromptErrorCodeSessionBusy, PromptErrorCodeCyberPolicy, PromptErrorCodeModelCooldown, PromptErrorCodeNoRoute:
 		*v = value
 		return nil
 	}

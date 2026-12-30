@@ -375,6 +375,14 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/** The busy failure of a prompt that waited at least 30 s for another run to release the agent. */
+export class PromptIdleWaitTimeoutError extends Error {
+	constructor() {
+		super("Timed out waiting for prior agent run to finish before prompting.");
+		this.name = "PromptIdleWaitTimeoutError";
+	}
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -1502,14 +1510,17 @@ export class TurnRecovery {
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
 	 *  caller mark the exact moment its own run went live. `refuse` is asked before each claim:
 	 *  when it answers true no run starts, and what it adds to `messages` goes with that claim.
+	 *  `beforeClaim` fires synchronously right before each claim attempt, so the first run to start
+	 *  after its last call is the caller's own.
 	 *  Resolves whether a run was claimed. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
 		refuse?: () => boolean,
+		beforeClaim?: () => void,
 	): Promise<boolean> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, refuse);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, refuse, beforeClaim);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -4980,6 +4991,7 @@ export class TurnRecovery {
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
 		refuse?: () => boolean,
+		beforeClaim?: () => void,
 	): Promise<boolean> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
@@ -4992,6 +5004,7 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
+				beforeClaim?.();
 				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
 					claimFailed = true;
 					throw error;
@@ -5008,7 +5021,7 @@ export class TurnRecovery {
 					throw err;
 				}
 				if (Date.now() >= deadline) {
-					throw new Error("Timed out waiting for prior agent run to finish before prompting.");
+					throw new PromptIdleWaitTimeoutError();
 				}
 				await this.#host.agent.waitForIdle();
 			}
