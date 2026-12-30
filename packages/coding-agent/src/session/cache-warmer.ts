@@ -44,6 +44,7 @@ import {
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -737,6 +738,16 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
+		// A replay would send OpenAI the content it refused again.
+		if (
+			run &&
+			message.stopReason === "error" &&
+			AIError.isCyberPolicyRefusal(message) &&
+			answers(message, run.model)
+		) {
+			this.#stop("OpenAI refused the request's content (cyber_policy)");
+			return;
+		}
 		if (!run || run.timer === undefined) return;
 		if (!answers(message, run.model)) return;
 		if (observed === undefined || observed === run.tier) return;

@@ -40,6 +40,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -390,6 +391,8 @@ interface ActiveAdvisor {
 	 * would ping-pong forever. Reset with the batch's recovery budgets.
 	 */
 	retryFallbackWalkTried: Set<string>;
+	/** The failing batch's walk after OpenAI refused it with `cyber_policy`. Replaced when the batch ends. */
+	refusalWalk: RefusalWalk;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1908,6 +1911,7 @@ export class SessionAdvisors {
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
 				retryFallbackWalkTried: new Set(),
+				refusalWalk: new RefusalWalk(),
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -2372,9 +2376,13 @@ export class SessionAdvisors {
 		}
 
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		// A verdict on the batch says nothing of the account or the model: it marks no limit, takes no cooldown and pins
+		// no fallback. Only this batch's walk passes over OpenAI's further models.
+		const contentRefused = advisor.refusalWalk.note(currentModel, assistantFailure ?? error);
 		const usageLimit =
-			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+			!contentRefused &&
+			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
+				isUsageLimitOutcome(extractHttpStatusFromError(error), message));
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2406,8 +2414,9 @@ export class SessionAdvisors {
 		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
 		// stated window like the primary retry loop instead of burning the
 		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
-		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
+		const timedRateLimit =
+			!contentRefused && !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		if (!assistantFailure && !contentRefused && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
 
@@ -2453,10 +2462,13 @@ export class SessionAdvisors {
 		// A refusal by the advisor's primary judges this context, not the model's health:
 		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
 		const primaryRefused =
+			!contentRefused &&
 			assistantFailure !== undefined &&
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		if (!primaryRefused && !contentRefused) {
+			this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		}
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
 		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
@@ -2470,6 +2482,7 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				if (advisor.refusalWalk.skips(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
@@ -2550,6 +2563,7 @@ export class SessionAdvisors {
 	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
 	#resetFallbackWalk(advisor: ActiveAdvisor): void {
 		advisor.retryFallbackWalkTried.clear();
+		advisor.refusalWalk = new RefusalWalk();
 	}
 
 	/** Identity of one advisor fallback-walk request shape: routed model plus effective thinking level. */

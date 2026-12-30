@@ -25,6 +25,7 @@ import type {
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -688,6 +689,8 @@ export class TurnRecovery {
 	 * saga (`#takeRetrySaga()`), so no turn inherits another turn's walk and no ending saga clears a newer one's.
 	 */
 	readonly #refusalWalkTried = new Set<string>();
+	/** The saga's walk after OpenAI refused the turn's content with `cyber_policy`. Replaced when the saga ends. */
+	#cyberPolicyWalk = new RefusalWalk();
 	/**
 	 * Refusal exclusions last the saga so cyclic chains cannot repeatedly resend content to a model that
 	 * already rejected it. The provider/id set covers models without catalog product keys; the product
@@ -1428,7 +1431,7 @@ export class TurnRecovery {
 	 * the active account.
 	 */
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || AIError.isCyberPolicyRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
@@ -1547,6 +1550,7 @@ export class TurnRecovery {
 		this.#refusalWalkTried.clear();
 		this.#refusedModels.clear();
 		this.#refusedIdentities.clear();
+		this.#cyberPolicyWalk = new RefusalWalk();
 		this.#heldRoutes.clear();
 		this.#walkStartedOver = false;
 		this.#accountPolicyRotationsRemaining.clear();
@@ -3209,6 +3213,7 @@ export class TurnRecovery {
 				left.has(candidate) ||
 				this.#refusedInTurn(model) ||
 				this.#heldRoutes.has(route) ||
+				this.#cyberPolicyWalk.skips(model) ||
 				// The retries of a turn are that turn, and a return belongs to the next one.
 				(candidate.returning === true && this.isRetrying && !this.#walkStartedOver) ||
 				// A provider quota bills only priced models; OpenCode Go's free models keep
@@ -3797,13 +3802,15 @@ export class TurnRecovery {
 		},
 	): Promise<RouteAfterFailure> {
 		const router = this.#host.modelRouter();
+		// A verdict on the content says nothing of the model: it takes no cooldown.
+		const contentRefused = AIError.isCyberPolicyRefusal(failed);
 		const failedRoute = formatModelStringWithRouting(serving);
 		const requested = this.#host.requestedModel() ?? serving;
 		const request = this.routeRequest(requested, options.preserveFailedTurn ? undefined : failed);
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
-			router.recordFailure(serving, { ...options.failure, walkOnly: true });
+			if (!contentRefused) router.recordFailure(serving, { ...options.failure, walkOnly: true });
 			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn
@@ -3896,10 +3903,10 @@ export class TurnRecovery {
 							: "end";
 		if (outcome === "same") return outcome;
 		if (outcome === "end") {
-			router.recordFailure(serving, { ...options.failure, walkOnly: true });
+			if (!contentRefused) router.recordFailure(serving, { ...options.failure, walkOnly: true });
 			return outcome;
 		}
-		router.recordFailure(serving, options.failure);
+		if (!contentRefused) router.recordFailure(serving, options.failure);
 		this.#lastFailureCause = failedTurnFallbackCause(failed);
 		this.#heldRoutes.add(failedRoute);
 		for (const candidate of candidates) {
@@ -4072,6 +4079,8 @@ export class TurnRecovery {
 		// the model once and lets the base turn proceed.
 		if (!retrySettings.enabled && !options?.fireworksFastFallback) return false;
 		const classifierRefusal = this.isClassifierRefusal(message);
+		const serving = this.#host.model();
+		if (serving) this.#cyberPolicyWalk.note(serving, message);
 
 		const generation = this.#host.promptGeneration();
 		if (this.#retryCancelRequested && this.#retryAttempt > 0) {
