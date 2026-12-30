@@ -4374,24 +4374,151 @@ mod tests {
 	}
 
 	/// A registration an earlier reclaim moved out of `worktrees/` and did not
-	/// delete (killed between the move and the delete) goes at the next add.
-	#[cfg(unix)]
+	/// delete (a kill between the move and the delete): an interrupted add's
+	/// registration of `tree`, with `prepare` run on its administrative
+	/// directory first, then the tree removed unless `keep_tree`, then the
+	/// registration moved as a reclaim moves it. Returns where it went.
+	fn moved_registration(
+		repo: &GitRepo,
+		tree: &Path,
+		keep_tree: bool,
+		prepare: impl FnOnce(&Path),
+	) -> PathBuf {
+		let admin = abandoned_add(repo, tree, None);
+		prepare(&admin);
+		if !keep_tree {
+			fs::remove_dir_all(tree).unwrap();
+		}
+		let name = admin.file_name().unwrap().to_string_lossy().into_owned();
+		let moved = repo
+			.info()
+			.common_dir
+			.join(format!("omp-removed-worktree-{name}-123-456"));
+		fs::rename(&admin, &moved).unwrap();
+		moved
+	}
+
+	/// Whether one of `notes` names `moved` and says `what`.
+	fn noted(notes: &[String], moved: &Path, what: &str) -> bool {
+		let name = moved.display().to_string();
+		notes
+			.iter()
+			.any(|note| note.contains(&name) && note.contains(what))
+	}
+
+	/// A moved registration that holds no work goes at the next add.
 	#[test]
-	fn a_reclaim_deletes_registrations_earlier_reclaims_moved() {
+	fn a_reclaim_deletes_a_moved_registration_that_holds_no_work() {
 		let (_temp, repo) = fixture();
-		let common = repo.info().common_dir.clone();
-		let left = common.join("omp-removed-worktree-wt-123-456");
-		fs::create_dir_all(left.join("logs")).unwrap();
-		fs::write(left.join("gitdir"), "/nowhere/.git\n").unwrap();
-		fs::write(left.join("logs/HEAD"), "").unwrap();
 		let trees = tempfile::tempdir().unwrap();
-		assert!(
-			repo
+		let moved = moved_registration(&repo, &trees.path().join("wt"), false, |_| {});
+		repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
+		assert!(!moved.exists(), "a moved registration that holds no work was left behind");
+	}
+
+	/// The deletion is reported: a note names the registration that went.
+	#[test]
+	fn a_reclaim_reports_the_moved_registration_it_deletes() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let moved = moved_registration(&repo, &trees.path().join("wt"), false, |_| {});
+		let notes = repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
+		assert!(!moved.exists(), "a moved registration that holds no work was left behind");
+		assert!(noted(&notes, &moved, "deleted"), "no note names the deletion: {notes:?}");
+	}
+
+	/// A change staged in a moved registration's index (a modified tracked
+	/// path) is recorded there alone: the registration stays, and a note says
+	/// why.
+	#[test]
+	fn a_reclaim_keeps_a_moved_registration_whose_index_stages_a_change() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let moved = moved_registration(&repo, &tree, false, |_| {
+			git(&tree, &["read-tree", "HEAD"]);
+			fs::write(tree.join("a"), "staged\n").unwrap();
+			git(&tree, &["add", "a"]);
+		});
+		let notes = repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
+		assert!(moved.join("index").exists(), "the registration holding a staged change was deleted");
+		assert!(noted(&notes, &moved, "kept"), "no note names the kept registration: {notes:?}");
+	}
+
+	/// A commit or a checkout made through a registration is recorded there
+	/// alone (`HEAD` moved, a reflog, refs of the worktree's own): a moved
+	/// registration holding one stays, and a note says why.
+	#[test]
+	fn a_reclaim_keeps_a_moved_registration_that_records_a_commit_or_checkout() {
+		let cases: [(&str, fn(&GitRepo, &Path)); 3] = [
+			("HEAD moved", |repo, admin| {
+				fs::write(repo.root().join("c"), "three\n").unwrap();
+				git(repo.root(), &["add", "c"]);
+				git(repo.root(), &["commit", "-qm", "next"]);
+				let next = git(repo.root(), &["rev-parse", "HEAD"]);
+				fs::write(admin.join("HEAD"), format!("{next}\n")).unwrap();
+			}),
+			("a reflog", |_, admin| {
+				fs::create_dir_all(admin.join("logs")).unwrap();
+				fs::write(admin.join("logs/HEAD"), "").unwrap();
+			}),
+			("refs of its own", |_, admin| {
+				fs::create_dir_all(admin.join("refs/bisect")).unwrap();
+			}),
+		];
+		for (case, prepare) in cases {
+			let (_temp, repo) = fixture();
+			let trees = tempfile::tempdir().unwrap();
+			let moved = moved_registration(&repo, &trees.path().join("wt"), false, |admin| {
+				prepare(&repo, admin)
+			});
+			let notes = repo
 				.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
-				.unwrap()
-				.is_empty()
-		);
-		assert!(!left.exists(), "a moved registration was left behind");
+				.unwrap();
+			assert!(moved.exists(), "{case}: the registration was deleted");
+			assert!(noted(&notes, &moved, "kept"), "{case}: no note names it: {notes:?}");
+		}
+	}
+
+	/// A directory with the moved-registration prefix that no add made holds
+	/// no record of what it is: it stays, and a note says why.
+	#[test]
+	fn a_reclaim_keeps_a_prefixed_directory_no_add_made() {
+		let (_temp, repo) = fixture();
+		let moved = repo
+			.info()
+			.common_dir
+			.join("omp-removed-worktree-wt-123-456");
+		fs::create_dir(&moved).unwrap();
+		fs::write(moved.join("notes.txt"), "mine\n").unwrap();
+		let trees = tempfile::tempdir().unwrap();
+		let notes = repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
+		assert!(moved.join("notes.txt").exists(), "a directory no add made was deleted");
+		assert!(noted(&notes, &moved, "kept"), "no note names it: {notes:?}");
+	}
+
+	/// A tree whose `.git` still leads to a moved registration is a checkout
+	/// whose index and `HEAD` are there alone: the registration stays, and a
+	/// note says why.
+	#[test]
+	fn a_reclaim_keeps_a_moved_registration_a_checkout_still_leads_to() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let moved = moved_registration(&repo, &tree, true, |_| {});
+		let notes = repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
+		assert!(moved.exists(), "the registration of a checkout still there was deleted");
+		assert!(noted(&notes, &moved, "kept"), "no note names it: {notes:?}");
 	}
 
 	/// A reclaim lets go of the dead add's marker before it deletes the moved

@@ -634,4 +634,129 @@ mod tests {
 		assert!(output.status.success());
 		assert_eq!(output.stdout, b"out");
 	}
+
+	/// Runs `git -C <dir> <args>` and asserts it exits 0.
+	fn git_in(dir: &Path, args: &[&str]) {
+		let output = Command::new("git")
+			.arg("-C")
+			.arg(dir)
+			.args(args)
+			.output()
+			.expect("run git");
+		assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+	}
+
+	/// A repository at `root/lower` with one commit, whose `post-checkout`
+	/// hook runs `hook` in the new tree after `git worktree add` has made it.
+	/// Background maintenance is off: git 2.54 and later start a detached
+	/// `git maintenance run --auto` after a commit, whose `worktree prune` can
+	/// take a registration git is still writing.
+	fn lower_with_post_checkout(root: &TempDirGuard, hook: &str) -> PathBuf {
+		let lower = root.path().join("lower");
+		fs::create_dir_all(&lower).expect("create lower");
+		git_in(&lower, &["init", "-q"]);
+		let hooks = lower.join(".git").join("hooks");
+		fs::create_dir_all(&hooks).expect("create hooks");
+		for (key, value) in [
+			("user.name", "Test"),
+			("user.email", "test@example.com"),
+			("commit.gpgsign", "false"),
+			("maintenance.auto", "false"),
+			("gc.auto", "0"),
+			("core.autocrlf", "false"),
+			("core.hooksPath", hooks.to_str().expect("UTF-8 temp path")),
+		] {
+			git_in(&lower, &["config", key, value]);
+		}
+		fs::write(lower.join("a.txt"), "tracked\n").expect("write a.txt");
+		git_in(&lower, &["add", "."]);
+		git_in(&lower, &["commit", "-qm", "base"]);
+		let script = format!("#!/bin/sh\n{hook}\n");
+		#[cfg(unix)]
+		crate::testprog::write(&hooks.join("post-checkout"), &script);
+		#[cfg(not(unix))]
+		fs::write(hooks.join("post-checkout"), script).expect("write hook");
+		lower
+	}
+
+	/// The registration the tree's `.git` names.
+	fn named_registration(merged: &Path) -> PathBuf {
+		let pointer = fs::read_to_string(merged.join(".git")).expect("read .git");
+		PathBuf::from(
+			pointer
+				.strip_prefix("gitdir: ")
+				.expect("a gitfile")
+				.trim_end(),
+		)
+	}
+
+	/// Control: a hook that only records that it ran leaves the add whole,
+	/// and the start succeeds.
+	#[test]
+	fn a_start_whose_add_kept_its_registration_succeeds() {
+		let root = TempDirGuard::new();
+		let ran = root.path().join("hook-ran");
+		let lower = lower_with_post_checkout(&root, &format!("printf ran > '{}'", ran.display()));
+		let merged = root.path().join("merged");
+		RcopyBackend.start(&lower, &merged).expect("rcopy start");
+		assert!(ran.exists(), "the post-checkout hook did not run");
+		let registration = named_registration(&merged);
+		assert!(registration.join("gitdir").exists(), "{} is gone", registration.display());
+	}
+
+	/// An add that exits 0 after its registration went (a `git worktree
+	/// prune` that read it before git locked it) fails the start, naming it.
+	#[test]
+	fn a_start_whose_add_lost_its_registration_fails_naming_it() {
+		let root = TempDirGuard::new();
+		let lower = lower_with_post_checkout(&root, "rm -rf \"$(git rev-parse --absolute-git-dir)\"");
+		let merged = root.path().join("merged");
+		let started = RcopyBackend.start(&lower, &merged);
+		let registration = named_registration(&merged);
+		assert!(!registration.exists(), "the hook did not remove {}", registration.display());
+		let err = started.expect_err("a start whose registration is gone succeeded");
+		let message = err.to_string();
+		assert!(message.starts_with("WorktreeRegistrationLost:"), "{message}");
+		assert!(message.contains(&registration.display().to_string()), "{message}");
+	}
+
+	/// An add that exits 0 with its registration naming another tree (one
+	/// made again in its place) fails the start, naming both.
+	#[test]
+	fn a_start_whose_registration_names_another_tree_fails_naming_both() {
+		let root = TempDirGuard::new();
+		let elsewhere = root.path().join("elsewhere").join(".git");
+		let lower = lower_with_post_checkout(
+			&root,
+			&format!(
+				"printf '%s\\n' '{}' > \"$(git rev-parse --absolute-git-dir)/gitdir\"",
+				elsewhere.display()
+			),
+		);
+		let merged = root.path().join("merged");
+		let started = RcopyBackend.start(&lower, &merged);
+		let registration = named_registration(&merged);
+		let names = fs::read_to_string(registration.join("gitdir")).expect("read gitdir");
+		assert_eq!(names.trim_end(), elsewhere.display().to_string(), "the hook did not run");
+		let err = started.expect_err("a start whose registration names another tree succeeded");
+		let message = err.to_string();
+		assert!(message.starts_with("WorktreeRegistrationLost:"), "{message}");
+		assert!(message.contains(&registration.display().to_string()), "{message}");
+		assert!(message.contains(&elsewhere.display().to_string()), "{message}");
+	}
+
+	/// An add that exits 0 with the tree's `.git` gone fails the start,
+	/// naming the tree.
+	#[test]
+	fn a_start_whose_tree_lost_its_git_file_fails_naming_it() {
+		let root = TempDirGuard::new();
+		let lower = lower_with_post_checkout(&root, "rm -f .git");
+		let merged = root.path().join("merged");
+		let started = RcopyBackend.start(&lower, &merged);
+		assert!(!merged.join(".git").exists(), "the hook did not remove the tree's .git");
+		let err = started.expect_err("a start whose tree lost its .git succeeded");
+		let message = err.to_string();
+		assert!(message.starts_with("WorktreeRegistrationLost:"), "{message}");
+		assert!(message.contains(&merged.join(".git").display().to_string()), "{message}");
+	}
 }
