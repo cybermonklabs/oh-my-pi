@@ -87,7 +87,17 @@ function createUsage(output: number) {
 	};
 }
 
+/** Ends the budget sessions the running case made, as a parent session ends: that removes their agents' leases. */
+const budgetSessionEnds: Array<() => void> = [];
+
 function createBudgetSession(sessionManager: SessionManager): ToolSession {
+	const callbacks = new Set<() => void>();
+	let disposed = false;
+	budgetSessionEnds.push(() => {
+		disposed = true;
+		for (const callback of callbacks) callback();
+		callbacks.clear();
+	});
 	return {
 		cwd: "/tmp",
 		settings: Settings.isolated(),
@@ -95,14 +105,32 @@ function createBudgetSession(sessionManager: SessionManager): ToolSession {
 		getSessionFile: () => null,
 		getTurnBudget: () => sessionManager.getTurnBudget(),
 		recordEvalSubagentUsage: (output: number) => sessionManager.recordEvalSubagentOutput(output),
+		registerDisposeCallback: (callback: () => void) => {
+			callbacks.add(callback);
+			return () => callbacks.delete(callback);
+		},
+		isDisposed: () => disposed,
 	} as unknown as ToolSession;
 }
 
+/** End the running case's budget sessions; the eval agents' leases still on disk once their removals had time. */
+async function endBudgetSessions(): Promise<string[]> {
+	const leases = artifactsDirsFromRegistry().filter(dir => /omp-eval-agent-[^/]+$/.test(dir));
+	for (const end of budgetSessionEnds.splice(0)) end();
+	for (let turn = 0; turn < 200 && leases.some(lease => existsSync(lease)); turn++) await Bun.sleep(5);
+	return leases.filter(lease => existsSync(lease));
+}
+
 describe("runEvalAgent", () => {
+	// The case's own leases only: an earlier test file can leave others in the process-wide set.
+	beforeEach(resetRegisteredArtifactDirsForTests);
+
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await Promise.all([...jobManagers].map(manager => manager.dispose()));
 		jobManagers.clear();
+		// A case's parent session ends after it, as one does: no eval agent's lease may stay on disk then.
+		expect(await endBudgetSessions()).toEqual([]);
 	});
 
 	it("updates the real turn budget by output tokens only", async () => {
@@ -222,6 +250,7 @@ describe("runEvalAgent temporary lease", () => {
 		await Promise.all([...jobManagers].map(manager => manager.dispose()));
 		jobManagers.clear();
 		resetRegisteredArtifactDirsForTests();
+		budgetSessionEnds.length = 0;
 	});
 
 	/** A parent with no session file that reports its disposal, as an SDK session does, with its own job manager. */
