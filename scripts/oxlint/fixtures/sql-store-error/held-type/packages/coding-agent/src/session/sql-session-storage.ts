@@ -5,19 +5,19 @@ class StoreError extends Error {
 		super(`SqlSessionStorage: ${message}`, options);
 	}
 }
-
 export class Store {
 	async #sqliteRollbackFailure(err: unknown, again: unknown): Promise<AggregateError> {
 		const message = "a SQLite transaction failed and its ROLLBACK failed too";
 		return new AggregateError([err, again], message, { cause: new StoreError(message) });
 	}
-
 	#alterRefusal(column: string): StoreError {
 		return new StoreError(`the store's login may not add the column ${column}`);
 	}
-
 	#grantsRefusal(lacking: string): StoreError {
 		return new StoreError(`the store's login lacks ${lacking}`);
+	}
+	#unmeasured(path: string): StoreError {
+		return new StoreError(`the row of ${path} has no byte_len`);
 	}
 }
 

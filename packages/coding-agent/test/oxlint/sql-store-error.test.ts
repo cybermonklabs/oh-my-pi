@@ -29,6 +29,7 @@ const KINDS: ReadonlyArray<readonly [string, RegExp]> = [
 	["rejectName", /binds a promise's reject function/],
 	["constructorCall", /calls an object's constructor/],
 	["helper", /is listed as a helper/],
+	["helperEnd", /can run off the end of its body/],
 	["importModule", /is imported by the store module but not listed in/],
 	["importName", /is imported by the store module but not listed for that module/],
 	["namespaceRead", /reads the namespace import of/],
@@ -59,7 +60,8 @@ describe("omp/sql-store-error", () => {
 		expect(rows(await lintFixture("sql-store-error", "bad"))).toEqual([
 			// The prefix spelled in another file than the store module, by a StoreError that is not the store's.
 			`${OTHER}:5 prefix`,
-			// The three listed helpers are missing, each named (reported at the module's first line).
+			// The four listed helpers are missing, each named (reported at the module's first line).
+			`${STORE}:3 helper`,
 			`${STORE}:3 helper`,
 			`${STORE}:3 helper`,
 			`${STORE}:3 helper`,
@@ -364,6 +366,7 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:2 helper`,
 			`${STORE}:2 helper`,
 			`${STORE}:2 helper`,
+			`${STORE}:2 helper`,
 			`${STORE}:2 noFactory`,
 			`${STORE}:5 construction`,
 		]);
@@ -645,6 +648,111 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:75 throwOperand`,
 			`${STORE}:91 throwOperand`,
 		]);
+	});
+
+	it("refuses a listed helper that can run off the end of its body, where it returns `undefined`", async () => {
+		const tail = [
+			"export class NoElse {",
+			"\t#alterRefusal(flag: boolean): StoreError | undefined {",
+			'\t\tif (flag) return new StoreError("only some branches");',
+			"\t}",
+			"",
+			"\trefuse(): never {",
+			"\t\tthrow this.#alterRefusal(false);",
+			"\t}",
+			"}",
+			"export class ElseEnds {",
+			"\t#alterRefusal(flag: boolean): StoreError | undefined {",
+			"\t\tif (flag) {",
+			'\t\t\treturn new StoreError("one branch");',
+			"\t\t} else {",
+			"\t\t\tvoid flag;",
+			"\t\t}",
+			"\t}",
+			"}",
+			"export class CatchEnds {",
+			"\t#alterRefusal(column: string): StoreError | undefined {",
+			"\t\ttry {",
+			"\t\t\treturn new StoreError(column);",
+			"\t\t} catch {}",
+			"\t}",
+			"}",
+			"export class LoopEnds {",
+			"\t#alterRefusal(columns: string[]): StoreError | undefined {",
+			"\t\tfor (const column of columns) return new StoreError(column);",
+			"\t}",
+			"}",
+			"export class EveryPathReturns {",
+			"\t#alterRefusal(flag: boolean): StoreError {",
+			'\t\tif (flag) return new StoreError("one branch");',
+			'\t\treturn new StoreError("the other branch");',
+			"\t}",
+			"}",
+			"export class ElseThrows {",
+			"\t#alterRefusal(flag: boolean): StoreError {",
+			"\t\tif (flag) {",
+			'\t\t\treturn new StoreError("one branch");',
+			"\t\t} else {",
+			'\t\t\tthrow new StoreError("the other branch");',
+			"\t\t}",
+			"\t}",
+			"}",
+			"export class FinallyThrows {",
+			"\t#alterRefusal(column: string): StoreError {",
+			"\t\ttry {",
+			"\t\t\tvoid column;",
+			"\t\t} finally {",
+			"\t\t\tthrow new StoreError(column);",
+			"\t\t}",
+			"\t}",
+			"}",
+			"export class FinallyAfterReturn {",
+			"\t#alterRefusal(column: string): StoreError {",
+			"\t\ttry {",
+			"\t\t\treturn new StoreError(column);",
+			"\t\t} finally {",
+			"\t\t\tvoid column;",
+			"\t\t}",
+			"\t}",
+			"}",
+			"export class AsyncNoElse {",
+			"\tasync #sqliteRollbackFailure(err: unknown): Promise<StoreError | undefined> {",
+			'\t\tif (err) return new StoreError("rolled back");',
+			"\t}",
+			"",
+			"\tasync refuse(err: unknown): Promise<never> {",
+			"\t\tthrow await this.#sqliteRollbackFailure(err);",
+			"\t}",
+			"}",
+			"",
+		].join("\n");
+		// A helper with no `else` (33, whose throw at 38 is the call it trusts), an `else` that ends (42), a `catch` that
+		// ends (51), a loop (58) and an async helper with no `else` (96, whose awaited throw at 101 the rule trusts) can
+		// each return `undefined`. Controls: a `return` after the `if` (63), an `else` that throws (69), a `finally` that
+		// throws (78) and a `finally` after the block's `return` (87) end every path.
+		expect(await shaped([], [], tail)).toEqual([
+			`${STORE}:33 helperEnd`,
+			`${STORE}:42 helperEnd`,
+			`${STORE}:51 helperEnd`,
+			`${STORE}:58 helperEnd`,
+			`${STORE}:96 helperEnd`,
+		]);
+	});
+
+	it("takes the helper and the imported names the trial's store adds: #unmeasured, decodeJsonEscapes, emptyReadCover", async () => {
+		const methods = [
+			"\t#unmeasured(path: string): StoreError {",
+			"\t\treturn new StoreError(`the row of ${path} has no byte_len`);",
+			"\t}",
+			"",
+			"\tmeasured(path: string, byteLen: number | null): number {",
+			"\t\tif (byteLen === null) throw this.#unmeasured(path);",
+			"\t\treturn byteLen;",
+			"\t}",
+		];
+		const tail =
+			'import { decodeJsonEscapes } from "./blob-store";\nimport { emptyReadCover } from "./indexed-session-storage";\n';
+		expect(await shaped(methods, [], tail)).toEqual([]);
 	});
 
 	it("refuses a value set into the held map that a `catch` clause or a rejection handler caught, or a helper returns from one", async () => {

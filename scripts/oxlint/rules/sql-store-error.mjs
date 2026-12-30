@@ -17,7 +17,8 @@
 //      function; a call of a listed store helper, by the declaration it names, never by its name alone:
 //      `this.#helper(...)` where the class of that `this` declares `#helper` as a method of `this`'s kind (static
 //      or not; not a field, an accessor or a generator; under `await` when it is `async`: unawaited, its call is a
-//      promise), each of whose returns is one of these; the rollback failure's AggregateError (below); or a
+//      promise), each of whose returns is one of these and whose body cannot run off its end (a `return` or a
+//      `throw` ends each path, read as `canEnd` gives); the rollback failure's AggregateError (below); or a
 //      rethrow: the name a `catch` clause binds, or the first parameter of a rejection handler (`.catch(h)`,
 //      `.then(_, h)`), written nowhere else. A `throw` (only
 //      a `throw`) of `this.#map.get(key) ?? <one of these>` is read in the one method its `HELD_ERRORS` entry
@@ -192,7 +193,10 @@ const DECLARED_ERRORS = new Map([
 		"the cause of a PostgreSQL lease fence's refusal: no text, only the driver's codes, which recovery reads",
 	],
 ]);
-/** Private methods of the store module's classes that build the errors it throws; each return is checked. */
+/**
+ * Private methods of the store module's classes that build the errors it throws: each return is checked, and so is the
+ * end of the body, where the method would return `undefined`.
+ */
 const HELPERS = new Map([
 	[
 		"#alterRefusal",
@@ -205,6 +209,10 @@ const HELPERS = new Map([
 	[
 		"#sqliteRollbackFailure",
 		"the SQLite rollback failure, an AggregateError of both failures with a StoreError cause",
+	],
+	[
+		"#unmeasured",
+		"the refusal of a row no build measured: it names the row and the byte_len backfill to run, and returns a StoreError",
 	],
 ]);
 /**
@@ -324,12 +332,18 @@ const IMPORTS = new Map([
 		},
 	],
 	["../utils/file-hash", { why: "the digest of a blob read as a stream", names: ["digestStream"] }],
-	["./blob-store", { why: "the blob reference prefix and the blob tier's interface", names: ["BLOB_PREFIX"] }],
+	[
+		"./blob-store",
+		{
+			why: "the blob reference prefix, the blob tier's interface, and the decoder of a JSON string's escapes, which reads a blob's text in parts and builds no error",
+			names: ["BLOB_PREFIX", "decodeJsonEscapes"],
+		},
+	],
 	[
 		"./indexed-session-storage",
 		{
-			why: "the storage SqlSessionStorage extends, and its append-batch refusal",
-			names: ["IndexedSessionStorage", "SessionAppendBatchRolledBackError"],
+			why: "the storage SqlSessionStorage extends, its append-batch refusal, and the empty read cover, a plain object",
+			names: ["emptyReadCover", "IndexedSessionStorage", "SessionAppendBatchRolledBackError"],
 		},
 	],
 	[
@@ -573,6 +587,8 @@ export default {
 				"`{{text}}` reads a computed key the rule cannot resolve to a static name, so it may be a promise's `reject`. Use the member's name.",
 			helper:
 				"`{{name}}` is listed as a helper that builds the store's errors, but the store module declares none of that name.",
+			helperEnd:
+				"`{{name}}` can run off the end of its body, where it returns `undefined`, and a `throw` of its call throws that. End each path of a listed helper with a `return` of a value the store may throw, or a `throw`.",
 			heldDeclaration:
 				"`{{entry}}` is listed in HELD_ERRORS, but the store module {{what}}: the rule reads its held throw only where the class declares `readonly {{field}} = new Map<K, StoreError>()` and the method exists.",
 			heldWrite:
@@ -677,6 +693,30 @@ export default {
 			};
 			walk(fn.body);
 			return out;
+		};
+		/**
+		 * Whether control can run off the end of a statement: where a helper's body can, the helper returns `undefined`. A
+		 * `return` or a `throw` cannot; a block can when each statement in it can (a statement that cannot leaves the rest
+		 * unreached); an `if` can when it has no `else` or when either branch can; a `try` can when its block or its
+		 * `catch` can, unless its `finally` cannot. Any other statement can, a loop, a `switch`, a labeled statement, a
+		 * `break` and a `continue` among them: the rule does not follow where they jump, and a helper ends each path in
+		 * a `return` or a `throw` of its own.
+		 */
+		const canEnd = node => {
+			switch (node?.type) {
+				case "ReturnStatement":
+				case "ThrowStatement":
+					return false;
+				case "BlockStatement":
+					return node.body.every(canEnd);
+				case "IfStatement":
+					return node.alternate === null || canEnd(node.consequent) || canEnd(node.alternate);
+				case "TryStatement":
+					if (node.finalizer && !canEnd(node.finalizer)) return false;
+					return canEnd(node.block) || (node.handler !== null && canEnd(node.handler.body));
+				default:
+					return true;
+			}
 		};
 		/** Whether an import binding imports an entry of `list` from the module the entry names. */
 		const importedAs = (def, list) => {
@@ -1341,6 +1381,7 @@ export default {
 					for (const fn of found) {
 						for (const statement of returnsOf(fn)) checkThrown(statement.argument, statement, "return");
 						if (fn.body?.type !== "BlockStatement") checkThrown(fn.body, fn.body, "return");
+						else if (canEnd(fn.body)) report(fn, "helperEnd", { name });
 					}
 				}
 			},
