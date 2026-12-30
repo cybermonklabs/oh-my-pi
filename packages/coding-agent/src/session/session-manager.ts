@@ -167,6 +167,7 @@ import {
 	SessionFileMissingError,
 	type SessionLine,
 	type SessionStorage,
+	type SessionStorageDrainOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 } from "./session-storage";
@@ -194,6 +195,14 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/**
+ * A close's drain still waits for every write of the store, not only its own file's: a subagent may still
+ * write into a session this manager left (`/new`, a fork, a switch), and the close must not return before that
+ * write lands. It stays until a close can name the files it left and their subagent trees. A flush drains its
+ * own writes alone: its file, and the path a move part-way through writes to (see {@link SessionStorage.drain}).
+ * The store says how long the wait holds and what holds it.
+ */
+const CLOSE_DRAIN: SessionStorageDrainOptions = { wholeStore: true };
 /** Where an automatic fork branches off: the last entry it kept, and the session whose own turn that is. */
 export interface SessionBranchOrigin {
 	forkedAt: string | null;
@@ -2030,7 +2039,9 @@ export class SessionManager {
 			}
 			let drainError: Error | undefined;
 			try {
-				await this.#storage.drain();
+				// The writes this repair republishes over are this manager's own (see #drainOwnWrites); another
+				// session's are not its to wait for.
+				await this.#drainOwnWrites();
 			} catch (error) {
 				drainError = toError(error);
 			}
@@ -2102,7 +2113,8 @@ export class SessionManager {
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			const recoveryErrors = [toError(error)];
 			try {
-				await this.#storage.drain();
+				// The read below checks `target` alone, so only the writes queued for it must land first.
+				await this.#storage.drain(target);
 			} catch (drainFailure) {
 				recoveryErrors.push(toError(drainFailure));
 			}
@@ -3987,17 +3999,66 @@ export class SessionManager {
 		});
 	}
 
-	/** Flush pending writes. Call before switching sessions or on shutdown. */
+	/**
+	 * The paths this manager's own writes for its current session may still be queued on: its session file, and,
+	 * while {@link moveTo} is part-way through, the path its writes go to ({@link #liveRelocationWritePath}: the
+	 * destination once the rename landed, or while the source holds no file yet, while `#sessionFile` still names
+	 * the source).
+	 */
+	#ownWritePaths(): string[] {
+		const paths = new Set<string>();
+		if (this.#sessionFile) paths.add(this.#sessionFile);
+		const live = this.#liveRelocationWritePath();
+		if (live) paths.add(live);
+		return [...paths];
+	}
+
+	/**
+	 * Drain every path of {@link #ownWritePaths}, and any path that becomes one while they drain, each once; then
+	 * reject with the first failure a drain reported. A drain of one path never waits for another path's writes (see
+	 * {@link SessionStorage.drain}), so the session file's drain alone would let a flush during a move return while
+	 * the entries written at the destination are still queued, and miss their failure; it waited for them only while
+	 * every drain waited for the whole store.
+	 */
+	async #drainOwnWrites(): Promise<void> {
+		const drained = new Set<string>();
+		let failure: { error: unknown } | undefined;
+		let next = this.#ownWritePaths();
+		while (next.length > 0) {
+			for (const path of next) {
+				drained.add(path);
+				try {
+					await this.#storage.drain(path);
+				} catch (error) {
+					failure ??= { error };
+				}
+			}
+			next = this.#ownWritePaths().filter(path => !drained.has(path));
+		}
+		if (failure) throw failure.error;
+	}
+
+	/**
+	 * Flush pending writes. Call before switching sessions or on shutdown.
+	 *
+	 * Waits for this manager's own writes alone: its writer, then the store's
+	 * writes queued for its session file and, while a move is part-way through,
+	 * for the path the move writes to (see {@link #drainOwnWrites}). Another
+	 * session's write to the same store is never waited for, and its failure is
+	 * never reported here.
+	 */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
 		});
-		// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
-		// on IndexedSessionStorage during `flushSync`) so callers relying on
-		// flush() see the write durably visible to readers.
+		// Drain the fire-and-forget backing writes of this manager's own paths
+		// (e.g. `writeTextSync` queued on IndexedSessionStorage during
+		// `flushSync`) so callers relying on flush() see the write durably visible
+		// to readers. Every in-process session writes through one store: a drain
+		// of the whole store waits for all of them, and can wait without end.
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain();
+			await this.#drainOwnWrites();
 		});
 		await this.#pendingArtifactCopy?.done;
 		if (this.#diskFailure) throw this.#diskFailure;
@@ -4110,10 +4171,11 @@ export class SessionManager {
 		await this.#dropIfEmptyAndNoDraft();
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
-		// a fire-and-forget publish is still on the wire.
+		// a fire-and-forget publish is still on the wire. Every path's, for now
+		// (see CLOSE_DRAIN); the failure reported is this file's alone.
 		await this.#scheduleDiskWork(
 			async () => {
-				await this.#storage.drain();
+				await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN);
 			},
 			{ ignorePriorError: true },
 		);

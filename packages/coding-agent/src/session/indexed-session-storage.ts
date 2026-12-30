@@ -1,9 +1,10 @@
 import * as path from "node:path";
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	directChildKeyName,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStorageDrainOptions,
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
@@ -140,7 +141,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	#nextMtimeMs = 0;
-	#firstDrainError: Error | undefined;
+	/**
+	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or a
+	 * drain with no path, reports it. A failure is reported only for its own paths: on a store that every
+	 * in-process session shares, another session's refused write is not this session's to report.
+	 */
+	readonly #drainErrors = new Map<string, Error>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -170,18 +176,89 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async drain(): Promise<void> {
-		// Quiesce EVERY pending backend operation, not just the drain-tracked
-		// fire-and-forget publishes: an atomic write whose commit guard passed
-		// just before a terminal seal is still on the wire with
-		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
-		// must not return while it can still publish under a reopened path.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0) {
-			await Promise.allSettled([...this.#drainPending, ...this.#pathPending.values()]);
+	/**
+	 * How often a drain that still waits says so again (see {@link drain}). Tests shorten it.
+	 * @internal
+	 */
+	static storeWaitLogIntervalMs = 10_000;
+
+	/**
+	 * Wait for the backend writes of `path` alone, then report the first failure of a drain-tracked op on
+	 * `path` not reported before. Its writes are every op queued or in flight on it ({@link #pathPending}),
+	 * until none is left. A write on another path is never waited for, and a failure on another path is never
+	 * reported here: every in-process session writes through one store, so some other session has a write in
+	 * flight at almost every moment, and a drain that waited for the whole store could wait without end (the
+	 * 2026-12-30 stall of a subagent whose compaction flushed while eight others wrote). Cross-path waits that
+	 * remain are the backend's own: an op that names several paths (a rename, a session delete) waits for
+	 * each of them, and SQLite runs one statement queue per database file.
+	 *
+	 * Without `path`, or with `wholeStore`, wait until no path of the store has an op queued or in flight, as
+	 * every drain did before. `SessionManager.close()` keeps that wait until a close can name the files its
+	 * manager left and their subagent trees, whose writes it must not return before. With `path` it still
+	 * reports only `path`'s failure; without, the first failure of any path.
+	 *
+	 * A drain that waits says so, with the path and what it waits for, and again at every
+	 * {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits.
+	 */
+	async drain(path?: string, options?: SessionStorageDrainOptions): Promise<void> {
+		if (path === undefined || options?.wholeStore) {
+			// Every pending backend op, drain-tracked or not: an atomic write whose commit guard passed just before
+			// a terminal seal is still on the wire with `trackDrain: false`, and a close must not return while it
+			// can still publish under a reopened path.
+			await this.#waitSaying(path, "every write of the store", () => [
+				...this.#drainPending,
+				...this.#pathPending.values(),
+			]);
+		} else {
+			// The newest op queued on a path runs after every op queued on it before (see #enqueuePaths), so
+			// waiting for it until none is left covers them all; a drain-tracked op is one of them.
+			await this.#waitSaying(path, "the writes queued for this path", () => {
+				const queued = this.#pathPending.get(path);
+				return queued ? [queued] : [];
+			});
 		}
-		const error = this.#firstDrainError;
-		this.#firstDrainError = undefined;
-		if (error) throw error;
+		if (path === undefined) {
+			const first = this.#drainErrors.values().next().value;
+			this.#drainErrors.clear();
+			if (first) throw first;
+			return;
+		}
+		const own = this.#drainErrors.get(path);
+		this.#drainErrors.delete(path);
+		if (own) throw own;
+	}
+
+	/**
+	 * Wait until `work()` names nothing left. A wait says so when it starts, with `path` and what it waits for
+	 * (`waitsFor`), and the paths that still hold a write; again at every
+	 * {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits; and how long it took, once it said so
+	 * again. A drain that finds nothing to wait for says nothing.
+	 */
+	async #waitSaying(path: string | undefined, waitsFor: string, work: () => Promise<void>[]): Promise<void> {
+		let pending = work();
+		if (pending.length === 0) return;
+		const started = Date.now();
+		const state = () => {
+			const paths = [...this.#pathPending.keys()];
+			return { path, waitsFor, pendingPaths: paths.length, firstPendingPaths: paths.slice(0, 5) };
+		};
+		logger.debug("Session store drain waits", state());
+		let said = false;
+		const timer = setInterval(() => {
+			said = true;
+			logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
+		}, IndexedSessionStorage.storeWaitLogIntervalMs);
+		// The wait never holds the process open by itself.
+		timer.unref?.();
+		try {
+			while (pending.length > 0) {
+				await Promise.allSettled(pending);
+				pending = work();
+			}
+		} finally {
+			clearInterval(timer);
+			if (said) logger.debug("Session store drain waited", { path, waitsFor, waitedMs: Date.now() - started });
+		}
 	}
 
 	ensureDirSync(_dir: string): void {
@@ -658,7 +735,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		const operation = Promise.all(previous).then(task);
 		const tracked = operation.catch(err => {
 			const error = toError(err);
-			if (options.trackDrain && !this.#firstDrainError) this.#firstDrainError = error;
+			if (options.trackDrain) {
+				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+			}
 			throw error;
 		});
 		const tail = tracked.catch(() => {});

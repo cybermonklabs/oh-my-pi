@@ -100,6 +100,16 @@ export interface SessionStorageWriteOptions {
 	expectedSize?: number | null;
 }
 
+/** How far a {@link SessionStorage.drain} of a path waits. */
+export interface SessionStorageDrainOptions {
+	/**
+	 * Also wait until no path of the store has a write queued or in flight, not only the path's own writes.
+	 * Only `SessionManager.close()` asks for it, until a close can name the files its manager left and their
+	 * subagent trees. The drain still reports only the path's failures.
+	 */
+	wholeStore?: boolean;
+}
+
 /**
  * The session changed after a writer loaded it, so replacing it would discard
  * another writer's durable entries.
@@ -288,14 +298,20 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: SessionWriterOptions): SessionStorageWriter;
 	/**
-	 * Wait for every backing write scheduled by this storage to become durably
-	 * visible. Sync backends (file, memory) return immediately because their
-	 * writes complete in-body; async backends (Redis/SQL via
-	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
-	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire.
+	 * Wait for the backing writes this storage scheduled for `path` to become
+	 * durably visible; with `path` omitted, or with `wholeStore`, for every
+	 * backing write of the storage. Sync backends (file, memory) return
+	 * immediately because their writes complete in-body; async backends
+	 * (Redis/SQL via {@link IndexedSessionStorage}) await their per-path queues
+	 * so a caller does not go on while a fire-and-forget `writeTextSync`
+	 * publish is still on the wire. A drain of `path` never waits for a write
+	 * to another path: every in-process session shares the store, so one
+	 * session's flush would otherwise wait for all of them. Rejects with a
+	 * failure of such a publish not reported before: one to `path`; with
+	 * `path` omitted, the first to any path. Another session's failed write is
+	 * never reported to `path`'s drain.
 	 */
-	drain(): Promise<void>;
+	drain(path?: string, options?: SessionStorageDrainOptions): Promise<void>;
 }
 
 interface SessionWriterOptions {
