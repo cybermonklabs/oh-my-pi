@@ -1191,9 +1191,10 @@ export class SessionEntryIndex {
 	}
 
 	/**
-	 * Stop extending the issued branch view in place: the next insert starts a
-	 * fresh memo. For inserts whose leaf move is undone right after, which must
-	 * not grow a view held by callers.
+	 * Drop the branch memo: the next read walks the branch again, and a view
+	 * already handed out no longer grows. For an insert whose leaf move may be
+	 * undone right after, and for in-place entry edits, which can change what
+	 * the memo and the counters scanned from it were built from.
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
@@ -11636,6 +11637,8 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		this.notifyBodyMutated();
 		this.#editsUnpublished = true;
+		// In-place edits may have changed parents or bodies the branch memo was built from.
+		this.#index.detachBranchView();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#rewriteRequired = true;
 		this.#askedWhole = true;
