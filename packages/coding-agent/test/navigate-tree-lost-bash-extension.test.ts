@@ -1,9 +1,10 @@
 /**
  * An extension command's `ctx.navigateTree` answers the queued Bash result its navigation's flush lost as the branch
  * summary was aborted, with the command and the append's error, through the command context print and RPC mode
- * install (`initializeExtensions`) and the one ACP installs; the person also gets an error notice naming it. The
- * session, its Bash queue, a real extension runner and each mode's command context are real; only the append's
- * failure and the moment of the abort are injected.
+ * install (`initializeExtensions`) and the one ACP installs; the person also gets an error notice naming it, and an
+ * ACP client is sent that notice. The session, its Bash queue, a real extension runner, each mode's command context
+ * and the ACP agent are real; only the append's failure, the moment of the abort and the client's connection are
+ * injected.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
@@ -170,31 +171,50 @@ describe("an extension command's ctx.navigateTree through the print and RPC comm
 });
 
 describe("an extension command's ctx.navigateTree through the ACP command context", () => {
+	/** Runs the command over a real ACP agent; `wire` is what its client received for the command (answer and updates). */
 	async function navigateFromTheCommandOverAcp(first: FirstAppend) {
 		const { session, sessionManager, outcomes, tempDir } = await sessionWithANavigatingCommand();
+		const frames: unknown[] = [];
 		const connection = {
-			sessionUpdate: async () => {},
+			sessionUpdate: async (update: unknown) => {
+				frames.push(update);
+			},
+			extNotification: async (method: string, params: unknown) => {
+				frames.push({ method, params });
+			},
 			signal: new AbortController().signal,
 			closed: Promise.withResolvers<void>().promise,
 		} as unknown as AgentSideConnection;
 		const agent = new AcpAgent(connection, async () => session);
 		cleanups.push(() => agent.dispose());
-		const created = await agent.newSession({ cwd: tempDir.path(), mcpServers: [] });
+		const { sessionId } = await agent.newSession({ cwd: tempDir.path(), mcpServers: [] });
+		const prompt = (text: string) => agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
+		// A command's output reaches this client: the recorder sees what the client is sent.
+		const control = "ACP client output control";
+		await prompt(`/rename ${control}`);
+		expect(JSON.stringify(frames), "UNKNOWN: the client received no command output").toContain(control);
+		frames.length = 0;
 		const { attempts } = queueTwoBashResults(session, sessionManager, first);
-		await agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "/lost-bash-navigate" }] });
+		const response = await prompt("/lost-bash-navigate");
 		expect(attempts[0], "UNKNOWN: the navigation's flush did not try the first result").toBe(COMMAND);
 		expect(outcomes, "UNKNOWN: the command did not navigate").toHaveLength(1);
-		return outcomes[0];
+		return { outcome: outcomes[0], wire: JSON.stringify({ response, frames }) };
 	}
 
-	it("control: a cancellation with no lost Bash result answers only that it was cancelled", async () => {
-		expect(await navigateFromTheCommandOverAcp("the abort lands")).toEqual({ cancelled: true });
+	it("control: a cancellation with no lost Bash result answers only that it was cancelled, and tells the client of no loss", async () => {
+		const row = await navigateFromTheCommandOverAcp("the abort lands");
+		expect(row.outcome).toEqual({ cancelled: true });
+		expect(row.wire.includes(COMMAND)).toBe(false);
 	});
 
 	it("answers the lost Bash result to the extension", async () => {
-		expect(await navigateFromTheCommandOverAcp("the abort lands and the append fails before writing")).toEqual({
-			cancelled: true,
-			lostBashResult: { command: COMMAND, error: ERROR },
-		});
+		const row = await navigateFromTheCommandOverAcp("the abort lands and the append fails before writing");
+		expect(row.outcome).toEqual({ cancelled: true, lostBashResult: { command: COMMAND, error: ERROR } });
+	});
+
+	it("names the lost Bash result, with its error, to the ACP client", async () => {
+		const row = await navigateFromTheCommandOverAcp("the abort lands and the append fails before writing");
+		expect(row.wire, "the ACP client was not told which Bash result was lost").toContain(COMMAND);
+		expect(row.wire).toContain(ERROR);
 	});
 });

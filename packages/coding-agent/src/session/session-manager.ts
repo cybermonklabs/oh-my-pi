@@ -12147,6 +12147,20 @@ export class SessionManager {
 		return this.#diskFailure !== undefined;
 	}
 
+	/**
+	 * Whether storage has confirmed the entry `entryId`: the durable frontier covers it. It answers from the frontier
+	 * alone, so an entry the frontier does not cover answers false: one a latched failure left in memory
+	 * ({@link hasPersistenceFailure}) until a flush or a rewrite stores it, and one never written.
+	 */
+	isEntryStored(entryId: string): boolean {
+		const durable = this.#durable;
+		if (durable?.generation !== this.#entriesGeneration || !this.#index.get(entryId)) return false;
+		for (let index = this.#entries.length - 1; index >= durable.confirmed; index--) {
+			if (this.#entries[index]!.id === entryId) return false;
+		}
+		return true;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.dir;
 		return artifactsDirectoryFor(this.#sessionFile);
