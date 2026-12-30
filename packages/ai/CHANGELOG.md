@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 

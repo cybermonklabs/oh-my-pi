@@ -925,8 +925,12 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
-	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
-	beforeDispatch?: () => void;
+	/**
+	 * Called after the provider slot is acquired, before each model dispatch and each HTTP attempt (retries
+	 * included); throwing refuses that attempt. A returned promise holds the attempt until it settles, and a
+	 * rejection refuses it (a process pause parks side requests and provider retries this way).
+	 */
+	beforeDispatch?: () => void | Promise<void>;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

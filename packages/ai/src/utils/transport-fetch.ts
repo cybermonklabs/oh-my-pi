@@ -90,7 +90,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
- * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt,
+ * and a returned promise holds it until it settles (a rejection refuses it).
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
@@ -104,7 +105,7 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
-	beforeDispatch?: () => void,
+	beforeDispatch?: () => void | Promise<void>,
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
@@ -132,7 +133,8 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
-		beforeDispatch?.();
+		await beforeDispatch?.();
+		signal?.throwIfAborted();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}
@@ -183,15 +185,22 @@ export function resetDispatchOriginsForTesting(): void {
 	dispatchOrigins.clear();
 }
 
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
+/**
+ * Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. The
+ * request's `beforeDispatch` runs before each HTTP attempt, so a provider's own retries wait on it too.
+ */
+export function withTransportFetch<
+	T extends {
+		fetch?: FetchImpl;
+		deltaTunnel?: boolean;
+		sessionId?: string;
+		beforeDispatch?: () => void | Promise<void>;
+	},
+>(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
-		undefined,
+		options.beforeDispatch,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 	);
 	return fetch === options.fetch ? options : { ...options, fetch };
