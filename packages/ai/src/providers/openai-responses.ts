@@ -64,6 +64,7 @@ import {
 	NO_STRICT,
 	normalizeSchemaForMoonshot,
 	sanitizeSchemaForOpenAIResponses,
+	stripSchemaPatterns,
 	toolWireSchema,
 } from "../utils/schema";
 import {
@@ -125,6 +126,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
+	isAppendOnlyModel,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
@@ -1938,6 +1940,7 @@ export function buildParams(
 	const disableStrictTools =
 		disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
 	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
+	const appendOnly = isAppendOnlyModel(model);
 	// Function tools the request's `additional_tools` items declare, and whether any is strict.
 	const additionalFunctionTools: Tool[] = [];
 	let additionalStrict = false;
@@ -1984,7 +1987,12 @@ export function buildParams(
 		dropEncryptedReasoning,
 		additionalToolsItem: tools => {
 			const emitted: Tool[] = [];
-			const converted = convertTools(tools, strictMode, model, undefined, emitted);
+			// An append-only model's carried declarations go without strict decoding or schema patterns: a strict
+			// refusal of one could only be undone by rewriting input already sent, and a host that checks only the
+			// top-level tools passes the item on unchecked.
+			const converted = appendOnly
+				? convertTools(tools, false, model, undefined, emitted).map(withoutSchemaPatterns)
+				: convertTools(tools, strictMode, model, undefined, emitted);
 			emitted.forEach((tool, index) => {
 				if (converted[index]?.type === "function") additionalFunctionTools.push(tool);
 			});
@@ -2301,6 +2309,12 @@ export function mapOpenAIResponsesToolChoiceForTools(
 	return customTool
 		? { type: "custom", name: customTool.customWireName ?? customTool.name }
 		: { ...mapped, name: encodeResponsesToolName(mapped.name, naming) };
+}
+
+/** `tool` without the `pattern` assertions of its parameter schema. */
+function withoutSchemaPatterns(tool: OpenAITool): OpenAITool {
+	if (tool.type !== "function" || !tool.parameters) return tool;
+	return { ...tool, parameters: stripSchemaPatterns(tool.parameters) };
 }
 
 /** @internal Exported for tests. */

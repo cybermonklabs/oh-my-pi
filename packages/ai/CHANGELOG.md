@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- A model that reads its Responses input append-only (`isAppendOnlyModel`) sends an added tool as an `additional_tools` item on any host, not only at the catalog endpoint, and that item declares its tools without `strict` and without schema `pattern`s.
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
