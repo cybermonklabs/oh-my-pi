@@ -687,6 +687,8 @@ export interface SessionMaintenanceHost {
 		autoContinue: boolean;
 		terminalTextAnswer: boolean;
 		suppressContinuation: boolean;
+		/** Runs when the queue that was to start the turn is empty by the time the turn would start. */
+		onQueueEmptied?: () => void;
 	}): boolean;
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
@@ -2932,6 +2934,11 @@ export class SessionMaintenance {
 				autoContinue: true,
 				terminalTextAnswer: false,
 				suppressContinuation: false,
+				// A queued steer or follow-up that was to resume the turn was taken back before any turn started: the
+				// turn is resumed without it, now, and not by a later compaction.
+				onQueueEmptied: () => {
+					if (this.#scheduledResumeGeneration === generation) this.#scheduleInterruptedTurnResume(generation);
+				},
 			})
 		) {
 			this.#scheduledResumeGeneration = generation;
