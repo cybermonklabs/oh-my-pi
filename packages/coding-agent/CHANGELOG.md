@@ -56,6 +56,8 @@
 
 ### Fixed
 
+- A model that reads its input append-only (GPT-6.2) keeps the system prompt and tools it was first sent until a compaction. A settings change, `/refresh`, a return to that model after a switch, a cold cache or a restart no longer rewrites that head; the change is told in a hidden notice and folds in at the next compaction. `context.applyToolChangesImmediately` does not fold that head either.
+- When such a model takes an added tool as an `additional_tools` item, the session no longer records a new head for it: the recorded head stays the one the model was sent.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.
