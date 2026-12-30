@@ -7361,16 +7361,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/active-terminal.ts",
-			"line": 26,
-			"fingerprint": "1d10fdafcff1dadd3bc980a2469236560d46f340cc37c311078822d0c2c96b19",
+			"line": 27,
+			"fingerprint": "5f391114438445b74046853d8e56515b109ec73cbd384a81bb24cdec73fde0e4",
 			"row": 129,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Contain and log observer failures at the terminal boundary, finishing delivery, parser progression or writer bookkeeping.",
 			"commit": 3,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "The shared stdout error listener exists to avoid crashing on genuine EPIPE or EIO; one observer must not recreate that crash or skip disconnection bookkeeping."
+			"siteRule": "The shared stdout error listener exists to avoid crashing on genuine EPIPE or EIO; one observer must not recreate that crash or skip disconnection bookkeeping.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8631,8 +8632,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/stdin-buffer.ts",
-			"line": 784,
-			"fingerprint": "3a6e41005075f1fab2b4eef9377ef776a2150604f18711412ef2fe974761dffe",
+			"line": 785,
+			"fingerprint": "883bc061727192d111e06a4deb14edbf838b723e185f49421beedbf9e6dbe8b1",
 			"row": 141,
 			"shape": "delegated",
 			"class": "transport",
@@ -8640,7 +8641,8 @@
 			"commit": 3,
 			"treeCBehavior": "The native EventEmitter synchronously dispatches subscribers. A throw skips later subscribers and exits this input-buffer path.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Paste finish must clear parser state and route subsequent input normally."
+			"siteRule": "Paste finish must clear parser state and route subsequent input normally.",
+			"helper": "#notifyInputObservers"
 		}
 	],
 	[
@@ -8648,8 +8650,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/stdin-buffer.ts",
-			"line": 871,
-			"fingerprint": "8ea9f249bb27ddb47fbb956a37444635afa6de59c4092c73c7933b31b6aea88c",
+			"line": 872,
+			"fingerprint": "0a93f8aa27717074bef2e3acb4797f1c07970f7ae4dd2a567f3f7dcc35732e27",
 			"row": 142,
 			"shape": "delegated",
 			"class": "transport",
@@ -8657,7 +8659,8 @@
 			"commit": 3,
 			"treeCBehavior": "The native EventEmitter synchronously dispatches subscribers. A throw skips later subscribers and exits this input-buffer path.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Preserve data/paste classification and continued processing after an observer failure."
+			"siteRule": "Preserve data/paste classification and continued processing after an observer failure.",
+			"helper": "#notifyInputObservers"
 		}
 	],
 	[
@@ -8665,8 +8668,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/stdin-buffer.ts",
-			"line": 872,
-			"fingerprint": "96ce3abc82ed42c3d30bfc710dc90adb7a2c94b3492fd6e72d1a435fc38fa0bf",
+			"line": 873,
+			"fingerprint": "d984576147140826e7bc0a3ff05b1446eaf7046c3476e09f86a3b4f135248dfa",
 			"row": 143,
 			"shape": "delegated",
 			"class": "transport",
@@ -8674,7 +8677,8 @@
 			"commit": 3,
 			"treeCBehavior": "The native EventEmitter synchronously dispatches subscribers. A throw skips later subscribers and exits this input-buffer path.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Preserve paste classification and continued processing after an observer failure."
+			"siteRule": "Preserve paste classification and continued processing after an observer failure.",
+			"helper": "#notifyInputObservers"
 		}
 	],
 	[
@@ -8682,8 +8686,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/stdin-buffer.ts",
-			"line": 900,
-			"fingerprint": "78baba61b07c1ccebd1c5c7bdd07f7cd76de354054ea1e076499ed281061e18f",
+			"line": 901,
+			"fingerprint": "2ec383e8002cddc0fbf1658745f13fb189b2013c649f9fd259624de903301f40",
 			"row": 144,
 			"shape": "delegated",
 			"class": "transport",
@@ -8691,7 +8695,100 @@
 			"commit": 3,
 			"treeCBehavior": "The native EventEmitter synchronously dispatches subscribers. A throw skips later subscribers and exits this input-buffer path.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Keep native EventEmitter subscription order, this binding, once and mutation semantics while continuing to the next subscriber and the next frame."
+			"siteRule": "Keep native EventEmitter subscription order, this binding, once and mutation semantics while continuing to the next subscriber and the next frame.",
+			"helper": "#notifyInputObservers"
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.#emitStringTypedKeys :: extractCompleteSequences(keys, 0).sequences",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 1068,
+			"fingerprint": "d805b6d247b2bfb270d21178daaf7357067a8996f1d6c745da10ebda4ca5db9a",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Replay sequences from the keys collected during a stalled string head in their original order. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.#flushExpired :: this.#drainBuffered()",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 1112,
+			"fingerprint": "996e0ab871bed0ddbbd0b8efd8c05e61994e670f6531214e8bb016c3db70c41d",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Deliver every sequence drained after partial input expires, in drain order. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.#flushRawPasteCandidate :: result.sequences",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 881,
+			"fingerprint": "13c85bc19b42a577b710675cfe5d0f9599937b1481545fa8ff70ad19dc418e6d",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Replay an ambiguous raw paste candidate as its original key sequences in order. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.#notifyInputObservers :: this.rawListeners(event)",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 906,
+			"fingerprint": "97d2e73baadcebb90a835e40a5f1f7752107376542751e8dd059523538475a33",
+			"shape": "delegated",
+			"class": "transport",
+			"policy": "Deliver the raw listener snapshot with the emitter receiver and original arguments. Report a listener failure and continue the same dispatch and parser input.",
+			"helper": "notifyObservers",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.process :: result.sequences",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 643,
+			"fingerprint": "c7ccd535e7d92d7fad8318b2f60c4231aa6686c5bcdd939c62cbb2d9ab49b09d",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Deliver the complete sequences preceding the start of a bracketed paste before processing the paste. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.process :: result.sequences #2",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 666,
+			"fingerprint": "69c9ac1cb4519894d84d50d9d85946e793b04ad26787277ae87879fc18e476e7",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Deliver the complete sequences preceding the discarded string before entering discard mode. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
+		}
+	],
+	[
+		"packages/tui/src/stdin-buffer.ts :: StdinBuffer.process :: result.sequences #3",
+		{
+			"kind": "fan-out",
+			"file": "packages/tui/src/stdin-buffer.ts",
+			"line": 680,
+			"fingerprint": "13c85bc19b42a577b710675cfe5d0f9599937b1481545fa8ff70ad19dc418e6d",
+			"shape": "delegated",
+			"class": "delegate",
+			"policy": "Deliver the current parsed sequences in order after replaying any keys from an abandoned string head. Delegate observer failure handling to #emitDataSequence.",
+			"commit": 3
 		}
 	],
 	[
@@ -8739,15 +8836,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 1847,
-			"fingerprint": "a59047c19e0cc86fd5fc8dd05b7eaf3cca8ebc6f560ca0cf269026b10de28c86",
+			"line": 1848,
+			"fingerprint": "be7c355ceceaaf0b47ba643b9edc71a30e4655280bfdeb216931970e91ab366a",
 			"row": 145,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "quiet-observer",
 			"policy": "Keep the existing deliberate no-throw and quiet capability notification policy.",
 			"commit": 3,
 			"treeCBehavior": "Catches and ignores the error, then continues delivery.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8755,16 +8853,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2635,
-			"fingerprint": "e487f9824482f322693ac063dadd2c93a349351ea6ac8592fed6b7a41942250e",
+			"line": 2630,
+			"fingerprint": "1743c8ad85d5eb0f0aaf8e375b6b2f592c2629d7f2d9bb525042b7cc832182d4",
 			"row": 146,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Contain and log observer failures at the terminal boundary, finishing delivery, parser progression or writer bookkeeping.",
 			"commit": 3,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "On skipped Tern Session Protocol capability probe, deliver the null outcome to all callbacks and continue terminal startup as on regular probe resolution."
+			"siteRule": "On skipped Tern Surface Protocol capability probe, deliver the null outcome to all callbacks and continue terminal startup as on regular probe resolution.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8772,15 +8871,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2687,
-			"fingerprint": "ed680dedcb9fa0ba4492f698b885bdc505d75b24851dbbf28ce284f5c7308881",
+			"line": 2682,
+			"fingerprint": "3814dff718ac8e0eaf92dda45fbb16766c32f95feee1f479a45512f6122afd39",
 			"row": 147,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Contain and log observer failures at the terminal boundary, finishing delivery, parser progression or writer bookkeeping.",
 			"commit": 3,
 			"treeCBehavior": "Logs an ordinary Error and continues. A thrown value that cannot be converted to a string can stop delivery in the catch.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8788,15 +8888,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2703,
-			"fingerprint": "e33fbe1a41069541e7b22ce92de36ec5b7a10d4af5df90f0f5293bbd4f45246e",
+			"line": 2692,
+			"fingerprint": "e9841e98e81d71d41d75b8c845c47a6bb7ec04dae937147618486b609295edb4",
 			"row": 148,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "quiet-observer",
 			"policy": "Keep the existing deliberate no-throw and quiet capability notification policy.",
 			"commit": 3,
 			"treeCBehavior": "Catches and ignores the error, then continues delivery.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8804,15 +8905,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2732,
-			"fingerprint": "ea400c4b29df075e86889324838a16bbd170a591627ccc745a2717e9fc2c2c8e",
+			"line": 2714,
+			"fingerprint": "bcee2035cf873e11375774c8a2a9cdb83cd1e7cf3bd13795ed63394c022caa07",
 			"row": 149,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "quiet-observer",
 			"policy": "Keep the existing deliberate no-throw and quiet capability notification policy.",
 			"commit": 3,
 			"treeCBehavior": "Catches and ignores the error, then continues delivery.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8820,15 +8922,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2740,
-			"fingerprint": "b9d6cd1f6589cf776d33b8c1e36e023ff8e2c2d1ce70e6e0e11d3d443f60ec75",
+			"line": 2716,
+			"fingerprint": "ac6d27d30305f7d218f48f308623783810d3551baf33ea146d781419e5e36faa",
 			"row": 150,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "quiet-observer",
 			"policy": "Keep the existing deliberate no-throw and quiet capability notification policy.",
 			"commit": 3,
 			"treeCBehavior": "Catches and ignores the error, then continues delivery.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -8846,15 +8949,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/terminal.ts",
-			"line": 2851,
-			"fingerprint": "4c8643bf94c1adf1fb47d728b5bb2d2935964556ee3f695ddc641ca60e45fe1d",
+			"line": 2821,
+			"fingerprint": "98641bfe43a2a3a8ba57079fad117e6d8fb0bdc5e68ea07468564d4ba2454bab",
 			"row": 151,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "quiet-observer",
 			"policy": "Keep the existing deliberate no-throw and quiet capability notification policy.",
 			"commit": 3,
 			"treeCBehavior": "Catches and ignores the error, then continues delivery.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -9061,8 +9165,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/tui.ts",
-			"line": 3403,
-			"fingerprint": "0ea4332071ec4b6effa4ed8bd103dd6410426db02cdf88d1d1dbf45610d5f55f",
+			"line": 3404,
+			"fingerprint": "11bca1a5f65fb1839b4bd06f96dc3dbff13914a47ce198ff23d7b8840e7e3201",
 			"row": 155,
 			"shape": "sync loop",
 			"class": "decision",
@@ -9077,16 +9181,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/tui.ts",
-			"line": 3817,
-			"fingerprint": "565d79db378a71844082c55bfa4cab3cab00932a22c302e862b0d2c4ea17a839",
+			"line": 3819,
+			"fingerprint": "c2097656490841393a12c9693053033c894886843fd14db411749f896faa8e70",
 			"row": 156,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Contain and log observer failures at the terminal boundary, finishing delivery, parser progression or writer bookkeeping.",
 			"commit": 3,
 			"treeCBehavior": "Catches the listener error, logs the raw value, and continues.",
 			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
-			"siteRule": "Protect paint observer delivery and render bookkeeping without changing the actual write outcome."
+			"siteRule": "Protect paint observer delivery and render bookkeeping without changing the actual write outcome.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -9094,16 +9199,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/tui/src/tui.ts",
-			"line": 3827,
-			"fingerprint": "09be6238c47e8f36eb0fae2d483964f131e848ed0ba1cbbd7dc2d01218e10569",
+			"line": 3829,
+			"fingerprint": "bafdb103995b45c84349c8b5249b0f29d1aac442963949415fe28c1154b718a3",
 			"row": 157,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Contain and log observer failures at the terminal boundary, finishing delivery, parser progression or writer bookkeeping.",
 			"commit": 3,
 			"treeCBehavior": "Catches the listener error, logs the raw value, and continues.",
 			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
-			"siteRule": "Keep already-written frame bookkeeping and later frames correct, and preserve actual write and backpressure behavior."
+			"siteRule": "Keep already-written frame bookkeeping and later frames correct, and preserve actual write and backpressure behavior.",
+			"helper": "notifyObservers"
 		}
 	],
 	[

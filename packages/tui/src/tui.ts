@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import { getDebugLogPath } from "@oh-my-pi/pi-utils/dirs";
 import { $flag } from "@oh-my-pi/pi-utils/env";
+import { logListenerFailure, notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import type { TspFrame, TspNode, TspText } from "@oh-my-pi/pi-wire";
@@ -3401,12 +3402,13 @@ export class TUI extends Container {
 		if (this.#inputListeners.size > 0) {
 			let current = data;
 			for (const listener of this.#inputListeners) {
-				const result = listener(current);
-				if (result?.consume) {
+				try {
+					const result = listener(current);
+					if (result?.consume) return;
+					if (result?.data !== undefined) current = result.data;
+				} catch (error) {
+					logListenerFailure("TUI input interceptor failed", error);
 					return;
-				}
-				if (result?.data !== undefined) {
-					current = result.data;
 				}
 			}
 			if (current.length === 0) {
@@ -3814,23 +3816,23 @@ export class TUI extends Container {
 	}
 
 	#notifyPaint(paint: TuiPaint): void {
-		for (const listener of this.#paintListeners) {
-			try {
-				listener(paint);
-			} catch (err) {
+		notifyObservers(
+			this.#paintListeners,
+			listener => listener(paint),
+			err => {
 				logger.error("TUI paint listener failed", { err });
-			}
-		}
+			},
+		);
 	}
 
 	#notifyFrameWrite(data: string): void {
-		for (const listener of this.#frameWriteListeners) {
-			try {
-				listener(data);
-			} catch (err) {
+		notifyObservers(
+			this.#frameWriteListeners,
+			listener => listener(data),
+			err => {
 				logger.error("TUI frame write listener failed", { err });
-			}
-		}
+			},
+		);
 	}
 
 	#renderProviderFrame(width: number, height: number): void {
