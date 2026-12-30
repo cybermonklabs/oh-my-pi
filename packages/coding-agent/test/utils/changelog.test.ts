@@ -628,25 +628,33 @@ function liveFields(fields: string[] | undefined): fields is string[] {
 	return fields !== undefined && fields[0] !== "Z" && fields[0] !== "X";
 }
 
+/** A failed read of `/proc/<pid>/environ`: the error code it failed with. */
+interface EnvironRefusal {
+	readonly error: string;
+}
+
 /**
- * The NUL-separated entries of `/proc/<pid>/environ`, or why there are none:
- * `"gone"` when the entry or the process went before the read, `"unread"` when
- * the read failed for any other reason (another user's process, or one that is
- * not dumpable), which says nothing about whose it is.
+ * The NUL-separated entries of `/proc/<pid>/environ`, or the code its read
+ * failed with: `EACCES` for another user's process or one that is not
+ * dumpable, `ENOENT` or `ESRCH` when the process went. None says whose it is.
  */
-async function readEnviron(pid: number): Promise<string[] | "gone" | "unread"> {
+async function readEnviron(pid: number): Promise<string[] | EnvironRefusal> {
 	try {
 		return (await fs.readFile(`/proc/${pid}/environ`)).toString("utf8").split("\0");
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return code === "ENOENT" || code === "ESRCH" ? "gone" : "unread";
+		return { error: String((error as NodeJS.ErrnoException).code ?? error) };
 	}
+}
+
+/** Whether `refusal` says the process went before its environment was read. */
+function vanished(refusal: EnvironRefusal): boolean {
+	return refusal.error === "ENOENT" || refusal.error === "ESRCH";
 }
 
 /** The NUL-separated entries of `/proc/<pid>/environ`, or `undefined` when they cannot be read. */
 async function environEntries(pid: number): Promise<string[] | undefined> {
 	const entries = await readEnviron(pid);
-	return typeof entries === "string" ? undefined : entries;
+	return Array.isArray(entries) ? entries : undefined;
 }
 
 /**
@@ -794,6 +802,12 @@ interface PtyProcess extends PtyIdentity {
 	readonly fd: number;
 }
 
+/** A live process of this spawn whose environment could not be read, and the code the read failed with. */
+interface PtyUnread {
+	readonly pid: number;
+	readonly error: string;
+}
+
 /** What one read of /proc found. */
 interface PtyScan {
 	/** This spawn's processes, each pinned by a descriptor the caller closes. */
@@ -802,15 +816,16 @@ interface PtyScan {
 	readonly unpinned: PtyIdentity[];
 	/**
 	 * Numbers that read differently on either side of their environment, and
-	 * that this read could not place inside this spawn as they read now.
+	 * that nothing placed inside this spawn, then or as they read now.
 	 */
 	readonly strangers: number[];
 	/**
-	 * Live pids whose environment could not be read, but that this spawn's scope
-	 * places, or that an earlier scan read with the marker under the same start.
-	 * Nothing can be sent to them, as nothing can read their marker.
+	 * Live pids whose environment could not be read, but that are this spawn's
+	 * as far as anything can tell: the scope places them, an earlier scan read
+	 * them with the marker under the same start, or this scan did before a
+	 * second read was refused. Nothing can be sent to them.
 	 */
-	readonly unreadPlaced: number[];
+	readonly unreadPlaced: PtyUnread[];
 	/** Live pids whose environment could not be read and that nothing places, so nothing says whose they are. */
 	readonly unread: number[];
 }
@@ -841,7 +856,11 @@ function sameReading(first: readonly string[], second: readonly string[]): boole
  * A pid whose environment cannot be read is never pinned: nothing can read its
  * marker. It is still this spawn's as far as anything can tell when the scope
  * places it, or when an earlier scan read it with the marker under the same
- * start, and the teardown fails on it; any other is only named.
+ * start, and the teardown fails on it, naming the read's error; any other is
+ * only named. A refused second read changes nothing that was learned: a
+ * process that still has the start the marker was read under is the process
+ * that carried it, and one this spawn's then stays this spawn's. Only a number
+ * nothing ever placed may be a stranger.
  */
 async function pinOwned(
 	pid: number,
@@ -857,14 +876,18 @@ async function pinOwned(
 		const first = await statFields(pid);
 		if (!liveFields(first)) return;
 		const entries = await readEnviron(pid);
-		if (entries === "unread") {
+		if (!Array.isArray(entries)) {
 			const now = await statFields(pid);
 			if (!liveFields(now)) return;
+			// The process the read was refused for went, and another took its
+			// number: the next scan reads that one.
+			if (vanished(entries) && now[19] !== first[19]) return;
 			const placed = seen.get(pid) === String(now[19]) || (await linkedToScope(pid, now, scope));
-			(placed ? scan.unreadPlaced : scan.unread).push(pid);
+			if (placed) scan.unreadPlaced.push({ pid, error: entries.error });
+			else scan.unread.push(pid);
 			return;
 		}
-		if (entries === "gone" || !carriesMarker(entries, marker)) return;
+		if (!carriesMarker(entries, marker)) return;
 		const second = await statFields(pid);
 		if (!liveFields(second)) return;
 		if (sameReading(first, second)) {
@@ -878,10 +901,19 @@ async function pinOwned(
 			kept = true;
 			return;
 		}
-		const now = await environEntries(pid);
+		const again = await readEnviron(pid);
 		const third = await statFields(pid);
 		if (!liveFields(third)) return;
-		if (!sameReading(second, third) || !carriesMarker(now, marker) || !(await linkedToScope(pid, second, scope))) {
+		if (!Array.isArray(again)) {
+			const learned =
+				(third[19] === first[19] && (await withinScope(pid, first, scope))) ||
+				seen.get(pid) === String(third[19]) ||
+				(await linkedToScope(pid, third, scope));
+			if (learned) scan.unreadPlaced.push({ pid, error: again.error });
+			else scan.strangers.push(pid);
+			return;
+		}
+		if (!sameReading(second, third) || !carriesMarker(again, marker) || !(await linkedToScope(pid, second, scope))) {
 			scan.strangers.push(pid);
 			return;
 		}
@@ -978,11 +1010,11 @@ interface PtyTeardown {
 	 */
 	readonly reported: number[];
 	/**
-	 * Live pids at the end whose environment could not be read, and that this
-	 * spawn's scope places, or that a scan read with the marker under the same
-	 * start. Sent nothing, as their marker cannot be read.
+	 * Live pids at the end whose environment could not be read, and that are
+	 * this spawn's as far as anything can tell (see {@link PtyScan}), each with
+	 * the code its read failed with. Sent nothing, as their marker cannot be read.
 	 */
-	readonly unreadPlaced: number[];
+	readonly unreadPlaced: PtyUnread[];
 	/** Numbers that changed hands while a scan read them, and that no scan placed. Never signalled. */
 	readonly strangers: number[];
 	/** Live pids whose environment could not be read and that nothing places: most likely another user's. */
@@ -1062,9 +1094,10 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 	}
 	const byPid = (first: number, second: number): number => first - second;
 	const left = [...scan.owned, ...scan.unpinned].map(entry => entry.pid).sort(byPid);
-	const unreadPlaced = [...scan.unreadPlaced].sort(byPid);
+	const unreadPlaced = [...scan.unreadPlaced].sort((first, second) => byPid(first.pid, second.pid));
 	closePins(scan.owned);
-	return { left, reported, unreadPlaced, strangers, unread: unread.filter(pid => !unreadPlaced.includes(pid)) };
+	const placed = new Set(unreadPlaced.map(entry => entry.pid));
+	return { left, reported, unreadPlaced, strangers, unread: unread.filter(pid => !placed.has(pid)) };
 }
 
 describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () => {
@@ -2273,7 +2306,7 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown unread child", () => {
 						}).toEqual({
 							alive: refuse,
 							left: [],
-							unreadPlaced: refuse ? [child] : [],
+							unreadPlaced: refuse ? [{ pid: child, error: "EACCES" }] : [],
 							unread: false,
 							sends: refuse ? [] : ["pidfd"],
 						});
@@ -2348,7 +2381,7 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread pla
 		expect({ ...ended, sends }).toEqual({
 			left: [],
 			reported: [pid],
-			unreadPlaced: [pid],
+			unreadPlaced: [{ pid, error: "EACCES" }],
 			strangers: [],
 			unread: [],
 			sends: [],
@@ -2369,12 +2402,146 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown unread pla
 					pid => new Map([[pid, sameStart ? "100" : "99"]]),
 				);
 				expect({ unreadPlaced: ended.unreadPlaced, unread: ended.unread, sends }).toEqual({
-					unreadPlaced: sameStart ? [pid] : [],
+					unreadPlaced: sameStart ? [{ pid, error: "EACCES" }] : [],
 					unread: sameStart ? [] : [pid],
 					sends: [],
 				});
 				expect(environReads).toBe(1);
 				expect(ptyVerdict(ended) === "passed").toBe(!sameStart);
+			},
+			60_000,
+		);
+	}
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown refused re-read", () => {
+	/** One marked child as /proc reads it through a single scan. */
+	interface MovedChild {
+		/** The environment read that fails with `error`; every other read finds this spawn's marker. */
+		readonly refusedRead: 1 | 2;
+		readonly error: "EACCES" | "ESRCH" | "ENOENT";
+		/** Whether the scope's learning pass saw the number under the start its first stat reads. */
+		readonly known: boolean;
+		/** Its session: `4343` is this test's own. */
+		readonly sid: string;
+		/** Whether another process holds the number from the second stat on: its start reads 200, not 100. */
+		readonly handedOn: boolean;
+	}
+
+	/**
+	 * One teardown over a pid number no process holds. Its first stat reads it
+	 * below pid 2 and every later stat below pid 1, as a child reparented
+	 * between them, so a scan that read the marker reads its environment again.
+	 */
+	async function endMoved(
+		child: MovedChild,
+	): Promise<{ pid: number; ended: PtyTeardown; environReads: number; sends: PtySend[] }> {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		const present = new Set(await fs.readdir("/proc"));
+		let pid = 900_000;
+		while (present.has(String(pid))) pid += 1;
+		fixturePids.add(pid);
+		let environReads = 0;
+		let statReads = 0;
+		const readdir = vi
+			.spyOn(fs, "readdir")
+			.mockImplementation((async (): Promise<unknown[]> => [String(pid)]) as typeof fs.readdir);
+		const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike) => {
+			if (String(target) === `/proc/${pid}/environ`) {
+				environReads += 1;
+				if (environReads === child.refusedRead) {
+					throw Object.assign(new Error(`${child.error}: simulated`), { code: child.error });
+				}
+				return Buffer.from(`${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
+			}
+			if (String(target) === `/proc/${pid}/stat`) {
+				statReads += 1;
+				const parent = statReads === 1 ? 2 : 1;
+				const start = child.handedOn && statReads > 1 ? 200 : 100;
+				return `${pid} (pty-probe) S ${parent} ${child.sid} ${child.sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
+			}
+			throw Object.assign(new Error("not in this fixture"), { code: "ENOENT" });
+		}) as typeof fs.readFile);
+		const savedCalls = pidfdCalls;
+		pidfdCalls = { open: () => -1, send: () => true, close: () => {} };
+		const mark = ptySends.length;
+		try {
+			const ended = await endPtyProcessTree(childMarker, {
+				scriptPid: process.pid,
+				selfSid: "4343",
+				sessions: new Set(),
+				known: new Map(child.known ? [[pid, "100"]] : []),
+				stop: async () => {},
+			});
+			return { pid, ended, environReads, sends: sendsTo([pid], mark) };
+		} finally {
+			pidfdCalls = savedCalls;
+			fixturePids.delete(pid);
+			readFile.mockRestore();
+			readdir.mockRestore();
+		}
+	}
+
+	const cases: readonly (readonly [name: string, child: MovedChild, ours: boolean])[] = [
+		...(["EACCES", "ESRCH", "ENOENT"] as const).map(
+			error =>
+				[
+					`a child the scope learned stays this spawn's when its environment re-read fails with ${error}, and the verdict names it and the error`,
+					{ refusedRead: 2, error, known: true, sid: "4343", handedOn: false },
+					true,
+				] as const,
+		),
+		[
+			"a child only this scan's first read learned stays this spawn's when its environment re-read is refused",
+			{ refusedRead: 2, error: "EACCES", known: false, sid: "7777", handedOn: false },
+			true,
+		],
+		[
+			"control: a learned child refused on its first read fails the verdict, which names it and the error",
+			{ refusedRead: 1, error: "EACCES", known: true, sid: "4343", handedOn: false },
+			true,
+		],
+		[
+			"a learned child whose first read fails with ENOENT while its start still matches fails the verdict",
+			{ refusedRead: 1, error: "ENOENT", known: true, sid: "4343", handedOn: false },
+			true,
+		],
+		[
+			"control: a number another process took before the re-read is a stranger, sent nothing",
+			{ refusedRead: 2, error: "EACCES", known: true, sid: "7777", handedOn: true },
+			false,
+		],
+		[
+			"control: a marked child of this test's own session that nothing learned is a stranger when its re-read is refused",
+			{ refusedRead: 2, error: "EACCES", known: false, sid: "4343", handedOn: false },
+			false,
+		],
+	];
+	for (const [name, child, ours] of cases) {
+		test(
+			name,
+			async () => {
+				const { pid, ended, environReads, sends } = await endMoved(child);
+				const verdict = ptyVerdict(ended);
+				expect({
+					...ended,
+					sends,
+					environReads,
+					verdict: {
+						passed: verdict === "passed",
+						pid: verdict.includes(String(pid)),
+						error: verdict.includes(child.error),
+					},
+				}).toEqual({
+					left: [],
+					reported: [],
+					unreadPlaced: ours ? [{ pid, error: child.error }] : [],
+					strangers: ours ? [] : [pid],
+					unread: [],
+					sends: [],
+					environReads: child.refusedRead,
+					verdict: { passed: !ours, pid: ours, error: ours },
+				});
 			},
 			60_000,
 		);
@@ -2461,12 +2628,16 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown undumpable child", () => {
 						alive: !dumpable,
 						left: [],
 						reported: [],
-						unreadPlaced: dumpable ? [] : [childPid],
+						unreadPlaced: dumpable ? [] : [{ pid: childPid, error: "EACCES" }],
 						sends: dumpable ? ["pidfd"] : [],
 					});
 					const verdict = ptyVerdict(ended);
 					if (dumpable) expect(verdict).toBe("passed");
-					else expect(verdict).toContain(String(childPid));
+					else
+						expect({ pid: verdict.includes(String(childPid)), error: verdict.includes("EACCES") }).toEqual({
+							pid: true,
+							error: true,
+						});
 				} finally {
 					if (childPid > 0) {
 						const calls = libcPidfd();
@@ -2489,8 +2660,12 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown undumpable child", () => {
 describe("changelog PTY smoke verdict", () => {
 	const clean: PtyTeardown = { left: [], reported: [], unreadPlaced: [], strangers: [], unread: [] };
 
-	test("fails on an unreadable pid this spawn places, and names it", () => {
-		expect(ptyVerdict({ ...clean, unreadPlaced: [900_001] })).toContain("900001");
+	test("fails on an unreadable pid this spawn places, and names it and its error", () => {
+		const verdict = ptyVerdict({ ...clean, unreadPlaced: [{ pid: 900_001, error: "EACCES" }] });
+		expect({ pid: verdict.includes("900001"), error: verdict.includes("EACCES") }).toEqual({
+			pid: true,
+			error: true,
+		});
 		// Control: the same report without it passes.
 		expect(ptyVerdict(clean)).toBe("passed");
 	});
@@ -2597,6 +2772,112 @@ describe.skipIf(process.platform !== "linux")("changelog PTY handle sends", () =
 			});
 		} finally {
 			await endHandle(child);
+		}
+	}, 30_000);
+
+	test("keeps no pidfd for a handle whose number names a process with another parent, and sends it nothing", async () => {
+		const calls = libcPidfd();
+		expect(calls).not.toBeNull();
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-changelog-handed-on-"));
+		const pidFile = path.join(dir, "grandchild");
+		const ready = JSON.stringify(pidFile);
+		// `sh` is this file's child; the `sleep` it starts is not: its parent is `sh`.
+		const sh = Bun.spawn(["sh", "-c", `sleep 300 & echo $! > ${ready}.tmp && mv ${ready}.tmp ${ready}; wait`], {
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		let grandchild = 0;
+		const never = new Promise<number>(() => {});
+		// Shaped as handles. `handedOn` is what a handle would hold had its number
+		// been handed on before its spawn's turn took the pidfd: a live process
+		// whose parent is not this runner, made without a real pid reuse.
+		const handedOn = { pid: 0, exitCode: null, signalCode: null, exited: never };
+		const direct = { pid: sh.pid, exitCode: null, signalCode: null, exited: never };
+		try {
+			// Integration setup: the event is `sh` starting its child, which only
+			// its pid file reports.
+			const deadline = Date.now() + 10_000;
+			while (Date.now() < deadline && !(await Bun.file(pidFile).exists())) await Bun.sleep(20);
+			grandchild = Number((await Bun.file(pidFile).text()).trim());
+			handedOn.pid = grandchild;
+			const parentOfGrandchild = statFieldsNow(grandchild)?.[1];
+			pinHandle(handedOn as unknown as Subprocess);
+			pinHandle(direct as unknown as Subprocess);
+			const mark = ptySends.length;
+			killThroughPin.call(handedOn as unknown as Subprocess, "SIGKILL");
+			// Genuine delay: a kill that was not made has no event to await.
+			await Bun.sleep(300);
+			expect({
+				// Setup control: the number names a live process whose parent is `sh`.
+				parentIsSh: parentOfGrandchild === String(sh.pid),
+				// Control: the same call keeps a pidfd for a number whose parent is this runner.
+				directPinned: (handlePins.get(direct)?.fd ?? -1) >= 0,
+				handedOnPin: handlePins.get(handedOn) === null ? "none" : "kept",
+				grandchildAlive: liveFields(await statFields(grandchild)),
+				sends: sendsTo([grandchild], mark),
+			}).toEqual({
+				parentIsSh: true,
+				directPinned: true,
+				handedOnPin: "none",
+				grandchildAlive: true,
+				sends: [{ via: "unpinned", pid: grandchild, signal: SIGKILL_NUMBER }],
+			});
+		} finally {
+			for (const shaped of [handedOn, direct]) {
+				const pin = handlePins.get(shaped);
+				if (pin) pin.calls.close(pin.fd);
+			}
+			if (grandchild > 0 && calls) {
+				const fd = calls.open(grandchild);
+				if (fd >= 0) {
+					signalPinned({ pid: grandchild, fd }, SIGKILL_NUMBER, calls);
+					calls.close(fd);
+				}
+			}
+			await endHandle(sh);
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("sends nothing for a reaped handle's kill, though its pin's old descriptor number now pins another child", async () => {
+		const calls = libcPidfd();
+		expect(calls).not.toBeNull();
+		if (!calls) return;
+		const quiet = { stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
+		const old = Bun.spawn(["true"], quiet);
+		const oldFd = handlePins.get(old)?.fd ?? -1;
+		await old.exited;
+		// The pin closes its descriptor once the handle's exit settles; that runs first.
+		await Bun.sleep(0);
+		// The freed number goes to the next pidfd opened: the victim's own pin,
+		// taken in its spawn's turn, or one of the opens below.
+		const victim = Bun.spawn(["sleep", "300"], quiet);
+		const victimPinFd = handlePins.get(victim)?.fd ?? -1;
+		const extra: number[] = [];
+		let hit = victimPinFd === oldFd ? oldFd : -1;
+		try {
+			for (let opened = 0; opened < 512 && hit < 0 && oldFd >= 0; opened += 1) {
+				const fd = calls.open(victim.pid);
+				if (fd < 0) break;
+				if (fd === oldFd) hit = fd;
+				else extra.push(fd);
+			}
+			for (const fd of extra) calls.close(fd);
+			const mark = ptySends.length;
+			old.kill("SIGKILL");
+			// Genuine delay: a kill that was not made has no event to await.
+			await Bun.sleep(300);
+			expect({
+				oldPinned: oldFd >= 0,
+				// Setup control: the reaped handle's old descriptor number now pins the victim.
+				reused: hit >= 0 && hit === oldFd,
+				victimAlive: victim.exitCode === null && victim.signalCode === null,
+				sends: sendsTo([old.pid, victim.pid], mark),
+			}).toEqual({ oldPinned: true, reused: true, victimAlive: true, sends: [] });
+		} finally {
+			if (hit >= 0 && hit !== victimPinFd) calls.close(hit);
+			await endHandle(victim);
 		}
 	}, 30_000);
 });
