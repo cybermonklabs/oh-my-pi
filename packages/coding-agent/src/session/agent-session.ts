@@ -4565,11 +4565,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
-			persistEvalStateContext: () => {
-				// The rewritten history carries no snapshot yet, so always build one.
-				const message = this.#buildEvalStateContextMessage([]);
-				if (message) this.sessionManager.appendMessage(message);
-			},
+			// The rewritten history carries no snapshot yet, so always build one.
+			buildEvalStateContext: () => this.#buildEvalStateContextMessage([]),
 			convertToLlmForSideRequest: messages => this.#convertToLlmForSideRequest(messages),
 			missingInstructionSectionNoticeTexts: messages => this.#tools.missingInstructionSectionNoticeTexts(messages),
 			buildLiveProviderContext: async (summarized, retained, signal, model) => {
@@ -11728,7 +11725,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
-	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+	async shake(
+		mode: ShakeMode,
+		opts: { config?: ShakeConfig; signal?: AbortSignal; detachPatch?: boolean } = {},
+	): Promise<ShakeResult> {
 		// A shake rewrites stored entries: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));

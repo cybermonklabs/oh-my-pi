@@ -2936,7 +2936,7 @@ describe("restoreSession (omp --restore)", () => {
 	}
 
 	/**
-	 * The eval snapshot a compaction stores after it (`persistEvalStateContext`): a `custom` message entry, not the
+	 * The eval snapshot a compaction stores after it (`buildEvalStateContext`): a `custom` message entry, not the
 	 * `custom_message` entry a start or a `/tree` move writes.
 	 */
 	function storedEvalSnapshot(): CustomMessage {
