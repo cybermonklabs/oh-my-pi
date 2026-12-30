@@ -11872,7 +11872,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
 	 */
-	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+	async resume(options?: {
+		onAdmitted?: () => void;
+		/** Where this resume came from; see {@link InputOrigin}. Default: inside. */
+		origin?: InputOrigin;
+	}): Promise<void> {
 		this.#recovery.cancelPendingYieldAsk();
 		while (this.#inputBlocked) await this.#inputBlocked;
 		const onAdmitted = options?.onAdmitted;
@@ -20042,6 +20046,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: {
 			summarize?: boolean;
 			customInstructions?: string;
+			/** Where this navigation came from; see {@link InputOrigin}. Default: inside. */
+			origin?: InputOrigin;
 			/**
 			 * Opts into the two-phase `ask` toolResult re-answer protocol
 			 * (issue #5642): set only by the interactive `/tree` selector, which

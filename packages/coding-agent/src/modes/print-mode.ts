@@ -331,6 +331,8 @@ async function runPrintModeCore(
 		settings: session.settings,
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
+		// The CLI's command: input from outside the session.
+		origin: "outside",
 		refreshCommands: () => {},
 		reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 		mcpManager,

@@ -718,6 +718,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Options for AgentSession.steer(). */
@@ -730,6 +732,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

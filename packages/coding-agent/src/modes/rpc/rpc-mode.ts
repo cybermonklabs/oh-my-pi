@@ -363,6 +363,7 @@ export async function dispatchRpcSkillPrompt(input: {
 					},
 					images: input.images,
 					onPromptQueued: queued => input.results.queued(input.ticket, queued, giveBack),
+					origin: "outside",
 				});
 			return input.loopCapture ? input.loopCapture(input.message, start) : start();
 		},
@@ -381,7 +382,7 @@ export async function tryRunRpcSkillCommand(
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, { streamingBehavior, images });
+	await runRpcSkillCommand(session, invocation, { streamingBehavior, images, origin: "outside" });
 	return { agentInvoked: true };
 }
 
@@ -896,7 +897,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, origin: "outside" }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -2339,11 +2340,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!(await isCurrent())) return "cancelled";
 				if (!text.trim() && !images?.length) return "local";
 				if (command.type === "steer") {
-					await session.steer(text, images);
+					await session.steer(text, images, { origin: "outside" });
 					return "admitted";
 				}
 				if (command.type === "follow_up") {
-					await session.followUp(text, images);
+					await session.followUp(text, images, { origin: "outside" });
 					return "admitted";
 				}
 				if (command.type === "prompt") {
@@ -2384,6 +2385,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							cwd: session.sessionManager.getCwd(),
 							...slashCommandHost,
 							signal: builtinAbort.signal,
+							// An RPC client's command: input from outside the session.
+							origin: "outside",
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
@@ -2450,6 +2453,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								// A queued prompt the host takes back is no longer the loop prompt.
 								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
 								throwOnDrop: true,
+								origin: "outside",
 							}),
 						),
 					results: promptResults,
@@ -2577,7 +2581,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || shutdownState.requested) return;
 					const admitted = Promise.withResolvers<void>();
-					const resuming = session.resume({ onAdmitted: admitted.resolve });
+					const resuming = session.resume({ onAdmitted: admitted.resolve, origin: "outside" });
 					await Promise.race([resuming, admitted.promise]);
 					resuming.catch(onPromptError(id, "resume"));
 				});
@@ -2710,6 +2714,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							allowAskReopen: true,
 							// Rechecked after the summary: work may have started while it ran.
 							requireIdle: true,
+							origin: "outside",
 						});
 					} catch (err) {
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
@@ -3159,7 +3164,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions);
+				const result = await session.compact(command.customInstructions, { origin: "outside" });
 				return success(id, "compact", result);
 			}
 
@@ -3280,7 +3285,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const savedPath = await saveLocalHandoff(manager.getBranchView(), manager.getCwd(), manager);
 					return success(id, "handoff", savedPath ? { savedPath } : null);
 				}
-				await session.compact(command.customInstructions, { mode: "handoff" });
+				await session.compact(command.customInstructions, { mode: "handoff", origin: "outside" });
 				return success(id, "handoff", {});
 			}
 

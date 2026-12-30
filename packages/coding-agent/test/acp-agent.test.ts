@@ -189,7 +189,10 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<
+		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string } | undefined
+	> = [];
+	promptOptions: Array<{ origin?: string } | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -258,8 +261,9 @@ class FakeAgentSession {
 		return () => this.#listeners.delete(listener);
 	}
 
-	async prompt(text: string): Promise<boolean> {
+	async prompt(text: string, options?: { origin?: string }): Promise<boolean> {
 		this.promptCalls.push(text);
+		this.promptOptions.push(options);
 		this.isStreaming = true;
 		this.sessionManager.appendMessage(userMessage(text));
 		this.finishTurn();
@@ -269,7 +273,7 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string },
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -2260,7 +2264,15 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		// The client's command is input from outside the session.
+		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+	});
+
+	it("marks a client prompt as input from outside the session", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "hello from the client");
+		expect(session.promptCalls).toEqual(["hello from the client"]);
+		expect(session.promptOptions[0]).toMatchObject({ origin: "outside" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {

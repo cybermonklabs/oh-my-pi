@@ -72,7 +72,12 @@ describe("tryRunRpcSkillCommand", () => {
 		const [[message, options]] = calls;
 		expect(message).toMatchObject({ customType: SKILL_PROMPT_MESSAGE_TYPE, display: true, attribution: "user" });
 		for (const part of [BODY, `[Skill directory: ${dir}]`, "focus on risks"]) expect(message.content).toContain(part);
-		expect(options).toMatchObject({ streamingBehavior: expected, queueChipText: "/skill:reviewer focus on risks" });
+		expect(options).toMatchObject({
+			streamingBehavior: expected,
+			queueChipText: "/skill:reviewer focus on risks",
+			// An RPC client's command is input from outside the session.
+			origin: "outside",
+		});
 	});
 
 	test("preserves attached images in skill prompt messages", async () => {
@@ -152,6 +157,12 @@ describe("dispatchRpcSkillPrompt", () => {
 		});
 		return { frames, response, reported: reported.promise };
 	}
+
+	test("marks the client's skill prompt as input from outside the session", async () => {
+		const { session, calls } = recordingSession();
+		expect(await dispatch(session)).toEqual({ agentInvoked: true });
+		expect(calls[0]?.[1]).toMatchObject({ origin: "outside" });
+	});
 
 	test("answers the prompt command once admitted, before the skill dispatch completes", async () => {
 		// With the gate closed, awaiting the rest of the pipeline (usage preflight, compaction,

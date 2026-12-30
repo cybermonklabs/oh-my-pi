@@ -175,3 +175,28 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	expect(request).toContain(JSON.stringify(notice).slice(1, -1));
 	expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
 });
+
+it("marks a CLI prompt and a CLI skill as input from outside the session", async () => {
+	const calls: { kind: string; origin?: string }[] = [];
+	const session = {
+		buildUserSkillPrompt: async () => ({
+			message: "skill body",
+			details: { name: "review", path: "/x", prompt: "/skill:review" },
+		}),
+		prompt: async (_text: string, options?: { origin?: string }) => {
+			calls.push({ kind: "prompt", origin: options?.origin });
+			return true;
+		},
+		promptCustomMessage: async (_message: unknown, options?: { origin?: string }) => {
+			calls.push({ kind: "skill", origin: options?.origin });
+			return true;
+		},
+	};
+	const host = { skillCommands: new Map([await skillCommand("review", "REVIEW BODY")]), session };
+	await submitCliPrompt(host as unknown as Parameters<typeof submitCliPrompt>[0], "plain prompt");
+	await submitCliPrompt(host as unknown as Parameters<typeof submitCliPrompt>[0], "/skill:review now");
+	expect(calls).toEqual([
+		{ kind: "prompt", origin: "outside" },
+		{ kind: "skill", origin: "outside" },
+	]);
+});
