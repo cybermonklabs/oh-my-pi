@@ -8,7 +8,11 @@
 - A `tag` given to `pi.sendUserInput` stays on the message the input submits, through the queue, an interrupt and a saved session, so a bridge can match it on `message_start`. Tagged input is never handed back as editor text: Esc records it in the transcript, and Alt+Up and RPC `remove_queued_message` step over it ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Extensions can take tagged input back while it waits with `ctx.withdrawQueued(tags, { forInterrupt? })`, which also reports the tags a run had already taken ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Custom messages and custom transcript entries keep the caller's optional `tag` when a session is reopened ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
-- Extensions can set `tag` on a `pi.sendMessage` card and take the card back with `ctx.withdrawQueued` while it waits, including cards held for the next turn or by a plugin reload.
+- Extensions can set `tag` on a `pi.sendMessage` card and take the card back with `ctx.withdrawQueued` while it waits, including cards held for the next turn or by a plugin reload. `ctx.withdrawsQueuedCards` is `true` where that works. A card sent with `triggerTurn` to an idle session is no longer lost when `/compact`, or a session switch that then fails, cancels its turn before it starts. One sent during a switch that then fails, or from a `session_switch` handler, gets its turn when the switch has ended.
+
+### Fixed
+
+- An extension message that starts a turn now stays in the transcript when Esc or the usage reserve policy stops that turn before it reaches the model.
 
 ## [19.9.0] - 2026-12-29
 

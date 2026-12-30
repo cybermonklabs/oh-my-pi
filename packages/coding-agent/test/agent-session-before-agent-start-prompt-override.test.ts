@@ -3,6 +3,7 @@
 // tool refresh, MM-TTL refresh) lands in the prompt window (#7755), and for a turn an idle
 // `sendCustomMessage(..., { triggerTurn: true })` starts.
 import { expect, it } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -142,6 +143,35 @@ it("keeps the override of a run that starts while a withdrawn message's preparat
 	await session.prompt("hello");
 	await session.waitForIdle();
 	expect(await sent).toBe(false);
+	expect(systemPrompts).toEqual([[OVERRIDE]]);
+});
+
+it("keeps a run's override when a card is withdrawn while the card's own turn is prepared", async () => {
+	const preparing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let hooks = 0;
+	const { session, agent, systemPrompts } = createSession(REBUILT_BASE, async () => {
+		if (++hooks > 1) {
+			preparing.resolve();
+			await release.promise;
+		}
+		return { systemPrompt: [OVERRIDE] };
+	});
+	// Runs right before the loop re-reads `state.systemPrompt` for the running prompt's request.
+	agent.addBeforeModelCallHook(async () => {
+		await session.sendCustomMessage(
+			{ customType: "relayed-user", content: "withdrawn", display: true, attribution: "user", tag: "bridge-msg-1" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		await preparing.promise;
+		expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+		release.resolve();
+		await setImmediate();
+		await session.proposeHeadRefresh();
+	});
+
+	await session.prompt("hello");
+	await session.waitForIdle();
 	expect(systemPrompts).toEqual([[OVERRIDE]]);
 });
 

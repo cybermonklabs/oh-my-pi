@@ -1329,6 +1329,22 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
 	});
 
+	it("keeps a triggered message whose turn the fail-closed policy refuses", async () => {
+		vi.spyOn(h.authStorage.health, "model").mockResolvedValue(usageHealthReport(true));
+		const { session, requested } = h.fallback({ settings: { ...FAIL_CLOSED, "retry.modelFallback": false } });
+
+		const sent = session.sendCustomMessage(
+			{ customType: "card", content: "REFUSED_CARD", display: false, attribution: "agent" },
+			{ triggerTurn: true },
+		);
+		await expect(sent).rejects.toThrow("reserve policy is fail-closed");
+
+		expect(requested).toEqual([]);
+		expect(session.agent.state.messages).toEqual([
+			expect.objectContaining({ role: "custom", content: "REFUSED_CARD" }),
+		]);
+	});
+
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
 		const fast = "fireworks/kimi-k3-fast";
 		let useReserve = false;

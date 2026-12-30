@@ -2307,6 +2307,9 @@ export class ExtensionRunner {
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
 			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
+			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
@@ -2450,6 +2453,9 @@ export class ExtensionRunner {
 			},
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
+			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
 			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),

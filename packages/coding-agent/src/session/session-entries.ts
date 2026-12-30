@@ -589,7 +589,7 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
-	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	/** Caller correlation id of the input this message came from (the `tag` of an extension's `sendUserInput` or `sendMessage`). */
 	tag?: string;
 }
 

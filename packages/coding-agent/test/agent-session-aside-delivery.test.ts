@@ -501,7 +501,7 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, "STOPPED_ASIDE")).toBe(1);
 	});
 
-	it("sendCustomMessage(deliverAs: 'aside') reports false when the agent-initiated turn never dispatches", async () => {
+	it("sendCustomMessage(deliverAs: 'aside') reports false and keeps the message when the agent-initiated turn never dispatches", async () => {
 		// An abort racing the usage-aware preflight returns before agent.prompt; callers treating the
 		// boolean as proof of dispatched work (RPC's hasAgentMessageTask gate) must see false.
 		const { session, mock } = createSession();
@@ -514,6 +514,7 @@ describe("AgentSession aside delivery", () => {
 		expect(await dispatched).toBe(false);
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(0);
+		expect(transcriptCount(session, "PREFLIGHT_RACE_ASIDE")).toBe(1);
 	});
 
 	it("marks parent IRC but not peer IRC across idle wake and plan-mode persistence", async () => {

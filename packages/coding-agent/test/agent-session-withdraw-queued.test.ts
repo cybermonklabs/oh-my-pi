@@ -125,6 +125,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
 			onAgentStart?: (prompt: string) => void | Promise<void>;
+			onSwitch?: () => Promise<void>;
 			advisorStreamFn?: StreamFn;
 			tools?: AgentTool[];
 			nativeJudge?: boolean;
@@ -160,7 +161,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const beforeCompact = options?.beforeCompact;
 		const inputHandlers = options?.inputHandlers ?? [];
 		const onAgentStart = options?.onAgentStart;
-		if (onInput || beforeCompact || onAgentStart || inputHandlers.length > 0) {
+		const onSwitch = options?.onSwitch;
+		if (onInput || beforeCompact || onAgentStart || onSwitch || inputHandlers.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
@@ -177,6 +179,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 							return undefined;
 						});
 					}
+					if (onSwitch) pi.on("session_switch", onSwitch);
 					if (beforeCompact) {
 						pi.on("session_before_compact", async ({ preparation }) => {
 							await beforeCompact();
@@ -1708,6 +1711,17 @@ describe("AgentSession tagged queue withdrawal", () => {
 
 	const cardTexts = [TARGET, OTHER, TYPED];
 
+	/** Settles when something waits for the running turn to end: here, the turn of a next-turn card. */
+	function nextIdleWait(session: AgentSession): Promise<void> {
+		const reached = Promise.withResolvers<void>();
+		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+			reached.resolve();
+			return waitForIdle();
+		});
+		return withTimeout(reached.promise, 10_000, "nothing waited for the active run");
+	}
+
 	function cardRows(manager: SessionManager) {
 		return persistedTranscript(manager).filter(({ text }) => cardTexts.includes(text));
 	}
@@ -1715,6 +1729,14 @@ describe("AgentSession tagged queue withdrawal", () => {
 	function cardCounts(mock: MockModel, call: number): number[] {
 		const request = JSON.stringify(mock.calls.at(call)?.context.messages ?? []);
 		return cardTexts.map(text => request.split(text).length - 1);
+	}
+
+	/** Waits out the turns that the session starts by itself too. */
+	async function settle(session: AgentSession): Promise<void> {
+		do {
+			await session.waitForIdle();
+			await setImmediate();
+		} while (session.isStreaming);
 	}
 
 	function withdrawnCard(queue: Queue): WithdrawQueuedResult {
@@ -2345,32 +2367,59 @@ describe("AgentSession tagged queue withdrawal", () => {
 		},
 	);
 
-	it("C24: an Esc starts no turn for a next-turn card that waits for the running one, and the next prompt carries it", async () => {
-		const { session, manager, mock, streamStarted } = await createParkedSession();
-		const running = session.prompt("first task");
-		const waiting = Promise.withResolvers<void>();
-		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
-		try {
-			await streamStarted;
-			spyOn(session.agent, "waitForIdle").mockImplementation(() => {
-				waiting.resolve();
-				return waitForIdle();
-			});
-			await sendCard(session, "nextTurn", TARGET, TAG);
-			await withTimeout(waiting.promise, 10_000, "the card's turn did not wait for the active run");
-			await session.abort(interrupt);
-			await running;
-			await session.waitForIdle();
-			expect(mock.calls).toHaveLength(1);
-			await session.prompt("one more prompt");
-			expect(mock.calls).toHaveLength(2);
-			expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
-			expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
-		} finally {
-			if (session.isStreaming) await session.abort(interrupt);
-			await running;
-		}
-	});
+	it.each(["usage check", "preparation", "wait for the running turn"] as const)(
+		"C24: an Esc during the %s of a next-turn card's own turn starts no turn for it, and the next prompt carries it",
+		async step => {
+			const streaming = Promise.withResolvers<void>();
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let starts = 0;
+			const { session, manager, mock } = await createSession(
+				[
+					() => {
+						streaming.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+				],
+				undefined,
+				false,
+				{
+					onAgentStart: () => {
+						if (++starts !== 2 || step !== "preparation") return;
+						preparing.resolve();
+						return release.promise;
+					},
+				},
+			);
+			const running = session.prompt("first task");
+			let setup: ReturnType<typeof holdTurnSetup> | undefined;
+			try {
+				await streaming.promise;
+				let reached: Promise<unknown> = preparing.promise;
+				if (step === "usage check") reached = (setup = holdTurnSetup()).reached;
+				else if (step === "wait for the running turn") reached = nextIdleWait(session);
+				await sendCard(session, "nextTurn", TARGET, TAG);
+				await withTimeout(reached, 10_000, `the card's turn did not reach its ${step}`);
+				const aborting = session.abort(interrupt);
+				setup?.release();
+				release.resolve();
+				await aborting;
+				await running;
+				await settle(session);
+				expect(mock.calls).toHaveLength(1);
+				await session.prompt("one more prompt");
+				expect(mock.calls).toHaveLength(2);
+				expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+				expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+			} finally {
+				setup?.release();
+				setup?.restore();
+				release.resolve();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
 
 	it.each(["an aside card", "a finished background job"] as const)(
 		"C25: a withdrawn next-turn card leaves the running turn its next request with %s",
@@ -2429,6 +2478,428 @@ describe("AgentSession tagged queue withdrawal", () => {
 			} finally {
 				release.resolve();
 				await running;
+			}
+		},
+	);
+
+	it("C27: withdraws a card that joined another card's turn while that turn was prepared", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, manager, mock } = await createSession([
+			async () => {
+				streaming.resolve();
+				await release.promise;
+				return { content: ["working"] };
+			},
+		]);
+		const running = session.prompt("first task");
+		let setup: ReturnType<typeof holdTurnSetup> | undefined;
+		try {
+			await streaming.promise;
+			setup = holdTurnSetup();
+			await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+			await setup.reached;
+			await session.sendCustomMessage(
+				{ customType: "bridge-card", content: TARGET, display: true, tag: TAG },
+				{ deliverAs: "nextTurn" },
+			);
+			const parked = nextIdleWait(session);
+			setup.release();
+			await parked;
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+			expect(mock.calls).toHaveLength(2);
+			expect(cardCounts(mock, 1)).toEqual([0, 1, 0]);
+			expect(result).toEqual(withdrawnCard("nextTurn"));
+		} finally {
+			setup?.release();
+			setup?.restore();
+			release.resolve();
+			await running;
+		}
+	});
+
+	it("C29: a card that a person's prompt took for its request is taken, and is sent once", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const resolving = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		const running = session.prompt("first task");
+		let next: Promise<unknown> | undefined;
+		try {
+			await streamStarted;
+			await session.sendCustomMessage(
+				{ customType: "bridge-card", content: TARGET, display: true, tag: TAG },
+				{ deliverAs: "nextTurn" },
+			);
+			await session.abort(interrupt);
+			await running;
+			session.agent.getApiKey = () => () => {
+				resolving.resolve();
+				return credential.promise;
+			};
+			next = session.prompt("one more prompt");
+			await withTimeout(resolving.promise, 10_000, "the prompt did not reach credential resolution");
+			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [TAG] });
+			credential.resolve("test-key");
+			await next;
+			expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+			expect(cardCounts(mock, 1)).toEqual([1, 0, 0]);
+		} finally {
+			credential.resolve("test-key");
+			if (session.isStreaming) await session.abort(interrupt);
+			await Promise.all([running, next]);
+		}
+	});
+
+	it("C30: a Stop that withdraws a card gives the card that waited for the same turn no turn, and keeps it", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			const parked = nextIdleWait(session);
+			await session.sendCustomMessage(
+				{ customType: "bridge-card", content: TARGET, display: true, tag: TAG },
+				{ deliverAs: "nextTurn" },
+			);
+			await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+			await parked;
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			await session.prompt("one more prompt");
+			expect(cardCounts(mock, 1)).toEqual([0, 1, 0]);
+			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+			expect(result).toEqual(withdrawnCard("nextTurn"));
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it.each([
+		{ deliverAs: "steer", step: "usage check", stop: "/compact", withdrawn: false },
+		{ deliverAs: "steer", step: "usage check", stop: "a failed session switch", withdrawn: false },
+		{ deliverAs: "nextTurn", step: "usage check", stop: "/compact", withdrawn: false },
+		{ deliverAs: "nextTurn", step: "usage check", stop: "a failed session switch", withdrawn: false },
+		{ deliverAs: "steer", step: "usage check, which outlasts it,", stop: "/compact", withdrawn: false },
+		{
+			deliverAs: "aside",
+			step: "usage check, which outlasts it,",
+			stop: "a failed session switch",
+			withdrawn: false,
+		},
+		{ deliverAs: "steer", step: "preparation, which outlasts it,", stop: "/compact", withdrawn: false },
+		{ deliverAs: "steer", step: "preparation", stop: "/compact", withdrawn: false },
+		{ deliverAs: "nextTurn", step: "preparation", stop: "a failed session switch", withdrawn: false },
+		{ deliverAs: "steer", step: "usage check", stop: "a failed session switch", withdrawn: true },
+		{ deliverAs: "nextTurn", step: "preparation", stop: "/compact", withdrawn: true },
+	] as const)(
+		"C31: $stop ends the $step of a $deliverAs card's own turn: the card gets its turn afterwards (withdrawn meanwhile: $withdrawn)",
+		async ({ deliverAs, step, stop, withdrawn }) => {
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const outlasts = step.endsWith(", which outlasts it,");
+			const prepares = step.startsWith("preparation");
+			let starts = 0;
+			let result: WithdrawQueuedResult | undefined;
+			// Runs once the stop has disconnected the session and aborted what the card's turn waits for.
+			const disconnected = async () => {
+				if (outlasts) return;
+				release.resolve();
+				setup?.release();
+				await sending;
+				if (withdrawn) result = withdraw(session, [TAG]);
+			};
+			const { session, manager, mock, temp } = await createSession([], undefined, true, {
+				beforeCompact: disconnected,
+				onAgentStart: () => {
+					if (++starts < 3 || !prepares) return;
+					preparing.resolve();
+					return release.promise;
+				},
+			});
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			await session.prompt("earlier task");
+			await session.prompt("later task");
+			session.setSessionBeforeSwitchReconciler(disconnected);
+			const setup = prepares ? undefined : holdTurnSetup();
+			const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+				throw new Error("forced switch failure");
+			});
+			// Only a person's card has a preparation after its usage check.
+			const sending = sendCard(session, deliverAs, TARGET, TAG, prepares ? "user" : undefined);
+			try {
+				await (setup?.reached ?? preparing.promise);
+				if (stop === "/compact") {
+					await session.compact();
+				} else {
+					await expect(session.switchSession(temp.join("target.jsonl"))).rejects.toThrow("forced switch failure");
+				}
+				release.resolve();
+				setup?.release();
+				await sending;
+				await settle(session);
+				expect(mock.calls).toHaveLength(withdrawn ? 2 : 3);
+				if (withdrawn) await session.prompt("one more prompt");
+				expect(cardRows(manager)).toEqual(withdrawn ? [] : [{ text: TARGET, tag: TAG }]);
+				expect(cardCounts(mock, 2)).toEqual([withdrawn ? 0 : 1, 0, 0]);
+				expect(result).toEqual(withdrawn ? withdrawnCard("aside") : undefined);
+			} finally {
+				release.resolve();
+				setup?.release();
+				setup?.restore();
+				setSessionFile.mockRestore();
+				await sending;
+			}
+		},
+	);
+
+	it.each(["steer", "nextTurn", "aside"] as const)(
+		"C34: an Esc during the usage check of a %s card's own turn leaves the card in the transcript once, without a turn",
+		async deliverAs => {
+			const { session, manager, mock } = await createSession([], undefined, true);
+			await session.prompt("earlier task");
+			const setup = holdTurnSetup();
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			try {
+				await setup.reached;
+				const aborting = session.abort(interrupt);
+				setup.release();
+				await aborting;
+				expect(await sending).toBe(false);
+				await settle(session);
+				expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+				expect(mock.calls).toHaveLength(1);
+				await session.prompt("one more prompt");
+				expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending;
+			}
+		},
+	);
+
+	it.each(["steer", "nextTurn", "aside"] as const)(
+		"C35: a %s card sent while a session switch has the agent disconnected gets its turn when the switch has failed",
+		async deliverAs => {
+			const { session, manager, mock, temp } = await createSession([], undefined, true);
+			await session.prompt("earlier task");
+			let sent: boolean | undefined;
+			session.setSessionBeforeSwitchReconciler(async () => {
+				sent = await sendCard(session, deliverAs, TARGET, TAG);
+			});
+			const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+				throw new Error("forced switch failure");
+			});
+			try {
+				await expect(session.switchSession(temp.join("target.jsonl"))).rejects.toThrow("forced switch failure");
+				await settle(session);
+				expect(sent).toBe(false);
+				expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+				expect(mock.calls).toHaveLength(2);
+				expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+			} finally {
+				setSessionFile.mockRestore();
+			}
+		},
+	);
+
+	it.each([{ withdrawn: false }, { withdrawn: true }])(
+		"C36: a person's card whose preparation ends after an Esc, during a later run, waits for that run as an aside (withdrawn there: $withdrawn)",
+		async ({ withdrawn }) => {
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const streaming = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			let starts = 0;
+			const { session, manager, mock } = await createSession(
+				[
+					async () => {
+						streaming.resolve();
+						await finish.promise;
+						return { content: ["working"] };
+					},
+				],
+				undefined,
+				true,
+				{
+					onAgentStart: () => {
+						if (++starts > 1) return undefined;
+						preparing.resolve();
+						return release.promise;
+					},
+				},
+			);
+			const sending = sendCard(session, "steer", TARGET, TAG, "user");
+			let running: Promise<unknown> | undefined;
+			try {
+				await preparing.promise;
+				await session.abort(interrupt);
+				running = session.prompt("another task");
+				await streaming.promise;
+				release.resolve();
+				expect(await sending).toBe(false);
+				const result = withdrawn ? withdraw(session, [TAG]) : undefined;
+				finish.resolve();
+				await running;
+				await settle(session);
+				expect(mock.calls).toHaveLength(withdrawn ? 1 : 2);
+				expect(cardRows(manager)).toEqual(withdrawn ? [] : [{ text: TARGET, tag: TAG }]);
+				expect(cardCounts(mock, -1)).toEqual([withdrawn ? 0 : 1, 0, 0]);
+				expect(result).toEqual(withdrawn ? withdrawnCard("aside") : undefined);
+			} finally {
+				release.resolve();
+				finish.resolve();
+				await sending;
+				await running;
+			}
+		},
+	);
+
+	it.each(["steer", "nextTurn", "aside"] as const)(
+		"C37: a %s card that a session_switch handler sends gets its turn in the new session",
+		async deliverAs => {
+			let send = async (): Promise<void> => {};
+			const { session, manager, mock, temp } = await createSession([], undefined, true, { onSwitch: () => send() });
+			const target = SessionManager.create(temp.path(), temp.join("sessions"));
+			target.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+			await target.ensureOnDisk();
+			const targetFile = target.getSessionFile()!;
+			await target.close();
+			await session.prompt("earlier task");
+			let sent: boolean | undefined;
+			send = async () => {
+				sent = await sendCard(session, deliverAs, TARGET, TAG);
+			};
+			expect(await session.switchSession(targetFile)).toBe(true);
+			await settle(session);
+			expect(sent).toBe(false);
+			expect(manager.getSessionFile()).toBe(targetFile);
+			expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+			expect(mock.calls).toHaveLength(2);
+			expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+		},
+	);
+
+	it.each([
+		{ deliverAs: "steer", ends: "during" },
+		{ deliverAs: "aside", ends: "during" },
+		{ deliverAs: "steer", ends: "after" },
+		{ deliverAs: "aside", ends: "after" },
+	] as const)(
+		"C38: a $deliverAs card whose turn an Esc stopped gets no turn when its preparation ends only $ends a later /compact",
+		async ({ deliverAs, ends }) => {
+			let release = () => {};
+			const { session, manager, mock } = await createSession([], undefined, true, {
+				beforeCompact: async () => {
+					if (ends === "during") release();
+					await setImmediate();
+				},
+			});
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			await session.prompt("earlier task");
+			const setup = holdTurnSetup();
+			release = setup.release;
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			try {
+				await setup.reached;
+				await session.abort(interrupt);
+				// A later prompt ends the hold that the Esc puts on waiting asides.
+				await session.prompt("later task");
+				await session.compact();
+				setup.release();
+				expect(await sending).toBe(false);
+				await settle(session);
+				expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+				expect(mock.calls).toHaveLength(2);
+				await session.prompt("one more prompt");
+				expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending;
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "steer", withdrawn: false },
+		{ deliverAs: "steer", withdrawn: true },
+		{ deliverAs: "aside", withdrawn: true },
+	] as const)(
+		"C39: a $deliverAs card whose usage check ends after an Esc, during a later run, waits for that run as an aside (withdrawn there: $withdrawn)",
+		async ({ deliverAs, withdrawn }) => {
+			const streaming = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession(
+				[
+					async () => {
+						streaming.resolve();
+						await finish.promise;
+						return { content: ["working"] };
+					},
+				],
+				undefined,
+				true,
+			);
+			const setup = holdTurnSetup();
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			let running: Promise<unknown> | undefined;
+			try {
+				await setup.reached;
+				await session.abort(interrupt);
+				running = session.prompt("another task");
+				await streaming.promise;
+				setup.release();
+				expect(await sending).toBe(false);
+				const result = withdrawn ? withdraw(session, [TAG]) : undefined;
+				finish.resolve();
+				await running;
+				await settle(session);
+				expect(mock.calls).toHaveLength(withdrawn ? 1 : 2);
+				expect(cardRows(manager)).toEqual(withdrawn ? [] : [{ text: TARGET, tag: TAG }]);
+				expect(cardCounts(mock, -1)).toEqual([withdrawn ? 0 : 1, 0, 0]);
+				expect(result).toEqual(withdrawn ? withdrawnCard("aside") : undefined);
+			} finally {
+				setup.release();
+				setup.restore();
+				finish.resolve();
+				await sending;
+				await running;
+			}
+		},
+	);
+
+	it.each(["steer", "aside"] as const)(
+		"C40: a %s card whose turn /compact stopped gets no turn when an Esc follows before its preparation has ended",
+		async deliverAs => {
+			const { session, manager, mock } = await createSession([], undefined, true, { beforeCompact: async () => {} });
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			await session.prompt("earlier task");
+			await session.prompt("later task");
+			const setup = holdTurnSetup();
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			try {
+				await setup.reached;
+				await session.compact();
+				await session.abort(interrupt);
+				setup.release();
+				expect(await sending).toBe(false);
+				await settle(session);
+				expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+				expect(mock.calls).toHaveLength(2);
+				await session.prompt("one more prompt");
+				expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending;
 			}
 		},
 	);
