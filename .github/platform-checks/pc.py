@@ -219,8 +219,9 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
     unread: why this group's passes stand for nothing (reach_refusal), or "" when they stand.
-    unread_tests: the (repeat, key) readings that refusal covers; each is read as nothing, and a
-        failure of a repeat that was read outranks it.
+    unread_tests: the (repeat, key) readings that refusal covers; a pass there is read as nothing,
+        and a failure, a timeout or an error there is kept as reported. The verdict line then
+        names the refusal beside the failures.
     Returns (verdict line, {key: per-test row}).
     """
     if not listed:
@@ -231,11 +232,12 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
     rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0, "UNREAD": 0}
             for key in runnable}
     # (repeat, key) readings a refused leg covers (reach_refusal): that leg ran the test without the
-    # namespace it needs and nextest reported the early return as a pass, so this repeat read nothing
-    # of the test. Each is counted apart, never as the status reported, and the verdict below takes a
-    # failure of a repeat that was read over it: verdicts combine per leg, and UNKNOWN stands only
-    # where there is nothing to read, never over a failure another leg really saw.
+    # namespace it needs and nextest reported the early return as a pass, so a pass there read
+    # nothing of the test and is counted apart (UNREAD). A failure, a timeout or an error there is a
+    # fault the leg did see, so it is kept as reported: dropping it hid an observed failure behind
+    # UNKNOWN. Verdicts combine per leg, and UNKNOWN stands only where there is nothing to read.
     unread_reads = set(unread_tests)
+    kept = ("FAIL", "TIMEOUT", "ERROR")
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
@@ -248,7 +250,7 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         extra |= set(ran) - runnable
         for key in runnable:
             status = ran.get(key)
-            if (i, key) in unread_reads:
+            if (i, key) in unread_reads and status not in kept:
                 rows[key]["UNREAD"] += 1
             else:
                 rows[key]["MISSING" if status is None else status] += 1
@@ -275,11 +277,13 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
     tail = f"run={len(runnable)} ignored={n_ign}"
     done = repeat - len(no_report)
     cut = f"cut short by the leg's deadline after {done} of {repeat} repeats; the repeat it stopped is not counted"
-    # A failure in a finished repeat stands even when the leg was cut short.
+    # A failure in a finished repeat stands even when the leg was cut short, and beside a refusal,
+    # which the line names too: the failures and what was not read are reported together.
+    beside = (f" ({cut})" if cut_short else "") + (f" (and passes it covers stand for nothing: {unread})" if unread else "")
     if counts["TIMEOUT"]:
-        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}{beside}", tests
     if counts["FAIL"]:
-        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}{beside}", tests
     if cut_short:
         return f"UNKNOWN ({cut}) {tail}", tests
     if no_report:
@@ -310,13 +314,24 @@ def brief(path):
     print(f"{len(runs)} sub-run(s): " + (", ".join(parts) or "no tests"))
 
 
+class KV(dict):
+    """read_kv's result: the last value of each key, and in `repeated` each key the file gives more
+    than once (a dict keeps one value, so a reader of a key that must be written once asks here)."""
+    repeated = ()
+
+
 def read_kv(path):
-    out = {}
+    out, seen, repeated = KV(), set(), []
     if path.is_file():
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
+                k = k.strip()
+                if k in seen and k not in repeated:
+                    repeated.append(k)
+                seen.add(k)
+                out[k] = v.strip()
+    out.repeated = tuple(repeated)
     return out
 
 
@@ -348,6 +363,11 @@ REACH_LINE = re.compile(r"reaches (?P<path>/[^():\n]*): sha256 (?P<digest>[0-9a-
 
 # The feature names the probe requires in obash's answer (reach-probe.py MARKERS).
 REACH_MARKERS = ("trap", "kill", "job-control")
+# The reasons the probe gives on its descriptor route (reach-probe.py reading_fd's why_not): the
+# sealed copy could not be made, or it ran by neither route. Each is followed by the error.
+REACH_FALLBACK_WHY = re.compile(r"; (?:no sealed copy|the sealed copy ran by neither route): \S[^()\n]*")
+# The meta.env keys leg.sh writes once each for the REACH reading.
+REACH_KEYS = ("reach", "obash_sha256")
 
 
 def reach_doubt(reach, recorded):
@@ -363,6 +383,10 @@ def reach_doubt(reach, recorded):
         return "it is no whole success record (path, sha256, route, feature count and list)"
     if m.group("route").startswith("sealed copy") and m.group("why"):
         return f"it says it ran the sealed copy and gives a reason there was none ({m.group('why')[2:120]})"
+    if m.group("route").startswith("descriptor") and not m.group("why"):
+        return "it says it ran the file's own descriptor and gives no reason the sealed copy did not run"
+    if m.group("why") and not REACH_FALLBACK_WHY.fullmatch(m.group("why")):
+        return f"its reason the sealed copy did not run is none the probe gives ({m.group('why')[2:120]})"
     if len(m.group("count")) > 4:
         return f"its feature count has {len(m.group('count'))} digits"
     try:
@@ -395,7 +419,12 @@ def reach_refusal(meta, runnable):
     # the reader of the report should see which of the two it was.
     recorded = meta.get("obash_sha256", "")
     said = f"the build recorded sha256 {recorded}" if recorded else "the build recorded no obash digest"
-    if reach.startswith("reaches "):
+    # leg.sh writes each of these once: a meta.env that gives one twice holds two readings, and which
+    # one the probe wrote cannot be told (a dict keeps the last).
+    twice = [k for k in REACH_KEYS if k in getattr(meta, "repeated", ())]
+    if twice:
+        said = f"{said}; its meta.env gives {' and '.join(k + '=' for k in twice)} more than once, so which one the probe wrote cannot be told"
+    elif reach.startswith("reaches "):
         doubt = reach_doubt(reach, recorded)
         if not doubt:
             return "", ()
@@ -1066,8 +1095,10 @@ def classifier_selftest():
         # that ran obash, and a leg that selected no such test, each leave the passes a PASS.
         passed = [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")]
         ns = set(NAMESPACE_TESTS)
+        # The probe's descriptor route, with the reason it gives on that route (reading_fd's why_not).
+        reached_route = "descriptor by execveat; no sealed copy: [Errno 38] Function not implemented"
         reached = {"platform": "ubuntu", "obash_sha256": "b" * 64,
-                   "reach": f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by descriptor by execveat), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]"}
+                   "reach": f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by {reached_route}), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]"}
         refused = {"platform": "ubuntu",
                    "reach": "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"}
 
@@ -1118,12 +1149,21 @@ def classifier_selftest():
                  dict(reached, reach='reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'),
                  "UNKNOWN (1 test(s)"),
                 ("a success line run by name is UNKNOWN",
-                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "name")), "UNKNOWN (1 test(s)"),
+                 dict(reached, reach=reached["reach"].replace(reached_route, "name")), "UNKNOWN (1 test(s)"),
                 ("a success line by the sealed copy passes (the control)",
-                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "sealed copy by execveat")), "PASS ("),
-                ("a success line by the descriptor that says why the sealed copy did not run passes",
-                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "descriptor by execveat; no sealed copy: "
-                                                              "[Errno 38] Function not implemented")), "PASS ("),
+                 dict(reached, reach=reached["reach"].replace(reached_route, "sealed copy by execveat")), "PASS ("),
+                ("a success line by the descriptor whose sealed copy ran by neither route, which it says, passes (the control)",
+                 dict(reached, reach=reached["reach"].replace(reached_route, "descriptor by /proc; the sealed copy ran by neither "
+                                                              "route: execveat: [Errno 38] refused; /proc/<pid>/fd: [Errno 13] refused")),
+                 "PASS ("),
+                ("a success line by the descriptor that gives no reason the sealed copy did not run is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace(reached_route, "descriptor by execveat")), "UNKNOWN (1 test(s)"),
+                ("a success line by the descriptor whose reason is none the probe gives is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace(reached_route, "descriptor by /proc; because the file is absent")),
+                 "UNKNOWN (1 test(s)"),
+                ("  and one that gives the probe's words and no error after them",
+                 dict(reached, reach=reached["reach"].replace(reached_route, "descriptor by /proc; no sealed copy: ")),
+                 "UNKNOWN (1 test(s)"),
                 ("a success line whose path holds the recorded sha256 and a descriptor route, run by name, is UNKNOWN",
                  dict(reached, reach=reached["reach"].replace("/obash: sha256", ": sha256 " + "b" * 64 + " (run by descriptor by "
                                                               "execveat), x/obash: sha256 " + "d" * 64 + " (run by name), y: sha256", 1)),
@@ -1133,7 +1173,7 @@ def classifier_selftest():
                 ("a success line whose feature count contradicts its list is UNKNOWN",
                  dict(reached, reach=reached["reach"].replace("4 features", "5 features")), "UNKNOWN (1 test(s)"),
                 ("a success line by the sealed copy that also says there was no sealed copy is UNKNOWN",
-                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "sealed copy by execveat; no sealed copy: refused")),
+                 dict(reached, reach=reached["reach"].replace(reached_route, "sealed copy by execveat; no sealed copy: refused")),
                  "UNKNOWN (1 test(s)"),
                 ("a success line whose list the probe would refuse is UNKNOWN",
                  dict(reached, reach=reached["reach"].split("), ", 1)[0] + "), 1 features: [17]"), "UNKNOWN (1 test(s)"),
@@ -1191,15 +1231,23 @@ def classifier_selftest():
         reached_line, reached_tests = classify(both_sel, ig, both_rep, 1, **refusal(reached, both_sel))
         rows.append(("the same leg whose probe reached obash reads the pass, per test and as a group",
                      "PASS PASS", (f"{reached_tests[zmw]['verdict']} {reached_line.split(' (')[0]}", None)))
-        # A reported failure of a covered reading is no reading either: that leg ran the test
-        # without the namespace, so neither its pass nor its failure says anything, and the row
-        # counts the reading apart (UNREAD) rather than as a failure. The group line names the
-        # refusal, which fails the run.
+        # A failure or a timeout a covered reading reported is a fault that leg saw: only its pass
+        # stands for nothing. The test reads FAIL (TIMEOUT), counted as one, and the group line
+        # names the failure and the refusal together, so neither hides the other.
         fail_rep = reports([(zmw[0], zmw[1], "fail"), ("pi-shell", "a::x", "pass")])
         fail_line, fail_tests = classify(both_sel, ig, fail_rep, 1, **refusal(refused, both_sel))
-        rows.append(("a failure reported by the covered reading itself is UNKNOWN, counted apart",
-                     "UNKNOWN 0 1", (f"{fail_tests[zmw]['verdict']} {fail_tests[zmw]['FAIL']} {fail_tests[zmw]['UNREAD']}", None)))
-        rows.append(("  and the group is UNKNOWN, never a pass", "UNKNOWN", (fail_line, None)))
+        rows.append(("a failure reported by the covered reading itself is kept: FAIL, counted as a failure",
+                     "FAIL 1 0", (f"{fail_tests[zmw]['verdict']} {fail_tests[zmw]['FAIL']} {fail_tests[zmw]['UNREAD']}", None)))
+        rows.append(("  and the group is FAIL, naming the failure and the refusal",
+                     "FAIL (1 failed: pi-shell::zsh_mod_watch zsh_mod_watch_log_matches_zsh) run=2 ignored=0 (and passes it covers "
+                     "stand for nothing: 1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh)", (fail_line, None)))
+        to_line, to_tests = classify(both_sel, ig, reports([(zmw[0], zmw[1], "timeout"), ("pi-shell", "a::x", "pass")]), 1,
+                                     **refusal(refused, both_sel))
+        rows.append(("a timeout reported by the covered reading itself is kept: TIMEOUT, counted as one",
+                     "TIMEOUT 1 0", (f"{to_tests[zmw]['verdict']} {to_tests[zmw]['TIMEOUT']} {to_tests[zmw]['UNREAD']}", None)))
+        rows.append(("  and the group is TIMEOUT, naming the timeout and the refusal",
+                     "TIMEOUT (1 past the time bound: pi-shell::zsh_mod_watch zsh_mod_watch_log_matches_zsh) run=2 ignored=0 (and "
+                     "passes it covers stand for nothing: 1 test(s)", (to_line, None)))
         # Two legs of one group, each with its own repeat: the first reached obash and saw the test
         # fail, the second was refused. Verdicts combine per leg, so the failure the first leg read
         # stands: UNKNOWN covers only the repeat that read nothing (run 52524952572's shape, with a
@@ -1214,8 +1262,11 @@ def classifier_selftest():
                      (f"{mixed_tests[zmw]['FAIL']} {mixed_tests[zmw]['UNREAD']}", None)))
         both_refused = classify({zmw}, ig, mixed, 2, unread=reach_refusal(refused, {zmw})[0],
                                 unread_tests=[(1, zmw), (2, zmw)])
-        rows.append(("  with both legs refused there is nothing to read (the control)",
-                     "UNKNOWN", (both_refused[1][zmw]["verdict"], None)))
+        rows.append(("  with both legs refused, the failure one of them reported still stands",
+                     "FAIL", (both_refused[1][zmw]["verdict"], None)))
+        rows.append(("  with both legs refused and both passing there is nothing to read (the control)", "UNKNOWN",
+                     (classify({zmw}, ig, {1: {zmw: "PASS"}, 2: {zmw: "PASS"}}, 2, unread=reach_refusal(refused, {zmw})[0],
+                               unread_tests=[(1, zmw), (2, zmw)])[1][zmw]["verdict"], None)))
         reached_pair = classify({zmw}, ig, mixed, 2, unread="", unread_tests=[])
         rows.append(("  with neither refused the same reports read FAIL (the control)",
                      "FAIL", (reached_pair[1][zmw]["verdict"], None)))
@@ -1503,7 +1554,8 @@ def refusal_selftest():
     52524952572 is the live case: `ubuntu head user` UNKNOWN with three rows reading PASS 1/1)."""
     head, base, plant, planted = "1" * 40, "2" * 40, "3" * 40, "4" * 40
     binary, name = sorted(NAMESPACE_TESTS)[0]
-    reached = f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by descriptor by execveat), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]"
+    reached = (f"reaches /p/target/debug/obash: sha256 {'b' * 64} (run by descriptor by execveat; no sealed copy: [Errno 38] "
+               "Function not implemented), 4 features: [\"trap\", \"kill\", \"job-control\", \"fifo\"]")
     refused = "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"
     listing = json.dumps({"rust-suites": {binary: {"testcases": {
         name: {"ignored": False, "filter-match": {"status": "matches"}}}}}})
@@ -1617,7 +1669,10 @@ def refusal_selftest():
     rows.append(("  and the group line reads FAIL, not the refusal",
                  "| ubuntu | head | user | FAIL (1 failed:", line(md, "| ubuntu | head | user |")))
     md, tsv = run_legs([(refused, "fail"), (refused, "pass")])
-    rows.append(("  with both legs refused there is nothing to read (the control)",
+    rows.append(("  with both legs refused, the failure one of them reported still stands",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tFAIL", line(tsv, name)))
+    md, tsv = run_legs([(refused, "pass"), (refused, "pass")])
+    rows.append(("  with both legs refused and both passing there is nothing to read (the control)",
                  f"ubuntu\thead\tuser\t{binary}\t{name}\tUNKNOWN", line(tsv, name)))
     md, tsv = run_legs([(reached, "fail"), (reached, "pass")])
     rows.append(("  with neither refused the same reports read FAIL (the control)",
@@ -1630,6 +1685,99 @@ def refusal_selftest():
             print(f"MISMATCH {name_}: want {want!r}, got {got!r}")
             bad = 1
     return bad
+
+
+def record_selftest():
+    """The REACH records a review replayed through the whole report (one ubuntu head leg as the
+    user: the three tests that need a user namespace and one that does not, JUnit and meta.env as
+    leg.sh writes them). The complete sealed and descriptor records and a refusal with every test
+    passing are the controls. A descriptor record with no reason or with a reason the probe never
+    gives, and a meta.env with two reach= lines, read UNKNOWN by name; a failure or a timeout under
+    a refusal reads FAIL (TIMEOUT) beside the refusal, and the run exits 1, not 2."""
+    head, digest = "a" * 40, "b" * 64
+    ns = sorted(NAMESPACE_TESTS)
+    plain = ("pi-shell::ordinary", "plain_control")
+    listing = {}
+    for suite, test in ns + [plain]:
+        listing.setdefault(suite, {"testcases": {}})["testcases"][test] = {"ignored": False, "filter-match": {"status": "matches"}}
+
+    def record(route):
+        return (f"reaches /p/target/debug/obash: sha256 {digest} (run by {route}), 4 features: "
+                '["trap", "kill", "job-control", "jobs"]')
+
+    refusal = "does not reach /p/target/debug/obash: permission denied"
+    rows = []
+
+    def replay(reach_lines, status=("pass", "pass", "pass")):
+        """The leg's verdict's first word, each namespace test's and the plain test's verdict, the
+        report's exit, and the verdict line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            leg = root / "results" / "pc-results-ubuntu-head-user-1-a1"
+            leg.mkdir(parents=True)
+            build = root / "builds" / "pc-build-ubuntu-head-a1"
+            build.mkdir(parents=True)
+            (build / "build.env").write_text(f"exit=0\nsha={head}\nobash_sha256={digest}\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": listing}), encoding="utf-8")
+            (leg / "meta.env").write_text("platform=ubuntu\ntree=head\nwho=user\nleg=1\nrun_id=7\nattempt=1\n"
+                                          f"obash_sha256={digest}\nlist_exit=0\n"
+                                          + "".join(f"reach={r}\n" for r in reach_lines), encoding="utf-8")
+            (leg / "junit.xml").write_bytes(_junit([[(*t, s) for t, s in zip(ns + [plain], (*status, "pass"))]]))
+            env = {"PC_REPEAT": "1", "PC_LEGS": "1",
+                   "PC_LEGS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-latest", "tree": "head", "build": "head",
+                                                "who": "user", "leg": 1, "offset": 0, "count": 1}]),
+                   "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-latest", "tree": "head"}]),
+                   "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
+                   "PC_TIMEOUT_MINUTES": "5", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
+            saved = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = report(root / "results", root / "builds", root / "report")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            v_line = (root / "report" / "verdicts.tsv").read_text(encoding="utf-8").splitlines()[1].split("\t")[3]
+            by = {(r[3], r[4]): r[5] for r in (ln.split("\t") for ln in
+                                               (root / "report" / "tests.tsv").read_text(encoding="utf-8").splitlines()[1:])}
+            return " ".join([v_line.split()[0], *(by.get(t, "none") for t in ns + [plain]), f"[exit {rc}]"]), v_line
+
+    for label, reach_lines, status, want, says in (
+            ("a whole sealed-copy record passes (the control)", [record("sealed copy by execveat")], None,
+             "PASS PASS PASS PASS PASS [exit 0]", ""),
+            ("a whole descriptor record with the probe's reason passes (the control)",
+             [record("descriptor by /proc; no sealed copy: [Errno 38] fixture")], None, "PASS PASS PASS PASS PASS [exit 0]", ""),
+            ("a refusal with every test passing is UNKNOWN (the control)", [refusal], None,
+             "UNKNOWN UNKNOWN UNKNOWN UNKNOWN PASS [exit 2]", "REACH does not reach"),
+            ("a descriptor record that gives no reason the sealed copy did not run is UNKNOWN",
+             [record("descriptor by execveat")], None, "UNKNOWN UNKNOWN UNKNOWN UNKNOWN PASS [exit 2]",
+             "gives no reason the sealed copy did not run"),
+            ("a descriptor record whose reason is none the probe gives is UNKNOWN",
+             [record("descriptor by /proc; because the file is absent")], None, "UNKNOWN UNKNOWN UNKNOWN UNKNOWN PASS [exit 2]",
+             "is none the probe gives"),
+            ("a meta.env with two reach= lines, a refusal and then a success, is UNKNOWN",
+             [refusal, record("sealed copy by execveat")], None, "UNKNOWN UNKNOWN UNKNOWN UNKNOWN PASS [exit 2]",
+             "gives reach= more than once"),
+            ("a failure under a refusal reads FAIL beside the refusal, and the run exits 1", [refusal],
+             ("fail", "pass", "pass"), "FAIL FAIL UNKNOWN UNKNOWN PASS [exit 1]", "REACH does not reach"),
+            ("a timeout under a refusal reads TIMEOUT beside the refusal, and the run exits 1", [refusal],
+             ("timeout", "pass", "pass"), "TIMEOUT TIMEOUT UNKNOWN UNKNOWN PASS [exit 1]", "REACH does not reach")):
+        try:
+            got, v_line = replay(reach_lines, status or ("pass", "pass", "pass"))
+            got = f"{got} {'names it' if says in v_line else 'does not name ' + repr(says) + ': ' + v_line[:300]}"
+        except Exception as e:  # noqa: BLE001 - a reader that raises is a red row, never a stopped selftest
+            got = f"raised {type(e).__name__}: {e}"[:300]
+        rows.append((label, f"{want} names it", got))
+    bad = 0
+    for name_, want, got in rows:
+        ok = got == want
+        print(f"{'OK      ' if ok else 'MISMATCH'} record: {name_}: {got if ok else f'want {want!r}, got {got!r}'}")
+        bad |= not ok
+    return int(bad)
 
 
 def leg_selftest():
@@ -1816,13 +1964,13 @@ def archive_selftest():
 
 
 def probe_selftest():
-    """reach-probe.py's own rows (its --selftest): nineteen rows, none red."""
+    """reach-probe.py's own rows (its --selftest): twenty-one rows, none red."""
     p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "reach-probe.py"), "--selftest"],
                        capture_output=True, text=True, timeout=300)
     print(p.stdout + p.stderr, end="")
     rows = p.stdout.count(" reach-probe: ")
-    if p.returncode != 0 or rows != 19:
-        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 19")
+    if p.returncode != 0 or rows != 21:
+        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 21")
         return 1
     return 0
 
@@ -1840,6 +1988,7 @@ def selftest():
     bad = identity_selftest() or bad
     bad = archive_selftest() or bad
     bad = refusal_selftest() or bad
+    bad = record_selftest() or bad
     bad = leg_selftest() or bad
     problems = scan_selftest()
     for p in problems:
