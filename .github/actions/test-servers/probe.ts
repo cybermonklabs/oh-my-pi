@@ -10,10 +10,13 @@
  * with the wrong encoding or collation passes its own case and fails another's; a MariaDB with the
  * wrong innodb_rollback_on_timeout fails the arm that asserts it.
  *
- * It writes one line for each check and ends 1 on the first that did not hold, so a job stops at the
- * environment rather than inside the suite.
+ * It writes one line for each check, and ends 1 after the last check when any did not hold, so a job
+ * stops at the environment rather than inside the suite.
  */
+import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { RedisClient, SQL } from "bun";
 
 const failures: string[] = [];
@@ -254,18 +257,32 @@ await check("redis answers and takes an ACL user", async () => {
 
 // The binary the rows with a server of their own start (redis-session-fixture.ts startPrivateRedis).
 // That helper refuses a binary whose major version differs from the shared server's, and its rows then
-// skip: the same comparison here makes that a failed environment instead. The binary then serves on a
-// port of its own as the process it was started as, and exits 0 on SIGTERM, as the helper stops it.
-// Every wait on that binary, and on the shared server's INFO, has its own bound, so a binary that hangs
-// fails here in seconds rather than holding the script's whole deadline. A child that misses its bound
-// is killed with every descendant it has. The children stay in this process's group, so the action's
-// own timeout, which kills that group, reaches them too if it kills this probe first.
+// fail: the same comparison here names that fault before any suite runs. The binary is then started
+// with the helper's own arguments, and must pass the helper's own ownership check (it reports the log
+// file this launch gave it), serve as the process it was started as (a wrapper that keeps the server
+// as its child would leave it running past the helper's SIGTERM), and exit 0 on SIGTERM, as the helper
+// stops it. Every wait on that binary, and on the shared server's INFO, has its own bound, so a binary
+// that hangs fails here in seconds rather than holding the script's whole deadline.
+// Whatever a check started is killed before the next check runs, and again before this probe exits:
+// every descendant of this process, read from /proc in one pass. This process is the subreaper of what
+// it starts, so a process whose parent exited before it (a `--version` that leaves a child behind) is
+// reparented to this process, not to init, and the walk still finds it. The children stay in this
+// process's group, so the action's own timeout, which kills that group, reaches them too if it kills
+// this probe first.
 const majorOf = (text: string): number | undefined => {
 	const m = /(?:v=|redis_version:)(\d+)\./.exec(text);
 	return m ? Number(m[1]) : undefined;
 };
 const within = <T>(ms: number, work: Promise<T>): Promise<T | "timeout"> =>
 	Promise.race([work, Bun.sleep(Math.max(0, ms)).then(() => "timeout" as const)]);
+/** The value a `CONFIG GET <name>` reply gives `name`: a map in RESP3, a flat name-value array in RESP2. */
+function configValue(reply: unknown, name: string): unknown {
+	if (Array.isArray(reply)) {
+		const at = reply.indexOf(name);
+		return at < 0 ? undefined : reply[at + 1];
+	}
+	return reply !== null && typeof reply === "object" ? (reply as Record<string, unknown>)[name] : undefined;
+}
 /** Every descendant of `root`, read from /proc in one pass before anything is killed. */
 function descendants(root: number): number[] {
 	const children = new Map<number, number[]>();
@@ -290,28 +307,47 @@ function descendants(root: number): number[] {
 	}
 	return found;
 }
-/** SIGKILL to a child that is still running and to all its descendants, then reap it. */
-async function killTree(child: Bun.Subprocess): Promise<void> {
-	for (const pid of [...descendants(child.pid), child.pid]) {
+/**
+ * SIGKILL to every process this probe started that still runs (each descendant of this process, the
+ * orphans reparented to it among them), then the reap of `child` when one is named. One check runs at
+ * a time, so nothing a later check needs is running.
+ */
+async function sweep(child?: Bun.Subprocess): Promise<void> {
+	for (const pid of descendants(process.pid)) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {
 			// ESRCH: already gone.
 		}
 	}
-	await child.exited;
+	if (child) await child.exited;
 }
-/** SIGTERM to the server, as the fixture stops it, then 5 s for an exit; past that its tree is killed. */
+/** SIGTERM to the server, as the fixture stops it, then 5 s for an exit; past that it is killed. */
 async function stopWithin(child: Bun.Subprocess): Promise<string | undefined> {
 	child.kill("SIGTERM");
 	if ((await within(5_000, child.exited)) === "timeout") {
-		await killTree(child);
+		await sweep(child);
 		return `${redisServerBin} did not exit within 5 s of SIGTERM`;
 	}
 	if (child.signalCode !== null || child.exitCode !== 0)
 		return `${redisServerBin} ended ${child.signalCode ?? `with exit ${child.exitCode}`} on SIGTERM, not exit 0`;
 	return undefined;
 }
+await check(
+	"this probe is the subreaper of the processes it starts (prctl PR_SET_CHILD_SUBREAPER)",
+	async () => {
+		const PR_SET_CHILD_SUBREAPER = 36;
+		const libc = dlopen("libc.so.6", {
+			prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+		});
+		try {
+			return libc.symbols.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) === 0 ? "yes" : "the kernel refused it";
+		} finally {
+			libc.close();
+		}
+	},
+	"yes",
+);
 const sharedMajor = await check("the shared redis major version", async () => {
 	const client = new RedisClient(redisUrl, { connectionTimeout: 5_000, autoReconnect: false });
 	try {
@@ -326,91 +362,134 @@ await check(
 	"the private-server redis-server major version (OMP_TEST_REDIS_SERVER_BIN --version)",
 	async () => {
 		const probe = Bun.spawn([redisServerBin, "--version"], { stdout: "pipe", stderr: "pipe" });
-		const read = (async () => {
-			const [out, err] = await Promise.all([new Response(probe.stdout).text(), new Response(probe.stderr).text()]);
-			return { out, err, code: await probe.exited };
-		})();
-		const got = await within(5_000, read);
-		if (got === "timeout") {
-			await killTree(probe);
-			throw new Error(`${redisServerBin} --version did not finish in 5 s`);
+		try {
+			const read = (async () => {
+				const [out, err] = await Promise.all([
+					new Response(probe.stdout).text(),
+					new Response(probe.stderr).text(),
+				]);
+				return { out, err, code: await probe.exited };
+			})();
+			const got = await within(5_000, read);
+			if (got === "timeout") throw new Error(`${redisServerBin} --version did not finish in 5 s`);
+			if (got.code !== 0) throw new Error(`${redisServerBin} --version exited ${got.code}: ${got.err}`);
+			return majorOf(got.out);
+		} finally {
+			// Also after a clean exit: a child it left behind would otherwise run on.
+			await sweep(probe);
 		}
-		if (got.code !== 0) throw new Error(`${redisServerBin} --version exited ${got.code}: ${got.err}`);
-		return majorOf(got.out);
 	},
 	sharedMajor ?? "the shared server's major",
 );
 await check(
-	"the private-server redis-server serves as itself and exits 0 on SIGTERM",
+	"the private-server redis-server, started as the fixture starts it, is its own server and exits 0 on SIGTERM",
 	async () => {
 		// A port the kernel reports free a moment before the spawn, so a healthy binary does not fail on a
 		// port some other process already holds.
 		const holder = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
 		const port = holder.port;
 		holder.stop(true);
-		// Its log goes to stdout (no --logfile), read from the start so the pipe never fills.
-		const server = Bun.spawn([redisServerBin, "--bind", "127.0.0.1", "--port", String(port), "--save", ""], {
-			stdout: "pipe",
-			stderr: "ignore",
-		});
-		const log = new Response(server.stdout).text();
-		let exit: string | undefined;
-		void server.exited.then(code => {
-			exit = server.signalCode ?? String(code);
-		});
-		// A process that has exited is an answer at once, and every connection attempt and send is held
-		// to what is left of 5 s of wall clock, so an answer cannot arrive after the bound.
-		const until = Date.now() + 5_000;
-		let answer: string | undefined;
-		let failure: unknown;
+		// The fixture's own launch: a directory made for this call, no persistence, and a log file there.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-probe-redis-"));
+		const logfile = path.join(dir, `redis-${port}.log`);
+		const server = Bun.spawn(
+			[
+				redisServerBin,
+				"--bind",
+				"127.0.0.1",
+				"--port",
+				String(port),
+				"--dir",
+				dir,
+				"--save",
+				"",
+				"--appendonly",
+				"no",
+				"--logfile",
+				logfile,
+			],
+			{ stdout: "ignore", stderr: "ignore" },
+		);
 		try {
-			while (answer === undefined && Date.now() < until) {
-				if (exit !== undefined) throw new Error(`${redisServerBin} exited ${exit} before it answered`);
-				const client = new RedisClient(`redis://127.0.0.1:${port}`, {
-					connectionTimeout: Math.max(1, Math.min(500, until - Date.now())),
-					autoReconnect: false,
-				});
-				try {
-					// The race is the bound the client options cannot promise: a send that never settles.
-					const info = await within(Math.min(1_000, until - Date.now()), client.send("INFO", ["server"]));
-					if (info === "timeout") throw new Error("no reply in time");
-					// An answer proves only that some server holds the port. The fixture refuses a server whose
-					// process_id is not the pid it started (another one already on the port); so does this,
-					// with the fixture's own match of the field at the start of a line.
-					const pid = /^process_id:(\d+)/m.exec(String(info))?.[1];
-					answer = pid === String(server.pid) ? "itself" : `process_id ${pid}, not the spawned pid ${server.pid}`;
-				} catch {
-					await Bun.sleep(50);
-				} finally {
-					client.close();
+			let exit: string | undefined;
+			void server.exited.then(code => {
+				exit = server.signalCode ?? String(code);
+			});
+			// A process that has exited is an answer at once, and every connection attempt and send is held
+			// to what is left of 5 s of wall clock, so an answer cannot arrive after the bound.
+			const until = Date.now() + 5_000;
+			let answer: string | undefined;
+			let failure: unknown;
+			try {
+				while (answer === undefined && Date.now() < until) {
+					if (exit !== undefined) throw new Error(`${redisServerBin} exited ${exit} before it answered`);
+					const client = new RedisClient(`redis://127.0.0.1:${port}`, {
+						connectionTimeout: Math.max(1, Math.min(500, until - Date.now())),
+						autoReconnect: false,
+					});
+					try {
+						// The race is the bound the client options cannot promise: a send that never settles.
+						const config = await within(
+							Math.min(1_000, until - Date.now()),
+							client.send("CONFIG", ["GET", "logfile"]),
+						);
+						if (config === "timeout") throw new Error("no reply in time");
+						const info = await within(Math.min(1_000, until - Date.now()), client.send("INFO", ["server"]));
+						if (info === "timeout") throw new Error("no reply in time");
+						// An answer proves only that some server holds the port. The fixture keeps a server only
+						// when it names the log file this launch gave it, a path in a directory made for the call;
+						// so does this. The pid, matched at the start of a line, is this probe's own addition.
+						const named = configValue(config, "logfile");
+						const pid = /^process_id:(\d+)/m.exec(String(info))?.[1];
+						answer =
+							named !== logfile
+								? `logfile ${String(named)}, not the ${logfile} this launch gave it`
+								: pid !== String(server.pid)
+									? `process_id ${pid}, not the spawned pid ${server.pid}`
+									: "itself";
+					} catch {
+						await Bun.sleep(50);
+					} finally {
+						client.close();
+					}
 				}
+				if (answer === undefined) throw new Error(`no answer on port ${port} in 5 s`);
+				// The stop is only a stop if the server was still running when it was asked to stop: a binary
+				// that answers and then exits on its own would otherwise read as one that exits 0 on SIGTERM.
+				if (answer === "itself") {
+					await Bun.sleep(200);
+					if (exit !== undefined) throw new Error(`${redisServerBin} exited ${exit} on its own after it answered`);
+				}
+			} catch (error) {
+				failure = error;
 			}
-			if (answer === undefined) throw new Error(`no answer on port ${port} in 5 s`);
-			// The stop is only a stop if the server was still running when it was asked to stop: a binary
-			// that answers and then exits on its own would otherwise read as one that exits 0 on SIGTERM.
-			if (answer === "itself") {
-				await Bun.sleep(200);
-				if (exit !== undefined) throw new Error(`${redisServerBin} exited ${exit} on its own after it answered`);
+			// Stopped whatever happened above; the first fault is the one reported.
+			const stop = await stopWithin(server);
+			if (failure !== undefined) throw failure;
+			if (answer !== "itself") return answer;
+			if (stop !== undefined) throw new Error(stop);
+			// An exit 0 after SIGTERM is also what a binary that ignores the signal and exits on its own a
+			// moment later shows. Redis writes this line when SIGTERM starts its shutdown, so it is the
+			// evidence that the signal stopped it. The log is complete: the server has exited.
+			let written = "";
+			try {
+				written = fs.readFileSync(logfile, "utf8");
+			} catch {
+				// No log at all: the line below names it.
 			}
-		} catch (error) {
-			failure = error;
+			if (!written.includes("Received SIGTERM"))
+				throw new Error(`${redisServerBin} exited 0 but did not log "Received SIGTERM" to ${logfile} first`);
+			return answer;
+		} finally {
+			await sweep(server);
+			fs.rmSync(dir, { recursive: true, force: true });
 		}
-		// Stopped whatever happened above; the first fault is the one reported.
-		const stop = await stopWithin(server);
-		if (failure !== undefined) throw failure;
-		if (answer !== "itself") return answer;
-		if (stop !== undefined) throw new Error(stop);
-		// An exit 0 after SIGTERM is also what a binary that ignores the signal and exits on its own a
-		// moment later shows. Redis writes this line when SIGTERM starts its shutdown, so it is the
-		// evidence that the signal stopped it.
-		const written = await within(2_000, log);
-		if (written === "timeout" || !written.includes("Received SIGTERM"))
-			throw new Error(`${redisServerBin} exited 0 but did not log "Received SIGTERM" first`);
-		return answer;
 	},
 	"itself",
 );
 
+// Nothing this probe started outlives it, whatever a check above did.
+await sweep();
 if (failures.length > 0) {
 	console.log(`::error::the test servers are not the environment the suite documents: ${failures.join("; ")}`);
 	process.exit(1);

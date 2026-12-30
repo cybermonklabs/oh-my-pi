@@ -120,24 +120,34 @@ ca)
 	done
 	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
-	# The control for the scrub: `bunrun`'s own environment array, `test_env`, run against a reader
-	# that prints each test-server variable the test process sees and ends 1 on an unset one. It is the
-	# array the tests get, not a second copy of it, so a variable dropped from the forwarding is
-	# dropped from the control too. The names it looks for come from the file the servers step wrote,
-	# which is that step's output and not this script's idea of it. A row with no such file at all is a
-	# row whose server cases would all skip.
+	# The control for the scrub: `bunrun`'s own environment array, `test_env`, handed through the same
+	# `env -i` to /usr/bin/env, which lists the environment the test process starts with before Bun reads
+	# any file of the tree under test. A Bun-based reader would also read that tree's .env files, and a
+	# name one of them supplies would show to it while `bun test`, which reads other .env files, never
+	# sees it. It is the array the tests get, not a second copy of it, so a variable dropped from the
+	# forwarding is dropped from the control too, and each one must arrive with the value the servers
+	# step exported. The names come from the file the servers step wrote, which is that step's output
+	# and not this script's idea of it. A row with no such file at all is a row whose server cases
+	# would all skip.
 	[ -s "$SC/test-servers.vars" ] ||
 		{ echo "::error::the servers step named no variable ($SC/test-servers.vars is missing or empty), so every server-backed case of this row would skip"; exit 1; }
-	# shellcheck disable=SC2016 # the single-quoted program is Bun's own; its ${...} are JavaScript
-	(cd "$SC_TREE/packages/coding-agent" && env -i "${test_env[@]}" HOME="$SC" \
-		SC_SERVER_VARS_FILE="$SC/test-servers.vars" "$bun" -e '
-			const file = process.env.SC_SERVER_VARS_FILE ?? "";
-			const names = (await Bun.file(file).text()).split("\n").map(n => n.trim()).filter(Boolean);
-			console.log("the test servers in the test process after the scrub: " +
-				names.map(n => `${n}=${process.env[n] ?? "(unset)"}`).join(" "));
-			process.exit(names.length === 0 || names.some(n => !process.env[n]) ? 1 : 0);
-		' < /dev/null) ||
-		{ echo "::error::a test server variable did not reach the test process (servers.sh starts the servers and names them; ts.sh forwards them through env -i)"; exit 1; }
+	env -i "${test_env[@]}" HOME="$SC" /usr/bin/env -0 > "$SC/test-env.seen" < /dev/null ||
+		{ echo "::error::env -i could not list the test process's environment"; exit 1; }
+	mapfile -d '' -t seen < "$SC/test-env.seen"
+	rm -f "$SC/test-env.seen"
+	report=() lost=()
+	while IFS= read -r name; do
+		[ -n "$name" ] || continue
+		got='' found=no
+		for entry in "${seen[@]}"; do
+			if [ "${entry%%=*}" = "$name" ]; then got=${entry#*=} found=yes; break; fi
+		done
+		if [ "$found" = yes ]; then report+=("$name=$got"); else report+=("$name=(unset)"); fi
+		[ "$found" = yes ] && [ -n "$got" ] && [ "$got" = "${!name:-}" ] || lost+=("$name")
+	done < "$SC/test-servers.vars"
+	echo "the test servers in the test process's environment after the scrub: ${report[*]}"
+	[ "${#report[@]}" -gt 0 ] && [ "${#lost[@]}" -eq 0 ] ||
+		{ echo "::error::a test server variable did not reach the test process with the value the servers step exported (${lost[*]:-the names file holds no name}; servers.sh starts the servers and names them; ts.sh forwards them through env -i)"; exit 1; }
 	one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
 	;;
 checkts)

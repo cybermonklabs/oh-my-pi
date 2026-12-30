@@ -77,7 +77,8 @@ psql() { docker exec -i "$prefix-postgres" psql -v ON_ERROR_STOP=1 -U postgres -
 # time than is left of it, and nothing starts once it has passed, so a stuck setup ends as a failed
 # step somebody can read. The callers of this script put the same bound around it with `timeout`,
 # which covers a hang this script cannot see at all. `--foreground` lets that outer timeout stop an
-# inner one too, and `command` keeps the wrapper from calling itself.
+# inner one too, and `command` keeps the wrapper from calling itself. A call that ignores the SIGTERM
+# at its bound gets SIGKILL 5 s later (`-k 5`), so the next attempt runs.
 deadline=$(( $(date +%s) + ${OMP_TEST_SERVERS_DEADLINE:-900} ))
 docker_bound=60
 left() { echo $(( deadline - $(date +%s) )); }  # seconds of the script's deadline still to run
@@ -90,7 +91,7 @@ docker() {
 	local bound=$docker_bound
 	[ "$bound" -le "$(left)" ] || bound=$(left)
 	[ "$bound" -gt 0 ] || return 1
-	command timeout --foreground "$bound" docker "$@"
+	command timeout --foreground -k 5 "$bound" docker "$@"
 }
 
 # <label> <seconds> <command...>: a server is ready when its own client answers, not when `docker run`
@@ -222,7 +223,8 @@ echo "pgbouncer pool_mode=$pool_mode on port $bouncer_port"
 # The redis-server binary of the same image, for the rows that start a Redis server of their own
 # (test/helpers/redis-session-fixture.ts startPrivateRedis): a script's own calls show in a server's
 # command counters, and only a server no other test talks to gives a test its own counts. The runner
-# has no redis-server, so without this those rows skip. The image's binary needs glibc 2.38, and
+# has no redis-server, so without this those rows fail: once OMP_TEST_REDIS_URL is set, the helper
+# refuses to run without the binary rather than skip. The image's binary needs glibc 2.38, and
 # ci.yml's pull_request runner, ubuntu-22.04, has 2.35, so the binary does not run there alone: it
 # goes with the image's own loader and libraries, and the variable names a wrapper that runs it
 # through that loader. The wrapper `exec`s, so the process the test starts and stops is the server.
@@ -292,6 +294,6 @@ done < "$env_file"
 # the deadline and give `timeout` a 0, which turns the timer off altogether.
 probe_bound=$(left)
 [ "$probe_bound" -gt 0 ] || { echo "::error::the test servers did not come up within ${OMP_TEST_SERVERS_DEADLINE:-900}s (stopped at: the control)"; exit 1; }
-timeout --foreground "$probe_bound" bun "$here/probe.ts"
+timeout --foreground -k 5 "$probe_bound" bun "$here/probe.ts"
 
 if [ -n "${GITHUB_ENV:-}" ]; then cat "$env_file" >> "$GITHUB_ENV"; fi
