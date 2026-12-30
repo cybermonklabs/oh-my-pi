@@ -927,6 +927,14 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/**
+	 * Called as the last step before every HTTP attempt of the request, in the transport fetch the request is
+	 * built with ({@link transportFetch}): retries, provider resends, and an attempt whose credential lookup or
+	 * signing ran after `onPayload`, after any `PI_REQ_DEBUG` request dump, on the delta tunnel as on plain HTTP.
+	 * On the delta tunnel it runs again right before the request's frames go on the socket, and before the HTTP
+	 * send when the tunnel sends nothing. Throwing refuses that attempt.
+	 */
+	beforeHttpAttempt?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

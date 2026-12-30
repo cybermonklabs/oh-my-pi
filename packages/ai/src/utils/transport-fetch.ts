@@ -101,7 +101,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: (beforeDispatch: () => v
  * of the send path's lazy modules (the Anthropic transport, the delta tunnel),
  * and before dispatch bookkeeping, as the last step before the send: the dump
  * awaits the body and the filesystem, and a load awaits an import. A thrown
- * refusal prevents that attempt.
+ * refusal prevents that attempt. Through the delta tunnel a request can still
+ * wait for the session's previous turn, the connection, its `HELLO` and the
+ * encoding, so there `beforeDispatch` runs again as the last step before its
+ * frames go on the socket, and before the HTTP send when the tunnel sends nothing.
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
@@ -133,21 +136,35 @@ export function transportFetch(
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
 	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
-	const base =
+	const tunnel: TunnelFetchModule.TunnelFetchTarget | undefined =
 		deltaTunnel && tunnelUrl
-			? lazyTunnelFetch(http, {
+			? {
 					url: tunnelUrl,
 					sessionId: deltaTunnel.sessionId,
 					lane: model.transport === "pi-native" ? model.provider : undefined,
-				})
-			: http;
+				}
+			: undefined;
 	// Modules the send path imports on first use. A request with checks loads them first, so no
 	// import runs between the checks and the send.
 	const loads: (() => Promise<unknown>)[] = [];
 	if (direct === lazyCoworkFetch) loads.push(loadCoworkFetch);
-	if (base !== http) loads.push(loadTunnelFetch);
+	if (tunnel) loads.push(loadTunnelFetch);
 
 	const build = (checks: readonly (() => void)[]): TransportFetch => {
+		const runChecks = (): void => {
+			for (const check of checks) check();
+		};
+		const base: FetchImpl = !tunnel
+			? http
+			: checks.length === 0
+				? lazyTunnelFetch(http, tunnel)
+				: lazyTunnelFetch(
+						(input, init) => {
+							runChecks();
+							return http(input, init);
+						},
+						{ ...tunnel, beforeSend: runChecks },
+					);
 		const fetch: TransportFetch = async (input, init) => {
 			// A wrapper above the transport (body compression) can still be preparing
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
@@ -167,7 +184,7 @@ export function transportFetch(
 				for (const load of loads) await load();
 				signal?.throwIfAborted();
 			}
-			for (const check of checks) check();
+			runChecks();
 			if (post) recordDispatchOrigin(model, input);
 			if (!session) return base(input, init);
 			return session.wrapResponse(await base(input, init));
@@ -213,16 +230,20 @@ export function resetDispatchOriginsForTesting(): void {
 	dispatchOrigins.clear();
 }
 
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
+/**
+ * Options-bag form of {@link transportFetch}, with `beforeHttpAttempt` as its `beforeDispatch`; returns `options`
+ * untouched when its fetch is already built and it adds no check. The returned options carry the check in their
+ * built fetch only, so a later pass over them (a provider entry point re-entering another) adds it no second time.
+ */
+export function withTransportFetch<
+	T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string; beforeHttpAttempt?: () => void },
+>(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
-		undefined,
+		options.beforeHttpAttempt,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 	);
-	return fetch === options.fetch ? options : { ...options, fetch };
+	if (fetch === options.fetch) return options;
+	return { ...options, fetch, beforeHttpAttempt: undefined };
 }

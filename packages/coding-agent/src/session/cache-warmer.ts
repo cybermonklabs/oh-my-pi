@@ -47,10 +47,8 @@ import {
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
@@ -226,18 +224,6 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
 	if (message.model === model.id) return true;
 	const fallback = message.content.find(block => block.type === "fallback");
 	return fallback?.type === "fallback" && fallback.from.model === model.id;
-}
-
-/**
- * The transport fetch a refresh goes out through, with `check` as the last step before every HTTP attempt, after any
- * `PI_REQ_DEBUG` request dump: retries, provider resends, and an attempt whose credential lookup or signing ran after
- * `onPayload`. The provider builds its own transport fetch without that check and takes a built one as it is. A
- * caller's fetch that is already built gets the check added to its own transport, so it still runs after that
- * transport's dump.
- */
-function checkedTransportFetch(model: Model<Api>, options: SimpleStreamOptions, check: () => void): FetchImpl {
-	const deltaTunnel = options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined;
-	return transportFetch(model, options.fetch, check, deltaTunnel);
 }
 
 /**
@@ -1117,12 +1103,18 @@ export class CacheWarmer {
 				...options,
 				signal: run.controller.signal,
 				// Once the provider slot is acquired, and in the transport fetch before every HTTP attempt: a refresh that
-				// waited past its entry's expiry floor is refused there and never sent.
+				// waited past its entry's expiry floor is refused there and never sent. The provider builds that transport
+				// fetch from the options the session's stream completes, so a refresh takes the delta tunnel the session's
+				// settings choose for a request that leaves `deltaTunnel` unset, as the request it refreshes did. A
+				// caller's fetch that is already built gets the check added to its own transport, after its dump.
 				beforeDispatch: () => {
 					options.beforeDispatch?.();
 					refuseLateSend();
 				},
-				fetch: checkedTransportFetch(run.model, options, refuseLateSend),
+				beforeHttpAttempt: () => {
+					options.beforeHttpAttempt?.();
+					refuseLateSend();
+				},
 				onPayload: (payload, model, signal) => {
 					refuseLateSend();
 					run.refreshSentAt = Date.now();
