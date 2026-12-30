@@ -57,17 +57,28 @@ async function gone(db: LeaseDb, pid: number): Promise<void> {
 }
 
 /**
- * The pid of the one backend of this database that waits for a lock: the appender's fence, while the
- * fixture's locker holds the lease row. (pg_stat_activity cuts a long query's text, so the text is not matched.)
+ * The backends of this database, other than the reader's, that wait for a lock which a backend holding a granted lock
+ * on the lease table `@1` blocks. The fixture's names are unique to its run, so a backend of another test file that
+ * waits for a lock in the same database is never one of them.
+ */
+const LEASE_TABLE_WAITERS =
+	"SELECT w.pid FROM pg_catalog.pg_stat_activity w WHERE w.wait_event_type = 'Lock' " +
+	"AND w.datname = pg_catalog.current_database() AND w.pid <> pg_catalog.pg_backend_pid() " +
+	"AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.granted " +
+	"AND l.pid = ANY(pg_catalog.pg_blocking_pids(w.pid)) " +
+	"AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()) " +
+	"AND l.relation = pg_catalog.to_regclass(@1))";
+
+/**
+ * The pid of the one backend of this database that the fixture's locker blocks: the appender's fence, while the
+ * locker holds the lease row. A backend of another test file that waits for a lock is not chosen, so the case ends
+ * or cancels only its own appender. (pg_stat_activity cuts a long query's text, so the text is not matched.)
  */
 async function fenceWaiter(db: LeaseDb): Promise<number> {
 	let pid: number | undefined;
 	await until(
 		async () => {
-			const rows = await db.sql(
-				"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database() " +
-					"AND pid <> pg_backend_pid()",
-			);
+			const rows = await db.sql(LEASE_TABLE_WAITERS, [db.leaseTable]);
 			pid = rows[0]?.pid === undefined ? undefined : Number(rows[0].pid);
 			return pid !== undefined;
 		},

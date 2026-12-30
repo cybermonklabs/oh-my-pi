@@ -225,16 +225,27 @@ async function idRowsOf(rig: Rig, file: string): Promise<unknown[]> {
 }
 
 /**
- * The pid of a backend of `db`'s database, other than those of `except`, that waits for a lock: an append's fence,
- * while another transaction holds the lease row.
+ * The backends of this database, other than the reader's, that wait for a lock which a backend holding a granted lock
+ * on the fixture's table `@1` blocks. The fixture's names are unique to its run, so a backend of another test file
+ * that waits for a lock in the same database is never one of them.
+ */
+const FIXTURE_TABLE_WAITERS =
+	"SELECT w.pid FROM pg_catalog.pg_stat_activity w WHERE w.wait_event_type = 'Lock' " +
+	"AND w.datname = pg_catalog.current_database() AND w.pid <> pg_catalog.pg_backend_pid() " +
+	"AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.granted " +
+	"AND l.pid = ANY(pg_catalog.pg_blocking_pids(w.pid)) " +
+	"AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()) " +
+	"AND l.relation = pg_catalog.to_regclass(@1))";
+
+/**
+ * The pid of a backend of `db`'s database, other than those of `except`, that a holder of `db`'s lease table blocks:
+ * an append's fence, while another transaction holds the lease row. A backend of another test file that waits for a
+ * lock is not chosen, so the case ends only its own appender's backends.
  */
 async function fenceWaiter(db: LeaseDb, except: readonly number[] = []): Promise<number> {
 	const deadline = performance.now() + 10_000;
 	for (;;) {
-		const rows = await db.sql(
-			"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database() " +
-				"AND pid <> pg_backend_pid()",
-		);
+		const rows = await db.sql(FIXTURE_TABLE_WAITERS, [db.leaseTable]);
 		const pid = rows.map(row => Number(row.pid)).find(found => !except.includes(found));
 		if (pid !== undefined) return pid;
 		if (performance.now() > deadline) throw new Error("no append's fence came to wait for the lease row");
@@ -515,10 +526,11 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			const lockWaiters = async (count: number): Promise<void> => {
 				const deadline = performance.now() + 10_000;
 				for (;;) {
-					const [row] = await rig.db.sql(
-						"SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() " +
-							"AND wait_event_type = 'Lock'",
-					);
+					// Only the waiters the locker of the case's own session table blocks: another test file's lock
+					// waits in this database would let the poll return before the case's own operations wait.
+					const [row] = await rig.db.sql(`SELECT count(*)::int AS n FROM (${FIXTURE_TABLE_WAITERS}) w`, [
+						rig.db.table,
+					]);
 					if (Number(row?.n) >= count) return;
 					if (performance.now() > deadline) throw new Error(`${count} lock waiters never came`);
 					// The server's lock queue gives the test no event to await, so it is read again.
