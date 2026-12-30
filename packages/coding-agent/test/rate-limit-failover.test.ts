@@ -87,6 +87,8 @@ interface FixtureOptions {
 	fallbacks?: Fallbacks;
 	/** A refuses for this long after its first request, then serves; unset: A refuses until told. */
 	refuseAForMs?: number;
+	/** The `retry-after` of each refusal, in seconds; 2 when unset. */
+	retryAfterS?: number;
 	/** The API of the fixture's own provider (A, and B and C unless keyless). */
 	primaryApi?: "anthropic-messages" | "openai-responses";
 	/** Answers A's `n`th request instead of the refusal, when it returns a response. */
@@ -123,6 +125,7 @@ async function createFixture({
 	settings,
 	fallbacks = "usable",
 	refuseAForMs,
+	retryAfterS = 2,
 	primaryApi = "anthropic-messages",
 	replyToA,
 	keyCommand,
@@ -147,7 +150,7 @@ async function createFixture({
 			if (refusing.has(body.model)) {
 				return new Response(RATE_LIMIT_BODY, {
 					status: 429,
-					headers: { "content-type": "application/json", "retry-after": "2" },
+					headers: { "content-type": "application/json", "retry-after": String(retryAfterS) },
 				});
 			}
 			return servedReply(body.model);
@@ -347,6 +350,33 @@ describe("a rate limit under a session that holds a fallback", () => {
 			// One refused request (after the stale 400, when there is one), then C.
 			expect(laterRequests).toBe(laterRequestsToA);
 			expect(fixture.served[C]).toBe(1);
+		},
+	);
+});
+
+describe("a rate limit under a session that limits the sum of its waits", () => {
+	// A provider that resends a 429 itself waits where the turn cannot count: each request the session sends must be
+	// one HTTP request, also with no other model to go to. A is waited for once; its second wait does not fit what is
+	// left of the total, so the turn ends with its refusal.
+	it.each(["anthropic-messages", "openai-responses"] as const)(
+		"makes each wait itself and ends when the next does not fit, on %s",
+		async primaryApi => {
+			mockSchedulerWaitWithClock();
+			const fixture = await createFixture({
+				settings: { "retry.maxDelayMs": 310_000, "retry.rateLimitMaxTotalDelayMs": 310_000 },
+				primaryApi,
+				retryAfterS: 301,
+			});
+			const startedAt = Date.now();
+			await fixture.session.prompt("only task");
+			await fixture.session.waitForIdle();
+			const tookMs = Date.now() - startedAt;
+
+			expect(fixture.requests).toEqual({ [A]: 2 });
+			expect(fixture.chosen).toEqual(fixture.requests);
+			expect(fixture.served).toEqual({});
+			expect(tookMs).toBeGreaterThanOrEqual(301_000);
+			expect(tookMs).toBeLessThan(310_000);
 		},
 	);
 });

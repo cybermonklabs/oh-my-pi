@@ -34,6 +34,10 @@ export const frameDefs = {
 				"'cost_cap'",
 				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.",
 			),
+			"retryAtMs?": doc(
+				"number.integer",
+				"When to try again (epoch ms), for a provider's HTTP 429 when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.",
+			),
 		},
 		'Failure detail of a `prompt_result` with `status: "error"`.',
 	),

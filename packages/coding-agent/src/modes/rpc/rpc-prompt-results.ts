@@ -21,6 +21,8 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
+import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
+import type { RateLimitEnd } from "../../session/turn-recovery";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
 
@@ -80,6 +82,7 @@ export class RpcPromptResults {
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #rateLimitEnd: (() => RateLimitEnd | undefined) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
@@ -89,6 +92,7 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
+	 * @param hooks.rateLimitEnd the latest turn the limit on its rate-limit waits ended; its error gets `retryAtMs`.
 	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
 	 *   prompt's own message is not tracked (see {@link queued}).
 	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
@@ -103,6 +107,7 @@ export class RpcPromptResults {
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
+			rateLimitEnd?: () => RateLimitEnd | undefined;
 			isQueued?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
@@ -112,6 +117,7 @@ export class RpcPromptResults {
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#rateLimitEnd = hooks?.rateLimitEnd;
 		this.#isQueued = hooks?.isQueued;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
@@ -245,7 +251,8 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		const outcome =
+			this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, this.#rateLimitEnd?.());
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -302,18 +309,22 @@ function costCapOutcome(refusal: CostCapRefusal): RunOutcome {
 }
 
 /** Outcome of a run, read from its final assistant message. */
-function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
+function runOutcome(messages: readonly AgentMessage[], rateLimitEnd: RateLimitEnd | undefined): RunOutcome {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
-		if (message.stopReason === "error") return { status: "error", error: promptError(message) };
+		if (message.stopReason === "error") return { status: "error", error: promptError(message, rateLimitEnd) };
 		if (message.stopReason === "aborted") return { status: "aborted" };
 		return { status: "completed" };
 	}
 	return { status: "completed" };
 }
 
-function promptError(message: AssistantMessage): RpcPromptError {
+/**
+ * The error of a prompt whose final assistant message is a failed model call, with `retryAtMs` when `rateLimitEnd`
+ * is the end of that call's turn.
+ */
+function promptError(message: AssistantMessage, rateLimitEnd: RateLimitEnd | undefined): RpcPromptError {
 	const errorId = AIError.classifyMessage({
 		api: message.api,
 		provider: message.provider,
@@ -331,6 +342,9 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		retryable: AIError.is(errorId, AIError.Flag.Transient),
 	};
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
+	if (rateLimitEnd && sessionMessagePersistenceKey(rateLimitEnd.message) === sessionMessagePersistenceKey(message)) {
+		error.retryAtMs = rateLimitEnd.retryAtMs;
+	}
 	return error;
 }
 

@@ -27,6 +27,8 @@ export interface FinalizeOptions {
 	rawRequestDump?: RawHttpRequestDump;
 	/** Captured non-2xx response body, used for status fallback and message detail. */
 	capturedErrorResponse?: CapturedHttpErrorResponse;
+	/** A wait the response stated outside the retry headers, in ms; the message's retry hint is the longer of the two. */
+	statedRetryAfterMs?: number;
 }
 
 /** The full bundle a provider assigns onto its `AssistantMessage` error fields. */
@@ -71,6 +73,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
+	if (opts.statedRetryAfterMs !== undefined) message = withStatedRetryAfter(message, opts.statedRetryAfterMs);
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
 	const withoutDump = stripRawHttpRequestDiagnostics(message);
 	const cause = stripRetryAfterHint(withoutDump);
@@ -117,6 +120,14 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message,
 		modelScoped: isModelScopedLimit(error),
 	};
+}
+
+/** `message` with the retry hint `retry-after-ms=` set to the longer of `statedMs` and the hint it already has. */
+function withStatedRetryAfter(message: string, statedMs: number): string {
+	const withoutDump = stripRawHttpRequestDiagnostics(message);
+	const hinted = / retry-after-ms=(\d+(?:\.\d+)?)$/.exec(withoutDump);
+	const waitMs = Math.max(Math.ceil(statedMs), hinted ? Number(hinted[1]) : 0);
+	return `${stripRetryAfterHint(withoutDump)} retry-after-ms=${waitMs}${message.slice(withoutDump.length)}`;
 }
 
 /**

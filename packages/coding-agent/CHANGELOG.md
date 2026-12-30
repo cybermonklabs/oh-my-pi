@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `retry.rateLimitMaxTotalDelayMs` (off by default): the most a turn waits after HTTP 429s in all, across the models of its fallback chain; each answer starts the count again. A wait that does not fit is not shortened: the turn goes to a model that can serve now, or ends with the provider's error, and `auto_retry_end` names the setting. The RPC `prompt_result` error of a prompt that the limit ended after a provider's 429 carries `retryAtMs` when the provider named a time. While it is set, the Anthropic Messages, OpenAI chat-completions, OpenAI and Azure Responses and GitLab Duo transports and the Anthropic subscription's slow lane hand each 429 to the session, and the cache warmer does not send a refused request again.
+
 ### Fixed
 
 - A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries

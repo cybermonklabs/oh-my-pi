@@ -659,6 +659,32 @@ describe("cache warmer lifecycle", () => {
 		expect(kept.warmer.cacheEntry).toEqual({ touchedAt: confirmedAt, tier: "short", ttlMs: 300_000 });
 	});
 
+	// A session that limits the sum of its rate-limit waits sends a refused request again only once the wait is over.
+	test.each([
+		{ name: "a 429, when the session asks for it", stopOnRateLimit: true, errorStatus: 429, replays: 0 },
+		{ name: "a 429, when the session does not ask", stopOnRateLimit: undefined, errorStatus: 429, replays: 1 },
+		{ name: "an overload, when the session asks", stopOnRateLimit: true, errorStatus: 529, replays: 1 },
+	])("replays after $name: $replays", async ({ stopOnRateLimit, errorStatus, replays }) => {
+		const h = harness();
+		start(h);
+		h.warmer.onResponse({ ...makeMessage(makeUsage({}), "error"), errorStatus }, stopOnRateLimit);
+		await advance(SHORT_DELAY_MS);
+		expect(h.replays).toHaveLength(replays);
+		h.warmer.cancel();
+	});
+
+	test("cuts off a refresh in flight when a 429 refuses its request and the session asks for it", async () => {
+		const h = harness({}, { kind: "pending", usage: makeUsage({ cacheRead: PROMPT_TOKENS }) });
+		start(h);
+		await advance(SHORT_DELAY_MS);
+		expect(h.replays[0]?.options?.signal?.aborted).toBe(false);
+		h.warmer.onResponse({ ...makeMessage(makeUsage({}), "error"), errorStatus: 429 }, true);
+		await advance(SHORT_DELAY_MS, 3);
+		expect(h.replays).toHaveLength(1);
+		expect(h.replays[0]?.options?.signal?.aborted).toBe(true);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "provider rate limited" });
+	});
+
 	test("a refresh that hits the cache extends the entry; a rewrite extends it and stops; a miss does not", async () => {
 		const h = harness();
 		start(h);

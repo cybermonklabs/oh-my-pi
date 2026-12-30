@@ -716,8 +716,11 @@ export class CacheWarmer {
 	 * decision rather than a guess about the credential. A failed response, or
 	 * one that neither read nor wrote the cache, never publishes its entry; a
 	 * completed one that did neither stops warming it, as nothing was cached.
+	 * With `stopOnRateLimit` (`retry.rateLimitMaxTotalDelayMs` is set), a
+	 * request a 429 refused is not replayed: only the turn sends it again, once
+	 * its wait is over.
 	 */
-	onResponse(message: AssistantMessage): void {
+	onResponse(message: AssistantMessage, stopOnRateLimit = false): void {
 		const observed = observedPromptCacheTier(message.usage);
 		const pending = this.#pendingEntry;
 		if (pending && answers(message, pending.model)) {
@@ -737,8 +740,12 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
-		if (!run || run.timer === undefined) return;
-		if (!answers(message, run.model)) return;
+		if (!run || !answers(message, run.model)) return;
+		if (stopOnRateLimit && message.stopReason === "error" && message.errorStatus === 429) {
+			this.#stop("provider rate limited");
+			return;
+		}
+		if (run.timer === undefined) return;
 		if (observed === undefined || observed === run.tier) return;
 		const delayMs = this.#delayFor(run.model, observed);
 		if (delayMs === undefined) {

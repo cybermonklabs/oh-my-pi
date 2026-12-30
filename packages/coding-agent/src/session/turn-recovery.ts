@@ -511,6 +511,31 @@ type UsageLimitOutcome = {
 	reportResetAtMs: number | undefined;
 };
 
+/** A failed turn that `retry.rateLimitMaxTotalDelayMs` ended, and the time (epoch ms) its provider named for a new try. */
+export interface RateLimitEnd {
+	message: AssistantMessage;
+	retryAtMs: number;
+}
+
+/**
+ * The latest time to try again that the provider stated for a refusal at `refusedAtMs`: its retry hint, a complete
+ * usage-report window, or an earlier provider-timed block. A value outside the `Date` range is dropped.
+ */
+function providerStatedRetryAtMs(
+	refusedAtMs: number,
+	parsedRetryAfterMs: number | undefined,
+	outcome: UsageLimitOutcome | undefined,
+): number | undefined {
+	const deadlines = [
+		parsedRetryAfterMs === undefined ? undefined : refusedAtMs + parsedRetryAfterMs,
+		outcome?.reportResetAtMs,
+		outcome?.priorBlockedUntilTimed ? outcome.priorBlockedUntilMs : undefined,
+	].filter((deadlineMs): deadlineMs is number => deadlineMs !== undefined);
+	if (deadlines.length === 0) return undefined;
+	const retryAtMs = Math.ceil(Math.max(...deadlines));
+	return Number.isNaN(new Date(retryAtMs).getTime()) ? undefined : retryAtMs;
+}
+
 /** Request-time provider for the main Agent; not serialized into session history. */
 export const kUsageLimitRequestProvider = Symbol("usage-limit-request-provider");
 type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
@@ -554,6 +579,12 @@ export class TurnRecovery {
 	 * while the saga lasts. Cleared in `resolveRetry()`.
 	 */
 	readonly #retryWalkKeyless = new Set<string>();
+	/**
+	 * Ms the turn waited after rate limits since its last answer, on whichever models its fallback chain moved it
+	 * to. Counted while `retry.rateLimitMaxTotalDelayMs` is set.
+	 */
+	#rateLimitWaitedMs = 0;
+	#rateLimitEnd: RateLimitEnd | undefined;
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -663,6 +694,11 @@ export class TurnRecovery {
 	/** Current automatic retry attempt. */
 	get attempt(): number {
 		return this.#retryAttempt;
+	}
+
+	/** The latest turn the limit on its rate-limit waits ended after its provider named a time for a new try. */
+	get rateLimitEnd(): RateLimitEnd | undefined {
+		return this.#rateLimitEnd;
 	}
 
 	/** Promise settled when the active retry saga finishes. */
@@ -801,6 +837,7 @@ export class TurnRecovery {
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
+		this.#rateLimitWaitedMs = 0;
 	}
 
 	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
@@ -902,6 +939,7 @@ export class TurnRecovery {
 			});
 		}
 		if (this.#retryAttempt === 0) {
+			this.#rateLimitWaitedMs = 0;
 			return;
 		}
 		await this.#closeRetrySaga(
@@ -1262,6 +1300,7 @@ export class TurnRecovery {
 		this.#retryWalkKeyless.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
+		this.#rateLimitWaitedMs = 0;
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
@@ -3400,6 +3439,14 @@ export class TurnRecovery {
 		);
 	}
 
+	/** What the turn may still wait after rate limits (`retry.rateLimitMaxTotalDelayMs`); undefined while that is off. */
+	#rateLimitWait(): { leftMs: number; name: string } | undefined {
+		const totalMs = cfgRetry.get(this.#host.settings).rateLimitMaxTotalDelayMs;
+		if (totalMs <= 0) return undefined;
+		const leftMs = Math.max(0, Math.floor(totalMs - this.#rateLimitWaitedMs));
+		return { leftMs, name: `the ${leftMs}ms left of retry.rateLimitMaxTotalDelayMs (${totalMs}ms)` };
+	}
+
 	/**
 	 * Whether a rate limit on `model` has another route now: retries and model
 	 * fallback are on, `retry.fallbackOn` admits a failure that is no usage limit,
@@ -3747,6 +3794,10 @@ export class TurnRecovery {
 		const sourceRateLimited =
 			retrySettings.rateLimitWalksChain &&
 			(message.errorStatus === 429 || rateLimitReason === "RATE_LIMIT_EXCEEDED");
+		// A rate limit (an HTTP 429 that is not a usage limit) waits on this model until attempts are spent or the
+		// stated wait exceeds retry.maxDelayMs or what is left of retry.rateLimitMaxTotalDelayMs.
+		const rateLimited = message.errorStatus === 429 && !AIError.is(id, AIError.Flag.UsageLimit);
+		const rateLimitWait = rateLimited ? this.#rateLimitWait() : undefined;
 		const staleOpenAIResponsesReplayError = AIError.is(id, AIError.Flag.StaleResponsesItem);
 		const accountPolicyDenial = AIError.is(id, AIError.Flag.AccountPolicy);
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
@@ -3762,6 +3813,7 @@ export class TurnRecovery {
 						sessionId: this.#host.sessionId(),
 					})
 				: undefined;
+		const refusedAtMs = Date.now();
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
@@ -4027,6 +4079,7 @@ export class TurnRecovery {
 				(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined) &&
 				effectiveUsageLimitWaitMs !== undefined &&
 				waitMs <= effectiveUsageLimitWaitMs;
+			if (rateLimitWait && waitMs > rateLimitWait.leftMs) return true;
 			return maxDelayMs > 0 && waitMs > maxDelayMs && !waitForUsageReset;
 		};
 
@@ -4218,6 +4271,12 @@ export class TurnRecovery {
 				: undefined;
 		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
+		// A turn that ends here while its next wait does not fit the setting: the prompt's error names the time.
+		const noteRateLimitEnd = (): void => {
+			if (!rateLimitWait || delayMs <= rateLimitWait.leftMs) return;
+			const retryAtMs = providerStatedRetryAtMs(refusedAtMs, parsedRetryAfterMs, recordedUsageLimitOutcome);
+			if (retryAtMs !== undefined) this.#rateLimitEnd = { message, retryAtMs };
+		};
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -4232,6 +4291,7 @@ export class TurnRecovery {
 					transportRetriesExhausted && attempt === 0
 						? terminalError
 						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
+				noteRateLimitEnd();
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
@@ -4298,6 +4358,7 @@ export class TurnRecovery {
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
+			noteRateLimitEnd();
 			await this.#closeRetrySaga(
 				{
 					success: false,
@@ -4306,13 +4367,14 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds ${rateLimitWait && !(maxDelayMs > 0 && delayMs > maxDelayMs) ? rateLimitWait.name : `retry.maxDelayMs (${maxDelayMs}ms)`}.${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);
 			return false;
 		}
 
+		if (rateLimitWait) this.#rateLimitWaitedMs += delayMs;
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;

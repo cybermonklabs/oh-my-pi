@@ -485,6 +485,7 @@ import {
 	cfgProvidersCacheWarmingStrategy,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
@@ -5915,16 +5916,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					context,
 					streamOptions ?? {},
 				);
-				// With another route for this model, a rate limit reaches turn recovery
-				// after one request instead of the provider resending it. A slow or hung
-				// fallback key command holds neither the request nor an abort past the bound.
-				const hasRateLimitFallback = await withTimeout(
-					session.hasRateLimitFallback(streamModel, streamOptions?.signal),
-					RATE_LIMIT_FALLBACK_LOOKAHEAD_MS,
-					"rate-limit fallback look-ahead timed out",
-					streamOptions?.signal,
-				).catch(() => false);
-				const merged: SimpleStreamOptions = hasRateLimitFallback
+				// With another route for this model, or a limit on the sum of the turn's
+				// rate-limit waits, a rate limit reaches turn recovery after one request
+				// instead of the provider resending it. A slow or hung fallback key
+				// command holds neither the request nor an abort past the bound.
+				const handsOverRateLimits =
+					cfgRetryRateLimitMaxTotalDelayMs.get(settings) > 0 ||
+					(await withTimeout(
+						session.hasRateLimitFallback(streamModel, streamOptions?.signal),
+						RATE_LIMIT_FALLBACK_LOOKAHEAD_MS,
+						"rate-limit fallback look-ahead timed out",
+						streamOptions?.signal,
+					).catch(() => false));
+				const merged: SimpleStreamOptions = handsOverRateLimits
 					? { ...prepared, retryRateLimits: false }
 					: prepared;
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight

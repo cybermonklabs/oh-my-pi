@@ -5617,6 +5617,8 @@ type PromptError struct {
 	HTTPStatus *int64  `json:"httpStatus,omitempty"`
 	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
 	Code *PromptErrorCode `json:"code,omitempty"`
+	// When to try again (epoch ms), for a provider's HTTP 429 when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.
+	RetryAtMs *int64 `json:"retryAtMs,omitempty"`
 }
 
 func (v *PromptError) UnmarshalJSON(data []byte) error {
@@ -5632,6 +5634,7 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("model", &out.Model)
 	d.optional("httpStatus", &out.HTTPStatus)
 	d.optional("code", &out.Code)
+	d.optional("retryAtMs", &out.RetryAtMs)
 	if d.err != nil {
 		return d.err
 	}

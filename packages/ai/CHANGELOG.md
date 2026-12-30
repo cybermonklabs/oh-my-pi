@@ -8,6 +8,7 @@
 - Added `retryRateLimits` to `retryTransientCompletion`'s options (a 429 ends a one-shot after one attempt) and to the auth gateway's route options, which a transport sets per request through `AuthGatewayRouter.route` when it answers a refusal by sending the request to another model
 - Added `supportsRateLimitRetryControl` for callers that need to know whether a model's provider honors the stream option; custom APIs and pi-native gateways are treated as unknown
 - Added `gatewayChatAdmission` and `gatewayCanServe` to the auth gateway: what its chat route would do with a request before sending anything (the same model admission, non-chat refusal and credential session as dispatch), and dispatch's credential decision for a model, so a transport can judge a fallback without sending to it
+- Added `AnthropicSlowModeRetry.handBack` and `statedMs`: the caller makes the slow lane's wait, which reaches it as the error's retry hint (`finalize()` option `statedRetryAfterMs`)
 
 ## [19.9.0] - 2026-12-29
 

@@ -4727,6 +4727,9 @@ pub struct PromptError {
 	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub code: Option<LitCostCap>,
+	/// When to try again (epoch ms), for a provider's HTTP 429 when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.
+	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub retry_at_ms: Option<i64>,
 }
 
 /// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.

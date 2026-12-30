@@ -88,7 +88,7 @@ Flow (`#handleRetryableError`):
 6. A `reasoning_extraction` refusal gets a same-model retry if the request carried demoted reasoning (omit it) or stopped mid-stream with replay-safe output (resample). If the same model refuses that retry, the configured fallback chain gets the next attempt. If no fallback takes over, only a refusal that streamed reasoning alone qualifies for one further request at a lower supported effort, within `retry.maxRetries`. No user instructions or tool results are rewritten or sent to an auxiliary model. The effort change is for one inference, not the rest of the session; an unchanged minimum effort or a further refusal ends recovery.
 7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A switch uses delay `0`; classifier refusals and account-policy denials otherwise only continue when a credential or model switch succeeds. Thinking-loop redirects stay on the same model; a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
 8. If the current model's retry budget is exhausted, stop unless a model switch or confirmed credential reset permits continuation. A fallback model receives a fresh retry budget; credential recovery keeps the cumulative count. Known thinking-only stream-close routes have a one-retry cap rather than the full configured budget.
-9. If the final delay exceeds `retry.maxDelayMs` and no credential/model switch happened, emit final failure without sleeping, except an authoritative usage-reset wait explicitly allowed by `retry.waitForUsageReset`.
+9. If the final delay exceeds `retry.maxDelayMs`, or for a rate limit what is left of `retry.rateLimitMaxTotalDelayMs` (see [Limit on the sum of the waits](#limit-on-the-sum-of-the-waits)), and no credential/model switch happened, emit final failure without sleeping, except an authoritative usage-reset wait explicitly allowed by `retry.waitForUsageReset`.
 10. Record the recoverable error, emit `auto_retry_start`, and remove the failed assistant from active context unless preserving a resolved interrupted tool turn or proven-unexecuted tool-call/result pairs.
 11. Sleep with abort support, then schedule `agent.continue()` through the post-prompt task scheduler for the same prompt generation.
 
@@ -136,6 +136,14 @@ Delay override inputs can come from parsed retry headers (`retry-after-ms`, `ret
 If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally fails immediately. `retry.waitForUsageReset: true` permits a longer usage-limit wait only when timing is authoritative (parsed provider reset timing or a complete usage-report future reset), not a guessed exhaustion backoff. Long waits remain abortable and are chunked to avoid timer overflow; they also hold unattended/subagent runs.
 
 Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic. They end early when an account signed in during the wait, in this or another omp process, can serve the request.
+
+### Limit on the sum of the waits
+
+`retry.rateLimitMaxTotalDelayMs` (default `0`, off) limits what a turn waits after rate limits (an HTTP 429 that is not a usage limit) in all, on whichever models the chain moves it to. `retry.maxDelayMs` limits each wait, this setting their sum, and a wait must fit both. A model or credential switch keeps the count; an answer, the end of the turn and a cancelled retry start it again. A wait after another failure (a server error, a usage limit) does not count, and neither do the waits of side requests, compaction and advisors.
+
+A wait that does not fit is not shortened. The turn takes the chain at once, under the same rules as when a stated wait is past `retry.maxDelayMs`; when the turn may not move, or has no chain, it ends with the provider's error. The `finalError` of `auto_retry_end` names the setting and what was left of it; the prompt's own error keeps the provider's text, and the error an RPC client gets for the prompt carries `retryAtMs` when the provider named a time to try again.
+
+While it is set, the turn's requests carry `retryRateLimits: false`, so a transport that honors it returns each 429 after one request, and the turn makes and counts the wait. So does the Anthropic subscription's slow lane, whose wait for capacity after a 429 is then the turn's, as long as the lane's own header (`anthropic-ratelimit-unified-slow-retry-after`) says, or the turn's usual wait when the 429 names no time. A transport that does not honor it (see `StreamOptions.retryRateLimits`) may still wait inside one request, uncounted. A 429 also stops the cache warming of the request it refused, so no refresh sends that request again before the wait is over.
 
 ## Abort mechanics
 
@@ -199,6 +207,7 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.modelFallback` (default `true`; gates configured retry model-fallback switching)
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
 - `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
+- `retry.rateLimitMaxTotalDelayMs` (default `0`, off; the most a turn waits after rate limits in all, see [Limit on the sum of the waits](#limit-on-the-sum-of-the-waits))
 - `retry.fallbackChains`
 - `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables automatic restoration)
 - `retry.usageAwareFallback` (default `false`; runs a preflight for supported coding-plan usage reports)
@@ -285,7 +294,7 @@ Retry stops and will not auto-continue when any of these occur:
 - error is not retry-classified and no eligible hard-error model switch succeeds
 - error is context overflow (delegated to compaction path)
 - max retries are exceeded and no fallback model is available
-- provider-requested delay exceeds `retry.maxDelayMs`, no credential/model switch is available, and the authoritative usage-reset opt-in does not apply
+- provider-requested delay exceeds `retry.maxDelayMs`, or a rate limit's what is left of `retry.rateLimitMaxTotalDelayMs`, no credential/model switch is available, and the authoritative usage-reset opt-in does not apply
 - user cancels retry (`abort_retry` or `Esc` during retry loader)
 - global abort (`abort`) cancels retry first
 

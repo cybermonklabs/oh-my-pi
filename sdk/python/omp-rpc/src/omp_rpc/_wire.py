@@ -1558,6 +1558,8 @@ class PromptError:
     http_status: int | None = None
     code: Literal["cost_cap"] | None = None
     """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."""
+    retry_at_ms: int | None = None
+    """When to try again (epoch ms), for a provider's HTTP 429 when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3306,6 +3308,7 @@ def parse_prompt_error(value: object, path: str = "PromptError") -> PromptError:
         model=optional(payload, "model", decode_str, path),
         http_status=optional(payload, "httpStatus", decode_int, path),
         code=optional(payload, "code", cast('Decoder[Literal["cost_cap"]]', literal(frozenset({"cost_cap"}))), path),
+        retry_at_ms=optional(payload, "retryAtMs", decode_int, path),
     )
 
 
