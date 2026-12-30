@@ -39,15 +39,17 @@ export interface Race {
 interface ChunkedReader {
 	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
 	readChunks(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunksWithHead?(path: string, fromByte: number, headBytes: number): AsyncIterable<SessionStorageChunk>;
 }
 
 /**
  * Make `race` run once, as soon as the reads of `file` through
- * `reader.readChunks` have yielded `afterBytes` bytes (by default the first
- * chunk of bytes), right before the reader takes more of it: the next chunk of
- * the read in progress, or the first of a read it starts after that, as a
- * reader that reads a transcript window by window does. Each read gets every
- * argument it was called with: its view and its limit.
+ * `reader.readChunks` (and `reader.readChunksWithHead`, a resume's read of a
+ * cut) have yielded `afterBytes` bytes (by default the first chunk of bytes),
+ * right before the reader takes more of it: the next chunk of the read in
+ * progress, or the first of a read it starts after that, as a reader that
+ * reads a transcript window by window does. Each read gets every argument it
+ * was called with: its view and its limit.
  */
 export function raceAfterFirstChunk(
 	reader: ChunkedReader,
@@ -55,7 +57,6 @@ export function raceAfterFirstChunk(
 	race: () => Promise<void>,
 	afterBytes = 1,
 ): Race {
-	const readChunks = reader.readChunks.bind(reader);
 	const state = { ran: false };
 	let yielded = 0;
 	const raceDue = async (): Promise<void> => {
@@ -63,21 +64,46 @@ export function raceAfterFirstChunk(
 		state.ran = true;
 		await race();
 	};
-	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
+	const raced = <T>(chunkPath: string, read: () => AsyncIterable<T>) =>
 		(async function* () {
 			if (chunkPath !== file) {
-				yield* Reflect.apply(readChunks, reader, [chunkPath, ...rest]);
+				yield* read();
 				return;
 			}
 			await raceDue();
-			for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
+			for await (const chunk of read()) {
 				// A stored read's start record holds no byte.
 				if (chunk instanceof Uint8Array) yielded += chunk.byteLength;
 				yield chunk;
 				await raceDue();
 			}
-		})(),
-	);
+		})();
+	const readChunks = reader.readChunks.bind(reader);
+	// The reader's own overloads: a read in each view, as asked, the stored view with its limit.
+	function racedChunks(chunkPath: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	function racedChunks(
+		chunkPath: string,
+		fromByte: number,
+		view: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
+	function racedChunks(
+		chunkPath: string,
+		fromByte?: number,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk> {
+		return raced<SessionStorageChunk>(chunkPath, () =>
+			view === "stored" ? readChunks(chunkPath, fromByte ?? 0, view, maxBytes) : readChunks(chunkPath, fromByte),
+		);
+	}
+	spyOn(reader, "readChunks").mockImplementation(racedChunks);
+	const withHead = reader.readChunksWithHead?.bind(reader);
+	if (withHead) {
+		spyOn(reader, "readChunksWithHead").mockImplementation((chunkPath: string, fromByte: number, headBytes: number) =>
+			raced(chunkPath, () => withHead(chunkPath, fromByte, headBytes)),
+		);
+	}
 	return state;
 }
 

@@ -167,23 +167,31 @@ describe("a reader of a SQLite session an older release re-creates after the fir
 		expect({ raced: race.ran, exported }).toEqual({ raced: true, exported: NEW_BODY });
 	}, 120_000);
 
-	it("reloads the new body alone once it holds the claim (claimOpenedSession)", async () => {
-		// If this regresses, resuming a long session that an older omp release wrote while another process held
-		// it goes on, once the claim is taken, from the old transcript's first turn and the new one's entries.
+	it("keeps its own body in a sibling once it holds the claim of a session an older release replaced (claimOpenedSession)", async () => {
+		// If this regresses, resuming a long session that an older omp release replaced while another process held
+		// it goes on, once the claim is taken, from the older release's transcript, or from a mix of both.
 		await using db = await openLeaseDb("sqlite", "sqlite");
 		// The manager opens a longer body (nine pads); the older release then writes BEFORE in its place, so the
-		// stored size is not the one the manager loaded, and the claim reads the session again. The reader's
-		// index still holds the longer size, past the streaming threshold, so that read streams.
+		// stored size is not the one the manager loaded, and the claim checks what the store holds: not the entries
+		// the manager wrote, so the journal is left as the older release wrote it.
 		const { reader, file, release } = await storedSession(db, paddedTranscript(RACED_SESSION_ID, "first", "b", 9));
 		const manager = await SessionManager.open(file, path.dirname(file), reader, { suppressBreadcrumb: true });
+		const notices: string[] = [];
+		manager.onPersistenceNotice(notice => notices.push(notice.reason));
 		release();
 		await olderWriterWrites(db, file, BEFORE);
-		const race = olderReleaseRecreates(reader, db, file);
 
 		await manager.claimOpenedSession();
-		const reloaded = summary(manager.getEntries());
+		const kept = summary(manager.getEntries());
+		const left = manager.getSessionFile() !== file;
 		await manager.close();
+		const journal = (await db.row(file))?.content;
 
-		expect({ raced: race.ran, reloaded }).toEqual({ raced: true, reloaded: NEW_BODY });
+		expect({ kept, notices, left, journal: journal === BEFORE.join("") }).toEqual({
+			kept: "first bbbbbbbbb",
+			notices: ["replaced"],
+			left: true,
+			journal: true,
+		});
 	}, 120_000);
 });

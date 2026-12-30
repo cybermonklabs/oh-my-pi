@@ -94,7 +94,8 @@ import {
 	AgentIdOwnedError,
 	AgentLifecycleManager,
 	type AgentReviveState,
-	freeAgentIdForSpawn,
+	reclaimWaitText,
+	spawnIdRefusal,
 } from "../registry/agent-lifecycle";
 import {
 	AgentRegistry,
@@ -298,6 +299,9 @@ export function softRequestBudgetFor(
 
 /** Extra requests allowed after a budget stop for the forced yield to land before the run is hard-aborted. */
 export const BUDGET_STOP_GRACE_REQUESTS = 5;
+
+/** The result text of a launch cancelled before its subagent started. */
+export const CANCELLED_BEFORE_START = "Cancelled before start";
 
 /** Steering notice injected when a subagent crosses its soft request budget. */
 export function buildBudgetNotice(requests: number, budget: number): string {
@@ -1417,6 +1421,13 @@ interface RunMonitorArgs {
 	 * is its own, which is what a monitor that owns the session for its whole drive wants.
 	 */
 	ownsRun?: (run: number) => boolean;
+	/**
+	 * Whether the run holds its id, so its progress may reach what is keyed by the id: the roster's activity and the
+	 * observers' progress frames. A launch that waits to learn whether a parked agent's id is free holds only a
+	 * reservation: those are that agent's, or the agent's that resumed meanwhile. `onProgress` gets every update either
+	 * way. Left out, the run holds its id.
+	 */
+	holdsId?: () => boolean;
 }
 
 /**
@@ -1558,6 +1569,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		maxRuntimeMs,
 		completionProbe,
 		ownsRun = () => true,
+		holdsId = () => true,
 	} = args;
 	const startTime = Date.now();
 
@@ -1864,9 +1876,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		refreshRecentOutput();
 		progress.durationMs = Date.now() - startTime;
 		onProgress?.({ ...progress });
+		// While the run does not hold its id, what is keyed by it is its holder's.
+		const holds = holdsId();
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist) AgentRegistry.global().setActivity(id, activityGist);
+		if (activityGist && holds) AgentRegistry.global().setActivity(id, activityGist);
 		const progressPayload = {
 			index,
 			agent: agent.name,
@@ -1878,7 +1892,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress: { ...progress },
 			sessionFile: args.sessionFile,
 		};
-		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
+		if (holds)
+			emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
 		lastProgressEmitMs = Date.now();
 	};
 
@@ -3324,8 +3339,10 @@ function truncateResultOutput(
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	/**
-	 * The run's outcome. `refused`: the session refused the id because another agent holds it, so this launch never
-	 * held the id and changes nothing keyed by it.
+	 * The run's outcome. `refused`: this launch never held the id (another agent holds it, or the launch ended while it
+	 * waited to learn whether the id is free), so it changes nothing keyed by it. `failedUnheld`: such a launch ended
+	 * on an error of its own, neither a refusal nor a cancel (the check whether the id is free threw), which its
+	 * caller gets and its death line records.
 	 */
 	done: {
 		exitCode: number;
@@ -3334,6 +3351,7 @@ interface FinalizeRunArgs {
 		abortReason?: string;
 		durationMs: number;
 		refused?: boolean;
+		failedUnheld?: boolean;
 	};
 	index: number;
 	id: string;
@@ -4879,16 +4897,16 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			description: options.description,
 			exitCode: 1,
 			output: "",
-			stderr: "Cancelled before start",
+			stderr: CANCELLED_BEFORE_START,
 			truncated: false,
 			durationMs: 0,
 			tokens: 0,
 			requests: 0,
 			modelOverride,
 			modelRole,
-			error: "Cancelled before start",
+			error: CANCELLED_BEFORE_START,
 			aborted: true,
-			abortReason: "Cancelled before start",
+			abortReason: CANCELLED_BEFORE_START,
 		};
 	}
 
@@ -5011,6 +5029,13 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 	const lspEnabled = enableLsp ?? true;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
+	/**
+	 * Set while this launch does not hold its id: from its start until the wait for a parked agent that may hold the id
+	 * finds the id free, and again when the id is refused (another agent holds it). A launch that ends then, a refused
+	 * one or one cancelled during that wait, held at most its reservation: it changes nothing keyed by the id (the
+	 * holder's jobs, roster activity, artifacts and record).
+	 */
+	let refused = true;
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
 	const monitor = createSubagentRunMonitor({
 		index,
@@ -5036,6 +5061,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		softRequestBudgetNotice,
 		maxRuntimeMs,
 		completionProbe,
+		holdsId: () => !refused,
 	});
 	const progress = monitor.progress;
 	let unsubscribe: (() => void) | null = null;
@@ -5194,7 +5220,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
-		let refused = false;
+		let failedUnheld = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5239,10 +5265,32 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				throw new AgentIdOwnedError(id);
 			}
 			if (options.launchReservation === undefined) heldReservation = { registry, token: reservation };
-			if (!(await freeAgentIdForSpawn(registry, id))) {
-				refused = true;
-				throw new AgentIdOwnedError(id);
+			// A parked agent may hold the id: its reviver factories have up to RECLAIM_FACTORY_ANSWER_BOUND_MS to say
+			// whether it can come back. The run's progress names what it waits for from RECLAIM_WAIT_NOTICE_MS (the
+			// roster entry stays the holder's), and a cancel ends the wait at once (the reservation goes in `finally`);
+			// the reclaim sees the cancel and keeps the parked agent, and the launch, which never held the id, leaves
+			// the holder's jobs, artifacts and record alone.
+			let waitShown = false;
+			const owned = await awaitAbortable(
+				spawnIdRefusal(registry, id, {
+					signal: abortSignal,
+					onWait: wait => {
+						waitShown = true;
+						monitor.progress.lastIntent = reclaimWaitText(wait);
+						monitor.scheduleProgress(true);
+					},
+				}),
+			);
+			if (waitShown) {
+				monitor.progress.lastIntent = undefined;
+				monitor.scheduleProgress(true);
 			}
+			if (owned) {
+				refused = true;
+				throw owned;
+			}
+			// The id is free and reserved for this launch: from here it holds it.
+			refused = false;
 			// Pin authStorage to modelRegistry.authStorage — mirrors the createAgentSession invariant.
 			const registryFromParent = options.modelRegistry !== undefined;
 			const modelRegistry =
@@ -5972,6 +6020,10 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// Another agent holds the id: the reservation or session creation refused it before this launch wrote
 			// anything keyed by it.
 			if (err instanceof AgentIdOwnedError) refused = true;
+			// The launch never held the id and ended on an error of its own, neither a refusal nor a cancel (the check
+			// whether the id is free threw): it changes nothing keyed by the id, and reports the error and its death
+			// line all the same.
+			else if (refused && !abortSignal.aborted) failedUnheld = true;
 			exitCode = 1;
 			if (!abortSignal.aborted) {
 				// Kept as the object, not only as its text: the death line names the error's class.
@@ -6040,8 +6092,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				unsubscribe = null;
 			}
-			// The jobs owned by the id are its holder's when the launch was refused: a refused launch started none, so
-			// it reaps none.
+			// The jobs owned by the id are its holder's when the launch never held it (refused, or ended while it waited
+			// to learn whether the id is free): such a launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
@@ -6203,6 +6255,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
 			refused,
+			failedUnheld,
 		};
 	};
 
@@ -6257,8 +6310,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			});
 			// Judged on the result the caller gets, not on the drive's own reading: the finalize above
 			// settles a yield that async results invalidated, a schema the output broke, and a timer
-			// that fired during teardown. A thrown error names its class; a provider's has its text.
-			if (!done.refused && result.aborted !== true && result.error !== undefined) {
+			// that fired during teardown. A thrown error names its class; a provider's has its text. A launch that never
+			// held its id has a death line only for an error of its own.
+			if ((!done.refused || done.failedUnheld) && result.aborted !== true && result.error !== undefined) {
 				reportRunDeath(
 					{
 						stage: driveStarted ? "drive" : "setup",

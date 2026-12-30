@@ -77,6 +77,14 @@ function backToStart(bytes: Buffer, at: number, floor: number): number {
 	return back > 0 && probe[probe.length - 1 - back] >= 0xc0 ? back : 0;
 }
 
+/** The U+FFFD characters `bytes` hold as UTF-8 (EF BF BD), as the scripts' `replacements` counts them. */
+function replacements(bytes: Buffer): number {
+	const replacement = Buffer.from("\uFFFD", "utf-8");
+	let count = 0;
+	for (let at = bytes.indexOf(replacement); at !== -1; at = bytes.indexOf(replacement, at + 3)) count++;
+	return count;
+}
+
 /**
  * Whether a title hash value is title metadata, as `OMP_READ_FROM` decides it to pick its window: a value that
  * decodes as JSON to an object whose `updatedAt` is a string that is not empty.
@@ -443,13 +451,14 @@ export function createFakeRedis(): FakeRedis {
 			keepSpend(generationKey, path, carried, `${kept} ${mtimeMs}`, false);
 			return [1, Number(index)];
 		},
-		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey], [path, maxBytes]) => {
-			const text = strings.get(fileKey);
-			if (text === undefined) return null;
+		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey, generationKey], [path, maxBytes]) => {
+			const bytes = bytesOf(fileKey);
+			if (bytes === undefined) return null;
 			const title = fieldOf(titleKey, path);
 			const mtime = fieldOf(metaKey, path);
-			const size = Buffer.byteLength(text);
-			return maxBytes !== undefined && size >= Number(maxBytes) ? [null, size, title, mtime] : [text, title, mtime];
+			if (maxBytes !== undefined && bytes.length >= Number(maxBytes)) return [null, bytes.length, title, mtime];
+			const generation = heldToken(metaKey, generationKey, path) ?? UNVERSIONED;
+			return [bytes.toString("utf-8"), title, mtime, generation, bytes.length, replacements(bytes)];
 		},
 		"-- OMP_READ_SPEND": ([generationKey, metaKey, ...fileKeys], paths) => {
 			const found: Array<string | number | null> = [];
@@ -546,13 +555,33 @@ export function createFakeRedis(): FakeRedis {
 			const title = until === "" ? fieldOf(titleKey, path) : null;
 			const mtime = until === "" ? fieldOf(metaKey, path) : null;
 			const from = Number(first);
-			if (from >= stop) return [size, generation, 0, "", "", 0, title, mtime];
+			if (from >= stop) return [size, generation, 0, "", "", 0, title, mtime, 0];
 			const start = from > 0 && until === "" ? from - backToStart(bytes, from, 0) : from;
 			let last = Math.min(start + Number(most), stop) - 1;
 			if (last + 1 < stop) last -= backToStart(bytes, last + 1, start + 1);
 			const window = byteWindow(bytes, start, last);
 			const digest = generation === UNVERSIONED ? new Bun.CryptoHasher("sha1").update(window).digest("hex") : "";
-			return [size, generation, window.length, digest, window.toString("utf-8"), from - start, title, mtime];
+			return [
+				size,
+				generation,
+				window.length,
+				digest,
+				window.toString("utf-8"),
+				from - start,
+				title,
+				mtime,
+				replacements(window),
+			];
+		},
+		"-- OMP_READ_COVER": ([fileKey, metaKey, titleKey, generationKey], [path, from, head, byRevision]) => {
+			const bytes = bytesOf(fileKey);
+			if (!bytes) return null;
+			const token = byRevision === "1" ? heldToken(metaKey, generationKey, path) : undefined;
+			if (token) return [bytes.length, fieldOf(titleKey, path), fieldOf(metaKey, path), "", "", token];
+			const sha1 = (data: Uint8Array): string => new Bun.CryptoHasher("sha1").update(data).digest("hex");
+			const lead = Number(head) > 0 ? sha1(byteWindow(bytes, 0, Number(head) - 1)) : "";
+			const rest = Number(from) < bytes.length ? byteWindow(bytes, Number(from), -1) : Buffer.alloc(0);
+			return [bytes.length, fieldOf(titleKey, path), fieldOf(metaKey, path), lead, sha1(rest)];
 		},
 		"-- OMP_CHECK_WINDOWS": ([fileKey, titleKey], [path, titled, title, first, ...windows]) => {
 			const bytes = bytesOf(fileKey);
