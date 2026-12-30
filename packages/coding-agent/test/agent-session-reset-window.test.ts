@@ -187,9 +187,9 @@ async function rebuiltFromFile(file: string | undefined): Promise<AgentMessage[]
 }
 
 /** Queued for the next turn: a run or a prompt in setup holds the session, so the message waits in the queue. */
-function queueNextTurn(session: AgentSession, content: string): Promise<boolean> {
+function queueNextTurn(session: AgentSession, content: string, tag?: string): Promise<boolean> {
 	return session.sendCustomMessage(
-		{ customType: "reset-window-next-turn", content, display: false, attribution: "agent" },
+		{ customType: "reset-window-next-turn", content, display: false, attribution: "agent", tag },
 		{ deliverAs: "nextTurn" },
 	);
 }
@@ -501,7 +501,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	 * Next-turn `contents` are queued while the client prompt is in setup, before it takes them; the prompt then parks
 	 * in the busy-retry loop behind a scheduled continue, as {@link promptParkedBehindContinue} does without a plan.
 	 */
-	async function promptParkedWithNextTurnMessages(contents: readonly string[]) {
+	async function promptParkedWithNextTurnMessages(contents: readonly string[], firstTag?: string) {
 		const continueStreaming = Promise.withResolvers<void>();
 		const created = await createSession({
 			messages: [userMessage("pending question")],
@@ -511,7 +511,9 @@ describe("AgentSession run starts inside a session reset", () => {
 		const setupHold = holdSetupBeforeNextTurnTake();
 		const client = session.prompt("client task");
 		await setupHold.reached;
-		for (const content of contents) await queueNextTurn(session, content);
+		for (const [index, content] of contents.entries()) {
+			await queueNextTurn(session, content, index === 0 ? firstTag : undefined);
+		}
 		session.resumeAfterAskReanswer();
 		await continueStreaming.promise;
 		const parked = watchBusyRetry(agent);
@@ -1048,6 +1050,34 @@ describe("AgentSession run starts inside a session reset", () => {
 		await client;
 		const sent = await nextPromptRequest(session, mock);
 		expect([occurrences(sent, "NEXT_TURN_A"), occurrences(sent, "NEXT_TURN_B")]).toEqual([0, 0]);
+	});
+
+	it("lists a tagged next-turn message a parked prompt took as taken, and withdraws it once /new has refused that prompt", async () => {
+		const tag = "bridge-msg-1";
+		const { session, mock, client } = await promptParkedWithNextTurnMessages(["NEXT_TURN_A", "NEXT_TURN_B"], tag);
+		expect(session.withdrawQueued([tag], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [tag] });
+		const { starting, held } = newSessionHeldBeforeReset(session, true);
+		await held.reached;
+		try {
+			await client;
+			expect(session.withdrawQueued([tag])).toEqual({
+				withdrawn: [
+					{
+						tag,
+						queue: "nextTurn",
+						state: "queued",
+						message: expect.objectContaining({ content: "NEXT_TURN_A", tag }),
+						companions: [],
+					},
+				],
+				taken: [],
+			});
+		} finally {
+			held.open();
+		}
+		await expect(starting).rejects.toThrow("recorder drain failed");
+		const sent = await nextPromptRequest(session, mock);
+		expect([occurrences(sent, "NEXT_TURN_A"), occurrences(sent, "NEXT_TURN_B")]).toEqual([0, 1]);
 	});
 
 	it("hands the batch of a hidden next-turn drain /new refused to the next prompt when /new fails before its reset", async () => {
