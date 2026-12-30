@@ -502,5 +502,8 @@ pub(crate) fn backup_display(operand: &Path, backup: &Path) -> PathBuf {
 }
 
 #[cfg(all(test, unix))]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 pub(crate) mod tests;

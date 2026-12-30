@@ -14,6 +14,10 @@
 //! (GKE Sandbox) makes each lookup slow: creating 2,000 levels took about
 //! 9 seconds there, and checking 1,500 about 5. A [`Level`] opens each
 //! level relative to the one above.
+#![allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 
 use std::path::PathBuf;
 

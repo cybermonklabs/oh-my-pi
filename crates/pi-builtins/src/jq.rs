@@ -296,13 +296,13 @@ mod filter {
 		type Data<'a> = &'a Data<'a>;
 		type V<'a> = Val;
 
+		const CHECK_ADD: bool = true;
 		const CHECK_CANCELLATION: bool = true;
+		const CHECK_COLLECT: bool = true;
 
 		fn cancelled(data: &Self::Data<'_>) -> bool {
 			data.session.cancelled() || data.session.input.over.get().is_some()
 		}
-
-		const CHECK_COLLECT: bool = true;
 
 		/// An array the filter builds (`[f]`, such as `[inputs]`) holds its
 		/// values: what each takes kept ([`read::kept_size`]) counts, and past
@@ -318,8 +318,6 @@ mod filter {
 			*held = held.saturating_add(read::kept_size(value, limit));
 			over_limit(data.session, *held, limit)
 		}
-
-		const CHECK_ADD: bool = true;
 
 		/// A sum `+` or `+=` returns may be kept and grown again (`reduce
 		/// inputs as $x ([]; . + [$x])`), so what it takes kept counts
@@ -1039,7 +1037,11 @@ mod read {
 		values: impl Iterator<Item = io::Result<Val>> + 'a,
 		pos: &'a Position,
 	) -> Vals<'a> {
-		if slurp { collect_if(true, values) } else { Box::new(values.inspect(move |_| pos.held.set(0))) }
+		if slurp {
+			collect_if(true, values)
+		} else {
+			Box::new(values.inspect(move |_| pos.held.set(0)))
+		}
 	}
 
 	/// What each value takes in the array, object or slurp that holds it:
@@ -1104,7 +1106,9 @@ mod read {
 		/// and [`NUMBER_BYTES`] more for a number kept as text or as a big
 		/// integer. White space and the other separators take none.
 		fn cost(&mut self, text: &[u8]) -> usize {
-			text.iter().fold(0usize, |cost, &byte| cost.saturating_add(self.step(byte)))
+			text
+				.iter()
+				.fold(0usize, |cost, &byte| cost.saturating_add(self.step(byte)))
 		}
 
 		/// [`Scan::cost`] of the next byte.
@@ -1236,7 +1240,10 @@ mod read {
 		let mut todo: Vec<Box<dyn Iterator<Item = &Val> + '_>> = Vec::new();
 		let mut next = Some(value);
 		loop {
-			let Some(value) = next.take().or_else(|| todo.last_mut().and_then(Iterator::next)) else {
+			let Some(value) = next
+				.take()
+				.or_else(|| todo.last_mut().and_then(Iterator::next))
+			else {
 				if todo.pop().is_none() {
 					return size;
 				}
@@ -1244,10 +1251,27 @@ mod read {
 			};
 			size = size.saturating_add(SLOT_BYTES).saturating_add(match value {
 				Val::Null | Val::Bool(_) | Val::Num(Num::Int(_) | Num::Float(_)) => 0,
-				Val::Num(Num::BigInt(n)) => if Rc::strong_count(n) == 1 { NUMBER_BYTES } else { 0 },
-				Val::Num(Num::Dec(n)) => if Rc::strong_count(n) == 1 { NUMBER_BYTES + n.len() } else { 0 },
+				Val::Num(Num::BigInt(n)) => {
+					if Rc::strong_count(n) == 1 {
+						NUMBER_BYTES
+					} else {
+						0
+					}
+				},
+				Val::Num(Num::Dec(n)) => {
+					if Rc::strong_count(n) == 1 {
+						NUMBER_BYTES + n.len()
+					} else {
+						0
+					}
+				},
 				Val::BStr(b) | Val::TStr(b) => {
-					STRING_BYTES + if b.is_unique() { b.len().saturating_mul(STRING_BYTE) } else { 0 }
+					STRING_BYTES
+						+ if b.is_unique() {
+							b.len().saturating_mul(STRING_BYTE)
+						} else {
+							0
+						}
 				},
 				Val::Arr(a) if Rc::strong_count(a) == 1 => {
 					todo.push(Box::new(a.iter()));
@@ -1280,11 +1304,11 @@ mod read {
 	/// ([`length`]), takes kept ([`kept_size`]), when it is counted:
 	///
 	/// - a string: each time (it counts its bytes at once);
-	/// - an array or an object: each time its length reaches a power of two.
-	///   A count walks the whole sum, so a sum that `reduce` grows one value
-	///   at a time is counted after 1, 2, 4, 8, ... values, and the counts of
-	///   a sum grown to n values walk fewer than 2n values in all. Between two
-	///   counts the sum can grow to twice the values it had at the last.
+	/// - an array or an object: each time its length reaches a power of two. A
+	///   count walks the whole sum, so a sum that `reduce` grows one value at a
+	///   time is counted after 1, 2, 4, 8, ... values, and the counts of a sum
+	///   grown to n values walk fewer than 2n values in all. Between two counts
+	///   the sum can grow to twice the values it had at the last.
 	///
 	/// `None` for a sum not counted: a number, `null`, a boolean, and an
 	/// array or an object between two powers of two (or no longer than
@@ -1348,7 +1372,9 @@ mod read {
 						Some(scan) => scan.cost(text),
 						// Each raw line is a string value.
 						None => text.len().saturating_mul(STRING_BYTE).saturating_add(
-							memchr::memchr_iter(b'\n', text).count().saturating_mul(SLOT_BYTES + STRING_BYTES),
+							memchr::memchr_iter(b'\n', text)
+								.count()
+								.saturating_mul(SLOT_BYTES + STRING_BYTES),
 						),
 					}
 				},
@@ -1388,7 +1414,7 @@ mod read {
 		}
 	}
 
-	impl<'a> Iterator for SliceVals<'a> {
+	impl Iterator for SliceVals<'_> {
 		type Item = io::Result<Val>;
 
 		fn next(&mut self) -> Option<Self::Item> {
@@ -1397,7 +1423,8 @@ mod read {
 			}
 			let (end, cost) = next_value(self.text)?;
 			let held = self.held.get().saturating_add(cost);
-			if let Err(error) = crate::held::check_limit(held.saturating_add(self.beside), self.limit) {
+			if let Err(error) = crate::held::check_limit(held.saturating_add(self.beside), self.limit)
+			{
 				self.text = &[];
 				return Some(Err(error.into()));
 			}
@@ -1576,7 +1603,10 @@ mod read {
 	}
 
 	#[cfg(test)]
-	#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+	#[allow(
+		clippy::disallowed_methods,
+		reason = "test code reads its own fixtures and child output, no command input"
+	)]
 	mod tests {
 		use std::io::{BufReader, Cursor, Read};
 
@@ -2017,14 +2047,20 @@ struct Paced<'w> {
 	pending: RefCell<Vec<u8>>,
 	/// A delivery before a wait failed: the next write reports it.
 	failed:  Cell<Option<io::Error>>,
-	paced:   bool,
+	/// Outputs gather in `pending` (`paced`); else each goes out at once.
+	gather:  bool,
 }
 
 impl<'w> Paced<'w> {
 	const CAPACITY: usize = 64 << 10;
 
 	fn new(out: &'w mut dyn Write, paced: bool) -> Self {
-		Self { out: RefCell::new(out), pending: RefCell::new(Vec::new()), failed: Cell::new(None), paced }
+		Self {
+			out:     RefCell::new(out),
+			pending: RefCell::new(Vec::new()),
+			failed:  Cell::new(None),
+			gather:  paced,
+		}
 	}
 
 	/// Writes the pending output to the shell's writer.
@@ -2057,7 +2093,7 @@ impl Write for &Paced<'_> {
 	}
 
 	fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-		if !self.paced {
+		if !self.gather {
 			return self.out.borrow_mut().write_all(buf);
 		}
 		let full = {
@@ -2125,7 +2161,9 @@ fn real_main(
 		None => filter::Program::default(),
 		Some(filter) => {
 			let (path, code) = match filter {
-				cli::Filter::FromFile(path) => (path.into(), crate::held::read_file_to_string(&fs, path)?),
+				cli::Filter::FromFile(path) => {
+					(path.into(), crate::held::read_file_to_string(&fs, path)?)
+				},
 				cli::Filter::Inline(filter) => ("<inline>".into(), filter.clone()),
 			};
 			filter::parse_compile(&fs, &path, &code, &vars, &cli.library_path)
@@ -2419,7 +2457,10 @@ fn run_tests(
 
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::{
 		collections::HashMap,
@@ -2571,7 +2612,10 @@ mod tests {
 		for (args, want) in [
 			(&["-n", "[limit(100; inputs)] | reduce .[] as $x ([]; . + [$x]) | length"][..], "100\n"),
 			(&["-n", "reduce limit(100; inputs) as $x (\"\"; . + \"ab\") | length"], "200\n"),
-			(&["-n", "reduce limit(100; inputs) as $x ({}; . + {(length | tostring): $x}) | length"], "100\n"),
+			(
+				&["-n", "reduce limit(100; inputs) as $x ({}; . + {(length | tostring): $x}) | length"],
+				"100\n",
+			),
 			(&["-n", "reduce inputs as $x (0; . + $x + 1)"], "4096\n"),
 		] {
 			let (code, out, err) = run_jq(args, &numbers);
@@ -2636,9 +2680,12 @@ mod tests {
 	fn paced_outputs_reach_the_writer_in_batches() {
 		let numbers = "0\n".repeat(1000);
 		let (mut host, _) = Host::for_test("jq", numbers.as_str(), ".");
-		let cli = Jq::try_parse_from(["jq", "-c", "."]).expect("valid arguments").cli;
+		let cli = Jq::try_parse_from(["jq", "-c", "."])
+			.expect("valid arguments")
+			.cli;
 		let mut out = Writes::default();
-		let code = super::real_main(&cli, &mut host, &mut out, false, true).unwrap_or_else(|e| e.report());
+		let code =
+			super::real_main(&cli, &mut host, &mut out, false, true).unwrap_or_else(|e| e.report());
 		assert_eq!(code, 0);
 		assert_eq!(out.calls.concat(), numbers.into_bytes());
 		assert!(out.calls.len() < 10, "{} writes", out.calls.len());

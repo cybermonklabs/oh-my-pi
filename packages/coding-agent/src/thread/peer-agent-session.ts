@@ -13,6 +13,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { UnconfirmedBashRun } from "../session/bash-runner";
 import type { IrcSessionDelivery } from "../session/session-instance";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type {
@@ -247,7 +248,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("removeQueuedMessage", this, target, queue);
 	}
 
-	abort(options?: SessionAbortOptions): Promise<void> {
+	abort(options?: SessionAbortOptions): Promise<UnconfirmedBashRun[]> {
 		return mainBridge().remote.call("abort", this, options);
 	}
 

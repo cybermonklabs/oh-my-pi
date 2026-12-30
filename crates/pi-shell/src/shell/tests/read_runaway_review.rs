@@ -23,6 +23,7 @@ use super::{
 /// timer started again for each part never fires.
 #[test]
 fn read_t_deadline_holds_across_trickled_continuation_lines() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		r#"i=0; while [ $i -lt 30 ]; do printf 'a\\\n'; sleep 0.1; i=$((i+1)); done | { read -t 1 x; echo "status=$?"; }"#,
 		None,
@@ -38,6 +39,7 @@ fn read_t_deadline_holds_across_trickled_continuation_lines() {
 /// part passes the limit.
 #[test]
 fn read_of_continuation_lines_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "two")
 		.repeat(b"x", INPUT_MAX - (1 << 20))
@@ -65,6 +67,7 @@ fn read_of_continuation_lines_past_the_limit_fails() {
 /// platform (the `/dev/zero` rows run only on unix).
 #[test]
 fn read_t_ends_at_its_deadline_on_a_pipe_that_never_runs_dry() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		r#"PATH=/definitely-missing; yes x | tr -d '\n' | { read -t 1 x; echo "status=$?"; }"#,
 		None,
@@ -93,6 +96,7 @@ fn assert_cancel_idle(command: &str, cwd: Option<&std::path::Path>) {
 /// platform: the process is idle once the run reported.
 #[test]
 fn a_cancel_ends_a_read_of_a_pipe_that_never_runs_dry() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_idle(
 		r"PATH=/definitely-missing; yes x | tr -d '\n' | { read x; echo after; }",
 		None,
@@ -104,6 +108,7 @@ fn a_cancel_ends_a_read_of_a_pipe_that_never_runs_dry() {
 /// runs, so the read never waits. On every platform.
 #[test]
 fn read_t_deadline_starts_with_the_read_on_a_full_pipe() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		r#"PATH=/definitely-missing; yes x | tr -d '\n' | { sleep 1; read -t 1 x; echo "status=$?"; }"#,
 		None,
@@ -118,6 +123,7 @@ fn read_t_deadline_starts_with_the_read_on_a_full_pipe() {
 /// does.
 #[test]
 fn mapfile_with_a_count_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "big")
 		.repeat(b"x", INPUT_MAX + 1)
@@ -147,6 +153,7 @@ fn mapfile_with_a_count_past_the_limit_fails() {
 /// turn's end. `2 * INPUT_MAX` NULs (one held byte) take many seconds.
 #[test]
 fn a_cancel_ends_a_read_of_a_regular_file() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	zeros(dir.path(), "zeros", 2 * INPUT_MAX);
 	assert_cancel_idle("read x < zeros; echo after", Some(dir.path()));
@@ -170,12 +177,14 @@ fn assert_zeros_held_bounded(command: &str) {
 /// Control: `$(< file)` holds at most [`INPUT_MAX`].
 #[test]
 fn comsub_of_a_file_holds_bounded() {
+	super::read_runaway_kit::alone!();
 	assert_zeros_held_bounded("x=$(< zeros); echo \"len=${#x}\"");
 }
 
 /// Control: `wc -l` streams.
 #[test]
 fn wc_of_long_input_holds_bounded() {
+	super::read_runaway_kit::alone!();
 	assert_zeros_held_bounded("PATH=/definitely-missing; cat zeros | wc -l");
 }
 
@@ -183,6 +192,7 @@ fn wc_of_long_input_holds_bounded() {
 /// 1); a small file sources.
 #[test]
 fn source_of_a_named_file_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "big")
 		.bytes(b"#")
@@ -280,6 +290,7 @@ fn assert_endless_streams(command: &str) {
 #[cfg(unix)]
 #[test]
 fn head_c_of_an_endless_file_streams() {
+	super::read_runaway_kit::alone!();
 	assert_endless_streams("PATH=/definitely-missing head -c -1 /dev/zero > /dev/null; echo after");
 }
 
@@ -288,5 +299,6 @@ fn head_c_of_an_endless_file_streams() {
 #[cfg(unix)]
 #[test]
 fn cat_of_an_endless_stdin_streams() {
+	super::read_runaway_kit::alone!();
 	assert_endless_streams("PATH=/definitely-missing cat < /dev/zero > /dev/null; echo after");
 }

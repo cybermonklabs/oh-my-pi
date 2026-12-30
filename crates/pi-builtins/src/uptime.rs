@@ -289,7 +289,11 @@ const USER_PROCESS: i16 = 7;
 ///
 /// [`crate::held::TooLong`] when the file and the records parsed from it
 /// pass the held-input limit.
-fn read_utmp(host: &Host, name: &OsStr, check_pids: bool) -> Result<UtmpSummary, crate::held::TooLong> {
+fn read_utmp(
+	host: &Host,
+	name: &OsStr,
+	check_pids: bool,
+) -> Result<UtmpSummary, crate::held::TooLong> {
 	let path = host.resolve(Path::new(name));
 	let records = read_records(host, &path)?;
 	let mut summary = UtmpSummary::default();
@@ -374,7 +378,9 @@ fn read_records(host: &Host, path: &Path) -> Result<Vec<Record>, crate::held::To
 	let bytes = match host.fs().metadata(path) {
 		Ok(metadata) if metadata.is_file() => match crate::held::read_file(host.fs(), path) {
 			Ok(bytes) => bytes,
-			Err(error) if crate::held::is_too_long(&error) => return Err(crate::held::TooLong { limit }),
+			Err(error) if crate::held::is_too_long(&error) => {
+				return Err(crate::held::TooLong { limit });
+			},
 			Err(_) => Vec::new(),
 		},
 		_ => Vec::new(),
@@ -514,7 +520,10 @@ fn system_boot_time(_host: &Host) -> Option<i64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use super::*;
 	use crate::host::run_util;
@@ -678,7 +687,11 @@ mod tests {
 		for args in [&[path][..], &["-s", path], &["-p", path]] {
 			let (code, out, err) = run(args);
 			assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
-			assert_eq!(err, format!("uptime: {}: input longer than 1000 bytes\n", path.maybe_quote()), "{args:?}");
+			assert_eq!(
+				err,
+				format!("uptime: {}: input longer than 1000 bytes\n", path.maybe_quote()),
+				"{args:?}"
+			);
 		}
 	}
 

@@ -78,7 +78,7 @@ pub use crate::bash::{
 		CompiledUnit, CustomEvent, Event, EventData, EventKind, EventMask, EventSink, NodeRef,
 		Origin, SpanRef, WaitKey,
 	},
-	fd::{BadFd, FdFlags, FdRef, Unsettled},
+	fd::{BadFd, FdFlags, FdRef, Unsettled, flush_undrained_terminals},
 	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, Mark, OpenFlags, Stat},
 	host::{
 		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,

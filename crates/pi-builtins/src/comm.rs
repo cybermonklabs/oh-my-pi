@@ -160,7 +160,9 @@ fn read_context(
 	beside: usize,
 	name: &OsStr,
 ) -> Result<usize, String> {
-	reader.read_line(buf, beside).map_err(|e| format!("{}: {e}", name.maybe_quote()))
+	reader
+		.read_line(buf, beside)
+		.map_err(|e| format!("{}: {e}", name.maybe_quote()))
 }
 
 fn compare(
@@ -424,7 +426,10 @@ mod tests {
 		assert_eq!(code, 1);
 		assert_eq!(capture.err(), "comm: c: input longer than 10 bytes\n");
 		let (code, capture) = run_util::<Comm>(&["--nocheck-order", "c", "d"], "", dir.path());
-		assert_eq!((code, capture.out(), capture.err()), (0, "aaaa\nbbbb\n\tzz\n".to_owned(), String::new()));
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(0, "aaaa\nbbbb\n\tzz\n".to_owned(), String::new())
+		);
 	}
 
 	#[test]

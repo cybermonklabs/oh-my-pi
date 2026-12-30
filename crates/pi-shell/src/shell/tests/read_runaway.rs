@@ -34,12 +34,27 @@ pub(super) const INPUT_MAX: usize = 256 << 20;
 /// What the shell prints for input past [`INPUT_MAX`].
 pub(super) const TOO_LONG: &str = "input longer than 268435456 bytes";
 
-/// What a bounded run gave: its result, its output (stdout and stderr) and
-/// how long it took.
+/// What a bounded run gave: its result, its output (stdout and stderr),
+/// how long it took, and when each output chunk reached the test.
 pub(super) struct Ran {
 	pub(super) result:  ShellExecuteResult,
 	pub(super) output:  String,
 	pub(super) elapsed: Duration,
+	/// Each output chunk, with the time it reached the test from the run's
+	/// start.
+	pub(super) chunks:  Vec<(Duration, String)>,
+}
+
+impl Ran {
+	/// When the first chunk holding `text` reached the test, from the run's
+	/// start; `None` when no chunk held it.
+	pub(super) fn seen_at(&self, text: &str) -> Option<Duration> {
+		self
+			.chunks
+			.iter()
+			.find(|(_, chunk)| chunk.contains(text))
+			.map(|(at, _)| *at)
+	}
 }
 
 /// Run `command` in `cwd`, stopped by `cancel`, and wait for it at most
@@ -72,20 +87,29 @@ pub(super) fn run_bounded_held(
 			.expect("runtime");
 		let ran = runtime.block_on(async move {
 			let (chunks, output) = flume::unbounded::<String>();
+			// Read as the run writes, so each chunk's time is when it came.
+			let reader = tokio::spawn(async move {
+				let mut stamped = Vec::new();
+				while let Ok(chunk) = output.recv_async().await {
+					stamped.push((started.elapsed(), chunk));
+				}
+				stamped
+			});
 			let options = ShellExecuteOptions { command, cwd, ..Default::default() };
 			let result = execute_shell(options, Some(chunks), cancel)
 				.await
 				.expect("execute_shell");
-			let mut text = String::new();
-			while let Ok(chunk) = output.recv_async().await {
-				text.push_str(&chunk);
-			}
-			(result, text)
+			(result, reader.await.expect("the output reader"))
 		});
 		let _ = tx.send(ran);
 	});
 	match rx.recv_timeout(BOUND) {
-		Ok((result, output)) => Ran { result, output, elapsed: started.elapsed() },
+		Ok((result, chunks)) => Ran {
+			result,
+			output: chunks.iter().map(|(_, chunk)| chunk.as_str()).collect(),
+			elapsed: started.elapsed(),
+			chunks,
+		},
 		Err(error) => panic!("the run did not end within {BOUND:?} ({error})"),
 	}
 }
@@ -125,6 +149,7 @@ fn big_file() -> tempfile::TempDir {
 #[cfg(unix)]
 #[test]
 fn read_t_ends_at_its_deadline_on_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		"read -t 1 x < /dev/zero; echo \"status=$? x=[$x]\"",
 		None,
@@ -142,6 +167,7 @@ fn read_t_ends_at_its_deadline_on_an_always_ready_fd() {
 #[cfg(unix)]
 #[test]
 fn read_t_in_a_loop_ends_each_time() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		"for i in 1 2; do read -t 1 < /dev/zero || echo \"timed out $?\"; done",
 		None,
@@ -160,6 +186,7 @@ fn read_t_in_a_loop_ends_each_time() {
 #[cfg(unix)]
 #[test]
 fn read_t_with_a_char_count_ends_at_its_deadline_on_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		"read -t .15 x < /dev/zero; echo \"line=$?\"; read -t .15 -n 1 x < /dev/zero; echo \"n=$? \
 		 x=[$x]\"; read -t .15 -N 1 x < /dev/zero; echo \"N=$? x=[$x]\"",
@@ -267,6 +294,7 @@ pub(super) fn assert_stopped(ran: &Ran, command: &str) {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_a_read_of_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	let command = "read x < /dev/zero; echo after";
 	let ran = run_bounded(command, None, aborted_after(Duration::from_secs(1)));
 	assert_stopped(&ran, command);
@@ -274,22 +302,24 @@ fn a_cancel_ends_a_read_of_an_always_ready_fd() {
 
 /// The field case (2026-12-29): `read -t 1 < /dev/zero` in a loop in a bash
 /// job; the job was cancelled, and the read's buffer grew for two hours
-/// more. Here the same read with no `-t` is cancelled after 1 s: the peak
+/// more. Here the same read with no `-t` is cancelled after 1 s: the
 /// resident set grows by less than 32 MiB in the run and by less than 8 MiB
 /// in the 2 s after it, the run reports within 1 s of the cancel, and the
-/// script goes no further. Linux only: the peak resets there
-/// ([`PEAK_RESETS`](super::read_runaway_kit::PEAK_RESETS)).
+/// script goes no further. Linux only, where the 2 s after the run are
+/// measured from their start ([`Growth`](super::read_runaway_kit::Growth)):
+/// from the reset peak, or where the peak has no reset (gVisor) from the
+/// resident set then, which a read that went on would grow.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth() {
-	use super::read_runaway_kit::{peak_rss, reset_peak, run_measured_until};
+	super::read_runaway_kit::alone!();
+	use super::read_runaway_kit::{Growth, run_measured_until};
 	let command = "read x < /dev/zero; echo after";
 	let measured = run_measured_until(command, None, 512 << 20, Some(Duration::from_secs(1)));
-	reset_peak();
-	let before = peak_rss();
+	let after = Growth::start();
 	std::thread::sleep(Duration::from_secs(2));
-	let after = peak_rss().saturating_sub(before);
-	eprintln!("{command}: after the run the peak resident set grew {} KiB in 2 s", after >> 10);
+	let after = after.grew();
+	eprintln!("{command}: after the run the resident set grew {} KiB in 2 s", after >> 10);
 	assert!(!measured.watched, "{command}: the run grew past 512 MiB");
 	assert!(measured.grew < 32 << 20, "{command}: the run grew {} MiB", measured.grew_mib());
 	assert!(after < 8 << 20, "{command}: {} KiB more in the 2 s after the run", after >> 10);
@@ -305,6 +335,7 @@ fn a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_mapfile_of_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	let command = "mapfile -n 1 a < /dev/zero; echo after";
 	let ran = run_bounded(command, None, aborted_after(Duration::from_secs(1)));
 	assert_stopped(&ran, command);
@@ -316,6 +347,7 @@ fn a_cancel_ends_mapfile_of_an_always_ready_fd() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_read_n_1_of_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	let command = "read -n 1 x < /dev/zero; echo after";
 	let ran = run_bounded(command, None, aborted_after(Duration::from_secs(1)));
 	assert_stopped(&ran, command);
@@ -327,6 +359,7 @@ fn a_cancel_ends_read_n_1_of_an_always_ready_fd() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_cat_and_head_of_an_always_ready_file() {
+	super::read_runaway_kit::alone!();
 	for command in [
 		"PATH=/definitely-missing cat /dev/zero > /dev/null; echo after",
 		"PATH=/definitely-missing head -c -1 /dev/zero > /dev/null; echo after",
@@ -341,6 +374,7 @@ fn a_cancel_ends_cat_and_head_of_an_always_ready_file() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_cat_and_head_of_an_always_ready_stdin() {
+	super::read_runaway_kit::alone!();
 	for command in [
 		"PATH=/definitely-missing cat < /dev/zero > /dev/null; echo after",
 		"PATH=/definitely-missing head -c -1 < /dev/zero > /dev/null; echo after",
@@ -356,6 +390,7 @@ fn a_cancel_ends_cat_and_head_of_an_always_ready_stdin() {
 #[cfg(unix)]
 #[test]
 fn timeout_ends_cat_and_head_of_an_always_ready_file() {
+	super::read_runaway_kit::alone!();
 	for command in [
 		"PATH=/definitely-missing timeout 1 cat /dev/zero > /dev/null; echo \"status=$?\"",
 		"PATH=/definitely-missing timeout 1 head -c -1 /dev/zero > /dev/null; echo \"status=$?\"",
@@ -372,6 +407,7 @@ fn timeout_ends_cat_and_head_of_an_always_ready_file() {
 /// run of them as one NUL.
 #[test]
 fn read_drops_nuls() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		"printf 'a\\0b\\0\\0\\0c\\n\\0\\0\\nd\\\\\\0\\0e\\n' | { read x; read y; read -r z; read w; \
 		 echo \"[$x] [$y] [$z] [$w]\"; }",
@@ -388,6 +424,7 @@ fn read_drops_nuls() {
 /// platform (the peak working set on Windows).
 #[test]
 fn nuls_read_as_one_line_hold_no_memory() {
+	super::read_runaway_kit::alone!();
 	use super::read_runaway_kit::{run_measured, zeros};
 	let dir = tempfile::tempdir().expect("temp dir");
 	zeros(dir.path(), "zeros", 2 * INPUT_MAX);
@@ -405,6 +442,7 @@ fn nuls_read_as_one_line_hold_no_memory() {
 /// (status 1, nothing assigned). Before, it was read to its end.
 #[test]
 fn read_of_a_line_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = big_file();
 	let ran = run_bounded(
 		"read x < big; echo \"status=$? len=${#x}\"",
@@ -426,6 +464,7 @@ fn read_of_a_line_past_the_limit_fails() {
 /// past the limit is empty with a non-zero status (before, status 0).
 #[test]
 fn whole_input_reads_past_the_limit_fail() {
+	super::read_runaway_kit::alone!();
 	let dir = big_file();
 	let ran = run_bounded(
 		"mapfile a < big; echo \"mapfile=$? n=${#a[@]}\"\nx=$(< big); echo \"comsub=$? \
@@ -471,6 +510,7 @@ pub(super) fn number_after(text: &str, key: &str) -> Option<i64> {
 #[cfg(unix)]
 #[test]
 fn mapfile_of_an_endless_fd_fails_at_the_limit() {
+	super::read_runaway_kit::alone!();
 	let ran = run_bounded(
 		"mapfile a < /dev/zero; echo \"status=$? n=${#a[@]}\"",
 		None,
@@ -486,4 +526,23 @@ fn mapfile_of_an_endless_fd_fails_at_the_limit() {
 	// `whole_input_reads_past_the_limit_fail`; bash's own mapfile.def:219
 	// returns 0).
 	assert!(ran.output.ends_with("status=1 n=0\n"), "{:?}", ran.output);
+}
+
+/// `.` of a descriptor on a device that never ends (`/dev/zero`, through
+/// `/dev/fd/3`) fails at the limit in a bounded time. A device queues
+/// nothing for a later reader, so the refusal drains nothing of its line;
+/// a drain of `/dev/zero` to a newline would never end.
+#[cfg(unix)]
+#[test]
+fn source_of_an_endless_fd_fails_at_the_limit() {
+	super::read_runaway_kit::alone!();
+	let ran = run_bounded(
+		"exec 3< /dev/zero; . /dev/fd/3; echo \"status=$?\"",
+		None,
+		CancelToken::default(),
+	);
+	assert!(ran.output.contains(TOO_LONG), "{:?}", ran.output);
+	// 1, as for `.` of a file past the limit
+	// (`whole_input_reads_past_the_limit_fail`).
+	assert!(ran.output.ends_with("status=1\n"), "{:?}", ran.output);
 }

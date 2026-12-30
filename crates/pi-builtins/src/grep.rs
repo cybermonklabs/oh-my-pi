@@ -1661,7 +1661,10 @@ pub(crate) fn check_run(terminator: Option<u8>, run: &mut usize, chunk: &[u8]) -
 /// named error (`input longer than 268435456 bytes`), anything else as
 /// reported.
 pub(crate) fn describe_search_error(error: &io::Error) -> String {
-	match error.get_ref().and_then(|inner| inner.downcast_ref::<crate::held::TooLong>()) {
+	match error
+		.get_ref()
+		.and_then(|inner| inner.downcast_ref::<crate::held::TooLong>())
+	{
 		Some(limit) => limit.to_string(),
 		None => error.to_string(),
 	}
@@ -2053,7 +2056,10 @@ impl AsyncUtility for Grep {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::{
 		io::{self, Read, Write},
@@ -2355,10 +2361,7 @@ mod tests {
 			match check_run(terminator, &mut run, &buf[..read]) {
 				Ok(()) => {},
 				Err(error) => {
-					assert!(
-						crate::held::is_too_long(&error),
-						"untyped error: {error}"
-					);
+					assert!(crate::held::is_too_long(&error), "untyped error: {error}");
 					return Some(describe_search_error(&error));
 				},
 			}

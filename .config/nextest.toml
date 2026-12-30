@@ -330,16 +330,144 @@ threads-required = "num-test-threads"
 filter = 'package(pi-shell) & test(/_under_cpu_load$/)'
 threads-required = "num-test-threads"
 
-# The read-runaway rows that prove a stopped or refused read holds nothing read the WHOLE
-# PROCESS's CPU time (`getrusage(RUSAGE_SELF)`, `GetProcessTimes`) or peak resident set: a read
-# that goes on burns a worker thread, not the test's own. Any test running beside them in the same
-# binary adds to both figures, so each runs alone; `process_read_deadline` bounds a child's time
-# and memory under the same load. The list is every row that calls `assert_idle`, `cpu_time`,
-# `peak_rss` or `run_measured*`, directly or through `assert_stopped`.
+# The row that waits for a deleted FIFO's inode to come back
+# (`read_runaway_drain::a_refused_fifo_s_inode_goes_to_no_new_fifo`) runs alone:
+# a file another row makes beside it can take that inode first, and then the
+# row's control sees no reuse.
 [[profile.default.overrides]]
-filter = 'package(pi-shell) & (test(=shell::tests::read_runaway::read_t_in_a_loop_ends_each_time) | test(=shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth) | test(=shell::tests::read_runaway::a_cancel_ends_mapfile_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_read_n_1_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file) | test(=shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin) | test(=shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file) | test(=shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory) | test(=shell::tests::read_runaway_cancel::timeout_ends_cat_and_head_of_a_huge_file) | test(=shell::tests::read_runaway_held::comsub_of_a_builtin_past_the_limit_fails) | test(=shell::tests::read_runaway_held::head_of_a_line_past_the_limit_from_a_file_fails) | test(=shell::tests::read_runaway_held::sort_files0_from_a_file_past_the_limit_fails) | test(=shell::tests::read_runaway_held::diff_of_two_files_past_the_limit_together_fails) | test(=shell::tests::read_runaway_held::jq_of_an_array_whose_values_pass_the_limit_fails) | test(=shell::tests::read_runaway_held::sed_of_a_doubling_pattern_space_fails) | test(=shell::tests::read_runaway_held::head_of_an_endless_line_fails_at_the_limit) | test(=shell::tests::read_runaway_held::sort_files0_from_endless_stdin_ends) | test(=shell::tests::read_runaway_held::read_of_a_line_with_one_escape_holds_no_more_than_a_plain_line) | test(=shell::tests::read_runaway_held::read_of_a_line_whose_metadata_passes_the_limit_fails) | test(=shell::tests::read_runaway_parts::read_t_ends_at_its_deadline_through_continuation_lines_piped_from_a_file) | test(=shell::tests::read_runaway_r5::a_cancel_ends_hash_of_many_names) | test(=shell::tests::read_runaway_r5::the_deadline_ends_hash_of_many_names) | test(=shell::tests::read_runaway_r5::a_cancel_ends_type_of_many_names) | test(=shell::tests::read_runaway_review::read_t_ends_at_its_deadline_on_a_pipe_that_never_runs_dry) | test(=shell::tests::read_runaway_review::a_cancel_ends_a_read_of_a_regular_file) | test(=shell::tests::read_runaway_review::source_of_a_named_file_past_the_limit_fails) | test(=shell::tests::read_runaway_utils_r5::p3_jq_reduce_inputs_of_numbers_whose_values_pass_the_limit_counts_them) | test(=shell::tests::read_runaway_utils_r5::diff_i_of_two_files_whose_folded_copies_pass_the_limit_fails) | test(=shell::tests::read_runaway_utils_r5::sed_s_ep_whose_command_output_passes_the_limit_writes_nothing) | test(=shell::tests::read_runaway_utils_r5::sed_s_e_whose_command_output_passes_the_limit_fails_after_the_command) | binary(process_read_deadline))'
+filter = 'package(pi-shell) & test(=shell::tests::read_runaway_drain::a_refused_fifo_s_inode_goes_to_no_new_fifo)'
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
-filter = 'package(pi-shell) & (test(=shell::tests::read_runaway::read_t_in_a_loop_ends_each_time) | test(=shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth) | test(=shell::tests::read_runaway::a_cancel_ends_mapfile_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_read_n_1_of_an_always_ready_fd) | test(=shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file) | test(=shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin) | test(=shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file) | test(=shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory) | test(=shell::tests::read_runaway_cancel::timeout_ends_cat_and_head_of_a_huge_file) | test(=shell::tests::read_runaway_held::comsub_of_a_builtin_past_the_limit_fails) | test(=shell::tests::read_runaway_held::head_of_a_line_past_the_limit_from_a_file_fails) | test(=shell::tests::read_runaway_held::sort_files0_from_a_file_past_the_limit_fails) | test(=shell::tests::read_runaway_held::diff_of_two_files_past_the_limit_together_fails) | test(=shell::tests::read_runaway_held::jq_of_an_array_whose_values_pass_the_limit_fails) | test(=shell::tests::read_runaway_held::sed_of_a_doubling_pattern_space_fails) | test(=shell::tests::read_runaway_held::head_of_an_endless_line_fails_at_the_limit) | test(=shell::tests::read_runaway_held::sort_files0_from_endless_stdin_ends) | test(=shell::tests::read_runaway_held::read_of_a_line_with_one_escape_holds_no_more_than_a_plain_line) | test(=shell::tests::read_runaway_held::read_of_a_line_whose_metadata_passes_the_limit_fails) | test(=shell::tests::read_runaway_parts::read_t_ends_at_its_deadline_through_continuation_lines_piped_from_a_file) | test(=shell::tests::read_runaway_r5::a_cancel_ends_hash_of_many_names) | test(=shell::tests::read_runaway_r5::the_deadline_ends_hash_of_many_names) | test(=shell::tests::read_runaway_r5::a_cancel_ends_type_of_many_names) | test(=shell::tests::read_runaway_review::read_t_ends_at_its_deadline_on_a_pipe_that_never_runs_dry) | test(=shell::tests::read_runaway_review::a_cancel_ends_a_read_of_a_regular_file) | test(=shell::tests::read_runaway_review::source_of_a_named_file_past_the_limit_fails) | test(=shell::tests::read_runaway_utils_r5::p3_jq_reduce_inputs_of_numbers_whose_values_pass_the_limit_counts_them) | test(=shell::tests::read_runaway_utils_r5::diff_i_of_two_files_whose_folded_copies_pass_the_limit_fails) | test(=shell::tests::read_runaway_utils_r5::sed_s_ep_whose_command_output_passes_the_limit_writes_nothing) | test(=shell::tests::read_runaway_utils_r5::sed_s_e_whose_command_output_passes_the_limit_fails_after_the_command) | binary(process_read_deadline))'
+filter = 'package(pi-shell) & test(=shell::tests::read_runaway_drain::a_refused_fifo_s_inode_goes_to_no_new_fifo)'
 threads-required = "num-test-threads"
+
+# The pi-shell rows that read 256 MiB one byte at a time, as bash's `read`
+# does (a byte read past the delimiter cannot be given back), past the 240 s
+# above. The run that gives each bound is named beside it; the slow runner
+# type is the AMD EPYC 7763 (4 CPUs), where a pass took 1.5 to 1.65 times as
+# long as on the Intel Xeon Platinum 8573C (platform checks run 52674708802).
+#
+# The terminal rows (`process_input_tty`, `process_input_tty_flush`) keep 1.3
+# to 1.6 CPUs busy each. One alone took 1025 s and 1071 s on the AMD type, two
+# at once no longer (959-996 s), and four at once 1389-1444 s (run
+# 52674708802). So at most two run at once, each with two test threads: the
+# test group below, and in the gate's libtest run each binary holds two. Each
+# row stops itself at 1500 s (`KILL_AFTER`, `tests/tty_input_support`), 1.40
+# times the longest alone; its bound here is 26 periods of 60 s (1,560 s), past
+# that, so a row that never ends fails with its own message.
+#
+# The pipe, socket and FIFO rows (`process_input_pin`, `process_input_tail`,
+# `process_input_limit`) keep one CPU busy each: a pass alone took 355 s and
+# 363 s on the AMD type (run 52674708802). The longest row, beside the
+# terminal rows and the other six with no cap (run 52663947032, AMD), took
+# 715.3 s (`a_refused_socket_s_inode_stays_pinned_and_its_peer_breaks`), the
+# others 556.7-674.3 s. In the gate's Bazel build, which builds the crates
+# the shell depends on unoptimized, on the AMD type, the three tail rows at
+# once ran past the 900 s they stopped themselves at then, and the pin and
+# limit binaries took 1045.8 s and 820.9 s (sami-checks run 52762063473). So
+# the tail and limit rows stop themselves at 1500 s (`KILL_AFTER`), as the
+# terminal rows do, and the bound of these rows is theirs, 26 periods of 60 s
+# (1,560 s). One override per row, because the gate's runner
+# (`libtest-bound.py`) reads a filter that names one test and refuses a
+# regular expression.
+[test-groups]
+pi-shell-tty-input = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & (binary(=process_input_tty) | binary(=process_input_tty_flush))'
+test-group = "pi-shell-tty-input"
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_script_line_past_the_limit_on_a_terminal_leaves_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_prompt_line_past_the_limit_on_a_terminal_leaves_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_slow_writer_s_rest_of_a_refused_line_reaches_no_next_reader)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_counted_read_past_the_limit_flushes_the_terminal_and_says_so)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_pipe_s_inode_stays_pinned_and_its_writer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_socket_s_inode_stays_pinned_and_its_peer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_fifo_s_inode_stays_pinned_and_its_writer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_drain_cut_by_its_deadline_leaves_nothing_for_a_child)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_reader_after_a_refusal_reads_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_reader_after_the_shell_starts_at_the_next_line)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(=a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & (binary(=process_input_tty) | binary(=process_input_tty_flush))'
+test-group = "pi-shell-tty-input"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_script_line_past_the_limit_on_a_terminal_leaves_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_prompt_line_past_the_limit_on_a_terminal_leaves_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_slow_writer_s_rest_of_a_refused_line_reaches_no_next_reader)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_counted_read_past_the_limit_flushes_the_terminal_and_says_so)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_pipe_s_inode_stays_pinned_and_its_writer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_socket_s_inode_stays_pinned_and_its_peer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_refused_fifo_s_inode_stays_pinned_and_its_writer_breaks)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_drain_cut_by_its_deadline_leaves_nothing_for_a_child)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_reader_after_a_refusal_reads_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_reader_after_the_shell_starts_at_the_next_line)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(=a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on)'
+slow-timeout = { period = "60s", terminate-after = 26 }

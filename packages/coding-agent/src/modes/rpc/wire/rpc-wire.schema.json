@@ -77,7 +77,7 @@
 			},
 			{
 				"name": "abort",
-				"doc": "Abort the current run.",
+				"doc": "Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.",
 				"params": null,
 				"result": null,
 				"nullable": false,
@@ -88,7 +88,7 @@
 			},
 			{
 				"name": "abort_and_prompt",
-				"doc": "Abort the current run and submit a prompt; completed by its `prompt_result`.",
+				"doc": "Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).",
 				"params": "AbortAndPromptParams",
 				"result": null,
 				"nullable": false,
@@ -99,7 +99,7 @@
 			},
 			{
 				"name": "abort_and_restore_queue",
-				"doc": "Withdraw queued user input, then abort the current run; returns the withdrawn input.",
+				"doc": "Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.",
 				"params": null,
 				"result": "AbortAndRestoreQueueResult",
 				"nullable": false,
@@ -552,7 +552,7 @@
 			},
 			{
 				"name": "abort_bash",
-				"doc": "Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.",
+				"doc": "Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.",
 				"params": null,
 				"result": null,
 				"nullable": false,
@@ -2826,7 +2826,7 @@
 				},
 				"stopUnconfirmed": {
 					"type": "boolean",
-					"description": "The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then)."
+					"description": "The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort`, `abort_and_prompt`, `abort_and_restore_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed)."
 				},
 				"artifactId": {
 					"type": "string"
@@ -6110,7 +6110,7 @@
 					"description": "The command's `id`; absent for failures the server could not correlate."
 				},
 				"data": {
-					"description": "Command result on success; its shape is the command's `result`."
+					"description": "Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input)."
 				},
 				"error": {
 					"type": "string",

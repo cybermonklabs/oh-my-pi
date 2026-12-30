@@ -511,7 +511,7 @@ describe("AgentSession retry recovery", () => {
 		const abortCompleted = Promise.withResolvers<void>();
 		const unsubscribeAbort = agent.subscribe(event => {
 			if (event.type === "agent_end") {
-				void session.abort().then(abortCompleted.resolve, abortCompleted.reject);
+				void session.abort().then(() => abortCompleted.resolve(), abortCompleted.reject);
 			}
 		});
 

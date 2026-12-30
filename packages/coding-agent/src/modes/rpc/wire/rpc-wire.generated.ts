@@ -549,7 +549,7 @@ export interface BashResult {
 	outputBytes: number;
 	exitCode?: number;
 	timedOut?: boolean;
-	/** The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then). */
+	/** The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort`, `abort_and_prompt`, `abort_and_restore_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed). */
 	stopUnconfirmed?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
@@ -1565,7 +1565,7 @@ export interface RpcResponse {
 	success: boolean;
 	/** The command's `id`; absent for failures the server could not correlate. */
 	id?: string;
-	/** Command result on success; its shape is the command's `result`. */
+	/** Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input). */
 	data?: unknown;
 	/** Failure message when `success` is false. */
 	error?: string;

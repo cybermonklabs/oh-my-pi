@@ -314,6 +314,14 @@ export function buildBudgetNotice(requests: number, budget: number): string {
 	return prompt.render(taskBudgetNoticeTemplate, { requests, budget, stopThreshold: Math.ceil(budget * 1.5) });
 }
 
+/**
+ * The stop of `session`, as an end to wait for. What the stop answers (the manual bash runs whose stop is
+ * not confirmed) is for a caller that answers "stopped", such as RPC `abort`; a run only waits for it.
+ */
+function stopOf(session: AgentSession, options?: Parameters<AgentSession["abort"]>[0]): Promise<void> {
+	return session.abort(options).then(() => {});
+}
+
 /** Flatten whitespace and clip salvage text for the cancelled-child summary line. */
 function formatSalvageSnippet(text: string, maxLength = 500): string {
 	const flattened = text.replace(/\s+/g, " ").trim();
@@ -1709,7 +1717,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				: endKind === "cutOff"
 					? { cutOff: true }
 					: undefined;
-		activeSessionAbortPromise ??= session.abort(options).catch(error => {
+		activeSessionAbortPromise ??= stopOf(session, options).catch(error => {
 			logger.debug("Subagent session abort cleanup failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -1772,7 +1780,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		budgetStopRequested = true;
 		const session = activeSession;
 		budgetStopAbortPromise = session
-			? session.abort().catch(error => {
+			? stopOf(session).catch(error => {
 					logger.debug("Subagent budget-stop abort failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
@@ -1797,7 +1805,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldTurnStopRequested = true;
 		const session = activeSession;
 		yieldTurnStopPromise = session
-			? session.abort().catch(error => {
+			? stopOf(session).catch(error => {
 					logger.debug("Subagent yield turn-stop abort failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});

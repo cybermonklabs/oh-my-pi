@@ -1002,7 +1002,7 @@ async function handbackScene(options: { interveningPrompt: boolean; rollback?: b
 		await withTimeout(opening.promise, BOUND_MS, "The switch never reached its target's open");
 	}
 
-	const aborts: Promise<void>[] = [];
+	const aborts: Promise<unknown>[] = [];
 	for (let index = 0; index < options.stops; index++) {
 		const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
 		void abort.catch(noop);

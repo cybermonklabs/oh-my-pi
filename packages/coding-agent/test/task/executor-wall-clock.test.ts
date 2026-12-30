@@ -52,6 +52,7 @@ function createHangingSession(): HangingSessionHandle {
 		abort: async () => {
 			abortCount += 1;
 			releaseHang();
+			return [];
 		},
 	};
 	return {
@@ -301,6 +302,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 					isError: false,
 				} as AgentSessionEvent);
 				releaseHang();
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);
@@ -382,6 +384,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			getLastAssistantMessage: () => yieldAssistantMessage as never,
 			abort: async () => {
 				abortCount += 1;
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);
@@ -506,6 +509,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			getLastAssistantMessage: () => lastAssistantMessage as never,
 			abort: async () => {
 				abortCount += 1;
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);
@@ -626,6 +630,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			getLastAssistantMessage: () => lastAssistantMessage as never,
 			abort: async () => {
 				abortCount += 1;
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);
@@ -750,6 +755,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 				// timers would dictate that ordering instead of observing it.
 				await Bun.sleep(1500);
 				releaseHang();
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);
@@ -801,6 +807,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 				// setTimeout(maxRuntimeMs) so the timer fires after the yield has
 				// committed. See the budget test above for why fake timers do not fit.
 				await Bun.sleep(1500);
+				return [];
 			},
 		};
 		mockCreateAgentSession(session as AgentSession);

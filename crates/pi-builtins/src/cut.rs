@@ -1082,7 +1082,14 @@ mod integration_tests {
 	#[test]
 	fn a_record_past_the_limit_fails_with_the_named_error() {
 		let _limit = crate::held::TestLimit::set(8);
-		for args in [&["-b", "1"][..], &["-f", "1", "-d", ":"], &["-f", "1", "-d", ":", "--output-delimiter", "+"]] {
+		for args in [&["-b", "1"][..], &["-f", "1", "-d", ":"], &[
+			"-f",
+			"1",
+			"-d",
+			":",
+			"--output-delimiter",
+			"+",
+		]] {
 			let (code, capture) = run_util::<Cut>(args, "0123456789\n", "/");
 			assert_eq!((code, capture.out().as_str()), (1, ""), "{args:?}");
 			assert_eq!(capture.err(), "cut: -: input longer than 8 bytes\n", "{args:?}");

@@ -5,7 +5,7 @@ use std::{
 	fmt, io,
 	sync::{
 		Arc,
-		atomic::{AtomicBool, AtomicU8, Ordering},
+		atomic::{AtomicU8, Ordering},
 	},
 	task::{Context, Poll},
 };
@@ -59,20 +59,286 @@ const _: () = assert!(size_of::<FdRef>() == size_of::<usize>(), "FdRef must rema
 const OUTPUT_TAGGED: u8 = 1 << 7;
 
 pub struct FdObj {
-	state:   Mutex<FdState>,
-	origin:  FdOrigin,
+	state:  Mutex<FdState>,
+	origin: FdOrigin,
 	/// [`FdFlags`] bits.
-	flags:   AtomicU8,
-	/// Set once a read of this object passed the input limit
-	/// ([`crate::bash::vm::probe::INPUT_MAX`]): the shell dropped what it held,
-	/// and the rest of the stream is the TAIL of something it refused. Every
-	/// later read gives end of file; without this the next reader takes those
-	/// bytes for a message of its own, and when the reader is the script
-	/// parser it runs them. Shared by the object and every duplicate of it
-	/// ([`FdRef::dup`]), whichever was made first: they share the position, so
-	/// they hold the same tail. A fresh open of the same path is a new stream
-	/// and does not share it.
-	refused: Arc<AtomicBool>,
+	flags:  AtomicU8,
+}
+
+/// What one stream is, whichever engine fd object or descriptor reads it
+/// ([`FdRef::stream_key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamKey {
+	/// A host file by its device and inode. A pipe or a socket has an inode
+	/// of its own, so every descriptor of it, one duplicated before the
+	/// shell started included, has this key. So does a separate open of the
+	/// same file: of a FIFO it shares the one queue; of a regular file only
+	/// the drain's wait ([`DrainHold`]) is keyed so, never its refusal.
+	///
+	/// A terminal and a character device have none. Their inode is shared
+	/// by every open of the device in the process (`/dev/zero`, the one
+	/// terminal of a session), so a refusal keyed by it would end every
+	/// later read of that device, the interactive shell's own prompt
+	/// included. The cost is the limit stated in the commit: a program the
+	/// shell starts with a terminal whose line the shell refused mid-line
+	/// may read the rest of that line.
+	Host { dev: u64, ino: u64, regular: bool },
+	/// An engine object: one end of the shared state of a memory object
+	/// ([`MemFile::key`]), or the fd object itself where the host gives no
+	/// file identity.
+	Engine(usize, crate::bash::mem::MemEnd),
+}
+
+impl StreamKey {
+	/// The key of host file `f` as a stream the shell reads, when the host
+	/// gives its identity: none for a descriptor open for writing only (the
+	/// write end of a pipe has the read end's inode, and a writer must never
+	/// wait for the drain of its own reader).
+	fn of(f: &dyn File) -> Option<Self> {
+		if write_only(f) {
+			return None;
+		}
+		let kind = f.kind();
+		if matches!(kind, FileKind::Tty | FileKind::Device) {
+			return None;
+		}
+		let st = f.stat().ok().filter(|s| s.dev != 0 || s.ino != 0)?;
+		Some(Self::Host { dev: st.dev, ino: st.ino, regular: kind == FileKind::Regular })
+	}
+}
+
+/// Whether host file `f` is open for writing only.
+fn write_only(f: &dyn File) -> bool {
+	f.os_handle().is_some_and(crate::sys::write_only)
+}
+
+/// The streams a drain runs on in this process ([`DrainHold`]), one entry
+/// per drain.
+static DRAINING: Mutex<Vec<StreamKey>> = Mutex::new(Vec::new());
+
+/// Who waits for a drain to end ([`DrainHold::wake_at_end`]): woken when
+/// any ends.
+static DRAIN_WAITERS: Mutex<Vec<std::task::Waker>> = Mutex::new(Vec::new());
+
+/// The streams a refusal cut inside a line ([`DrainHold`] dropped before its
+/// drain reached the delimiter), with how long the entry holds.
+static REFUSED: Mutex<Vec<(StreamKey, Liveness)>> = Mutex::new(Vec::new());
+
+/// Whether [`REFUSED`] may hold an entry: the check every read makes first.
+static ANY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a [`REFUSED`] entry holds.
+#[derive(Clone)]
+enum Liveness {
+	/// For the life of the process: a host pipe, socket, FIFO or device.
+	/// The pin ([`crate::sys::pin_inode`], Linux only) keeps the inode
+	/// allocated, so no new file (a FIFO made again at the same path) takes
+	/// its number and reads as refused. It reads nothing: a held read end
+	/// would keep the stream's writer from its broken pipe.
+	Process(
+		#[expect(dead_code, reason = "held to keep the inode allocated")] Option<Arc<std::fs::File>>,
+	),
+	/// While the engine object lives (its shared state, or the fd object
+	/// itself): its address is reused once it is freed.
+	Object(std::sync::Weak<dyn std::any::Any + Send + Sync>),
+}
+
+impl Liveness {
+	fn alive(&self) -> bool {
+		match self {
+			Self::Process(_) => true,
+			Self::Object(w) => w.strong_count() > 0,
+		}
+	}
+}
+
+/// A drain in progress on one stream: the rest of a line the shell refused
+/// for passing the input limit, being read and dropped
+/// (`vm::probe::drain`). While it lives, a process the shell would start
+/// with a descriptor of that stream waits ([`FdRef::drain_running`]): what
+/// it read would start in the middle of the refused line. The refusal
+/// itself comes once the drain ended, so a process that already holds a
+/// descriptor reads after the line once the refusal lets it go on.
+///
+/// A drain that reaches its delimiter ends with [`DrainHold::finish`]. One
+/// dropped before (the read's deadline, a cancel, its op gone), or a refusal
+/// that leaves the rest of the line on purpose ([`DrainHold::cut`]), cuts
+/// the stream inside the line, and the refusal persists for it: a regular
+/// file's shared position goes to its end (every descriptor of that open
+/// file reads end of file next; an open of it by name is a new position and
+/// reads it whole), and any other stream is refused for good
+/// ([`FdRef::refused`]): each read of it in the shell gives end of input, and
+/// a process the shell starts gets end of input for it.
+///
+/// A terminal's cut also discards the input it holds unread
+/// ([`crate::sys::flush_terminal_input`]): its next reader may be the shell
+/// that started this one, which would run the rest of the line as commands.
+/// That flush also discards a line typed after the refused one, and the
+/// bytes its writer sends after the flush reach the next reader: the flush
+/// narrows the hole, it does not close it (`vm::probe::drain` drains a
+/// terminal's line before it flushes).
+pub(crate) struct DrainHold {
+	/// The stream's key; `None` for a terminal a probe opened itself, which
+	/// no engine fd object reads.
+	key:      Option<StreamKey>,
+	liveness: Liveness,
+	/// A regular file's duplicate, which shares its position: moved to the
+	/// end at a cut.
+	regular:  Option<std::fs::File>,
+	/// A terminal's duplicate, flushed at a cut, and its entry in
+	/// [`UNDRAINED_TERMINALS`].
+	terminal: Option<(u64, Arc<std::fs::File>)>,
+	finished: bool,
+}
+
+/// The terminals a drain is reading in this process, flushed at exit
+/// ([`flush_undrained_terminals`]): an exit that skips the drain's drop
+/// (`_exit`) leaves the rest of the line unread.
+static UNDRAINED_TERMINALS: Mutex<Vec<(u64, Arc<std::fs::File>)>> = Mutex::new(Vec::new());
+
+/// Flush every terminal whose refused line is still undrained
+/// ([`DrainHold`]); obash calls it before it exits.
+pub fn flush_undrained_terminals() {
+	for (_, f) in UNDRAINED_TERMINALS.lock().drain(..) {
+		crate::sys::flush_terminal_input(&f);
+	}
+}
+
+impl DrainHold {
+	/// Hold the stream `fd` reads.
+	pub(crate) fn of_fd(fd: &FdRef) -> Option<Self> {
+		let key = fd.stream_key()?;
+		let regular = matches!(key, StreamKey::Host { regular: true, .. })
+			.then(|| {
+				fd.os_handle()
+					.and_then(|h| crate::sys::duplicate_handle(h).ok())
+			})
+			.flatten();
+		let terminal = (fd.kind() == Some(FileKind::Tty))
+			.then(|| {
+				fd.os_handle()
+					.and_then(|h| crate::sys::duplicate_handle(h).ok())
+			})
+			.flatten();
+		let liveness = match key {
+			StreamKey::Host { regular: true, .. } => Liveness::Process(None),
+			StreamKey::Host { .. } => Liveness::Process(pin(fd.os_handle())),
+			StreamKey::Engine(..) => Liveness::Object(fd.liveness()),
+		};
+		Some(Self::hold(Some(key), liveness, regular, terminal))
+	}
+
+	/// Hold the stream of host file `f`, which a probe opened itself: a cut
+	/// of a regular file of its own open needs nothing, and a terminal has
+	/// no key (its cut only flushes it).
+	pub(crate) fn of_file(f: &dyn File) -> Option<Self> {
+		if f.kind() == FileKind::Tty {
+			let terminal = f
+				.os_handle()
+				.and_then(|h| crate::sys::duplicate_handle(h).ok())?;
+			return Some(Self::hold(None, Liveness::Process(None), None, Some(terminal)));
+		}
+		let key = StreamKey::of(f)?;
+		let pinned = if f.kind() == FileKind::Regular {
+			None
+		} else {
+			pin(f.os_handle())
+		};
+		Some(Self::hold(Some(key), Liveness::Process(pinned), None, None))
+	}
+
+	fn hold(
+		key: Option<StreamKey>,
+		liveness: Liveness,
+		regular: Option<std::fs::File>,
+		terminal: Option<std::fs::File>,
+	) -> Self {
+		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		if let Some(key) = key {
+			DRAINING.lock().push(key);
+		}
+		let terminal = terminal.map(|f| {
+			let entry = (NEXT.fetch_add(1, Ordering::Relaxed), Arc::new(f));
+			UNDRAINED_TERMINALS.lock().push(entry.clone());
+			entry
+		});
+		Self { key, liveness, regular, terminal, finished: false }
+	}
+
+	/// The drain reached the delimiter (or the end of the input): the next
+	/// reader of the stream starts at a line.
+	pub(crate) fn finish(mut self) {
+		self.finished = true;
+	}
+
+	/// The refusal leaves the rest of the line where it is: the stream is cut
+	/// inside it.
+	pub(crate) fn cut(self) {
+		drop(self);
+	}
+
+	/// Whether the stream is a terminal.
+	pub(crate) const fn is_terminal(&self) -> bool {
+		self.terminal.is_some()
+	}
+
+	/// Discard what the terminal holds unread
+	/// ([`crate::sys::flush_terminal_input`]); `false` when the stream is no
+	/// terminal or the flush failed.
+	pub(crate) fn flush_terminal(&self) -> bool {
+		self
+			.terminal
+			.as_ref()
+			.is_some_and(|(_, f)| crate::sys::flush_terminal_input(f))
+	}
+
+	/// Wake `waker` when a drain ends: a program waiting to start
+	/// ([`FdRef::drain_running`]) tries again then.
+	pub(crate) fn wake_at_end(waker: &std::task::Waker) {
+		let mut waiters = DRAIN_WAITERS.lock();
+		if !waiters.iter().any(|w| w.will_wake(waker)) {
+			waiters.push(waker.clone());
+		}
+	}
+}
+
+impl Drop for DrainHold {
+	fn drop(&mut self) {
+		if !self.finished {
+			self.flush_terminal();
+			match (&mut self.regular, self.key) {
+				(Some(f), _) => {
+					use std::io::Seek as _;
+					let _ = f.seek(std::io::SeekFrom::End(0));
+				},
+				(None, Some(key)) if !matches!(key, StreamKey::Host { regular: true, .. }) => {
+					let mut refused = REFUSED.lock();
+					refused.retain(|(_, l)| l.alive());
+					refused.push((key, self.liveness.clone()));
+					ANY_REFUSED.store(true, Ordering::Release);
+				},
+				_ => {},
+			}
+		}
+		if let Some((id, _)) = &self.terminal {
+			UNDRAINED_TERMINALS.lock().retain(|(other, _)| other != id);
+		}
+		if let Some(key) = self.key {
+			let mut draining = DRAINING.lock();
+			if let Some(i) = draining.iter().position(|k| *k == key) {
+				draining.swap_remove(i);
+			}
+		}
+		let waiters = std::mem::take(&mut *DRAIN_WAITERS.lock());
+		for w in waiters {
+			w.wake();
+		}
+	}
+}
+
+/// A pin of the inode of OS handle `h` ([`Liveness::Process`]).
+fn pin(h: Option<crate::bash::OsHandle>) -> Option<Arc<std::fs::File>> {
+	h.and_then(crate::sys::pin_inode).map(Arc::new)
 }
 
 /// Per-descriptor flags of an fd object ([`FdRef::flags`]).
@@ -160,18 +426,21 @@ impl FdState {
 }
 
 impl FdRef {
-	/// A new fd object holding `state`, sharing the refusal mark `refused`.
-	fn with_state(state: FdState, origin: FdOrigin, refused: Arc<AtomicBool>) -> Self {
-		Self(Arc::new(FdObj { state: Mutex::new(state), origin, flags: AtomicU8::new(0), refused }))
-	}
-
 	pub(crate) fn open(file: Box<dyn File>, origin: FdOrigin) -> Self {
-		Self::with_state(FdState::Open(file), origin, Arc::default())
+		Self(Arc::new(FdObj {
+			state: Mutex::new(FdState::Open(file)),
+			origin,
+			flags: AtomicU8::new(0),
+		}))
 	}
 
 	/// An fd for an engine memory object.
 	pub(crate) fn mem(file: impl Into<MemFile>) -> Self {
-		Self::with_state(FdState::Mem(file.into()), FdOrigin::Mem, Arc::default())
+		Self(Arc::new(FdObj {
+			state:  Mutex::new(FdState::Mem(file.into())),
+			origin: FdOrigin::Mem,
+			flags:  AtomicU8::new(0),
+		}))
 	}
 
 	/// Tests elsewhere in the crate: the read and write ends of a new engine
@@ -205,11 +474,15 @@ impl FdRef {
 	}
 
 	pub(crate) fn closed() -> Self {
-		Self::with_state(FdState::Closed, FdOrigin::Closed, Arc::default())
+		Self(Arc::new(FdObj {
+			state:  Mutex::new(FdState::Closed),
+			origin: FdOrigin::Closed,
+			flags:  AtomicU8::new(0),
+		}))
 	}
 
 	pub(crate) fn lost(origin: FdOrigin) -> Self {
-		Self::with_state(FdState::Lost, origin, Arc::default())
+		Self(Arc::new(FdObj { state: Mutex::new(FdState::Lost), origin, flags: AtomicU8::new(0) }))
 	}
 
 	/// A handle that does not keep the object alive: whether some fd still
@@ -240,25 +513,63 @@ impl FdRef {
 		}
 	}
 
-	/// Mark this object, and every duplicate of it, as holding the tail of an
-	/// input the shell refused for passing the limit ([`FdObj::refused`]).
-	/// Every later read of any of them gives end of file.
-	///
-	/// A seekable object is also moved to its end, best effort. The mark
-	/// stops every reader that goes through the engine, but the kernel's file
-	/// position is shared with processes outside it: the one that started the
-	/// shell (`{ obash -s; cat; } < file` runs `cat` on what the shell left)
-	/// and a child started before the refusal. At the end they read end of
-	/// file. A pipe cannot be moved, and stays a limit.
-	pub(crate) fn mark_input_too_long(&self) {
-		self.0.refused.store(true, Ordering::Relaxed);
-		let _ = self.seek(crate::bash::fs::SeekFrom::End(0));
+	/// What stream this object reads, whichever engine fd object reads it
+	/// ([`StreamKey`]); `None` when closed or lost, or open for writing only.
+	fn stream_key(&self) -> Option<StreamKey> {
+		if self.is_tagged() {
+			return self.untagged().stream_key();
+		}
+		match &*self.0.state.lock() {
+			FdState::Mem(m) => match m.key() {
+				(_, crate::bash::mem::MemEnd::Write) => None,
+				(key, end) => Some(StreamKey::Engine(key, end)),
+			},
+			FdState::Open(f) if write_only(&**f) => None,
+			FdState::Open(f) => Some(StreamKey::of(&**f).unwrap_or_else(|| {
+				StreamKey::Engine(Arc::as_ptr(&self.0).addr(), crate::bash::mem::MemEnd::Whole)
+			})),
+			FdState::Tagged(_) | FdState::Lost | FdState::Closed => None,
+		}
 	}
 
-	/// Whether [`Self::mark_input_too_long`] marked this object or a
-	/// duplicate of it.
-	pub(crate) fn input_too_long(&self) -> bool {
-		self.0.refused.load(Ordering::Relaxed)
+	/// What keeps an engine key of this object meaningful: the memory
+	/// object's shared state, or the fd object itself.
+	fn liveness(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+		if self.is_tagged() {
+			return self.untagged().liveness();
+		}
+		if let Some(w) = self.with_mem(MemFile::liveness) {
+			return w;
+		}
+		let strong: Arc<dyn std::any::Any + Send + Sync> = self.0.clone();
+		Arc::downgrade(&strong)
+	}
+
+	/// Whether a drain runs on the stream this object reads ([`DrainHold`]):
+	/// a process the shell would start with a descriptor of it waits until
+	/// the drain ends.
+	pub(crate) fn drain_running(&self) -> bool {
+		if DRAINING.lock().is_empty() {
+			return false;
+		}
+		self
+			.stream_key()
+			.is_some_and(|key| DRAINING.lock().contains(&key))
+	}
+
+	/// Whether a refusal cut the stream this object reads inside a line
+	/// ([`DrainHold`]): it reads as ended, in the shell and in what the shell
+	/// starts.
+	pub(crate) fn refused(&self) -> bool {
+		if !ANY_REFUSED.load(Ordering::Acquire) {
+			return false;
+		}
+		let Some(key) = self.stream_key() else {
+			return false;
+		};
+		let mut refused = REFUSED.lock();
+		refused.retain(|(_, l)| l.alive());
+		refused.iter().any(|(k, _)| *k == key)
 	}
 
 	pub(crate) fn origin(&self) -> FdOrigin {
@@ -303,15 +614,12 @@ impl FdRef {
 	}
 
 	/// A new handle to a duplicate of the underlying object (a pipe end
-	/// keeps the pipe open while any duplicate lives). The duplicate shares
-	/// the position, so it holds the same refused tail: the two share one
-	/// refusal mark ([`FdObj::refused`]).
+	/// keeps the pipe open while any duplicate lives).
 	pub fn dup(&self) -> io::Result<Self> {
-		let refused = self.0.refused.clone();
 		match &*self.0.state.lock() {
-			FdState::Open(f) => Ok(Self::with_state(FdState::Open(f.dup()?), self.0.origin, refused)),
+			FdState::Open(f) => Ok(Self::open(f.dup()?, self.0.origin)),
 			FdState::Tagged(f) => Ok(f.base.dup()?.with_tag(f.tag)),
-			FdState::Mem(m) => Ok(Self::with_state(FdState::Mem(m.dup_end()), FdOrigin::Mem, refused)),
+			FdState::Mem(m) => Ok(Self::mem(m.dup_end())),
 			FdState::Lost | FdState::Closed => Err(bad_fd()),
 		}
 	}
@@ -322,7 +630,8 @@ impl FdRef {
 			|| ((self.is_tagged() || other.is_tagged()) && self.key() == other.key())
 	}
 
-	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
+	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds,
+	/// and for a stream a refusal cut inside a line, [`FdRef::refused`]).
 	///
 	/// A pipe's read end that the host feeds to externals is read through
 	/// its feeds first (the host's `FeedRead`): what a feed's OS pipe and its
@@ -349,12 +658,9 @@ impl FdRef {
 		buf: &mut [u8],
 		key: bool,
 	) -> Poll<io::Result<usize>> {
-		// A read of this object already passed the input limit, so what is
-		// left is the tail of something the shell refused. Handing it to the
-		// next reader puts the shell in the middle of a message it never
-		// saw the start of, and when that reader is the script parser the
-		// tail runs as commands.
-		if self.input_too_long() {
+		// A stream a refusal cut inside a line reads as ended, before any feed
+		// is asked: what a feed holds is the tail of that line too.
+		if self.refused() {
 			return Poll::Ready(Ok(0));
 		}
 		let feeds = self
@@ -382,15 +688,13 @@ impl FdRef {
 	}
 
 	/// Read into `buf` from the object itself, past any feed: the host's
-	/// pump filling a feed reads this way. A marked object
-	/// ([`FdObj::refused`]) gives end of file here too, so the pump hands an
-	/// external none of the refused tail.
+	/// pump filling a feed reads this way.
 	pub(crate) fn poll_read_direct(
 		&self,
 		cx: &mut Context<'_>,
 		buf: &mut [u8],
 	) -> Poll<io::Result<usize>> {
-		if self.input_too_long() {
+		if self.refused() {
 			return Poll::Ready(Ok(0));
 		}
 		match self.0.state.lock().file() {
@@ -441,13 +745,10 @@ impl FdRef {
 			return self;
 		}
 		let origin = self.0.origin;
-		// The wrapper shares its base's refusal mark: both are one stream.
-		let refused = self.0.refused.clone();
 		Self(Arc::new(FdObj {
 			state: Mutex::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag }))),
 			origin,
 			flags: AtomicU8::new(OUTPUT_TAGGED),
-			refused,
 		}))
 	}
 
@@ -575,23 +876,6 @@ impl FdRef {
 	/// ([`File::os_output_handle`]).
 	pub fn os_output_handle(&self) -> Option<OsHandle> {
 		self.inheritable(|f| f.os_output_handle())
-	}
-
-	/// The OS handle a process the shell starts may take over as fd object
-	/// `self`, as its input or its `output`: [`Self::os_handle`] or
-	/// [`Self::os_output_handle`], but none for an object the shell refused
-	/// ([`FdObj::refused`]). Its descriptor would give the process the
-	/// refused tail straight from the kernel; without a handle the object
-	/// goes through a pump, which reads it as end of file
-	/// ([`Self::poll_read_direct`]).
-	pub(crate) fn handle_to_hand_out(&self, output: bool) -> Option<OsHandle> {
-		if self.input_too_long() {
-			None
-		} else if output {
-			self.os_output_handle()
-		} else {
-			self.os_handle()
-		}
 	}
 
 	/// `handle` of the object, unless the engine observes its output.
@@ -839,5 +1123,116 @@ impl FdTable {
 			.iter()
 			.enumerate()
 			.filter_map(|(i, s)| s.as_ref().map(|r| (i as i32, r)))
+	}
+}
+
+/// [`StreamKey`]: every descriptor of one stream has the same key, two
+/// streams never share one, and a write-only descriptor, a terminal and a
+/// character device have none.
+#[cfg(all(test, target_os = "linux"))]
+mod stream_key_tests {
+	use std::{
+		fs,
+		os::{fd::OwnedFd, unix::net::UnixStream},
+	};
+
+	use super::StreamKey;
+	use crate::sys::StdFile;
+
+	fn key(f: impl Into<OwnedFd>) -> Option<StreamKey> {
+		StreamKey::of(&StdFile::new(fs::File::from(f.into())))
+	}
+
+	fn host(k: Option<StreamKey>) -> StreamKey {
+		let k = k.expect("a stream key");
+		assert!(matches!(k, StreamKey::Host { regular: false, .. }), "{k:?}");
+		k
+	}
+
+	#[test]
+	fn a_pipe_has_one_key_its_write_end_none() {
+		let (r, w) = std::io::pipe().expect("pipe");
+		let r = fs::File::from(OwnedFd::from(r));
+		let dup = r.try_clone().expect("dup the read end");
+		let k = host(key(r));
+		assert_eq!(key(dup), Some(k), "a duplicate of the read end");
+		assert_eq!(key(w), None, "the write end");
+		let (other, _w) = std::io::pipe().expect("pipe");
+		assert_ne!(key(other), Some(k), "two pipes share a key");
+	}
+
+	#[test]
+	fn a_socket_pair_has_a_key_per_end() {
+		let (a, b) = UnixStream::pair().expect("socket pair");
+		let dup = a.try_clone().expect("dup an end");
+		let ka = host(key(a));
+		assert_eq!(key(dup), Some(ka), "a duplicate of one end");
+		let kb = host(key(b));
+		assert_ne!(ka, kb, "the two ends share a key");
+		let (c, _d) = UnixStream::pair().expect("socket pair");
+		let kc = host(key(c));
+		assert!(kc != ka && kc != kb, "two pairs share a key");
+	}
+
+	#[test]
+	fn every_open_of_a_fifo_has_its_key() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let fifo = |name: &str| {
+			let path = dir.path().join(name);
+			let made = std::process::Command::new("mkfifo")
+				.arg(&path)
+				.status()
+				.expect("run mkfifo");
+			assert!(made.success(), "mkfifo {}", path.display());
+			path
+		};
+		let (one, two) = (fifo("one"), fifo("two"));
+		// Read and write: no open waits for the other end.
+		let open = |path: &std::path::Path| {
+			fs::File::options()
+				.read(true)
+				.write(true)
+				.open(path)
+				.expect("open the fifo")
+		};
+		let k = host(key(open(&one)));
+		assert_eq!(key(open(&one)), Some(k), "a second open of the same fifo");
+		assert_ne!(key(open(&two)), Some(k), "two fifos share a key");
+		let _reader = open(&one);
+		let writer = fs::File::options()
+			.write(true)
+			.open(&one)
+			.expect("open the fifo to write");
+		assert_eq!(key(writer), None, "a write-only open");
+	}
+
+	#[test]
+	fn a_regular_file_has_one_key_for_every_open() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("file");
+		fs::write(&path, b"data").expect("write the file");
+		let k = key(fs::File::open(&path).expect("open")).expect("a stream key");
+		assert!(matches!(k, StreamKey::Host { regular: true, .. }), "{k:?}");
+		assert_eq!(key(fs::File::open(&path).expect("open")), Some(k), "a second open");
+	}
+
+	/// Every master of `/dev/ptmx` has that node's inode, and every open of
+	/// `/dev/null` the null device's: a key by inode would join streams
+	/// that have nothing in common. A node that does not open is not
+	/// checked: the row checks the others, then stops on `UNKNOWN:`.
+	#[test]
+	fn a_terminal_and_a_device_have_no_key() {
+		let mut unopened = Vec::new();
+		for path in ["/dev/ptmx", "/dev/null", "/dev/zero"] {
+			match fs::File::options().read(true).write(true).open(path) {
+				Ok(f) => assert_eq!(key(f), None, "{path}"),
+				Err(e) => unopened.push(format!("{path} ({e})")),
+			}
+		}
+		assert!(
+			unopened.is_empty(),
+			"UNKNOWN: {} did not open, so this row did not check it",
+			unopened.join(", ")
+		);
 	}
 }

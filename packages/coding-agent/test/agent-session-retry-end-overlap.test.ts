@@ -14,7 +14,6 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const BOUND_MS = 10_000;
 const OLDER_PROMPT = "Older task.";
-const WAITING_PROMPT = "Prompt waiting for the core.";
 const FRESH_PROMPT = "Fresh SDK task.";
 const FRESH_ANSWER = "The fresh task answered.";
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
@@ -139,7 +138,7 @@ describe("AgentSession Stop scope", () => {
 		});
 		const olderRun = sdkPrompt(agent, OLDER_PROMPT);
 		void olderRun.catch(noop);
-		let stop: Promise<void> | undefined;
+		let stop: Promise<unknown> | undefined;
 		let fresh: Promise<void> | undefined;
 		try {
 			await withTimeout(older.requested, BOUND_MS, "Older request did not go out");
@@ -183,7 +182,7 @@ describe("AgentSession Stop scope", () => {
 			{ content: [FRESH_ANSWER] },
 		]);
 		const sawError = Promise.withResolvers<void>();
-		let stopped: Promise<void> | undefined;
+		let stopped: Promise<unknown> | undefined;
 		const unsubscribe = agent.subscribe(event => {
 			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error")
 				return;

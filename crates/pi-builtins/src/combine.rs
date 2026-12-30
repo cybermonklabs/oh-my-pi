@@ -229,7 +229,8 @@ fn each_line(
 		}
 		line.clear();
 		// One line is input held: past the limit the read fails.
-		let n = crate::held::read_until(reader, b'\n', &mut line).map_err(|err| input_failure(name, &err))?;
+		let n = crate::held::read_until(reader, b'\n', &mut line)
+			.map_err(|err| input_failure(name, &err))?;
 		if n == 0 {
 			return Ok(());
 		}
@@ -416,7 +417,10 @@ mod tests {
 		for args in [&["two", "and", "many"][..], &["long", "or", "two"]] {
 			let (code, _, stderr) = run_in(dir.path(), "", args);
 			assert_eq!(code, 1, "{args:?}: {stderr}");
-			assert!(stderr.contains(&format!("input longer than {limit} bytes")), "{args:?}: {stderr}");
+			assert!(
+				stderr.contains(&format!("input longer than {limit} bytes")),
+				"{args:?}: {stderr}"
+			);
 		}
 	}
 }

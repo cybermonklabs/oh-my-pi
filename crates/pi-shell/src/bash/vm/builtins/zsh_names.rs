@@ -732,7 +732,9 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				if ops.isset(b'v') {
 					print_cmd(ctx, name, path, true, 0, &mut out)?;
 				}
-			} else if let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(arg)))? {
+			} else if let Some(Record::CmdHash { path, .. }) =
+				ctx.record(Key::CmdHash(BStr::new(arg)))?
+			{
 				if ops.isset(b'v') {
 					print_cmd(ctx, arg, &path, true, 0, &mut out)?;
 				}

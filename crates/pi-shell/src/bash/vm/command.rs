@@ -2803,6 +2803,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					},
 				};
 			let extra = extra_fds(vp);
+			if let Some(key) = waits_for_drain(k, vp, &extra) {
+				return Some(Flow::Block(key));
+			}
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
 			let inv = Invocation {
@@ -2969,6 +2972,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// the program starts with its default.
 			if (vp.parent.is_none() || vp.in_place()) && super::runs_in_place(vp) {
 				super::untrapped::program_in_place(k, cx, vp, true);
+			}
+			if let Some(key) = waits_for_drain(k, vp, &extra_fds(vp)) {
+				return Some(Flow::Block(key));
 			}
 			let spec = SpawnSpec {
 				path: BStr::new(&path),
@@ -6648,20 +6654,40 @@ fn spawn_error(name: BString, err: std::io::Error) -> (Diag, i32) {
 
 /// How an external gets fd object `h`, as its input or its `output`: a
 /// slot the script closed stays closed (bash's child inherits it so); an
-/// object a restore lost reads as the null device; an object the shell
-/// refused for passing the input limit goes through a pump, never as its
-/// descriptor ([`FdRef::handle_to_hand_out`]).
+/// object a restore lost reads as the null device, and so does the input of
+/// a stream a refusal cut inside a line ([`FdRef::refused`]): the program
+/// would read the rest of that line as the start of its input.
 fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
-	let os = h.handle_to_hand_out(output);
+	let os = if output {
+		h.os_output_handle()
+	} else {
+		h.os_handle()
+	};
 	if h.origin() == FdOrigin::Closed {
 		StdioSpec::Closed
-	} else if !h.is_open() {
+	} else if !h.is_open() || (!output && h.refused()) {
 		StdioSpec::Null
 	} else if let Some(os) = os {
 		StdioSpec::Inherit(os)
 	} else {
 		StdioSpec::Pipe(h.clone())
 	}
+}
+
+/// Whether a program the shell starts now would get a descriptor of a
+/// stream a drain is reading to the end of its refused line
+/// ([`crate::bash::fd::DrainHold`]): the key to park the op on until a
+/// drain ends, so it starts once that drain ended. What it reads then is a
+/// line, not the middle of one the shell refused.
+fn waits_for_drain(k: &Kernel, vp: &Vproc, extra: &[(i32, FdRef)]) -> Option<WaitKey> {
+	let stdio = [(0, vp.fds.handle(0)), (1, vp.fds.handle(1)), (2, vp.fds.handle(2))];
+	let (fd, _) = stdio.iter().chain(extra).find(|(_, h)| h.drain_running())?;
+	crate::bash::fd::DrainHold::wake_at_end(&k.waker);
+	// The drain may have ended between the check and the registration.
+	if !stdio.iter().chain(extra).any(|(_, h)| h.drain_running()) {
+		k.waker.wake_by_ref();
+	}
+	Some(WaitKey::Read { fd: *fd })
 }
 
 fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {

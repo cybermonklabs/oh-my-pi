@@ -435,6 +435,12 @@ struct ScratchImage {
 	/// ([`super::builtins::Resume`]): a restored `read` continues from it.
 	#[serde(default)]
 	resume:       Option<super::builtins::Resume>,
+	/// The rest of a refused line being read and dropped
+	/// ([`super::proc::ReadProgress::drain`]): a restored op goes on
+	/// dropping it, so no later reader takes the tail for a message of its
+	/// own.
+	#[serde(default)]
+	drain:        Option<super::proc::Drain>,
 	saved:        Vec<SavedImage>,
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
@@ -545,6 +551,7 @@ fn scratch_image(
 		resume: io
 			.and_then(|io| io.read.as_deref())
 			.and_then(|r| r.resume.clone()),
+		drain: io.and_then(|io| io.read.as_deref()).and_then(|r| r.drain),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
 		children: sc.children.clone(),
@@ -1205,6 +1212,7 @@ impl Shell {
 							&& img.probing.is_none()
 							&& img.input.is_empty()
 							&& img.resume.is_none()
+							&& img.drain.is_none()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
 						{
@@ -1220,7 +1228,10 @@ impl Shell {
 								probes: img.probes,
 								probing: img.probing,
 								search: None,
-								read: (!img.input.is_empty() || img.resume.is_some()).then(|| {
+								read: (!img.input.is_empty()
+									|| img.resume.is_some()
+									|| img.drain.is_some())
+								.then(|| {
 									Box::new(ReadProgress {
 										// An image holds at most the limit (a probe drops
 										// what passed it).
@@ -1228,6 +1239,9 @@ impl Shell {
 											.unwrap_or_default(),
 										seen,
 										resume: img.resume,
+										// Its hold is taken again by the drain that goes
+										// on ([`crate::bash::fd::DrainHold`]).
+										drain: img.drain,
 										..ReadProgress::default()
 									})
 								}),

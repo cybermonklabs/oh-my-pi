@@ -1556,7 +1556,7 @@ describe("AgentSession triggerTurn aside", () => {
 			return { content: ["Interrupted."] };
 		});
 		const abortCleanup = holdAbortCleanup();
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		try {
 			const run = session.prompt("LIVE_RUN");
 			await streamReached.promise;
