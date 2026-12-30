@@ -231,6 +231,7 @@ const reflectGet = Reflect.get;
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const float16Kind: unknown = Reflect.get(globalThis, "Float16Array");
+const byteViewKinds = new Map<string, Uint8ArrayConstructor>([["Uint8Array", Uint8Array]]);
 
 function slotReader(prototype: object, key: PropertyKey): (view: unknown) => unknown {
 	const read = Object.getOwnPropertyDescriptor(prototype, key)?.get;
@@ -244,9 +245,9 @@ function slotProbe(prototype: object, key: PropertyKey): (...args: unknown[]) =>
 	return probe as (...args: unknown[]) => unknown;
 }
 
-function byteViewCopy(view: Uint8Array, kinds: Map<string, Uint8ArrayConstructor>): ArrayBufferView {
+function byteViewCopy(view: Uint8Array, typed: boolean): ArrayBufferView {
 	if (view.byteLength === 0) throw new Error("a client's byte view is out of bounds");
-	const kind = kinds.get(String(slotReader(view, Symbol.toStringTag)(view)));
+	const kind = typed ? byteViewKinds.get(String(slotReader(view, Symbol.toStringTag)(view))) : undefined;
 	if (kind !== undefined) return new kind(view.buffer, 0, view.byteLength);
 	return new DataView(view.buffer, 0, view.byteLength);
 }

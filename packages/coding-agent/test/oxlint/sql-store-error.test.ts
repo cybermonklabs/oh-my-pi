@@ -58,7 +58,9 @@ describe("omp/sql-store-error", () => {
 		expect(rows(await lintFixture("sql-store-error", "bad"))).toEqual([
 			// The prefix spelled in another file than the store module, by a StoreError that is not the store's.
 			`${OTHER}:5 prefix`,
-			// The listed helper `#sqliteRollbackFailure` is missing (reported at the module's first line).
+			// The three listed helpers are missing, each named (reported at the module's first line).
+			`${STORE}:3 helper`,
+			`${STORE}:3 helper`,
 			`${STORE}:3 helper`,
 			// Round 7: imports of modules the rule does not list.
 			`${STORE}:4 importModule`,
@@ -301,7 +303,8 @@ describe("omp/sql-store-error", () => {
 			// Round 19: the client boundary's reads outside the declarations it lists (another function, a function of a
 			// listed name nested in another, a class and a `let` of listed names), and listed declarations reading what
 			// their entries do not allow: `new Proxy` beside the engine's `Reflect.apply`, a plain Error in `float16Kind`,
-			// a `reject` handed on in `columnRefused`, `new Proxy` and `new Function` named in `byteViewCopy`.
+			// a `reject` handed on in `columnRefused`, `new Proxy` and `new Function` named in `byteViewCopy`. Round 20:
+			// `Reflect.apply` handed to `new Proxy` is no exact init of `reflectApply`.
 			`${STORE}:340 builder`,
 			`${STORE}:340 construction`,
 			`${STORE}:340 construction`,
@@ -309,6 +312,7 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:345 builder`,
 			`${STORE}:352 construction`,
 			`${STORE}:356 construction`,
+			`${STORE}:358 builder`,
 			`${STORE}:358 construction`,
 			`${STORE}:361 construction`,
 			`${STORE}:361 throwOperand`,
@@ -357,6 +361,8 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:2 builder`,
 			`${STORE}:2 heldDeclaration`,
 			`${STORE}:2 helper`,
+			`${STORE}:2 helper`,
+			`${STORE}:2 helper`,
 			`${STORE}:2 noFactory`,
 			`${STORE}:5 construction`,
 		]);
@@ -371,13 +377,14 @@ describe("omp/sql-store-error", () => {
 	const DECLARED = "readonly #failed = new Map<string, Error>();";
 	const HELD = "readonly #failed = new Map<string, StoreError>();";
 
-	/** The held-type tree's store with each `[from, to]` written, linted as a tree of its own. */
-	async function heldVariant(edits: ReadonlyArray<readonly [string, string]>): Promise<string[]> {
+	/** The held-type tree's store with each `[from, to]` written and `tail` appended, linted as a tree of its own. */
+	async function heldVariant(edits: ReadonlyArray<readonly [string, string]>, tail = ""): Promise<string[]> {
 		let store = await Bun.file(path.join(FIXTURES, "sql-store-error", "held-type", STORE)).text();
 		for (const [from, to] of edits) {
 			expect(store.split(from)).toHaveLength(2);
 			store = store.replace(from, to);
 		}
+		store += tail;
 		using dir = TempDir.createSync("@omp-sql-store-error-held-");
 		fs.mkdirSync(path.dirname(dir.join(STORE)), { recursive: true });
 		await Bun.write(dir.join(STORE), store);
@@ -410,5 +417,148 @@ describe("omp/sql-store-error", () => {
 				["\tland(hash: string): void {", "\tlanded(hash: string): void {"],
 			]),
 		).toEqual(REFUSED);
+	});
+
+	/**
+	 * Round 20. The held-type store with its map declared to hold StoreError (clean as it is), with `methods` written
+	 * into SqlBlobTier after `land` from line 32, other `[from, to]` edits, and `tail` appended from the line after the
+	 * store's last.
+	 */
+	const LAND_END = "is still queued`);\n\t}\n";
+	const shaped = (methods: readonly string[], edits: ReadonlyArray<readonly [string, string]> = [], tail = "") => {
+		const written: Array<readonly [string, string]> = [[DECLARED, HELD]];
+		if (methods.length > 0) written.push([LAND_END, `${LAND_END}\n${methods.join("\n")}\n`]);
+		return heldVariant([...written, ...edits], tail);
+	};
+	/** A listed async helper of SqlBlobTier's own, as the store's tier declares it. */
+	const ROLLBACK = [
+		"\tasync #sqliteRollbackFailure(err: unknown, again: unknown): Promise<AggregateError> {",
+		'\t\tconst message = "a blob tier transaction failed and its ROLLBACK failed too";',
+		"\t\treturn new AggregateError([err, again], message, { cause: new StoreError(message) });",
+		"\t}",
+	];
+
+	it("takes a listed async helper's call only under `await`: without it, the value is a promise", async () => {
+		const rollback = [
+			"",
+			"\tasync rollback(hash: string, err: unknown): Promise<void> {",
+			'\t\tif (hash === "awaited") throw await this.#sqliteRollbackFailure(err, hash);',
+			'\t\tif (hash === "thrown") throw this.#sqliteRollbackFailure(err, hash);',
+			"\t\tconst failure = this.#sqliteRollbackFailure(err, hash);",
+			'\t\tif (hash === "named") throw failure;',
+			"\t\tthis.#failed.set(hash, await this.#sqliteRollbackFailure(err, hash));",
+			"\t\tthis.#failed.set(hash, this.#sqliteRollbackFailure(err, hash));",
+			"\t}",
+		];
+		// Thrown, bound to a `const` and thrown, and set into the held map without `await`; the awaited throw (38) and
+		// the awaited set (42) are taken.
+		expect(await shaped([...ROLLBACK, ...rollback])).toEqual([
+			`${STORE}:39 throwOperand`,
+			`${STORE}:41 throwOperand`,
+			`${STORE}:43 heldWrite`,
+		]);
+		// As `land`'s fallback.
+		expect(
+			await shaped(ROLLBACK, [
+				[
+					"?? new StoreError(`session image ${hash} is still queued`)",
+					"?? this.#sqliteRollbackFailure(hash, hash)",
+				],
+			]),
+		).toEqual([`${STORE}:29 throwOperand`]);
+	});
+
+	it("refuses a held map's `set` whose result is used, and any reach of the field but a member read", async () => {
+		const keep = [
+			"\tkeep(hash: string, plain: Error): unknown {",
+			'\t\tthis.#failed.set(hash, new StoreError("a write of the blob failed"));',
+			'\t\tthis.#failed.set(hash, new StoreError("a write failed")).set(hash + "+", plain);',
+			'\t\tconst again = this.#failed.set(hash, new StoreError("a write failed"));',
+			'\t\tagain.set(hash + "+", plain);',
+			'\t\tif (hash === "kept") return again;',
+			"\t\tif (#failed in this) return undefined;",
+			'\t\treturn this.#failed.set(hash, new StoreError("a write failed"));',
+			"\t}",
+		];
+		// The set as a statement (33) is taken; a chained set, a kept map, `#failed in`, and a returned set are not.
+		expect(await shaped(keep)).toEqual([
+			`${STORE}:34 heldUse`,
+			`${STORE}:35 heldUse`,
+			`${STORE}:38 heldUse`,
+			`${STORE}:39 heldUse`,
+		]);
+	});
+
+	it("refuses a value set into the held map that a boundary function builds as a plain Error", async () => {
+		const probe = ["\tprobe(hash: string): void {", "\t\tthis.#failed.set(hash, slotProbe());", "\t}"];
+		const tail = ["function slotProbe(): Error {", '\treturn new Error("an engine assertion");', "}", ""].join("\n");
+		expect(await shaped(probe, [], tail)).toEqual([`${STORE}:33 heldWrite`]);
+	});
+
+	it("allows the client boundary's reads only in their exact shapes", async () => {
+		const tail = [
+			'export const float16Kind = (whole: boolean) => (whole ? globalThis : Reflect.get(globalThis, "Float16Array"));',
+			"export function byteViewCopy(clientKind: ErrorConstructor): Error {",
+			"\tconst kind = clientKind;",
+			'\treturn new kind("a byte copy failed");',
+			"}",
+			"const reflectGet = Reflect.get, sneaky = Reflect.get;",
+			"const reflectApply = Reflect.construct;",
+			"const { reflectOwnKeys } = { reflectOwnKeys: Reflect.ownKeys };",
+			"export const heldErrorsClient = class {",
+			"\tproxy(): unknown {",
+			"\t\treturn new Proxy({}, {});",
+			"\t}",
+			"};",
+			'export class columnRefused extends new Error("a refusal").constructor {}',
+			"export const boundary = [reflectGet, sneaky, reflectApply, reflectOwnKeys];",
+			"",
+		].join("\n");
+		// The whole global object handed out by `float16Kind`, and its Float16Array lookup read in a function rather
+		// than as the const's init; `new` of a kind handed in; `Reflect` beside the exact init, for another operation,
+		// or in a pattern; `new Proxy` in a class expression a listed `const` holds; and `new Error` in the `extends`
+		// clause of a listed class, which no class body holds.
+		expect(await shaped([], [], tail)).toEqual([
+			`${STORE}:32 builder`,
+			`${STORE}:32 globalObject`,
+			`${STORE}:32 globalObject`,
+			`${STORE}:35 construction`,
+			`${STORE}:37 builder`,
+			`${STORE}:38 builder`,
+			`${STORE}:39 builder`,
+			`${STORE}:42 construction`,
+			`${STORE}:45 construction`,
+		]);
+	});
+
+	it("reads a namespace's body, an enum member's initializer, a parameter property's default and `export =` as values", async () => {
+		const tail = [
+			"namespace Probe {",
+			'\texport const assert = require("node:assert");',
+			"\texport const held = globalThis;",
+			"}",
+			"enum Kind {",
+			"\tA = globalThis.length,",
+			"}",
+			"export class Kept {",
+			"\tconstructor(readonly kind: unknown = globalThis) {}",
+			"}",
+			"export const probes = [Probe, Kind, Kept];",
+			"",
+		].join("\n");
+		expect(await shaped([], [], tail)).toEqual([
+			`${STORE}:33 dynamicImport`,
+			`${STORE}:34 globalObject`,
+			`${STORE}:37 globalObject`,
+			`${STORE}:40 globalObject`,
+		]);
+		// `export =` stands only in a module that exports nothing else.
+		const exported = [
+			["export class Store {", "class Store {"],
+			["export class SqlBlobTier {", "class SqlBlobTier {"],
+		] as const;
+		expect(await shaped([], exported, "export = { Store, SqlBlobTier, held: globalThis };\n")).toEqual([
+			`${STORE}:32 globalObject`,
+		]);
 	});
 });

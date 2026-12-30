@@ -14,13 +14,15 @@
 //    - `throw` and `reject(...)` (`Promise.reject`, or the `reject` `Promise.withResolvers` gives) take
 //      only `new StoreError(...)` or `new` of a top-level class of the module that extends it; `new` of a listed
 //      imported error class or of a listed error class the module declares; a call of a listed imported error
-//      function; an `await` of a call of a listed store helper, each of whose returns is one of these; the
-//      rollback failure's AggregateError (below); or a rethrow: the name a `catch` clause binds, or the first
-//      parameter of a rejection handler (`.catch(h)`, `.then(_, h)`), written nowhere else. A `throw` (only a
-//      `throw`) of `this.#map.get(key) ?? <one of these>` is read in the one method its `HELD_ERRORS` entry names,
-//      where the class declares `readonly #map = new Map<K, StoreError>()`, sets into it only a value of these
-//      forms (a call of a function of the file each of whose returns is one counts), and uses it only through
-//      `get`, `set`, `has`, `delete` and `clear`;
+//      function; a call of a listed store helper (under `await` when the helper is `async`: unawaited, it is a
+//      promise), each of whose returns is one of these; the rollback failure's AggregateError (below); or a
+//      rethrow: the name a `catch` clause binds, or the first parameter of a rejection handler (`.catch(h)`,
+//      `.then(_, h)`), written nowhere else. A `throw` (only a `throw`) of `this.#map.get(key) ?? <one of these>`
+//      is read in the one method its `HELD_ERRORS` entry names, where the class declares `readonly #map = new
+//      Map<K, StoreError>()`, sets into it only a value of these forms (a call of a function of the file each of
+//      whose returns is one counts; the boundary's plain Error does not), each `set` a statement of its own (the
+//      map a `set` returns is the map), and reaches the field only as `this.#map.get`, `set`, `has`, `delete` and
+//      `clear` called (`#map in x` is a finding too);
 //    - `new X(...)` takes only a listed constructor: StoreError and its classes, the listed error classes, the
 //      listed constructors that build no error (global or imported), a top-level class of the module that extends
 //      nothing (or a listed constructor that builds no error) and returns nothing from its constructor;
@@ -53,9 +55,12 @@
 //      `import.meta` or `module`).
 //    - the client boundary (`CLIENT_BOUNDARY`: `heldErrorsClient`, the engine-own readers it is built on, and
 //      `columnRefused`) reads `Reflect`, the global object, `new Proxy` and `new Error` where its entry lists each,
-//      and `heldErrorsClient` alone hands a client's `then` the promise's own `reject`. The errors it builds are
-//      never store messages: an engine assertion at module load, or a refusal of a client's value that
+//      `Reflect`, the global object and a typed array kind each only in the one shape the store writes (see the
+//      entries), and `heldErrorsClient` alone hands a client's `then` the promise's own `reject`. The errors it
+//      builds are never store messages: an engine assertion at module load, or a refusal of a client's value that
 //      `SqlDriverError.of` holds as it holds the client's own. Outside those declarations each read is a finding.
+//    - a name in a type builds nothing and is not read; a namespace's body, an enum member's initializer, a
+//      parameter property's default and `export =` are values, and are read as any other.
 // Each allowance is one the store uses; a check of the store that needs no allowance gets none. `Promise.any` is no
 // finding: it rejects with an AggregateError of what it was given, and storeErrorFields keeps the message of each
 // StoreError it holds, however deep (a `Promise.any` of a `Promise.any`).
@@ -242,10 +247,13 @@ const IMPORTED_CONSTRUCTORS = new Map([
  * `Reflect.ownKeys` when the module loads, before any client's code runs, and reads a client's values through them
  * alone, so a client that replaces the globals later changes none of its reads. Inside a declaration listed here the
  * rule allows what its `allow` names, and nowhere else in the store:
- *   - `reflect`: `Reflect`, read for the engine's own operations;
- *   - `global`: the global object, read by name for a builtin TypeScript's library does not declare (`Float16Array`);
- *   - `views`: `new` of a typed array kind the boundary looked up (a `const` of the function that builds it, never
- *     a global, an import or a class named), which copies a client's bytes;
+ *   - `reflect`: `Reflect`, read for the engine's own operations, only as the exact init of `reflectGet`,
+ *     `reflectApply` or `reflectOwnKeys` (`Reflect.get` etc.) and as the callee of `float16Kind`'s lookup;
+ *   - `global`: the global object, only as the first argument of the exact init
+ *     `const float16Kind = Reflect.get(globalThis, "Float16Array")`, a builtin TypeScript's library does not declare;
+ *   - `views`: `new` of a typed array kind the boundary looked up: a `const` of the function that builds it, bound
+ *     to a `.get(...)` of the module's `byteViewKinds` map (through a condition whose other branch is `undefined`),
+ *     never a name handed in, a global, an import or a class; it copies a client's bytes;
  *   - `proxy`: `new Proxy`, over the store's own empty target, which reads a client's options field by field;
  *   - `error`: `new Error(...)`, built and thrown. These errors are never store messages: an engine assertion at
  *     module load, or a refusal of a client's value that `SqlDriverError.of` holds as the client's own errors are;
@@ -453,6 +461,12 @@ function inType(node) {
 			if (parent.expression === child) continue;
 			return true;
 		}
+		// A namespace's body, an enum member's initializer and `export =` hold values; a parameter property's
+		// parameter is the function's own parameter.
+		if (parent.type === "TSModuleBlock") return false;
+		if (parent.type === "TSEnumMember" && parent.initializer === child) return false;
+		if (parent.type === "TSExportAssignment" && parent.expression === child) return false;
+		if (parent.type === "TSParameterProperty" && parent.parameter === child) continue;
 		if (parent.type.startsWith("TS")) return true;
 		if (FUNCTIONS.has(parent.type) || parent.type === "Program") return false;
 	}
@@ -497,7 +511,7 @@ export default {
 			noFactory:
 				"The store module declares no top-level `class StoreError extends Error` whose constructor writes the prefix (`super(`SqlSessionStorage: ${message}`, ...)`): the rule reads it as the one factory of store messages.",
 			throwOperand:
-				"`{{how}} {{operand}}`: the store throws only `new StoreError(...)` (or a class of the module that extends it), a listed error, an `await` of a listed helper's call, the rollback failure's AggregateError, or a rethrow of the name a `catch` clause or a rejection handler binds. Throw `new StoreError(...)`.",
+				"`{{how}} {{operand}}`: the store throws only `new StoreError(...)` (or a class of the module that extends it), a listed error, a call of a listed helper (under `await` when the helper is async: unawaited, its call is a promise), the rollback failure's AggregateError, or a rethrow of the name a `catch` clause or a rejection handler binds. Throw `new StoreError(...)`.",
 			construction:
 				"`new {{name}}(...)` builds what the rule does not list, so it may be an error whose message storeErrorFields drops. Throw `new StoreError(...)`, or list the constructor in scripts/oxlint/rules/sql-store-error.mjs with why it builds no error.",
 			builder:
@@ -529,7 +543,7 @@ export default {
 			heldWrite:
 				"`{{text}}` sets into `{{field}}`, whose values `{{entry}}` throws again: set only a value the store may throw (`new StoreError(...)`, or a call of a function of the file each of whose returns is one).",
 			heldUse:
-				"`{{text}}` uses `{{field}}` other than through `get`, `set`, `has`, `delete` or `clear`: a value could reach the map, whose values `{{entry}}` throws again, without the rule reading it.",
+				"`{{text}}` uses `{{field}}` other than through `get`, `set`, `has`, `delete` or `clear` called on `this.{{field}}`, each `set` a statement of its own (a `set` returns the map): a value could reach the map, whose values `{{entry}}` throws again, without the rule reading it.",
 		},
 		schema: [],
 	},
@@ -542,7 +556,8 @@ export default {
 		/** The findings reported, so that a node is reported once for each reason. */
 		const reported = new Set();
 		const report = (node, messageId, data) => {
-			const key = `${node.start}:${node.end}:${messageId}`;
+			// Each missing helper is named: they are all reported on the module.
+			const key = `${node.start}:${node.end}:${messageId}${messageId === "helper" ? `:${data.name}` : ""}`;
 			if (reported.has(key)) return;
 			reported.add(key);
 			context.report({ node, messageId, data });
@@ -674,10 +689,12 @@ export default {
 
 		/**
 		 * The name of the top-level declaration `node` sits in: a function, or the `const` declarator that holds it.
-		 * Undefined when it sits in none (a top-level statement of its own, a class, a `let`).
+		 * Undefined when it sits in none (a top-level statement of its own, a `let`), or in a class anywhere on the way
+		 * (a class declaration, or a class expression a listed `const` holds).
 		 */
 		const topLevelName = node => {
 			for (let at = node, parent = node.parent; parent; at = parent, parent = parent.parent) {
+				if (parent.type === "ClassBody") return undefined;
 				if (parent.type !== "Program") continue;
 				const declaration = at.type === "ExportNamedDeclaration" ? at.declaration : at;
 				if (declaration?.type === "FunctionDeclaration") return declaration.id?.name;
@@ -696,15 +713,111 @@ export default {
 			const name = topLevelName(node);
 			return name !== undefined && (CLIENT_BOUNDARY.get(name)?.allow.includes(token) ?? false);
 		};
-		/** Whether `callee` names a `const` of the function that `new`s it, bound once and never written again. */
+		/** The top-level `const` declarator named `name` that `node` is the init of, or undefined. */
+		const topLevelInit = (node, name) => {
+			const declarator = node.parent;
+			if (declarator?.type !== "VariableDeclarator" || declarator.init !== node) return undefined;
+			if (declarator.id.type !== "Identifier" || declarator.id.name !== name) return undefined;
+			const declaration = declarator.parent;
+			if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") return undefined;
+			const holder =
+				declaration.parent?.type === "ExportNamedDeclaration" ? declaration.parent.parent : declaration.parent;
+			return holder?.type === "Program" ? declarator : undefined;
+		};
+		/** Whether a call is the exact `Reflect.get(globalThis, "Float16Array")` that initialises `float16Kind`. */
+		const float16Lookup = call =>
+			call?.type === "CallExpression" &&
+			!call.optional &&
+			call.callee.type === "MemberExpression" &&
+			!call.callee.computed &&
+			!call.callee.optional &&
+			call.callee.object.type === "Identifier" &&
+			call.callee.object.name === "Reflect" &&
+			variableOf(call.callee.object) === null &&
+			memberName(call.callee) === "get" &&
+			call.arguments.length === 2 &&
+			call.arguments[0].type === "Identifier" &&
+			call.arguments[0].name === "globalThis" &&
+			call.arguments[1].type === "Literal" &&
+			call.arguments[1].value === "Float16Array" &&
+			topLevelInit(call, "float16Kind") !== undefined;
+		/** The `Reflect` member each engine-own reader is bound to, exactly: `const reflectGet = Reflect.get`. */
+		const REFLECT_READERS = new Map([
+			["reflectGet", "get"],
+			["reflectApply", "apply"],
+			["reflectOwnKeys", "ownKeys"],
+		]);
+		/** Whether a read of `Reflect` is one of the boundary's exact shapes: a reader's init, or the Float16Array lookup. */
+		const reflectShape = identifier => {
+			const member = identifier.parent;
+			if (
+				member?.type !== "MemberExpression" ||
+				member.object !== identifier ||
+				member.computed ||
+				member.optional
+			) {
+				return false;
+			}
+			if (float16Lookup(member.parent) && member.parent.callee === member) return true;
+			for (const [name, key] of REFLECT_READERS) {
+				if (memberName(member) === key && topLevelInit(member, name) !== undefined) return true;
+			}
+			return false;
+		};
+		/** Whether a read of `globalThis` is the Float16Array lookup's first argument. */
+		const globalShape = identifier =>
+			identifier.name === "globalThis" &&
+			float16Lookup(identifier.parent) &&
+			identifier.parent.arguments[0] === identifier;
+		/** The module map the byte-view copy looks a kind up in. */
+		const VIEW_KINDS = "byteViewKinds";
+		/** Whether an expression is, through a condition or `??`, a `.get(...)` of the module's `byteViewKinds`. */
+		const viewKindLookup = node => {
+			node = bare(node);
+			if (node?.type === "ConditionalExpression") {
+				return (
+					[node.consequent, node.alternate].some(viewKindLookup) &&
+					[node.consequent, node.alternate].every(
+						each =>
+							viewKindLookup(each) || (bare(each)?.type === "Identifier" && bare(each).name === "undefined"),
+					)
+				);
+			}
+			if (node?.type !== "CallExpression" || node.optional || node.arguments.length !== 1) return false;
+			const callee = bare(node.callee);
+			if (
+				callee?.type !== "MemberExpression" ||
+				callee.computed ||
+				callee.optional ||
+				memberName(callee) !== "get"
+			) {
+				return false;
+			}
+			const map = bare(callee.object);
+			if (map?.type !== "Identifier") return false;
+			const variable = variableOf(map);
+			if (!variable || variable.defs.length !== 1 || writtenAfter(variable)) return false;
+			const def = variable.defs[0];
+			if (def.type !== "Variable" || !def.node.init) return false;
+			const init = bare(def.node.init);
+			return (
+				topLevelInit(def.node.init, VIEW_KINDS) !== undefined &&
+				init?.type === "NewExpression" &&
+				isGlobal(bare(init.callee), new Set(["Map"]))
+			);
+		};
+		/**
+		 * Whether `callee` names a `const` of the function that `new`s it, bound once, never written again, to a kind the
+		 * function looked up in the module's `byteViewKinds`.
+		 */
 		const localKind = (callee, at) => {
 			if (callee?.type !== "Identifier") return false;
 			const variable = variableOf(callee);
 			if (!variable || variable.defs.length !== 1 || writtenAfter(variable)) return false;
 			const def = variable.defs[0];
-			if (def.type !== "Variable" || def.parent?.kind !== "const") return false;
+			if (def.type !== "Variable" || def.parent?.kind !== "const" || def.node.id !== def.name) return false;
 			const home = nearestFunction(def.node);
-			return home !== undefined && home === nearestFunction(at);
+			return home !== undefined && home === nearestFunction(at) && viewKindLookup(def.node.init);
 		};
 		/** Whether a `new` builds a plain `Error` the boundary allows here. */
 		const boundaryError = node =>
@@ -725,16 +838,20 @@ export default {
 		};
 
 		/** Whether a value may be thrown (or rejected, or returned by a helper). */
-		const throwable = (operand, depth = 0) => {
+		const throwable = (operand, depth = 0, held = false) => {
 			const node = bare(operand);
 			switch (node?.type) {
 				case "NewExpression":
+					// A value the store holds and throws again later is never the boundary's own plain Error.
 					return (
-						["store", "declared", "imported", "aggregate"].includes(constructorKind(node)) || boundaryError(node)
+						["store", "declared", "imported", "aggregate"].includes(constructorKind(node)) ||
+						(!held && boundaryError(node))
 					);
 				case "CallExpression": {
-					// A helper of the store that builds its errors; each of its returns is checked where it is declared.
-					if (helperOf(node) !== undefined) return true;
+					// A helper of the store that builds its errors; each of its returns is checked where it is declared. An
+					// async helper's call is a promise: it counts only under `await`.
+					const helper = helperOf(node);
+					if (helper !== undefined) return !asyncHelpers.has(helper);
 					const callee = bare(node.callee);
 					// A listed error's static factory: `SqlDriverError.of(...)`.
 					if (callee?.type === "MemberExpression") return staticErrorFactory(callee);
@@ -749,9 +866,9 @@ export default {
 					);
 				}
 				case "AwaitExpression":
-					return helperOf(bare(node.argument)) !== undefined || throwable(node.argument, depth + 1);
+					return helperOf(bare(node.argument)) !== undefined || throwable(node.argument, depth + 1, held);
 				case "Identifier":
-					return isRethrow(node) || boundName(node, depth);
+					return isRethrow(node) || boundName(node, depth, held);
 				default:
 					return false;
 			}
@@ -776,7 +893,7 @@ export default {
 		 * be thrown: the store builds a refusal, names it, and throws it where each of its two paths reaches. A `const` of
 		 * the module, or of another function, holds one error that each throw would hand on again.
 		 */
-		const boundName = (identifier, depth) => {
+		const boundName = (identifier, depth, held = false) => {
 			if (depth > 4) return false;
 			const variable = variableOf(identifier);
 			if (!variable || variable.defs.length !== 1 || writtenAfter(variable)) return false;
@@ -784,7 +901,7 @@ export default {
 			if (def.type !== "Variable" || def.parent?.kind !== "const" || def.node.id !== def.name) return false;
 			const home = nearestFunction(def.node);
 			if (home === undefined || home !== nearestFunction(identifier)) return false;
-			return def.node.init !== null && throwable(def.node.init, depth + 1);
+			return def.node.init !== null && throwable(def.node.init, depth + 1, held);
 		};
 		/** The name a `catch` clause binds, or the first parameter of a rejection handler, written nowhere else. */
 		const isRethrow = identifier => {
@@ -854,6 +971,8 @@ export default {
 			);
 			return found.length === 1 ? found[0].value : undefined;
 		};
+		/** The listed helpers declared `async`: a call of one is a promise until it is awaited. */
+		const asyncHelpers = new Set();
 		/** The held-errors entries whose class, field and method the store module declares as the entry needs them. */
 		const heldMaps = [];
 		/** Whether `operand`, thrown at `at`, is `this.<field>.get(key) ?? <throwable>` in a method an entry names. */
@@ -877,7 +996,7 @@ export default {
 		 * the file bound once by a `const` each of whose returns is one, or a `const` bound once to such a value.
 		 */
 		const builtThrowable = (operand, depth = 0) => {
-			if (throwable(operand, depth)) return true;
+			if (throwable(operand, depth, true)) return true;
 			if (depth > 4) return false;
 			const node = bare(operand);
 			const constInit = identifier => {
@@ -925,6 +1044,12 @@ export default {
 					const used = node.object.type === "ThisExpression" && called;
 					if (!used || !["get", "set", "has", "delete", "clear"].includes(method)) {
 						report(node, "heldUse", { text: shown(call ?? member ?? node), field, entry });
+					} else if (
+						method === "set" &&
+						!(call.parent?.type === "ExpressionStatement" && call.parent.expression === call)
+					) {
+						// `set` returns the map: a call whose result is used hands the map on (a chain, a name, a return).
+						report(node, "heldUse", { text: shown(call.parent ?? call), field, entry });
 					} else if (method === "set") {
 						const [key, value] = call.arguments;
 						if (
@@ -936,6 +1061,15 @@ export default {
 							report(call, "heldWrite", { text: shown(call), field, entry });
 						}
 					}
+				}
+				// `#f in x`, and any other reach of the field than a member read of it.
+				if (
+					node.type === "PrivateIdentifier" &&
+					`#${node.name}` === field &&
+					!(node.parent?.type === "MemberExpression" && node.parent.property === node) &&
+					!(node.parent?.type === "PropertyDefinition" && node.parent.key === node)
+				) {
+					report(node, "heldUse", { text: shown(node.parent ?? node), field, entry });
 				}
 				for (const [key, value] of Object.entries(node)) {
 					if (key === "parent" || value === null || typeof value !== "object") continue;
@@ -1036,6 +1170,10 @@ export default {
 					}
 				}
 				if (!factory) report(node, "noFactory", {});
+				// Which listed helpers are async, before any value is read: a call of one is a promise until awaited.
+				for (const name of HELPERS.keys()) {
+					if (helperDeclarations(node, name).some(fn => fn.async)) asyncHelpers.add(name);
+				}
 				for (const [entry, { field }] of HELD_ERRORS) {
 					const [className, methodName] = entry.split("#");
 					const klass = topLevelClass(node, className);
@@ -1164,7 +1302,7 @@ export default {
 			"Identifier:exit"(node) {
 				if (!isRead(node) || inType(node) || variableOf(node) !== null) return;
 				if (GLOBAL_OBJECTS.has(node.name)) {
-					if (!boundaryAllows(node, "global")) {
+					if (!(boundaryAllows(node, "global") && globalShape(node))) {
 						report(node, "globalObject", { name: node.name, text: shown(node.parent ?? node) });
 					}
 					return;
@@ -1194,7 +1332,7 @@ export default {
 				if (parent?.type === "BinaryExpression" && parent.operator === "instanceof" && parent.right === at) return;
 				// `new` of a builtin: the NewExpression visitor reports it unless it is the rollback failure's AggregateError.
 				if (parent?.type === "NewExpression" && parent.callee === at) return;
-				if (node.name === "Reflect" && boundaryAllows(node, "reflect")) return;
+				if (node.name === "Reflect" && boundaryAllows(node, "reflect") && reflectShape(node)) return;
 				report(node, "builder", { name: shown(parent && parent.type !== "Program" ? parent : node) });
 			},
 		};
