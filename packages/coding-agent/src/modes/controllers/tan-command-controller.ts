@@ -2,7 +2,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { sameItems } from "../view-model/overlays/model-browser";
 import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../../async/job-manager";
 import type { Settings } from "../../config/settings";
@@ -210,40 +209,15 @@ export class TanCommandController {
 		const parentPromptCacheKey =
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
-		// While the parent withholds a change, the clone sends the parent's build, the prompt that goes out with that
-		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands, a per-turn
-		// `before_agent_start` override included.
-		const withheldPromptBuild = session.withheldPromptBuildState;
-		const systemPrompt = withheldPromptBuild?.systemPrompt ?? [...session.systemPrompt];
-		// The sources and request switches recorded with a base describe that base's own blocks: a copy of an
-		// override carries neither.
-		const baseState = session.baseSystemPromptState;
-		const promptState =
-			withheldPromptBuild ?? (sameItems(systemPrompt, baseState.systemPrompt) ? baseState : undefined);
-		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
-		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
-		// live texts from that build, given beside it.
-		const livePromptBuild = session.livePromptBuild;
+		const systemPrompt = [...session.systemPrompt];
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
-		// A held change's build lists the tools available once that change goes out.
-		const afterHold = withheldPromptBuild ? session.toolSetAfterHold() : undefined;
-		const toolNames = afterHold?.enabled ?? session.getEnabledToolNames();
-		const parentActiveToolNames = session.getActiveToolNames();
-		const activeToolNames = afterHold?.active ?? parentActiveToolNames;
-		const mountedToolNames = afterHold?.mounted ?? session.getMountedToolCommandNames();
+		const toolNames = session.getEnabledToolNames();
+		const activeToolNames = session.getActiveToolNames();
+		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
-<<<<<<< HEAD
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerWire = session.agent.wireTools;
-||||||| 571236a1085b
-		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
-		const ownerTools = session.agent.normalizedTools();
-=======
-		// Headless tools keep the owner's wording when they declare the same cached prefix.
-		const ownerTools = session.agent.normalizedTools();
-		const restoresParentPrompt = afterHold !== undefined && sameItems(afterHold.active, parentActiveToolNames);
->>>>>>> 0937feb22ad2
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -304,7 +278,7 @@ export class TanCommandController {
 			session.agentOutputManager ??
 			new AgentOutputManager(() => sessionDir, {
 				settings: this.ctx.settings,
-				storage: this.ctx.sessionManager.getStorage(),
+				sessionStorage: this.ctx.sessionManager.getStorage(),
 			});
 		await ids.reserve(agentRegistry.list().map(ref => ref.id));
 		const cloneId = await ids.allocate(name);
@@ -368,10 +342,6 @@ export class TanCommandController {
 								model,
 								thinkingLevel,
 								systemPrompt,
-								systemPromptRequestSwitches: promptState,
-								systemPromptSources: promptState?.sources,
-								tanParent: restoresParentPrompt ? session : undefined,
-								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),

@@ -7,14 +7,7 @@ import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
-<<<<<<< HEAD
-import {
-	formatModelString,
-	getModelMatchPreferences,
-	type ResolveCliModelResult,
-	resolveCliModel,
-	splitCliModelSpeed,
-} from "../config/model-resolver";
+import { formatModelString, splitCliModelSpeed } from "../config/model-resolver";
 import {
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
@@ -22,21 +15,6 @@ import {
 	realizesServiceTierSetting,
 } from "../config/service-tier";
 import type { Settings } from "../config/settings";
-||||||| 571236a1085b
-import {
-	formatModelString,
-	getModelMatchPreferences,
-	type ResolveCliModelResult,
-	resolveCliModel,
-	splitCliModelSpeed,
-} from "../config/model-resolver";
-import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
-import type { Settings } from "../config/settings";
-=======
-import { formatModelString, splitCliModelSpeed } from "../config/model-resolver";
-import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
-import { PROVENANCE_LABELS, type Settings } from "../config/settings";
->>>>>>> 899836acd5f0
 import {
 	applyModelPreset,
 	deleteModelPreset,
@@ -54,16 +32,12 @@ import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "t
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
-<<<<<<< HEAD
 import { describePreferredModel } from "../session/retry-fallback-reason";
-||||||| 571236a1085b
-=======
 import {
 	resolvePrewalkSelector,
 	resolveTypedModelSelector,
 	type TypedModelSelectorResolution,
 } from "../session/retry-fallback-chains";
->>>>>>> 899836acd5f0
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -73,13 +47,7 @@ import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
-import type {
-	GoalCommandResult,
-	SlashCommandResult,
-	SlashCommandRuntime,
-	SlashCommandSpec,
-	TuiSlashCommandRuntime,
-} from "./types";
+import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
@@ -503,12 +471,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
-<<<<<<< HEAD
 		hostFeature: "goal",
-||||||| 571236a1085b
-=======
 		acpHidden: true,
->>>>>>> 899836acd5f0
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -517,22 +481,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
-<<<<<<< HEAD
 		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
-		handle: async (command, runtime) => {
-			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
-			let result: GoalCommandResult;
-			try {
-				result = await runtime.runGoalCommand(command.args);
-			} catch (error) {
-				return usage(errorMessage(error), runtime);
-			}
-||||||| 571236a1085b
-=======
+		// Refusals reject the command, so the RPC client or extension that sent it learns the reason.
 		handle: async (command, runtime) => {
 			if (!runtime.runGoalCommand) throw new Error("Goal mode is not available in this mode.");
 			const result = await runtime.runGoalCommand(command.args);
->>>>>>> 899836acd5f0
 			if (result.message) await runtime.output(result.message);
 			if (result.prompt) return { prompt: result.prompt };
 		},
@@ -788,21 +741,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (arg === "status") return `Extended context is ${current ? "on" : "off"}.`;
 			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
 			if (enabled === undefined) return undefined;
-<<<<<<< HEAD
 			// Session-scoped override: a persisted write would resize every running instance's window.
 			cfgExtendedContext.override(settings, enabled);
 			return `Extended context ${enabled ? "enabled" : "disabled"} for this session.`;
-||||||| 571236a1085b
-			cfgExtendedContext.set(settings, enabled);
-			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
-=======
-			cfgExtendedContext.set(settings, enabled);
-			const layer = settings.globalShadowedBy(cfgExtendedContext);
-			if (layer && cfgExtendedContext.get(settings) !== enabled) {
-				return `Set extended context ${enabled ? "on" : "off"} in the ${PROVENANCE_LABELS.global}, but the ${PROVENANCE_LABELS[layer]} keeps it ${enabled ? "off" : "on"} here.`;
-			}
-			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
->>>>>>> 899836acd5f0
 		}),
 	},
 	{

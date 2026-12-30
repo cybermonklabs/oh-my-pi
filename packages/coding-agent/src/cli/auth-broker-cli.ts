@@ -69,13 +69,9 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
-<<<<<<< HEAD
+import { collectLogoutProviders } from "../slash-commands/helpers/logout";
 import { EventBus } from "../utils/event-bus";
 import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
-||||||| 571236a1085b
-=======
-import { collectLogoutProviders } from "../slash-commands/helpers/logout";
->>>>>>> 899836acd5f0
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile } from "./token-file";
@@ -218,17 +214,9 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	postmortem.exitCleanlyOnStopSignals();
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
-<<<<<<< HEAD
-	const token = await ensureTokenFile(getTokenFilePath());
+	const bearerTokens = flags.bearerDigestsFile === undefined ? [await ensureTokenFile(getTokenFilePath())] : [];
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
-||||||| 571236a1085b
-	const token = await ensureToken();
-	applyUnpausedProviders(await resolveEffectiveSettings());
-=======
-	const bearerTokens = flags.bearerDigestsFile === undefined ? [await ensureToken()] : [];
-	applyUnpausedProviders(await resolveEffectiveSettings());
->>>>>>> 899836acd5f0
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();

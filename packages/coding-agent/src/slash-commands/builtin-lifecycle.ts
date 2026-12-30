@@ -2,15 +2,9 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
-import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-||||||| 571236a1085b
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
-=======
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
->>>>>>> 0937feb22ad2
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend, viewMemoryInstructions } from "../memory-backend";
@@ -94,39 +88,33 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		const { mode, instructions } = parsed;
 		let result;
 		try {
-<<<<<<< HEAD
-			result = await runtime.session.compact(
-				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
-			);
-||||||| 571236a1085b
-			const { mode, instructions } = parsed;
-			await runtime.session.compact(
-				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
-			);
-=======
-			const { mode, instructions } = parsed;
 			// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print, or
 			// an extension relays a person's command; unset for the session's or an extension's own command.
 			// The TUI's `/compact` and `/handoff` run `handleCompactTui` below, which passes the origin itself.
-			await runtime.session.compact(instructions, {
-				...(mode ? { mode } : {}),
-				...(runtime.signal ? { signal: runtime.signal } : {}),
-				origin: runtime.origin,
-			});
->>>>>>> 0937feb22ad2
+			const { signal, origin } = runtime;
+			result = await runtime.session.compact(
+				instructions,
+				signal || origin
+					? { mode, ...(signal && { signal }), ...(origin && { origin }) }
+					: mode
+						? { mode }
+						: undefined,
+			);
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
 				return;
 			}
-			if (err instanceof ManualCompactionNoOpError) {
+			// With nothing to compact, the conversation is as compact as the command can make it. One that is changing is
+			// not: that refusal says a later try can compact it, so the command fails with it.
+			const canPass = AIError.is(AIError.classify(err), AIError.Flag.Transient);
+			if (err instanceof ManualCompactionNoOpError && !canPass) {
 				await runtime.output(err.message);
 				return;
 			}
 			const label = compactionLabel(mode, "pending");
 			failed = true;
+			error = err;
 			if (err instanceof CompactionCancelledError) {
 				await runtime.output(
 					err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
@@ -135,19 +123,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			}
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
-<<<<<<< HEAD
 			await runtime.output(`${label} failed: ${message}`);
-||||||| 571236a1085b
-			failed = true;
-			await runtime.output(`Compaction failed: ${message}`);
-=======
-			failed = true;
-			// With nothing to compact, the conversation is as compact as the command can make it. One that is changing is
-			// not: that refusal says a later try can compact it.
-			const canPass = AIError.is(AIError.classify(err), AIError.Flag.Transient);
-			if (canPass || !(err instanceof ManualCompactionNoOpError)) error = err;
-			await runtime.output(`Compaction failed: ${message}`);
->>>>>>> 0937feb22ad2
 			return;
 		}
 		const after = runtime.session.getContextUsage?.()?.tokens;
@@ -460,13 +436,8 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		case "clear":
 		case "reset":
 			await backend.clear(agentDir, cwd, session);
-<<<<<<< HEAD
-			await session.forceHeadFold();
-||||||| 571236a1085b
-			await session.refreshBaseSystemPrompt();
-=======
 			await session.withdrawMemoryRecall();
->>>>>>> 0937feb22ad2
+			await session.forceHeadFold();
 			await runtime.output("Memory cleared.");
 			return;
 		case "enqueue":
