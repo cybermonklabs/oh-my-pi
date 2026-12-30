@@ -1102,6 +1102,33 @@ describe("a failed turn in a session whose context is rebuilt while it runs", ()
 		},
 		TIMEOUT,
 	);
+
+	it.each(["discard", "keep"] as const)(
+		"is still found by the rule that interrupted it in %s mode",
+		async mode => {
+			await run({
+				settings: ruleSettings(mode),
+				rules: [NO_FORBIDDEN],
+				reply: breaksRule,
+				live: async (session, requests) => {
+					const unsubscribe = session.subscribe(event => {
+						if (event.type !== "agent_pause") return;
+						unsubscribe();
+						session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+					});
+					await session.prompt("Prompt whose answer breaks a rule");
+					await session.waitForIdle();
+					expect(requests).toHaveLength(2);
+					expect(textOf(requests[1]!.messages)).toContain("violated user-defined rule");
+					expect(repliesOf(requests[1]!).includes(RULE_BREAKING)).toBe(mode === "keep");
+				},
+				reopened: continuesLive(request =>
+					expect(repliesOf(request).includes(RULE_BREAKING)).toBe(mode === "keep"),
+				),
+			});
+		},
+		TIMEOUT,
+	);
 });
 
 describe("Retry decides the same live and after a reopen", () => {

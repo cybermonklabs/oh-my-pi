@@ -136,6 +136,7 @@ Flow (`#handleRetryableError`):
 - max delay exceeded path
 - classifier refusal or hard error with no fallback model applied
 - a later error settles without retry or compaction continuation
+- the scheduled retry's run ends without a reply: a gate such as the cost cap stopped it before its request, or the run's deadline (`--max-time`) passed during the backoff (emits `auto_retry_end { success: false }`, or `"Retry cancelled"` after `abortRetry()`). A reply that ended since the attempt began owns the chain's end instead, even when it settles after its run.
 
 The retry promise resolves and clears whenever the chain ends.
 
@@ -293,7 +294,7 @@ Propagation:
 
 Final failure surfacing:
 
-- On max-exceeded, max-delay failure, or cancellation, `auto_retry_end.success === false`
+- On max-exceeded, max-delay failure, a retry whose run ended without a reply, or cancellation, `auto_retry_end.success === false`
 - TUI shows: `Retry failed after N attempts: <finalError>`
 - Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream

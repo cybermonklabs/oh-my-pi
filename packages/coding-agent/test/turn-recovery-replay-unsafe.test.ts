@@ -179,6 +179,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		appendSessionMessage: () => {},
 		persistAppendedMessage: () => {},
 		messagesStored: async () => {},
+		retainTerminalFailure() {},
 		sessionMessageAlreadyPersisted: () => false,
 		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},

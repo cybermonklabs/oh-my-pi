@@ -30,6 +30,7 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import { expandLeftOutTurns, withFailedTurnInPlace } from "./left-out-turns";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { TtsrToolInspector } from "./ttsr-outputs";
@@ -600,6 +601,21 @@ export class TtsrCoordinator {
 		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 	}
 
+	/**
+	 * Puts the interrupted turn back in its place when the message before it carries it: a tool result pruned as the turn
+	 * failed rebuilds the live context, and the turn must be dropped or continued from all the same.
+	 */
+	#putInterruptedTurnInPlace(targetTimestamp: number | undefined): void {
+		const { messages } = this.#host.agent.state;
+		const target = expandLeftOutTurns(messages).findLast(
+			message =>
+				message.role === "assistant" && (targetTimestamp === undefined || message.timestamp === targetTimestamp),
+		);
+		if (target?.role !== "assistant") return;
+		const placed = withFailedTurnInPlace(messages, target);
+		if (placed !== messages) this.#host.agent.replaceMessages(placed);
+	}
+
 	#findAssistantIndex(targetTimestamp: number | undefined): number {
 		const messages = this.#host.agent.state.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
@@ -857,6 +873,7 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return;
 				}
+				this.#putInterruptedTurnInPlace(targetTimestamp);
 				const targetAssistantIndex = this.#findAssistantIndex(targetTimestamp);
 				if (
 					signal.aborted ||

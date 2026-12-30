@@ -3916,6 +3916,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			appendSessionMessage: message => this.#appendSessionMessage(message),
 			persistAppendedMessage: message => this.#persistAppendedMessage(message),
 			messagesStored: () => this.#messageEndPersistenceTail,
+			retainTerminalFailure: message => {
+				this.#prunedTerminalFailure = message;
+			},
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			forceHeadFold: () => this.forceHeadFold(),

@@ -444,6 +444,8 @@ export interface TurnRecoveryHost {
 			/** Called when the scheduled continuation is dropped without running. */
 			onSkip?: () => void;
 			onError?: (error: unknown) => void;
+			/** Called when the continued run ended, with or without a reply. */
+			onEnd?: () => void;
 		},
 	): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -452,6 +454,8 @@ export interface TurnRecoveryHost {
 	persistAppendedMessage(message: CustomMessage): void;
 	/** Resolves once every message that ended so far is stored, or its write failed. */
 	messagesStored(): Promise<void>;
+	/** Keeps a failure whose turn left the context as the run's outcome for its readers, until the next run starts. */
+	retainTerminalFailure(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
 	/** A forced head-fold event (account failover): held head changes fold at the next request. */
@@ -4594,6 +4598,20 @@ export class TurnRecovery {
 						error: failure instanceof Error ? failure.message : String(failure),
 					}),
 				),
+			// A run can end before it asks the model: a gate such as the cost cap stops it, or its deadline passed during
+			// the backoff. Then no reply ends the saga. A reply that ended since the attempt began does, however late its
+			// settle runs.
+			onEnd: () => {
+				if (this.#retryContinuation !== continuation || this.#repliesEnded !== this.#repliesEndedAtAttempt) return;
+				const closed: Promise<unknown> = this.#retryCancelRequested
+					? this.#endCancelledRetry({ detachExtensions: true })
+					: this.#failRetryAfterLocalContinueError(message, new Error("the run ended without a reply"));
+				void closed.catch(failure =>
+					logger.error("Closing a retry saga after a run without a reply threw", {
+						error: failure instanceof Error ? failure.message : String(failure),
+					}),
+				);
+			},
 		});
 
 		return true;
@@ -4663,6 +4681,8 @@ export class TurnRecovery {
 		if (this.#retryAttempt === 0) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
+		// The retry dropped the failed turn before it asked again: without this, `omp -p` reads a run without an error.
+		this.#host.retainTerminalFailure(message);
 		const localError = error instanceof Error ? error.message : String(error);
 		await this.#closeRetrySaga(
 			{
