@@ -148,6 +148,14 @@ export class Semaphore {
 	}
 
 	/**
+	 * Slots free now: the ceiling less the slots held, never below 0 (a lowered ceiling can sit under the held
+	 * count); `Infinity` when unbounded. An `acquire()` that finds 0 waits for a `release()` or a raised ceiling.
+	 */
+	get available(): number {
+		return Math.max(0, this.#max - this.#current);
+	}
+
+	/**
 	 * Resolves when a slot is available. Pass an `AbortSignal` so callers that
 	 * stop waiting (parent task cancelled, wall-clock budget elapsed) also stop
 	 * occupying a queue slot — otherwise a later `release()` would resolve the

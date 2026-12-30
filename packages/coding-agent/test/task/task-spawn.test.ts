@@ -824,6 +824,233 @@ describe("task spawn routing", () => {
 		expect(secondJob.status).toBe("completed");
 	});
 
+	it("says a spawn that finds every subagent slot held is queued, in its reply and its job's progress, until a slot frees", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const started: string[] = [];
+		const gates = new Map<string, Deferred>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			started.push(id);
+			const gate = deferred();
+			gates.set(id, gate);
+			await gate.promise;
+			return makeResult(id);
+		});
+
+		const manager = createManager();
+		const tool = await TaskTool.create(createSession({ manager, settings: { "task.maxConcurrency": 1 } }));
+
+		const first = await tool.execute("tc-1", { agent: "task", name: "First", task: "Work A." } as TaskParams);
+		const second = await tool.execute("tc-2", { agent: "task", name: "Second", task: "Work B." } as TaskParams);
+		const firstJob = manager.getJob(first.details!.async!.jobId)!;
+		const secondJob = manager.getJob(second.details!.async!.jobId)!;
+		await pollUntil(() => started.length === 1);
+
+		// The spawn that took the free slot reads as an ordinary spawn; the one behind it says why it has not started.
+		expect(getFirstText(first)).not.toContain("queued");
+		expect(getFirstText(second)).toContain(
+			"Spawned agent `Second` (job `Second`), queued: no subagent slot is free (task.maxConcurrency 1); it starts when one frees.",
+		);
+		expect(firstJob.progressText).toBe("Running background task First...");
+		expect(secondJob.progressText).toBe(
+			"Queued for a subagent slot (task.maxConcurrency 1, all held); Second starts when one frees.",
+		);
+
+		gates.get("First")!.resolve();
+		await firstJob.promise;
+		await pollUntil(() => started.length === 2);
+		expect(secondJob.progressText).toBe("Running background task Second...");
+		gates.get("Second")!.resolve();
+		await secondJob.promise;
+		expect(secondJob.status).toBe("completed");
+	});
+
+	it("marks in a batch's spawn reply each spawn that waits for a subagent slot, and only those", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const gates = new Map<string, Deferred>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			const gate = deferred();
+			gates.set(id, gate);
+			await gate.promise;
+			return makeResult(id);
+		});
+
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			createSession({ manager, settings: { "task.maxConcurrency": 2, "task.batch": true } }),
+		);
+
+		const result = await tool.execute("tc-batch", {
+			context: "# Goal\nThree pieces of one change.",
+			tasks: [
+				{ agent: "task", name: "Alpha", task: "Do A." },
+				{ agent: "task", name: "Beta", task: "Do B." },
+				{ agent: "task", name: "Gamma", task: "Do C." },
+			],
+		} as TaskParams);
+		const lines = getFirstText(result).split("\n");
+		expect(lines[0]).toStartWith("Spawned 3 background agents using task.");
+
+		expect(lines.filter(line => line.startsWith("- `"))).toEqual([
+			"- `Alpha` (job `Alpha`)",
+			"- `Beta` (job `Beta`)",
+			"- `Gamma` (job `Gamma`), queued for a subagent slot",
+		]);
+		expect(lines[0]).toContain(
+			"1 of them is queued: no subagent slot is free (task.maxConcurrency 2); it starts when one frees.",
+		);
+
+		await pollUntil(() => gates.size === 2);
+		for (const id of ["Alpha", "Beta"]) gates.get(id)!.resolve();
+		await pollUntil(() => gates.size === 3);
+		gates.get("Gamma")!.resolve();
+		await Promise.all(["Alpha", "Beta", "Gamma"].map(id => manager.getJob(id)!.promise));
+	});
+
+	it("does not call a background spawn queued in a mixed call's reply when it got its slot while the inline spawn ran", async () => {
+		const scoutAgent: AgentDefinition = { ...taskAgent, name: "scout", blocking: true };
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent, scoutAgent],
+			projectAgentsDir: null,
+		});
+		const started: string[] = [];
+		const gates = new Map<string, Deferred>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			started.push(id);
+			const gate = deferred();
+			gates.set(id, gate);
+			await gate.promise;
+			return makeResult(id);
+		});
+
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			createSession({ manager, settings: { "task.maxConcurrency": 1, "task.batch": true } }),
+		);
+		await tool.execute("tc-holder", {
+			context: "# Goal\nHold the only slot.",
+			tasks: [{ agent: "task", name: "Holder", task: "Hold." }],
+		} as TaskParams);
+		await pollUntil(() => started.length === 1);
+
+		const mixed = tool.execute("tc-mixed", {
+			context: "# Goal\nOne inline, one in the background.",
+			tasks: [
+				{ agent: "scout", name: "ScoutX", task: "Research." },
+				{ agent: "task", name: "WorkerX", task: "Build." },
+			],
+		} as TaskParams);
+		await pollUntil(() => manager.getJob("WorkerX") !== undefined);
+		expect(manager.getJob("WorkerX")!.progressText).toBe(
+			"Queued for a subagent slot (task.maxConcurrency 1, all held); WorkerX starts when one frees.",
+		);
+
+		// The background spawn asked for the slot first, so it gets it before the inline one, which the reply waits for.
+		gates.get("Holder")!.resolve();
+		await pollUntil(() => started.includes("WorkerX"));
+		gates.get("WorkerX")!.resolve();
+		await manager.getJob("WorkerX")!.promise;
+		await pollUntil(() => started.includes("ScoutX"));
+		gates.get("ScoutX")!.resolve();
+		const text = getFirstText(await mixed);
+
+		expect(manager.getJob("WorkerX")!.status).toBe("completed");
+		expect(text).toContain("- `WorkerX` (job `WorkerX`)");
+		expect(text).not.toContain("queued");
+	});
+
+	it("marks a spawn queued in its reply when the job manager runs job bodies only after registering them, as a worker thread's does", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const gates = new Map<string, Deferred>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			const gate = deferred();
+			gates.set(id, gate);
+			await gate.promise;
+			return makeResult(id);
+		});
+
+		const manager = createManager();
+		// A worker thread's manager registers the job on the main thread, which runs the body after `register` returns.
+		const register = manager.register.bind(manager);
+		const heldBodies: Deferred[] = [];
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+			register(
+				type,
+				label,
+				async context => {
+					const held = deferred();
+					heldBodies.push(held);
+					await held.promise;
+					return run(context);
+				},
+				options,
+			),
+		);
+		const tool = await TaskTool.create(createSession({ manager, settings: { "task.maxConcurrency": 1 } }));
+
+		const first = await tool.execute("tc-1", { agent: "task", name: "First", task: "Work A." } as TaskParams);
+		const second = await tool.execute("tc-2", { agent: "task", name: "Second", task: "Work B." } as TaskParams);
+
+		expect(heldBodies).toHaveLength(2);
+		expect(getFirstText(first)).not.toContain("queued");
+		expect(getFirstText(second)).toContain(
+			"Spawned agent `Second` (job `Second`), queued: no subagent slot is free (task.maxConcurrency 1); it starts when one frees.",
+		);
+
+		for (const held of heldBodies) held.resolve();
+		await pollUntil(() => gates.has("First"));
+		gates.get("First")!.resolve();
+		await pollUntil(() => gates.has("Second"));
+		gates.get("Second")!.resolve();
+		await Promise.all(["First", "Second"].map(id => manager.getJob(id)!.promise));
+		expect(manager.getJob("Second")!.status).toBe("completed");
+	});
+
+	it("starts no subagent for a spawn whose job the job manager refuses, and gives its subagent slot back", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const subagentRuns: string[] = [];
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			subagentRuns.push(options.id ?? "?");
+			return makeResult(options.id ?? "?");
+		});
+
+		const manager = createManager();
+		// The manager refuses one job as it does at `async.maxJobs`; the spawn's run already holds the only slot.
+		const register = manager.register.bind(manager);
+		let refuse = true;
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			if (!refuse) return register(type, label, run, options);
+			refuse = false;
+			throw new Error("Background job limit reached (1). Wait for running jobs to finish or cancel one.");
+		});
+		const tool = await TaskTool.create(createSession({ manager, settings: { "task.maxConcurrency": 1 } }));
+
+		const refused = await tool.execute("tc-1", { agent: "task", name: "Refused", task: "Work A." } as TaskParams);
+		expect(getFirstText(refused)).toBe(
+			"Failed to start background task job: Refused: Background job limit reached (1). Wait for running jobs to finish or cancel one.",
+		);
+		const next = await tool.execute("tc-2", { agent: "task", name: "Next", task: "Work B." } as TaskParams);
+		await manager.getJob(next.details!.async!.jobId)!.promise;
+
+		expect(manager.getJob("Next")!.status).toBe("completed");
+		expect(subagentRuns).toEqual(["Next"]);
+	});
+
 	it.each([
 		{ mode: "launch", name: "launches a delayed task with the exact live-accepted selector before recording it" },
 		{
