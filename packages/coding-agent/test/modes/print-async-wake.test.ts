@@ -19,6 +19,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { postmortem } from "@oh-my-pi/pi-utils";
 
 function assistant(text: string): AssistantMessage {
 	return { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } as unknown as AssistantMessage;
@@ -290,9 +291,14 @@ describe("print mode async-result wake", () => {
 	});
 });
 
-/** A session whose dispose says each of `lines` to the session manager's wait-notice subscribers. */
-function sessionSayingAtDispose(lines: readonly string[]) {
+/**
+ * A session whose dispose says each of `lines` to the session manager's wait-notice subscribers. With `holdPrompt`
+ * the prompt stays pending until `releasePrompt`, as a turn a signal stops does.
+ */
+function sessionSayingAtDispose(lines: readonly string[], options: { holdPrompt?: boolean } = {}) {
 	const listeners = new Set<(line: string) => void>();
+	const promptStarted = Promise.withResolvers<void>();
+	const promptReleased = Promise.withResolvers<void>();
 	let last: AssistantMessage | undefined;
 	const session = {
 		extensionRunner: undefined,
@@ -322,12 +328,18 @@ function sessionSayingAtDispose(lines: readonly string[]) {
 		waitForIdle: async () => {},
 		prompt: async () => {
 			last = assistant("started");
+			promptStarted.resolve();
+			if (options.holdPrompt) await promptReleased.promise;
 		},
 		dispose: async () => {
 			for (const listener of listeners) for (const line of lines) listener(line);
 		},
 	};
-	return { session: session as unknown as AgentSession };
+	return {
+		session: session as unknown as AgentSession,
+		promptStarted: promptStarted.promise,
+		releasePrompt: () => promptReleased.resolve(),
+	};
 }
 
 /**
@@ -366,6 +378,31 @@ describe("print mode wait lines on a full stderr", () => {
 			`Warning: session ${second}\n`,
 		]);
 		expect(lines.join("")).toBe("started\n");
+	});
+
+	test("a signal's teardown waits for the wait lines its dispose queued behind a full stderr", async () => {
+		captureStdout();
+		const stderr = backpressuredStderr(first);
+		let teardown: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
+		vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
+			if (id === "print-mode-session") teardown = callback;
+			return () => {};
+		});
+		const { session, promptStarted, releasePrompt } = sessionSayingAtDispose([first, second], { holdPrompt: true });
+
+		const run = runPrintMode(session, { mode: "text", messages: ["go"] });
+		await promptStarted;
+		if (!teardown) throw new Error("print mode registered no signal teardown");
+		// Postmortem exits the process as soon as this teardown settles: a line still queued then is never written.
+		await teardown(postmortem.Reason.SIGTERM);
+		const atTeardownEnd = stderr.slice();
+		releasePrompt();
+		await run;
+
+		expect(atTeardownEnd.filter(chunk => chunk.includes("for this session's writes"))).toEqual([
+			`Warning: session ${first}\n`,
+			`Warning: session ${second}\n`,
+		]);
 	});
 });
 

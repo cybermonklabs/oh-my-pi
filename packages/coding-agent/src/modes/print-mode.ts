@@ -165,6 +165,46 @@ class SerialStdout {
 }
 
 /**
+ * Serialized print-mode stderr lines (persistence diagnostics, a session's wait lines, MCP readiness).
+ *
+ * process.stderr.write is fire-and-forget as well: a line buffered behind a full pipe is still undelivered when the
+ * process ends. Each line is written once the one before it was accepted (`drain` on a full pipe), and both ends of a
+ * run wait on {@link drained}: the return of {@link runPrintMode}, and a signal's teardown, after which postmortem
+ * exits at once.
+ */
+class SerialStderr {
+	#tail: Promise<void> = Promise.resolve();
+
+	writeLine(line: string): void {
+		this.#tail = this.#tail
+			.then(async () => {
+				if (process.stderr.write(`${line}\n`)) return;
+				const { promise, resolve } = Promise.withResolvers<void>();
+				// A closed stream never emits `drain`; resolve on error/close too so
+				// an undeliverable diagnostic cannot strand the tail.
+				const settle = (): void => {
+					process.stderr.off("drain", settle);
+					process.stderr.off("error", settle);
+					process.stderr.off("close", settle);
+					resolve();
+				};
+				process.stderr.on("drain", settle);
+				process.stderr.on("error", settle);
+				process.stderr.on("close", settle);
+				await promise;
+			})
+			// A stderr that throws (EPIPE) must not poison the tail: it would skip
+			// every later diagnostic and reject the awaited tail.
+			.catch(() => {});
+	}
+
+	/** Settles once every line written so far was accepted, or its stream failed or closed; never rejects. */
+	drained(): Promise<void> {
+		return this.#tail;
+	}
+}
+
+/**
  * Run in print (single-shot) mode.
  *
  * Sends prompts, writes the selected output format, disposes the session, and
@@ -172,6 +212,7 @@ class SerialStdout {
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<number> {
 	const stdout = new SerialStdout();
+	const stderr = new SerialStderr();
 	// A signal (SIGINT/SIGTERM/SIGHUP) landing mid-turn drives the exit code
 	// through postmortem (130/143/129). Record the reason so the aborted-response
 	// branch below never races that with its own ordinary failure status.
@@ -186,14 +227,22 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		} catch (error) {
 			// The disposal failure stays primary; a write error behind it is secondary.
 			await stdout.drained().catch(() => {});
+			await stderr.drained();
 			throw error;
 		}
-		await stdout.drained();
+		try {
+			await stdout.drained();
+		} finally {
+			// What dispose said on stderr (a wait it held, a store failure) can be queued behind a full pipe, and
+			// postmortem exits once this callback settles: a line still queued then is never written. Postmortem's
+			// cleanup deadline bounds this wait for a stderr nobody reads.
+			await stderr.drained();
+		}
 	});
 	// The storage provider's warnings go to stderr: stdout is the answer (or the JSON stream).
 	const detachStorageWarnings = attachStorageUserWarnings(writeStorageWarningToStderr);
 	try {
-		return await runPrintModeCore(session, options, stdout, () => signalReason !== undefined);
+		return await runPrintModeCore(session, options, stdout, stderr, () => signalReason !== undefined);
 	} finally {
 		detachStorageWarnings();
 		cancelSignalTeardown();
@@ -204,6 +253,7 @@ async function runPrintModeCore(
 	session: AgentSession,
 	options: PrintModeOptions,
 	stdout: SerialStdout,
+	stderr: SerialStderr,
 	signalTeardownActive: () => boolean,
 ): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages, printThoughts, planYolo = false } = options;
@@ -230,33 +280,9 @@ async function runPrintModeCore(
 			}
 		: undefined;
 
-	// process.stderr.write is fire-and-forget as well: a diagnostic buffered
-	// behind a backpressured pipe would still be undelivered when runPrintMode
-	// returns, and the caller drains stdout only. Serialize the persistence
-	// diagnostics and await the tail before returning.
-	let stderrTail: Promise<void> = Promise.resolve();
-	const writeStderrLine = (line: string): void => {
-		stderrTail = stderrTail
-			.then(async () => {
-				if (process.stderr.write(`${line}\n`)) return;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				// A closed stream never emits `drain`; resolve on error/close too so
-				// an undeliverable diagnostic cannot strand the tail.
-				const settle = (): void => {
-					process.stderr.off("drain", settle);
-					process.stderr.off("error", settle);
-					process.stderr.off("close", settle);
-					resolve();
-				};
-				process.stderr.on("drain", settle);
-				process.stderr.on("error", settle);
-				process.stderr.on("close", settle);
-				await promise;
-			})
-			// A stderr that throws (EPIPE) must not poison the tail: it would skip
-			// every later diagnostic and reject the awaited tail below.
-			.catch(() => {});
-	};
+	// Every stderr line of the run goes through `stderr`, in order and with backpressure; the run waits for it before it
+	// returns, and a signal's teardown waits for it before postmortem exits.
+	const writeStderrLine = (line: string): void => stderr.writeLine(line);
 	// Route slash input through the shared dispatcher so builtins run locally
 	// (e.g. `/mcp reauth <name>` opens the browser) instead of prompting the
 	// model with the literal text. Unknown or non-slash input falls through to
@@ -727,7 +753,7 @@ async function runPrintModeCore(
 			// The store is still failing at teardown, so this is the moment the
 			// transcript stops being retryable and becomes lost.
 			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
-			await stderrTail;
+			await stderr.drained();
 		}
 	}
 
@@ -744,7 +770,7 @@ async function runPrintModeCore(
 		}
 	}
 
-	await stderrTail;
+	await stderr.drained();
 	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
 	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
 	if (
