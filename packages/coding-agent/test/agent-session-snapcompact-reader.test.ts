@@ -36,6 +36,10 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { readFromCutInThisFile } from "./helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const REASONING = "PRIVATE-REASONING";
 const PLAIN_LEGEND = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";

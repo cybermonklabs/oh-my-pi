@@ -10,6 +10,10 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { appendConfig, cleanUp, FakeBank, Process, startClock, stopClock, tempDir } from "../hindsight-retain-harness";
 import { MemoryReadCounter, MemoryWindowFileStorage, type ReadCounts } from "../helpers/memory-window-store";
 import { assistant, FullReadStorage, KiB, pathSince, user, withoutResumeRecords } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 /** Requests and replies of about 3.9 KB each, `label` and their number in their text, until the file holds `bytes` more. */
 function pad(manager: SessionManager, bytes: number, label: string): string[] {

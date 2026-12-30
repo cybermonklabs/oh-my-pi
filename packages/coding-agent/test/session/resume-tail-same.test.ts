@@ -25,6 +25,10 @@ import {
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const SHAPES: readonly NewestCompaction[] = [
 	"keeps",

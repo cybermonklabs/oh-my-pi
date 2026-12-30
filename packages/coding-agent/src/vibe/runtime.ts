@@ -104,7 +104,10 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<
+				SessionManager,
+				"appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState" | "withHistory"
+			>
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
@@ -710,49 +713,58 @@ export class VibeSessionRegistry {
 		if (!sessionFile || !sessionManager) return 0;
 		const scope = this.ownerScope(session);
 		const childStorage = sessionTreeStorage(session);
-		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
-		const terminalIntents = new Map<string, VibeTombstoneReason>();
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			if (event.action === "spawn") allSpawns.set(event.id, event);
-			else if (event.action === "tombstone") terminalIntents.set(event.id, event.reason);
-			else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
-				terminalIntents.delete(event.id);
+		// The lifecycle records lie anywhere in the journal, so also before the newest compaction's cut of a session a
+		// resume read from that compaction on, whose getEntries() and getBranch() refuse until loadHistory() has read
+		// those entries: withHistory reads them and reads the records again.
+		const readLifecycle = () => {
+			const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
+			const terminalIntents = new Map<string, VibeTombstoneReason>();
+			for (const entry of sessionManager.getEntries()) {
+				if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+				const event = parseLifecycleEvent(entry.data);
+				if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+				if (event.action === "spawn") allSpawns.set(event.id, event);
+				else if (event.action === "tombstone") terminalIntents.set(event.id, event.reason);
+				else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
+					terminalIntents.delete(event.id);
+				}
 			}
-		}
 
-		const candidates = new Map<string, VibeRestoreCandidate>();
-		for (const entry of sessionManager.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			const eventTime = Date.parse(entry.timestamp);
-			if (event.action === "spawn") {
-				candidates.set(event.id, {
-					spawn: event,
-					turnCount: 0,
-					lastActivityAt: Number.isFinite(eventTime) ? eventTime : event.createdAt,
-					inFlight: false,
-				});
-				continue;
+			const candidates = new Map<string, VibeRestoreCandidate>();
+			for (const entry of sessionManager.getBranch()) {
+				if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+				const event = parseLifecycleEvent(entry.data);
+				if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+				const eventTime = Date.parse(entry.timestamp);
+				if (event.action === "spawn") {
+					candidates.set(event.id, {
+						spawn: event,
+						turnCount: 0,
+						lastActivityAt: Number.isFinite(eventTime) ? eventTime : event.createdAt,
+						inFlight: false,
+					});
+					continue;
+				}
+				const candidate = candidates.get(event.id);
+				if (!candidate) continue;
+				candidate.lastActivityAt = Number.isFinite(eventTime) ? eventTime : candidate.lastActivityAt;
+				if (event.action === "turn-started" && event.turn >= candidate.turnCount) {
+					candidate.turnCount = event.turn;
+					candidate.inFlight = true;
+				} else if (event.action === "turn-settled" && event.turn >= candidate.turnCount) {
+					candidate.turnCount = event.turn;
+					candidate.inFlight = false;
+				} else if (event.action === "tombstone") {
+					candidate.tombstoneReason = event.reason;
+				} else if (event.action === "tombstone-revoked" && candidate.tombstoneReason === "mode-exit") {
+					candidate.tombstoneReason = undefined;
+				}
 			}
-			const candidate = candidates.get(event.id);
-			if (!candidate) continue;
-			candidate.lastActivityAt = Number.isFinite(eventTime) ? eventTime : candidate.lastActivityAt;
-			if (event.action === "turn-started" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = true;
-			} else if (event.action === "turn-settled" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = false;
-			} else if (event.action === "tombstone") {
-				candidate.tombstoneReason = event.reason;
-			} else if (event.action === "tombstone-revoked" && candidate.tombstoneReason === "mode-exit") {
-				candidate.tombstoneReason = undefined;
-			}
-		}
+			return { allSpawns, terminalIntents, candidates };
+		};
+		const { allSpawns, terminalIntents, candidates } = sessionManager.withHistory
+			? await sessionManager.withHistory(readLifecycle)
+			: readLifecycle();
 
 		for (const id of terminalIntents.keys()) {
 			const spawn = allSpawns.get(id);

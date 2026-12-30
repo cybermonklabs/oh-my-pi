@@ -11,7 +11,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { MASK_WALK_RUN } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
@@ -19,8 +21,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ColdMemoryWarningProbeResult } from "../fixtures/cold-memory-warning-probe";
 import { HAS_PROC_FD, isUnder } from "../helpers/open-descriptors";
+
+const warningProbePath = path.join(import.meta.dir, "../fixtures/cold-memory-warning-probe.ts");
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** Words of a body: varied enough that a block of them does not shrink to nothing, as session text does not. */
@@ -151,24 +156,36 @@ describe("older bodies kept compressed in memory when no store file can be used"
 		vi.restoreAllMocks();
 	});
 
-	// First in the file: the warning is once per process. An operator whose TMPDIR is broken must learn
-	// why the session holds its older bodies in memory, without one warning per session.
+	// An operator whose TMPDIR is broken must learn why the session holds its older bodies in memory, without one
+	// warning per session. The warning is once per process, and a test file that ran earlier in this one may have
+	// logged it already, so the resumes run in a child process of their own.
 	it("warns once, naming why the store could not be made, however many sessions resume", async () => {
 		using dir = TempDir.createSync("@omp-cold-memory-");
+		// The child resolves its arguments from its own working directory, so every path it gets is absolute: a
+		// relative TMPDIR makes the temporary directory's path relative.
+		const root = dir.absolute();
 		const { entries } = compactedSession(4, 4096);
-		const file = await writeSession(dir.path(), entries);
-		vi.spyOn(os, "tmpdir").mockReturnValue(unusableTmp(dir.path()));
-		const warn = vi.spyOn(logger, "warn");
+		const file = await writeSession(root, entries);
+		// The child starts in the test's directory: at the repository root Bun would load its `.env`, which can point
+		// the child at the developer's own caches.
+		const child = Bun.spawn([process.execPath, warningProbePath, unusableTmp(root), file], {
+			cwd: root,
+			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const result = JSON.parse(stdout) as ColdMemoryWarningProbeResult;
 
-		for (let resume = 0; resume < 2; resume++) {
-			const manager = await open(file);
-			expect(manager.coldStoreStats().storeInMemory).toBe(true);
-			await manager.close();
-		}
-
-		const warnings = warn.mock.calls.filter(([message]) => String(message).includes("compressed in memory"));
+		expect(result.storeInMemory).toEqual([true, true]);
+		const warnings = result.warnings.filter(({ message }) => message.includes("compressed in memory"));
 		expect(warnings).toHaveLength(1);
-		expect(JSON.stringify(warnings[0]?.[1])).toContain("ENOTDIR");
+		expect(warnings[0]?.context).toContain("ENOTDIR");
 	});
 
 	// A host whose TMPDIR is unusable would otherwise hold every older body of a long session whole,
@@ -321,4 +338,83 @@ describe("older bodies kept compressed in memory when no store file can be used"
 			}
 		},
 	);
+
+	// Last in this block, after the warning test: forcing the in-memory store spends the store's once-per-process
+	// open-failure warning. The afterEach above restores the spies, also when open or close throws.
+	it("decompresses each block of a memory-backed store about once per pass when the mask walk reads every record", async () => {
+		using dir = TempDir.createSync("@omp-mask-walk-blocks-");
+		const secret = "zq9-synthetic-service-4821-walk";
+		const lines: object[] = [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "walk",
+				timestamp: "2026-01-01T00:00:00.000Z",
+				cwd: dir.path(),
+			},
+		];
+		let parentId: string | null = null;
+		const count = 2 * MASK_WALK_RUN + 500;
+		for (let index = 0; index < count; index++) {
+			const text = `${index} ${Array.from({ length: 900 }, (_, word) => `w${(word * 7 + index) % 997}`).join(" ")}`;
+			lines.push({
+				type: "message",
+				id: `m${index}`,
+				parentId,
+				timestamp: "2026-01-01T00:00:00.000Z",
+				message: { role: "user", content: text, timestamp: 1 },
+			});
+			parentId = `m${index}`;
+		}
+		lines.push({
+			type: "message",
+			id: "keep",
+			parentId,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message: { role: "user", content: "kept", timestamp: 1 },
+		});
+		// A stored compaction without a record: the bodies before it are cold, and the next compaction walks them all.
+		lines.push({
+			type: "compaction",
+			id: "c1",
+			parentId: "keep",
+			timestamp: "2026-01-01T00:00:00.000Z",
+			summary: "before",
+			firstKeptEntryId: "keep",
+			tokensBefore: 1000,
+		});
+		const file = path.join(dir.path(), "session.jsonl");
+		await Bun.write(file, lines.map(line => `${JSON.stringify(line)}\n`).join(""));
+		// No store file can be made: the session keeps its older bodies in compressed blocks in memory.
+		const blocker = path.join(dir.path(), "not-a-directory");
+		fs.writeFileSync(blocker, "");
+		vi.spyOn(os, "tmpdir").mockReturnValue(path.join(blocker, "tmp"));
+		const agentDir = path.join(dir.path(), "agent");
+		fs.mkdirSync(agentDir, { recursive: true });
+		const masker = new storeMask.SessionStoreMasker({ env: () => ({ SERVICE_API_KEY: secret }), agentDir });
+		vi.spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(masker);
+		const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			manager.setStoreMasking({ enabled: () => true, agentDir });
+			// The walk reads more than two runs: a span past the span limit.
+			manager.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
+			expect(manager.coldStoreStats().storeInMemory).toBe(true);
+			const decompress = Bun.zstdDecompressSync;
+			let decompressions = 0;
+			vi.spyOn(Bun, "zstdDecompressSync").mockImplementation(((data: Parameters<typeof decompress>[0]) => {
+				decompressions++;
+				return decompress(data);
+			}) as typeof decompress);
+			const id = manager.appendCompaction("summary", undefined, "keep", 1000);
+			expect(Object.hasOwn(manager.getEntry(id)!, "resume")).toBe(true);
+			// Two passes (the mask walk and the copies) over the blocks, and a block more at each turn between runs. A walk
+			// that alternated ends one entry at a time decompressed about one block per entry.
+			expect(decompressions).toBeGreaterThan(0);
+			expect(decompressions).toBeLessThan(count / 20);
+		} finally {
+			await manager.close();
+		}
+	});
 });

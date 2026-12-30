@@ -29,6 +29,10 @@ import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 

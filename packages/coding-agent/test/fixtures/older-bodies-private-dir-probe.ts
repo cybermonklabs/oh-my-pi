@@ -20,7 +20,7 @@ import * as path from "node:path";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getLogsDir, logger } from "@oh-my-pi/pi-utils";
 import { withoutAccountId } from "../helpers/account-id";
 import { StreamingMemoryBackend } from "../helpers/memory-session-backend";
 
@@ -39,6 +39,10 @@ export interface OlderBodiesProbeResult {
 
 const [scenario, tmp, file] = process.argv.slice(2);
 if (!scenario || !tmp || !file) throw new Error("usage: older-bodies-private-dir-probe.ts <scenario> <tmp> <session>");
+// A test process logs to `omp-test-logs-<uid>` under `os.tmpdir()` (getLogsDir), which the logger makes at its
+// first record. Fix that directory now, while `os.tmpdir()` and the account id are the real ones, so the
+// directory standing for `os.tmpdir()` holds only what the store and the spool put there.
+logger.setTransports({ file: getLogsDir() });
 if (scenario === "no-account-id") withoutAccountId();
 if (scenario === "other-account") {
 	const uid = process.getuid?.();

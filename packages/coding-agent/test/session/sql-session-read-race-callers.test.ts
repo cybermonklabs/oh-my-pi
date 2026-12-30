@@ -33,6 +33,10 @@ import {
 	startedByOlderWriter,
 } from "./chunked-read-race";
 import { type LeaseDb, openLeaseDb, STILL } from "./sql-session-lease-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 /** The body the session holds when a read starts, and the one the older release re-creates it as after the first chunk. */
 const BEFORE = sharedPadBody("first", "b");

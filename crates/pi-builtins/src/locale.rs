@@ -1820,6 +1820,9 @@ fn start_locale_utility(
 				libc::syscall(libc::SYS_write, score, b"1000".as_ptr(), 4_usize);
 				libc::syscall(libc::SYS_close, score);
 			}
+			// And the nice value of tool processes, best effort: this child's
+			// one thread is the one that execs.
+			crate::host::lower_tool_priority();
 			libc::execve(program.as_ptr(), argv.as_ptr().cast(), envp.as_ptr().cast());
 			libc::_exit(CHILD_NO_PROGRAM);
 		}

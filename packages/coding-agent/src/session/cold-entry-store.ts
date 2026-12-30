@@ -5,8 +5,8 @@
  * full collections that record reads and a load's writes share.
  */
 import * as fs from "node:fs";
+import * as jsc from "bun:jsc";
 import { logger } from "@oh-my-pi/pi-utils";
-import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
@@ -33,7 +33,7 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
 /**
- * Record bytes read back, or written by a load, between two full collections.
+ * Record bytes read back, or written by a load, between two paced collections.
  * One synchronous loop over many cold entries (an extension reading every
  * message's content at a session start) would otherwise pile up the parse
  * garbage of every record it reads before the engine collects any of it, and
@@ -43,15 +43,44 @@ const WRITE_BATCH_BYTES = 1024 * 1024;
  * about two; 32 and 64 MiB peaked higher.
  */
 const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
+/**
+ * A full collection waits until the records read since the last one reach the heap in use after it, divided by this,
+ * and at least {@link COLLECT_AFTER_RECORD_BYTES}; the paced collections between are eden collections. A full
+ * collection marks the whole live heap: with 1.3 GiB live it took about 330 ms, an eden one 8-16 ms. At one full
+ * collection per 16 MiB, a resume-record build that read 3.9 GB of records in a session holding about 3 GiB spent more
+ * than half of a 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about
+ * 830 MiB, this pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s
+ * this way against 18 s with a full collection every 16 MiB.
+ */
+const FULL_COLLECTION_HEAP_DIVISOR = 4;
 /** Record bytes counted since the last collection the pacing ran, across stores. */
 let recordBytesSinceCollection = 0;
+/** Record bytes counted since the last full collection the pacing ran. */
+let recordBytesSinceFullCollection = 0;
+/** Record bytes after which the pacing runs its next full collection ({@link FULL_COLLECTION_HEAP_DIVISOR}). */
+let fullCollectionAfterBytes = COLLECT_AFTER_RECORD_BYTES;
 
-/** Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, run a full collection and count again. */
+/**
+ * Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, collect and count again: a full collection once
+ * the bytes since the last full one reach {@link fullCollectionAfterBytes}, else an eden collection, which takes the
+ * young garbage a record read leaves at a cost that follows that garbage rather than the live heap. The eden
+ * collection is asked for by name: `Bun.gc(false)` lets the engine choose the scope, and it may choose a full one.
+ */
 export function paceCollection(bytes: number): void {
 	recordBytesSinceCollection += bytes;
+	recordBytesSinceFullCollection += bytes;
 	if (recordBytesSinceCollection < COLLECT_AFTER_RECORD_BYTES) return;
 	recordBytesSinceCollection = 0;
+	if (recordBytesSinceFullCollection < fullCollectionAfterBytes) {
+		jsc.edenGC();
+		return;
+	}
+	recordBytesSinceFullCollection = 0;
 	Bun.gc(true);
+	fullCollectionAfterBytes = Math.max(
+		COLLECT_AFTER_RECORD_BYTES,
+		process.memoryUsage().heapUsed / FULL_COLLECTION_HEAP_DIVISOR,
+	);
 }
 
 /** Where one entry's record lives, read from the entry's hidden slots. */
@@ -125,6 +154,70 @@ interface CachedRecord {
 }
 
 /**
+ * The materialized records a store keeps: at most {@link CACHE_ENTRIES}, together at most {@link CACHE_BYTES}, the
+ * least recently used evicted first and a record larger than {@link CACHE_BYTES} not kept. They are held in two arrays
+ * in use order, not in a `Map`: a `Map` that has lived through collections keeps many of the records it dropped
+ * reachable to the engine's eden collections, which promote them to the old heap, where only a full collection takes
+ * them. Reading 2,000 records through a store's cache and then running one eden collection left 1,554 of them alive
+ * with a `Map`, and 9 with these arrays: the 8 the cache keeps and one more.
+ */
+class RecordCache {
+	/** The cached records' offsets, least recently used first. */
+	readonly #offsets: number[] = [];
+	/** The cached records, in the order of {@link #offsets}. */
+	readonly #records: CachedRecord[] = [];
+	#bytes = 0;
+
+	/** The record at `offset`, made the most recently used. */
+	get(offset: number): CachedRecord | undefined {
+		const at = this.#offsets.indexOf(offset);
+		if (at < 0) return undefined;
+		const record = this.#records[at]!;
+		const last = this.#offsets.length - 1;
+		if (at !== last) {
+			this.#offsets.copyWithin(at, at + 1);
+			this.#records.copyWithin(at, at + 1);
+			this.#offsets[last] = offset;
+			this.#records[last] = record;
+		}
+		return record;
+	}
+
+	/** Keep `record` at `offset` as the most recently used, evicting the least recently used to make room. */
+	set(offset: number, record: CachedRecord): void {
+		this.delete(offset);
+		if (record.bytes > CACHE_BYTES) return;
+		while (
+			this.#offsets.length >= CACHE_ENTRIES ||
+			(this.#offsets.length > 0 && this.#bytes + record.bytes > CACHE_BYTES)
+		) {
+			this.#removeAt(0);
+		}
+		this.#offsets.push(offset);
+		this.#records.push(record);
+		this.#bytes += record.bytes;
+	}
+
+	/** Drop the record at `offset`, if kept. */
+	delete(offset: number): void {
+		const at = this.#offsets.indexOf(offset);
+		if (at >= 0) this.#removeAt(at);
+	}
+
+	clear(): void {
+		this.#offsets.length = 0;
+		this.#records.length = 0;
+		this.#bytes = 0;
+	}
+
+	#removeAt(at: number): void {
+		this.#bytes -= this.#records[at]!.bytes;
+		this.#offsets.splice(at, 1);
+		this.#records.splice(at, 1);
+	}
+}
+
+/**
  * One loaded manager's records of cold entries, with one of two backings.
  * Normally a file under `os.tmpdir()/omp-cold-<uid>/`, a directory the account
  * owns alone, unlinked as soon as it is open (its disk is freed when the
@@ -171,15 +264,8 @@ export class ColdEntryStore {
 	#holders = 0;
 	/** Whether an entry that stayed whole because its record could not be made was reported. */
 	#recordFailureLogged = false;
-	/**
-	 * Materialized records by offset, each counted with its images resolved; a
-	 * record larger than {@link CACHE_BYTES} so counted is not kept.
-	 */
-	readonly #cache = new LRUCache<number, CachedRecord>({
-		max: CACHE_ENTRIES,
-		maxSize: CACHE_BYTES,
-		sizeCalculation: cached => cached.bytes,
-	});
+	/** Materialized records by offset ({@link RecordCache}), each counted with its images resolved. */
+	readonly #cache = new RecordCache();
 	#materializations = 0;
 	#hydrations = 0;
 

@@ -1317,14 +1317,51 @@ interface TitleInput {
  * a message a compaction summarized.
  */
 interface PersistedMessageKeys {
-	/** The (session file, leaf id) the index describes; any other means it is stale. */
+	/**
+	 * The session file and the entries' body and read revisions ({@link SessionManager.bodyRevision},
+	 * {@link SessionManager.readRevision}) the keys were read at. Any other means an entry the keys were read
+	 * from may hold another message now (an in-place rewrite can change a timestamp, so a key), and the index
+	 * is built again.
+	 */
+	source: string;
+	/** `source` and the leaf id the index describes; any other means it is stale. */
 	anchor: string;
+	/** The id of the first entry from the cut on, `null` for a branch that had none. */
+	cutEntryId: string | null;
+	/**
+	 * How many entries from the cut on the keys cover, and the id of the last of them. The keys are those of
+	 * exactly these entries: every path that adds a key moves both.
+	 */
+	covered: number;
+	coveredLeafId: string | undefined;
 	keys: Set<string>;
 	/**
 	 * The newest timestamp of a message entry before the cut. A key holds its
 	 * message's timestamp, so a message stamped later matches no entry there.
 	 */
 	newestBeforeCut: number;
+}
+
+/**
+ * The most entries {@link AgentSession} walks back from an append's new leaf to cover them in the persisted-key
+ * index. An append writes the message and at most the digest records a reply writes ahead of it; a longer chain
+ * (an observer that selected another branch during the append, or a malformed parent link) leaves the index stale.
+ */
+const MAX_APPEND_COVER_WALK = 16;
+
+/**
+ * The persistence keys of the message entries of `entries` from `from` on. Reading a cold entry's body can throw;
+ * the caller adds the keys to an index only once all of them are read.
+ */
+function persistenceKeysOf(entries: readonly SessionEntry[], from: number): string[] {
+	const keys: string[] = [];
+	for (let position = from; position < entries.length; position++) {
+		const entry = entries[position]!;
+		if (entry.type !== "message") continue;
+		const key = sessionMessagePersistenceKey(entry.message);
+		if (key !== undefined) keys.push(key);
+	}
+	return keys;
 }
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
@@ -6604,10 +6641,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * Coherency is anchor-based, not invalidation-based: every branch mutation
 	 * (rewind, branch switch, new session, custom-entry append, compaction)
-	 * changes the session manager's leaf id or session file, so a stale index is
-	 * rebuilt here. No mutation call site has to remember to invalidate
-	 * anything; a compaction also drops the index at once, so a session left idle
-	 * after it keeps no key of the messages it summarized.
+	 * changes the session manager's leaf id or session file, and an entry
+	 * changed in place or read in whole again changes its body or read
+	 * revision, so a stale index is brought up to date here. No mutation call
+	 * site has to remember to invalidate anything. A compaction that session
+	 * maintenance commits also drops the index at once (`releaseBeforeCut`), so
+	 * a session left idle after it keeps no key of the messages it summarized;
+	 * a compaction appended any other way leaves the index to its next use,
+	 * which builds it again when the cut moved and extends it otherwise.
+	 *
+	 * A stale index whose source (the session file and the two revisions) and
+	 * cut still hold, and whose last covered entry is still at its place on
+	 * the branch from the cut, describes a prefix of that branch: a branch is
+	 * a parent chain, so the entries from the cut to that entry are the ones
+	 * it covered, with the bodies it read. The entries after it are indexed,
+	 * and the rest is kept, the newest time before the cut too, since the
+	 * entries before the cut are the same. Any other change builds it again.
+	 * An entry another path appends (an extension's custom entry, a model
+	 * change) moves the leaf between two persisted messages; building the index
+	 * again from the cut for each one cost a long session about 120 ms of
+	 * main-thread time, several times per turn.
+	 *
+	 * The index is stored only once it holds every key it covers: reading a
+	 * cold entry's body can fail, and an index stored before its keys were read
+	 * would answer for entries it never read.
 	 *
 	 * Pre-#3629 the equivalent was `sessionManager.getBranch()` called twice
 	 * per turn message, each call rebuilding the path via O(n²) `unshift` and
@@ -6616,32 +6673,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `ui.loop-blocked` warnings in the bug report.
 	 */
 	#ensurePersistedMessageKeys(): PersistedMessageKeys {
-		const anchor = this.#persistedMessageKeysAnchor();
-		let cache = this.#persistedMessageKeys;
-		if (cache === undefined || cache.anchor !== anchor) {
-			cache = this.#buildPersistedMessageKeys(anchor);
-			this.#persistedMessageKeys = cache;
-		}
-		return cache;
-	}
-
-	#persistedMessageKeysAnchor(): string {
-		return `${this.sessionManager.getSessionFile() ?? ""}\u0000${this.sessionManager.getLeafId() ?? ""}`;
-	}
-
-	#buildPersistedMessageKeys(anchor: string): PersistedMessageKeys {
+		const source = this.#persistedMessageKeysSource();
+		const anchor = this.#persistedMessageKeysAnchor(source);
+		const previous = this.#persistedMessageKeys;
+		if (previous?.anchor === anchor) return previous;
 		const fromCut = this.sessionManager.getBranchFromCut();
-		const newestBeforeCut =
-			this.sessionManager.readReducer(turnPersistenceReducer, {
-				cutEntryId: fromCut[0]?.id ?? null,
-			}).beforeCut ?? Number.NEGATIVE_INFINITY;
-		const keys = new Set<string>();
-		for (const entry of fromCut) {
-			if (entry.type !== "message") continue;
-			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
+		const cutEntryId = fromCut[0]?.id ?? null;
+		const extend =
+			previous !== undefined &&
+			previous.source === source &&
+			previous.cutEntryId === cutEntryId &&
+			previous.covered <= fromCut.length &&
+			(previous.covered === 0 || fromCut[previous.covered - 1]!.id === previous.coveredLeafId);
+		const newestBeforeCut = extend
+			? previous.newestBeforeCut
+			: (this.sessionManager.readReducer(turnPersistenceReducer, { cutEntryId }).beforeCut ??
+				Number.NEGATIVE_INFINITY);
+		const added = persistenceKeysOf(fromCut, extend ? previous.covered : 0);
+		const keys = extend ? previous.keys : new Set<string>();
+		for (const key of added) keys.add(key);
+		const index: PersistedMessageKeys = {
+			source,
+			anchor,
+			cutEntryId,
+			covered: fromCut.length,
+			coveredLeafId: fromCut.at(-1)?.id,
+			keys,
+			newestBeforeCut,
+		};
+		this.#persistedMessageKeys = index;
+		return index;
+	}
+
+	/** {@link PersistedMessageKeys.source} as the session manager stands now. */
+	#persistedMessageKeysSource(): string {
+		const { sessionManager } = this;
+		return `${sessionManager.getSessionFile() ?? ""}\u0000${sessionManager.bodyRevision}\u0000${sessionManager.readRevision}`;
+	}
+
+	#persistedMessageKeysAnchor(source = this.#persistedMessageKeysSource()): string {
+		return `${source}\u0000${this.sessionManager.getLeafId() ?? ""}`;
+	}
+
+	/**
+	 * Extends `index`, current at the leaf an append started from, over the entries the append put after that leaf
+	 * (the message, and the digest records a reply writes ahead of it): their keys, their count and the last id.
+	 * Moving the anchor alone would leave the covered entries behind the leaf, so a later rewind to the last of
+	 * them would keep the keys of entries no longer on the branch. The entries are found by their parent links from
+	 * `leafId` back to the last covered entry, so the cost follows the append: the branch view can be stale with the
+	 * leaf in place (a write off the branch, such as a late usage record), and reading it would build it again over
+	 * every loaded entry. Meeting the last covered entry shows the entries walked are the branch after the covered
+	 * prefix. The walk gives up, leaving the index stale for its next use to bring up to date, when the source
+	 * changed, the leaf is not `leafId`, the chain leaves the loaded entries, holds a compaction (which can move the
+	 * cut), or runs past {@link MAX_APPEND_COVER_WALK} entries without meeting it.
+	 */
+	#coverAppendedEntries(index: PersistedMessageKeys, leafId: string): void {
+		const { sessionManager } = this;
+		if (index.source !== this.#persistedMessageKeysSource() || sessionManager.getLeafId() !== leafId) return;
+		// Without a covered entry, the index described an empty branch: the append wrote the whole branch.
+		const stop = index.coveredLeafId ?? null;
+		const appended: SessionEntry[] = [];
+		let id: string | null = leafId;
+		while (id !== stop) {
+			if (appended.length === MAX_APPEND_COVER_WALK) return;
+			const entry: SessionEntry | undefined = id === null ? undefined : sessionManager.getLoadedEntry(id);
+			if (entry === undefined || entry.type === "compaction") return;
+			appended.push(entry);
+			id = entry.parentId;
 		}
-		return { anchor, keys, newestBeforeCut };
+		for (const key of persistenceKeysOf(appended, 0)) index.keys.add(key);
+		index.covered += appended.length;
+		index.coveredLeafId = leafId;
+		index.anchor = this.#persistedMessageKeysAnchor();
 	}
 
 	/**
@@ -6694,9 +6797,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
-		const cache = this.#persistedMessageKeys;
-		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
-		// A digest entry carries no persistence key, so the memo stays valid across it.
+		const index = this.#persistedMessageKeys;
+		const wasFresh = index !== undefined && index.anchor === this.#persistedMessageKeysAnchor();
+		// The digest records a reply writes ahead of it are covered with it (#coverAppendedEntries).
 		if (message.role === "assistant") {
 			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
 			if (
@@ -6712,11 +6815,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
-		const key = sessionMessagePersistenceKey(message);
-		if (wasFresh && cache && key) {
-			cache.keys.add(key);
-			cache.anchor = this.#persistedMessageKeysAnchor();
-		}
+		if (wasFresh) this.#coverAppendedEntries(index, entryId);
 		return entryId;
 	}
 
@@ -10432,7 +10531,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		if (!options.keepTranscript) this.sessionManager.releaseRetainedEntries();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
 	}
@@ -10571,7 +10670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// newSession()).
 		this.#clearCheckpointRuntimeState();
 		this.#clearSessionScopedToolState();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 
 		// Rotate provider-side session state so a provider that keeps conversation
 		// history server-side starts a brand-new exchange rather than resuming the
@@ -11734,7 +11833,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
+			// With no prompt to apply, the pass claims the session before this call returns, as handoff does.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
 			return this.#maintenance.compact(customInstructions, options);
 		});
 	}
@@ -18248,7 +18348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 
@@ -18915,7 +19015,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
+			// With no prompt to apply, the handoff claims the session before this call returns: a prompt sent
+			// next waits for its compaction instead of starting on the history the handoff replaces.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
 			return this.#maintenance.handoff(customInstructions, options);
 		});
 	}
@@ -20667,7 +20769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
-			this.#maintenance.clearPrefixToolCalls();
+			this.#maintenance.clearConversationCaches();
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState();
 			}
@@ -21040,7 +21142,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// Both manager calls replace the old entries before they write the new journal, so
 				// release what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As on a switch: the outgoing session's background jobs share this agent id, so their
@@ -21192,7 +21294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager replaces the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the

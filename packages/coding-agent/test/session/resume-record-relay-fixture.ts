@@ -137,6 +137,8 @@ export function longSession(
 ) {
 	setSystemTime(new Date(START));
 	const session = SessionManager.inMemory();
+	// Days of cards: spans past the span limit, so the size cap decides.
+	session.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 	const id = session.getSessionId();
 	session.appendModelChange("anthropic/claude-opus-4-5");
 	session.appendCustomEntry(kinds.managed, { session_id: id });

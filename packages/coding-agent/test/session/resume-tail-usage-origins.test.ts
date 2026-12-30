@@ -42,6 +42,10 @@ import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 import { installMemoryTranscript, MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
 import { recordTail } from "./reducer-readers";
 import { openFullReference } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 /** Entries that precede every cut: a resume reads a session of 1 MiB or more from its newest cut on. */
 const PADDING = "test.usage-origins-padding";

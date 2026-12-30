@@ -54,6 +54,7 @@
 ### Fixed
 
 - A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
+- Model availability checks no longer stat `~/.aws/credentials` and `~/.aws/config` each time they ask Amazon Bedrock or Bedrock Mantle, which held up omp on slow filesystems; a profile that `aws configure` or `aws sso login` writes is seen by checks made two seconds or more after the write
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 - OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.

@@ -305,6 +305,8 @@ export async function generateSession(
 	const every = options.every;
 	const lastBefore = options.lastBefore;
 	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	// A compaction every 8 MiB of 3.9 KB messages spans about 2,150 entries, past the span limit.
+	manager.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 	manager.appendModelChange("anthropic/claude-opus-5-5");
 	await manager.ensureOnDisk();
 	const file = manager.getSessionFile()!;
