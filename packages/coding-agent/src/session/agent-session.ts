@@ -17008,7 +17008,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} catch (error) {
 			turnError = error;
+			// A run that started during the preparation has the agent: the message goes to it, as one sent to it does.
+			const busy = error instanceof AgentBusyError;
+			if (busy) claimed = false;
 			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
+			if (busy) return false;
 			throw error;
 		} finally {
 			giveBackPreparation?.();

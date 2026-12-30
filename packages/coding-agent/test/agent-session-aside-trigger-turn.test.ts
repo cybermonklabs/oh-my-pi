@@ -2749,8 +2749,56 @@ describe("AgentSession triggerTurn aside", () => {
 				spy.mockRestore();
 			}
 
-			expect(session.agent.state.messages.filter(message => JSON.stringify(message).includes("CARD_ONCE"))).toHaveLength(1);
+			expect(
+				session.agent.state.messages.filter(message => JSON.stringify(message).includes("CARD_ONCE")),
+			).toHaveLength(1);
 			expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("CARD_ONCE")).toHaveLength(2);
+		},
+	);
+
+	it.each([
+		{ deliverAs: "aside", triggerTurn: true },
+		{ deliverAs: undefined, triggerTurn: true },
+	] as const)(
+		"gives a person's message to the run that took the agent while its turn was prepared: %o",
+		async options => {
+			const { session, mock } = await createHarness();
+			const check = Promise.withResolvers<void>();
+			const checking = Promise.withResolvers<void>();
+			const spy = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+				checking.resolve();
+				await check.promise;
+				return false;
+			});
+			const streaming = Promise.withResolvers<void>();
+			const answering = Promise.withResolvers<void>();
+			const removeHook = session.agent.addBeforeModelCallHook(async () => {
+				streaming.resolve();
+				await answering.promise;
+			});
+			try {
+				const sending = session.sendCustomMessage(
+					{ ...card("TO_OTHER_RUN"), display: true, attribution: "user" },
+					options,
+				);
+				await checking.promise;
+				const running = session.agent.prompt({ role: "user", content: "other run", timestamp: Date.now() });
+				await streaming.promise;
+				check.resolve();
+				expect(await sending).toBe(false);
+				answering.resolve();
+				await running;
+				removeHook();
+				await settle(session);
+			} finally {
+				spy.mockRestore();
+			}
+
+			const stored = session.agent.state.messages.filter(message =>
+				JSON.stringify(message).includes("TO_OTHER_RUN"),
+			);
+			expect(stored).toHaveLength(1);
+			expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("TO_OTHER_RUN")).toHaveLength(2);
 		},
 	);
 
