@@ -102,7 +102,7 @@ jobs:
         run: |
           if [ "$PC_TREE" = base ]; then sha=$PC_BASE; else sha=$PC_HEAD; fi
           bash .github/platform-checks/tree.sh checkout "$sha"
-      - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile)
+      - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile, clippy)
         run: |
           ch=stable
           if [ -f "$PC/tree/rust-toolchain.toml" ]; then
@@ -114,7 +114,8 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install "$ch" --profile minimal --no-self-update
+          # clippy: build.sh lints the read-limit gate's crates on this platform after the archive.
+          rustup toolchain install "$ch" --profile minimal -c clippy --no-self-update
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - name: Cargo cache (one per platform and toolchain in this ref)
         id: cache

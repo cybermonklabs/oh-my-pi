@@ -406,6 +406,7 @@ export class UiHelpers {
 					minimized: message.meta?.minimized,
 					images: message.images,
 					showImages: cfgTerminalShowImages.get(settings),
+					stopUnconfirmed: message.stopUnconfirmed,
 				});
 				const block = new PresentedBlock(component, messageBlock(message));
 				block.setExpanded(this.ctx.toolOutputExpanded);

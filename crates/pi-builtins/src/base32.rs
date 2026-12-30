@@ -220,9 +220,9 @@ fn handle_input<R: BufRead>(
 		// Base58 must process the entire input as one big integer; keep the
 		// historical behavior of buffering everything for this format only.
 		(Format::Base58, _) => {
+			// The whole input is held: past the limit the read fails.
 			let mut buffered = Vec::new();
-			input
-				.read_to_end(&mut buffered)
+			crate::held::read_to_end(input, &mut buffered)
 				.map_err(|err| BaseError::new(format_read_error(&err)))?;
 			if config.decode {
 				fast_decode::fast_decode_buffer(
@@ -962,8 +962,7 @@ fn format_read_error(error: &io::Error) -> String {
 #[cfg(test)]
 fn read_and_has_padding<R: io::Read>(input: &mut R) -> BaseResult<(bool, Vec<u8>)> {
 	let mut buffer = Vec::new();
-	input
-		.read_to_end(&mut buffer)
+	crate::held::read_to_end(input, &mut buffer)
 		.map_err(|error| BaseError::new(format_read_error(&error)))?;
 	let has_padding = buffer.contains(&b'=');
 	Ok((has_padding, buffer))

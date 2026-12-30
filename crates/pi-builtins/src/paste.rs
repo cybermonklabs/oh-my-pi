@@ -5,7 +5,7 @@
 use std::{
 	cell::RefCell,
 	ffi::OsString,
-	io::{self, BufRead, BufReader, Read, Write},
+	io::{self, BufReader, Read, Write},
 	iter::Cycle,
 	rc::Rc,
 	slice::Iter,
@@ -113,6 +113,7 @@ fn paste(
 ) -> Result<(), String> {
 	let delimiters = parse_delimiters(delimiters)?;
 	let mut prepared = Vec::with_capacity(filenames.len());
+	let names: Vec<OsString> = filenames.clone();
 	for filename in filenames {
 		if filename == "-" {
 			prepared.push(PreparedSource::StandardInput);
@@ -146,12 +147,10 @@ fn paste(
 	let mut delimiter_state = DelimiterState::new(&delimiters);
 	let mut output = Vec::new();
 	if serial {
-		for source in &mut sources {
+		for (source, name) in sources.iter_mut().zip(&names) {
 			output.clear();
 			loop {
-				if source.read_until(line_ending, &mut output).map_err(|err| strip_errno(&err))?
-					== 0
-				{
+				if source.read_until(line_ending, &mut output).map_err(|err| read_failed(name, &err))? == 0 {
 					break;
 				}
 				remove_trailing_line_ending(line_ending, &mut output);
@@ -169,10 +168,7 @@ fn paste(
 			for (i, source) in sources.iter_mut().enumerate() {
 				if eof[i] {
 					eof_count += 1;
-				} else if source
-					.read_until(line_ending, &mut output)
-					.map_err(|err| strip_errno(&err))?
-					== 0
+				} else if source.read_until(line_ending, &mut output).map_err(|err| read_failed(&names[i], &err))? == 0
 				{
 					eof[i] = true;
 					eof_count += 1;
@@ -191,6 +187,11 @@ fn paste(
 		}
 	}
 	stdout.flush().map_err(|err| strip_errno(&err))
+}
+
+/// A read of input `name` failed: `NAME: ERROR`, GNU's report.
+fn read_failed(name: &OsString, err: &io::Error) -> String {
+	format!("{}: {}", name.display(), strip_errno(err))
 }
 
 fn write_single_input_source(
@@ -337,26 +338,16 @@ impl Read for InputSource<'_> {
 	}
 }
 
-impl BufRead for InputSource<'_> {
-	fn fill_buf(&mut self) -> io::Result<&[u8]> {
-		match self {
-			Self::File(reader) => reader.fill_buf(),
-			Self::StandardInput(_) => Err(io::Error::other(
-				"standard input does not support direct buffer access",
-			)),
-		}
-	}
-
-	fn consume(&mut self, amount: usize) {
-		if let Self::File(reader) = self {
-			reader.consume(amount);
-		}
-	}
-
+impl InputSource<'_> {
+	/// Appends the next line (through `byte`) to `buf`. `buf` is all the
+	/// input paste holds at one time (one output line: the current line of
+	/// every input and the delimiters between them, or a whole input with
+	/// `-s`), so they count together against one limit: past it the read
+	/// fails.
 	fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
 		match self {
-			Self::File(reader) => reader.read_until(byte, buf),
-			Self::StandardInput(stdin) => stdin.borrow_mut().read_until(byte, buf),
+			Self::File(reader) => crate::held::read_until(reader, byte, buf),
+			Self::StandardInput(stdin) => crate::held::read_until(&mut *stdin.borrow_mut(), byte, buf),
 		}
 	}
 }
@@ -371,6 +362,27 @@ mod tests {
 	fn paste(argv: &[&str], stdin: &str, cwd: &Path) -> (i32, Vec<u8>, String) {
 		let (code, capture) = run_util::<Paste>(argv, stdin, cwd);
 		(code, capture.stdout(), capture.err())
+	}
+
+	/// Contract: paste holds the current line of every input at one time, and
+	/// they count together against one limit: lines each within the limit
+	/// that together pass it fail with the named error and status 1; so does a
+	/// whole input past it with `-s`. The status is GNU paste's for a failed
+	/// read: GNU coreutils 9.5 src/paste.c:264-267 (parallel) and :407-410
+	/// (`-s`) `error (0, err, "%s", quotef (...))` / `ok = false`, and :516
+	/// `return ok ? EXIT_SUCCESS : EXIT_FAILURE`.
+	#[test]
+	fn lines_held_together_past_the_limit_fail_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(10);
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "aaaaaa\n").unwrap();
+		fs::write(dir.path().join("b"), "bbbbbb\n").unwrap();
+		fs::write(dir.path().join("c"), "c\n".repeat(6)).unwrap();
+		let (code, out, err) = paste(&["a", "b"], "", dir.path());
+		assert_eq!((code, out.as_slice(), err.as_str()), (1, b"".as_slice(), "paste: b: input longer than 10 bytes\n"));
+		let (code, _, err) = paste(&["-s", "c"], "", dir.path());
+		assert_eq!((code, err.as_str()), (1, "paste: c: input longer than 10 bytes\n"));
+		assert_eq!(paste(&["a", "c"], "", dir.path()), (0, b"aaaaaa\tc\n\tc\n\tc\n\tc\n\tc\n\tc\n".to_vec(), String::new()));
 	}
 
 	#[test]

@@ -5029,11 +5029,14 @@ pub mod matchers {
 		let new_paths = config.new_paths.insert(Vec::new());
 
 		if mode == "-" {
-			host.read_stdin_to_end(&mut buffer, usize::MAX).await?;
+			host.read_stdin_to_end(&mut buffer).await?;
 		} else {
-			buffer = host
-				.vfs()
-				.read(host.resolve(mode))
+			// The list is input held: past the limit the read fails.
+			let mut source = crate::stdio::Source::open(&host.vfs(), &host.resolve(mode))
+				.await
+				.map_err(|e| format!("cannot open '{}' for reading: {}", mode, e))?;
+			source
+				.read_to_end(&mut buffer)
 				.await
 				.map_err(|e| format!("cannot open '{}' for reading: {}", mode, e))?;
 		}
@@ -5606,6 +5609,7 @@ impl AsyncUtility for Find {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{fs, path::PathBuf};
 

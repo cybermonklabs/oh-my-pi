@@ -259,6 +259,9 @@ jobs:
          # pi-builtins allows every clippy group in its own manifest (ported
          # uutils/jaq code) but is still held to zero rustc warnings;
          # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
+         # The read-limit gate (pi-builtins' and pi-shell's clippy.toml
+         # disallowed-methods) holds here too: the aspect reads one clippy.toml,
+         # so clippy-strict and clippy-ported each name their crate's (.bazelrc).
          - name: Clippy (workspace lint policy on opted-in crates)
            run: |
               bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/pi-ast/... + //crates/pi-diff/... + //crates/pi-edit/... + //crates/pi-iso/... + //crates/pi-natives/... + //crates/pi-shell/... + //crates/pi-vcs/... + //crates/pi-voice/... + //crates/pi-walker/...)" \

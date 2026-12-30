@@ -32,7 +32,7 @@ pub fn configure_windows_path<S: std::hash::BuildHasher>(vars: &mut HashMap<Stri
 		if raw_str.trim().is_empty() {
 			continue;
 		}
-		let translated = translate_msys_segment(&raw_str, &install_roots).unwrap_or(raw_str);
+		let translated = translate_msys_segment(&raw_str, install_roots).unwrap_or(raw_str);
 		let normalized = normalize_path(Path::new(&translated));
 		if normalized.is_empty() {
 			segments.push(translated);
@@ -44,7 +44,7 @@ pub fn configure_windows_path<S: std::hash::BuildHasher>(vars: &mut HashMap<Stri
 		segments.push(translated);
 	}
 
-	for git_path in &git_paths {
+	for git_path in git_paths {
 		if !Path::new(git_path).is_dir() {
 			continue;
 		}
@@ -134,8 +134,16 @@ struct GitDiscovery {
 	paths:         Vec<String>,
 }
 
-fn discover_git() -> GitDiscovery {
-	discover_git_with(query_git_install_path_from_registry, query_git_install_path_from_where)
+/// Git's install, looked up once for the process. The lookup runs `where git`,
+/// a child process, which took more than 1 s per call on a loaded CI host
+/// (INFRA-3570, run 52502016082), and every shell session paid it before its
+/// first command could start. Git does not move under a running process, so one
+/// lookup serves them all.
+fn discover_git() -> &'static GitDiscovery {
+	static FOUND: std::sync::OnceLock<GitDiscovery> = std::sync::OnceLock::new();
+	FOUND.get_or_init(|| {
+		discover_git_with(query_git_install_path_from_registry, query_git_install_path_from_where)
+	})
 }
 
 fn discover_git_with<R, W>(registry_query: R, where_query: W) -> GitDiscovery
@@ -356,6 +364,16 @@ mod tests {
 
 		assert_eq!(registry_calls.get(), 2);
 		assert_eq!(where_calls.get(), 2);
+	}
+
+	/// Every session shares one lookup: the second call returns the first one's
+	/// answer and runs no `where git`. Before, each session start ran it: more
+	/// than 1 s under load in CI.
+	#[test]
+	fn the_git_lookup_runs_once_for_the_process() {
+		let first = discover_git();
+		let second = discover_git();
+		assert!(std::ptr::eq(first, second), "the second session looked for git again");
 	}
 
 	#[test]

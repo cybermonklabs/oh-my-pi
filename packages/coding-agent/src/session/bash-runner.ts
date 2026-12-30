@@ -3,6 +3,7 @@ import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import {
+	ABORT_STOP_WAIT_MS,
 	type BashPtyOptions,
 	type BashResult,
 	drainAbortedShells,
@@ -127,6 +128,8 @@ export interface BashRunnerHost {
 export class BashRunner {
 	readonly #host: BashRunnerHost;
 	#abortControllers = new Set<AbortController>();
+	/** One per command in flight: settles once its run does (`false`: its end is not confirmed), which can be after its result. */
+	#commandEnds = new Set<Promise<boolean>>();
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -152,41 +155,46 @@ export class BashRunner {
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		try {
-			const extensionRunner = this.#host.extensionRunner();
-			if (extensionRunner?.hasHandlers("user_bash")) {
-				const hookResult = await extensionRunner.emitUserBash({
-					type: "user_bash",
-					command,
-					excludeFromContext,
-					cwd,
-				});
-				if (hookResult?.result) {
-					targetTransferred = true;
-					await this.#recordResultForTarget(target, command, hookResult.result, options);
-					return hookResult.result;
-				}
-			}
-
-			// The hook's adapter forwards only entries that differ from the baseline
-			// it is handed, and the child shell starts from the (cached, filtered)
-			// spawn env — NOT from live process.env. Diffing against process.env
-			// cancels out any variable an extension both mirrors into process.env
-			// and injects via its hook (e.g. the secretsd session token file), so
-			// hand the hook the env the child will actually receive. Pass a copy:
-			// this.#host.settings.getShellConfig().env is a cached, shared object,
-			// and a legacy hook that mutates its context.env in place (a supported
-			// pattern) would otherwise poison that cache for every later command.
-			const shellEnv =
-				options?.useUserShell === true
-					? extensionRunner
-							?.getRegisteredTool("bash")
-							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
-					: undefined;
-
+			// Registered before the `user_bash` hook: a cancel (`abort_bash`, Esc) during the hook reaches
+			// this command, and the executor then starts no shell for it.
 			const abortController = new AbortController();
 			this.#abortControllers.add(abortController);
+			const commandEnd = Promise.withResolvers<boolean>();
+			this.#commandEnds.add(commandEnd.promise);
+			const run: { ended?: Promise<boolean> } = {};
 			let result: BashResult;
 			try {
+				const extensionRunner = this.#host.extensionRunner();
+				if (extensionRunner?.hasHandlers("user_bash")) {
+					const hookResult = await extensionRunner.emitUserBash({
+						type: "user_bash",
+						command,
+						excludeFromContext,
+						cwd,
+					});
+					if (hookResult?.result) {
+						targetTransferred = true;
+						await this.#recordResultForTarget(target, command, hookResult.result, options);
+						return hookResult.result;
+					}
+				}
+
+				// The hook's adapter forwards only entries that differ from the baseline
+				// it is handed, and the child shell starts from the (cached, filtered)
+				// spawn env — NOT from live process.env. Diffing against process.env
+				// cancels out any variable an extension both mirrors into process.env
+				// and injects via its hook (e.g. the secretsd session token file), so
+				// hand the hook the env the child will actually receive. Pass a copy:
+				// this.#host.settings.getShellConfig().env is a cached, shared object,
+				// and a legacy hook that mutates its context.env in place (a supported
+				// pattern) would otherwise poison that cache for every later command.
+				const shellEnv =
+					options?.useUserShell === true
+						? extensionRunner
+								?.getRegisteredTool("bash")
+								?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
+						: undefined;
+
 				result = await executeBashCommand(command, {
 					onChunk,
 					signal: abortController.signal,
@@ -197,14 +205,23 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					onRun: ended => {
+						run.ended = ended;
+					},
 					env: shellEnv,
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				// A cancelled result waits for its run only up to a bound, so the run may still be going.
+				void (run.ended ?? Promise.resolve(true)).then(ended => {
+					this.#commandEnds.delete(commandEnd.promise);
+					commandEnd.resolve(ended);
+				});
 			}
-			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
+			// A run whose stop is not confirmed may still be going: drain it like a cancelled one.
+			if (result.cancelled || result.stopUnconfirmed) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
@@ -238,6 +255,26 @@ export class BashRunner {
 	/** Cancels every running bash command. */
 	abort(): void {
 		for (const abortController of this.#abortControllers) abortController.abort();
+	}
+
+	/**
+	 * Cancels the bash commands running at this call and waits for each one's run to end, up to
+	 * {@link ABORT_STOP_WAIT_MS}: `true` once every run has ended, `false` when one was still going
+	 * at that bound or the shell gave no word that it ended (its stop is not confirmed). A command
+	 * that starts after this call is not its target: `abort_bash` frames and `bash` frames race, and
+	 * a stop must not cancel the command that followed it.
+	 */
+	async stop(): Promise<boolean> {
+		const ends = [...this.#commandEnds];
+		for (const abortController of [...this.#abortControllers]) abortController.abort();
+		if (ends.length === 0) return true;
+		const { promise: elapsed, resolve } = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => resolve(false), ABORT_STOP_WAIT_MS);
+		try {
+			return await Promise.race([Promise.all(ends).then(ended => ended.every(Boolean)), elapsed]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */
@@ -454,6 +491,7 @@ export class BashRunner {
 			output: result.output,
 			exitCode: result.exitCode,
 			cancelled: result.cancelled,
+			...(result.stopUnconfirmed ? { stopUnconfirmed: true } : {}),
 			truncated: result.truncated,
 			images: result.images,
 			meta,

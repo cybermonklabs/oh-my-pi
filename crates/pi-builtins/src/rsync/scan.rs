@@ -25,6 +25,7 @@
 
 mod receive;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests;
 
 pub(crate) use receive::FlistReceiver;
@@ -925,8 +926,9 @@ impl Scanner {
 			let Ok(mut file) = paths::open_operator_file_with(&fs, &path, &opts) else {
 				return Ok(None);
 			};
+			// A per-directory filter file is input held: past the limit it fails.
 			let mut data = Vec::new();
-			file.read_to_end(&mut data)?;
+			crate::held::read_to_end(&mut file, &mut data)?;
 			Ok(Some(data))
 		}
 	}

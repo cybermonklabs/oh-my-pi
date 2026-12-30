@@ -945,6 +945,7 @@ impl Reader {
 			nchars: Some(1),
 			part: self.part,
 			timeout_ns,
+			bash_read: false,
 		};
 		self.part += 1;
 		Ok(match ctx.probe(p)? {
@@ -1559,6 +1560,8 @@ mod tests {
 					resumed:     0,
 					arith_at:    None,
 					discard:     false,
+					resume:      None,
+					operands:    None,
 				};
 				let mut c = Curses::new(BString::from("xterm"), 24, 80);
 				c.pending = b"abc".to_vec();

@@ -458,7 +458,7 @@ impl ProcStdin {
 	async fn read_all(&mut self, context: &ProcContext) -> io::Result<String> {
 		let reader = self.reader(context)?;
 		let mut bytes = std::mem::take(&mut reader.pending);
-		reader.source.read_to_end(&mut bytes, usize::MAX).await?;
+		reader.source.read_to_end(&mut bytes).await?;
 		utf8(bytes)
 	}
 
@@ -494,7 +494,7 @@ impl LineReader {
 			if count == 0 {
 				return utf8(std::mem::take(&mut self.pending));
 			}
-			self.pending.extend_from_slice(&chunk[..count]);
+			crate::held::append_within(&mut self.pending, &chunk[..count], crate::held::input_max())?;
 		}
 	}
 }
@@ -810,8 +810,7 @@ async fn resolve_pid_files(
 				return Err((3, format!("pidfile '{file}' is not locked")));
 			}
 			let mut contents = String::new();
-			pidfile
-				.read_to_string_async(&mut contents)
+			crate::held::read_to_string_async(&pidfile, &mut contents)
 				.await
 				.map_err(|err| (3, format!("cannot read pidfile '{file}': {err}")))?;
 			contents

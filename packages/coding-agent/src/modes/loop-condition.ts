@@ -120,7 +120,7 @@ export async function evaluateLoopCondition(
 			message: `Loop condition ${quoteCommand(condition.command)} timed out after ${formatTimeout(options.timeoutMs)}. Loop mode disabled.`,
 		};
 	}
-	if (result.cancelled) return { kind: "aborted" };
+	if (result.cancelled || result.stopUnconfirmed) return { kind: "aborted" };
 
 	const exitCode = result.exitCode;
 	if (exitCode === 0) {

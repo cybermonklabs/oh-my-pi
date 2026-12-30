@@ -22,7 +22,7 @@
 use std::{
 	borrow::Cow,
 	ffi::OsString,
-	io::{self, Read, Write},
+	io::{self, Write},
 	path::PathBuf,
 };
 
@@ -301,8 +301,9 @@ fn hex_char(s: &str, digits: usize) -> Option<char> {
 
 /// Replaces across all of stdin and writes the result to stdout.
 fn filter_stdin(replacer: &Replacer, host: &mut Host) -> i32 {
+	// The whole input is held: past the limit the read fails.
 	let mut input = Vec::new();
-	if let Err(err) = host.stdin.read_to_end(&mut input) {
+	if let Err(err) = crate::held::read_to_end(&mut host.stdin, &mut input) {
 		host.error(format_args!("stdin: {}", strip_errno(&err)), 1);
 		return 1;
 	}
@@ -322,7 +323,8 @@ fn preview_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i3
 		if host.is_cancelled() {
 			return 130;
 		}
-		let input = match host.fs().read(host.resolve(file)) {
+		// A whole file is held: past the limit the read fails.
+		let input = match crate::held::read_file(host.fs(), host.resolve(file)) {
 			Ok(input) => input,
 			Err(err) => {
 				host.error(format_args!("{}: {}", file.display(), strip_errno(&err)), 1);
@@ -349,16 +351,25 @@ fn preview_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i3
 /// them untouched. A symlink operand has its target edited and stays a link.
 fn edit_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i32 {
 	let mut edits: Vec<(&OsString, PathBuf, Vec<u8>)> = Vec::new();
+	// Each file, and the edits kept for all of them, are input held: past
+	// the limit the file fails as a read past it does.
+	let limit = crate::held::input_max();
+	let mut held_bytes = 0usize;
 	for file in files {
 		if host.is_cancelled() {
 			return 130;
 		}
 		let path = host.resolve(file);
-		match host.fs().read(&path) {
+		match crate::held::read_file(host.fs(), &path) {
 			Ok(input) => {
 				if let Cow::Owned(output) = replacer.replace(&input)
 					&& output != input
 				{
+					held_bytes += output.len();
+					if let Err(err) = crate::held::check_limit(held_bytes, limit) {
+						host.error(format_args!("{}: {err}", file.display()), 1);
+						continue;
+					}
 					edits.push((file, path, output));
 				}
 			},
@@ -393,6 +404,7 @@ fn stdout_failed(host: &mut Host, err: &io::Error) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::fs;
 

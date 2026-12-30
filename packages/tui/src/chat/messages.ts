@@ -202,6 +202,8 @@ export interface BashExecutionMessage {
 	output: string;
 	exitCode: number | undefined;
 	cancelled: boolean;
+	/** Cancelled, but the run had not ended within the bound: its stop is not confirmed (`cancelled` is false). */
+	stopUnconfirmed?: boolean;
 	truncated: boolean;
 	/** Images extracted from terminal graphics in the command's stdout. */
 	images?: ImageContent[];

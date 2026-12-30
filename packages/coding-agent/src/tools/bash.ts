@@ -27,7 +27,13 @@ import {
 	ToolCallBackgrounder,
 } from "../async";
 import type { Settings } from "../config/settings";
-import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
+import {
+	ABORT_STOP_WAIT_MS,
+	applyDirenvPreflight,
+	type BashResult,
+	executeBash,
+	STOP_UNCONFIRMED_NOTICE,
+} from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem, UrlFsError } from "../internal-urls/url-filesystem";
@@ -506,6 +512,9 @@ function normalizeReady(ready: ServiceReady | undefined): ServiceReady | undefin
 
 export interface BashToolOptions {}
 
+/** A cancelled command whose run had not ended within the stop bound: its stop is not confirmed. */
+class StopUnconfirmedError extends ToolError {}
+
 type ManagedBashJobCompletion =
 	| {
 			kind: "completed";
@@ -796,6 +805,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		outputText: string,
 	): void {
 		const captureNotice = result.artifactError ? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]` : "";
+		if ("stopUnconfirmed" in result && result.stopUnconfirmed) {
+			// The executor's output already leads with this notice; keep it, never "aborted".
+			throw new StopUnconfirmedError(`${normalizeResultOutput(result) || STOP_UNCONFIRMED_NOTICE}${captureNotice}`);
+		}
 		if (result.cancelled) {
 			// Local executor output already carries a leading `[Command cancelled]`
 			// notice from the sink; PTY/bridge output does not, so annotate only
@@ -1553,7 +1566,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// The command's job aborts with the call's own reason, as an eval cell's does; a shell
 				// starts no subagent that reads it.
 				autoBgManager.cancel(job.jobId, undefined, signal?.reason);
+				// The abort is reported once the managed attempt reports its stop: its own wait is
+				// bounded (ABORT_STOP_WAIT_MS), and this one backs up a job that never settles.
+				const backstop = Promise.withResolvers<undefined>();
+				const timer = setTimeout(() => backstop.resolve(undefined), ABORT_STOP_WAIT_MS + 1_000);
+				const outcome = await Promise.race([job.completion.promise, backstop.promise]);
+				clearTimeout(timer);
 				autoBgManager.releaseForegroundJob(job.jobId);
+				if (outcome === undefined) throw new ToolAbortError(STOP_UNCONFIRMED_NOTICE);
+				if (outcome.kind === "failed" && outcome.error instanceof StopUnconfirmedError) {
+					throw new ToolAbortError(outcome.error.message);
+				}
 				throw new ToolAbortError(job.getLatestText() || "Command aborted");
 			}
 			if (waitResult.kind !== "promoted") {
@@ -1724,9 +1747,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					bridge.outcome ??= next;
 					bridge.wake?.();
 				};
+				// The client's word that the command exited: an abort is reported only after it.
+				const exitSeen = Promise.withResolvers<true>();
 				void handle.waitForExit().then(
-					status => settle({ kind: "exit", status }),
-					(error: unknown) => settle({ kind: "failed", error }),
+					status => {
+						exitSeen.resolve(true);
+						settle({ kind: "exit", status });
+					},
+					(error: unknown) => {
+						exitSeen.resolve(true);
+						settle({ kind: "failed", error });
+					},
 				);
 				void timeoutPromise.then(settle);
 				void abortedP.then(() => settle({ kind: "aborted" }));
@@ -1747,8 +1778,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					if (outcome?.kind === "failed") throw outcome.error;
 
 					if (outcome?.kind === "aborted" || signal?.aborted) {
-						await Promise.race([fireKill(), Bun.sleep(killGraceMs)]);
-						throw new ToolAbortError("Command aborted");
+						void fireKill();
+						const backstop = Promise.withResolvers<false>();
+						const timer = setTimeout(() => backstop.resolve(false), ABORT_STOP_WAIT_MS);
+						const exited = await Promise.race([exitSeen.promise, backstop.promise]);
+						clearTimeout(timer);
+						throw new ToolAbortError(exited ? "Command aborted" : STOP_UNCONFIRMED_NOTICE);
 					}
 
 					if (outcome?.kind === "timeout") {
@@ -1951,6 +1986,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
 				});
 		const wallTimeMs = performance.now() - wallTimeStart;
+		if ("stopUnconfirmed" in result && result.stopUnconfirmed) {
+			// Cancelled, but the run had not ended within the bound: neither a finished command nor a
+			// confirmed abort. The executor's output already leads with the notice that says so.
+			let message = normalizeResultOutput(result) || STOP_UNCONFIRMED_NOTICE;
+			if (result.artifactError) message += `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`;
+			if (signal?.aborted) throw new ToolAbortError(message);
+			throw new ToolError(message);
+		}
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
 			// or a user/system abort. Timeouts are handled by #buildCompletedResult

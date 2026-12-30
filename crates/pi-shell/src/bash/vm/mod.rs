@@ -6,6 +6,11 @@
 //! suspend, or the [`Budget`] runs out. Every op dispatch is a safepoint: the
 //! dispatch loop loads the control word before each op.
 
+#![deny(
+	clippy::disallowed_methods,
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+)]
+
 mod api;
 pub(crate) mod arith;
 mod builtins;

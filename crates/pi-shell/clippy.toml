@@ -1,0 +1,29 @@
+# The shell runs inside the host process, so input it holds whole or by line (a command
+# substitution's output, a `read` line, a whole file) must stay within one limit: past it the
+# command fails, never the host. pi_builtins::held is that one bounded buffer; these readers grow
+# with their input and are banned where the shell holds command input: the workspace allows the
+# lint, and bash::vm, bash::mem, extras and tools deny it.
+disallowed-methods = [
+	{ path = "std::io::Read::read_to_end", reason = "holds input with no limit: use pi_builtins::held" },
+	{ path = "std::io::Read::read_to_string", reason = "holds input with no limit: use pi_builtins::held" },
+	{ path = "std::io::read_to_string", reason = "holds input with no limit: use pi_builtins::held" },
+	{ path = "std::io::BufRead::read_until", reason = "a line with no delimiter grows with no limit: use pi_builtins::held" },
+	{ path = "std::io::BufRead::read_line", reason = "a line with no delimiter grows with no limit: use pi_builtins::held" },
+	{ path = "std::io::BufRead::lines", reason = "a line with no delimiter grows with no limit: use pi_builtins::held" },
+	{ path = "std::io::BufRead::split", reason = "a record with no delimiter grows with no limit: use pi_builtins::held" },
+	{ path = "std::fs::read", reason = "holds a whole file with no limit: use pi_builtins::held" },
+	{ path = "std::fs::read_to_string", reason = "holds a whole file with no limit: use pi_builtins::held" },
+	{ path = "tokio::io::AsyncReadExt::read_to_end", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::io::AsyncReadExt::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::io::AsyncBufReadExt::read_until", reason = "a line with no delimiter grows with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::io::AsyncBufReadExt::read_line", reason = "a line with no delimiter grows with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::io::AsyncBufReadExt::lines", reason = "a line with no delimiter grows with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::fs::read", reason = "holds a whole file with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "tokio::fs::read_to_string", reason = "holds a whole file with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "futures_util::io::AsyncReadExt::read_to_end", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "futures_util::io::AsyncReadExt::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "futures_util::io::AsyncBufReadExt::read_until", reason = "a line with no delimiter grows with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "futures_util::io::AsyncBufReadExt::read_line", reason = "a line with no delimiter grows with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "pi_vfs::File::read_to_end_async", reason = "holds a whole file with no limit: use pi_builtins::held", allow-invalid = true },
+	{ path = "pi_vfs::File::read_to_string_async", reason = "holds a whole file with no limit: use pi_builtins::held", allow-invalid = true },
+]

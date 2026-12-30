@@ -492,6 +492,16 @@ impl Id {
             Ast::Int(n) => box_once(Ok(D::V::from(*n))),
             Ast::Num(x) => box_once(D::V::from_num(x).map_err(Exn::from)),
             Ast::Str(s) => box_once(Ok(D::V::from(s.clone()))),
+            Ast::Arr(f) if D::CHECK_COLLECT => {
+                let data = cv.0.data.clone();
+                let mut held = 0;
+                let values = f.run(cv).map(move |v| {
+                    let v = v?;
+                    D::collect(&data, &mut held, &v)?;
+                    Ok(v)
+                });
+                box_once(values.collect())
+            }
             Ast::Arr(f) => box_once(f.run(cv).collect()),
             Ast::ObjEmpty => box_once(D::V::from_map([]).map_err(Exn::from)),
             Ast::ObjSingle(k, v) => {
@@ -541,6 +551,14 @@ impl Id {
                 (cv.0.clone(), cv.1),
                 Box::new(move |v| f.run((cv.0.clone(), v))),
             ),
+            Ast::UpdateMath(path, crate::ops::Math::Add, f) if D::CHECK_ADD => {
+                let data = cv.0.data.clone();
+                pipe(f, cv, move |cv, y| {
+                    let data = data.clone();
+                    let u = move |x: D::V<'a>| box_once(D::add(&data, x, y.clone()).map_err(Exn::from));
+                    path.update(cv, Box::new(u))
+                })
+            }
             Ast::UpdateMath(path, op, f) => pipe(f, cv, move |cv, y| {
                 let u = move |x: D::V<'a>| box_once(op.run(x, y.clone()).map_err(Exn::from));
                 path.update(cv, Box::new(u))
@@ -559,6 +577,10 @@ impl Id {
                     Box::new(r.run(cv).map(|r| Ok(D::V::from(r?.as_bool()))))
                 }
             }),
+            Ast::Math(l, crate::ops::Math::Add, r) if D::CHECK_ADD => {
+                let data = cv.0.data.clone();
+                Box::new(cartesian(l, r, cv).map(move |(x, y)| Ok(D::add(&data, x?, y?)?)))
+            }
             Ast::Math(l, op, r) => Box::new(cartesian(l, r, cv).map(|(x, y)| Ok(op.run(x?, y?)?))),
             Ast::Cmp(l, op, r) => {
                 Box::new(cartesian(l, r, cv).map(|(x, y)| Ok(D::V::from(op.run(&x?, &y?)))))

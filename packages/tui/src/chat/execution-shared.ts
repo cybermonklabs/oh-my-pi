@@ -44,7 +44,8 @@ export function clampDisplayLine(line: string): string {
 	return `${truncateToWidth(line, MAX_DISPLAY_LINE_CHARS, Ellipsis.Omit)}… [${omitted} visible columns omitted]`;
 }
 
-export type ExecutionStatus = "running" | "complete" | "cancelled" | "error";
+/** `unconfirmed`: cancelled, but the run had not ended within the bound, so its stop is not confirmed. */
+export type ExecutionStatus = "running" | "complete" | "cancelled" | "unconfirmed" | "error";
 
 /** Theme color keys valid for an execution frame. */
 export type ExecutionColorKey = "dim" | "bashMode" | "pythonMode";
@@ -89,6 +90,7 @@ export function executionStatusLabel(
 	exitCode: number | undefined,
 ): string | undefined {
 	if (status === "cancelled") return theme.fg("warning", "cancelled");
+	if (status === "unconfirmed") return theme.fg("warning", "stop not confirmed");
 	if (status === "error") return theme.fg("error", `exit ${exitCode}`);
 	return undefined;
 }
@@ -129,6 +131,7 @@ const EXECUTION_CARD_STATUS: Record<ExecutionStatus, TspCardStatus> = {
 	running: "running",
 	complete: "done",
 	cancelled: "cancelled",
+	unconfirmed: "error",
 	error: "error",
 };
 
@@ -186,6 +189,7 @@ export function describeExecutionCard(input: ExecutionCardInput): NativeNode {
 		notes.push(span(value, token));
 	};
 	if (input.status === "cancelled") note("(cancelled)", "warning");
+	else if (input.status === "unconfirmed") note("(cancelled; stop not confirmed)", "warning");
 	else if (input.status === "error") note(`(exit ${input.exitCode})`, "error");
 	if (input.truncation) note(formatTruncationMetaNotice(input.truncation), "warning");
 	if (input.minimized) note(`Minimized: ${formatMinimizedMeta(input.minimized)}`, "muted");
@@ -233,6 +237,7 @@ const EXECUTION_RUN_STATE: Record<ExecutionStatus, RunState> = {
 	running: "running",
 	complete: "done",
 	cancelled: "cancelled",
+	unconfirmed: "failed",
 	error: "failed",
 };
 
@@ -284,7 +289,12 @@ export function describeExecutionTool(input: ExecutionToolInput): NativeNode {
 			age: running ? ms : undefined,
 			took: running ? undefined : ms,
 			exit: input.status === "error" ? input.exitCode : undefined,
-			note: input.status === "cancelled" ? "cancelled" : undefined,
+			note:
+				input.status === "cancelled"
+					? "cancelled"
+					: input.status === "unconfirmed"
+						? "stop not confirmed"
+						: undefined,
 			frame: "card",
 			collapsible: true,
 			collapsed: !input.expanded,
@@ -295,11 +305,16 @@ export function describeExecutionTool(input: ExecutionToolInput): NativeNode {
 }
 
 /**
- * Derive the post-run status from an exit code + cancellation flag using the
+ * Derive the post-run status from an exit code + cancellation flags using the
  * same precedence both execution components apply.
  */
-export function resolveExecutionStatus(exitCode: number | undefined, cancelled: boolean): ExecutionStatus {
+export function resolveExecutionStatus(
+	exitCode: number | undefined,
+	cancelled: boolean,
+	stopUnconfirmed = false,
+): ExecutionStatus {
 	if (cancelled) return "cancelled";
+	if (stopUnconfirmed) return "unconfirmed";
 	if (exitCode !== 0 && exitCode !== undefined && exitCode !== null) return "error";
 	return "complete";
 }

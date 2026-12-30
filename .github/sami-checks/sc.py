@@ -1477,7 +1477,11 @@ def platform_results(pc_dir, commit):
     reads PASS; FAIL, TIMEOUT and FLAKY read FAIL with each test that did not pass named; any
     other verdict, a report of another commit, or a platform it gives no verdict for reads UNKNOWN.
     An UNKNOWN names the head build's failure on that platform, when its build record
-    (pc-build-<platform>-head) shows one, with the first compiler error."""
+    (pc-build-<platform>-head) shows one, with the first compiler error. The report's clippy
+    verdict for the head (user `clippy`: the read-limit gate linted on that platform) joins the
+    tests': each finding fails the platform, named "<file>:<line>: <lint>: <message>" as the
+    clippy row names one; a clippy verdict that is not PASS or FAIL, or none, makes a platform
+    whose tests passed UNKNOWN."""
     where = {}
     for dirpath, _, names in os.walk(pc_dir):
         for n in names:
@@ -1518,15 +1522,42 @@ def platform_results(pc_dir, commit):
             return f"the head's test build failed (exit {kv['exit']})"
         return ""
 
+    def clippy(p):
+        """(status, findings, note) of the platform checks' clippy verdict for the head on P (pc.py
+        clippy_line: the read-limit gate, clippy::disallowed_methods in pi-builtins and pi-shell,
+        linted for P). Each finding is named as the clippy row names one, from the head build's
+        clippy-head.txt; a FAIL that names none, or no single verdict, reads UNKNOWN."""
+        lines = [v.get("verdict", "") for v in verdicts if (v.get("platform"), v.get("tree"), v.get("user")) == (p, "head", "clippy")]
+        if len(lines) != 1:
+            return "UNKNOWN", [], f"the platform checks' report gives {len(lines)} clippy verdicts for the head on {p}, not 1"
+        found = []
+        for path in where.get("clippy-head.txt", ()):
+            if os.path.basename(os.path.dirname(path)) == f"pc-build-{p}-head":
+                for l in read_lines(path) or ():
+                    m = re.match(r"^(.*?):(\d+):\d+: (.*)$", l)
+                    if m:
+                        found.append(f"{m.group(1)}:{m.group(2)}: {m.group(3)}")
+        word = lines[0].split(" ", 1)[0]
+        if word == "PASS":
+            return "PASS", [], ""
+        if word == "FAIL" and found:
+            return "FAIL", found, ""
+        if word == "FAIL":
+            return "UNKNOWN", [], f"clippy: {lines[0]}, but the head build's clippy-head.txt names no finding"
+        return "UNKNOWN", [], f"clippy: {lines[0]}"
+
     out = []
     rules = partial_rules()
     for p in PLATFORMS:
         key = lambda row: (row.get("platform"), row.get("tree"), row.get("user")) == (p, "head", "user")
         lines = [v.get("verdict", "") for v in verdicts if key(v)]
+        cstatus, cfound, cnote = clippy(p)
         if len(lines) != 1:
             bf = build_failure(p)
-            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
-                              f"for the head on {p}, not 1" + (f"; {bf}" if bf else "")))
+            note = f"the platform checks' report gives {len(lines)} verdicts for the head on {p}, not 1" + (f"; {bf}" if bf else "")
+            # A clippy finding fails the platform even when its tests gave no verdict.
+            out.append(result(p, unit, "runner", "FAIL" if cfound else "UNKNOWN", "-", 0, 0, len(cfound),
+                              failures=cfound, note=note + (f"; {cnote}" if cnote else "")))
             continue
         line = lines[0]
         mine = [t for t in tests if key(t)]
@@ -1632,7 +1663,19 @@ def platform_results(pc_dir, commit):
             status, note = "UNKNOWN", "; ".join(kept + [told])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
+        # The platform's clippy (the read-limit gate) beside its tests: a finding fails the
+        # platform and is named among its failures; a clippy that could not be read makes a
+        # passing platform UNKNOWN; a test fault stays FAIL either way.
+        passed = len(mine) - len(bad)
+        if cfound:
+            bad += cfound
+            named.update((f, f) for f in cfound)
+            status = "FAIL"
+        elif cstatus == "UNKNOWN":
+            if status == "PASS":
+                status = "UNKNOWN"
+            note = "; ".join(n for n in (note, cnote) if n)
+        res = result(p, unit, "runner", status, exit_code, secs, passed, len(bad),
                      int(ign.group(1)) if ign else 0, bad, times, note,
                      retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
                      unreadable={f: unreadable[named[f]] for f in bad if unreadable.get(named[f])})
@@ -3938,6 +3981,41 @@ def selftest():
     pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
     check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
     check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
+    # The platform's clippy verdict (the read-limit gate linted for that platform) beside its tests.
+    def pc_clippy(name, test_line, test_verdict, clippy_line, findings=None):
+        for sub in ("pc-report", "pc-build-macos-head"):
+            os.makedirs(os.path.join(d, name, sub), exist_ok=True)
+        write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
+        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{test_line}\n"
+              + (f"macos\thead\tclippy\t{clippy_line}\n" if clippy_line else ""))
+        write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+              f"macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\t{test_verdict}\t1/1\t0\t0\t0\t0\n")
+        if findings is not None:
+            write(f"{name}/pc-build-macos-head/clippy-head.txt", "".join(f + "\n" for f in findings))
+        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
+        return r["status"], r["failures"], r["passed"], r["note"]
+
+    tests_pass, tests_fail = "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0"
+    clippy_pass = "PASS (no clippy::disallowed_methods; linted: pi-builtins lib; pi-shell lib)"
+    clippy_fail = "FAIL (1 clippy::disallowed_methods: crates/pi-shell/src/sys/w.rs:12:5: ...)"
+    finding = "crates/pi-shell/src/sys/w.rs:12:5: clippy::disallowed_methods: use of a disallowed method `std::fs::read`"
+    named = "crates/pi-shell/src/sys/w.rs:12: clippy::disallowed_methods: use of a disallowed method `std::fs::read`"
+    check("platform: tests and clippy pass", pc_clippy("pcc1", tests_pass, "PASS", clippy_pass)[:3], ("PASS", [], 2))
+    check("platform: a clippy finding beside passing tests fails it, named as the clippy row names one",
+          pc_clippy("pcc2", tests_pass, "PASS", clippy_fail, [finding])[:3], ("FAIL", [named], 2))
+    got = pc_clippy("pcc3", tests_pass, "PASS", None)
+    check("platform: no clippy verdict beside passing tests", (got[0], "gives 0 clippy verdicts for the head on macos" in got[3]), ("UNKNOWN", True))
+    got = pc_clippy("pcc4", tests_pass, "PASS", "UNKNOWN (not linted: pi-shell lib (stopped by an error))")
+    check("platform: a clippy that did not lint beside passing tests", (got[0], "clippy: UNKNOWN (not linted: pi-shell lib" in got[3]), ("UNKNOWN", True))
+    got = pc_clippy("pcc5", tests_pass, "PASS", clippy_fail, [])
+    check("platform: a clippy FAIL that names no finding", (got[0], "names no finding" in got[3]), ("UNKNOWN", True))
+    check("platform: a test failure beside a clippy that did not lint stays FAIL",
+          pc_clippy("pcc6", tests_fail, "FAIL", "UNKNOWN (no clippy record: clippy did not run)")[:3], ("FAIL", ["pi-shell::a::y"], 1))
+    check("platform: a test failure and a clippy finding are both named",
+          pc_clippy("pcc7", tests_fail, "FAIL", clippy_fail, [finding])[:3], ("FAIL", ["pi-shell::a::y", named], 1))
+    write("pcc7/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tclippy\t{clippy_fail}\n")
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pcc7"), commit)}["macos"]
+    check("platform: a clippy finding where the tests gave no verdict", (r["status"], r["failures"]), ("FAIL", [named]))
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
@@ -4389,6 +4467,18 @@ def selftest():
     check("builtins-lint clippy: a finding whose second primary span is on a fork line", (r["status"], len(r["failures"])), ("FAIL", 1))
     r = bc(tree_log[:2] + [bmulti(20, 24)], base_lines=base_multi)
     check("builtins-lint clippy: a finding whose second primary span the base has elsewhere", r["status"], "FAIL")
+    # A primary span can end before it starts (clippy::too_long_first_doc_paragraph at
+    # crates/pi-builtins/src/lib.rs: line_start 18, line_end 5, in sami checks run 52438944073, where the
+    # unit crashed and read UNKNOWN): it is read as its first line, the line the base's findings are
+    # keyed by.
+    def binv(start, end, code="clippy::too_long_first_doc_paragraph", msg="first doc comment paragraph is too long"):
+        span = {"file_name": "crates/b/src/lib.rs", "line_start": start, "line_end": end, "column_start": 1, "is_primary": True}
+        return json.dumps({"reason": "compiler-message", "message": {"level": "warning", "code": {"code": code}, "message": msg, "spans": [span]}})
+
+    r = bc(tree_log[:2] + [binv(20, 5)], base_lines=base_ok + [binv(15, 3)])
+    check("builtins-lint clippy: a primary span that ends before it starts, upstream's", (r["status"], len(r["upstream_places"])), ("KNOWN", 1))
+    r = bc(tree_log[:2] + [binv(12, 5)], base_lines=base_ok)
+    check("builtins-lint clippy: a primary span that ends before it starts, on a fork line", (r["status"], len(r["failures"])), ("FAIL", 1))
     # A compiled target whose dep-info names no file of the crate: nothing is known to be linted.
     empty = [bart(btree, "empty", ["src/other/lib.rs"])]
     r = bc(empty)
@@ -5615,7 +5705,9 @@ def selftest():
         leg's JUnit report, one repeat per case of CASES for transposes."""
         os.makedirs(os.path.join(d, name, "pc-report"))
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
-        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
+        # The report's clippy row for the head, as pc.py writes one beside the tests' (here PASS).
+        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n"
+              "macos\thead\tclippy\tPASS (no clippy::disallowed_methods; linted: pi-builtins lib; pi-shell lib)\n")
         last = ("", "") if shape is None else ("\tshape", "\t")
         write(f"{name}/pc-report/tests.tsv", f"platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run{last[0]}\n"
               f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
@@ -8396,7 +8488,8 @@ def sort_lint_findings(findings, base_findings, base_linted, fork, base_tree):
             elif path not in fork:
                 why = why or f"no diff of {path} from the upstream base"
             else:
-                lines = [base_line(fork[path], n) for n in range(first, last + 1)]
+                # A span can end before it starts (clippy::too_long_first_doc_paragraph): its first line.
+                lines = [base_line(fork[path], n) for n in range(first, max(first, last) + 1)]
                 if None in lines or lines != list(range(lines[0], lines[0] + len(lines))):
                     fork_own = True
                 else:

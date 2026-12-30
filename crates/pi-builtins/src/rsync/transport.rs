@@ -1283,6 +1283,7 @@ fn spawn_piped(
 
 /// Test support: bounded waits for what another thread does.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 pub(crate) mod wait {
 	use std::time::{Duration, Instant};
 
@@ -1349,6 +1350,7 @@ pub(crate) mod wait {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use super::*;
 	use crate::rsync::exit::RERR_SIGNAL;
