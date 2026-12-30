@@ -2,6 +2,8 @@
 
 use std::fs;
 
+use pi_shell::proctree::Process;
+
 /// `WM_CLASS` fragments of clients known to discard `XSendEvent` input.
 /// xterm drops synthetic events unless `allowSendEvents` is set.
 const SYNTHETIC_DROPPING_CLASSES: [&str; 8] =
@@ -73,22 +75,22 @@ fn maps_read_core_keyboard(maps: &str) -> bool {
 /// Chromium and Electron statically link their toolkit, so maps alone miss
 /// them; their fingerprint is `--type=<renderer|zygote|gpu-process>` helper
 /// processes forked by the embedder (or the switch on a single-process
-/// embedder itself).
+/// embedder itself). The children come from the process walk
+/// ([`Process::children`]): where the kernel has no
+/// `/proc/<pid>/task/<tid>/children` (built without `CONFIG_PROC_CHILDREN`,
+/// as some Kata and microVM guests are), it finds them by their parent pid.
 fn chromium_embedder(pid: u32) -> bool {
 	if cmdline_is_chromium_helper(pid) {
 		return true;
 	}
-	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+	let Some(process) = i32::try_from(pid).ok().and_then(Process::from_pid) else {
 		return false;
 	};
-	tasks.flatten().any(|task| {
-		fs::read_to_string(task.path().join("children")).is_ok_and(|children| {
-			children
-				.split_whitespace()
-				.filter_map(|child| child.parse::<u32>().ok())
-				.any(cmdline_is_chromium_helper)
-		})
-	})
+	process
+		.children()
+		.iter()
+		.filter_map(|child| u32::try_from(child.pid()).ok())
+		.any(cmdline_is_chromium_helper)
 }
 
 fn cmdline_is_chromium_helper(pid: u32) -> bool {
@@ -195,5 +197,50 @@ mod tests {
 		let chrome_qt_theme = maps("/opt/google/chrome/libqt5_shim.so")
 			+ &maps("/usr/lib/x86_64-linux-gnu/libQt5XcbQpa.so.5.15.13");
 		assert!(!maps_read_core_keyboard(&chrome_qt_theme));
+	}
+
+	/// A process whose child is a Chromium helper (an argument that starts
+	/// with `--type=`) reads as a Chromium embedder, and one whose child is
+	/// not does not. Also where the kernel has no
+	/// `/proc/<pid>/task/<tid>/children` (built without
+	/// `CONFIG_PROC_CHILDREN`): there the child is found by its parent.
+	#[test]
+	fn a_chromium_helper_child_marks_its_parent_as_an_embedder() {
+		use std::os::unix::process::CommandExt as _;
+
+		use pi_builtins::proc_sys::{parent_pid, pids};
+
+		for (script, helper) in [
+			// `; :` keeps each shell from running its last command in its own
+			// process: the outer shell is the parent of the inner one, whose
+			// arguments are `sh -c 'sleep 60; :' <$0>`.
+			("sh -c 'sleep 60; :' --type=renderer; :", true),
+			("sh -c 'sleep 60; :' renderer; :", false),
+		] {
+			let mut parent = std::process::Command::new("sh")
+				.args(["-c", script])
+				.process_group(0)
+				.spawn()
+				.expect("spawn the parent");
+			let pid = i32::try_from(parent.id()).expect("pid fits in i32");
+			// The inner shell has started its sleep: the parent has a child
+			// that has a child, read by parent pid alone.
+			let has_grandchild = || {
+				let children: Vec<i32> = pids().filter(|&p| parent_pid(p) == Some(pid)).collect();
+				pids().any(|p| parent_pid(p).is_some_and(|of| children.contains(&of)))
+			};
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+			while !has_grandchild() {
+				assert!(std::time::Instant::now() < deadline, "the inner shell never ran: {script}");
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+			let embedder = chromium_embedder(parent.id());
+			let itself = cmdline_is_chromium_helper(parent.id());
+			// SAFETY: kill takes scalars; the group is the parent's own.
+			unsafe { libc::kill(-pid, libc::SIGKILL) };
+			let _ = parent.wait();
+			assert!(!itself, "the parent itself read as a helper: {script}");
+			assert_eq!(embedder, helper, "the parent of {script:?} read as an embedder: {embedder}");
+		}
 	}
 }
