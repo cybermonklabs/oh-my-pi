@@ -4,6 +4,7 @@
  * token file → local SQLite) in one place so build-time tooling sees the same
  * credentials as the TUI.
  */
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -32,6 +33,11 @@ import {
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+} from "./credential-file-bearers";
 import { HybridAuthCredentialStore } from "./hybrid-store";
 import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
 import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
@@ -40,6 +46,13 @@ import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
 export interface AuthBrokerClientConfig {
 	url: string;
 	token: string;
+}
+
+/** Keep malformed credential diagnostics safe to print before masking starts. */
+export class AuthBrokerCredentialFileError extends AIError.ConfigurationError {
+	constructor(reason: string) {
+		super(`${AUTH_BROKER_TOKEN_FILE_ENV} ${reason}.`);
+	}
 }
 
 /** Values from one already-loaded main config, before environment and command resolution. */
@@ -116,6 +129,89 @@ async function readTokenFile(): Promise<string | null> {
 		if (isEnoent(err)) return null;
 		logger.warn("auth-broker token file unreadable", { error: String(err) });
 		return null;
+	}
+}
+
+async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+	if (!path.isAbsolute(file)) {
+		throw new AuthBrokerCredentialFileError("must be an absolute path");
+	}
+	try {
+		const noFollow = constants.O_NOFOLLOW ?? 0;
+		const before = noFollow === 0 ? await fs.lstat(file, { bigint: true }) : undefined;
+		if (before && !before.isFile()) throw new AuthBrokerCredentialFileError("must name a regular file");
+		const handle = await fs.open(file, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = await handle.stat({ bigint: true });
+			const uid = process.getuid?.();
+			if (!stat.isFile() || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) {
+				throw new AuthBrokerCredentialFileError("must name a regular file");
+			}
+			if (uid !== undefined && stat.uid !== BigInt(uid)) {
+				throw new AuthBrokerCredentialFileError("must be owned by the client user");
+			}
+			if (uid !== undefined && (stat.mode & 0o077n) !== 0n) {
+				throw new AuthBrokerCredentialFileError("must not grant any permission to group or other users");
+			}
+			if (stat.size > AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES) {
+				throw new AuthBrokerCredentialFileError("must be at most 1 MiB");
+			}
+			// Read one byte beyond the stat size to detect growth without an unbounded read.
+			const buffer = Buffer.allocUnsafe(Number(stat.size) + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			if (length === buffer.length) {
+				throw new AuthBrokerCredentialFileError("must not grow while it is read");
+			}
+			const text = buffer.toString("utf8", 0, length);
+			let value: unknown;
+			try {
+				value = JSON.parse(text);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain valid JSON");
+			}
+			if (typeof value !== "object" || value === null || Array.isArray(value)) {
+				throw new AuthBrokerCredentialFileError("must contain a JSON object with url and token fields");
+			}
+			const { url, token } = value as Record<string, unknown>;
+			if (typeof token !== "string" || !token || /[^!-~]/.test(token)) {
+				throw new AuthBrokerCredentialFileError(
+					"must contain a nonempty bearer token without spaces or control characters",
+				);
+			}
+			if (typeof url !== "string") {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
+			let target: URL;
+			try {
+				target = new URL(url);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
+			if (
+				(target.protocol !== "http:" && target.protocol !== "https:") ||
+				target.username ||
+				target.password ||
+				/[?#]/.test(url)
+			) {
+				throw new AuthBrokerCredentialFileError(
+					"must contain a valid HTTP(S) URL without embedded credentials, a query or fragment",
+				);
+			}
+			return { url: target.href.replace(/\/+$/, ""), token };
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		if (error instanceof AuthBrokerCredentialFileError) throw error;
+		const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+		if (code === "ENOENT") throw new AuthBrokerCredentialFileError("does not name an existing file");
+		if (code === "ELOOP") throw new AuthBrokerCredentialFileError("must not name a symbolic link");
+		throw new AuthBrokerCredentialFileError("could not be read");
 	}
 }
 
@@ -487,6 +583,9 @@ function initialSnapshotRetriesSpent(lastError: AIError.AuthBrokerError): AIErro
 /**
  * Resolve broker connection configuration using the same precedence as the TUI:
  *
+ * An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies the URL and bearer together.
+ * Otherwise:
+ *
  * 1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
  * 2. `auth.broker.url` / `auth.broker.token` from supplied main config or the main YAML file.
  * 3. `<config-root>/auth-broker.token` file (paired with a URL from env/config).
@@ -505,6 +604,12 @@ async function resolveBrokerConfig(
 	readConfig: ReadAuthSettings,
 	resolveConfig = defaultResolveConfigValue,
 ): Promise<AuthBrokerClientConfig | null> {
+	const credentialFile = process.env[AUTH_BROKER_TOKEN_FILE_ENV];
+	if (credentialFile !== undefined) {
+		const config = await readBrokerCredentialFile(credentialFile);
+		observeAuthBrokerFileBearer(credentialFile, config.token);
+		return config;
+	}
 	let url = process.env.OMP_AUTH_BROKER_URL;
 	let token = process.env.OMP_AUTH_BROKER_TOKEN;
 	if (!url) {
