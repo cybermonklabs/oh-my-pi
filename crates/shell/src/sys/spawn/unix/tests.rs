@@ -6386,10 +6386,10 @@ fn umask_reaches_the_child_on_both_paths() {
 
 /// What `posix_spawn` cannot express must not `fork` the host either: that
 /// copies its page tables, which stalls a host that holds a lot of memory.
-/// Only a glibc whose `clone` is unsafe for it (no `add_chdir`) still forks.
+/// On Linux the per-thread launcher starts such a program without a fork.
 #[cfg(target_os = "linux")]
 #[test]
-fn starts_fork_the_host_only_with_an_old_glibc() {
+fn starts_do_not_fork_the_host() {
 	thread_local!(static FORKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 	// Runs in the thread that forks, so other tests do not count.
 	extern "C" fn count() {
@@ -6399,21 +6399,12 @@ fn starts_fork_the_host_only_with_an_old_glibc() {
 	assert_eq!(unsafe { libc::pthread_atfork(Some(count), None, None) }, 0);
 	let env = EnvView::default();
 	let a = sh("exit 7");
-	let start = |s: &NativeSpawner| {
-		let mut sp = spec(&a, &env, NEW);
-		sp.umask = if sp.umask == 0o077 { 0o027 } else { 0o077 };
-		let mut p = s.spawn(sp).unwrap();
-		assert_eq!(wait(&mut p), ExitStatus::Exited(7));
-		FORKS.get()
-	};
-	#[allow(unused_mut, reason = "changed below with glibc only")]
-	let mut s = NativeSpawner::default();
-	assert_eq!(start(&s), 0);
-	#[cfg(target_env = "gnu")]
-	{
-		Arc::get_mut(&mut s.shared).unwrap().state.add_chdir = None;
-		assert_eq!(start(&s), 1);
-	}
+	let mut sp = spec(&a, &env, NEW);
+	sp.umask = if sp.umask == 0o077 { 0o027 } else { 0o077 };
+	let s = NativeSpawner::default();
+	let mut p = s.spawn(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
+	assert_eq!(FORKS.get(), 0);
 }
 
 #[test]

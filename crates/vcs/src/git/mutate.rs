@@ -7260,6 +7260,7 @@ mod tests {
 				detach:       true,
 				clone:        WorktreeClone::Auto,
 				keep_changes: false,
+				lock:         None,
 			})
 			.unwrap();
 
@@ -7287,6 +7288,7 @@ mod tests {
 				detach:       true,
 				clone:        WorktreeClone::Prefer(kind),
 				keep_changes: false,
+				lock:         None,
 			})
 			.unwrap();
 

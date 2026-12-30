@@ -1001,12 +1001,20 @@ mod tests {
 		let source = control::CancellationSource::default();
 		control::grant_for_test(&source);
 		let mut worker = crate::desktop::Worker {
+			canvases:      Default::default(),
+			presenter:     Default::default(),
+			cursor:        Default::default(),
+			gestures:      Default::default(),
+			viewer:        Default::default(),
+			ax_delta:      None,
 			backend:       Ok(Box::new(backend)),
 			registry:      crate::desktop::ax::AxRegistry::default(),
 			row_read:      None,
 			frames:        std::collections::HashMap::new(),
 			capabilities:  Arc::default(),
 			display_awake: Arc::default(),
+			sent:          Default::default(),
+			sending:       false,
 		};
 		let request = crate::desktop::Request::TypeText {
 			target:   Target::Desktop,

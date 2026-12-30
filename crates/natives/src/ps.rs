@@ -808,7 +808,7 @@ mod tests {
 		let root = tagged.sleeper("unreadable", libc::SIG_DFL, Stdio::null());
 		tagged.wait_for(&["unreadable"]);
 		let failure = proc::fail_reads(vec![(Some(root), libc::ENOENT)]);
-		let killed = kill_process_family(vec![root], None);
+		let killed = kill_process_family(vec![root]);
 		drop(failure);
 		assert_eq!(killed.unwrap(), 0, "an unreadable root was signalled");
 		assert!(!gone_now(root), "an unreadable root was killed by bare pid");
@@ -824,7 +824,7 @@ mod tests {
 		tagged.wait_for(&["refused", "readable", "unrelated"]);
 		let reads = proc::fail_reads(vec![(Some(unrelated), libc::EIO)]);
 		let signals = proc::fail_signals(vec![(refused, libc::EACCES)]);
-		let error = kill_process_family(vec![refused, readable], None).unwrap_err();
+		let error = kill_process_family(vec![refused, readable]).unwrap_err();
 		drop(signals);
 		drop(reads);
 		let message = error.to_string();

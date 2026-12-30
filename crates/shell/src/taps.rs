@@ -648,6 +648,20 @@ impl PipeTaps {
 			return;
 		}
 	}
+
+	/// Tests: whether stream `id`'s pipe has no writer left. A stream also
+	/// closes when its last reader goes, while a writer may still hold the
+	/// pipe. `None` for an id this run never opened or no longer keeps.
+	#[cfg(test)]
+	pub(crate) fn writers_gone(&self, id: u32) -> Option<bool> {
+		let inner = self.inner.lock();
+		let stream = inner.streams.iter().find(|stream| stream.id == id)?;
+		Some(
+			stream
+				.writers_gone
+				.load(std::sync::atomic::Ordering::SeqCst),
+		)
+	}
 }
 
 impl TapsInner {
@@ -942,20 +956,6 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 			Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
 			result => return result,
 		}
-	}
-
-	/// Tests: whether stream `id`'s pipe has no writer left. A stream also
-	/// closes when its last reader goes, while a writer may still hold the
-	/// pipe. `None` for an id this run never opened or no longer keeps.
-	#[cfg(test)]
-	pub(crate) fn writers_gone(&self, id: u32) -> Option<bool> {
-		let inner = self.inner.lock();
-		let stream = inner.streams.iter().find(|stream| stream.id == id)?;
-		Some(
-			stream
-				.writers_gone
-				.load(std::sync::atomic::Ordering::SeqCst),
-		)
 	}
 }
 

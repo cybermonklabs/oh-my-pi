@@ -1413,6 +1413,7 @@ fn succeeded() -> RunOutcome {
 		exited:    false,
 		cwd:       BString::default(),
 		errexit:   false,
+		units:     Vec::new(),
 	}
 }
 
@@ -4746,7 +4747,10 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	assert!(rx.try_recv().is_err(), "tail printed before its input ended");
 	// The taps list each regular file a redirection writes, so the producer's
 	// stderr file is a stream of its own beside the pipe.
-	let (pipes, files): (Vec<_>, Vec<_>) = taps.list().into_iter().partition(|stream| !stream.file);
+	let (pipes, files): (Vec<_>, Vec<_>) = taps
+		.list()
+		.into_iter()
+		.partition(|stream| !matches!(stream.kind, crate::taps::StreamKind::File));
 	let [stream] = pipes.try_into().expect("one pipe");
 	#[cfg(target_os = "linux")]
 	assert_eq!(
@@ -5020,6 +5024,7 @@ fn a_long_close_failure_record_goes_out_whole_with_its_newline() {
 		exited:    false,
 		cwd:       BString::default(),
 		errexit:   false,
+		units:     Vec::new(),
 	});
 	let err = io::Error::other("x".repeat(100 << 10));
 	let mut stderr = crate::sys::StdFile::new(writer);
