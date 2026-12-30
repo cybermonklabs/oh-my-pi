@@ -831,7 +831,17 @@ export interface CreateAgentSessionOptions {
 	 * startup fallback, are not affected. Per-call `model` subagents set it.
 	 */
 	disableModelFallback?: boolean;
-	/** Never opt requests into a provider's optional server-side model fallback. Per-call `model` subagents set it. */
+	/**
+	 * The one `retry.fallbackChains` key this session's own model walks: no model-selector, wildcard, other role or
+	 * `default` chain applies to it, context promotion is off, and a deferred `modelPattern` starts only on an entry
+	 * that has credentials. A hinted role (the advisor's) keeps its own chain. A subagent whose model a selector named
+	 * sets its `subagent:<id>` role while `task.namedModelFallback` is off.
+	 */
+	exclusiveRetryFallbackRole?: string;
+	/**
+	 * Never opt requests into a provider's optional server-side model fallback. Per-call `model` subagents and those
+	 * held to their named models set it.
+	 */
 	disableServerSideFallback?: boolean;
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -3967,7 +3977,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							pattern,
 							retryFallback: undefined,
 						}));
-						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
+						if (
+							!resolved.configuredRole ||
+							!cfgRetryModelFallback.get(settings) ||
+							options.exclusiveRetryFallbackRole !== undefined
+						) {
 							return primaryPatterns;
 						}
 						const fallbackContext: RetryFallbackResolutionContext = {
@@ -4052,7 +4066,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
-				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
+				// A host that resolves credentials itself is the only judge of them.
+				const heldToList = options.exclusiveRetryFallbackRole !== undefined && !options.getApiKey;
+				const needsAuth = retryFallback !== undefined || heldToList;
+				if (!primary.model || (needsAuth && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
 					let candidateIndex = patternIndex + 1;
@@ -4222,7 +4239,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// hint `resolveCliModel` gives before the selector was deferred here.
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
-				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				const unusable =
+					options.exclusiveRetryFallbackRole === undefined ? "not found" : "not found or without credentials";
+				modelFallbackMessage = `Model ${requested} ${unusable}${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
@@ -6426,6 +6445,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
+			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,

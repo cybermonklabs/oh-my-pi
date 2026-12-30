@@ -852,6 +852,145 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe("anthropic");
 	});
 
+	describe("retry.fallbackNotice", () => {
+		/** A fallback run that keeps each request's messages as sent; the default conversion drops hidden messages. */
+		function noticeRun(setup: FallbackSetup & { respond: Responder }) {
+			const sent: string[] = [];
+			const run = h.fallback({
+				...setup,
+				settings: { "retry.fallbackNotice": true, ...setup.settings },
+				agent: { ...setup.agent, convertToLlm },
+				respond: (model, call) => {
+					sent.push(JSON.stringify(call.context.messages));
+					return setup.respond(model, call);
+				},
+			});
+			return { ...run, sent };
+		}
+		/** The `Fallback:` notices one sent request carries. */
+		const notices = (request: string): string[] => request.match(/Fallback: [^"\\]*/g) ?? [];
+		const ok = (model: Model) => ({ content: [`ok:${sel(model)}`] });
+		const primaryFails: Responder = model => (sel(model) === SONNET ? { throw: OVERLOADED_503 } : ok(model));
+		/** Both models of the chain refuse, so the move is made and no turn is served on the fallback. */
+		const ALL_REFUSE = { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 };
+
+		it("tells the model that it serves and why, once it has served a turn", async () => {
+			const { session, sent } = noticeRun({ chains: [MINI], respond: primaryFails });
+			await turn(session, "First turn: the primary refuses");
+			expect(sent.map(request => notices(request).length)).toEqual([0, 0]);
+
+			await turn(session, "Second turn: which model are you?");
+			expect(sent).toHaveLength(3);
+			expect(notices(sent[2]!)).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+			expect(sent[2]).toContain(OVERLOADED_503);
+		});
+
+		it("names no model that refused on the way", async () => {
+			const { session, sent } = noticeRun({
+				chains: [MINI, GPT4O],
+				respond: model => (sel(model) === GPT4O ? ok(model) : { throw: OVERLOADED_503 }),
+			});
+			await turn(session, "First turn: two models refuse");
+			await turn(session, "Second turn: which model are you?");
+			expect(sent.map(notices)).toEqual([[], [], [], [`Fallback: ${SONNET} → ${GPT4O}`]]);
+			expect(sent[3]).not.toContain(MINI);
+		});
+
+		it("tells the first model when it is back", async () => {
+			let primaryCredential = false;
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+				model.provider === "anthropic" && !primaryCredential
+					? Promise.resolve(undefined)
+					: getApiKey(model, ...rest),
+			);
+			const { session, sent } = noticeRun({ chains: { "anthropic/*": [GPT4O] }, respond: ok });
+			await turn(session, "Work while the primary is logged out");
+			primaryCredential = true;
+			await turn(session, "Work after the primary logs back in");
+			await turn(session, "Third turn: which model are you?");
+
+			const away = `Fallback: ${SONNET} → ${GPT4O}`;
+			expect(sent.map(notices)).toEqual([[], [away], [away, `Fallback: ${GPT4O} → ${SONNET}`]]);
+			expect(sent[2]).toContain("The primary model is available again.");
+		});
+
+		it.each([
+			"the next request of the same run",
+			"a follow-up queued during the run",
+			"a turn that a hidden message asked for",
+		])("reaches %s, and starts no turn of its own", async way => {
+			const toolSchema = type({ value: type("string") });
+			const probe: AgentTool<typeof toolSchema> = {
+				name: "probe",
+				label: "Probe",
+				description: "Return its argument",
+				parameters: toolSchema,
+				execute: async (_id, { value }) => ({ content: [{ type: "text", text: value }] }),
+			};
+			let served = 0;
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				agent: { state: { tools: [probe] } },
+				respond: model => {
+					if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+					if (++served > 1) return ok(model);
+					if (way.includes("same run")) {
+						return {
+							content: [{ type: "toolCall", id: "tool-1", name: "probe", arguments: { value: "x" } }],
+						};
+					}
+					const queued = { content: "And then?", timestamp: Date.now() };
+					if (way.includes("follow-up")) session.agent.followUp({ role: "user", ...queued });
+					else session.queueDeferredMessage({ role: "custom", customType: "note", display: false, ...queued });
+					return ok(model);
+				},
+			});
+			await turn(session, "One run: the primary refuses, then work continues");
+			expect(sent.map(notices)).toEqual([[], [], [`Fallback: ${SONNET} → ${MINI}`]]);
+			if (!way.includes("same run")) expect(sent[2]).toContain("And then?");
+		});
+
+		it.each([
+			{
+				name: "once the model is switched by hand",
+				next: (session: FallbackRun["session"]) => session.setModel(bundled(FLASH)),
+			},
+			{
+				name: "in a new session",
+				next: async (session: FallbackRun["session"]) => {
+					await session.newSession();
+					h.registry.clearSuppressedSelectors();
+				},
+			},
+		])("says nothing of a move that no turn was served on $name", async ({ next }) => {
+			let refuse = true;
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				settings: ALL_REFUSE,
+				respond: model => (refuse ? { throw: OVERLOADED_503 } : ok(model)),
+			});
+			await turn(session, "First turn: every model of the chain refuses");
+			refuse = false;
+			await next(session);
+			await turn(session, "Second turn");
+			await turn(session, "Third turn: which model are you?");
+			expect(sent.length).toBeGreaterThan(3);
+			expect(sent.flatMap(notices)).toEqual([]);
+		});
+
+		it("is off by default", async () => {
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				settings: { "retry.fallbackNotice": undefined },
+				respond: primaryFails,
+			});
+			await turn(session, "First turn: the primary refuses");
+			await turn(session, "Second turn: which model are you?");
+			expect(sent.map(notices)).toEqual([[], [], []]);
+		});
+	});
+
 	it("re-syncs the edit-mode system prompt after a retry-fallback model swap (#11983)", async () => {
 		const { session } = await promptRenderingFallback(
 			h,

@@ -248,6 +248,12 @@ For task dispatch, model precedence is:
 
 A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
 
+### Named models and fallback
+
+By default a subagent's model walks `retry.fallbackChains` like any session: the child gets a `subagent:<id>` chain of the later entries of its model list, or, for a single model, the chain of its role or `default`. A chain keyed by the model or its provider applies too, and the parent's model stands in where the named one has no working credentials at spawn.
+
+With `task.namedModelFallback: false`, a model named by a selector (a frontmatter `model`, `task.agentModelOverrides`, a mention agent, or a host caller's `model`) runs only on the models that selector lists, in order. No configured chain, parent's model, prewalk target, context promotion or provider server-side fallback takes its place. An entry without working credentials at spawn is skipped for the next one; when none has them the spawn fails and names them. The hold is stored with the spawn, so a revived subagent keeps it. A role alias (`@task`, `@smol`) keeps its role's chain, and a subagent that inherits the parent's model keeps the parent's routing.
+
 ### Per-call `model`
 
 `task.perCallModel` decides where a model-facing call may pick its model:

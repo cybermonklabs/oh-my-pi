@@ -31,6 +31,9 @@
 - A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+- `retry.fallbackNotice` (off by default): after a fallback, and again after the return, the model is told in a hidden note which model it stands in for and why.
+- `retry.rateLimitFallbackMaxContextTokens` (100,000 by default): a rate limit moves no session with a larger context to another model, whichever session met it. The turn retries on its model within `retry.maxDelayMs` instead of writing the whole context to a cold prompt cache.
+- `task.namedModelFallback: false` holds a subagent whose model a selector names to the models that selector lists: no configured fallback chain, parent's model, prewalk target, context promotion or server-side fallback takes its place, also after a revive. A spawn none of whose models has working credentials fails.
 
 ### Changed
 

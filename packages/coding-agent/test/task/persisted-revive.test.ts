@@ -1066,6 +1066,24 @@ describe("persisted subagent revival", () => {
 		expect(candidates.map(candidate => candidate.raw)).toEqual(["openai/gpt-4o-mini"]);
 	});
 
+	it("holds a revived worker to the list its spawn was held to", async () => {
+		const own = getBundledModel("anthropic", "claude-sonnet-4-5");
+		let model: Model | undefined = own;
+		const created = stubCreate(() => ({ model }));
+		const resolvedModel = `${own.provider}/${own.id}`;
+		const retryFallback = { primary: resolvedModel, chain: ["openai/gpt-4o-mini"], exclusive: true as const };
+		const revive = () => revivePersisted({ resolvedModel, retryFallback }, { modelRegistry: stubRegistry([own]) });
+		await revive();
+		expect(created.options).toMatchObject({
+			modelPattern: [resolvedModel, "openai/gpt-4o-mini"],
+			modelPatternParentFallback: undefined,
+			exclusiveRetryFallbackRole: "subagent:persisted-restricted",
+			disableServerSideFallback: true,
+		});
+		model = undefined;
+		await expect(revive()).rejects.toThrow("task.namedModelFallback: false");
+	});
+
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
 		const eventBus = new EventBus();
 		const frames: RpcSubagentFrame[] = [];

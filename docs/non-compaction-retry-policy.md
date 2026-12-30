@@ -51,6 +51,8 @@ The agent asks the session once per run, before the run sends or records anythin
 
 When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
 
+A rate limit (HTTP 429 that is no usage limit) moves no session whose context is past `retry.rateLimitFallbackMaxContextTokens` to another model: that model would have to write the whole context to its prompt cache. The session's own rate limit is retried on the same model, within `retry.maxRetries` and `retry.maxDelayMs`, and then ends the turn with the provider's error. One that another session of the process met leaves a run on its model; before a new prompt it is waited for like the cooldown of a session's only model. Other failures move such a session as they move any.
+
 ### Return to the requested model
 
 A session on a fallback goes back as soon as the requested model can serve again: at the next prompt, or inside a run at the next turn. The run that served the fallback ends at that turn boundary, with its tool results recorded and no new request, and the session goes on in a new run on the requested model. Hosts see one prompt: the first run ends with `agent_pause` (on the RPC and JSON wires `agent_end` with `isTerminal: false` and `yielded: false`; for extensions `agent_end` with `willContinue: true`), and `prompt_result` comes once, at the end. A reply that is still open (after `pause_turn`, or cut at the output limit) is finished on the model that began it. A model picked during a run takes effect the same way, at the next turn.
@@ -58,6 +60,10 @@ A session on a fallback goes back as soon as the requested model can serve again
 The retries of a failed turn are that same turn, so none of them goes back, even when the requested model's cooldown ends between two of them: a chain whose models all fail ends the turn instead of starting over. After a long usage limit alone, when the chain has no model left, the turn goes on with the first of the models it left that stops cooling, within `retry.maxDelayMs`.
 
 With `retry.usageAwareFallback`, the return also waits while a report shows the requested model's usage spent or at the reserve. `retry.fallbackRevertPolicy: never` keeps the session on the fallback that serves.
+
+### Telling the model
+
+With `retry.fallbackNotice` on, the context gets one hidden notice once a turn was served on another model than before: which model serves, which one it stands in for, and the failure behind the move. The return to the requested model gets one too. The notice goes with the next request the session makes anyway (the run's next one, a steer, a follow-up, or the next prompt) and starts no turn.
 
 ### Cooldowns
 
@@ -234,8 +240,10 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.modelFallback` (default `true`; gates configured retry model-fallback switching)
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
 - `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
+- `retry.rateLimitFallbackMaxContextTokens` (default `100000`; a rate limit never moves a session with a larger context to another model)
 - `retry.fallbackChains`
 - `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables the [return](#return-to-the-requested-model))
+- `retry.fallbackNotice` (default `false`; `true` [tells the model](#telling-the-model) that it serves in another one's place, and why)
 - `retry.usageAwareFallback` (default `false`; runs a preflight for supported coding-plan usage reports)
 - `retry.usageReservePct` (default `10`; remaining-quota reserve threshold)
 - `retry.usageReservePolicy` (default `"confirm"`; `"auto"` and `"fail-closed"` are also supported)

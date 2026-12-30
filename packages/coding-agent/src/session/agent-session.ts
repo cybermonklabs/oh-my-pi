@@ -600,6 +600,7 @@ import {
 	normalizeCustomMessagePayload,
 	operatorTitleText,
 	type PersistedAssistantMessage,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	type PythonExecutionMessage,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
@@ -3892,6 +3893,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configWarnings: this.configWarnings,
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
+			contextTokens: excludedMessage => {
+				const tokens = this.getContextUsage()?.tokens ?? 0;
+				if (!excludedMessage || !this.agent.state.messages.includes(excludedMessage)) return tokens;
+				return Math.max(0, tokens - this.agent.tokenizer.countMessage(excludedMessage));
+			},
+			queueHiddenNextTurnMessage: message =>
+				this.#queueHiddenNextTurnMessage(
+					{ role: "custom", ...message, display: false, attribution: "agent", timestamp: Date.now() },
+					false,
+				),
 			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.servingThinkingLevel,
 			requestedThinkingLevel: () => this.thinkingLevel,
@@ -3950,7 +3961,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#extensionRunner.getUIContext()
 					: undefined,
 			agentKind: () => this.#agentKind,
-			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
+			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#hasPendingNextTurnMessages(),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -3959,6 +3970,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery = new TurnRecovery(recoveryHost, {
 			initialRetryFallback: config.initialRetryFallback,
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
+			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
@@ -4225,6 +4237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			// A description that settled after its image was sent rides the next model call.
 			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
+			if (boundary === "work") queued.push(...this.#takeFallbackNotices());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
 				if (message) hasDelivery = true;
@@ -4574,7 +4587,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => this.#filterPendingNextTurnMessages(message => !isAdvisorCard(message)),
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
-			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
+			hasPendingNextTurnMessages: () => this.#hasPendingNextTurnMessages(),
 			convertToLlmForSideRequest: (messages, reader) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
@@ -4630,7 +4643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			activeRunStopped: () =>
@@ -14209,8 +14222,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparation = await pending;
 		return {
 			commit: () => {
-				const additional = preparation.commit();
-				if (additional === undefined) return undefined;
+				const prepared = preparation.commit();
+				if (prepared === undefined) return undefined;
+				const fallbackNotices = this.#takeFallbackNotices();
+				// Like the announcement below, a notice follows the batch it rides with.
+				for (const notice of fallbackNotices) this.#promptPreludes.set(notice, false);
+				const additional = fallbackNotices.length > 0 ? [...prepared, ...fallbackNotices] : prepared;
 				// A rewritten request may have lost the word that its notice still carries.
 				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
 				this.#models.applyChillax(noticed ? "chillax" : promptText);
@@ -16013,7 +16030,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
-				if (this.#pendingNextTurnMessages.length === 0) {
+				if (!this.#hasPendingNextTurnMessages()) {
 					return;
 				}
 				try {
@@ -16045,13 +16062,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return take;
 	}
 
+	/** Whether a message waits for the next prompt that is more than a fallback notice, which asks for no turn. */
+	#hasPendingNextTurnMessages(): boolean {
+		return this.#pendingNextTurnMessages.some(message => message.customType !== MODEL_FALLBACK_NOTICE_TYPE);
+	}
+
+	/** Takes the queued fallback notices for a request that goes out anyway (`retry.fallbackNotice`). */
+	#takeFallbackNotices(): CustomMessage[] {
+		const notices = this.#pendingNextTurnMessages.filter(
+			message => message.customType === MODEL_FALLBACK_NOTICE_TYPE,
+		);
+		if (notices.length > 0) {
+			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !notices.includes(message));
+		}
+		return notices;
+	}
+
 	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
-		const message = this.#pendingNextTurnMessages.at(-1);
+		// A fallback notice rides along; it is never what the turn is about.
+		const message = this.#pendingNextTurnMessages.findLast(
+			pending => pending.customType !== MODEL_FALLBACK_NOTICE_TYPE,
+		);
 		if (!message) return;
 
 		const take = this.#takePromptNextTurnMessages();
 		take.hiddenDrain = true;
-		const prependMessages = take.messages.slice(0, -1);
+		const prependMessages = take.messages.filter(pending => pending !== message);
 		const textContent = this.#getCustomMessageTextContent(message);
 		let started = false;
 		try {
