@@ -167,6 +167,8 @@ import {
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import { cfgExternalThinking, cfgIncludeModelInPrompt, cfgInlineToolDescriptors, cfgSkillful } from "./settings";
+import { cfgToolsFormat } from "./context-settings";
+import { resolveDialect } from "./tool-dialect";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
 	cfgToolsApproval,
@@ -2094,6 +2096,7 @@ export interface SessionToolsSnapshot {
 	readonly modelKey: string | undefined;
 	readonly modelLine: KeptModelLine | undefined;
 	readonly inlineDescriptors: boolean | undefined;
+	readonly nativeTools: boolean | undefined;
 	readonly appendOnly: boolean;
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
@@ -2336,6 +2339,12 @@ export class SessionTools {
 	#renderModelScope = new AsyncLocalStorage<{ readonly model: Model; readonly line: string | undefined }>();
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	/**
+	 * Whether the model the base prompt was rendered for calls its tools itself. A model with no native tool calling
+	 * takes a tool dialect, whose catalog the prompt carries and whose tools the provider schema leaves out, so a
+	 * prompt rendered for one of the two serves the other model badly: no catalog and no native tools.
+	 */
+	#promptNativeTools: boolean | undefined;
 	/** Whether the model the base prompt was rendered for uses the append-only Responses prompt layout. */
 	#promptAppendOnly = false;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
@@ -2508,6 +2517,7 @@ export class SessionTools {
 			modelKey: this.#promptModelKey,
 			modelLine: this.#keptModelLine,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			nativeTools: this.#promptNativeTools,
 			appendOnly: this.#promptAppendOnly,
 			settingsRead: this.#promptSettingsRead,
 			unreadChanges: this.#promptUnreadChanges,
@@ -2553,6 +2563,7 @@ export class SessionTools {
 		this.#promptModelKey = state.modelKey;
 		this.#keptModelLine = state.modelLine;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
+		this.#promptNativeTools = state.nativeTools;
 		this.#promptAppendOnly = state.appendOnly;
 		this.#promptSettingsRead = state.settingsRead;
 		this.#promptUnreadChanges = state.unreadChanges;
@@ -3240,14 +3251,23 @@ export class SessionTools {
 		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), model.id);
 	}
 
-	/** The key of what a render for `model` selects by model: its Model line or policy, and its edit mode. */
+	/** Whether `model` calls its tools itself under the session's `tools.format`, rather than through a tool dialect. */
+	#nativeToolsFor(model: Model | undefined): boolean | undefined {
+		if (!model) return undefined;
+		return resolveDialect(cfgToolsFormat.get(this.#host.settings), model) === undefined;
+	}
+
+	/**
+	 * The key of what a render for `model` selects by model: its Model line or policy (the delegation bias, the
+	 * inline-descriptor decision and the tool dialect choice), and its edit mode.
+	 */
 	#promptModelKeyFor(model: Model | undefined): string | undefined {
 		if (!model) return undefined;
 		// Track what was rendered, not just the outgoing model's policy: an
 		// explicit selection can replace a provisional fallback of the same model.
 		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
 			? formatModelString(model)
-			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}`;
+			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}|native-tools:${this.#nativeToolsFor(model)}`;
 		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
 			? `${modelKey}|edit-mode:${this.#editModeFor(model)}`
 			: modelKey;
@@ -3255,14 +3275,15 @@ export class SessionTools {
 
 	/**
 	 * Records, beside a committed base prompt, the model it was rendered for: its prompt key, inline-descriptor
-	 * decision and append-only layout. `model` is the model the committed render started on, not the one serving at
-	 * the commit: a render that read the model before a switch and commits after it is recorded for the model it
-	 * read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds what
-	 * differs.
+	 * decision, tool dialect choice and append-only layout. `model` is the model the committed render started on, not
+	 * the one serving at the commit: a render that read the model before a switch and commits after it is recorded for
+	 * the model it read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds
+	 * what differs.
 	 */
 	#recordPromptModel(model: Model | undefined): void {
 		this.#promptModelKey = this.#promptModelKeyFor(model);
 		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
+		this.#promptNativeTools = this.#nativeToolsFor(model);
 		this.#promptAppendOnly = isAppendOnlyModel(model);
 	}
 
@@ -3311,7 +3332,9 @@ export class SessionTools {
 	 * line: re-rendering them changed the prompt's bytes, and the provider then wrote the whole cached conversation
 	 * again on every hop. It still rebuilds when the hop changes what the request must carry for the new model: the
 	 * edit-mode policy (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200), or the append-only Responses layout, which has no shared cached prefix with a non-append-only
+	 * on or off (#14200), or the tool dialect choice: a dialect's catalog rides in the prompt while the provider schema
+	 * leaves its tools out, so a prompt rendered for the other choice sends neither; or the append-only Responses layout,
+	 * which has no shared cached prefix with a non-append-only
 	 * model: that hop keeps no line, so its rebuild names the model the requests go to. The kept key makes a later
 	 * switch back to the rendered model a no-op.
 	 * A deliberate switch (`/model`, `setModel`, a context promotion) that moves the requests to another
@@ -3331,8 +3354,14 @@ export class SessionTools {
 			const currentModel = this.#host.model();
 			if (options?.retryFallback) {
 				const inlineDescriptorsChanged = this.#inlineDescriptorsFor(currentModel) !== this.#promptInlineDescriptors;
+				const nativeToolsChanged = this.#nativeToolsFor(currentModel) !== this.#promptNativeTools;
 				const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
-				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {
+				if (
+					previousEditMode !== currentEditMode ||
+					inlineDescriptorsChanged ||
+					nativeToolsChanged ||
+					appendOnlyChanged
+				) {
 					await this.refreshBaseSystemPrompt(options.isCurrent, options);
 				}
 				return;
@@ -3374,6 +3403,7 @@ export class SessionTools {
 			const rebuilds = options.retryFallback
 				? liveEditMode !== editMode ||
 					this.#inlineDescriptorsFor(candidate) !== this.#promptInlineDescriptors ||
+					this.#nativeToolsFor(candidate) !== this.#promptNativeTools ||
 					isAppendOnlyModel(candidate) !== this.#promptAppendOnly
 				: (liveEditMode !== editMode && activeToolNames.includes("edit")) ||
 					((!from || !isSameServingRoute(from, candidate)) &&

@@ -239,12 +239,15 @@ describe("inline tool descriptors across model switches", () => {
 		expect(onGemini.prompt).toBe(own.prompt);
 	});
 
-	// The render a hop prepares reads the model it describes for the tool dialect too (design section 3b, step 2): a
-	// model with no native tool calling (`supportsTools: false`, `tools.format: auto`) takes an owned dialect, whose
-	// prompt carries the full functions-namespace catalog, while a native model's lists the tool names only. A hop from
-	// a native model onto an owned-dialect one sends the prompt the candidate's own session renders.
-	it("sends an owned-dialect fallback the prompt its own session renders after a retry fallback from a native model", async () => {
-		const yml = path.join(dir, "dialect-hop-models.yml");
+	// A model with no native tool calling (`supportsTools: false`, `tools.format: auto`) takes an owned dialect: its
+	// requests carry no provider tools and its prompt carries the full functions-namespace catalog, while a native
+	// model's prompt lists the tool names only. The two models below differ in that choice alone: one edit mode, one
+	// inline-descriptor decision, no Model line. A move from the native model onto the owned-dialect one sends the
+	// prompt the candidate's own session renders; a prompt rendered for the native model would give it neither tools
+	// nor a catalog. The render a move prepares reads the model it describes for the dialect (design section 3b,
+	// step 2), and the move rebuilds the prompt when the dialect choice differs.
+	async function dialectModels() {
+		const yml = path.join(dir, "dialect-models.yml");
 		await fs.writeFile(
 			yml,
 			[
@@ -260,10 +263,10 @@ describe("inline tool descriptors across model switches", () => {
 		const registry = new ModelRegistry(authStorage, yml);
 		const native = registry.find("anthropic", "claude-sonnet-4-5");
 		const owned = registry.find(glm.provider, glm.id);
-		if (!native || !owned) throw new Error("Missing the dialect hop's models");
+		if (!native || !owned) throw new Error("Missing the dialect rows' models");
 		expect(native.supportsTools).not.toBe(false);
 		expect(owned.supportsTools).toBe(false);
-		const open = async (model: typeof native) => {
+		const open = async (model: typeof native, options: { failNative: boolean }) => {
 			const settings = Settings.isolated({
 				inlineToolDescriptors: "auto",
 				includeModelInPrompt: false,
@@ -271,8 +274,8 @@ describe("inline tool descriptors across model switches", () => {
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
 				"retry.fallbackChains": { default: [`${owned.provider}/${owned.id}`] },
-				// Another edit mode on each model, so the hop renders its prompt for the candidate.
-				"edit.modelVariants": { [native.id]: "apply_patch", [owned.id]: "replace" },
+				// One edit mode on both models, so the tool dialect is the only part of the prompt that differs.
+				"edit.modelVariants": { [native.id]: "replace", [owned.id]: "replace" },
 			});
 			settings.setModelRole("default", `${model.provider}/${model.id}`);
 			const { session } = await createAgentSession({
@@ -295,32 +298,35 @@ describe("inline tool descriptors across model switches", () => {
 			sessions.push(session);
 			const mock = createMockModel();
 			const sent: Array<{ model: string; prompt: string; nativeRead: boolean }> = [];
-			session.agent.streamFn = (requestModel, context, options) => {
+			session.agent.streamFn = (requestModel, context, streamOptions) => {
 				sent.push({
 					model: requestModel.id,
 					prompt: (context.systemPrompt ?? []).join("\n"),
 					nativeRead: context.tools?.some(tool => tool.name === "read") === true,
 				});
 				mock.push(
-					requestModel.id === native.id
+					options.failNative && requestModel.id === native.id
 						? { throw: "overloaded_error: provider returned error 503" }
-						: { content: ["Answered in the owned dialect"] },
+						: { content: [`Answered by ${requestModel.id}`] },
 				);
-				return mock.stream(requestModel, context, options);
+				return mock.stream(requestModel, context, streamOptions);
 			};
 			return { session, sent };
 		};
-
-		const direct = await open(owned);
+		// What the owned-dialect model's own session sends: no native tool, the catalog in the prompt.
+		const direct = await open(owned, { failNative: false });
 		await direct.session.prompt("Answer in the owned dialect");
 		await direct.session.waitForIdle();
 		const own = direct.sent.at(-1)!;
 		expect(own.model).toBe(owned.id);
-		// The owned dialect: no native tool, the catalog in the prompt.
 		expect(own.nativeRead).toBe(false);
 		expect(own.prompt).toContain('"name":"read"');
+		return { native, owned, open, own };
+	}
 
-		const hop = await open(native);
+	it("sends an owned-dialect fallback the prompt its own session renders after a retry fallback from a native model", async () => {
+		const { native, owned, open, own } = await dialectModels();
+		const hop = await open(native, { failNative: true });
 		await hop.session.prompt("Force a fallback onto the owned dialect");
 		await hop.session.waitForIdle();
 
@@ -328,6 +334,25 @@ describe("inline tool descriptors across model switches", () => {
 		expect(hop.sent[0]?.model).toBe(native.id);
 		expect(hop.sent[0]?.nativeRead).toBe(true);
 		const onOwned = hop.sent.at(-1)!;
+		expect(onOwned.model).toBe(owned.id);
+		expect(onOwned.nativeRead).toBe(false);
+		expect(onOwned.prompt).toBe(own.prompt);
+	});
+
+	it("sends an owned-dialect model the prompt its own session renders after a switch from a native model", async () => {
+		const { native, owned, open, own } = await dialectModels();
+		const moved = await open(native, { failNative: false });
+		await moved.session.prompt("Answer natively first");
+		await moved.session.waitForIdle();
+		expect(moved.sent.at(-1)?.model).toBe(native.id);
+		expect(moved.sent.at(-1)?.nativeRead).toBe(true);
+
+		await moved.session.setModel(owned);
+		await moved.session.prompt("Now answer in the owned dialect");
+		await moved.session.waitForIdle();
+
+		expect(moved.session.model?.id).toBe(owned.id);
+		const onOwned = moved.sent.at(-1)!;
 		expect(onOwned.model).toBe(owned.id);
 		expect(onOwned.nativeRead).toBe(false);
 		expect(onOwned.prompt).toBe(own.prompt);
