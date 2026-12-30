@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An asynchronous call across a worker thread link no longer waits forever when the handler on the other side throws or returns a value that cannot be read (for example, an error whose `message` getter throws), or when its first reply cannot be sent: the caller gets an error. Only when no fallback reply can be sent either does the caller still wait until the link closes.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

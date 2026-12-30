@@ -633,21 +633,211 @@ describe("member S", () => {
 			counter: 1,
 		});
 	});
+});
 
-	it("known limit: conversions outside the evidence scope are not guarded", () => {
-		const unreadable = new Error("read async message");
-		const error = Object.defineProperty(new Error(), "message", {
-			get() {
-				throw unreadable;
+const asyncProbe = { ...syncProbe, t: "call" } satisfies RpcFrame;
+
+function unreadableMessageError(): Error {
+	const unreadable = new Error("read async message");
+	return Object.defineProperty(new Error(), "message", {
+		get() {
+			throw unreadable;
+		},
+	});
+}
+
+/** A server link whose endpoint throws each of `sendFailures` in turn before it records frames. */
+function openAsyncProbe(handler: () => unknown, sendFailures: Error[] = []) {
+	const frames: RpcFrame[] = [];
+	let attempts = 0;
+	let receive: ((frame: RpcFrame) => void) | undefined;
+	const server = new RpcLink<MemberSApi, RpcApi>(
+		{
+			listen: listener => {
+				receive = listener;
+				return () => {
+					receive = undefined;
+				};
 			},
-		});
-		using probe = openReplyProbe(() => {
+			send: frame => {
+				const failure = sendFailures[attempts++];
+				if (failure) throw failure;
+				frames.push(frame);
+			},
+		},
+		{ name: "async probe" },
+	);
+	server.handle("probe", handler);
+	return {
+		frames,
+		attempts: () => attempts,
+		deliver(): unknown {
+			if (!receive) throw new Error("fixture listener was absent");
+			const listener = receive;
+			return caught(() => listener(asyncProbe));
+		},
+		[Symbol.dispose]() {
+			server.close();
+		},
+	};
+}
+
+/**
+ * Lets promise reactions run for two event-loop turns, with no wall-clock wait. bun test fails the running test on
+ * any rejection left unhandled meanwhile, so a reply path that throws inside a promise reaction fails here too.
+ */
+async function settleTurns(): Promise<void> {
+	for (let turn = 0; turn < 2; turn++) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	}
+}
+
+function asyncFallback(message: string) {
+	return { t: "err" as const, id: 41, e: fallbackReply(message).e };
+}
+
+describe("async reply", () => {
+	it("replies once when the handler throws an error with a throwing message getter", async () => {
+		const error = unreadableMessageError();
+		using probe = openAsyncProbe(() => {
 			throw error;
 		});
-		const escaped = caught(() => probe.deliver({ ...syncProbe, t: "call" }));
-		expect(escaped).toBe(unreadable);
-		expect(probe.asyncFrames).toStrictEqual([]);
-		expect(probe.readReplies()).toStrictEqual([]);
-		expect(probe.counter[0]).toBe(0);
+		const escaped = probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, escaped }).toStrictEqual({
+			frames: [asyncFallback(unprintable)],
+			escaped: undefined,
+		});
+	});
+
+	it("replies once when the handler rejects with an error with a throwing message getter", async () => {
+		const error = unreadableMessageError();
+		using probe = openAsyncProbe(() => Promise.reject(error));
+		const escaped = probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, escaped }).toStrictEqual({
+			frames: [asyncFallback(unprintable)],
+			escaped: undefined,
+		});
+	});
+
+	it("replies once when the handler returns a promise whose constructor getter throws", async () => {
+		const failure = ordinaryProbeError();
+		const returned = Object.defineProperty(Promise.resolve(7), "constructor", {
+			get() {
+				throw failure;
+			},
+		});
+		using probe = openAsyncProbe(() => returned);
+		const escaped = probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, escaped }).toStrictEqual({
+			frames: [{ t: "err" as const, id: 41, e: ordinaryReply.e }],
+			escaped: undefined,
+		});
+	});
+
+	it("replies once when the handler returns a promise whose then calls both callbacks", async () => {
+		const returned = Object.defineProperty(Promise.resolve(7), "then", {
+			value(onFulfilled?: (value: number) => unknown, onRejected?: (reason: unknown) => unknown) {
+				onFulfilled?.(7);
+				onRejected?.(ordinaryProbeError());
+				return Promise.resolve();
+			},
+		});
+		using probe = openAsyncProbe(() => returned);
+		const escaped = probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, escaped }).toStrictEqual({
+			frames: [{ t: "ok" as const, id: 41, v: 7, raw: true }],
+			escaped: undefined,
+		});
+	});
+
+	it("sends the second send failure's text when the result and its error reply both fail to send", async () => {
+		using probe = openAsyncProbe(() => 7, [ordinaryProbeError(), new Error("second send")]);
+		probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, attempts: probe.attempts() }).toStrictEqual({
+			frames: [asyncFallback("Error: second send")],
+			attempts: 3,
+		});
+	});
+
+	it("gives up after three sends without throwing or leaving a rejection unhandled", async () => {
+		using probe = openAsyncProbe(
+			() => Promise.reject(unreadableMessageError()),
+			[new Error("first send"), new Error("second send"), new Error("third send")],
+		);
+		const escaped = probe.deliver();
+		await settleTurns();
+		expect({ frames: probe.frames, attempts: probe.attempts(), escaped }).toStrictEqual({
+			frames: [],
+			attempts: 3,
+			escaped: undefined,
+		});
+	});
+
+	it("rejects the caller's call instead of leaving it pending", async () => {
+		// Two links joined in process; like a MessagePort, the transport reports what a listener throws.
+		const listeners: Array<(frame: RpcFrame) => void> = [];
+		const listenerErrors: unknown[] = [];
+		const endpoint = (side: 0 | 1): RpcEndpoint => ({
+			listen: listener => {
+				listeners[side] = listener;
+				return () => {};
+			},
+			send: frame => {
+				try {
+					listeners[1 - side]?.(frame);
+				} catch (error) {
+					listenerErrors.push(error);
+				}
+			},
+		});
+		const server = new RpcLink<MemberSApi, RpcApi>(endpoint(0), { name: "server" });
+		const caller = new RpcLink<RpcApi, MemberSApi>(endpoint(1), { name: "caller" });
+		const error = unreadableMessageError();
+		server.handle("probe", () => {
+			throw error;
+		});
+		let outcome = "pending";
+		try {
+			caller.call("probe").then(
+				() => {
+					outcome = "resolved";
+				},
+				(failure: unknown) => {
+					outcome = failure instanceof Error ? `rejected: ${failure.message}` : "rejected: non-error";
+				},
+			);
+			await settleTurns();
+			expect({ outcome, listenerErrors }).toStrictEqual({
+				outcome: `rejected: ${unprintable}`,
+				listenerErrors: [],
+			});
+		} finally {
+			caller.close();
+			server.close();
+		}
+	});
+
+	it("keeps the ordinary error reply and a result that sends on the second try", async () => {
+		const error = ordinaryProbeError();
+		using failing = openAsyncProbe(() => {
+			throw error;
+		});
+		using retried = openAsyncProbe(() => 7, [ordinaryProbeError()]);
+		failing.deliver();
+		retried.deliver();
+		await settleTurns();
+		const ordinaryFrame = { t: "err" as const, id: 41, e: ordinaryReply.e };
+		expect({ failing: failing.frames, retried: retried.frames }).toStrictEqual({
+			failing: [ordinaryFrame],
+			retried: [ordinaryFrame],
+		});
+		expect(JSON.stringify(failing.frames)).toBe(JSON.stringify([ordinaryFrame]));
 	});
 });
