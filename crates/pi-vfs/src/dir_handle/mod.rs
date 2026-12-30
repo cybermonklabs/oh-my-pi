@@ -1542,21 +1542,45 @@ pub(crate) fn temp_root() -> PathBuf {
 		.unwrap_or_else(std::env::temp_dir)
 }
 
+/// The variable that names the test a child run of `alone` runs the body of.
+#[cfg(all(test, unix))]
+pub(crate) const ALONE: &str = "PI_VFS_TEST_ALONE";
+
 /// Runs the test `name` (its path in this crate) again in a process of its
 /// own, and fails when that run fails or runs no test: `true` here, `false`
 /// in that process, which runs the test's body. For a test that reads or
 /// sets what is the process's (the kernel fallbacks, the scratch pool, the
 /// umask), so no other test of the same process changes it meanwhile. A run
-/// that checked nothing and said so (the first panic is the test's own and
-/// its payload's first line starts `UNKNOWN:`) panics here with that line as
-/// the first line of this test's payload: the test checked nothing, which is
-/// neither a pass nor a failure.
+/// that checked nothing and said so (`unchecked_run`: it failed as libtest
+/// fails a test, its first panic is the test's own and every panic's payload
+/// starts `UNKNOWN:`) panics here with that line as the first line of this
+/// test's payload: the test checked nothing, which is neither a pass nor a
+/// failure.
 #[cfg(all(test, unix))]
 pub(crate) fn alone(name: &str) -> bool {
-	const ALONE: &str = "PI_VFS_TEST_ALONE";
 	if std::env::var_os(ALONE).is_some_and(|alone| alone == name) {
 		return false;
 	}
+	let (status, out, err) = run_alone(name);
+	if let Some(unknown) = unchecked_run(name, status, &err) {
+		panic!("{unknown}\n({name} said so in a process of its own)");
+	}
+	assert!(status.success(), "{name} failed in a process of its own:\n{}", quoted(&out, &err));
+	assert!(
+		out.contains("1 passed"),
+		"{name} ran no test in a process of its own:\n{}",
+		quoted(&out, &err)
+	);
+	// What the test reported of itself (counts, notes), for the run's log.
+	eprint!("{err}");
+	true
+}
+
+/// The child run of `alone`: the test `name` alone in a process of its own,
+/// with `ALONE` naming it, and that run's exit status, standard output and
+/// standard error.
+#[cfg(all(test, unix))]
+pub(crate) fn run_alone(name: &str) -> (std::process::ExitStatus, String, String) {
 	// Without `/proc` (a root where none is mounted) `current_exe` cannot
 	// read `/proc/self/exe`; the path this process was started by names the
 	// binary then.
@@ -1592,28 +1616,25 @@ pub(crate) fn alone(name: &str) -> bool {
 		.wait_with_output()
 		.expect("run the test in a process of its own");
 	let out = String::from_utf8_lossy(&[first, output.stdout].concat()).into_owned();
-	let err = String::from_utf8_lossy(&output.stderr);
-	let unchecked = if output.status.success() {
-		None
-	} else {
-		unchecked_line(name, &err)
-	};
-	if let Some(unknown) = unchecked {
-		panic!("{unknown}\n({name} said so in a process of its own)");
+	let err = String::from_utf8_lossy(&output.stderr).into_owned();
+	(output.status, out, err)
+}
+
+/// What a child run of the test `name` said when it checked nothing
+/// (`unchecked_line` of its standard error), when it ended as libtest ends a
+/// run with a failed test: exit status 101. Any other end is a failure
+/// whatever the run printed first: a signal (an abort while unwinding from
+/// the `UNKNOWN:` panic, a crash), a run that passed, or another exit.
+#[cfg(all(test, unix))]
+pub(crate) fn unchecked_run<'a>(
+	name: &str,
+	status: std::process::ExitStatus,
+	err: &'a str,
+) -> Option<&'a str> {
+	if status.code() != Some(101) {
+		return None;
 	}
-	assert!(
-		output.status.success(),
-		"{name} failed in a process of its own:\n{}",
-		quoted(&out, &err)
-	);
-	assert!(
-		out.contains("1 passed"),
-		"{name} ran no test in a process of its own:\n{}",
-		quoted(&out, &err)
-	);
-	// What the test reported of itself (counts, notes), for the run's log.
-	eprint!("{err}");
-	true
+	unchecked_line(name, err)
 }
 
 /// A child run's standard output and error, each line indented, for the
@@ -1633,30 +1654,40 @@ fn quoted(out: &str, err: &str) -> String {
 
 /// The first line of the payload of the first panic in `err` (a test run's
 /// standard error, with `--nocapture`), when that panic is the test `name`'s
-/// own thread's and the line starts `UNKNOWN:`; else `None`. A panic of
-/// another thread first, or a payload that says anything else first, is a
-/// failure, and so is a run with no panic. libtest names a test's thread
-/// after the test; `main` is taken too, as the run holds that one test only.
+/// own thread's, the line starts `UNKNOWN:`, and the payload of every later
+/// panic, of any thread, starts `UNKNOWN:` too; else `None`. A panic of
+/// another thread first, a payload that says anything else first, or a later
+/// panic that says anything else (a cleanup that failed after the test said
+/// it checked nothing) is a failure, and so is a run with no panic. libtest
+/// names a test's thread after the test; `main` is taken too, as the run
+/// holds that one test only.
 #[cfg(all(test, unix))]
 fn unchecked_line<'a>(name: &str, err: &'a str) -> Option<&'a str> {
 	let mut lines = err.lines();
+	let mut said = None;
 	while let Some(line) = lines.next() {
-		let Some((thread, tail)) = line
-			.trim()
-			.strip_prefix("thread '")
-			.and_then(|rest| rest.split_once('\''))
-		else {
+		let Some(thread) = panic_thread(line) else {
 			continue;
 		};
-		if !(tail.contains(" panicked at ") && tail.ends_with(':')) {
-			continue;
-		}
-		if thread != name && thread != "main" {
+		if said.is_none() && thread != name && thread != "main" {
 			return None;
 		}
-		return lines
+		let payload = lines
 			.find(|l| !l.trim().is_empty())
-			.filter(|l| l.starts_with("UNKNOWN:"));
+			.filter(|l| l.starts_with("UNKNOWN:"))?;
+		said = said.or(Some(payload));
 	}
-	None
+	said
+}
+
+/// The thread a panic header line (`thread 'NAME' panicked at FILE:LINE:COL:`,
+/// with the thread id later toolchains print after the name or without it)
+/// names; `None` for any other line.
+#[cfg(all(test, unix))]
+fn panic_thread(line: &str) -> Option<&str> {
+	let (thread, tail) = line
+		.trim()
+		.strip_prefix("thread '")
+		.and_then(|rest| rest.split_once('\''))?;
+	(tail.contains(" panicked at ") && tail.ends_with(':')).then_some(thread)
 }

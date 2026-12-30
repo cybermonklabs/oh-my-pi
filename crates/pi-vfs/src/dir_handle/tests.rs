@@ -691,10 +691,11 @@ mod unix {
 
 	/// `alone` reads a child run as having checked nothing only when its first
 	/// panic is the test's own (its thread, or `main`, with or without the
-	/// thread id later toolchains print) and that payload's first line starts
-	/// `UNKNOWN:`; any other run that failed stays a failure. The child's
-	/// output in that failure's payload is quoted, so no reader takes the
-	/// child's `UNKNOWN:` for the parent's.
+	/// thread id later toolchains print), that payload's first line starts
+	/// `UNKNOWN:`, and every later panic's payload starts `UNKNOWN:` too; any
+	/// other run that failed stays a failure. The child's output in that
+	/// failure's payload is quoted, so no reader takes the child's `UNKNOWN:`
+	/// for the parent's.
 	#[test]
 	fn a_run_alone_checked_nothing_only_when_its_own_first_panic_says_unknown() {
 		let name = "dir_handle::tests::unix::t";
@@ -709,12 +710,98 @@ mod unix {
 			"thread 'dir_handle::tests::unix::t' panicked at src/a.rs:1:2:\n  UNKNOWN: indented\n",
 			"UNKNOWN: printed, no panic\n",
 			"",
+			"thread 'dir_handle::tests::unix::t' panicked at src/a.rs:1:2:\nUNKNOWN: no root\nthread \
+			 'cleanup' panicked at src/b.rs:3:4:\na cleanup that failed\n",
 		] {
 			assert_eq!(crate::dir_handle::unchecked_line(name, failed), None, "{failed:?}");
 		}
+		let later_unknown = "thread 'dir_handle::tests::unix::t' panicked at \
+		                     src/a.rs:1:2:\nUNKNOWN: no root\nthread 'helper' panicked at \
+		                     src/b.rs:3:4:\nUNKNOWN: nor here\n";
+		assert_eq!(crate::dir_handle::unchecked_line(name, later_unknown), Some("UNKNOWN: no root"));
 		let shown = crate::dir_handle::quoted("running 1 test\n", own);
 		assert!(shown.lines().all(|line| line.starts_with("  | ")), "{shown}");
 		assert_eq!(crate::dir_handle::unchecked_line(name, &shown), None, "{shown}");
+	}
+
+	/// Whether this process is the child run `alone` (`run_alone`) made of the
+	/// test `name`, which runs its body.
+	fn is_alone_child(name: &str) -> bool {
+		std::env::var_os(crate::dir_handle::ALONE).is_some_and(|alone| alone == name)
+	}
+
+	/// A child run whose own panic says `UNKNOWN:` and that then aborts while
+	/// unwinding (a drop that aborts) is a failure: it did not end as libtest
+	/// ends a run with a failed test, whatever its standard error said first.
+	/// Its standard error alone reads as having checked nothing, so only the
+	/// exit status tells the two apart.
+	#[test]
+	fn a_run_alone_that_aborts_after_saying_unknown_is_a_failure() {
+		const NAME: &str =
+			"dir_handle::tests::unix::a_run_alone_that_aborts_after_saying_unknown_is_a_failure";
+		struct Aborts;
+		impl Drop for Aborts {
+			fn drop(&mut self) {
+				std::process::abort();
+			}
+		}
+		if is_alone_child(NAME) {
+			let _aborts = Aborts;
+			panic!("UNKNOWN: said, and then the run aborted");
+		}
+		let (status, out, err) = crate::dir_handle::run_alone(NAME);
+		assert_eq!(status.code(), None, "the run did not end by a signal:\n{out}\n{err}");
+		assert_eq!(
+			crate::dir_handle::unchecked_line(NAME, &err),
+			Some("UNKNOWN: said, and then the run aborted"),
+			"the run's standard error does not start with its own UNKNOWN panic:\n{err}"
+		);
+		assert_eq!(crate::dir_handle::unchecked_run(NAME, status, &err), None, "{err}");
+	}
+
+	/// A child run whose own panic says `UNKNOWN:` and whose cleanup then
+	/// panics for real (a thread a drop joins) is a failure, though it ends as
+	/// libtest ends a run with a failed test.
+	#[test]
+	fn a_run_alone_whose_cleanup_fails_after_saying_unknown_is_a_failure() {
+		const NAME: &str =
+			"dir_handle::tests::unix::a_run_alone_whose_cleanup_fails_after_saying_unknown_is_a_failure";
+		struct Cleanup;
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let cleanup = std::thread::Builder::new()
+					.name("cleanup".to_owned())
+					.spawn(|| panic!("a cleanup that failed"))
+					.expect("start the cleanup");
+				assert!(cleanup.join().is_err(), "the cleanup did not fail");
+			}
+		}
+		if is_alone_child(NAME) {
+			let _cleanup = Cleanup;
+			panic!("UNKNOWN: said, and then a cleanup failed");
+		}
+		let (status, out, err) = crate::dir_handle::run_alone(NAME);
+		assert_eq!(status.code(), Some(101), "the run did not fail as libtest fails:\n{out}\n{err}");
+		assert!(err.contains("a cleanup that failed"), "the cleanup did not panic:\n{err}");
+		assert_eq!(crate::dir_handle::unchecked_run(NAME, status, &err), None, "{err}");
+	}
+
+	/// The control of the two runs above: a child run that says `UNKNOWN:` and
+	/// ends as libtest ends a run with a failed test checked nothing.
+	#[test]
+	fn a_run_alone_that_says_unknown_and_fails_as_libtest_fails_checked_nothing() {
+		const NAME: &str = "dir_handle::tests::unix::\
+		                    a_run_alone_that_says_unknown_and_fails_as_libtest_fails_checked_nothing";
+		if is_alone_child(NAME) {
+			panic!("UNKNOWN: said, and nothing else");
+		}
+		let (status, out, err) = crate::dir_handle::run_alone(NAME);
+		assert_eq!(status.code(), Some(101), "the run did not fail as libtest fails:\n{out}\n{err}");
+		assert_eq!(
+			crate::dir_handle::unchecked_run(NAME, status, &err),
+			Some("UNKNOWN: said, and nothing else"),
+			"{err}"
+		);
 	}
 
 	/// `identity` is the directory's device and inode, and `open_parent`
