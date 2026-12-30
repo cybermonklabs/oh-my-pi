@@ -38,12 +38,7 @@ import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } f
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
-<<<<<<< HEAD
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
-||||||| 571236a1085b
-=======
-import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
->>>>>>> 899836acd5f0
 import { getBundledAgent } from "../task/agents";
 import { isCompletionProbeEnabled } from "../task/completion-probe";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
@@ -161,13 +156,7 @@ interface VibeRecord {
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
-<<<<<<< HEAD
 	sessionStorage?: SessionStorage;
-||||||| 571236a1085b
-=======
-	/** Storage {@link childSessionFile} lives in: the parent session's (see {@link sessionTreeStorage}). */
-	childStorage: SessionStorage;
->>>>>>> 899836acd5f0
 	agent: AgentDefinition;
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
@@ -322,7 +311,6 @@ export class VibeSessionRegistry {
 			ownerId: record.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile: scope.parentSessionFile,
-			childStorage: defaultSessionStorage(),
 			agent: getBundledAgent("sonic")!,
 			state: record.state ?? "running",
 			createdAt: now,
@@ -620,12 +608,7 @@ export class VibeSessionRegistry {
 	async #resolvePersistedChild(
 		parentSessionFile: string,
 		spawn: VibeSpawnLifecycleEvent,
-<<<<<<< HEAD
 		sessionStorage: SessionStorage | undefined,
-||||||| 571236a1085b
-=======
-		storage: SessionStorage,
->>>>>>> 899836acd5f0
 		options?: { requireAgentMatch?: boolean },
 	): Promise<string | undefined> {
 		if (options?.requireAgentMatch !== false && spawn.agent !== VIBE_CLI_AGENT[spawn.cli]) return undefined;
@@ -637,13 +620,7 @@ export class VibeSessionRegistry {
 			return undefined;
 		}
 		try {
-<<<<<<< HEAD
 			const persisted = await SessionManager.peekSessionInit(childSessionFile, sessionStorage);
-||||||| 571236a1085b
-			const persisted = await SessionManager.peekSessionInit(childSessionFile);
-=======
-			const persisted = await SessionManager.peekSessionInit(childSessionFile, storage);
->>>>>>> 899836acd5f0
 			return persisted?.init ? childSessionFile : undefined;
 		} catch {
 			return undefined;
@@ -694,12 +671,7 @@ export class VibeSessionRegistry {
 		id: string,
 		ownerId: string,
 		childSessionFile: string,
-<<<<<<< HEAD
 		sessionStorage: SessionStorage | undefined,
-||||||| 571236a1085b
-=======
-		childStorage: SessionStorage,
->>>>>>> 899836acd5f0
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
 	): Promise<void> {
@@ -735,10 +707,9 @@ export class VibeSessionRegistry {
 			parentId: ownerId,
 			session: null,
 			sessionFile: childSessionFile,
+			// A reopened worker carries it on, so a later kill writes its tombstone beside the transcript.
 			sessionStorage,
 			status: "aborted",
-			// A reopened worker carries it on, so a later kill writes its tombstone beside the transcript.
-			storage: childStorage,
 		});
 	}
 
@@ -749,7 +720,6 @@ export class VibeSessionRegistry {
 		if (!sessionFile || !sessionManager) return 0;
 		const sessionStorage = customSessionStorage(sessionManager.getStorage?.());
 		const scope = this.ownerScope(session);
-		const childStorage = sessionTreeStorage(session);
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
 		for (const entry of sessionManager.getEntries()) {
@@ -797,23 +767,11 @@ export class VibeSessionRegistry {
 		for (const id of terminalIntents.keys()) {
 			const spawn = allSpawns.get(id);
 			if (!spawn) continue;
-<<<<<<< HEAD
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage, {
-||||||| 571236a1085b
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, { requireAgentMatch: false });
-=======
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage, {
->>>>>>> 899836acd5f0
 				requireAgentMatch: false,
 			});
 			if (!childSessionFile) continue;
-<<<<<<< HEAD
 			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, sessionStorage);
-||||||| 571236a1085b
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile);
-=======
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, childStorage);
->>>>>>> 899836acd5f0
 			this.#records.delete(scopeKey(scope, id));
 		}
 
@@ -821,13 +779,7 @@ export class VibeSessionRegistry {
 		for (const candidate of candidates.values()) {
 			const { spawn } = candidate;
 			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
-<<<<<<< HEAD
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage);
-||||||| 571236a1085b
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn);
-=======
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage);
->>>>>>> 899836acd5f0
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
@@ -848,10 +800,9 @@ export class VibeSessionRegistry {
 					parentId: scope.ownerId,
 					session: null,
 					sessionFile: childSessionFile,
+					// A kill of the parked worker writes its tombstone beside the transcript this storage holds.
 					sessionStorage,
 					status: "parked",
-					// A kill of the parked worker writes its tombstone beside the transcript this storage holds.
-					storage: childStorage,
 				});
 			}
 			this.#records.set(key, {
@@ -861,12 +812,7 @@ export class VibeSessionRegistry {
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
-<<<<<<< HEAD
 				sessionStorage,
-||||||| 571236a1085b
-=======
-				childStorage,
->>>>>>> 899836acd5f0
 				agent,
 				modelOverride,
 				modelRole,
@@ -910,7 +856,6 @@ export class VibeSessionRegistry {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				sessionStorage: session.sessionManager?.getStorage?.(),
 				settings: session.settings,
-				storage: sessionTreeStorage(session),
 			});
 		}
 		const reservedIds = this.#persistedIds(session, scope);
@@ -930,12 +875,7 @@ export class VibeSessionRegistry {
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
-<<<<<<< HEAD
 			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
-||||||| 571236a1085b
-=======
-			childStorage: sessionTreeStorage(session),
->>>>>>> 899836acd5f0
 			agent,
 			modelOverride,
 			modelRole,
@@ -1383,25 +1323,13 @@ export class VibeSessionRegistry {
 	): Promise<void> {
 		if (!record.childSessionFile) return;
 		try {
-<<<<<<< HEAD
 			const persisted = await SessionManager.peekSessionInit(record.childSessionFile, record.sessionStorage);
-||||||| 571236a1085b
-			const persisted = await SessionManager.peekSessionInit(record.childSessionFile);
-=======
-			const persisted = await SessionManager.peekSessionInit(record.childSessionFile, record.childStorage);
->>>>>>> 899836acd5f0
 			if (persisted?.init) {
 				await this.#markTerminalRef(
 					record.id,
 					record.ownerId,
 					record.childSessionFile,
-<<<<<<< HEAD
 					record.sessionStorage,
-||||||| 571236a1085b
-				await this.#markTerminalRef(record.id, record.ownerId, record.childSessionFile, expected, teardownDeadline);
-=======
-					record.childStorage,
->>>>>>> 899836acd5f0
 					expected,
 					teardownDeadline,
 				);
@@ -1464,12 +1392,7 @@ export class VibeSessionRegistry {
 			parentActiveModelPattern: session.getRequestedModelPatterns?.()?.[0],
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
-<<<<<<< HEAD
 			sessionStorage: record.sessionStorage,
-||||||| 571236a1085b
-=======
-			sessionStorage: record.childStorage,
->>>>>>> 899836acd5f0
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
 			enableLsp: session.enableLsp ?? true,
@@ -1584,12 +1507,8 @@ export class VibeSessionRegistry {
 								eventBus: session.eventBus,
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
-<<<<<<< HEAD
 								completionProbe: isCompletionProbeEnabled(session.settings, session.taskDepth ?? 0),
-||||||| 571236a1085b
-=======
 								storeMaskCwd: session.settings.getCwd(),
->>>>>>> 899836acd5f0
 							});
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {
