@@ -323,6 +323,9 @@ const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
 /** Drains a switch runs for writes made while it loads its target, before it sets the new file (#setSessionFile). */
 const GAP_DRAIN_PASSES = 4;
 
+/** Waits before retrying a write that PostgreSQL refused because its lease row was locked. */
+const LEASE_FENCE_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
+
 /**
  * What a store holds at a session's path: nothing, a body (by stored byte length and {@link snapshotFingerprint},
  * which covers its stored bytes and the title the store keeps beside them), or unknown.
@@ -2403,6 +2406,8 @@ export class SessionManager {
 	#heldBasis: StoredTranscriptState | undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
+	#leaseFenceRetry: Timer | undefined;
+	#leaseFenceRetryAttempts = 0;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -2730,8 +2735,10 @@ export class SessionManager {
 		// does not end when another session's write lands: it leaves the queue,
 		// and its own next append retries, as before. A held transcript leaves
 		// it in #sendHeld.
-		if (isSessionStoreOutage(error)) this.#joinStoreQueue();
-		else if (!this.#heldBasis) this.#leaveStoreQueue();
+		if (isSessionStoreOutage(error)) {
+			this.#joinStoreQueue();
+			if (isPostgresLeaseFenceTimeout(error)) this.#scheduleLeaseFenceRetry();
+		} else if (!this.#heldBasis) this.#leaveStoreQueue();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedImages(this.#blobs);
@@ -8972,7 +8979,9 @@ export class SessionManager {
 			// The rejection can be a repair failure that wraps the refusal
 			// (SessionPersistenceIndeterminateError); the queue is where the
 			// refusal itself was admitted (see #noteDiskFailure).
+			// Keep the original stored body as the basis of any existing hold.
 			if (
+				!this.#heldBasis &&
 				this.#waitsForStore() &&
 				this.#sessionFile &&
 				!this.#entriesReleased &&
@@ -9047,6 +9056,9 @@ export class SessionManager {
 	}
 
 	#leaveStoreQueue(): void {
+		clearTimeout(this.#leaseFenceRetry);
+		this.#leaseFenceRetry = undefined;
+		this.#leaseFenceRetryAttempts = 0;
 		SessionManager.#refusedSessions.get(SessionManager.#storeKey(this.#storage))?.delete(this);
 	}
 
@@ -9061,6 +9073,34 @@ export class SessionManager {
 	/** A whole body edit may still be pending even when every entry has a stored line. */
 	#owesLeaseFenceRewrite(): boolean {
 		return this.#rewriteRequired && this.#waitsForStore() && isPostgresLeaseFenceTimeout(this.#diskFailure);
+	}
+
+	/** A lease-row lock can clear while no other session is writing to wake this queue. */
+	#scheduleLeaseFenceRetry(): void {
+		const release = this.#sessionClaim?.release;
+		const file = this.#sessionFile;
+		const closes = this.#closes;
+		const delay = LEASE_FENCE_RETRY_DELAYS_MS[this.#leaseFenceRetryAttempts];
+		if (delay === undefined || this.#leaseFenceRetry || !release || !file) return;
+		const canRetry = () =>
+			!this.#released &&
+			!this.#heldBasis &&
+			this.#sessionClaim?.release === release &&
+			this.#sessionFile === file &&
+			this.#closes === closes &&
+			this.#waitsForStore() &&
+			isPostgresLeaseFenceTimeout(this.#diskFailure) &&
+			(this.#owesLeaseFenceRewrite() || this.#hasUnsavedEntries());
+		if (!canRetry()) return;
+		this.#leaseFenceRetry = setTimeout(() => {
+			this.#leaseFenceRetry = undefined;
+			if (!canRetry()) return;
+			if (!this.#storeSend) this.#leaseFenceRetryAttempts++;
+			void this.#sendOnce(canRetry).then(() => {
+				if (canRetry()) this.#scheduleLeaseFenceRetry();
+			});
+		}, delay);
+		this.#leaseFenceRetry.unref();
 	}
 
 	/**
@@ -9100,10 +9140,10 @@ export class SessionManager {
 	}
 
 	/** One send of this session, started after the caller returns; a send already running is joined. */
-	#sendOnce(): Promise<void> {
+	#sendOnce(canRetry?: () => boolean): Promise<void> {
 		if (this.#storeSend) return this.#storeSend;
 		const send = Promise.resolve()
-			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries()))
+			.then(() => (this.#heldBasis && !canRetry ? this.#sendHeld() : this.#resendRefusedEntries(canRetry)))
 			.finally(() => {
 				this.#storeSend = undefined;
 			});
@@ -9116,10 +9156,10 @@ export class SessionManager {
 	 * A PostgreSQL lease fence timeout can leave a whole body edit pending even when no entry is missing.
 	 * Otherwise send the missing entries as the next append would.
 	 */
-	async #resendRefusedEntries(): Promise<void> {
+	async #resendRefusedEntries(canRetry?: () => boolean): Promise<void> {
 		try {
 			await this.#withAtomicPersistenceLock(async () => {
-				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile) return;
+				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile || (canRetry && !canRetry())) return;
 				const rewrite = this.#owesLeaseFenceRewrite();
 				if (!rewrite && !this.#hasUnsavedEntries()) return;
 				if (!rewrite || !this.#pendingWholeRewrite) this.#appendToCurrentSessionFile();
@@ -9294,6 +9334,12 @@ export class SessionManager {
 	}
 
 	async #closeLocked(): Promise<void> {
+		// A repeated close shares the held send, which checks the stored content and releases the claim on success.
+		if (this.#heldBasis) {
+			await this.#sendOnce();
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		// Failures below are reported through the latch; whether they cost an
 		// entry is decided once everything has settled, as in flush(). A prior
 		// `flushSync` can self-conflict with this manager's own unconfirmed
@@ -9339,16 +9385,16 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
-		const owesTerminalWrite =
-			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
+		// A refused rewrite can leave every entry present with its old content, even if the retry failed differently.
+		const owesDeferredPublish = this.#storage.defersSyncPublish && (this.#diskFailure || this.#closeOwesPublish);
+		const owesTerminalWrite = owesDeferredPublish || this.#owesMoveOff();
 		if (
-			owesTerminalWrite &&
+			((owesDeferredPublish && this.#rewriteRequired) || (owesTerminalWrite && this.#hasUnsavedEntries())) &&
 			this.#sessionFile &&
 			!this.#entriesReleased &&
 			// A session that stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more: another process holds its
 			// file, and a signal's teardown may close it during the stop's wait.
-			!this.#exclusiveStop &&
-			this.#hasUnsavedEntries()
+			!this.#exclusiveStop
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
 			// no-op, so any failure there is a genuine external conflict or a
@@ -9371,9 +9417,10 @@ export class SessionManager {
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// After a terminal release the entries are gone, so a latched failure
-		// cannot be shown harmless.
-		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// Confirmed entries may still hold the old body, or have been dropped from memory on release.
+		const owesDeferredRewrite = this.#storage.defersSyncPublish && this.#rewriteRequired;
+		if (this.#diskFailure && (owesDeferredRewrite || this.#entriesReleased || !this.#allEntriesHandedToStorage()))
+			throw this.#diskFailure;
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
