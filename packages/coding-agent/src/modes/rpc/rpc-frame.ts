@@ -286,10 +286,15 @@ function overflowFrame(frame: object): object {
 		};
 	}
 	if (frame.type === "agent_end") {
+		// Keep the loop-end flags (loop-end-wire.ts): without them a client reads a retry's
+		// or fallback's pause as the run's end and stops waiting while the agent goes on.
 		return {
 			type: "agent_end",
 			messages: [],
 			messageCount: typeof frame.messageCount === "number" ? frame.messageCount : 0,
+			...(typeof frame.isTerminal === "boolean" ? { isTerminal: frame.isTerminal } : {}),
+			...(typeof frame.yielded === "boolean" ? { yielded: frame.yielded } : {}),
+			...(frame.awaitingAsyncWork === true ? { awaitingAsyncWork: true } : {}),
 		};
 	}
 	return {

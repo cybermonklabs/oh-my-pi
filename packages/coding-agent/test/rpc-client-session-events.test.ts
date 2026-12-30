@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type RpcAgentProcess, RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 
 function fakeAgent() {
 	const exited = Promise.withResolvers<number>();
@@ -103,6 +104,47 @@ describe("RpcClient waits for the agent's turn", () => {
 			agent.emit({ type: "agent_end", messages: [], isTerminal: true, yielded: true });
 			const [, events] = await waits;
 			expect(events.map(event => event.type)).toEqual(["agent_end"]);
+		} finally {
+			await client.stop();
+		}
+	});
+
+	test("a retry's end that the transport replaced to fit still keeps both waits open", async () => {
+		// The agent's own encoder (protocol v2) replaces an agent_end above the reassembly ceiling.
+		const encoder = new RpcFrameEncoder();
+		encoder.setProtocolVersion(2);
+		const huge = "😀".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 4));
+		encoder.encode({ type: "agent_start" });
+		const replaced = JSON.parse(
+			encoder.encode({
+				type: "agent_end",
+				messages: [{ role: "assistant", content: huge }],
+				isTerminal: false,
+				yielded: false,
+			}),
+		) as Record<string, unknown>;
+		expect(replaced.messages).toEqual([]);
+
+		const agent = fakeAgent();
+		const client = new RpcClient({ spawn: () => agent.proc });
+		try {
+			await client.start();
+			let resolved = 0;
+			const idle = client.waitForIdle().finally(() => resolved++);
+			const collected = client.collectEvents().finally(() => resolved++);
+			const nextAttempt = Promise.withResolvers<void>();
+			client.onEvent(event => {
+				if (event.type === "agent_start") nextAttempt.resolve();
+			});
+
+			agent.emit(replaced);
+			agent.emit({ type: "agent_start" });
+			await nextAttempt.promise;
+			expect(resolved).toBe(0);
+
+			agent.emit({ type: "agent_end", messages: [], isTerminal: true, yielded: true });
+			await idle;
+			expect((await collected).map(event => event.type)).toEqual(["agent_end", "agent_start", "agent_end"]);
 		} finally {
 			await client.stop();
 		}

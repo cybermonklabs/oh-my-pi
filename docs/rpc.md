@@ -1989,7 +1989,7 @@ Current helper characteristics:
 - Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`
 - Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
-- `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end` that finishes the turn: they pass over one with `isTerminal: false` and without `yielded: true` (a retry, a switch to a fallback model), after which the agent goes on by itself. They still stop at one that yields to queued input or a background job, and are not settle barriers.
+- `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end` that finishes the turn: they pass over one with `isTerminal: false` and without `yielded: true` (before an automatic retry, or before the attempt of a fallback model the agent switched to), after which the agent goes on by itself. They still stop at one that yields to queued input or a background job, and are not settle barriers.
 - Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.
 
 ### Python package

@@ -171,6 +171,24 @@ describe("RPC frame encoding", () => {
 		});
 	});
 
+	it("keeps the loop-end flags of an agent_end it replaces for exceeding the reassembly ceiling", () => {
+		const huge = "😀".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 4));
+		const messages = [{ role: "assistant", content: huge }];
+		const encoder = streamingEncoder(2);
+		for (const flags of [
+			{ isTerminal: false, yielded: false },
+			{ isTerminal: false, yielded: true, awaitingAsyncWork: true },
+			{ isTerminal: true, yielded: true },
+		]) {
+			expect(decode(encoder.encode({ type: "agent_end", messages, ...flags }))).toEqual({
+				type: "agent_end",
+				messages: [],
+				messageCount: 1,
+				...flags,
+			});
+		}
+	});
+
 	it("losslessly chunks oversized protocol v2 frames into bounded lines, including one exactly at the boundary", () => {
 		const roundTrip = (frame: object) => {
 			const lines = streamingEncoder(2).encode(frame).trimEnd().split("\n");

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The edit benchmark over RPC no longer stops collecting a prompt's events before an automatic retry or a switch to a fallback model.
+- The edit benchmark over RPC no longer stops collecting a prompt's events before an automatic retry or before the attempt of a fallback model the agent switched to.
 
 ## [19.8.15] - 2026-12-27
 
