@@ -560,7 +560,13 @@ import { ProjectMoveWriter } from "./project-move-writer";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { listLeftoverProcesses } from "../exec/session-processes";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
-import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
+import {
+	discardRecordReceipts,
+	IrcBridge,
+	type IrcBridgeHost,
+	type IrcPendingSnapshot,
+	logIrcDiscard,
+} from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -1994,6 +2000,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	>();
 	/** Wakes waiting for a context replacement; their records are in no queue meanwhile. */
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
+	/** The session of each wake whose records are in no queue while it waits (see {@link #startIrcWake}). */
+	readonly #ircWakeSessions = new Set<ResetWindowEntry>();
 	/** Tagged inputs that open a run, from its setup until the transcript records them. */
 	readonly #runOpeners = new Set<AgentMessage>();
 	#drainedAsideRun?: DrainedAsideRun;
@@ -2933,6 +2941,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return false;
 	}
 
+	/** {@link #sessionGenerationChanged} for the session of a waiting wake, which a reload can rebind meanwhile. */
+	async #ircWakeSessionLeft(wakeSession: ResetWindowEntry): Promise<boolean> {
+		return (
+			(await this.#sessionGenerationChanged(wakeSession.generation)) &&
+			this.#sessionGeneration !== wakeSession.generation
+		);
+	}
+
 	/** Track one switch's generation until it commits or restores its predecessor on rollback. */
 	#beginSessionGenerationChange(): Disposable & { settle: () => void } {
 		const change = Promise.withResolvers<void>();
@@ -3084,7 +3100,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const contextReplacement = this.#maintenance.waitForContextReplacement();
 		if (contextReplacement) {
 			const promptGeneration = this.#promptGeneration;
-			const sessionGeneration = this.#sessionGeneration;
+			const wakeSession = { generation: this.#sessionGeneration };
+			this.#ircWakeSessions.add(wakeSession);
 			this.#ircWakesAwaitingCompaction++;
 			this.#parkedIrcWakes.add(wakeRecords);
 			this.#notifyWakeState();
@@ -3095,14 +3112,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (this.isSessionTransitioning) await this.waitForSessionTransition();
 					// The transcript these records were sent to was replaced (/new, /clear, a switch): drop them with it.
 					if (
-						this.#sessionGeneration !== sessionGeneration &&
-						(await this.#sessionGenerationChanged(sessionGeneration))
+						this.#sessionGeneration !== wakeSession.generation &&
+						(await this.#sessionGenerationChanged(wakeSession.generation))
 					) {
 						this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_SESSION));
 						return;
 					}
+					if (this.#isDisposed) {
+						this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+						return;
+					}
 					// Withdrawal may remove the entire group during either wait.
-					if (this.#isDisposed || wakeRecords.length === 0) return;
+					if (wakeRecords.length === 0) return;
 					this.#parkedIrcWakes.delete(wakeRecords);
 					if (this.#hasAdmittedRunSubmission()) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
@@ -3124,6 +3145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				})
 				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
 				.finally(() => {
+					this.#ircWakeSessions.delete(wakeSession);
 					this.#parkedIrcWakes.delete(wakeRecords);
 					this.#ircWakesAwaitingCompaction--;
 					this.#notifyWakeState();
@@ -3162,6 +3184,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
 		const sessionGeneration = this.#sessionGeneration;
+		const wakeSession = { generation: sessionGeneration };
+		this.#ircWakeSessions.add(wakeSession);
 		const releaseOpeners = this.#trackRunOpeners(records);
 		const inFlightEpoch = this.#beginInFlight();
 		// The records are in no queue until the turn starts or the wake gives up on it: an abort in between must not
@@ -3181,10 +3205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.then(async () => {
 				// The records left the queues before the wait above, so a transition that committed meanwhile did not
 				// drop them, nor did a dispose.
-				if (
-					this.#sessionGeneration !== sessionGeneration &&
-					(await this.#sessionGenerationChanged(sessionGeneration))
-				) {
+				if (this.#sessionGeneration !== wakeSession.generation && (await this.#ircWakeSessionLeft(wakeSession))) {
 					releaseOpeners?.();
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
 					return;
@@ -3260,9 +3281,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				turnError = error;
 				logger.warn("IRC wake turn failed", { error: String(error) });
 				// A record already written settled there; discard only those the failed turn never wrote.
-				this.#discardIrcRecords(records, toError(error));
+				this.#discardIrcRecords(
+					records.filter(record => !this.agent.state.messages.includes(record)),
+					toError(error),
+				);
 			})
 			.finally(async () => {
+				this.#ircWakeSessions.delete(wakeSession);
 				releaseOpeners?.();
 				dispatched();
 				try {
@@ -3447,8 +3472,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordWithoutTurn([card]);
 	}
 
-	/** The records reach no transcript: drop what each one staged and discard its unwritten delivery receipt. */
+	/** The records reach no transcript: warn of the IRC messages among them, drop what each one staged and discard its
+	 *  unwritten delivery receipt. */
 	#discardIrcRecords(records: readonly AgentMessage[], error: Error): void {
+		logIrcDiscard(records, error.message);
 		this.#dropTaggedInputEffects(records);
 		discardRecordReceipts(records, error);
 	}
@@ -9962,8 +9989,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** A reload raised the generation of the session that goes on: what the window took stays with it. */
-	#rebindHeldToReloadedSession(): void {
+	/**
+	 * A reload raised the generation of the session that goes on, from `previous`: what the window took stays with it,
+	 * and so does each wake that waits with records delivered before the reload.
+	 */
+	#rebindHeldToReloadedSession(previous: number): void {
 		for (const held of [
 			...this.#resetIdleRecords,
 			...this.#resetIrcRecords,
@@ -9971,6 +10001,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...this.#resetPromptReturns,
 		]) {
 			held.generation = this.#sessionGeneration;
+		}
+		for (const wake of this.#ircWakeSessions) {
+			if (wake.generation === previous) wake.generation = this.#sessionGeneration;
 		}
 	}
 
@@ -11025,6 +11058,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionGeneration = ++this.#sessionGenerationSequence;
 		this.#idleRecordsHeld = true;
 		this.#settleDiscardedIrcRecords(this.#irc.clearPendingForContextReset());
+		// So does a peer's wake that waits out a compaction under a hold: the hold defers it once the compaction ends.
+		for (const records of this.#parkedIrcWakes) {
+			records.splice(0, records.length, ...this.#parkHeldPeerWakes(records));
+		}
 		this.#clearPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#experimentalContextNotesReminder = undefined;
@@ -21781,7 +21818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!switchingToDifferentSession && this.#sessionGeneration === openedGeneration) {
 				// The same session goes on, and with it whatever still waits for a turn in it.
 				this.#irc.restorePending(previousIrcPending);
-				this.#rebindHeldToReloadedSession();
+				this.#rebindHeldToReloadedSession(previousSessionGeneration);
 			} else this.#settleDiscardedIrcRecords(previousIrcPending);
 			generationChange.settle();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();

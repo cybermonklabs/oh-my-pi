@@ -4,7 +4,7 @@ import {
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -39,6 +39,22 @@ export interface IrcPendingSnapshot {
 /** Discard each record's delivery receipt when the record will never reach the transcript. */
 export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
 	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
+}
+
+/** The warning that {@link logIrcDiscard} writes. */
+export const IRC_DISCARDED_MESSAGE = "IRC records discarded";
+
+/**
+ * Warns once for the IRC messages among `records` when they will never reach a transcript: the sender was told the
+ * message woke its recipient, so the log is the only trace of the drop. Says nothing when none of them is one.
+ */
+export function logIrcDiscard(records: readonly AgentMessage[], reason: string): void {
+	const ids = records.flatMap(record =>
+		record.role === "custom" && record.customType === "irc:incoming" && isRecord(record.details)
+			? [String(record.details.id)]
+			: [],
+	);
+	if (ids.length > 0) logger.warn(IRC_DISCARDED_MESSAGE, { reason, ids });
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */

@@ -199,7 +199,7 @@ A switch and a reload hold a reset window from step 2 until the switch can no lo
 - A prompt, a steer or a follow-up is refused (`PromptDroppedError`), and the TUI puts its text back into the editor.
 - A message that starts no turn (a finished job, a `/tan` result) is saved at once in the session that is being left. Once the target is loaded, a record goes to the session that was opened.
 - A message that asks for a turn gets it afterwards if its session goes on, by a reload or because the switch was undone. Otherwise it is dropped with a warning in the log.
-- A peer's message is kept for a wake afterwards, in the session it was delivered to. A reload delivers what waited before it as well.
+- A peer's message is kept for a wake afterwards, in the session it was delivered to. A reload delivers what waited before it as well, also a wake that waits out a compaction or a work-pool change. An IRC message that `/new`, a switch, `/clear`, a dispose or a failed wake turn drops before it reaches a transcript is dropped with one warning in the log (`IRC records discarded`), which gives the reason and the message ids.
 - `!` and `$` commands wait, can be cancelled meanwhile, and run in the session that follows.
 - A `/schedule` prompt that comes due stays pending in its own session.
 - What a `session_switch` handler sends is delivered once the switch ends, and is dropped if the switch is undone.
