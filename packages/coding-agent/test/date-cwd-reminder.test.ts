@@ -22,8 +22,10 @@ import {
 	type DateCwdReminderJournal,
 	type DateCwdReminderPlacement,
 	isDateCwdReminderControl,
+	placementOfEntry,
 	renderDateCwdReminder,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import { entriesAfterLatestReset } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
@@ -594,6 +596,49 @@ describe("DateCwdReminderInjector", () => {
 			sessionManager.appendResetBoundary();
 			const after = send(injector, [user("BOOTSTRAP", 50)], D16);
 			expect(after.messages[0]?.content).toBe(prefixed(D16, "BOOTSTRAP"));
+		});
+
+		// If this regresses, a resumed session resends earlier turns with other reminders, and its prompt cache misses.
+		it("loads what a forward walk of the branch since its last /clear finds, in the same order", () => {
+			const seen = { none: 0, several: 0, cleared: 0, moved: 0 };
+			for (let seed = 1; seed <= 40; seed++) {
+				let state = seed;
+				const below = (limit: number) => {
+					state = (state * 48271) % 2147483647;
+					return state % limit;
+				};
+				const sessionManager = SessionManager.inMemory("/work");
+				const journal = createSessionDateCwdReminderJournal(sessionManager);
+				const ids: string[] = [];
+				let cleared = false;
+				let moved = false;
+				for (let step = 0; step < 60; step++) {
+					const kind = below(20);
+					if (kind < 5) {
+						const placement = below(2) === 0 ? "prefix" : "control";
+						journal.record({ conversation: "c", turn: `t${step}`, reminder: `r${step}`, placement });
+					} else if (kind === 5) {
+						sessionManager.appendResetBoundary();
+						cleared = true;
+					} else if (kind === 6 && ids.length > 0) {
+						sessionManager.branch(ids[below(ids.length)]!);
+						moved = true;
+					} else if (kind === 7) {
+						sessionManager.appendCustomEntry("date-cwd-reminder", { conversation: "damaged" });
+					} else {
+						sessionManager.appendMessage(user(`text ${step}`, step));
+					}
+					ids.push(sessionManager.getLeafId()!);
+					const branch = entriesAfterLatestReset(sessionManager.getBranchView());
+					const forward = branch.flatMap(entry => placementOfEntry(entry) ?? []);
+					expect(journal.load()).toEqual(forward);
+					if (forward.length === 0) seen.none++;
+					if (forward.length > 1) seen.several++;
+					if (forward.length > 1 && cleared) seen.cleared++;
+					if (forward.length > 1 && moved) seen.moved++;
+				}
+			}
+			expect(Math.min(...Object.values(seen))).toBeGreaterThan(20);
 		});
 
 		it("resends a retained turn with its own reminder after a compaction renumbered it", () => {

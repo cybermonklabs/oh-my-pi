@@ -17,7 +17,7 @@ import type { Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
-import { entriesAfterLatestReset, type SessionEntry } from "./session-entries";
+import type { SessionEntry } from "./session-entries";
 
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
@@ -114,8 +114,18 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 	};
 	return {
 		// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
-		load: () =>
-			entriesAfterLatestReset(sessionManager.getBranchView()).flatMap(entry => placementOfEntry(entry) ?? []),
+		// The first request of a long session waits for this walk, so it makes nothing for an entry that is no placement.
+		load: () => {
+			const branch = sessionManager.getBranchView();
+			const placements: DateCwdReminderPlacement[] = [];
+			for (let index = branch.length - 1; index >= 0; index--) {
+				const entry = branch[index]!;
+				if (entry.type === "reset_boundary") break;
+				const placement = placementOfEntry(entry);
+				if (placement) placements.push(placement);
+			}
+			return placements.reverse();
+		},
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
 		},
