@@ -740,6 +740,9 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		TERM: "xterm-256color",
 	};
 	let ptyOutput = "";
+	let ptyOutputDropped = false;
+	// Set once the PTY run reported (its result or its error); until then a drop it reports later cannot be shown.
+	let ptyReported = false;
 	const runPromise = session.start(
 		{
 			command,
@@ -757,7 +760,7 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		},
 	);
 	try {
-		const outputSuffix = () => (ptyOutput.trim() ? `\n\nClaude output:\n${ptyOutput}` : "");
+		const outputSuffix = () => claudeOutputSuffix(ptyOutput, ptyOutputDropped, !ptyReported);
 		void (async () => {
 			await Bun.sleep(args.inputDelayMs ?? DEFAULT_INPUT_DELAY_MS);
 			try {
@@ -771,8 +774,15 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 			error => ({ kind: "capture-error" as const, error }),
 		);
 		const ptyRace = runPromise.then(
-			() => ({ kind: "pty-exit" as const }),
-			error => ({ kind: "pty-error" as const, error }),
+			result => {
+				ptyReported = true;
+				ptyOutputDropped = result.outputDropped === true;
+				return { kind: "pty-exit" as const };
+			},
+			error => {
+				ptyReported = true;
+				return { kind: "pty-error" as const, error };
+			},
 		);
 		const first = await Promise.race([captureRace, ptyRace]);
 		if (first.kind === "capture") {
@@ -797,6 +807,17 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		terminal.dispose();
 		await proxy.stop();
 	}
+}
+
+/**
+ * The Claude PTY output a capture failure ends with: marked when the PTY dropped part of it, and when the PTY had
+ * not reported yet (`unreported`: Claude was still running), since a drop it reports later cannot be shown.
+ */
+export function claudeOutputSuffix(ptyOutput: string, outputDropped: boolean, unreported = false): string {
+	let note = "";
+	if (outputDropped) note = "\n[omp: part of the PTY output was dropped]";
+	else if (unreported) note = "\n[omp: the PTY had not ended, so its output above may be incomplete]";
+	return ptyOutput.trim() || outputDropped ? `\n\nClaude output:\n${ptyOutput}${note}` : "";
 }
 
 export async function runClaudeTraceCommand(args: ClaudeTraceCommandArgs = {}): Promise<void> {

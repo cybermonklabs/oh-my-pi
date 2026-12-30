@@ -169,13 +169,27 @@ export interface BashPtyOptions {
 }
 
 /**
- * Heads the output when the embedded shell dropped part of it: the command
- * finished before its timeout, but past the timeout nothing took its output
- * for 2 s (5 s on Windows), so the shell stopped delivering it
- * (`ShellRunResult.outputDropped`). The exit code is still the command's.
+ * Heads the output when the native shell or PTY dropped part of it
+ * (`outputDropped`): its consumer stopped taking output, a stopped run was
+ * dropped before its output was read, or the bridge to JavaScript gave up on
+ * a callback. The exit code, when there is one, is still the command's.
  */
-export const OUTPUT_DROPPED_NOTICE =
-	"Output incomplete: the command finished before its timeout, but delivery of its output stalled after the timeout and the rest was dropped";
+export const OUTPUT_DROPPED_NOTICE = "Output incomplete: part of the command's output was dropped";
+
+/** Joins a stopped command's notice when the native run also dropped part of its output. */
+const STOPPED_OUTPUT_DROPPED = "part of the output was dropped";
+
+/**
+ * Joins the notice of a stopped command whose native run had not ended when the stop wait
+ * ({@link ABORT_STOP_WAIT_MS}) ran out: output it had not delivered by then was not kept.
+ */
+export const UNREPORTED_OUTPUT_DROPPED = "its run had not reported, so output it had not delivered was dropped";
+
+/** The notice that heads a command's output, with the dropped-output note when `outputDropped`. */
+export function withDroppedNote(notice: string | undefined, outputDropped: boolean | undefined): string | undefined {
+	if (!outputDropped) return notice;
+	return notice ? `${notice}; ${STOPPED_OUTPUT_DROPPED}` : OUTPUT_DROPPED_NOTICE;
+}
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
@@ -916,7 +930,7 @@ async function executeUserShellPty(run: {
 			cancelled: false,
 			stopUnconfirmed: true,
 			...(result.timedOut ? { timedOut: true } : {}),
-			...(await run.dump(withWarning(STOP_UNCONFIRMED_NOTICE))),
+			...(await run.dump(withWarning(withDroppedNote(STOP_UNCONFIRMED_NOTICE, result.outputDropped)))),
 		};
 	}
 	if (result.timedOut) {
@@ -926,9 +940,12 @@ async function executeUserShellPty(run: {
 			timedOut: true,
 			...(await run.dump(
 				withWarning(
-					run.timeoutMs !== undefined
-						? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-						: "Command timed out",
+					withDroppedNote(
+						run.timeoutMs !== undefined
+							? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
+							: "Command timed out",
+						result.outputDropped,
+					),
 				),
 			)),
 		};
@@ -937,13 +954,13 @@ async function executeUserShellPty(run: {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump(withWarning("Command cancelled"))),
+			...(await run.dump(withWarning(withDroppedNote("Command cancelled", result.outputDropped)))),
 		};
 	}
 	return {
 		exitCode: result.exitCode,
 		cancelled: false,
-		...(await run.dump(withWarning())),
+		...(await run.dump(withWarning(withDroppedNote(undefined, result.outputDropped)))),
 	};
 }
 
@@ -1213,7 +1230,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		]);
 
 		if (winner.kind === "timeout" || winner.kind === "abort") {
-			acceptingChunks = false;
 			const cleanupPromise = abortShell();
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
@@ -1235,12 +1251,22 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			// A cancelled or timed-out result reads as a stopped command (`abort_bash`, Esc, a turn's abort, the
 			// deadline), so it waits for the run to end: a `read` of an always-ready fd once went on for hours
 			// after its result.
+			// Output the run delivers in the wait is kept: chunks are taken until the wait ends.
 			const stopUnconfirmed = !(await endsWithin(runPromise, ABORT_STOP_WAIT_MS));
+			acceptingChunks = false;
 			if (stopUnconfirmed) {
 				notice =
 					winner.kind === "abort"
 						? STOP_UNCONFIRMED_NOTICE
 						: `${notice}; its run had not ended ${ABORT_STOP_WAIT_MS / 1000} seconds after the stop: its stop is not confirmed`;
+				// Output the run had not delivered was dropped. The backstop of a timeout the native shell owns
+				// says the output may be incomplete in its own notice.
+				if (winner.kind === "abort" || !nativeOwnsTimeout) {
+					notice = `${notice}; ${UNREPORTED_OUTPUT_DROPPED}`;
+				}
+			} else {
+				// The run ended within the wait: its result says whether it dropped output.
+				notice = withDroppedNote(notice, (await runPromise.catch(() => undefined))?.outputDropped) ?? notice;
 			}
 			return {
 				exitCode: undefined,
@@ -1267,9 +1293,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				...(winner.result.timedOut ? { timedOut: true } : {}),
 				...settleTrace(),
 				...(await dump(
-					winner.result.timedOut
-						? "Command timed out, but its run did not end after the stop: its stop is not confirmed"
-						: STOP_UNCONFIRMED_NOTICE,
+					withDroppedNote(
+						winner.result.timedOut
+							? "Command timed out, but its run did not end after the stop: its stop is not confirmed"
+							: STOP_UNCONFIRMED_NOTICE,
+						winner.result.outputDropped,
+					),
 				)),
 			};
 		}
@@ -1284,7 +1313,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cancelled: true,
 				timedOut: true,
 				...settleTrace(),
-				...(await dump(annotation)),
+				...(await dump(withDroppedNote(annotation, winner.result.outputDropped))),
 			};
 		}
 
@@ -1294,7 +1323,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				exitCode: undefined,
 				cancelled: true,
 				...settleTrace(),
-				...(await dump("Command cancelled")),
+				...(await dump(withDroppedNote("Command cancelled", winner.result.outputDropped))),
 			};
 		}
 
@@ -1338,7 +1367,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			workingDir: winner.result.workingDir,
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...settleTrace(),
-			...(await dump(winner.result.outputDropped ? OUTPUT_DROPPED_NOTICE : undefined)),
+			...(await dump(withDroppedNote(undefined, winner.result.outputDropped))),
 		};
 	} catch (err) {
 		resetSession = true;

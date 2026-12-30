@@ -461,11 +461,15 @@ async fn a_stop_after_the_run_ended_does_not_cancel_the_next_run() {
 	let abort = ct.emplace_abort_token();
 	abort.abort(AbortReason::User);
 	let stopped = await_run(&mut task, &ct, &RunDeadline::default(), &cancel, &stopper).await;
-	let (mut session, outcome) = match stopped {
-		Err((AbortReason::User, Some(Ok(joined)))) => joined,
-		Err((reason, Some(Ok(_)))) => panic!("await_run stopped run 1 for {reason:?}, not the abort"),
-		Err((_, Some(Err(err)))) => panic!("run 1's task failed: {err}"),
-		Err((_, None)) => panic!("run 1 did not wind down after the stop: its task was dropped"),
+	let (mut session, outcome) = match stopped.map_err(|stopped| *stopped) {
+		Err(Stopped { reason: AbortReason::User, ended: Some(Ok(joined)), .. }) => joined,
+		Err(Stopped { reason, ended: Some(Ok(_)), .. }) => {
+			panic!("await_run stopped run 1 for {reason:?}, not the abort")
+		},
+		Err(Stopped { ended: Some(Err(err)), .. }) => panic!("run 1's task failed: {err}"),
+		Err(Stopped { ended: None, .. }) => {
+			panic!("run 1 did not wind down after the stop: its task was dropped")
+		},
 		Ok(_) => panic!("await_run returned run 1 without the abort"),
 	};
 	let outcome = outcome.expect("run 1");

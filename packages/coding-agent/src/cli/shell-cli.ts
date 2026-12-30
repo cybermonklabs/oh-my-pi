@@ -5,7 +5,7 @@
  */
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
-import { Shell } from "@oh-my-pi/pi-natives";
+import { Shell, type ShellRunResult } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
@@ -137,14 +137,8 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 					process.stdout.write("\n");
 				}
 
-				if (result.timedOut) {
-					process.stderr.write(chalk.yellow("Command timed out.\n"));
-				} else if (result.cancelled) {
-					process.stderr.write(chalk.yellow("Command cancelled.\n"));
-				} else if (result.stopUnconfirmed) {
-					process.stderr.write(chalk.yellow("Command cancelled, but its stop is not confirmed.\n"));
-				} else if (result.exitCode !== 0 && result.exitCode !== undefined) {
-					process.stderr.write(chalk.yellow(`Exit code: ${result.exitCode}\n`));
+				for (const status of shellCliStatus(result)) {
+					process.stderr.write(chalk.yellow(`${status}\n`));
 				}
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
@@ -157,6 +151,24 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 		process.off("SIGINT", interruptHandler);
 		rl.close();
 	}
+}
+
+/** The status lines `omp shell` prints after a command: how it ended, and whether output was dropped. */
+export function shellCliStatus(result: ShellRunResult): string[] {
+	const lines: string[] = [];
+	if (result.timedOut) {
+		lines.push("Command timed out.");
+	} else if (result.cancelled) {
+		lines.push("Command cancelled.");
+	} else if (result.stopUnconfirmed) {
+		lines.push("Command cancelled, but its stop is not confirmed.");
+	} else if (result.exitCode !== 0 && result.exitCode !== undefined) {
+		lines.push(`Exit code: ${result.exitCode}`);
+	}
+	if (result.outputDropped) {
+		lines.push("Output incomplete: part of the output was dropped.");
+	}
+	return lines;
 }
 
 export function printShellHelp(): void {

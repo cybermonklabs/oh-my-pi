@@ -3,14 +3,17 @@
 //! status however slowly its output is taken; past the deadline, a consumer
 //! that takes nothing for `DRAIN_STALL` ends the drain, and the run says the
 //! output was dropped (`output_dropped`); a command still running at the
-//! deadline, or not yet started, times out.
+//! deadline, or not yet started, times out. A run that times out or is
+//! cancelled after such a drop still says the output was dropped, and so
+//! does a stopped run dropped before the drain of its output ended.
 //!
 //! The clock is paused, so every time below is the runtime's, not the
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
 //! bytes happen to be read. The close tests at the end are the exception
-//! (see there). Where the deadline must pass only once the command has
-//! ended, the clock is held until then ([`ClockHold`]).
+//! (see there). Where the deadline must pass only once the command (or a
+//! chain's first segment) has ended, the clock is held until then
+//! ([`ClockHold`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -136,23 +139,27 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// here takes well under a second.
 const HOLD_GIVE_UP: Duration = Duration::from_secs(60);
 
-/// Keeps the paused clock still until the command has taken its last step:
-/// a task in flight on tokio's blocking pool keeps a paused clock from
-/// moving, and the hold is one.
+/// Keeps the paused clock still until the command (or the part of it a test
+/// waits for) has taken its last step: a task in flight on tokio's blocking
+/// pool keeps a paused clock from moving, and the hold is one.
 ///
 /// Without it the clock moves on to the run's deadline whenever every task
 /// waits, and a task can wait, while the command still runs, for a thread
 /// the clock does not wait for: on macOS and Windows, the writer thread of
 /// the run's output pipe (`sys::fs::BlockingWriter`). The command, still
 /// running at the deadline, then times out.
+///
+/// While the hold keeps the clock still, a held command must not sleep on
+/// that clock (the `sleep` builtin): the sleep would end only once the hold
+/// gives up (`HOLD_GIVE_UP`), and the row would fail.
 struct ClockHold {
 	saw_end:  tokio::task::JoinHandle<bool>,
 	released: Arc<AtomicBool>,
 }
 
 impl ClockHold {
-	/// Holds the clock until `done` says the command has taken its last
-	/// step, [`Self::release`] is called, or `HOLD_GIVE_UP` of real time has
+	/// Holds the clock until `done` says the step it waits for has been
+	/// taken, [`Self::release`] is called, or `HOLD_GIVE_UP` of real time has
 	/// passed.
 	fn until(done: impl Fn() -> bool + Send + 'static) -> Self {
 		let released = Arc::new(AtomicBool::new(false));
@@ -170,8 +177,8 @@ impl ClockHold {
 		Self { saw_end, released }
 	}
 
-	/// Lets the clock go and says whether the hold saw the command's last
-	/// step. Call it once the run has returned: the runtime's end waits for
+	/// Lets the clock go and says whether the hold saw the step it waited
+	/// for. Call it once the run has returned: the runtime's end waits for
 	/// the hold's thread.
 	async fn release(self) -> bool {
 		self.released.store(true, Ordering::SeqCst);
@@ -232,6 +239,46 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		move || done.exists(),
 	)
 	.await;
+}
+
+/// A run cancelled after the deadline passed in its drain, while that drain
+/// waits for a consumer that takes nothing, still says the output was
+/// dropped. The drain stalls `DRAIN_STALL` after the deadline, before the
+/// cancelled run's grace (`CANCEL_RUN_GRACE` after the later cancel) ends,
+/// so the run winds down by itself and reports the cancel and the drop. The
+/// file `done` marks the command's end (see [`ClockHold`]).
+#[tokio::test(start_paused = true)]
+async fn a_run_cancelled_after_its_drain_stalled_says_the_output_was_dropped() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let done = dir.path().join("done");
+	let (tx, rx) = flume::bounded::<String>(0);
+	let mut ct = deadline();
+	let abort = ct.emplace_abort_token();
+	let canceller = tokio::spawn(async move {
+		time::sleep(DEADLINE + DRAIN_STALL / 2).await;
+		abort.abort(AbortReason::Signal);
+	});
+	let hold = ClockHold::until(move || done.exists());
+	let shell = Shell::new(None);
+	let run = shell.run(
+		ShellRunOptions {
+			command: "echo one; : > done".into(),
+			cwd: Some(dir.path().to_string_lossy().into_owned()),
+			..Default::default()
+		},
+		Some(tx),
+		ct,
+	);
+	let result = time::timeout(Duration::from_secs(60), run).await;
+	let saw_end = hold.release().await;
+	canceller.await.expect("the cancel");
+	let result = result.expect("the cancelled run ended").expect("run");
+	assert_eq!(
+		(result.exit_code, result.cancelled, result.timed_out, result.output_dropped),
+		(None, true, false, true)
+	);
+	assert!(saw_end, "the hold never saw the command's last step");
+	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
 /// How long a write to a `held://` file waits for its thread.
@@ -330,9 +377,11 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_a_
 	.await;
 }
 
-/// A command still running at the deadline times out. Unix only: on
-/// Windows the reader's blocking read of the pipe the sleeping command
-/// holds stays in flight, and the paused clock does not move while it does.
+/// A command still running at the deadline times out. Its consumer takes
+/// every chunk, so the stopped run winds down within its grace and says no
+/// output was dropped. Unix only: on Windows the reader's blocking read of
+/// the pipe the sleeping command holds stays in flight, and the paused clock
+/// does not move while it does.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_command_running_at_the_deadline_times_out() {
@@ -345,31 +394,120 @@ async fn a_command_running_at_the_deadline_times_out() {
 		)
 		.await
 		.expect("run");
-	assert_eq!((result.exit_code, result.timed_out), (None, true));
+	assert_eq!((result.exit_code, result.timed_out, result.output_dropped), (None, true, false));
 	assert!(!rx.drain().any(|chunk| chunk.contains("two")));
 }
 
-/// A chain's next segment does not start once the deadline has passed in
-/// the drain of the segment before it: the chain times out.
+/// A command still running at the deadline whose consumer takes nothing:
+/// the stopped run's reader waits for the consumer to take the line it
+/// holds, so the run does not wind down within `CANCEL_RUN_GRACE`, and it is
+/// dropped before the drain of its output ended. It times out and says the
+/// output was dropped. The clock is held until the command has written its
+/// line (`started`), so the reader holds that line when the deadline passes
+/// (see [`ClockHold`]); the `sleep` that follows runs on the clock. Unix
+/// only, as above.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn a_chain_segment_after_the_deadline_does_not_start() {
-	let root = unique_temp_dir("run-deadline-chain");
-	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
+async fn a_run_dropped_before_its_drain_ended_says_the_output_was_dropped() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let started = dir.path().join("started");
+	let (tx, _rx) = flume::bounded::<String>(0);
+	let hold = ClockHold::until(move || started.exists());
+	let result = Shell::new(None)
+		.run(
+			ShellRunOptions {
+				command: "echo one; : > started; sleep 10; echo two".into(),
+				cwd: Some(dir.path().to_string_lossy().into_owned()),
+				..Default::default()
+			},
+			Some(tx),
+			deadline(),
+		)
+		.await;
+	let saw_start = hold.release().await;
+	let result = result.expect("run");
+	assert_eq!((result.exit_code, result.timed_out, result.output_dropped), (None, true, true));
+	assert!(saw_start, "the hold never saw the command write its line");
+}
+
+/// A chain's next segment does not start once the deadline has passed in
+/// the drain of the segment before it: the chain times out, and it says the
+/// output of the first segment, which nobody took, was dropped.
+///
+/// The first segment is a call of the function `first`, whose last step
+/// writes the file `first-segment-ended`, and the clock is held until then
+/// ([`ClockHold`]): the deadline passes in that segment's drain, not while
+/// the segment still runs. A run that times out while its first segment
+/// runs never reaches the second segment, whatever the shell would do there.
+/// A segment of a chain is a simple command, so `printf` cannot be followed
+/// by that write in the segment itself; a run of its own defines `first`.
+/// The second segment is a `printf`: the shell splits a chain into segments
+/// only when one segment is a program the minimizer knows (one with a filter,
+/// or a common utility such as `printf`), and a shell function is not one.
+#[cfg(unix)]
+async fn the_chain_times_out_before_its_second_segment() {
+	// A guard: the directory goes however the row ends.
+	let root = tempfile::tempdir().expect("temp dir");
+	let minimizer = printf_minimizer(&root.path().join("minimizer.toml"), None);
 	let shell = Shell::new(Some(ShellOptions { minimizer: Some(minimizer), ..Default::default() }));
-	let marker = root.join("second-segment-ran");
-	let command = format!("printf 'one\\n'; : > '{}'", marker.display());
+	let first_ended = root.path().join("first-segment-ended");
+	let marker = root.path().join("second-segment-ran");
+	let defined = shell
+		.run(
+			ShellRunOptions {
+				command: format!("first() {{ printf 'one\\n'; : > '{}'; }}", first_ended.display()),
+				..Default::default()
+			},
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.expect("define first");
+	assert_eq!(defined.exit_code, Some(0), "the definition of first");
+	let command = format!("first; printf '' > '{}'", marker.display());
 	// Nobody takes the first segment's output: its drain is still waiting
 	// when the deadline passes.
 	let (tx, _rx) = flume::bounded::<String>(0);
+	let hold = ClockHold::until(move || first_ended.exists());
 	let result = shell
 		.run(ShellRunOptions { command, ..Default::default() }, Some(tx), deadline())
-		.await
-		.expect("run");
+		.await;
+	let saw_end = hold.release().await;
+	let result = result.expect("run");
 	let ran = marker.exists();
-	let _ = std::fs::remove_dir_all(&root);
 	assert_eq!((result.exit_code, result.timed_out), (None, true));
+	assert!(saw_end, "the hold never saw the first segment's last step");
 	assert!(!ran, "the second segment started after the deadline");
+	assert!(result.output_dropped, "the chain's timeout hid the first segment's dropped output");
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_chain_segment_after_the_deadline_does_not_start() {
+	the_chain_times_out_before_its_second_segment().await;
+}
+
+/// The same on the writer-thread route, Darwin's only one, forced on Linux
+/// in this test's child process (`sys::in_blocking_writer_process`): the
+/// first segment's write waits for a thread the paused clock does not wait
+/// for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chain_segment_after_the_deadline_does_not_start_on_the_writer_thread_route() {
+	crate::sys::in_blocking_writer_process(
+		concat!(
+			module_path!(),
+			"::a_chain_segment_after_the_deadline_does_not_start_on_the_writer_thread_route"
+		),
+		|| {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.start_paused(true)
+				.build()
+				.expect("a paused runtime")
+				.block_on(the_chain_times_out_before_its_second_segment());
+		},
+	);
 }
 
 /// Closing a file the command dropped is part of the command: a provider

@@ -28,6 +28,7 @@ use pi_shell::{
 	},
 	execute_shell as core_execute_shell, minimizer,
 };
+use tokio_util::sync::CancellationToken;
 
 use self::vfs::ShellFilesystem;
 use crate::task;
@@ -794,10 +795,13 @@ pub struct ShellRunResult {
 	pub minimized:        Option<MinimizerResult>,
 	/// Shell working directory after command completion.
 	pub working_dir:      Option<String>,
-	/// True when output the command wrote was dropped: the command ended
-	/// within its timeout, but past the timeout the output consumer took
-	/// nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
-	/// The exit code is still the command's. Absent otherwise.
+	/// True when output the command wrote did not all reach `on_chunk`:
+	/// past the timeout the output consumer took nothing for 2 s (5 s on
+	/// Windows), so the shell stopped delivering it; a stopped run did not
+	/// wind down in time and was dropped before its output was read; or the
+	/// bridge to `on_chunk` gave up on a callback that did not return, or was
+	/// stopped after a cancel or timeout with output still in it. The exit
+	/// code, when there is one, is still the command's. Absent otherwise.
 	pub output_dropped:   Option<bool>,
 	/// True when the run was stopped but did not wind down within the
 	/// shell's grace: its command was sent `KILL` with no word that the run
@@ -870,13 +874,13 @@ impl Shell {
 			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
 		};
 		task::future(env, "shell.run", async move {
-			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
-			let result = inner
+			let (chunk_tx, bridge) = bridge_chunks(on_chunk);
+			let mut result = inner
 				.run(run_options, chunk_tx, cancel_token.into_core())
 				.await
 				.map(Into::into)
 				.map_err(|err| Error::from_reason(err.to_string()));
-			await_drain(drain_handle, &result).await;
+			await_drain(bridge, &mut result).await;
 			result
 		})
 	}
@@ -960,12 +964,12 @@ pub fn execute_shell<'env>(
 		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
 	};
 	task::future(env, "shell.execute", async move {
-		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
-		let result = core_execute_shell(exec_options, chunk_tx, cancel_token.into_core())
+		let (chunk_tx, bridge) = bridge_chunks(on_chunk);
+		let mut result = core_execute_shell(exec_options, chunk_tx, cancel_token.into_core())
 			.await
 			.map(Into::into)
 			.map_err(|err| Error::from_reason(err.to_string()));
-		await_drain(drain_handle, &result).await;
+		await_drain(bridge, &mut result).await;
 		result
 	})
 }
@@ -991,26 +995,44 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 /// background job in bounded time.
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Hard cap, in UTF-8 bytes, on one batch [`pump_chunks`] hands to `forward`,
+/// so the JS main thread never sees a multi-MB napi callback (a giant single
+/// string would stall sanitize + tail-buffer maintenance for the whole copy).
+/// A queued chunk can be larger than the cap (a PTY read of 64 KiB whose bytes
+/// are not UTF-8 decodes to up to 192 KiB of U+FFFD), so a chunk is cut at a
+/// character boundary to fit.
+pub(crate) const MAX_BATCH_BYTES: usize = 64 * 1024;
+
+/// The bridge from a run's output readers to `on_chunk`: the task forwarding
+/// the queue ([`pump_chunks`]), and the token that stops it.
+struct Bridge {
+	pump: napi::tokio::task::JoinHandle<PumpEnd>,
+	stop: CancellationToken,
+}
+
 fn bridge_chunks(
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
-) -> (Option<flume::Sender<String>>, Option<napi::tokio::task::JoinHandle<()>>) {
+) -> (Option<flume::Sender<String>>, Option<Bridge>) {
 	let Some(on_chunk) = on_chunk else {
 		return (None, None);
 	};
 	let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
-	let handle = napi::tokio::spawn(pump_chunks(
-		rx,
-		FORWARD_STALL_TIMEOUT,
-		None,
-		async move |payload: String| {
-			// `call_async` resolves only after the JS callback ran, so at most
-			// one batch sits in the napi queue at a time and the JS event loop's
-			// actual consumption rate backpressures the whole pipeline. An error
-			// means the JS side is gone (env teardown) — stop forwarding.
-			on_chunk.call_async(Ok(payload)).await.is_ok()
-		},
-	));
-	(Some(tx), Some(handle))
+	let stop = CancellationToken::new();
+	let pump = napi::tokio::spawn({
+		let stop = stop.clone();
+		async move {
+			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async move |payload: String| {
+				// `call_async` resolves only after the JS callback ran, so at most
+				// one batch sits in the napi queue at a time and the JS event
+				// loop's actual consumption rate backpressures the whole pipeline.
+				// An error means the JS side is gone (env teardown) — stop
+				// forwarding.
+				on_chunk.call_async(Ok(payload)).await.is_ok()
+			})
+			.await
+		}
+	});
+	(Some(tx), Some(Bridge { pump, stop }))
 }
 
 /// One item on a reader→JS bridge queue.
@@ -1027,27 +1049,39 @@ impl BridgeItem for String {
 	}
 }
 
-/// Drain `rx`, greedily coalescing queued chunks into ≤64 KiB batches, and
-/// feed each batch to `forward`, awaiting its completion before pulling more.
+/// How [`pump_chunks`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PumpEnd {
+	/// Every chunk queued before the end was forwarded.
+	Delivered,
+	/// Output was dropped: a forward stalled past its bound or found the
+	/// consumer gone, or the pump was stopped with output in a forward or
+	/// still queued.
+	Dropped,
+}
+
+/// Drain `rx`, greedily coalescing queued chunks into batches of at most
+/// [`MAX_BATCH_BYTES`] (a chunk that does not fit is cut at a character
+/// boundary, and its rest starts the next batch), and feed each batch to
+/// `forward`, awaiting its completion before pulling more.
 /// Returns when `rx` disconnects (all senders dropped), on an end-of-output
-/// item, when `forward` reports the consumer is gone, or when a single
-/// `forward` stalls past `stall_timeout` (a wedged JS consumer). In every case
-/// dropping `rx` disconnects the channel so parked/future senders fail fast and
-/// the readers keep draining the child instead of wedging it (#12657).
+/// item, when `forward` reports the consumer is gone, when a single
+/// `forward` stalls past `stall_timeout` (a wedged JS consumer), or once
+/// `stop` is cancelled. In every case dropping `rx` disconnects the channel
+/// so parked/future senders fail fast and the readers keep draining the
+/// child instead of wedging it (#12657). The result says whether output was
+/// dropped on the way ([`PumpEnd`]).
 ///
-/// `busy` is held from the moment a chunk is taken until its batch has been
+/// `busy` is held from the moment a chunk is taken until all of it has been
 /// forwarded, so an empty queue with `busy` clear really means no output is
 /// in transit (the PTY's stuck-open-slave check).
 pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 	rx: flume::Receiver<T>,
 	stall_timeout: Duration,
 	busy: Option<&AtomicBool>,
+	stop: &CancellationToken,
 	mut forward: impl AsyncFnMut(String) -> bool,
-) {
-	// Hard cap on one coalesced batch so the JS main thread never sees a
-	// multi-MB napi callback (a giant single string would stall sanitize +
-	// tail-buffer maintenance for the whole copy).
-	const MAX_BATCH_BYTES: usize = 64 * 1024;
+) -> PumpEnd {
 	// Initial capacity sized for typical bursty pipe output. Re-allocated
 	// each batch because `String` ownership is moved into the napi call.
 	const INITIAL_BATCH_CAP: usize = 8 * 1024;
@@ -1057,25 +1091,39 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		}
 	};
 	let mut batch = String::with_capacity(INITIAL_BATCH_CAP);
+	// Text taken from the queue that did not fit in the last batch: the next
+	// batch starts with it, before anything more is taken.
+	let mut rest = String::new();
 	let mut ended = false;
-	while !ended
-		&& let Ok(first) = rx.recv_async().await
-		&& let Some(first) = first.into_text()
-	{
-		set_busy(true);
-		batch.push_str(&first);
+	loop {
+		if rest.is_empty() {
+			if ended {
+				return PumpEnd::Delivered;
+			}
+			let first = tokio::select! {
+				biased;
+				() = stop.cancelled() => return queued_end(&rx),
+				first = rx.recv_async() => first,
+			};
+			let Some(first) = first.ok().and_then(BridgeItem::into_text) else {
+				return PumpEnd::Delivered;
+			};
+			set_busy(true);
+			rest = first;
+		}
+		fill_batch(&mut batch, &mut rest);
 		// Greedily drain everything already queued. Child processes that
 		// write byte-at-a-time (printf-style progress, llama-cli token
 		// streams) otherwise produce one napi callback per `write(2)`,
 		// saturating the JS main thread (~200% CPU observed) and leaving
 		// the queue draining long after the child exits.
-		while batch.len() < MAX_BATCH_BYTES {
+		while rest.is_empty() && !ended && batch.len() < MAX_BATCH_BYTES {
 			match rx.try_recv().map(BridgeItem::into_text) {
-				Ok(Some(more)) => batch.push_str(&more),
-				Ok(None) => {
-					ended = true;
-					break;
+				Ok(Some(more)) => {
+					rest = more;
+					fill_batch(&mut batch, &mut rest);
 				},
+				Ok(None) => ended = true,
 				Err(_) => break,
 			}
 		}
@@ -1087,11 +1135,50 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		// on a stall, return so `rx` drops and the bridge disconnects,
 		// unblocking the reader and child. The deadline resets per forward, so a
 		// slow-but-progressing consumer still drains losslessly.
-		let forwarded = napi::tokio::time::timeout(stall_timeout, forward(payload)).await;
-		set_busy(false);
-		if !matches!(forwarded, Ok(true)) {
-			return;
+		let forwarded = tokio::select! {
+			biased;
+			() = stop.cancelled() => None,
+			forwarded = napi::tokio::time::timeout(stall_timeout, forward(payload)) => Some(forwarded),
+		};
+		if rest.is_empty() {
+			set_busy(false);
 		}
+		let Some(forwarded) = forwarded else {
+			// Stopped in a forward: the batch in hand is dropped.
+			return PumpEnd::Dropped;
+		};
+		if !matches!(forwarded, Ok(true)) {
+			// A forward that stalled past its bound, or a consumer that is gone:
+			// the batch, and all output after it, is dropped.
+			return PumpEnd::Dropped;
+		}
+	}
+}
+
+/// Move the head of `rest` into `batch`, up to [`MAX_BATCH_BYTES`] in all, cut
+/// at a character boundary; what does not fit stays in `rest`.
+fn fill_batch(batch: &mut String, rest: &mut String) {
+	let room = MAX_BATCH_BYTES.saturating_sub(batch.len());
+	if rest.len() <= room {
+		batch.push_str(rest);
+		rest.clear();
+		return;
+	}
+	let cut = rest.floor_char_boundary(room);
+	batch.push_str(&rest[..cut]);
+	rest.drain(..cut);
+}
+
+/// How a pump stopped while waiting for output ends: output still queued is
+/// dropped.
+fn queued_end<T: BridgeItem>(rx: &flume::Receiver<T>) -> PumpEnd {
+	let queued = rx
+		.try_iter()
+		.any(|item| item.into_text().is_some_and(|text| !text.is_empty()));
+	if queued {
+		PumpEnd::Dropped
+	} else {
+		PumpEnd::Delivered
 	}
 }
 
@@ -1103,29 +1190,35 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 /// accepted by the bridge reaches JavaScript before the result resolves.
 const INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Finish forwarding accepted output after a native shell run resolves.
+/// Finish forwarding accepted output after a native shell run resolves, and
+/// mark `result` when output was dropped (`output_dropped`, [`PumpEnd`]).
 ///
 /// Normal completion and errors drain without a deadline to preserve every
 /// accepted chunk. Cancellation and timeout are bounded because an orphaned
-/// pipe reader can otherwise keep a sender alive forever; aborting the pump
-/// drops its `flume::Receiver`, disconnecting that reader.
-async fn await_drain(
-	handle: Option<napi::tokio::task::JoinHandle<()>>,
-	result: &Result<ShellRunResult>,
-) {
-	let Some(mut handle) = handle else {
+/// pipe reader can otherwise keep a sender alive forever; stopping the pump
+/// drops its `flume::Receiver`, disconnecting that reader. A pump stops at
+/// once, in its wait for output or in a forward, so the wait for it after
+/// the stop needs no bound.
+async fn await_drain(bridge: Option<Bridge>, result: &mut Result<ShellRunResult>) {
+	let Some(Bridge { mut pump, stop }) = bridge else {
 		return;
 	};
-	if !matches!(result, Ok(result) if result.cancelled || result.timed_out) {
-		let _ = handle.await;
-		return;
-	}
-	if napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle)
-		.await
-		.is_err()
+	let interrupted = matches!(result, Ok(result) if result.cancelled || result.timed_out);
+	let joined = if !interrupted {
+		(&mut pump).await
+	} else if let Ok(joined) =
+		napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut pump).await
 	{
-		handle.abort();
-		let _ = handle.await;
+		joined
+	} else {
+		stop.cancel();
+		(&mut pump).await
+	};
+	// A pump that panicked may have dropped output, too.
+	if !matches!(joined, Ok(PumpEnd::Delivered))
+		&& let Ok(result) = result
+	{
+		result.output_dropped = Some(true);
 	}
 }
 
@@ -1145,11 +1238,29 @@ mod tests {
 		cancel::{AbortReason, CancelToken},
 	};
 	use tokio::time;
+	use tokio_util::sync::CancellationToken;
 
 	use super::{
-		BRIDGE_QUEUE_CHUNKS, CoreShell, FORWARD_STALL_TIMEOUT, INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT,
-		ShellRunResult, await_drain, pump_chunks,
+		BRIDGE_QUEUE_CHUNKS, Bridge, CoreShell, FORWARD_STALL_TIMEOUT,
+		INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, PumpEnd, ShellRunResult, await_drain, pump_chunks,
 	};
+
+	/// A run's result: ended with `exit_code`, or timed out (`None`).
+	fn run_result(exit_code: Option<i32>) -> ShellRunResult {
+		ShellRunResult {
+			exit_code,
+			cancelled: false,
+			timed_out: exit_code.is_none(),
+			minimized: None,
+			working_dir: None,
+			output_dropped: None,
+			stop_unconfirmed: None,
+		}
+	}
+
+	fn output_dropped(result: &napi::Result<ShellRunResult>) -> Option<bool> {
+		result.as_ref().expect("a result").output_dropped
+	}
 
 	/// Regression for #4078: the reader→JS bridge queue must stay bounded when
 	/// the JS side (here: a deliberately slow `forward`) cannot keep up with a
@@ -1178,9 +1289,10 @@ mod tests {
 		});
 
 		let mut received = String::with_capacity(CHUNKS * CHUNK_BYTES);
-		time::timeout(
+		let stop = CancellationToken::new();
+		let end = time::timeout(
 			Duration::from_secs(30),
-			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, async |payload: String| {
+			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |payload: String| {
 				received.push_str(&payload);
 				// Emulate a busy JS event loop: each napi callback takes a while.
 				time::sleep(Duration::from_micros(500)).await;
@@ -1189,6 +1301,7 @@ mod tests {
 		)
 		.await
 		.expect("pump should finish once the producer hangs up");
+		assert_eq!(end, PumpEnd::Delivered);
 
 		let (expected, max_queued) = producer.await.expect("producer task");
 		assert!(
@@ -1206,8 +1319,10 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn bridge_pump_death_disconnects_channel_without_blocking_senders() {
 		let (tx, rx) = flume::bounded::<String>(4);
-		let pump =
-			tokio::spawn(pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, async |_payload: String| false));
+		let pump = tokio::spawn(async move {
+			let stop = CancellationToken::new();
+			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| false).await
+		});
 		let producer = tokio::spawn(async move {
 			let mut disconnected = 0usize;
 			for _ in 0..64 {
@@ -1231,37 +1346,32 @@ mod tests {
 	/// A successful run must wait for every accepted bridge chunk even when a
 	/// slow JavaScript consumer takes longer than the interrupted-run bound.
 	/// Bounding this path reports success while silently dropping queued output.
+	/// The output all arrived, so the result says nothing was dropped.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn await_drain_preserves_slow_output_after_success() {
 		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
 		let forwarded = Arc::new(AtomicBool::new(false));
 		let observed = Arc::clone(&forwarded);
-		let handle = napi::tokio::spawn(pump_chunks(
-			rx,
-			FORWARD_STALL_TIMEOUT,
-			None,
-			async move |_payload: String| {
-				time::sleep(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_millis(100)).await;
-				observed.store(true, Ordering::Release);
-				true
-			},
-		));
+		let stop = CancellationToken::new();
+		let pump = napi::tokio::spawn({
+			let stop = stop.clone();
+			async move {
+				pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async move |_payload: String| {
+					time::sleep(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_millis(100)).await;
+					observed.store(true, Ordering::Release);
+					true
+				})
+				.await
+			}
+		});
 		tx.send("accepted".to_string())
 			.expect("pump should be connected");
 		drop(tx);
-		let result = Ok(ShellRunResult {
-			exit_code:        Some(0),
-			cancelled:        false,
-			timed_out:        false,
-			minimized:        None,
-			working_dir:      None,
-			output_dropped:   None,
-			stop_unconfirmed: None,
-		});
+		let mut result = Ok(run_result(Some(0)));
 
 		time::timeout(
 			INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
-			await_drain(Some(handle), &result),
+			await_drain(Some(Bridge { pump, stop }), &mut result),
 		)
 		.await
 		.expect("successful completion must drain slow accepted output");
@@ -1269,37 +1379,93 @@ mod tests {
 			forwarded.load(Ordering::Acquire),
 			"accepted output was dropped before success returned"
 		);
+		assert_eq!(output_dropped(&result), None, "every chunk arrived");
+	}
+
+	/// A forward that never returns (a wedged JS callback) after a run that
+	/// finished: the pump gives up on it after its stall bound (here
+	/// `STALL`, `FORWARD_STALL_TIMEOUT` in the bridge), and the result says
+	/// the output was dropped instead of plain success.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_forward_that_never_returns_marks_a_finished_run_output_dropped() {
+		const STALL: Duration = Duration::from_millis(100);
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		let stop = CancellationToken::new();
+		let pump = napi::tokio::spawn({
+			let stop = stop.clone();
+			async move {
+				pump_chunks(rx, STALL, None, &stop, async |_payload: String| {
+					std::future::pending::<bool>().await
+				})
+				.await
+			}
+		});
+		tx.send("accepted".to_string())
+			.expect("pump should be connected");
+		drop(tx);
+		let mut result = Ok(run_result(Some(0)));
+		time::timeout(
+			STALL + Duration::from_secs(5),
+			await_drain(Some(Bridge { pump, stop }), &mut result),
+		)
+		.await
+		.expect("the pump gives up on the wedged forward");
+		assert_eq!(output_dropped(&result), Some(true), "the wedge dropped output");
+	}
+
+	/// A timed-out run whose pump is still in a forward at the interrupted-run
+	/// bound: the pump is stopped, the batch in that forward is dropped, and
+	/// the result says so.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_timed_out_run_stopped_in_a_forward_marks_the_output_dropped() {
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		let stop = CancellationToken::new();
+		let pump = napi::tokio::spawn({
+			let stop = stop.clone();
+			async move {
+				pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| {
+					time::sleep(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(5)).await;
+					true
+				})
+				.await
+			}
+		});
+		tx.send("accepted".to_string())
+			.expect("pump should be connected");
+		drop(tx);
+		let mut result = Ok(run_result(None));
+		time::timeout(
+			INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+			await_drain(Some(Bridge { pump, stop }), &mut result),
+		)
+		.await
+		.expect("await_drain must stop the pump at its bound");
+		assert_eq!(output_dropped(&result), Some(true), "the stopped forward dropped output");
 	}
 
 	/// Regression for #10308: a grandchild that inherits the stdout pipe keeps a
 	/// pipe-reader task alive after an interrupted run resolves, so one
 	/// bridge-queue sender is never dropped and `pump_chunks` never sees channel
 	/// disconnect. `await_drain` must return after the interrupted-run bound and
-	/// abort the pump instead of wedging the native promise forever.
+	/// stop the pump instead of wedging the native promise forever. Nothing was
+	/// queued or in a forward, so the result says nothing was dropped.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn await_drain_returns_when_a_reader_orphans_a_sender_after_timeout() {
 		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
 		let orphan = tx.clone();
-		let handle = napi::tokio::spawn(pump_chunks(
-			rx,
-			FORWARD_STALL_TIMEOUT,
-			None,
-			async |_payload: String| true,
-		));
-		drop(tx);
-		let result = Ok(ShellRunResult {
-			exit_code:        None,
-			cancelled:        false,
-			timed_out:        true,
-			minimized:        None,
-			working_dir:      None,
-			output_dropped:   None,
-			stop_unconfirmed: None,
+		let stop = CancellationToken::new();
+		let pump = napi::tokio::spawn({
+			let stop = stop.clone();
+			async move {
+				pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| true).await
+			}
 		});
+		drop(tx);
+		let mut result = Ok(run_result(None));
 		let started = time::Instant::now();
 		time::timeout(
 			INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
-			await_drain(Some(handle), &result),
+			await_drain(Some(Bridge { pump, stop }), &mut result),
 		)
 		.await
 		.expect("await_drain must return when an interrupted reader orphans a sender");
@@ -1307,12 +1473,13 @@ mod tests {
 			started.elapsed() >= INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT,
 			"await_drain returned before its bound; the drain was not actually blocked",
 		);
-		// The pump was aborted, so its receiver is dropped: the orphaned sender
+		// The pump was stopped, so its receiver is dropped: the orphaned sender
 		// now observes a disconnected channel instead of parking forever.
 		assert!(
 			orphan.send("late".to_string()).is_err(),
-			"aborting the pump must disconnect the channel"
+			"stopping the pump must disconnect the channel"
 		);
+		assert_eq!(output_dropped(&result), None, "nothing was in the bridge");
 	}
 
 	/// Regression for #12657: a single chunk-forward that never returns (a
@@ -1328,13 +1495,18 @@ mod tests {
 		// Prime one chunk so the pump enters `forward`, which then wedges.
 		tx.send("first".to_string()).expect("send primes the pump");
 		let started = time::Instant::now();
-		let pump = napi::tokio::spawn(pump_chunks(rx, STALL, None, async |_payload: String| {
-			std::future::pending::<bool>().await
-		}));
-		time::timeout(STALL + Duration::from_secs(5), pump)
+		let pump = napi::tokio::spawn(async move {
+			let stop = CancellationToken::new();
+			pump_chunks(rx, STALL, None, &stop, async |_payload: String| {
+				std::future::pending::<bool>().await
+			})
+			.await
+		});
+		let end = time::timeout(STALL + Duration::from_secs(5), pump)
 			.await
 			.expect("pump must return after the per-forward stall deadline")
 			.expect("pump task");
+		assert_eq!(end, PumpEnd::Dropped, "the wedged forward's batch is dropped");
 		assert!(
 			started.elapsed() >= STALL,
 			"pump returned before its stall deadline; the forward was not actually blocked",
@@ -1345,6 +1517,85 @@ mod tests {
 			tx.send_async("late".to_string()).await.is_err(),
 			"the wedged pump must disconnect the bridge so the pipe reader unblocks",
 		);
+	}
+
+	/// A pump stopped while output waits in its queue drops that output, and
+	/// says so: the stop wins over the queued chunk.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pump_stopped_with_output_queued_drops_it() {
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		tx.send("queued".to_string())
+			.expect("queue accepts a chunk");
+		let stop = CancellationToken::new();
+		stop.cancel();
+		let end =
+			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| true).await;
+		assert_eq!(end, PumpEnd::Dropped, "the queued chunk was dropped");
+	}
+
+	/// The control: a pump stopped with nothing queued dropped nothing.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pump_stopped_with_nothing_queued_drops_nothing() {
+		let (_tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		let stop = CancellationToken::new();
+		stop.cancel();
+		let end =
+			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| true).await;
+		assert_eq!(end, PumpEnd::Delivered, "nothing was queued");
+	}
+
+	/// A batch is at most 64 KiB of UTF-8 (`MAX_BATCH_BYTES`): a chunk larger
+	/// than the cap (a PTY read of bytes that are not UTF-8 decodes to 3 bytes
+	/// of U+FFFD each) and a chunk that does not fit in the rest of a batch
+	/// are cut at a character boundary, and every byte still arrives in order.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_batch_stays_within_its_byte_cap_and_cuts_at_char_boundaries() {
+		const CAP: usize = 64 * 1024;
+		let chunks =
+			["\u{FFFD}".repeat(66_000), "x".repeat(40 * 1024), "é".repeat(15_000), "tail".to_string()];
+		let expected = chunks.concat();
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		for chunk in chunks {
+			tx.send(chunk).expect("queue accepts a chunk");
+		}
+		drop(tx);
+		let mut batches = Vec::new();
+		let stop = CancellationToken::new();
+		let end = pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |payload: String| {
+			batches.push(payload);
+			true
+		})
+		.await;
+		assert_eq!(end, PumpEnd::Delivered);
+		let sizes: Vec<usize> = batches.iter().map(String::len).collect();
+		assert!(sizes.iter().all(|&size| size <= CAP), "a batch passed the cap: {sizes:?}");
+		// Greedy: every batch but the last is full to within one character.
+		assert!(
+			sizes[..sizes.len() - 1].iter().all(|&size| size > CAP - 4),
+			"a batch was cut short: {sizes:?}"
+		);
+		assert_eq!(batches.concat(), expected, "every byte arrives, in order");
+	}
+
+	/// The control: queued chunks that fit together still coalesce into one
+	/// batch.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn small_queued_chunks_coalesce_into_one_batch() {
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		for i in 0..BRIDGE_QUEUE_CHUNKS {
+			tx.send(format!("{i:04}{}", "y".repeat(96)))
+				.expect("queue accepts a chunk");
+		}
+		drop(tx);
+		let mut sizes = Vec::new();
+		let stop = CancellationToken::new();
+		let end = pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |payload: String| {
+			sizes.push(payload.len());
+			true
+		})
+		.await;
+		assert_eq!(end, PumpEnd::Delivered);
+		assert_eq!(sizes, vec![BRIDGE_QUEUE_CHUNKS * 100]);
 	}
 
 	#[cfg(unix)]

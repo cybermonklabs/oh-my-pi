@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SETTLED_TRACE_HISTORY_BYTES } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -15,14 +16,16 @@ afterEach(() => {
 	mock.restore();
 });
 
-function makeSession(): ToolSession {
+/** A tool session; with `asyncJobManager`, async (background) bash is on. */
+function makeSession(asyncJobManager?: AsyncJobManager): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
 		skills: [],
 		getSessionFile: () => null,
+		asyncJobManager,
 		settings: Settings.isolated({
-			"async.enabled": false,
+			"async.enabled": asyncJobManager !== undefined,
 			"bash.autoBackground.enabled": false,
 			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
@@ -145,6 +148,49 @@ describe("BashTool execution results", () => {
 		const message = (error as Error).message;
 		expect(message.match(/\[Command cancelled\]/gu)).toHaveLength(1);
 		expect(message).not.toContain("Command aborted");
+	});
+
+	it("keeps one cancellation notice, with the drop, when the shell dropped part of a cancelled command's output", async () => {
+		// Failure mode: the drop is left out of the notice, or the notice that carries it is not taken for the
+		// executor's own and the tool adds `[Command aborted]` after it.
+		spyOn(Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+		});
+		const tool = new BashTool(makeSession());
+
+		const error = await tool.execute("call-cancel-dropped", { command: "sleep 3" }).catch(error => error);
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(
+			message.match(/\[Command cancelled; part of the output was dropped\]/gu),
+		).toHaveLength(1);
+		expect(message).not.toContain("Command aborted");
+	});
+
+	it("keeps one cancellation notice, with the drop, when a background job's output was dropped", async () => {
+		// Failure mode: a background job's error does not take the `[Command cancelled; …]` notice for the
+		// executor's own and adds `[Command aborted]` after it.
+		spyOn(Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+		});
+		const manager = new AsyncJobManager({});
+		try {
+			const tool = new BashTool(makeSession(manager));
+			const started = await tool.execute("call-bg-cancel-dropped", { command: "sleep 3", async: true });
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected a background job");
+			await manager.getJob(jobId)?.promise.catch(() => {});
+			const errorText = manager.getJob(jobId)?.errorText ?? "";
+			expect(
+				errorText.match(/\[Command cancelled; part of the output was dropped\]/gu),
+			).toHaveLength(1);
+			expect(errorText).toContain("first");
+			expect(errorText).not.toContain("Command aborted");
+		} finally {
+			await manager.dispose();
+		}
 	});
 
 	it("returns a success result with no exit-code detail for a zero exit", async () => {
