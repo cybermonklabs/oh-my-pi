@@ -174,9 +174,11 @@ const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT 0 AS lead_at, byte_len, octet_length\(content\) AS content_len, /;
 /**
  * A page of a chunked read: the session's bytes from `$1` up to `$2` at most, the parts it holds whole as text and
- * the slice of a part it cuts at `$2` as bytes.
+ * the slice of a part it cuts at `$2` as bytes, kept while the running count of the bytes the page returns is in its
+ * bound.
  */
-const CHUNKS_PAGE = /^SELECT start_offset, octet_length\(content\) AS len, CASE WHEN start_offset >= /;
+const CHUNKS_PAGE =
+	/^SELECT start_offset, len, content, bytes, path FROM \(SELECT start_offset, octet_length\(content\) AS len, CASE WHEN start_offset >= /;
 /**
  * What the store holds of a session for a read, in the cover check's first statement (`DialectQueries.readCover`): the
  * row's size, time and title, and the server's digest of each part the read covers, each row with its place in the
@@ -579,6 +581,7 @@ function answer(
 				lead_row: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
+				lead_parts: 0,
 				path: session,
 			},
 			...(size > 0 ? [{ lead_at: 1, lead_row: null, path: session }] : []),

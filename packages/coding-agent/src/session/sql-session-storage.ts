@@ -517,21 +517,27 @@ interface DialectQueries {
 	readRange: Statement;
 	/**
 	 * The session's size and title columns, the byte length of the row's own
-	 * content and its bytes from `@offset` on, at most `@take` of them, and the
-	 * part the read starts at: its start (`first_part`, -1 when there is none)
-	 * and its row identity (`first_id`, see {@link partRowids}; null on MySQL,
-	 * which has none). That part is the last one starting at or before
-	 * `@offset`, or, for a read from inside the row's own content, the first
-	 * one. On MySQL also the session's last part, the last one starting before
-	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
-	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
-	 * With `@lead` above 0, the session's first `@lead` bytes, from the same
+	 * content and its bytes from `@offset` on, at most `@take` of them and at
+	 * most what `@most` ({@link READ_PAGE_BYTES}) leaves room for beside the
+	 * rest of the answer ({@link chunksStartRoom}), and the part the read
+	 * starts at: its start (`first_part`, -1 when there is none) and its row
+	 * identity (`first_id`, see {@link partRowids}; null on MySQL, which has
+	 * none). That part is the last one starting at or before `@offset`, or,
+	 * for a read from inside the row's own content, the first one. On MySQL
+	 * also the session's last part, the last one starting before the size: its
+	 * start (`tail_part`) and the SHA-256 in hex of its start in decimal, ":"
+	 * and its bytes (`tail_digest`), both null when there is none. With
+	 * `@lead` above 0, the session's first `@lead` bytes, from the same
 	 * statement, so from one state: those of the row's own content
 	 * (`lead_row`), and, after that row, one row per part that starts before
 	 * `@lead` (from where the row's content ends), whose `lead_at` is 1 plus
 	 * its start and whose `lead_row` is its bytes before `@lead`: a prefix that
-	 * appends wrote holds as many parts as appends. When the session's first
-	 * part starts at or past `@lead` (with `@lead` 0, whenever it has parts),
+	 * appends wrote holds as many parts as appends. The session's row counts
+	 * those parts (`lead_parts`), and they and its `lead_row` come only when
+	 * they fit within `@most` beside the rest of the answer, each part's row
+	 * with its path and its start; when they do not, the read is refused. When
+	 * no row above holds the session's first part (it starts at or past
+	 * `@lead`, the lead does not fit, or `@lead` is 0, whenever it has parts),
 	 * one row for that part instead, its `lead_at` 1 plus its start and every
 	 * other column but its path null: so an answer that holds a part of the
 	 * file without its session row is the client's (see
@@ -542,20 +548,33 @@ interface DialectQueries {
 	 */
 	readChunksStart: Statement;
 	/**
+	 * The rest of a chunked read's head that {@link readChunksStart} had no
+	 * room for: `@take` bytes of the row's own content from the 1-based
+	 * `@row_from` (`head`), that content's length (`content_len`) and the
+	 * row's `path`. On PostgreSQL and SQLite no row unless the part at
+	 * `@anchor` still has the row identity `@anchor_id`, when the read started
+	 * at a part (`@anchor` at least 0), checked in the same statement.
+	 */
+	readChunksHead: Statement;
+	/**
 	 * One page, one row per part in `start_offset` order: the part at `@first` (the part that holds `@from`), then each
 	 * part after it that starts before `@reach` and ends within {@link PAGE_SPAN_BYTES} of `@from`. A row holds the
 	 * part's start, its whole length in bytes (`len`) and its bytes from `@from` on, up to `@end` (`bytes`), the byte
-	 * the read stops at or {@link PAGE_SPAN_BYTES} past `@from`, whichever is sooner. So the page holds the parts that
-	 * start in its span whole, and no page returns more than that bound of the session, whatever length its parts have:
-	 * a later part that would run past it starts the next page, a part longer than a page comes back in slices over the
-	 * pages its bytes span, and the part the read stops in comes back up to the stop. On PostgreSQL a part the page
-	 * holds whole comes as its text (`content`, with `bytes` null), as every other read of PostgreSQL gets it: its bytes
-	 * would cross as hex, twice their length. On PostgreSQL and SQLite the page is empty unless the part at `@anchor`
-	 * still has the row identity `@anchor_id`, checked in the same statement. On SQLite it is also empty unless the part
-	 * at `@last` (where the bytes the read fetched last lie, -1 before the first page) still has the length `@last_len`
-	 * and holds `@last_bytes` from `@last_at`. MySQL checks neither; its read checks the session's last part against
-	 * `tail_digest` when it has fetched it whole, and what it yielded, when it ends or is closed, with
-	 * {@link readChunksDigest}. Every row says the path it is stored under (`path`, {@link PathRow}).
+	 * the read stops at or the page's span past `@from`, whichever is sooner: {@link PAGE_SPAN_BYTES}, or less under a
+	 * long path. So the page holds the parts that start in its span whole, and no page returns more than that bound of
+	 * the session, whatever length its parts have: a later part that would run past it starts the next page, a part
+	 * longer than a page comes back in slices over the pages its bytes span, and the part the read stops in comes back
+	 * up to the stop. The page also stops at `@most` bytes in all ({@link READ_PAGE_BYTES}): it holds the rows up to the
+	 * last one whose bytes, path, start and length, with those of the rows before it, stay within that bound, and its
+	 * first row whatever its length, which the read keeps within the bound by its `@end`; the next page starts where it
+	 * stopped. On PostgreSQL a part the page holds whole comes as its text (`content`, with `bytes` null), as every
+	 * other read of PostgreSQL gets it: its bytes would cross as hex, twice their length. On PostgreSQL and SQLite the
+	 * page is empty unless the part at `@anchor` still has the row identity `@anchor_id`, checked in the same
+	 * statement. On SQLite it is also empty unless the part at `@last` (where the bytes the read fetched last lie, -1
+	 * before the first page) still has the length `@last_len` and holds `@last_bytes` from `@last_at`. MySQL checks
+	 * neither; its read checks the session's last part against `tail_digest` when it has fetched it whole, and what it
+	 * yielded, when it ends or is closed, with {@link readChunksDigest}. Every row says the path it is stored under
+	 * (`path`, {@link PathRow}).
 	 */
 	readParts: Statement;
 	/**
@@ -563,7 +582,8 @@ interface DialectQueries {
 	 * yielded, as the parts table holds it now, which the read computes the
 	 * same way over what it fetched ({@link addChunkDigest}). Its items are the
 	 * row's own content from `@offset` on (`@row_from` as in
-	 * {@link readChunksStart}), at most `@take` bytes of it, when `@offset` is
+	 * {@link readChunksStart}), the `@take` bytes of it the read fetched, one
+	 * item however many statements fetched them, when `@offset` is
 	 * inside it, and the parts that start from `@first` up to, not including,
 	 * `@end`, where the bytes the read fetched end, each cut at `@end`: a read
 	 * that stopped inside a part, at its limit or where its consumer closed it,
@@ -1326,6 +1346,11 @@ interface ReadFromRow extends TitleColumns, PathRow {
 	bytes: ArrayBufferView | null;
 	/** How many bytes of the window this row holds: the length of the very substring it projects. */
 	want: number | bigint | string;
+	/**
+	 * The session row's own content length in bytes (a part row `NULL`): where its parts start, which a window from
+	 * a negative offset tiles its parts from.
+	 */
+	content_len?: number | bigint | string | null;
 }
 
 /** `readRange` row: kind 0 is the session row, with its size, kind 1 a part overlapping the range. */
@@ -1364,6 +1389,11 @@ interface ChunksStartRow extends TitleColumns, PathRow {
 	 * row, that part's bytes before `@lead`; null on the row of a first part that starts at or past `@lead`.
 	 */
 	lead_row: Uint8Array | null;
+	/**
+	 * On the session's row, how many parts the session's first `@lead` bytes have past the row's own content, which
+	 * the statement counts in its bound (see {@link chunksStartRoom}); null on a part's row.
+	 */
+	lead_parts?: number | bigint | string | null;
 	/** 0 on the session's row; on a part's row, 1 plus the part's start (see `DialectQueries.readChunksStart`). */
 	lead_at: number | bigint | string;
 }
@@ -1378,6 +1408,12 @@ interface PartRow extends PathRow {
 	// A driver answers a byte column with the view it chooses, which the client boundary keeps (`rowBytes`).
 	bytes: ArrayBufferView | null;
 	content?: string | null;
+}
+
+/** `readChunksHead` row: `head` the bytes of the row's own content asked for, `content_len` that content's length. */
+interface ChunksHeadRow extends PathRow {
+	content_len: number | bigint | string;
+	head: ArrayBufferView | null;
 }
 
 /** `stagedBytes` row. */
@@ -1480,6 +1516,12 @@ interface ChunksPass {
 	 * its {@link partDigest}, and whether the pass fetched it whole.
 	 */
 	tail?: { readonly start: number; readonly digest: Buffer; fetched: boolean };
+	/**
+	 * The head the pass read from the row's own content, from the read's offset: how many bytes of it, and on
+	 * MySQL their SHA-256 so far, of the offset in decimal, ":" and those bytes, one item of the digest however
+	 * many statements fetched it (see `DialectQueries.readChunksDigest`).
+	 */
+	head?: { bytes: number; readonly hash?: Bun.CryptoHasher };
 	/** Bytes the pass yielded. */
 	yielded: number;
 	/** Where the parts the pass read start: the part it started in, or the end of the row's own content. */
@@ -1493,7 +1535,8 @@ interface ChunksPass {
 	part?: { readonly at: number; readonly len: number; readonly digest?: Bun.CryptoHasher };
 	/**
 	 * The queries whose bytes, or title, the pass yielded: the first one's head,
-	 * or its title for a read from inside the title slot, and each page.
+	 * or its title for a read from inside the title slot, each later piece of
+	 * the head, and each page.
 	 */
 	sources: number;
 	/**
@@ -1903,11 +1946,28 @@ const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
  * page (a line appended alone is one part of its own length) comes back cut
  * at the page's end, so a part of any length comes back in slices over the
  * pages its bytes span. Each row of a page also says its path
- * ({@link PathRow}): a chunked read's page returns the path once per part
- * beside those bytes, and a cover page counts it within
- * {@link COVER_PAGE_BYTES}.
+ * ({@link PathRow}) and its numbers: a chunked read's page counts them
+ * within {@link READ_PAGE_BYTES}, and a cover page within
+ * {@link COVER_PAGE_BYTES}, so a page of many parts under a long path spans
+ * less than this.
  */
 const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
+/**
+ * Most bytes one statement of a chunked read (`DialectQueries.readChunksStart`,
+ * `readChunksHead` and `readParts`) returns, every column of every row
+ * counted: {@link PAGE_SPAN_BYTES} of the session, and 4 KiB for what each
+ * row says beside its bytes, the path it is stored under (its UTF-8 bytes),
+ * its integers ({@link ROW_INTEGER_BYTES} each) and, in the first statement,
+ * the session's title and the session's first bytes a read asks for. A page
+ * whose rows would return more stops at the row before the one that would
+ * pass this bound, and the next page starts where it stopped; under a path
+ * longer than those 4 KiB leave room for, a page spans that much less of the
+ * session, so that its first row, which comes whatever its length, stays
+ * within the bound too. So the bound holds whatever length the path has and
+ * however many parts a page spans; only a title longer than the bound, which
+ * the first statement returns whole, passes it.
+ */
+const READ_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
 /**
  * Most bytes one page of the cover check returns, every column of every row
  * counted. On SQLite (`DialectQueries.readCoverParts`): {@link PAGE_SPAN_BYTES}
@@ -1924,11 +1984,11 @@ const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
  * as many items as fit this bound ({@link COVER_ITEM_BYTES}), however many
  * parts the session has.
  */
-const COVER_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
+const COVER_PAGE_BYTES = READ_PAGE_BYTES;
 /**
- * Bytes an integer column of a row counts for in {@link COVER_PAGE_BYTES}:
- * the most a 64-bit integer takes as decimal text (a sign and 19 digits),
- * which a driver may answer it as.
+ * Bytes an integer column of a row counts for in {@link READ_PAGE_BYTES} and
+ * {@link COVER_PAGE_BYTES}: the most a 64-bit integer takes as decimal text
+ * (a sign and 19 digits), which a driver may answer it as.
  */
 const ROW_INTEGER_BYTES = 20;
 /**
@@ -1954,6 +2014,16 @@ const COVER_SESSION_ROW_BYTES = 1 + 4 * ROW_INTEGER_BYTES;
  * pages; that row is the one row the bound cannot cut.
  */
 const COVER_TITLE_BYTES = 16 * 1024;
+/**
+ * Bytes `DialectQueries.readChunksStart` counts in {@link READ_PAGE_BYTES} for
+ * what its rows say beside the head, the lead, the paths and the title: the
+ * session's size, its content's length, its first part, that part's row
+ * identity (PostgreSQL's comes as text of at most 10 digits), MySQL's last
+ * part, the count of the lead's parts and the `lead_at` of the session's row
+ * and of its first part's as integers, and MySQL's 64 hex digits of the last
+ * part's digest.
+ */
+const CHUNKS_START_FIXED_BYTES = 8 * ROW_INTEGER_BYTES + 64;
 /**
  * Characters MySQL's `path` columns hold (`VARCHAR(512)` in both tables).
  * PostgreSQL and SQLite store `path` as `TEXT`, with no such limit.
@@ -3417,22 +3487,48 @@ function buildQueries(
 	const untitledSession = `coalesce((SELECT ${titleTimeBytes} FROM ${table} WHERE path = @path), 0) = 0`;
 	const windowBound = (name: string, cast: (expr: string) => string): string =>
 		`CASE WHEN ${untitledSession} THEN ${cast(`@${name}`)} ELSE ${cast(`@titled_${name}`)} END`;
+	// The UTF-8 bytes of a text column, in whatever encoding the database stores it.
+	const textBytesOf = (column: string): string =>
+		adapter === "postgres" ? byteLengthOf(`convert_to(${column}, 'UTF8')`) : byteLengthOf(column);
+	// readChunksStart: how many parts the session's first `@lead` bytes have past the row `row`'s own content.
+	const leadPartsOf = (row: string): string =>
+		`(SELECT count(*) FROM ${parts} AS c WHERE c.path = @path AND c.start_offset < ${bigint("@lead")} ` +
+		`AND c.start_offset >= ${byteLengthOf(`${row}.content`)})`;
+	// readChunksStart: what its answer holds beside the head, with the session row `row`, as `@most` (READ_PAGE_BYTES)
+	// counts it (chunksStartRoom): CHUNKS_START_FIXED_BYTES, two rows' paths, the title columns and, with `@lead` above
+	// 0, the session's first `@lead` bytes and each lead part's path and start.
+	const chunksStartCost = (row: string): string =>
+		`${CHUNKS_START_FIXED_BYTES} + 2 * ${textBytesOf(`${row}.path`)} + ` +
+		`coalesce(${textBytesOf(`${row}.title`)}, 0) + coalesce(${textBytesOf(`${row}.title_source`)}, 0) + ` +
+		`coalesce(${textBytesOf(`${row}.title_updated_at`)}, 0) + CASE WHEN ${bigint("@lead")} > 0 ` +
+		`THEN ${bigint("@lead")} + ${leadPartsOf(row)} * (${textBytesOf(`${row}.path`)} + ${ROW_INTEGER_BYTES}) ELSE 0 END`;
+	// readChunksStart's lead rows come only when they fit its answer (chunksStartCost), checked on the session row.
+	const leadFits = `EXISTS (SELECT 1 FROM ${table} AS s WHERE s.path = @path AND ${chunksStartCost("s")} <= ${bigint("@most")})`;
 	// One page of a chunked read (see DialectQueries.readParts): from `@from`, the part at `@first` and the parts after
 	// it that start before `@reach` and end within PAGE_SPAN_BYTES of `@from`, each cut at `@end` when it runs past it,
-	// with the checks of the part the read started at and, on SQLite, of the bytes it fetched last. A part the page
-	// holds whole comes as PostgreSQL's text, as every other read of it gets text (its bytes as `bytea` would cross as
-	// hex, twice their length); the slice of a part a page cuts comes as bytes.
+	// with the checks of the part the read started at and, on SQLite, of the bytes it fetched last; then only those up
+	// to the last one whose slice, path, start and length, with those of the ones before it, stay within `@most`
+	// (READ_PAGE_BYTES), and the first one whatever its length. A running sum, so a page is a prefix of its slices and
+	// the next page starts where it stopped. A part the page holds whole comes as PostgreSQL's text, as every other
+	// read of it gets text (its bytes as `bytea` would cross as hex, twice their length); the slice of a part a page
+	// cuts comes as bytes.
 	const pageFrom = `${greatest}(${bigint("@from")}, start_offset)`;
 	const pageSlice =
 		`substr(${contentBytes}, ${position(`${pageFrom} - start_offset + 1`)}, ` +
 		`${position(`${bigint("@end")} - ${pageFrom}`)})`;
 	const pageWhole = `start_offset >= ${bigint("@from")} AND start_offset + ${contentByteLength} <= ${bigint("@end")}`;
+	// The bytes of a part's slice in the page, which the running sum counts with its path and its two integers.
+	const pageSliceBytes = `${least}(start_offset + ${contentByteLength}, ${bigint("@end")}) - ${pageFrom}`;
 	const pageOfParts =
+		`SELECT start_offset, len, ${adapter === "postgres" ? "content, " : ""}bytes, path FROM (` +
 		`SELECT start_offset, ${contentByteLength} AS len, ` +
 		(adapter === "postgres"
 			? `CASE WHEN ${pageWhole} THEN content END AS content, ` +
-				`CASE WHEN ${pageWhole} THEN NULL ELSE ${pageSlice} END AS bytes, path `
-			: `${pageSlice} AS bytes, path `) +
+				`CASE WHEN ${pageWhole} THEN NULL ELSE ${pageSlice} END AS bytes, path, `
+			: `${pageSlice} AS bytes, path, `) +
+		`sum(${pageSliceBytes} + ${byteLengthOf("path")} + ${2 * ROW_INTEGER_BYTES}) ` +
+		"OVER (ORDER BY start_offset ROWS UNBOUNDED PRECEDING) AS page_bytes, " +
+		"row_number() OVER (ORDER BY start_offset) AS page_row " +
 		`FROM ${parts} WHERE path = @path AND start_offset >= ${bigint("@first")} ` +
 		`AND start_offset < ${bigint("@reach")} AND (start_offset = ${bigint("@first")} ` +
 		`OR start_offset + ${contentByteLength} <= ${bigint("@from")} + ${PAGE_SPAN_BYTES}) ` +
@@ -3448,7 +3544,7 @@ function buildQueries(
 				`AND ${byteLengthOf("q.content")} = @last_len ` +
 				`AND substr(${bytesOf("q.content")}, @last_at - @last + 1, length(@last_bytes)) = @last_bytes)) `
 			: "") +
-		"ORDER BY start_offset";
+		`) AS page WHERE page_bytes <= ${bigint("@most")} OR page_row = 1 ORDER BY start_offset`;
 
 	return {
 		createTable: mysql
@@ -3652,7 +3748,12 @@ function buildQueries(
 		// piece is at most the window's take from where the window enters it; its
 		// row position is the 1-based `offset + 1`, clamped where the row cannot
 		// reach. Each is the untitled or the titled window's, as the session row's
-		// title time picks.
+		// title time picks. An untitled window from a negative offset takes the
+		// row's bytes where the database's own `substr` places position
+		// `offset + 1` (SQLite and MySQL count it from the end, PostgreSQL keeps
+		// the positions from 1 it reaches): the row's `want` there is the length
+		// of that very substring, 0 where it is NULL (SQLite's `substr` of an
+		// empty blob), and `content_len` says where its parts start.
 		readFrom: sql(
 			`SELECT 0 AS kind, 0 AS start_offset, byte_len, CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
 				`THEN CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
@@ -3661,17 +3762,19 @@ function buildQueries(
 				`THEN substr(${contentBytes}, ${position("@titled_row_from")}, ${position("@titled_take")}) ` +
 				`ELSE ${emptyBytes} END END AS bytes, ` +
 				`CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
-				`THEN CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN CASE WHEN ${bigint("@offset")} < 0 ` +
+				`THEN coalesce(${byteLengthOf(`substr(${contentBytes}, ${position("@row_from")}, ${position("@take")})`)}, 0) ` +
+				`WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN ${least}(${bigint("@take")}, ${contentByteLength} - ${bigint("@offset")}) ELSE 0 END ` +
 				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
 				`THEN ${least}(${bigint("@titled_take")}, ${contentByteLength} - ${bigint("@titled_offset")}) ELSE 0 END END AS want, ` +
-				`title, title_source, title_updated_at, path FROM ${table} WHERE path = @path ` +
+				`${contentByteLength} AS content_len, title, title_source, title_updated_at, path FROM ${table} WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, NULL, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(0, ${windowBound("offset", bigint)} - start_offset) + 1`)}, ` +
 				`${windowBound("take", position)}), ` +
 				`${least}(${windowBound("take", bigint)}, ` +
 				`${contentByteLength} - ${greatest}(0, ${windowBound("offset", bigint)} - start_offset)), ` +
-				`NULL, NULL, NULL, path FROM ${parts} WHERE path = @path AND ${ownSession} ` +
+				`NULL, NULL, NULL, NULL, path FROM ${parts} WHERE path = @path AND ${ownSession} ` +
 				`AND start_offset < ${windowBound("end", bigint)} ` +
 				`AND start_offset + ${contentByteLength} > ${windowBound("offset", bigint)} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path ` +
@@ -3708,38 +3811,58 @@ function buildQueries(
 		// of a row an older version wrote never fetches what precedes it. The part
 		// the read starts at is the last one starting at or before `@offset`, or,
 		// when `@offset` is inside the row's own content, the one starting where
-		// that content ends.
+		// that content ends. The head is at most what the statement's bound leaves
+		// room for (`@most`, READ_PAGE_BYTES) beside the rest of its answer
+		// (chunksStartCost): the two rows' paths, the title columns,
+		// CHUNKS_START_FIXED_BYTES for their numbers, the part's identity and
+		// MySQL's digest, and the lead's bytes with each lead part's path and start.
 		readChunksStart: sql(
 			`SELECT 0 AS lead_at, byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
-				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ` +
+				`${position(`${least}(${bigint("@take")}, ${greatest}(0, ${bigint("@most")} - (${chunksStartCost("r")})))`)}) ` +
 				`ELSE ${emptyBytes} END AS head, ` +
-				`CASE WHEN @lead > 0 THEN substr(${contentBytes}, 1, ${position("@lead")}) ELSE ${emptyBytes} END AS lead_row, ` +
+				`CASE WHEN ${bigint("@lead")} > 0 AND ${chunksStartCost("r")} <= ${bigint("@most")} ` +
+				`THEN substr(${contentBytes}, 1, ${position("@lead")}) ELSE ${emptyBytes} END AS lead_row, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
 				`${partId ? `(SELECT ${partId} ${startPart} ORDER BY p.start_offset DESC LIMIT 1)` : "NULL"} AS first_id` +
 				(mysql
 					? `, (SELECT t.start_offset ${tailPart}) AS tail_part, ` +
 						`(SELECT ${partDigestOf("t.start_offset", "cast(t.content AS binary)")} ${tailPart}) AS tail_digest`
 					: "") +
-				`, r.path FROM ${table} AS r WHERE r.path = @path` +
+				`, ${leadPartsOf("r")} AS lead_parts, r.path FROM ${table} AS r WHERE r.path = @path` +
 				// The parts of the session's first `@lead` bytes, each up to `@lead`: in this statement, so from the
 				// state the row above comes from, and only beside that row (the comparison with its content's length is
 				// NULL without one). Every row says the path it is stored under ({@link PathRow}).
 				` UNION ALL SELECT 1 + l.start_offset, NULL, NULL, NULL, NULL, NULL, NULL, ` +
 				`substr(${bytesOf("l.content")}, 1, ${position(`${bigint("@lead")} - l.start_offset`)}), NULL, NULL` +
 				(mysql ? ", NULL, NULL" : "") +
-				`, l.path FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} AND l.start_offset >= ` +
-				`(SELECT ${byteLengthOf("s.content")} FROM ${table} AS s WHERE s.path = @path)` +
-				// The session's first part when it starts at or past `@lead`, so that no row above holds it: beside the
-				// session row and only there (`ownSession`), with no byte of it, only its start and its path. So an answer
-				// of a file with parts that leaves the session row out still holds a part, which the read refuses rather
-				// than read as a file that is not there; a file whose row a delete removed and whose parts are left reads
-				// as not there.
+				`, NULL, l.path FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} ` +
+				`AND l.start_offset >= (SELECT ${byteLengthOf("s.content")} FROM ${table} AS s WHERE s.path = @path) ` +
+				`AND ${leadFits}` +
+				// The session's first part when no row above holds it, as it starts at or past `@lead` or the lead does
+				// not fit (chunksStartCost): beside the session row and only there (`ownSession`), with no byte of it,
+				// only its start and its path. So an answer of a file with parts that leaves the session row out still
+				// holds a part, which the read refuses rather than read as a file that is not there; a file whose row a
+				// delete removed and whose parts are left reads as not there.
 				` UNION ALL SELECT 1 + q.start_offset, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL` +
 				(mysql ? ", NULL, NULL" : "") +
-				`, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} ` +
-				`AND q.start_offset >= ${bigint("@lead")} AND q.start_offset = ` +
+				`, NULL, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} ` +
+				`AND (q.start_offset >= ${bigint("@lead")} OR NOT ${leadFits}) AND q.start_offset = ` +
 				`(SELECT min(m.start_offset) FROM ${parts} AS m WHERE m.path = @path) ORDER BY 1`,
+		),
+		// The rest of the head of a chunked read whose first statement had no room for all of it: `@take` bytes of the
+		// row's own content from `@row_from` (1-based), with that content's length and the row's path. On PostgreSQL
+		// and SQLite only while the part the read started at, when it has one (`@anchor` at least 0), still has the row
+		// identity `@anchor_id`, checked in the same statement.
+		readChunksHead: sql(
+			`SELECT ${contentByteLength} AS content_len, ` +
+				`substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) AS head, path ` +
+				`FROM ${table} WHERE path = @path` +
+				(partId
+					? ` AND (${bigint("@anchor")} < 0 OR EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
+						`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id))`
+					: ""),
 		),
 		readCover: (() => {
 			if (adapter === "sqlite") {
@@ -4894,6 +5017,29 @@ function partHasher(offset: number): Bun.CryptoHasher {
  */
 function addChunkDigest(digest: Buffer, item: Buffer): void {
 	for (let i = 0; i < CHUNKS_DIGEST_BYTES; i++) digest[i] ^= item[i];
+}
+
+/**
+ * Most bytes of the head `DialectQueries.readChunksStart` returns for `path` with its session row `row`: what
+ * {@link READ_PAGE_BYTES} leaves beside the rest of its answer, the two rows' paths, the title columns' UTF-8 bytes,
+ * {@link CHUNKS_START_FIXED_BYTES} and, for a read of the session's first `leadBytes` bytes, those bytes and each of
+ * their parts' path and start (`lead_parts`), as the statement counts them. Below 0 when that rest does not fit:
+ * the statement then leaves the lead out.
+ */
+function chunksStartRoom(path: string, row: ChunksStartRow, leadBytes: number): number {
+	const textBytes = (value: unknown): number =>
+		value === null || value === undefined
+			? 0
+			: value instanceof Uint8Array
+				? value.byteLength
+				: Buffer.byteLength(String(value));
+	const titles = textBytes(row.title) + textBytes(row.title_source) + textBytes(row.title_updated_at);
+	const pathBytes = Buffer.byteLength(path);
+	const lead =
+		leadBytes > 0
+			? leadBytes + rowCount(row.lead_parts, "readChunksStart.lead_parts") * (pathBytes + ROW_INTEGER_BYTES)
+			: 0;
+	return READ_PAGE_BYTES - (CHUNKS_START_FIXED_BYTES + 2 * pathBytes + titles + lead);
 }
 
 /**
@@ -9617,12 +9763,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}));
 		const sessionWant = rowCount(session.want, "readFrom.bytes");
 		const sessionBytes = windowRowBytes(session.bytes, sessionWant, "readFrom.bytes") ?? EMPTY_BYTES;
+		const capped = (title ? titled.maxBytes : maxBytes) !== undefined;
+		if (bounds.offset < 0) {
+			// Only an untitled window starts before byte 0 (a titled one takes a negative offset as byte 0). The session
+			// row's bytes are where the database's own `substr` placed position `offset + 1`, as many as its `want` says,
+			// and its parts follow them: they tile the file from where the row's own content ends up to the window's end
+			// or the file's, as the parts of a window from inside that content do, and the read takes at most the
+			// window's take of the row's bytes and those parts together.
+			const partsFrom = rowCount(session.content_len, "readFrom.content_len");
+			const held = tiledPieces(
+				pieces.map(piece => ({ ...piece, length: piece.bytes.byteLength })),
+				partsFrom,
+				Math.max(partsFrom, Math.min(bounds.end, size)),
+				"readFrom.bytes",
+				capped,
+			);
+			const joined = Buffer.concat([sessionBytes, ...held.map(piece => piece.bytes)]);
+			return { bytes: capped ? joined.subarray(0, bounds.take) : joined, size, title };
+		}
 		// The rows tile the window from its offset ({@link tiledWindow}). Each piece is capped on its own and the
 		// window as a whole, so a capped window's last piece may run past the window, which is cut there; a part
 		// that begins inside a capped window still projects up to the whole cap from its own start, so only where
 		// each piece begins tells a left-out first part from the window. A dropped row leaves a gap, a row answered
 		// twice an overlap, and both are refused rather than read as the window.
-		const capped = (title ? titled.maxBytes : maxBytes) !== undefined;
 		const window = tiledWindow(
 			[{ at: bounds.offset, bytes: sessionBytes }, ...pieces],
 			bounds.offset,
@@ -9648,7 +9811,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * span. So a reader that stops early fetches little past where it stopped.
 	 * The read stops at the size its first query saw, and no page fetches a
 	 * byte past it, so an append made meanwhile, which only adds parts past it,
-	 * is left out.
+	 * is left out. Each statement of the read returns at most
+	 * {@link READ_PAGE_BYTES}, every column of every row counted: the first
+	 * query holds as much of the row's own content as that leaves room for
+	 * beside the rest of its answer, a query of the head each next piece of it
+	 * (`DialectQueries.readChunksHead`), and a page stops at the slice before
+	 * the one that would pass the bound with its path and numbers, and the next
+	 * page starts where it stopped; under a long path a page spans that much
+	 * less of the session, so that its first slice stays within the bound too.
+	 * The session's first bytes a read asks for (`headBytes`) count in the
+	 * first query's bound with each of their parts' path and start: a read
+	 * whose first bytes do not fit, thousands of parts under a path of
+	 * kilobytes, is refused.
 	 *
 	 * With `maxBytes` the read stops after that many bytes, or at that size
 	 * when it is sooner, and fetches no byte past its stop: the first query
@@ -9806,12 +9980,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// The part the read stopped inside, at its limit or where its consumer closed it, as far as it was
 					// fetched: `readChunksDigest` cuts it at the same byte.
 					if (pass.part?.digest) addChunkDigest(pass.digest, pass.part.digest.digest());
-					const { row_from, take } = readFromBounds(fromByte, maxBytes);
+					// The head is one item of the digest however many statements fetched it: the bytes of it the read
+					// fetched, which the check reads the same way from the read's offset.
+					if (pass.head?.hash) addChunkDigest(pass.digest, pass.head.hash.digest());
+					const { row_from } = readFromBounds(fromByte, maxBytes);
 					await this.#confirmChunksDigest(path, pass.digest, digestQuery, {
 						path,
 						offset: fromByte,
 						row_from,
-						take,
+						take: pass.head?.bytes ?? 0,
 						first: pass.first,
 						end: pass.next,
 					});
@@ -10013,7 +10190,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
 			const lead = pass.leadBytes ?? 0;
-			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take, lead });
+			const values = { path, offset: fromByte, row_from, take, lead, most: READ_PAGE_BYTES };
+			return this.#readChunksOne(pass, this.#q.readChunksStart, values);
 		})) as ChunksStartRow[];
 		// Every row is this file's own ({@link rowOfPath}). The statement reads a part only beside the session row,
 		// which it puts first (`lead_at` 0), and reads one there whenever the file has parts (its first part, when no
@@ -10026,6 +10204,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			refuseOrphanParts(rows.length, path, "readChunksStart.lead_at");
 		}
 		const size = this.#measured(path, row.byte_len, "readChunksStart.byte_len");
+		// The session's first bytes the read asked for fit the first query's bound beside the rest of its answer, each
+		// part's row with its path and start, or the statement left them out ({@link chunksStartRoom}): thousands of
+		// parts in them under a path of kilobytes, which the read refuses rather than fetch past its bound.
+		const leadBytes = pass.leadBytes ?? 0;
+		if (leadBytes > 0 && chunksStartRoom(path, row, leadBytes) < 0) {
+			throw new StoreError(
+				`SqlSessionStorage: the session's first ${leadBytes} bytes, in ` +
+					`${rowCount(row.lead_parts, "readChunksStart.lead_parts")} parts under a path of ${Buffer.byteLength(path)} ` +
+					`bytes, do not fit in a read's statement of ${READ_PAGE_BYTES} bytes`,
+			);
+		}
 		pass.title = rowTitle(row);
 		// Where each lead part begins: its `lead_at` is its start plus one, the session row's own bytes being 0.
 		const leadAt = (part: ChunksStartRow): number => rowCount(part.lead_at, "readChunksStart.lead_at") - 1;
@@ -10065,6 +10254,45 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		return { row, size };
+	}
+
+	/**
+	 * The next piece of a chunked read's head that its first query had no room for: the row's own content from byte
+	 * `at`, `left` bytes of it or as many as {@link READ_PAGE_BYTES} leaves room for beside the row's path and its
+	 * content's length, whichever is fewer (`DialectQueries.readChunksHead`). Its content must still be `ownBytes`
+	 * long and, on PostgreSQL and SQLite, the part the read started at (`anchor`) still the one the first query saw,
+	 * or a write replaced the session since and the read is a conflict.
+	 */
+	async #headPiece(
+		path: string,
+		pass: ChunksPass,
+		at: number,
+		left: number,
+		ownBytes: number,
+		anchor: { anchor: number; anchor_id: number | string | null },
+	): Promise<Uint8Array> {
+		const room = READ_PAGE_BYTES - Buffer.byteLength(path) - ROW_INTEGER_BYTES;
+		if (room < 1) {
+			throw new StoreError(
+				`SqlSessionStorage: a path of ${Buffer.byteLength(path)} bytes leaves no room for the session's bytes ` +
+					`in a read's statement of ${READ_PAGE_BYTES} bytes`,
+			);
+		}
+		const take = Math.min(left, room);
+		const rows = (await this.#passTurn(pass, () =>
+			this.#readChunksOne(pass, this.#q.readChunksHead, { path, row_from: at + 1, take, ...anchor }),
+		)) as ChunksHeadRow[];
+		const [row] = rows;
+		// No row: the session, or the part the read started at, is gone since the first query.
+		if (!row) throw new SessionReadConflictError(path);
+		if (rows.length > 1) columnRefused(CLIENT_ROWS_OVERLAP, "readChunksHead.path");
+		rowOfPath(row.path, path, "readChunksHead.path");
+		if (rowCount(row.content_len, "readChunksHead.content_len") !== ownBytes) {
+			throw new SessionReadConflictError(path);
+		}
+		pass.sources++;
+		// Exactly the bytes asked for, as every window row holds its own count ({@link windowRowBytes}).
+		return windowRowBytes(row.head, take, "readChunksHead.head") ?? EMPTY_BYTES;
 	}
 
 	/** A pass of {@link readChunks} without its start record: what the SQLite end check reads again. */
@@ -10116,40 +10344,74 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// count ({@link windowRowBytes}): read short, the chunks would be missing bytes from the middle of the
 		// session and say nothing; read long, bytes the row does not hold there would go out ahead of the parts.
 		const wantHead = fromByte < ownBytes ? Math.min(ownBytes - fromByte, Math.max(0, stop - fromByte)) : 0;
-		const rowHead = windowRowBytes(row.head, wantHead, "readChunksStart.head") ?? EMPTY_BYTES;
-		const head = rowHead.byteLength > 0 ? rowHead : undefined;
+		// The first query holds as much of it as its bound leaves room for beside the rest of its answer
+		// ({@link chunksStartRoom}), and each next query of the head the next piece, up to the bound each
+		// ({@link #headPiece}).
+		const room = Math.max(0, chunksStartRoom(path, row, pass.leadBytes ?? 0));
+		const rowHead = windowRowBytes(row.head, Math.min(wantHead, room), "readChunksStart.head") ?? EMPTY_BYTES;
 		// The first query gave the head, the session's first bytes (a read asked for them), or, for a read whose
 		// storage lays the title over its bytes and that runs in no snapshot, the title: the end check pairs it with
 		// the pages, as a head.
-		if (head || pass.lead || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
-		if (head) {
-			// The row's own bytes from `fromByte`, as fetched, before they go out.
-			if (pass.digest || pass.cover) {
-				const digest = partDigest(fromByte, head);
-				if (pass.digest) addChunkDigest(pass.digest, digest);
-				pass.cover?.items.push({ kind: "r", at: fromByte, digest: digest.toString("hex") });
+		if (
+			rowHead.byteLength > 0 ||
+			pass.lead ||
+			(pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)
+		) {
+			pass.sources++;
+		}
+		if (wantHead > 0) {
+			const head = {
+				bytes: 0,
+				hash: pass.digest ? new Bun.CryptoHasher("sha256").update(`${fromByte}:`) : undefined,
+			};
+			pass.head = head;
+			// The cover's one item of the row's own bytes from `fromByte`, however many queries fetch them.
+			const covered = pass.cover ? partHasher(fromByte) : undefined;
+			for (let piece = rowHead; ;) {
+				// As fetched, before the piece goes out: the read may be closed at its `yield`.
+				head.hash?.update(piece);
+				covered?.update(piece);
+				head.bytes += piece.byteLength;
+				if (covered && head.bytes >= wantHead) {
+					pass.cover?.items.push({ kind: "r", at: fromByte, digest: covered.digest("hex") });
+				}
+				if (piece.byteLength > 0) {
+					pass.hash?.update(piece);
+					pass.yielded += piece.byteLength;
+					yield piece;
+				}
+				if (head.bytes >= wantHead) break;
+				piece = await this.#headPiece(path, pass, fromByte + head.bytes, wantHead - head.bytes, ownBytes, anchor);
 			}
-			const out = head.subarray(0, Math.max(0, stop - fromByte));
-			pass.hash?.update(out);
-			pass.yielded += out.byteLength;
-			yield out;
 		}
 		if (fromByte >= stop) {
 			pass.ended = true;
 			return;
+		}
+		// The session's bytes one page spans at most: PAGE_SPAN_BYTES, or less under a path longer than READ_PAGE_BYTES
+		// leaves room for beside them, so that a page's first slice with its path, start and length stays within it.
+		const pageSpan = Math.min(PAGE_SPAN_BYTES, READ_PAGE_BYTES - Buffer.byteLength(path) - 2 * ROW_INTEGER_BYTES);
+		if (pageSpan < 1) {
+			throw new StoreError(
+				`SqlSessionStorage: a path of ${Buffer.byteLength(path)} bytes leaves no room for the session's bytes ` +
+					`in a read's statement of ${READ_PAGE_BYTES} bytes`,
+			);
 		}
 		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but reaches `span` past `fromByte` itself: it holds
 			// the parts that start before `reach`, whole. No page returns more than PAGE_SPAN_BYTES of the session, nor a
 			// byte past the stop: a part that runs past `end` comes cut there, and a later part that would run past
 			// PAGE_SPAN_BYTES starts the next page, so only a part longer than a page, or the one the stop lies in,
-			// comes in slices.
+			// comes in slices. Nor does a page return more than READ_PAGE_BYTES in all: it stops at the slice before the
+			// one that would pass that bound, and spans `pageSpan` at most, so that its first slice, which comes whatever
+			// its length, stays within it too.
 			const from = pass.next;
-			const reach = Math.min(Math.max(from, fromByte) + span, from + PAGE_SPAN_BYTES, stop);
-			const end = Math.min(from + PAGE_SPAN_BYTES, stop);
+			const reach = Math.min(Math.max(from, fromByte) + span, from + pageSpan, stop);
+			const end = Math.min(from + pageSpan, stop);
 			const first = pass.part?.at ?? from;
+			const values = { path, first, from, reach, end, most: READ_PAGE_BYTES, ...anchor, ...last };
 			const slices = (await this.#passTurn(pass, () =>
-				this.#readChunksOne(pass, this.#q.readParts, { path, first, from, reach, end, ...anchor, ...last }),
+				this.#readChunksOne(pass, this.#q.readParts, values),
 			)) as PartRow[];
 			if (slices.length === 0) throw new SessionReadConflictError(path);
 			pass.sources++;
