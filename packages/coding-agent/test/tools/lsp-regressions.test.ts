@@ -1908,7 +1908,7 @@ describe("lsp regressions", () => {
 		const output = await runLsp({ action: "diagnostics", file: "first.ts;waiting.ts;untouched.ts" });
 
 		expect(output).toContain("Unresolved reference");
-		expect(output).toContain("waiting.ts: no diagnostics report");
+		expect(output).toContain("waiting.ts: diagnostics incomplete: lint:");
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
@@ -1985,7 +1985,8 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 			const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "diagnostics", file: target });
 
 			expect(result.details?.success).toBe(false);
-			expect(textResult(result)).toContain("all language servers failed (biome)");
+			expect(textResult(result)).toContain("all language servers failed");
+			expect(textResult(result)).toContain("diagnostics incomplete: biome: Biome lint ended at its memory cap");
 		},
 		30_000,
 	);

@@ -6,7 +6,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/write";
 import { writePresenter } from "../../../src/ui/tools/write";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { toolCall } from "../../helpers/tool-text";
+import { toolCall, toolText } from "../../helpers/tool-text";
 import { plainToolRows } from "./screens";
 
 test.each([
@@ -89,4 +89,24 @@ test("default-preset messages without receipt branches keep the quote border", (
 		false,
 	);
 	expect(plainToolRows(call, env)).toContain("  ▏ Take a look");
+});
+
+test("a status-only incomplete diagnostic report remains visible on a write card", () => {
+	const painted = toolText({
+		name: "write",
+		args: { path: "a.ts", content: "" },
+		result: {
+			content: [{ type: "text", text: "Successfully wrote 0 bytes" }],
+			details: {
+				diagnostics: {
+					messages: [],
+					summary: "diagnostics incomplete: biome: unusable native report",
+					errored: false,
+					incomplete: [{ server: "biome", reason: "unusable native report" }],
+				},
+			},
+		},
+	});
+	expect(painted).toContain("diagnostics incomplete");
+	expect(painted).toContain("biome: unusable native report");
 });

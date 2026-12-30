@@ -289,7 +289,7 @@ export interface LinterClient {
 	lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]>;
 
 	/** Dispose of any resources (e.g., LSP connection) */
-	dispose?(): void;
+	dispose?(): void | Promise<void>;
 }
 
 /** Factory function to create a LinterClient */

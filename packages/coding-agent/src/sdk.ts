@@ -1,6 +1,8 @@
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
+import { LspSession, lspSessionOwners } from "./lsp/session";
+import { cancelDeferredDiagnostics, disposeDeferredDiagnostics } from "./lsp/deferred-diagnostics";
 import { cfgDisasmBackend } from "./disasm/active";
 import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
 import {
@@ -628,7 +630,7 @@ type McpNotificationEntry = {
 };
 
 type LateDiagnosticsDetails = {
-	files: Array<{ path: string; summary: string; errored: boolean; messages: string[] }>;
+	files: Omit<DeferredDiagnosticsEntry, "isStale">[];
 };
 
 function buildLateDiagnosticsBatchMessage(
@@ -640,15 +642,10 @@ function buildLateDiagnosticsBatchMessage(
 		summary: entry.summary,
 		messages: entry.messages,
 		errored: entry.errored,
+		incomplete: entry.incomplete,
+		unreported: entry.unreported,
 	}));
-	const details: LateDiagnosticsDetails = {
-		files: files.map(file => ({
-			path: file.path,
-			summary: file.summary,
-			errored: file.errored,
-			messages: file.messages,
-		})),
-	};
+	const details: LateDiagnosticsDetails = { files };
 	return {
 		role: "custom",
 		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -3107,6 +3104,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
+	const lspSession = new LspSession();
 	try {
 		const getActiveModelString = (): string | undefined => {
 			const activeModel = agent?.state.model;
@@ -3278,6 +3276,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			emitBeforeSubagentSpawn: (event, signal) =>
 				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
 			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
+			lspSession,
 			openAsyncNotify: job => session?.openAsyncNotify(job) ?? (() => {}),
 			queueServiceNotify: entry => session?.queueServiceNotify(entry),
 			queueLaunchCompletion: notification =>
@@ -6357,6 +6356,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			names: () => {
 				if (!advisorAvailableToolNames) {
 					const probeSession = createAdvisorToolSession();
+					// This metadata-only session has no owner to release tool registrations.
+					probeSession.registerSessionChangeCallback = undefined;
 					advisorAvailableToolNames = advisorBuiltinNames.filter(name => buildAdvisorTool(name, probeSession));
 				}
 				return advisorAvailableToolNames;
@@ -6685,6 +6686,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		lspSessionOwners.set(session, lspSession);
+		session.addDisposer(() => {
+			disposeDeferredDiagnostics(toolSession);
+			lspSession.abort();
+		});
+		session.registerSessionChangeCallback(() => {
+			cancelDeferredDiagnostics(toolSession);
+			lspSession.cancel();
+		});
 		session.seedHeadSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
@@ -7343,6 +7353,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
+					await lspSession.dispose();
 					if (agentKind === "main") {
 						// The global agent lifecycle (park timers, adopted subagent sessions,
 						// revivers) holds every session's agents. The process exit tears it
@@ -7855,6 +7866,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 	} catch (error) {
 		try {
+			await lspSession.dispose();
 			if (hasSession) {
 				await session.dispose();
 				if (hasRegistered) unregisterUnlessParked();
