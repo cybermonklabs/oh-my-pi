@@ -170,6 +170,40 @@ function wrongReplies(entries: readonly SessionEntry[], body: string, edited: bo
 	return wrong;
 }
 
+/** Tool result sizes, cycled: 2 KiB to 64 KiB. */
+const RESULT_BYTES = [2, 4, 8, 16, 32, 64, 3, 12, 48, 6].map(k => k * 1024);
+
+/**
+ * Append `turns` tool-using turns through the manager's API, building the context after each one as a session does,
+ * with a compaction every 25 turns that keeps the last 5.
+ */
+function growSession(manager: SessionManager, turns: number): void {
+	const prompts: string[] = [];
+	for (let turn = 0; turn < turns; turn++) {
+		prompts.push(manager.appendMessage({ role: "user", content: `turn ${turn}`, timestamp: Date.now() }));
+		const id = `call-${turn}`;
+		manager.appendMessage({
+			...assistant(""),
+			content: [{ type: "toolCall", id, name: "read", arguments: { path: `/f/${turn}` } }],
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [{ type: "text", text: `result ${turn} `.padEnd(RESULT_BYTES[turn % RESULT_BYTES.length]!, "z") }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		manager.appendMessage({ ...assistant(`reply ${turn} `.padEnd(1500, "y")), timestamp: Date.now() });
+		if ((turn + 1) % 25 === 0) {
+			manager.appendCompaction(`summary ${turn}`, undefined, prompts[prompts.length - 5]!, 100_000);
+		}
+		manager.buildSessionContext();
+	}
+}
+
 describe.skipIf(!HAS_PROC_FD || process.getuid === undefined)("rewriting the store of older entries", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
 	afterEach(async () => {
@@ -192,6 +226,35 @@ describe.skipIf(!HAS_PROC_FD || process.getuid === undefined)("rewriting the sto
 		cleanups.push(() => manager.close());
 		manager.buildSessionContext();
 		return { manager, tmp: tmp.path(), body: "x".repeat(bodyBytes) };
+	}
+
+	/**
+	 * A session of 300 tool-using turns, written to its file and opened again: the open reads it from its newest
+	 * compaction's cut on, and the entries before the cut are read when {@link SessionManager.loadHistory} asks.
+	 */
+	async function openGrownSession() {
+		const dir = TempDir.createSync("@omp-cold-compaction-");
+		const tmp = TempDir.createSync("@omp-cold-compaction-tmp-");
+		cleanups.push(() => {
+			dir.removeSync();
+			tmp.removeSync();
+		});
+		vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+		const storage = new FileSessionStorage();
+		const cwd = path.join(dir.path(), "project");
+		fs.mkdirSync(cwd, { recursive: true });
+		const file = path.join(dir.path(), "sessions", "session.jsonl");
+		const writer = await SessionManager.open(file, undefined, storage, { initialCwd: cwd, suppressBreadcrumb: true });
+		growSession(writer, 300);
+		await writer.flush();
+		await writer.close();
+		const manager = await SessionManager.open(file, undefined, storage, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		cleanups.push(() => manager.close());
+		manager.buildSessionContext();
+		return { manager, file, tmp: tmp.path() };
 	}
 
 	it("rewrites a store that the same entries edited 20 times filled, to about the bytes they name, with one open file", async () => {
@@ -331,6 +394,112 @@ describe.skipIf(!HAS_PROC_FD || process.getuid === undefined)("rewriting the sto
 			sameFile: files.map(file => file.target),
 			wrong: wrongReplies(manager.getEntries(), body, true),
 		}).toEqual({ rewriteTried: true, sameFile: startFiles.map(file => file.target), wrong: [] });
+	});
+
+	// A read of the entries before the cut writes their records to the store before it checks them: a read that
+	// fails leaves them all behind, each time it runs.
+	it("rewrites the store after reads of the entries before the cut that failed", async () => {
+		const { manager, file, tmp } = await openGrownSession();
+		const readFromCut = !manager.isHistoryLoaded();
+		// Drop the 20th line, far before the cut: the entries before the cut no longer match the compaction's record.
+		const bytes = fs.readFileSync(file);
+		let at = 0;
+		for (let line = 0; at < bytes.length && line < 20; at++) if (bytes[at] === 0x0a) line++;
+		fs.writeFileSync(file, Buffer.concat([bytes.subarray(0, at), bytes.subarray(bytes.indexOf(0x0a, at) + 1)]));
+		let failures = 0;
+		for (let attempt = 0; attempt < 5; attempt++) {
+			try {
+				await manager.loadHistory("test");
+			} catch (error) {
+				// Only the check against the compaction's record fails: the store check after a read never throws.
+				if (!(error instanceof Error) || !error.message.includes("do not match its resume record")) throw error;
+				failures++;
+			}
+		}
+		// A failed read marks nothing stale, so the convert pass of a context build does not check the store.
+		manager.buildSessionContext();
+		await collect();
+		const end = manager.coldStoreStats().storeBytes;
+		// The reads failed, so the manager holds only the branch it read from the cut.
+		const named = namedBytes(manager.isHistoryLoaded() ? manager.getEntries() : manager.getLoadedBranch());
+		const files = openFilesUnder(tmp);
+		// The file as it was: the next read succeeds, and writes the records to the store the manager now holds.
+		fs.writeFileSync(file, bytes);
+		await manager.loadHistory("test");
+		manager.buildSessionContext();
+		await collect();
+		const loaded = manager.isHistoryLoaded();
+		const endAfterRead = manager.coldStoreStats().storeBytes;
+		const namedAfterRead = loaded ? namedBytes(manager.getEntries()) : 0;
+		const filesAfterRead = openFilesUnder(tmp);
+		console.log(
+			JSON.stringify({
+				test: "failed-history-reads",
+				jsonl: bytes.length,
+				failures,
+				end,
+				named,
+				files,
+				endAfterRead,
+				namedAfterRead,
+				filesAfterRead,
+			}),
+		);
+		expect({
+			readFromCut,
+			failures,
+			withinOneAndAHalf: end <= 1.5 * named,
+			openFiles: files.length,
+			loaded,
+			storeIsNamedAfterRead: namedAfterRead > 0 && endAfterRead === namedAfterRead,
+			openFilesAfterRead: filesAfterRead.length,
+		}).toEqual({
+			readFromCut: true,
+			failures: 5,
+			withinOneAndAHalf: true,
+			openFiles: 1,
+			loaded: true,
+			storeIsNamedAfterRead: true,
+			openFilesAfterRead: 1,
+		});
+	});
+
+	// Control: a read of the entries before the cut that succeeds names every record it writes, so the store is
+	// not rewritten.
+	it("leaves the store alone after a read of the entries before the cut that succeeds", async () => {
+		const { manager, file, tmp } = await openGrownSession();
+		const readFromCut = !manager.isHistoryLoaded();
+		const rewrite = vi.spyOn(ColdEntryStore.prototype, "rewrite");
+		await manager.loadHistory("test");
+		await collect();
+		const end = manager.coldStoreStats().storeBytes;
+		const named = namedBytes(manager.getEntries());
+		const files = openFilesUnder(tmp);
+		console.log(
+			JSON.stringify({
+				test: "history-read",
+				jsonl: fs.statSync(file).size,
+				end,
+				named,
+				files,
+				rewrites: rewrite.mock.calls.length,
+			}),
+		);
+		expect({
+			readFromCut,
+			historyLoaded: manager.isHistoryLoaded(),
+			rewrites: rewrite.mock.calls.length,
+			storeAboveRewriteSize: end > 4 * 1024 * 1024,
+			end,
+			openFiles: files.length,
+		}).toEqual({
+			readFromCut: true,
+			historyLoaded: true,
+			rewrites: 0,
+			storeAboveRewriteSize: true,
+			end: named,
+			openFiles: 1,
+		});
 	});
 
 	it("rewrites the named records to compressed memory when the new file would cross the free-space floor", async () => {

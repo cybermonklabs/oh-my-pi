@@ -7315,8 +7315,21 @@ export class SessionManager {
 		return load;
 	}
 
-	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
+	/**
+	 * {@link loadHistory}'s read of `history`, then the splice into this manager's entries. A read writes the older
+	 * entries' records to the cold store before it checks them, so a read that fails, or one done again, leaves
+	 * records that no entry names: the store is checked for them once the load ends ({@link #compactColdStore}).
+	 */
 	async #readHistory(history: SessionHistory): Promise<void> {
+		try {
+			await this.#readAndSpliceHistory(history);
+		} finally {
+			this.#compactColdStore();
+		}
+	}
+
+	/** The read and the splice of {@link #readHistory}. */
+	async #readAndSpliceHistory(history: SessionHistory): Promise<void> {
 		const older = await retryRacedRead(async () => {
 			const bounded = await this.#readEntriesBeforeCut(history);
 			if (bounded) return bounded;
