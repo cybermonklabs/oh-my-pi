@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { expect, spyOn, test, vi } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -114,6 +113,39 @@ function droppedReasons(warn: { mock: { calls: Array<Parameters<typeof logger.wa
 }
 
 /**
+ * One send of the held transcript in one wake of another session. That session's landed write starts a send
+ * (`#storeAccepted`). Its close lands a write too, and that write starts a second send (`#storeAccepted` again)
+ * when the first has ended; `#sendRefusedSessions`, which the close runs last, joins the send that runs then, and
+ * starts one only when none does. A second send writes the transcript as it stands then, so it can end a hold the
+ * first left, and which of the two happens is a race between the first send and that close. A case that asserts
+ * what one send left names the other session with {@link closes} before its close, and makes its first send wait in
+ * its write for {@link joined}: that resolves when the close settles the other session's journal, after the close's
+ * writes landed and in the same turn as the close joins the running send.
+ */
+class OneSendWake {
+	#closed = Promise.withResolvers<void>();
+	#file: string | undefined;
+	readonly #stop = SessionManager.onJournalSettled(file => {
+		if (file === this.#file) this.#closed.resolve();
+	});
+
+	/** Name the session whose close ends this wake; call it before that close. */
+	closes(other: SessionManager): void {
+		this.#closed = Promise.withResolvers<void>();
+		this.#file = other.getSessionFile();
+	}
+
+	/** Resolves once the close named by {@link closes} has joined the send that runs. */
+	joined(): Promise<void> {
+		return this.#closed.promise;
+	}
+
+	[Symbol.dispose](): void {
+		this.#stop();
+	}
+}
+
+/**
  * Whether this store stamps its writes with something a publish can compare under the session row's lock: a
  * second write of the same path changes its row in the write-id table (`<table>_write_ids`, which the member
  * that adds stamping writes). The session-id table `<table>_ids` is NOT that table: it keeps the path's session
@@ -158,15 +190,28 @@ async function stampsWrites(
 }
 
 /**
- * Make this account's spool directory unusable, as a read-only or full `os.tmpdir()` does: `omp-spool-<uid>`
- * becomes a plain file, so every full write streams straight to the store instead, measuring one pass of its
- * lines and streaming a second. Returns the path the case puts back.
+ * Make this account's spool directory unusable for one case, as a read-only or full `os.tmpdir()` does:
+ * `os.tmpdir()` becomes a directory of the case's own (through `TMPDIR`), in which `omp-spool-<uid>` is a plain
+ * file, so every full write streams straight to the store instead, measuring one pass of its lines and streaming a
+ * second. The directory is the case's own because the account's real `omp-spool-<uid>` under the shared temp
+ * directory is every other process's spool too: copies of this file running at once, and any other session of
+ * this account on the machine, would remove and remake one another's plain file and spool directory mid-case.
+ * `restore()` makes the spool usable again in the case's directory; disposing puts `TMPDIR` back and removes it.
  */
-async function breakSpoolDir(): Promise<string> {
-	const dir = path.join(os.tmpdir(), `omp-spool-${process.getuid?.() ?? 0}`);
-	await fs.promises.rm(dir, { recursive: true, force: true });
-	await fs.promises.writeFile(dir, "");
-	return dir;
+function breakSpoolDir(): { restore(): void; [Symbol.dispose](): void } {
+	const tmp = TempDir.createSync("@omp-idle-spool-tmp-");
+	const spool = tmp.join(`omp-spool-${process.getuid?.() ?? 0}`);
+	fs.writeFileSync(spool, "");
+	const original = process.env.TMPDIR;
+	process.env.TMPDIR = tmp.path();
+	return {
+		restore: () => fs.rmSync(spool, { force: true }),
+		[Symbol.dispose]: () => {
+			if (original === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = original;
+			tmp.removeSync();
+		},
+	};
 }
 
 /**
@@ -726,11 +771,17 @@ postgresTest(
 		// mechanism runs until the close has failed and the transcript is held.
 		let driving = false;
 		let changed = false;
-		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation((target, lines, options) => {
+		using wakeOnce = new OneSendWake();
+		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
 			// The held body is serialized; the header changes before it lands (a sealed session writes nothing for it).
 			if (driving && target === file && manager.holdsTranscript() && !changed) {
 				changed = true;
 				void manager.stopRequestCapture(manager.getSessionId(), "credential-match");
+				try {
+					return await writeLines(target, lines, options);
+				} finally {
+					await wakeOnce.joined();
+				}
 			}
 			return writeLines(target, lines, options);
 		});
@@ -738,6 +789,7 @@ postgresTest(
 		const wake = async (name: string) => {
 			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
 			other.appendMessage(assistant("a write on the same store"));
+			wakeOnce.closes(other);
 			await other.close();
 		};
 		try {
@@ -774,15 +826,20 @@ postgresTest(
 		let driving = false;
 		let patch: Promise<void> | undefined;
 		const writeLines = storage.writeLinesAtomic.bind(storage);
+		using wakeOnce = new OneSendWake();
 		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
 			await writeLines(target, lines, options);
 			// The body has reached the store; an entry changes before the write returns.
-			if (driving && target === file && manager.holdsTranscript() && !patch) patch = continueAssistant(manager);
+			if (driving && target === file && manager.holdsTranscript() && !patch) {
+				patch = continueAssistant(manager);
+				await wakeOnce.joined();
+			}
 		});
 		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const wake = async (name: string) => {
 			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
 			other.appendMessage(assistant("a write on the same store"));
+			wakeOnce.closes(other);
 			await other.close();
 		};
 		try {
@@ -821,6 +878,7 @@ postgresTest(
 		let patch: Promise<void> | undefined;
 		const writeLines = storage.writeLinesAtomic.bind(storage);
 		const writeText = storage.writeTextAtomic.bind(storage);
+		using wakeOnce = new OneSendWake();
 		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
 			if (!driving || target !== file || !manager.holdsTranscript() || patch) {
 				return writeLines(target, lines, options);
@@ -831,11 +889,13 @@ postgresTest(
 			patch = continueAssistant(manager);
 			Array.from(lines);
 			await writeText(target, measured, options);
+			await wakeOnce.joined();
 		});
 		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const wake = async (name: string) => {
 			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
 			other.appendMessage(assistant("a write on the same store"));
+			wakeOnce.closes(other);
 			await other.close();
 		};
 		try {
@@ -874,6 +934,7 @@ postgresTest(
 		let patch: Promise<void> | undefined;
 		const writeLines = storage.writeLinesAtomic.bind(storage);
 		const writeText = storage.writeTextAtomic.bind(storage);
+		using wakeOnce = new OneSendWake();
 		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
 			if (!driving || target !== file || !manager.holdsTranscript() || patch) {
 				return writeLines(target, lines, options);
@@ -883,6 +944,7 @@ postgresTest(
 			Array.from(lines);
 			patch = continueAssistant(manager);
 			await writeText(target, Array.from(lines).join(""), options);
+			await wakeOnce.joined();
 		});
 		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		try {
@@ -898,6 +960,7 @@ postgresTest(
 		const wake = async (name: string) => {
 			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
 			other.appendMessage(assistant("a write on the same store"));
+			wakeOnce.closes(other);
 			await other.close();
 		};
 		await wake("first");
@@ -1089,71 +1152,134 @@ postgresTest(
 	SLOW,
 );
 
-postgresTest(
-	"keeps a held transcript when the store's spool cannot be used and the two passes of its write differ",
-	async () => {
-		await using db = await openLeaseDb("postgres", POSTGRES!);
-		const fault = watchWrites(db);
-		const { storage, manager, file } = await seededManager(db, fault.wrap);
-		// The spool's own directory, made a plain file: every full write streams straight to the store instead,
-		// measuring one pass of the lines and streaming a second (see FullBodies). This is the store's production
-		// fallback, not an injected one.
-		const spoolDir = await breakSpoolDir();
-		let driving = false;
-		let patch: Promise<void> | undefined;
-		const writeLines = storage.writeLinesAtomic.bind(storage);
-		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation((target, lines, options) => {
-			if (!driving || target !== file || !manager.holdsTranscript() || patch) {
-				return writeLines(target, lines, options);
-			}
-			// An entry changes as the store's first pass ends, so its second pass reads other bytes.
-			const changing: Iterable<string> = {
-				*[Symbol.iterator]() {
-					yield* lines;
-					patch ??= continueAssistant(manager);
-				},
-			};
-			return writeLines(target, changing, options);
-		});
-		using warn = spyOn(logger, "warn").mockImplementation(() => {});
-		const wake = async (name: string) => {
-			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
-			other.appendMessage(assistant("a write on the same store"));
-			await other.close();
+/**
+ * A held send through the store's spool fallback whose two passes of the lines differ replaces nothing, and the
+ * hold stays for the next send. Without `forced`, the other session's close joins that send, so it is the only
+ * send of the wake (see {@link OneSendWake}). With `forced`, the first send ends before that close, so the close
+ * starts a second send in the same wake; it reads lines that no longer change, so its passes agree and it lands,
+ * ending the hold.
+ */
+async function spoolSendKeepsHold(forced: boolean): Promise<void> {
+	await using db = await openLeaseDb("postgres", POSTGRES!);
+	const fault = watchWrites(db);
+	const { storage, manager, file } = await seededManager(db, fault.wrap);
+	// The spool's own directory, made a plain file: every full write streams straight to the store instead,
+	// measuring one pass of the lines and streaming a second (see FullBodies). This is the store's production
+	// fallback, not an injected one.
+	using spool = breakSpoolDir();
+	using warn = spyOn(logger, "warn").mockImplementation(() => {});
+	let driving = false;
+	let patch: Promise<void> | undefined;
+	/** Set once the first send's write has settled; the rest of that send makes no I/O. */
+	let firstWritten = false;
+	/** Writes of the held transcript by sends after the first. */
+	let laterWrites = 0;
+	using wakeOnce = new OneSendWake();
+	const writeLines = storage.writeLinesAtomic.bind(storage);
+	using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
+		if (!driving || target !== file || !manager.holdsTranscript()) return writeLines(target, lines, options);
+		if (patch) {
+			laterWrites++;
+			return writeLines(target, lines, options);
+		}
+		// An entry changes as the store's first pass ends, so its second pass reads other bytes.
+		const changing: Iterable<string> = {
+			*[Symbol.iterator]() {
+				yield* lines;
+				patch ??= continueAssistant(manager);
+			},
 		};
 		try {
-			fault.inject("timeouts");
-			manager.appendMessage(assistant(FINAL));
-			manager.seal();
-			await expect(manager.close()).rejects.toThrow();
-			expect(manager.holdsTranscript()).toBe(true);
-			// The stall that ended this session's transactions is over, and the send under test is the one this
-			// landed write starts, not the close's own repair.
-			fault.inject("none");
-			driving = true;
-			await wake("first");
-			expect(patch).toBeDefined();
-			await patch;
-			// The store's production fallback ran, its two passes did not agree, so it replaced nothing: the hold
-			// must stay for the next send, and the reason of any drop is part of what this case reports.
-			expect(warn.mock.calls.some(([message]) => message === SPOOL_FELL_BACK)).toBe(true);
-			expect({ held: manager.holdsTranscript(), dropped: droppedReasons(warn) }).toEqual({
-				held: true,
-				dropped: [],
-			});
-			expect(await messages(db, file)).toEqual([SEED]);
+			return await writeLines(target, changing, options);
 		} finally {
-			fault.inject("none");
-			await fs.promises.rm(spoolDir, { force: true });
+			firstWritten = true;
+			if (!forced) await wakeOnce.joined();
 		}
-		await wake("second");
-		expect({
-			held: manager.holdsTranscript(),
-			dropped: droppedReasons(warn),
-			continued: await storedContinued(db, file),
-		}).toEqual({ held: false, dropped: [], continued: true });
-		expect(await messages(db, file)).toEqual([SEED, FINAL]);
-	},
+	});
+	const wake = async (name: string, beforeClose?: (other: SessionManager) => Promise<void>) => {
+		const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
+		other.appendMessage(assistant("a write on the same store"));
+		wakeOnce.closes(other);
+		await beforeClose?.(other);
+		await other.close();
+	};
+	const state = async () => ({
+		held: manager.holdsTranscript(),
+		dropped: droppedReasons(warn),
+		stored: await messages(db, file),
+	});
+	/** What the first send left; in the forced order, read before the close that starts the second send. */
+	let left: Awaited<ReturnType<typeof state>> | undefined;
+	try {
+		fault.inject("timeouts");
+		manager.appendMessage(assistant(FINAL));
+		manager.seal();
+		await expect(manager.close()).rejects.toThrow();
+		expect(manager.holdsTranscript()).toBe(true);
+		// The stall that ended this session's transactions is over, and the send under test is the one this
+		// landed write starts, not the close's own repair.
+		fault.inject("none");
+		driving = true;
+		await wake(
+			"first",
+			forced
+				? async other => {
+						// The other session's write lands and starts the first send; its close waits until that send's
+						// write has settled, and one more turn of the event loop, in which the rest of that send settles.
+						// That close's send is then a second one.
+						await other.ensureOnDisk();
+						await other.flush();
+						await until(() => firstWritten, 10_000, { what: "the write of the first send" });
+						const turn = Promise.withResolvers<void>();
+						setImmediate(turn.resolve);
+						await turn.promise;
+						left = await state();
+					}
+				: undefined,
+		);
+		expect(patch).toBeDefined();
+		await patch;
+		left ??= await state();
+		// The store's production fallback ran, its two passes did not agree, so it replaced nothing: the hold
+		// must stay for the next send, and the reason of any drop is part of what this case reports.
+		expect(warn.mock.calls.some(([message]) => message === SPOOL_FELL_BACK)).toBe(true);
+		expect({ held: left.held, dropped: left.dropped }).toEqual({
+			held: true,
+			dropped: [],
+		});
+		expect(left.stored).toEqual([SEED]);
+		// In the forced order the second send always runs, and it lands the transcript. A dropped hold ends the hold
+		// too, so the send landed only when nothing was dropped and the store holds the whole transcript.
+		if (forced) {
+			expect({ second: laterWrites > 0, ...(await state()) }).toEqual({
+				second: true,
+				held: false,
+				dropped: [],
+				stored: [SEED, FINAL],
+			});
+		}
+	} finally {
+		fault.inject("none");
+		spool.restore();
+	}
+	await wake("second");
+	expect({
+		held: manager.holdsTranscript(),
+		dropped: droppedReasons(warn),
+		continued: await storedContinued(db, file),
+	}).toEqual({ held: false, dropped: [], continued: true });
+	expect(await messages(db, file)).toEqual([SEED, FINAL]);
+}
+
+postgresTest(
+	"keeps a held transcript when the store's spool cannot be used and the two passes of its write differ",
+	() => spoolSendKeepsHold(false),
+	SLOW,
+);
+
+postgresTest(
+	"keeps a held transcript when the store's spool cannot be used and the two passes of its write differ, when a second send follows it in the same wake",
+	() => spoolSendKeepsHold(true),
 	SLOW,
 );
 
@@ -1166,7 +1292,7 @@ postgresTest(
 		// The control of the case above: the same production fallback, with nothing changing between the store's
 		// two passes, so they agree and the write lands. It passes on the revision that drops the hold when they
 		// differ, so that case's failure is the handling of a write that replaced nothing, not this harness.
-		const spoolDir = await breakSpoolDir();
+		using spool = breakSpoolDir();
 		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		try {
 			fault.inject("timeouts");
@@ -1188,7 +1314,7 @@ postgresTest(
 			expect(await messages(db, file)).toEqual([SEED, FINAL]);
 		} finally {
 			fault.inject("none");
-			await fs.promises.rm(spoolDir, { force: true });
+			spool.restore();
 		}
 	},
 	SLOW,
@@ -1594,6 +1720,7 @@ postgresTest(
 		let patch: Promise<void> | undefined;
 		const writeLines = storage.writeLinesAtomic.bind(storage);
 		const writeText = storage.writeTextAtomic.bind(storage);
+		using wakeOnce = new OneSendWake();
 		using _write = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
 			if (!driving || target !== file || !manager.holdsTranscript() || patch) {
 				return writeLines(target, lines, options);
@@ -1604,6 +1731,7 @@ postgresTest(
 			patch = continueAssistant(manager);
 			Array.from(lines);
 			await writeText(target, measured, options);
+			await wakeOnce.joined();
 			throw Object.assign(new Error("lost the answer of a write that landed"), {
 				code: "ERR_POSTGRES_CONNECTION_CLOSED",
 			});
@@ -1612,6 +1740,7 @@ postgresTest(
 		const wake = async (name: string) => {
 			const other = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
 			other.appendMessage(assistant("a write on the same store"));
+			wakeOnce.closes(other);
 			await other.close();
 		};
 		try {

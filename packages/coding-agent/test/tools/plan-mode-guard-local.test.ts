@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,10 +9,17 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { enforcePlanModeWrite, resolvePlanPath } from "@oh-my-pi/pi-coding-agent/tools/plan-mode-guard";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
-const ARTIFACTS_DIR = path.join(os.tmpdir(), "agent-artifacts");
-const REPO_ROOT = path.join(os.tmpdir(), "repo");
+// The guard realpaths and lstats these roots and their ancestors, so they live in a directory of this
+// file's own: under a fixed name in the shared temp dir, another process's entry there decides the result.
+const scratch = TempDir.createSync("@omp-plan-guard-local-");
+const ARTIFACTS_DIR = scratch.join("agent-artifacts");
+const REPO_ROOT = scratch.join("repo");
+
+afterAll(() => {
+	scratch.removeSync();
+});
 
 interface SessionOverrides {
 	artifactsDir?: string | null;
@@ -43,10 +50,19 @@ describe("resolvePlanPath local:// support", () => {
 	});
 
 	it("falls back to os tmp root when artifacts dir is unavailable", async () => {
-		const session = makeSession({ artifactsDir: null, sessionId: "session-42" });
-		expect(await resolvePlanPath(session, "local://memo.txt")).toBe(
-			path.join(os.tmpdir(), "omp-local", "session-42", "memo.txt"),
-		);
+		// The fallback root is derived from the temp dir; point it at one of this case's own.
+		const originalTmpdir = process.env.TMPDIR;
+		using tmp = TempDir.createSync("@omp-plan-guard-tmp-");
+		process.env.TMPDIR = tmp.path();
+		try {
+			const session = makeSession({ artifactsDir: null, sessionId: "session-42" });
+			expect(await resolvePlanPath(session, "local://memo.txt")).toBe(
+				path.join(os.tmpdir(), "omp-local", "session-42", "memo.txt"),
+			);
+		} finally {
+			if (originalTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpdir;
+		}
 	});
 });
 

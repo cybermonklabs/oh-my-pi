@@ -768,6 +768,8 @@ it("apply_patch custom-wire delete requests ACP permission through agent dispatc
 			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
 		},
 	};
+	// A real edit tool runs the granted delete, so the target lives in this file's own temp dir.
+	const gonePath = tempDir.join("gone.ts");
 	const editTool = new EditTool(makeToolSession(bridge));
 	session = await createSessionWithMockModel([editTool as AgentTool], bridge, [
 		{
@@ -777,7 +779,7 @@ it("apply_patch custom-wire delete requests ACP permission through agent dispatc
 					id: "call-custom-apply-patch",
 					name: "apply_patch",
 					arguments: {
-						input: ["*** Begin Patch", "*** Delete File: /tmp/gone.ts", "*** End Patch"].join("\n"),
+						input: ["*** Begin Patch", `*** Delete File: ${gonePath}`, "*** End Patch"].join("\n"),
 					},
 				},
 			],
@@ -790,8 +792,8 @@ it("apply_patch custom-wire delete requests ACP permission through agent dispatc
 	expect(requests.map(({ toolCallId, title, locations }) => ({ toolCallId, title, locations }))).toEqual([
 		{
 			toolCallId: "call-custom-apply-patch",
-			title: "Delete /tmp/gone.ts",
-			locations: [{ path: "/tmp/gone.ts" }],
+			title: `Delete ${gonePath}`,
+			locations: [{ path: gonePath }],
 		},
 	]);
 });

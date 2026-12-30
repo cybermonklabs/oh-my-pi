@@ -24,6 +24,10 @@
  * them sets its own value; a test that gives a child a home of its own and wants omp to use
  * that home's `.omp` removes `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT` from the child.
  *
+ * Before all that, each test file gets a temporary directory of its own: TMPDIR names it, and a
+ * check fails the file when it made, changed or removed anything in the system's temporary
+ * directory, which every test process shares (`scripts/test-temp-guard.ts`).
+ *
  * A child takes its environment from one of three places, all filled from the environment
  * the process was started with, so the removal, the omp directories and the marker go into
  * each:
@@ -44,6 +48,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createTestChildEnv } from "./test-env";
+import { startTempGuard } from "./test-temp-guard";
 
 /**
  * Sets a variable in the environment of the process, which `process.env` does not reach, or
@@ -100,6 +105,10 @@ function openLibc(library: string) {
 		return undefined;
 	}
 }
+
+// First, so the omp directories below and everything the test file makes go in its own
+// temporary directory.
+startTempGuard(setProcessEnvironment);
 
 // The environment every test process starts with (scripts/test-env.ts): the machine's names
 // removed, omp directories and git and jj configuration of its own, this Bun as `bun` and the

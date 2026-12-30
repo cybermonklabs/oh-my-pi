@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	formatMCPConnectingMessage,
 	formatMCPConnectionStatusMessage,
@@ -87,7 +89,9 @@ describe("mcp/startup-events — connection-status cross-module contract", () =>
 	});
 
 	it("shortens config sources when the home directory contains spaces", () => {
-		const homeDir = "/tmp/OMP User";
+		// A home with a space in its name, in a directory of the case's own: the child bun keeps its install cache there.
+		using tempDir = TempDir.createSync("@omp-mcp-home-");
+		const homeDir = path.join(tempDir.path(), "OMP User");
 		const moduleUrl = new URL("../src/mcp/startup-events.ts", import.meta.url).href;
 		const script = `
 			import os from "node:os";
