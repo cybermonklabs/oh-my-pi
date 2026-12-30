@@ -42,6 +42,7 @@ import {
 	bundled,
 	emptyUsage,
 	finalizedErrorStream,
+	HAIKU,
 	lastAssistant,
 	MINI,
 	recordEvents,
@@ -1391,6 +1392,36 @@ describe("AgentSession retry delay cap", () => {
 		expect([...keys].sort()).toEqual(["devin-key-1", "devin-key-2"]);
 	});
 
+	it.each([
+		{ chain: [GPT55], next: [], outcome: "ends the turn when only OpenAI models follow" },
+		{ chain: [GPT55, HAIKU], next: [HAIKU], outcome: "goes on to another family's model" },
+	])("walks past every OpenAI model after a cyber-policy refusal: $outcome", async ({ chain, next }) => {
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		await authStorage.credentials.set("openai-codex", apiKeys(["codex-key-A", "codex-key-B"]));
+		const asked: string[] = [];
+		const { session } = await run({
+			model: CODEX,
+			pool: "cyber-policy-walk",
+			simple: true,
+			settings: { "retry.maxRetries": 3, "retry.modelFallback": true, "retry.fallbackChains": { default: chain } },
+			replies: ({ model }) => {
+				asked.push(sel(model));
+				return model.identity.class === "anthropic" ? { content: ["answered on Claude"] } : CYBER_POLICY_FAILURE;
+			},
+		});
+
+		expect(asked).toEqual([CODEX, ...next]);
+		expect(session.isRetrying).toBe(false);
+		expect(lastAssistant(session)).toMatchObject(
+			next.length > 0
+				? { stopReason: "stop", content: [{ type: "text", text: "answered on Claude" }] }
+				: { stopReason: "error", errorMessage: expect.stringContaining("cyber_policy") },
+		);
+		// The verdict is on that content alone: the next prompt goes to the model the person chose.
+		expect(modelRegistry.isSelectorSuppressed(CODEX)).toBe(false);
+	});
+
 	it("sends a cyber-policy refusal to no sibling Codex account", async () => {
 		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C", "D"].map(id => `codex-key-${id}`)));
 		const keys: string[] = [];
@@ -1667,6 +1698,110 @@ describe("AgentSession retry delay cap", () => {
 		expect(waits().reduce((total, ms) => total + ms, 0)).toBeLessThan(30_000);
 		expect(requested.at(-1)).toBe(GPT55);
 		expect(lastAssistant(session).stopReason).toBe("stop");
+	});
+
+	it("walks an advisor batch past the OpenAI chain route to the Anthropic model after a cyber_policy refusal", async () => {
+		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		await authStorage.credentials.set("openai-codex", apiKeys(["advisor-codex-key-A"]));
+		const advisorModels: string[] = [];
+		const otherFamily = "anthropic/claude-haiku-4-5";
+		let advisorReviewed = Promise.withResolvers<void>();
+		// One mock per requested model: the OpenAI advisor refuses cyber_policy; the Anthropic fallback answers.
+		const advisorMocks = new Map<string, MockModel>();
+		const advisorMockFor = (model: Model): MockModel => {
+			const key = sel(model);
+			let mock = advisorMocks.get(key);
+			if (!mock) {
+				mock = createMockModel({
+					id: model.id,
+					provider: model.provider,
+					handler: () =>
+						model.identity.class === "anthropic" ? { content: ["advisor review"] } : CYBER_POLICY_FAILURE,
+				});
+				expect(mock.identity.class).toBe(model.identity.class);
+				advisorMocks.set(key, mock);
+			}
+			return mock;
+		};
+		const { session } = retrySession({
+			replies: [
+				{ content: [{ type: "thinking", thinking: "Primary reasoning about the change." }, "Primary complete"] },
+			],
+			roles: { default: SONNET, advisor: CODEX },
+			settings: {
+				"advisor.syncBacklog": "1",
+				"retry.maxRetries": 0,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [CODEX]: [GPT55, otherFamily] },
+			},
+			session: {
+				advisorConfigs: [{ name: "cyber-policy", model: CODEX }],
+				advisorStreamFn: (target, context, options) => {
+					advisorModels.push(sel(target));
+					if (target.identity.class === "anthropic") advisorReviewed.resolve();
+					return aiStream.streamSimple(advisorMockFor(target), context, options);
+				},
+			},
+		});
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt("Complete one primary turn");
+		await advisorReviewed.promise;
+		await session.waitForIdle();
+
+		// The refused OpenAI advisor's batch skipped the OpenAI chain route and reviewed on the Anthropic model.
+		expect(advisorModels).toEqual([CODEX, otherFamily]);
+		expect(advisorModels).not.toContain(GPT55);
+		expect(session.getAdvisorAgent()?.state.model).toMatchObject({
+			provider: "anthropic",
+			id: "claude-haiku-4-5",
+		});
+		// Nothing outlives the batch: the refused OpenAI route takes no cooldown in the shared registry, and the
+		// next review goes to it again.
+		expect(modelRegistry.isSelectorSuppressed(CODEX)).toBe(false);
+		advisorReviewed = Promise.withResolvers<void>();
+		await session.prompt("Complete another primary turn");
+		await advisorReviewed.promise;
+		await session.waitForIdle();
+		expect(advisorModels).toEqual([CODEX, otherFamily, CODEX, otherFamily]);
+	});
+
+	it("does not wait for a cyber_policy refusal's Retry-After to send an advisor batch again", async () => {
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		authStorage.keys.setRuntime("openai-codex", "codex-key");
+		const advisorModels: string[] = [];
+		const { session } = retrySession({
+			replies: [{ content: ["Primary complete"] }],
+			roles: { default: SONNET, advisor: CODEX },
+			settings: {
+				"advisor.syncBacklog": "1",
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [CODEX]: [GPT55] },
+			},
+			session: {
+				advisorConfigs: [{ name: "cyber-policy", model: CODEX }],
+				advisorStreamFn: target => {
+					advisorModels.push(sel(target));
+					return scriptedStream(target, [], {
+						errorStatus: 503,
+						errorMessage: '503 upstream error {"code":"cyber_policy"} retry-after-ms=5',
+						errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.ContentBlocked),
+					});
+				},
+			},
+		});
+
+		const reviewFailed = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "advisor") reviewFailed.resolve();
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt("Complete one primary turn");
+		await reviewFailed.promise;
+		expect(advisorModels).toEqual([CODEX]);
 	});
 
 	it("tries sibling Codex accounts before advisor model fallback on account-policy denials", async () => {

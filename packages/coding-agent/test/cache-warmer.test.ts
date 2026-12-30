@@ -466,6 +466,21 @@ describe("cache warmer lifecycle", () => {
 		expect(h.replays).toHaveLength(1);
 	});
 
+	// A refresh replays the request that was just sent. When OpenAI refused that request for cyber
+	// policy, a replay is the same refused content sent again. Synthetic refusal text only.
+	test("never replays a request OpenAI refused for cyber policy", async () => {
+		const h = harness();
+		start(h);
+		expect(h.warmer.status.state).toBe("scheduled");
+		h.warmer.onResponse({
+			...makeMessage(makeUsage({}), "error"),
+			errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
+		});
+		await advance(SHORT_DELAY_MS);
+		expect(h.replays).toHaveLength(0);
+		expect(h.warmer.status.state).toBe("inactive");
+	});
+
 	test("stops after a failed refresh instead of retrying every interval", async () => {
 		const rejected = harness({}, { kind: "error" });
 		start(rejected);

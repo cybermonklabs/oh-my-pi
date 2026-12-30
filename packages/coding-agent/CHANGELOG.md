@@ -227,7 +227,7 @@
 - A prompt no longer hangs when the cost cap or the run's deadline stops omp right after a rule interrupted the reply.
 - `retry.usageAwareFallback` checks the model a `before_agent_start` handler switched to instead of the one before it, for prompts and for custom messages that start a turn. A prompt the check refuses no longer loses the context queued for it.
 - When the connection breaks while a model answers, omp asks the same model up to two more times before it goes to a fallback model, which would read the whole conversation again. The waits are random, so sessions that a restarted gateway cut together do not come back together.
-- A request that OpenAI refuses with `cyber_policy` no longer goes out again through every other stored login.
+- A request that OpenAI refuses with `cyber_policy` no longer goes out again through every other stored login, nor to the other OpenAI models of `retry.fallbackChains`. A turn or an advisor's review goes on with the chain's next model of another family, or ends with the refusal. The refused model takes no cooldown. The request does not go out again with inline images or to keep the prompt cache warm either.
 - A session whose turns a provider refused can be compacted again: the summary request no longer quotes the stored refusals.
 - When OpenAI's compaction endpoint asks omp to wait (`Retry-After`), omp waits that long before it compacts again.
 - When you pick a model of another provider while a request runs and that request then meets a usage limit, omp no longer spends a saved reset on the account you left and does not wait for it.
