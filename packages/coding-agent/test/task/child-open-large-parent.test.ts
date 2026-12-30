@@ -98,9 +98,9 @@
  * The first two rows run on every store the run reaches: SQLite always, PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL`
  * and MySQL when `OMP_TEST_SQL_MYSQL_URL` names a database. On MySQL and SQLite they bound what the store's client
  * counts, by the text and value rules alone; the replay is PostgreSQL's, and the other rows are PostgreSQL only. Each
- * store meets the parent's append with its own dialect's refusal: PostgreSQL's server ends the transaction and
- * SQLite's database is full, outages that the child's landed write ends; MySQL's deadlock is no outage, so there the
- * second row shows the entry still waiting after the spawn, no resend, and no statement that names the parent. A
+ * store meets the parent's append with its own dialect's refusal: PostgreSQL's server ends the transaction, MySQL's
+ * connection is closed and SQLite's database is full, each an outage that the child's landed write ends: the second
+ * row shows the resend sent the refused entry and no statement that names the parent read any of it back. A
  * check that provides PostgreSQL sets `OMP_TEST_SQL_POSTGRES_REQUIRED=1` (sami-checks' ts-small job), under which a
  * missing URL fails the file rather than skips it.
  * Probe mode (`CHILD_OPEN_PROBE=1`) prints one `CHILD-OPEN-ROW` line per size: `CHILD_OPEN_SIZES` (comma-separated
@@ -335,14 +335,12 @@ function injected25P03(): Error {
 	});
 }
 
-/** A MySQL error as Bun.SQL reports one the server sent: 1213, a deadlock, after which the transaction may run again. */
-function injected1213(): Error {
-	return Object.assign(new Error("Deadlock found when trying to get lock; try restarting transaction"), {
-		name: "MySQLError",
-		code: "ERR_MYSQL_SERVER_ERROR",
-		errno: 1213,
-		sqlState: "40001",
-	});
+/**
+ * A MySQL error as Bun.SQL reports a connection the server or the network ended, an outage after which a write that
+ * lands on the store sends the refused session again (session-storage.ts, `STORE_REFUSED_CODES`).
+ */
+function injectedClosed(): Error {
+	return Object.assign(new Error("Connection closed"), { name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" });
 }
 
 /**
@@ -836,7 +834,7 @@ async function openReadReplay(db: LeaseDb, parentKey: (column: string) => string
  * While `fault.left` is above 0, each write transaction fails as the store's own dialect meets a refusal: on
  * PostgreSQL the message holding the write opening fails unsent when it also holds its `COMMIT`, else the opening
  * runs and the next statement fails unsent (25P03); on MySQL the first statement of a write transaction fails as a
- * deadlock (1213); on SQLite its `BEGIN IMMEDIATE` fails as a full database.
+ * closed connection; on SQLite its `BEGIN IMMEDIATE` fails as a full database.
  */
 function countingClient(
 	client: SqlSessionStorageClient,
@@ -916,8 +914,8 @@ function countingClient(
 	};
 	const ENDS = /(?:^|;)\s*(?:COMMIT|ROLLBACK)\s*;?\s*$/i;
 	// A write transaction's refusal, as each dialect's store meets one: PostgreSQL's on the message of its opening
-	// (see above); MySQL's on the first statement of a `transaction()`, every one of which writes, as a deadlock
-	// (1213); SQLite's on its `BEGIN IMMEDIATE`, as a full database.
+	// (see above); MySQL's on the first statement of a `transaction()`, every one of which writes, as a closed
+	// connection; SQLite's on its `BEGIN IMMEDIATE`, as a full database.
 	const wrap = (connection: SqlSessionStorageTransaction, writes?: Counted[]): SqlSessionStorageTransaction => {
 		let failNext = writes !== undefined && fault.adapter === "mysql" && fault.left > 0;
 		if (failNext) fault.left--;
@@ -927,7 +925,7 @@ function countingClient(
 			unsafe: async (query, values) => {
 				if (failNext) {
 					failNext = false;
-					throw fault.adapter === "mysql" ? injected1213() : injected25P03();
+					throw fault.adapter === "mysql" ? injectedClosed() : injected25P03();
 				}
 				if (fault.adapter === "postgres" && fault.left > 0 && WRITE_OPENING.test(query)) {
 					fault.left--;
@@ -1931,8 +1929,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		let refusalsSpent = 0;
 		if (shape.refusedParentWrite) {
 			// More refusals than the store retries: the append's failure reaches the parent. PostgreSQL's store runs a
-			// write the server ended for idleness once more, MySQL's runs a deadlock victim up to five times, SQLite's
-			// runs none again. Those left over when the append has failed are dropped.
+			// write the server ended for idleness once more. Those left over when the append has failed are dropped.
 			const armed = adapter === "postgres" ? 4 : 64;
 			fault.left = armed;
 			parent.appendMessage({ role: "user", content: REFUSED, timestamp: Date.now() });
@@ -2280,25 +2277,21 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			600_000,
 		);
 
-		// PostgreSQL's refusal (the server ended the transaction) and SQLite's (a full database) are outages: the
-		// parent waits for a write that lands on the store, and the child's starts its resend. MySQL's (a deadlock past
-		// the store's five attempts) is no outage (session-storage.ts, `STORE_REFUSED_CODES`), so the entry waits for
-		// the parent's own next append: no resend runs in the spawn, and the bound is on every statement.
-		const resends = adapter !== "mysql";
+		// Each store's refusal is an outage (session-storage.ts, `STORE_REFUSED_CODES`): PostgreSQL's (the server ended
+		// the transaction), MySQL's (a closed connection) and SQLite's (a full database). The parent waits for a write
+		// that lands on the store, and the child's starts its resend.
 		it.skipIf(!reached)(
-			resends
-				? `sends the parent's refused entry, not its transcript, when the child's landed write starts the resend (${adapter})`
-				: `sends nothing of the parent over the whole spawn while its refused entry waits for its own append (${adapter})`,
+			`sends the parent's refused entry, not its transcript, when the child's landed write starts the resend (${adapter})`,
 			async () => {
 				const row = await spawnUnder(shape);
 				expect({ exitCode: row.exitCode, error: row.error }).toEqual({ exitCode: 0, error: undefined });
-				// The parent was waiting for its refused append when the child started and, on an outage, the child's
-				// landed write got it onto the store: the resend the bound below reads really ran.
+				// The parent was waiting for its refused append when the child started, and the child's landed write
+				// got it onto the store: the resend the bound below reads really ran.
 				expect({
 					pendingBeforeSpawn: row.refusedPendingBeforeSpawn,
 					landedAfterSpawn: row.refusedLandedAfterSpawn,
 					resent: row.spawn.resendMessages > 0,
-				}).toEqual({ pendingBeforeSpawn: true, landedAfterSpawn: resends, resent: resends });
+				}).toEqual({ pendingBeforeSpawn: true, landedAfterSpawn: true, resent: true });
 				if (adapter === "postgres") expect(row.refusalsSpent).toBe(4);
 				else expect(row.refusalsSpent).toBeGreaterThan(0);
 				// Over the whole spawn and the drain after it, the resend sent the refused entry, not the parent's

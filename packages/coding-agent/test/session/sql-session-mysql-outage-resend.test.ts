@@ -1,0 +1,693 @@
+/**
+ * A session whose append a MySQL-family store refused because the connection to the server was lost is sent again
+ * once another session's write lands on the same store, as one a PostgreSQL store refused is (INFRA-3570). A TCP
+ * proxy in front of the server takes it away, so each refusal is the error Bun's client gives for a real loss: the
+ * proxy ends every connection and stops listening before the session appends, so the pooled connection the append
+ * takes is closed (`ERR_MYSQL_CONNECTION_CLOSED`) and each new one is refused (`ERR_MYSQL_CONNECTION_REFUSED`); or it
+ * holds the append's first statement on its way and then does the same, so the append's own connection is the closed
+ * one; or it holds that statement and listens again at once, so the server stays up and the closed connection is
+ * the only loss the session meets. The proxy listens again, and another session on the same store appends and lands.
+ * The control: an append that meets a duplicate key (1062), a server error that is no outage, in the shape Bun's
+ * client gives it, is not sent by that landed write, and the session's own next flush writes it.
+ *
+ * A commit can land with its answer lost: the server took the append, and the client gives a closed connection.
+ * The send after it stores the entry once, on a store that claims sessions and on one that claims none (the SDK's
+ * default), and sends none of the transcript again: the store reads back what it holds where the append lands, and
+ * sends only the entries it lacks, each told by its id. A read-back that fails refuses the send by name; its cause
+ * says whether the session still waits for a landed write. A read-only server (1290) is an outage, sent again once it
+ * takes writes. An append the server's `max_allowed_packet` cannot hold, which the server would answer by closing the
+ * connection, is refused before it is sent, names both sizes, and no landed write sends it. A session sent again and
+ * refused again fails on its own: the session whose write landed hears nothing of it.
+ *
+ * The server is the one `OMP_TEST_SQL_MYSQL_URL` names, MySQL 8 or MariaDB (MySQL 5.7 refuses a store that claims
+ * sessions). MySQL 8's shutdown (1053) and idle-timeout (4031) errors, too many connections (1040, 1203), the other
+ * read-only errors (1836, 1792), a full disk or table (1021, 1114), and a connection that is not answered are unit
+ * cases (`session-store-write-refusal.test.ts`).
+ */
+import { describe, expect, it } from "bun:test";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSessionStoreOutage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	type LeaseDb,
+	openLeaseDb,
+	reserveWrapped,
+	STILL,
+	TcpProxy,
+	until,
+	userTurn,
+} from "./sql-session-lease-fixture";
+
+const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL?.trim() || undefined;
+
+/** The text of the append the store refuses. */
+const REFUSED = "the append the store refused";
+/** The text of the refused session's first entry, which only a write of its whole transcript sends again. */
+const EARLIER = "refused: stored before the refusal";
+/** The text of the refused session's next append. */
+const LATER = "the refused session's next append";
+
+/** The codes of `error` and of every error it wraps, as the store's refusal check reads them. */
+function codesOf(error: unknown, depth = 0): string[] {
+	if (!(error instanceof Error) || depth > 4) return [];
+	const own = "code" in error && typeof error.code === "string" ? [error.code] : [];
+	const wrapped: unknown[] = error instanceof AggregateError ? error.errors : [error.cause];
+	return [...own, ...wrapped.flatMap(inner => codesOf(inner, depth + 1))];
+}
+
+/** The server error numbers of `error` and of every error it wraps. */
+function errnosOf(error: unknown, depth = 0): unknown[] {
+	if (!(error instanceof Error) || depth > 4) return [];
+	const own = "errno" in error && error.errno !== undefined ? [error.errno] : [];
+	const wrapped: unknown[] = error instanceof AggregateError ? error.errors : [error.cause];
+	return [...own, ...wrapped.flatMap(inner => errnosOf(inner, depth + 1))];
+}
+
+/** A MySQL server error as Bun's client gives it (measured against MySQL 8.4 and MariaDB 11.8). */
+function serverError(errno: number, sqlState: string, message: string): Error {
+	return Object.assign(new Error(message), { name: "MySQLError", code: "ERR_MYSQL_SERVER_ERROR", errno, sqlState });
+}
+
+/** A duplicate key, as Bun's client gives MySQL's error 1062. */
+function duplicateKey(): Error {
+	return serverError(1062, "23000", "Duplicate entry '1' for key 'PRIMARY'");
+}
+
+/** A lost connection, as Bun's client gives it: a closed connection with no server error number. */
+function closedError(): Error {
+	return Object.assign(new Error("Connection closed"), { name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" });
+}
+
+/** `client`, every statement of which fails with `failing.error()` while that is set, before it is sent. */
+function failingClient(client: SqlSessionStorageClient, failing: { error?: () => Error }): SqlSessionStorageClient {
+	const check = () => {
+		if (failing.error) throw failing.error();
+	};
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			check();
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		async unsafe(query, values) {
+			check();
+			return client.unsafe(query, values);
+		},
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+/** `client`, which notes the code of each MySQL loss its statements, transactions and reserved connections meet. */
+function recordingClient(client: SqlSessionStorageClient, codes: string[]): SqlSessionStorageClient {
+	const noted = async <T>(work: () => Promise<T>): Promise<T> => {
+		try {
+			return await work();
+		} catch (err) {
+			codes.push(...codesOf(err).filter(code => code.startsWith("ERR_MYSQL_")));
+			throw err;
+		}
+	};
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => noted(() => executor.unsafe(query, values)),
+	});
+	const { reserve } = reserveWrapped(client, wrap);
+	return {
+		options: client.options,
+		unsafe: (query, values) => noted(() => client.unsafe(query, values)),
+		transaction: callback => noted(() => client.transaction(transaction => callback(wrap(transaction)))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...(reserve ? { reserve: () => noted(reserve) } : {}),
+	};
+}
+
+/** Whether `values` binds a string `test` accepts. */
+function binds(values: unknown, test: (value: string) => boolean): boolean {
+	return Array.isArray(values) && values.some(value => typeof value === "string" && test(value));
+}
+
+/** What {@link plannedClient} does to the store's transactions, and what it counts of them. */
+interface Plan {
+	/** The refused session's file, once known. */
+	path?: string;
+	/** Transactions still to lose the answer of after they commit, among those that bind {@link REFUSED}. */
+	loseAfterCommit: number;
+	/** While set, each statement that binds {@link path} fails with it before it is sent. */
+	failPath?: () => Error;
+	/** Reads of a byte range still to fail with {@link rangeReadError} before they are sent. */
+	failRangeReads: number;
+	rangeReadError?: () => Error;
+	/** Transactions, landed or not, that bound {@link path}, {@link REFUSED}, or {@link EARLIER}. */
+	pathTx: number;
+	markerTx: number;
+	earlierTx: number;
+	/** Answers taken away after a commit. */
+	lost: number;
+	/** The errors the store's transactions threw. */
+	thrown: Error[];
+}
+
+function newPlan(): Plan {
+	return { loseAfterCommit: 0, failRangeReads: 0, pathTx: 0, markerTx: 0, earlierTx: 0, lost: 0, thrown: [] };
+}
+
+/**
+ * `client`, run as `plan` says: each transaction is counted by what it binds; the first ones that bind
+ * {@link REFUSED} commit and then report a lost connection (the server took the append, and its answer did not
+ * come); statements that bind the refused file, or read a byte range, can fail before they are sent.
+ */
+function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
+	interface Seen {
+		path: boolean;
+		marker: boolean;
+		earlier: boolean;
+	}
+	const wrap = (executor: SqlSessionStorageTransaction, seen?: Seen): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const bindsPath = plan.path !== undefined && binds(values, value => value === plan.path);
+			if (seen) {
+				seen.path ||= bindsPath;
+				seen.marker ||= binds(values, value => value.includes(REFUSED));
+				seen.earlier ||= binds(values, value => value.includes(EARLIER));
+			}
+			if (bindsPath && plan.failPath) throw plan.failPath();
+			// The store's read of a byte range (DialectQueries.readRange), as the read-back of a landed append runs it.
+			if (plan.failRangeReads > 0 && query.includes("range_bytes")) {
+				plan.failRangeReads--;
+				throw (plan.rangeReadError ?? closedError)();
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => wrap(client).unsafe(query, values),
+		async transaction(callback) {
+			const seen: Seen = { path: false, marker: false, earlier: false };
+			try {
+				await client.transaction(transaction => callback(wrap(transaction, seen)));
+			} catch (err) {
+				if (err instanceof Error) plan.thrown.push(err);
+				throw err;
+			} finally {
+				if (seen.path) plan.pathTx++;
+				if (seen.marker) plan.markerTx++;
+				if (seen.earlier) plan.earlierTx++;
+			}
+			if (seen.marker && plan.loseAfterCommit > 0) {
+				plan.loseAfterCommit--;
+				plan.lost++;
+				throw closedError();
+			}
+		},
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, connection => wrap(connection)),
+	};
+}
+
+/** A new session on `storage` with one entry stored. */
+async function storedSession(db: LeaseDb, storage: SqlSessionStorage, name: string): Promise<SessionManager> {
+	const manager = SessionManager.create(db.dir.path(), db.dir.join(name), storage, { suppressBreadcrumb: true });
+	manager.appendMessage(userTurn(`${name}: stored before the refusal`));
+	await manager.ensureOnDisk();
+	await manager.flush();
+	return manager;
+}
+
+/**
+ * The first failure `manager` reports from now on (its own write's, before a retry of it can meet another), and how
+ * many it reports.
+ */
+function firstFailure(manager: SessionManager): { error?: Error; count: number; stop: () => void } {
+	const seen: { error?: Error; count: number; stop: () => void } = { count: 0, stop: () => undefined };
+	seen.stop = manager.onPersistenceError(error => {
+		seen.error ??= error;
+		seen.count++;
+	});
+	return seen;
+}
+
+async function storedText(db: LeaseDb, file: string): Promise<string> {
+	return (await db.row(file))?.content ?? "";
+}
+
+function copies(text: string, needle: string): number {
+	return text.split(needle).length - 1;
+}
+
+/** Let the sends a landed write started run, then wait for every write the store queued. */
+async function settled(storage: SqlSessionStorage): Promise<void> {
+	await new Promise<void>(resolve => setImmediate(resolve));
+	await storage.drain().catch(() => undefined);
+	await Bun.sleep(500);
+	await storage.drain().catch(() => undefined);
+}
+
+describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another session's landed write", () => {
+	const url = MYSQL_URL ?? "";
+
+	for (const loss of ["down", "in flight"] as const) {
+		it(`sends again an append whose connection was lost (${loss === "down" ? "the server down" : "the append in flight"})`, async () => {
+			await using db = await openLeaseDb("mysql", url);
+			const proxy = TcpProxy.for(url);
+			try {
+				const codes: string[] = [];
+				const storage = await db.open({
+					dsn: proxy.urlFor(url),
+					lease: STILL,
+					wrap: client => recordingClient(client, codes),
+				});
+				const refused = await storedSession(db, storage, "refused");
+				const other = await storedSession(db, storage, "other");
+				const file = refused.getSessionFile() as string;
+				const failure = firstFailure(refused);
+				codes.length = 0;
+				if (loss === "down") {
+					proxy.cut();
+					refused.appendMessage(userTurn(REFUSED));
+				} else {
+					// The append's first statement goes on a connection the pool holds open, and waits in the proxy.
+					proxy.freeze();
+					refused.appendMessage(userTurn(REFUSED));
+					await until(() => proxy.queuedToUpstreamBytes() > 0, 10_000, { what: "the append held on its way" });
+					proxy.cut();
+				}
+				// The flush reports the refusal while the server is still away.
+				const flushed = await refused.flush().then(
+					() => "flushed",
+					() => "rejected",
+				);
+				proxy.restore();
+				failure.stop();
+				expect({
+					first: codesOf(failure.error).find(code => code.startsWith("ERR_MYSQL_")),
+					refusedMet: loss === "down" ? codes.includes("ERR_MYSQL_CONNECTION_REFUSED") : undefined,
+					flushed,
+					stored: (await storedText(db, file)).includes(REFUSED),
+				}).toEqual({
+					// Down, the append takes a pooled connection the proxy closed or opens a new one that it refuses, and
+					// every connection after it is refused until the proxy listens again. In flight, its own connection
+					// is closed under it; whether the flush tries again while the server is away is the session's own
+					// pacing, which this row leaves alone.
+					first:
+						loss === "down"
+							? expect.stringMatching(/^ERR_MYSQL_CONNECTION_(?:CLOSED|REFUSED)$/)
+							: "ERR_MYSQL_CONNECTION_CLOSED",
+					refusedMet: loss === "down" ? true : undefined,
+					flushed: "rejected",
+					stored: false,
+				});
+
+				// The refused session writes nothing of its own from here: the other session's write sends it.
+				other.appendMessage(userTurn("other: a write that lands"));
+				await other.flush();
+				await until(async () => (await storedText(db, file)).includes(REFUSED), 10_000, {
+					what: "the refused append sent again after the other session's write",
+				});
+				await other.close();
+				await refused.close();
+			} finally {
+				proxy.stop();
+			}
+		}, 60_000);
+	}
+
+	it("sends again an append whose connection alone was closed, the server up, once another session's write lands", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		const proxy = TcpProxy.for(url);
+		try {
+			const storage = await db.open({ dsn: proxy.urlFor(url), lease: STILL });
+			const refused = await storedSession(db, storage, "refused");
+			const other = await storedSession(db, storage, "other");
+			const file = refused.getSessionFile() as string;
+			const failure = firstFailure(refused);
+			proxy.freeze();
+			refused.appendMessage(userTurn(REFUSED));
+			await until(() => proxy.queuedToUpstreamBytes() > 0, 10_000, { what: "the append held on its way" });
+			// Every connection through the proxy ends, and the proxy listens again at once: the server is up, so a
+			// new connection is never refused, and the closed one is the only loss the session meets.
+			proxy.cut();
+			proxy.restore();
+			await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
+			// The control: nothing but another session's landed write sends it. A while passes with nothing else
+			// written, and it is still not stored.
+			await Bun.sleep(2500);
+			const storedBeforeOther = (await storedText(db, file)).includes(REFUSED);
+			other.appendMessage(userTurn("other: a write that lands"));
+			await other.flush();
+			let storedAfterOther = true;
+			await until(async () => (await storedText(db, file)).includes(REFUSED), 10_000, {
+				what: "the refused append sent again after the other session's write",
+			}).catch(() => {
+				storedAfterOther = false;
+			});
+			failure.stop();
+			expect({
+				codes: codesOf(failure.error).filter(code => code.startsWith("ERR_")),
+				storedBeforeOther,
+				storedAfterOther,
+				copies: copies(await storedText(db, file), REFUSED),
+				failures: failure.count,
+			}).toEqual({
+				codes: ["ERR_MYSQL_CONNECTION_CLOSED"],
+				storedBeforeOther: false,
+				storedAfterOther: true,
+				copies: 1,
+				failures: 1,
+			});
+			await other.close();
+			await refused.close();
+		} finally {
+			proxy.stop();
+		}
+	}, 60_000);
+
+	for (const claims of [true, false] as const) {
+		it(`stores once an append whose commit landed and whose answer was lost, and sends none of the transcript again (${claims ? "a store that claims sessions" : "a store that claims none, the SDK's default"})`, async () => {
+			await using db = await openLeaseDb("mysql", url);
+			const plan = newPlan();
+			const storage = await db.open({ wrap: client => plannedClient(client, plan), lease: STILL, claims });
+			const refused = await storedSession(db, storage, "refused");
+			const other = await storedSession(db, storage, "other");
+			const file = refused.getSessionFile() as string;
+			plan.path = file;
+			const failure = firstFailure(refused);
+			plan.loseAfterCommit = 1;
+			refused.appendMessage(userTurn(REFUSED));
+			await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
+			// The commit landed: the store holds the entry, though the session was told its write failed.
+			const atFailure = copies(await storedText(db, file), REFUSED);
+			const pathTx = plan.pathTx;
+			const earlierTx = plan.earlierTx;
+			other.appendMessage(userTurn("other: a write that lands"));
+			await other.flush();
+			await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again" });
+			await settled(storage);
+			const afterOther = copies(await storedText(db, file), REFUSED);
+			const flushed = await refused.flush().then(
+				() => "flushed",
+				(error: unknown) => `rejected: ${codesOf(error).join(",")} ${error instanceof Error ? error.message : ""}`,
+			);
+			refused.appendMessage(userTurn(LATER));
+			await refused.flush();
+			const text = await storedText(db, file);
+			failure.stop();
+			expect({
+				lost: plan.lost,
+				first: codesOf(failure.error)[0],
+				atFailure,
+				afterOther,
+				flushed,
+				afterLater: copies(text, REFUSED),
+				laterOnce: copies(text, LATER),
+				laterAfter: text.indexOf(LATER) > text.indexOf(REFUSED),
+				transcriptSentAgain: plan.earlierTx - earlierTx,
+				failures: failure.count,
+			}).toEqual({
+				lost: 1,
+				first: "ERR_MYSQL_CONNECTION_CLOSED",
+				atFailure: 1,
+				afterOther: 1,
+				flushed: "flushed",
+				afterLater: 1,
+				laterOnce: 1,
+				laterAfter: true,
+				transcriptSentAgain: 0,
+				failures: 1,
+			});
+			await other.close();
+			await refused.close();
+		}, 60_000);
+	}
+
+	for (const fault of ["closed", "killed"] as const) {
+		it(`refuses by name a send whose read-back of a landed append fails (${fault === "closed" ? "its connection lost, an outage" : "a killed query (1317), no outage"}), and stores the entry once`, async () => {
+			await using db = await openLeaseDb("mysql", url);
+			const plan = newPlan();
+			const storage = await db.open({
+				wrap: client => plannedClient(client, plan),
+				lease: STILL,
+				claims: false,
+			});
+			const refused = await storedSession(db, storage, "refused");
+			const other = await storedSession(db, storage, "other");
+			const file = refused.getSessionFile() as string;
+			plan.path = file;
+			const failure = firstFailure(refused);
+			plan.loseAfterCommit = 1;
+			refused.appendMessage(userTurn(REFUSED));
+			await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
+			// The send that the other session's write starts reads back what the store holds, and that read fails once.
+			plan.rangeReadError =
+				fault === "closed" ? closedError : () => serverError(1317, "70100", "Query execution was interrupted");
+			plan.failRangeReads = 1;
+			const thrown = plan.thrown.length;
+			other.appendMessage(userTurn("other: a write that lands"));
+			await other.flush();
+			await until(() => plan.failRangeReads === 0, 10_000, { what: "the refused session's read-back" });
+			await settled(storage);
+			const refusal = plan.thrown.slice(thrown).find(error => error.name === "SessionAppendUnverifiedError");
+			const afterFault = copies(await storedText(db, file), REFUSED);
+			// A read-back refused by an outage leaves the session waiting for the next landed write; one refused by
+			// any other error leaves it to its own next write.
+			const pathTx = plan.pathTx;
+			other.appendMessage(userTurn("other: a second write that lands"));
+			await other.flush();
+			await settled(storage);
+			const sentBySecond = plan.pathTx > pathTx;
+			const flushed = await refused.flush().then(
+				() => "flushed",
+				() => "rejected",
+			);
+			failure.stop();
+			expect({
+				refusal: refusal?.name,
+				cause: fault === "closed" ? codesOf(refusal?.cause)[0] : errnosOf(refusal?.cause)[0],
+				// The driver's words stay in the cause: a log keeps the store's own text only.
+				driverTextInMessage: refusal?.message.includes(
+					fault === "closed" ? "Connection closed" : "Query execution was interrupted",
+				),
+				outage: isSessionStoreOutage(refusal),
+				afterFault,
+				sentBySecond,
+				flushed,
+				copies: copies(await storedText(db, file), REFUSED),
+			}).toEqual({
+				refusal: "SessionAppendUnverifiedError",
+				cause: fault === "closed" ? "ERR_MYSQL_CONNECTION_CLOSED" : 1317,
+				driverTextInMessage: false,
+				outage: fault === "closed",
+				afterFault: 1,
+				sentBySecond: fault === "closed",
+				flushed: "flushed",
+				copies: 1,
+			});
+			await other.close();
+			await refused.close();
+		}, 60_000);
+	}
+
+	it("refuses before sending an append the server's max_allowed_packet cannot hold, names both sizes, and sends it on no landed write", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		const [{ size }] = (await db.sql("SELECT @@GLOBAL.max_allowed_packet AS size")) as Array<{
+			size: number | string;
+		}>;
+		// The store's connections open after this, so they take it.
+		const packet = 256 * 1024;
+		await db.sql(`SET GLOBAL max_allowed_packet = ${packet}`);
+		try {
+			const plan = newPlan();
+			const storage = await db.open({ wrap: client => plannedClient(client, plan), lease: STILL });
+			const refused = await storedSession(db, storage, "refused");
+			const other = await storedSession(db, storage, "other");
+			const file = refused.getSessionFile() as string;
+			const failure = firstFailure(refused);
+			// The control: an append just under the bound lands. Its quotes take two bytes each in the JSON line, and
+			// one statement carries the line as one value, so its packet holds what the line holds.
+			const near = `${'"'.repeat(120_000)} the append under the bound`;
+			refused.appendMessage(userTurn(near));
+			await refused.flush();
+			const nearStored = (await storedText(db, file)).includes("the append under the bound");
+
+			refused.appendMessage(userTurn(`${"x".repeat(300_000)} ${REFUSED}`));
+			const flushed = await refused.flush().then(
+				() => "flushed",
+				() => "rejected",
+			);
+			const sentAtFailure = plan.markerTx;
+			other.appendMessage(userTurn("other: a write that lands"));
+			await other.flush();
+			await settled(storage);
+			other.appendMessage(userTurn("other: a second write that lands"));
+			await other.flush();
+			await settled(storage);
+			const error = failure.error as (Error & { bytes?: number; maxAllowedPacket?: number }) | undefined;
+			failure.stop();
+			expect({
+				nearStored,
+				flushed,
+				name: error?.name,
+				maxAllowedPacket: error?.maxAllowedPacket,
+				over: (error?.bytes ?? 0) > packet,
+				namesBoth: error?.message.includes(`${error.bytes} bytes`) && error.message.includes(`${packet} bytes`),
+				outage: isSessionStoreOutage(error),
+				sentAtFailure,
+				sentByLandedWrites: plan.markerTx - sentAtFailure,
+				stored: (await storedText(db, file)).includes(REFUSED),
+				failures: failure.count,
+			}).toEqual({
+				nearStored: true,
+				flushed: "rejected",
+				name: "SessionWriteTooLargeError",
+				maxAllowedPacket: packet,
+				over: true,
+				namesBoth: true,
+				outage: false,
+				sentAtFailure: 0,
+				sentByLandedWrites: 0,
+				stored: false,
+				failures: 1,
+			});
+			await other.close();
+			await refused.close().catch(() => undefined);
+		} finally {
+			await db.sql(`SET GLOBAL max_allowed_packet = ${Number(size)}`);
+		}
+	}, 60_000);
+
+	it("sends again an append a read-only server refused (1290), once the server takes writes and another session's write lands", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		// `read_only` binds every login without the right to write past it (SUPER, CONNECTION_ADMIN, MariaDB's
+		// READ ONLY ADMIN): the store logs in as one, with every right on the database alone.
+		const user = `omp_ro_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+		const password = crypto.randomUUID().replaceAll("-", "");
+		const database = decodeURIComponent(new URL(url).pathname.slice(1));
+		await db.sql(`CREATE USER '${user}'@'%' IDENTIFIED BY '${password}'`);
+		try {
+			await db.sql(`GRANT ALL ON \`${database}\`.* TO '${user}'@'%'`);
+			const login = new URL(url);
+			login.username = user;
+			login.password = password;
+			const storage = await db.open({ dsn: login.toString(), lease: STILL });
+			const refused = await storedSession(db, storage, "refused");
+			const other = await storedSession(db, storage, "other");
+			const file = refused.getSessionFile() as string;
+			const failure = firstFailure(refused);
+			await db.sql("SET GLOBAL read_only = ON");
+			let flushed: string;
+			try {
+				refused.appendMessage(userTurn(REFUSED));
+				flushed = await refused.flush().then(
+					() => "flushed",
+					() => "rejected",
+				);
+			} finally {
+				await db.sql("SET GLOBAL read_only = OFF");
+			}
+			expect({
+				flushed,
+				errno: errnosOf(failure.error)[0],
+				outage: isSessionStoreOutage(failure.error),
+				stored: (await storedText(db, file)).includes(REFUSED),
+			}).toEqual({ flushed: "rejected", errno: 1290, outage: true, stored: false });
+			// The refused session writes nothing of its own from here: the other session's write sends it.
+			other.appendMessage(userTurn("other: a write that lands"));
+			await other.flush();
+			await until(async () => (await storedText(db, file)).includes(REFUSED), 10_000, {
+				what: "the refused append sent again after the other session's write",
+			});
+			failure.stop();
+			expect(copies(await storedText(db, file), REFUSED)).toBe(1);
+			await other.close();
+			await refused.close();
+		} finally {
+			await db.sql(`DROP USER '${user}'@'%'`);
+		}
+	}, 60_000);
+
+	it("after another session's write lands and the refused session's send is refused again, the other session hears nothing of it", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		const plan = newPlan();
+		const storage = await db.open({ wrap: client => plannedClient(client, plan), lease: STILL });
+		const refused = await storedSession(db, storage, "refused");
+		const other = await storedSession(db, storage, "other");
+		const file = refused.getSessionFile() as string;
+		plan.path = file;
+		const refusedFailure = firstFailure(refused);
+		const otherFailure = firstFailure(other);
+		// Every statement of the refused session's file fails before it is sent, as a lost connection: the store
+		// refuses that session's writes and takes the other's.
+		plan.failPath = closedError;
+		refused.appendMessage(userTurn(REFUSED));
+		await until(() => refusedFailure.error !== undefined, 15_000, { what: "the refused append's failure" });
+		const pathTx = plan.pathTx;
+		other.appendMessage(userTurn("other: a write that lands"));
+		await other.flush();
+		await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again, and refused again" });
+		// The refused send settles; no drain of the whole store runs, which would take its failure.
+		await Bun.sleep(500);
+		const otherFlushed = await other.flush().then(
+			() => "flushed",
+			(error: unknown) => `rejected: ${codesOf(error).join(",")}`,
+		);
+		const otherFailures = otherFailure.count;
+		plan.failPath = undefined;
+		// The other session's next write lands, and sends the refused session once more, which lands now.
+		other.appendMessage(userTurn("other: a second write that lands"));
+		await other.flush();
+		await until(async () => (await storedText(db, file)).includes(REFUSED), 10_000, {
+			what: "the refused append sent again after the other session's second write",
+		});
+		refusedFailure.stop();
+		otherFailure.stop();
+		expect({
+			otherFlushed,
+			otherFailures,
+			copies: copies(await storedText(db, file), REFUSED),
+		}).toEqual({ otherFlushed: "flushed", otherFailures: 0, copies: 1 });
+		await other.close();
+		await refused.close();
+	}, 60_000);
+
+	it("does not send an append that met a duplicate key (1062), which is no outage, on that write", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		const failing: { error?: () => Error } = {};
+		const storage = await db.open({ wrap: client => failingClient(client, failing), lease: STILL });
+		const refused = await storedSession(db, storage, "refused");
+		const other = await storedSession(db, storage, "other");
+		const file = refused.getSessionFile() as string;
+		const failure = firstFailure(refused);
+		failing.error = duplicateKey;
+		refused.appendMessage(userTurn(REFUSED));
+		const flushed = await refused.flush().then(
+			() => "flushed",
+			() => "rejected",
+		);
+		failing.error = undefined;
+		failure.stop();
+		expect({
+			errno: failure.error && "errno" in failure.error ? failure.error.errno : undefined,
+			flushed,
+			stored: (await storedText(db, file)).includes(REFUSED),
+		}).toEqual({ errno: 1062, flushed: "rejected", stored: false });
+
+		other.appendMessage(userTurn("other: a write that lands"));
+		await other.flush();
+		// A send that write starts is on the store's queue once the write has returned (`#storeAccepted`).
+		await new Promise<void>(resolve => setImmediate(resolve));
+		await storage.drain();
+		expect((await storedText(db, file)).includes(REFUSED)).toBe(false);
+		// The session kept the entry, and its own next flush writes it.
+		await refused.flush();
+		expect((await storedText(db, file)).includes(REFUSED)).toBe(true);
+		await other.close();
+		await refused.close();
+	}, 60_000);
+});
