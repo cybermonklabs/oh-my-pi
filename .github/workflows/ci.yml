@@ -605,6 +605,19 @@ jobs:
          fail-fast: false
          matrix:
             shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
+      # test/session/redis-session-literal-prefix.test.ts runs in this bucket
+      # (its "Redis" marker classifies it native) and skips its cases unless
+      # OMP_TEST_REDIS_URL names a Redis.
+      services:
+         redis:
+            image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+            ports:
+               - 6379:6379
+            options: >-
+               --health-cmd "redis-cli ping"
+               --health-interval 2s
+               --health-timeout 5s
+               --health-retries 30
       steps:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
@@ -615,6 +628,7 @@ jobs:
            env:
               OMP_TEST_CONCURRENCY: "4"
               OMP_TEST_SHARD: ${{ matrix.shard }}
+              OMP_TEST_REDIS_URL: redis://127.0.0.1:6379
            run: bun run ci:test:coding-agent:native
 
    test_workspace:
@@ -693,6 +707,21 @@ jobs:
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
+      # test/session/sql-session-storage-manager.test.ts runs in this bucket and
+      # skips its PostgreSQL cases unless OMP_TEST_SQL_POSTGRES_URL names a
+      # database.
+      services:
+         postgres:
+            image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+            env:
+               POSTGRES_HOST_AUTH_METHOD: trust
+            ports:
+               - 5432:5432
+            options: >-
+               --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+               --health-interval 2s
+               --health-timeout 5s
+               --health-retries 30
       steps:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
@@ -704,6 +733,7 @@ jobs:
            # separate for concurrency, not as a native-free guardrail.
            env:
               OMP_TEST_CONCURRENCY: "4"
+              OMP_TEST_SQL_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/postgres
            run: bun run ci:test:coding-agent:runtime
 
    test_smoke:
