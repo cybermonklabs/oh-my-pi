@@ -643,9 +643,36 @@ async function statFields(pid: number): Promise<string[] | undefined> {
 	return Array.isArray(fields) ? fields : undefined;
 }
 
-/** Whether `fields` reads as a process that still holds its program; a zombie holds none. */
+/**
+ * Whether `fields` reads as a process that still holds its program. A zombie
+ * holds none, but it is not always gone: see {@link running}.
+ */
 function liveFields(fields: string[] | undefined): fields is string[] {
 	return fields !== undefined && fields[0] !== "Z" && fields[0] !== "X";
+}
+
+/**
+ * When `fields`, read for `pid`, is a zombie whose process may still run, what
+ * says so; `undefined` for any other reading. A thread-group leader that exits
+ * while other threads of its process run reads `Z` until the last of them
+ * ends, and `/proc/<pid>/task` lists those threads. A listing that fails for
+ * any reason but the process going says nothing, so it is never read as gone.
+ */
+async function exitedLeader(pid: number, fields: readonly string[]): Promise<string | undefined> {
+	if (fields[0] !== "Z") return undefined;
+	let threads: unknown[];
+	try {
+		threads = await fs.readdir(`/proc/${pid}/task`);
+	} catch (error) {
+		const refusal = { error: errorCode(error) };
+		return vanished(refusal) ? undefined : `leader exited, task ${refusal.error}`;
+	}
+	return threads.some(thread => String(thread) !== String(pid)) ? "leader exited, threads run" : undefined;
+}
+
+/** Whether `fields`, read for `pid`, is a process that still runs: live, or an exited leader whose threads run. */
+async function running(pid: number, fields: string[]): Promise<boolean> {
+	return liveFields(fields) || (await exitedLeader(pid, fields)) !== undefined;
 }
 
 /**
@@ -817,7 +844,7 @@ interface PtyProcess extends PtyIdentity {
 	readonly fd: number;
 }
 
-/** A live process of this spawn whose environment could not be read, and the code the read failed with. */
+/** A pid and the code a read of one of its /proc files failed with: its environment, unless named otherwise. */
 interface PtyUnread {
 	readonly pid: number;
 	readonly error: string;
@@ -828,6 +855,15 @@ interface PtyUnread {
  * read on both sides of the refusal agree on, and the code.
  */
 interface PtyRefusal extends PtyUnread, PtyIdentity {}
+
+/** A refused read of an environment that no start places, and what the stats around it read. */
+interface PtyUnattributed extends PtyUnread {
+	/**
+	 * `read between start <s1> and start <s2>` when the stats on either side of
+	 * the refusal read two starts, or `the stat after it failed with <code>`.
+	 */
+	readonly why: string;
+}
 
 /**
  * An identity this teardown held as this spawn's that its final scan did not
@@ -868,11 +904,18 @@ interface PtyScan {
 	readonly unread: number[];
 	/**
 	 * Refused reads of an environment that no start places: the stats on either
-	 * side of the refusal read different starts, or one of them could not be
-	 * read, so the number may have changed hands while it was read. Each is
-	 * named by its pid and code and belongs to no process.
+	 * side of the refusal read two starts, or the one after it could not be
+	 * read. Each is named by its pid, its code and which of those it was, and
+	 * belongs to no process. The pid is judged once more on reads of its own,
+	 * unless the stat after the refusal reads a process that has ended.
 	 */
-	readonly unattributed: PtyUnread[];
+	readonly unattributed: PtyUnattributed[];
+	/**
+	 * Pids nothing learned whose stat this scan could not read, each with the
+	 * code: nothing else would record them. A pid the teardown learned is read
+	 * again after the final scan instead (see {@link PtyTeardown.unconfirmed}).
+	 */
+	readonly statRefused: PtyUnread[];
 }
 
 /** Whether two reads of one pid describe one process in one place: its start, parent and session. */
@@ -898,20 +941,27 @@ function learnedIdentity(
 
 /**
  * The start a refused read of `pid`'s environment was read under: the one the
- * stats on both sides of it agree on. When they differ, or the one after it
- * cannot be read, the number may have changed hands while it was read, and
- * the refusal belongs to no process: it is named in `scan.unattributed` by its
- * pid and code, unless the code says the process it was read for went.
+ * stats on both sides of it agree on. When they read two starts, the number
+ * may have changed hands while it was read; when the one after it cannot be
+ * read, nothing says which process the refusal was. Either way it belongs to
+ * no process: it is named in `scan.unattributed` by its pid, its code and
+ * which of the two it was, unless the code says the process it was read for
+ * went.
  */
 function refusedUnder(
 	pid: number,
 	before: readonly string[],
 	refusal: ProcRefusal,
-	after: readonly string[] | undefined,
+	after: string[] | ProcRefusal,
 	scan: PtyScan,
 ): string | undefined {
-	if (after !== undefined && after[19] === before[19]) return String(after[19]);
-	if (!vanished(refusal)) scan.unattributed.push({ pid, error: refusal.error });
+	if (Array.isArray(after) && after[19] === before[19]) return String(after[19]);
+	if (!vanished(refusal)) {
+		const why = Array.isArray(after)
+			? `read between start ${before[19]} and start ${after[19]}`
+			: `the stat after it failed with ${after.error}`;
+		scan.unattributed.push({ pid, error: refusal.error, why });
+	}
 	return undefined;
 }
 
@@ -946,9 +996,17 @@ function refusedUnder(
  * places it, naming the read's error; any other is only named.
  *
  * A refusal belongs only to the process whose start the stats on both sides of
- * it read (see {@link refusedUnder}). One the number changed hands across is
- * given to no process, and the process that holds the number now, which had no
- * read of its own, is judged once more on reads of its own.
+ * it read (see {@link refusedUnder}). One they do not place, as they read two
+ * starts or the one after it could not be read, is given to no process, and
+ * the pid is judged once more on reads of its own, unless that stat reads a
+ * process that has ended. So is a pid whose stat after a readable environment
+ * could not be read. A pid nothing learned whose stat a judgement could not
+ * read is named with the code (see {@link PtyScan.statRefused}).
+ *
+ * A thread-group leader that has exited while other threads of its process
+ * run reads `Z` and still runs (see {@link exitedLeader}). Its environment
+ * cannot be read then, so it is judged as a refused read: held when this
+ * teardown learned it, named otherwise.
  */
 async function pinOwned(
 	pid: number,
@@ -957,13 +1015,16 @@ async function pinOwned(
 	scan: PtyScan,
 	seen: ReadonlyMap<number, string>,
 ): Promise<void> {
-	// Once: a number that changes hands again is the next scan's to read.
+	// Once more at most: a pid still unjudged then is the next scan's to read,
+	// and each refusal or refused stat on the way is named.
 	if (await judgeOnce(pid, marker, scope, scan, seen)) await judgeOnce(pid, marker, scope, scan, seen);
 }
 
 /**
- * One judgement of {@link pinOwned}. True when a refused read straddled a
- * change of hands and a live process holds the number now, unjudged.
+ * One judgement of {@link pinOwned}. True when a read that says nothing either
+ * way leaves the pid unjudged: a refused environment no start places while the
+ * stat after it reads a running process or cannot be read, or a stat after a
+ * readable environment that cannot be read.
  */
 async function judgeOnce(
 	pid: number,
@@ -975,15 +1036,35 @@ async function judgeOnce(
 	const calls = libcPidfd();
 	const fd = calls ? calls.open(pid) : -1;
 	let kept = false;
+	// A refused stat of a pid nothing learned: nothing else would record it.
+	const noteStat = (read: string[] | ProcRefusal): void => {
+		if (Array.isArray(read) || vanished(read) || scope.known.has(pid) || seen.has(pid)) return;
+		scan.statRefused.push({ pid, error: read.error });
+	};
 	try {
-		const first = await statFields(pid);
-		if (!liveFields(first)) return false;
-		const entries = await readEnviron(pid);
-		const second = await statFields(pid);
-		if (!Array.isArray(entries) && refusedUnder(pid, first, entries, second, scan) === undefined) {
-			return liveFields(second);
+		const firstRead = await readStat(pid);
+		if (!Array.isArray(firstRead)) {
+			noteStat(firstRead);
+			return false;
 		}
-		if (!liveFields(second)) return false;
+		const first = firstRead;
+		const exited = await exitedLeader(pid, first);
+		if (!liveFields(first) && exited === undefined) return false;
+		// An exited leader's environment cannot be read while its threads run
+		// (EACCES on Linux 6.6), so no read can find its marker: it is judged as
+		// a refused read, by what its task list said.
+		const entries = exited === undefined ? await readEnviron(pid) : { error: exited };
+		const secondRead = await readStat(pid);
+		const second = Array.isArray(secondRead) ? secondRead : undefined;
+		if (!Array.isArray(entries) && refusedUnder(pid, first, entries, secondRead, scan) === undefined) {
+			// A stat that could not be read says nothing either way: judge the pid again.
+			return second === undefined || (await running(pid, second));
+		}
+		if (second === undefined) {
+			noteStat(secondRead);
+			return true;
+		}
+		if (!(await running(pid, second))) return false;
 		if (second[19] === first[19] && learnedIdentity(pid, second, scope, seen)) {
 			const start = String(second[19]);
 			if (!Array.isArray(entries)) scan.unreadPlaced.push({ pid, start, error: entries.error });
@@ -1017,10 +1098,17 @@ async function judgeOnce(
 			return false;
 		}
 		const again = await readEnviron(pid);
-		const third = await statFields(pid);
+		const thirdRead = await readStat(pid);
+		const third = Array.isArray(thirdRead) ? thirdRead : undefined;
 		// The re-read is bracketed by the second and third stats, not the first.
-		const againStart = Array.isArray(again) ? undefined : refusedUnder(pid, second, again, third, scan);
-		if (!liveFields(third)) return false;
+		const againStart = Array.isArray(again) ? undefined : refusedUnder(pid, second, again, thirdRead, scan);
+		if (third === undefined) {
+			// A refused re-read is named above. A stat that could not be read says
+			// nothing either way: judge the pid again.
+			if (Array.isArray(again)) noteStat(thirdRead);
+			return true;
+		}
+		if (!(await running(pid, third))) return false;
 		if (third[19] === first[19] && (await withinScope(pid, first, scope))) {
 			if (!Array.isArray(again) && againStart !== undefined) {
 				scan.unreadPlaced.push({ pid, start: againStart, error: again.error });
@@ -1051,17 +1139,25 @@ async function judgeOnce(
 /**
  * One read of /proc: every process of this spawn, pinned where a descriptor
  * could be had. `seen` holds the identities earlier scans read with the marker.
+ * With `pids`, only those numbers are judged, and /proc is not listed.
  */
 async function scanOwned(
 	marker: string,
 	scope: PtyScope,
 	seen: ReadonlyMap<number, string> = new Map(),
+	pids?: readonly number[],
 ): Promise<PtyScan> {
-	const scan: PtyScan = { owned: [], unpinned: [], strangers: [], unreadPlaced: [], unread: [], unattributed: [] };
-	for (const entry of await fs.readdir("/proc")) {
-		if (!/^\d+$/.test(entry)) continue;
-		await pinOwned(Number(entry), marker, scope, scan, seen);
-	}
+	const scan: PtyScan = {
+		owned: [],
+		unpinned: [],
+		strangers: [],
+		unreadPlaced: [],
+		unread: [],
+		unattributed: [],
+		statRefused: [],
+	};
+	const listed = pids ?? (await fs.readdir("/proc")).filter(entry => /^\d+$/.test(entry)).map(Number);
+	for (const pid of listed) await pinOwned(pid, marker, scope, scan, seen);
 	scan.owned.sort((left, right) => left.pid - right.pid);
 	scan.unpinned.sort((left, right) => left.pid - right.pid);
 	return scan;
@@ -1072,22 +1168,25 @@ async function stillRunning(judged: readonly PtyIdentity[]): Promise<PtyIdentity
 	const alive: PtyIdentity[] = [];
 	for (const entry of judged) {
 		const fields = await statFields(entry.pid);
-		if (liveFields(fields) && String(fields[19]) === entry.start) alive.push(entry);
+		if (fields !== undefined && String(fields[19]) === entry.start && (await running(entry.pid, fields))) {
+			alive.push(entry);
+		}
 	}
 	return alive;
 }
 
 /**
  * Why `judged`, which the final scan did not find, does not read as gone, or
- * `undefined` when it does: its number is free, holds a dead process, or holds
- * one with another start. Read by its pid alone, never through a listing of
- * /proc, so a pid the listing left out is still read. A stat that cannot be
- * read for another reason says nothing of the process, so it is never gone.
+ * `undefined` when it does: its number is free, holds a process that has
+ * ended, or holds one with another start. Read by its pid alone, never through
+ * a listing of /proc, so a pid the listing left out is still read. A stat that
+ * cannot be read for another reason says nothing of the process, so it is
+ * never gone, and neither is an exited leader whose threads run.
  */
 async function notGone(judged: PtyIdentity): Promise<string | undefined> {
 	const fields = await readStat(judged.pid);
 	if (!Array.isArray(fields)) return vanished(fields) ? undefined : `stat ${fields.error}`;
-	if (!liveFields(fields) || String(fields[19]) !== judged.start) return undefined;
+	if (String(fields[19]) !== judged.start || !(await running(judged.pid, fields))) return undefined;
 	return "not found by the final scan";
 }
 
@@ -1163,11 +1262,18 @@ interface PtyTeardown {
 	 */
 	readonly unconfirmed?: PtyUnconfirmed[];
 	/**
-	 * Refused reads that no start places (see {@link PtyScan}), by pid and
-	 * code, each pair once. They belong to no process, so nothing is signalled
-	 * or failed for them; the verdict names them. Absent means none.
+	 * Refused reads that no start places (see {@link PtyScan}), by pid, code
+	 * and what the stats around each read, each once. They belong to no
+	 * process, so nothing is signalled or failed for them; the verdict names
+	 * them. Absent means none.
 	 */
-	readonly unattributed?: PtyUnread[];
+	readonly unattributed?: PtyUnattributed[];
+	/**
+	 * Pids nothing learned whose stat a scan could not read, by pid and code,
+	 * each pair once (see {@link PtyScan}). Nothing places them, so nothing is
+	 * signalled or failed for them; the verdict names them. Absent means none.
+	 */
+	readonly statRefused?: PtyUnread[];
 }
 
 /** A teardown that found nothing: the report the smoke verdict passes without a line. */
@@ -1187,12 +1293,19 @@ const cleanTeardown: PtyTeardown = { left: [], reported: [], unreadPlaced: [], s
  * number names a process only until the kernel hands it on — and is reported,
  * and in `left` while it runs. A process a scan could not read is named with
  * its first refused read for as long as it runs, whatever a later read finds.
- * A refused read the number changed hands across is named with its pid and
- * code, and given to no process.
+ * A refused read that no start places — the stats around it read two starts,
+ * or the one after it could not be read — is named with its pid, its code and
+ * which of those it was, and given to no process; the pid is judged again on
+ * reads of its own unless the stat after it reads a process that has ended. A
+ * pid nothing learned whose stat could not be read is named with its code. An
+ * exited thread-group leader whose threads run is read as running, never as
+ * gone.
  *
  * Gone is read, never assumed: an identity this teardown held that its final
  * scan does not find is read again by its pid, and one that does not read as
- * gone is reported as unconfirmed.
+ * gone is reported as unconfirmed. One that reads gone leaves its number to
+ * whatever holds it now, which no scan judged: that process is judged on
+ * reads of its own, and one of this spawn's is sent SIGKILL through its pin.
  */
 async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTeardown> {
 	// The teardown is this scope's last reader: nothing it learns after this can
@@ -1210,7 +1323,8 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 	// The first refused read of each identity, kept for the rest of the
 	// teardown: a later read that finds the marker does not undo it.
 	const refusals = new Map<string, PtyRefusal>();
-	const unattributed: PtyUnread[] = [];
+	const unattributed: PtyUnattributed[] = [];
+	const statRefused: PtyUnread[] = [];
 	const identity = (entry: PtyIdentity): string => `${entry.pid}:${entry.start}`;
 	// Every identity this teardown held as this spawn's, whatever pid now
 	// holds the number: the final scan finds each, or it is read gone.
@@ -1219,8 +1333,8 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 		if (!ours.has(identity({ pid, start }))) ours.set(identity({ pid, start }), { pid, start });
 	};
 	for (const [pid, start] of scope.known) own(pid, start);
-	const rescan = async (): Promise<PtyScan> => {
-		const found = await scanOwned(marker, scope, seen);
+	const rescan = async (pids?: readonly number[]): Promise<PtyScan> => {
+		const found = await scanOwned(marker, scope, seen, pids);
 		for (const entry of [...found.owned, ...found.unpinned]) {
 			seen.set(entry.pid, entry.start);
 			own(entry.pid, entry.start);
@@ -1231,8 +1345,13 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 			own(refusal.pid, refusal.start);
 		}
 		for (const refusal of found.unattributed) {
-			if (!unattributed.some(entry => entry.pid === refusal.pid && entry.error === refusal.error)) {
-				unattributed.push(refusal);
+			const same = (entry: PtyUnattributed): boolean =>
+				entry.pid === refusal.pid && entry.error === refusal.error && entry.why === refusal.why;
+			if (!unattributed.some(same)) unattributed.push(refusal);
+		}
+		for (const refusal of found.statRefused) {
+			if (!statRefused.some(entry => entry.pid === refusal.pid && entry.error === refusal.error)) {
+				statRefused.push(refusal);
 			}
 		}
 		note(strangers, found.strangers);
@@ -1279,10 +1398,47 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 		scan = await rescan();
 	}
 	const byPid = (first: number, second: number): number => first - second;
-	const left = [...scan.owned, ...scan.unpinned].map(entry => entry.pid).sort(byPid);
+	const found = [...scan.owned, ...scan.unpinned, ...scan.unreadPlaced];
 	// Each identity the final scan still finds, held or refused, is named with
 	// the first refusal any scan of this teardown read for it.
-	const alive = new Set([...scan.owned, ...scan.unpinned, ...scan.unreadPlaced].map(identity));
+	const alive = new Set(found.map(identity));
+	// The numbers the final scan placed or named. A number it read without the
+	// marker is kept in no list, so a freed one of those is read once more.
+	const judgedLast = new Set([...found.map(entry => entry.pid), ...scan.strangers, ...scan.unread]);
+	// Each identity it does not find is read by its pid: one that does not read
+	// as gone is UNKNOWN, never gone.
+	const unconfirmed: PtyUnconfirmed[] = [];
+	const freed: number[] = [];
+	for (const [key, judged] of ours) {
+		if (alive.has(key)) continue;
+		const why = await notGone(judged);
+		if (why === undefined) {
+			// Gone, but its number may hold a process no scan judged.
+			if (!judgedLast.has(judged.pid)) note(freed, [judged.pid]);
+			continue;
+		}
+		const error = refusals.get(key)?.error;
+		unconfirmed.push(error === undefined ? { ...judged, why } : { ...judged, why, error });
+	}
+	unconfirmed.sort((first, second) => byPid(first.pid, second.pid));
+	// A process that took such a number after the final scan read it, or whose
+	// stat that scan read as gone, was judged by no scan. Each is judged now on
+	// reads of its own; one of this spawn's is sent SIGKILL through its pin, and
+	// is in `left` while it runs.
+	const taken = await rescan(freed);
+	const takenHeld = [...taken.owned];
+	for (const judged of taken.unpinned) {
+		const pinned = await pinJudged(judged);
+		if (pinned) takenHeld.push(pinned);
+		else if ((await stillRunning([judged])).length > 0) note(reported, [judged.pid]);
+	}
+	for (const entry of takenHeld) signalPinned(entry, SIGKILL_NUMBER);
+	// Integration teardown, as above: the event is the kernel reaping the process.
+	const takenDeadline = Date.now() + PTY_CHILD_KILL_GRACE_MS;
+	while (Date.now() < takenDeadline && (await stillRunning(takenHeld)).length > 0) await Bun.sleep(50);
+	closePins(takenHeld);
+	const takenLeft = await stillRunning([...takenHeld, ...taken.unpinned]);
+	const left = [...new Set([...scan.owned, ...scan.unpinned, ...takenLeft].map(entry => entry.pid))].sort(byPid);
 	// So is each refused identity whose pid still reads the start it was refused
 	// under, whatever the final scan read of it: one only the scope's links
 	// placed is not held, so a later read without the marker leaves it out.
@@ -1291,17 +1447,6 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 		.filter(([key]) => alive.has(key) || stillRefused.has(key))
 		.map(([, refusal]) => ({ pid: refusal.pid, error: refusal.error }))
 		.sort((first, second) => byPid(first.pid, second.pid));
-	// Each identity it does not find is read by its pid: one that does not read
-	// as gone is UNKNOWN, never gone.
-	const unconfirmed: PtyUnconfirmed[] = [];
-	for (const [key, judged] of ours) {
-		if (alive.has(key)) continue;
-		const why = await notGone(judged);
-		if (why === undefined) continue;
-		const error = refusals.get(key)?.error;
-		unconfirmed.push(error === undefined ? { ...judged, why } : { ...judged, why, error });
-	}
-	unconfirmed.sort((first, second) => byPid(first.pid, second.pid));
 	closePins(scan.owned);
 	const placed = new Set(unreadPlaced.map(entry => entry.pid));
 	return {
@@ -1312,6 +1457,7 @@ async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTe
 		unread: unread.filter(pid => !placed.has(pid)),
 		...(unconfirmed.length > 0 ? { unconfirmed } : {}),
 		...(unattributed.length > 0 ? { unattributed } : {}),
+		...(statRefused.length > 0 ? { statRefused } : {}),
 	};
 }
 
@@ -1511,12 +1657,13 @@ async function settlePtyTeardown(
  * and that does not read as gone, and on a spawn that did not exit inside its
  * bound. A number that changed hands mid-read is no failure of this spawn's,
  * nor is a pid nothing places whose environment could not be read, most likely
- * another user's, nor a refused read no start places. But `print` names each,
- * so a pass says what it read once as this spawn's and could not tie to it at
- * the end, and what it could not see.
+ * another user's, nor a refused read no start places, nor a pid nothing
+ * learned whose stat could not be read. But `print` names each, so a pass says
+ * what it read once as this spawn's and could not tie to it at the end, and
+ * what it could not see.
  */
 function assertPtySettled(settled: PtySettled, print: (line: string) => void): void {
-	const { unconfirmed = [], unattributed = [], ...report } = settled.report;
+	const { unconfirmed = [], unattributed = [], statRefused = [], ...report } = settled.report;
 	const { strangers, unread } = report;
 	if (strangers.length > 0) {
 		print(
@@ -1524,9 +1671,15 @@ function assertPtySettled(settled: PtySettled, print: (line: string) => void): v
 		);
 	}
 	if (unread.length > 0) print(`changelog PTY teardown could neither read nor place: ${unread.join(", ")}`);
-	if (unattributed.length > 0) {
-		const named = unattributed.map(entry => `${entry.pid} (${entry.error})`).join(", ");
-		print(`changelog PTY teardown UNKNOWN, refused while the number changed hands, given to no process: ${named}`);
+	// Each with what the stats around it read: two starts, or a stat that failed.
+	for (const entry of unattributed) {
+		print(
+			`changelog PTY teardown UNKNOWN, a refused read given to no process: ${entry.pid} (${entry.error}), ${entry.why}`,
+		);
+	}
+	if (statRefused.length > 0) {
+		const named = statRefused.map(entry => `${entry.pid} (${entry.error})`).join(", ");
+		print(`changelog PTY teardown UNKNOWN, a pid nothing learned whose stat could not be read: ${named}`);
 	}
 	for (const entry of unconfirmed) {
 		const refused = entry.error === undefined ? "" : `, first refused read ${entry.error}`;
@@ -3110,7 +3263,9 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown first refu
 			async () => {
 				// Learned, refused on its first read, and pinned, so sent SIGTERM.
 				// Then it ends, or its number reads another start without the
-				// marker: the identity the refusal was read for is gone.
+				// marker: the identity the refusal was read for is gone. A number
+				// handed on is read once more after the final scan, as a freed
+				// number that scan placed in no list.
 				const { pid, ended, environReads, sends, verdict } = await endMoved({
 					refusedReads: { 1: "EACCES" },
 					known: true,
@@ -3125,7 +3280,7 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown first refu
 				expect({ ...ended, sends, environReads, passed: verdict === "passed" }).toEqual({
 					...cleanTeardown,
 					sends: [{ via: "pidfd", pid, signal: SIGTERM_NUMBER }],
-					environReads: ending === "signal" ? 1 : 2,
+					environReads: ending === "signal" ? 1 : 3,
 					passed: true,
 				});
 			},
@@ -3476,6 +3631,8 @@ describe.skipIf(process.platform !== "linux")("changelog PTY handle sends", () =
 interface ScriptedProc {
 	/** Reads of its environment so far. */
 	reads: number;
+	/** Reads of its stat so far, this one included. */
+	stats: number;
 	/** Whether the teardown has sent it SIGTERM. */
 	term: boolean;
 	/** Whether the teardown has sent it SIGKILL. */
@@ -3489,15 +3646,24 @@ interface ScriptedChild {
 	/** Whether the scope learned its session from another process. */
 	readonly sessionKnown?: boolean;
 	/** What each read of its environment finds: `unmarked` is an environment without the marker. */
-	readonly environ: (proc: ScriptedProc) => "marker" | "unmarked" | "EACCES" | "EPERM" | "ESRCH";
+	readonly environ: (proc: ScriptedProc) => "marker" | "unmarked" | "EACCES" | "EPERM" | "EMFILE" | "ESRCH";
 	/** Its start mark: 555 unless this says otherwise. */
 	readonly start?: (proc: ScriptedProc) => string;
 	/** Its parent: pid 1 unless this says otherwise. */
 	readonly parent?: (proc: ScriptedProc) => number;
 	/** Whether a listing of /proc names the number: always unless this says otherwise. */
 	readonly listed?: (proc: ScriptedProc) => boolean;
-	/** Whether a read of its stat is refused with EACCES: never unless this says so. */
+	/** Whether a read of its stat is refused: never unless this says so. */
 	readonly statRefused?: (proc: ScriptedProc) => boolean;
+	/** The code a refused stat read fails with: EACCES unless this says otherwise. */
+	readonly statError?: "EACCES" | "EIO" | "EMFILE" | "ENOENT" | "ESRCH";
+	/** The state its stat reads: `S` unless this says otherwise. */
+	readonly state?: (proc: ScriptedProc) => string;
+	/**
+	 * What a listing of its `task` directory finds: only its own number unless
+	 * this says that another thread runs, or that the listing is refused.
+	 */
+	readonly threads?: (proc: ScriptedProc) => boolean | "EACCES";
 	/** The signal that ends it, after which /proc has no entry for its number. None ends it when absent. */
 	readonly endsOn?: "term" | "kill";
 	/**
@@ -3531,15 +3697,24 @@ async function endScripted(child: ScriptedChild): Promise<{
 	while (present.has(String(helper))) helper += 1;
 	fixturePids.add(helper);
 	let helperGone = !child.helper;
-	const proc: ScriptedProc = { reads: 0, term: false, kill: false };
+	const proc: ScriptedProc = { reads: 0, stats: 0, term: false, kill: false };
 	const gone = (): boolean => (child.endsOn === "term" && proc.term) || (child.endsOn === "kill" && proc.kill);
 	const failure = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`${code}: simulated`), { code });
-	const readdir = vi
-		.spyOn(fs, "readdir")
-		.mockImplementation((async (): Promise<unknown[]> => [
-			...(!gone() && (child.listed?.(proc) ?? true) ? [String(pid)] : []),
-			...(helperGone ? [] : [String(helper)]),
-		]) as typeof fs.readdir);
+	const readdir = vi.spyOn(fs, "readdir").mockImplementation((async (target: PathLike): Promise<unknown[]> => {
+		if (String(target) === "/proc") {
+			return [
+				...(!gone() && (child.listed?.(proc) ?? true) ? [String(pid)] : []),
+				...(helperGone ? [] : [String(helper)]),
+			];
+		}
+		if (String(target) === `/proc/${pid}/task` && !gone()) {
+			const threads = child.threads?.(proc) ?? false;
+			if (threads === "EACCES") throw failure(threads);
+			return threads ? [String(pid), String(pid + 500)] : [String(pid)];
+		}
+		if (String(target) === `/proc/${helper}/task` && !helperGone) return [String(helper)];
+		throw failure("ENOENT");
+	}) as typeof fs.readdir);
 	const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike) => {
 		if (String(target).startsWith(`/proc/${helper}/`)) {
 			if (helperGone) throw failure("ENOENT");
@@ -3555,10 +3730,12 @@ async function endScripted(child: ScriptedChild): Promise<{
 			return Buffer.from(`${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
 		}
 		if (String(target) === `/proc/${pid}/stat`) {
-			if (child.statRefused?.(proc)) throw failure("EACCES");
+			proc.stats += 1;
+			if (child.statRefused?.(proc)) throw failure(child.statError ?? "EACCES");
+			const state = child.state?.(proc) ?? "S";
 			const parent = child.parent?.(proc) ?? 1;
 			const start = child.start?.(proc) ?? "555";
-			return `${pid} (pty-probe) S ${parent} 7123 7123 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
+			return `${pid} (pty-probe) ${state} ${parent} 7123 7123 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
 		}
 		throw failure("ENOENT");
 	}) as typeof fs.readFile);
@@ -3703,12 +3880,15 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown final scan
 		test(
 			name,
 			async () => {
+				const handedOn = ending === "handed on";
 				const { ended, signals, verdict, printed } = await endScripted({
 					known: true,
-					environ: ({ reads }) => (reads === 1 ? "EACCES" : "marker"),
+					// Another process, so without this spawn's marker: one that carries
+					// it is this spawn's, and the taken-number rows below end it.
+					environ: ({ reads, kill }) => (handedOn && kill ? "unmarked" : reads === 1 ? "EACCES" : "marker"),
 					endsOn: ending === "exit" ? "kill" : undefined,
 					listed: ({ kill }) => ending === "exit" || !kill,
-					start: ({ kill }) => (ending === "handed on" && kill ? "556" : "555"),
+					start: ({ kill }) => (handedOn && kill ? "556" : "555"),
 				});
 				expect({ ...ended, signals, passed: verdict === "passed", printed }).toEqual({
 					...cleanTeardown,
@@ -3735,11 +3915,12 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown refusal at
 			start: handedOnAtFirstRead,
 			environ: ({ reads }) => (reads === 1 ? "EACCES" : "marker"),
 		});
+		const why = "read between start 555 and start 556";
 		expect({
 			unreadPlaced: ended.unreadPlaced,
 			unattributed: ended.unattributed,
-			named: namesUnknown(printed, pid, `${pid} (EACCES)`),
-		}).toEqual({ unreadPlaced: [], unattributed: [{ pid, error: "EACCES" }], named: true });
+			named: namesUnknown(printed, pid, `${pid} (EACCES), ${why}`),
+		}).toEqual({ unreadPlaced: [], unattributed: [{ pid, error: "EACCES", why }], named: true });
 	}, 30_000);
 
 	for (const code of ["EACCES", "ESRCH"] as const) {
@@ -3758,7 +3939,9 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown refusal at
 				expect({ ...ended, signals, start: after?.[19] }).toEqual({
 					...cleanTeardown,
 					left: [pid],
-					...(code === "EACCES" ? { unattributed: [{ pid, error: code }] } : {}),
+					...(code === "EACCES"
+						? { unattributed: [{ pid, error: code, why: "read between start 555 and start 556" }] }
+						: {}),
 					signals: termThenKillSignals,
 					start: "556",
 				});
@@ -3779,7 +3962,7 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown refusal at
 		expect({ ...ended, signals, start: after?.[19] }).toEqual({
 			...cleanTeardown,
 			left: [pid],
-			unattributed: [{ pid, error: "EACCES" }],
+			unattributed: [{ pid, error: "EACCES", why: "read between start 555 and start 556" }],
 			signals: termThenKillSignals,
 			start: "556",
 		});
@@ -3791,14 +3974,20 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown refusal at
 			environ: ({ reads }) => (reads === 1 ? "EACCES" : "marker"),
 			statRefused: ({ reads }) => reads === 1,
 		});
+		// The pid is judged once more, and its stat still cannot be read; the
+		// refused-stat rows below read what is named for that.
+		const why = "the stat after it failed with EACCES";
 		expect({
-			...ended,
+			left: ended.left,
+			unreadPlaced: ended.unreadPlaced,
+			unattributed: ended.unattributed,
 			signals,
 			passed: verdict === "passed",
-			named: namesUnknown(printed, pid, `${pid} (EACCES)`),
+			named: namesUnknown(printed, pid, `${pid} (EACCES), ${why}`),
 		}).toEqual({
-			...cleanTeardown,
-			unattributed: [{ pid, error: "EACCES" }],
+			left: [],
+			unreadPlaced: [],
+			unattributed: [{ pid, error: "EACCES", why }],
 			signals: [],
 			passed: true,
 			named: true,
@@ -3900,6 +4089,362 @@ describe.skipIf(process.platform !== "linux")("changelog PTY teardown refusal wh
 			printed: [],
 		});
 	}, 30_000);
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown refused stats", () => {
+	test("holds a child only its session places when its refused read and the stat after it both fail, and names the refusal", async () => {
+		// The first scan's environment read and the stat right after it fail with
+		// EMFILE; every later read works and finds the marker.
+		const { pid, ended, signals, verdict, printed } = await endScripted({
+			sessionKnown: true,
+			environ: ({ reads }) => (reads === 1 ? "EMFILE" : "marker"),
+			statRefused: ({ stats }) => stats === 2,
+			statError: "EMFILE",
+		});
+		const why = "the stat after it failed with EMFILE";
+		expect({
+			...ended,
+			signals,
+			passed: verdict === "passed",
+			named: namesUnknown(printed, pid, `${pid} (EMFILE), ${why}`),
+		}).toEqual({
+			...cleanTeardown,
+			left: [pid],
+			unattributed: [{ pid, error: "EMFILE", why }],
+			signals: termThenKillSignals,
+			passed: false,
+			named: true,
+		});
+	}, 30_000);
+
+	test("control: fails on the same child's refusal when the stat after it reads, and sends it nothing", async () => {
+		const { pid, ended, signals, verdict } = await endScripted({
+			sessionKnown: true,
+			environ: ({ reads }) => (reads === 1 ? "EMFILE" : "marker"),
+		});
+		expect({
+			...ended,
+			signals,
+			failed: { pid: verdict.includes(String(pid)), error: verdict.includes("EMFILE") },
+		}).toEqual({
+			...cleanTeardown,
+			unreadPlaced: [{ pid, error: "EMFILE" }],
+			signals: [],
+			failed: { pid: true, error: true },
+		});
+	}, 30_000);
+
+	for (const linked of [true, false]) {
+		const name = linked
+			? "ends a child its session places when a refused read is followed by one failed stat"
+			: "control: sends nothing to an unmarked process nothing places after the same two failed reads";
+		test(
+			name,
+			async () => {
+				// The environment read fails with EPERM, then only the stat right
+				// after it fails, with EIO. The child ends on its first signal.
+				const { pid, ended, signals, verdict, printed } = await endScripted({
+					sessionKnown: linked,
+					environ: ({ reads }) => (reads === 1 ? "EPERM" : linked ? "marker" : "unmarked"),
+					statRefused: ({ stats }) => stats === 2,
+					statError: "EIO",
+					endsOn: "term",
+				});
+				expect({
+					left: ended.left,
+					signals,
+					passed: verdict === "passed",
+					named: namesUnknown(printed, pid, `${pid} (EPERM)`),
+				}).toEqual({ left: [], signals: linked ? [SIGTERM_NUMBER] : [], passed: true, named: true });
+			},
+			30_000,
+		);
+	}
+
+	for (const refused of [true, false]) {
+		const name = refused
+			? "holds a marked child when the stat after its marker read fails, and names that stat's pid and code"
+			: "control: holds the same child when every stat reads";
+		test(
+			name,
+			async () => {
+				const { pid, ended, signals, verdict, printed } = await endScripted({
+					sessionKnown: true,
+					environ: () => "marker",
+					statRefused: ({ stats }) => refused && stats === 2,
+					statError: "EMFILE",
+				});
+				expect({
+					...ended,
+					signals,
+					passed: verdict === "passed",
+					named: namesUnknown(printed, pid, `${pid} (EMFILE)`),
+				}).toEqual({
+					...cleanTeardown,
+					left: [pid],
+					...(refused ? { statRefused: [{ pid, error: "EMFILE" }] } : {}),
+					signals: termThenKillSignals,
+					passed: false,
+					named: refused,
+				});
+			},
+			30_000,
+		);
+	}
+
+	for (const refused of [true, false]) {
+		const name = refused
+			? "holds a marked child that moved when the stat after its re-read fails, and names that stat's pid and code"
+			: "control: holds the same moved child when every stat reads";
+		test(
+			name,
+			async () => {
+				// Below this runner on the first stat, below pid 1 from the second on,
+				// so the first scan reads its environment again.
+				const { pid, ended, signals, verdict, printed } = await endScripted({
+					sessionKnown: true,
+					parent: ({ reads }) => (reads === 0 ? process.pid : 1),
+					environ: () => "marker",
+					statRefused: ({ stats }) => refused && stats === 3,
+					statError: "EMFILE",
+				});
+				expect({
+					...ended,
+					signals,
+					passed: verdict === "passed",
+					named: namesUnknown(printed, pid, `${pid} (EMFILE)`),
+				}).toEqual({
+					...cleanTeardown,
+					left: [pid],
+					...(refused ? { statRefused: [{ pid, error: "EMFILE" }] } : {}),
+					signals: termThenKillSignals,
+					passed: false,
+					named: refused,
+				});
+			},
+			30_000,
+		);
+	}
+
+	test("names a pid nothing learned whose stat it cannot read, by its pid and code, and sends it nothing", async () => {
+		const { pid, ended, signals, verdict, printed } = await endScripted({
+			environ: () => "marker",
+			statRefused: () => true,
+			statError: "EMFILE",
+		});
+		expect({
+			...ended,
+			signals,
+			passed: verdict === "passed",
+			named: namesUnknown(printed, pid, `${pid} (EMFILE)`),
+		}).toEqual({
+			...cleanTeardown,
+			statRefused: [{ pid, error: "EMFILE" }],
+			signals: [],
+			passed: true,
+			named: true,
+		});
+	}, 30_000);
+
+	test("control: names nothing for a pid nothing learned whose stat says it went", async () => {
+		const { ended, signals, verdict, printed } = await endScripted({
+			environ: () => "marker",
+			statRefused: () => true,
+			statError: "ESRCH",
+		});
+		expect({ ...ended, signals, passed: verdict === "passed", printed }).toEqual({
+			...cleanTeardown,
+			signals: [],
+			passed: true,
+			printed: [],
+		});
+	}, 30_000);
+
+	test("control: reads a learned pid whose stat it cannot read as UNKNOWN after the final scan, not as unlearned", async () => {
+		const { pid, ended, signals, verdict } = await endScripted({
+			known: true,
+			environ: () => "marker",
+			statRefused: () => true,
+			statError: "EMFILE",
+		});
+		expect({ ...ended, signals, passed: verdict === "passed" }).toEqual({
+			...cleanTeardown,
+			unconfirmed: [{ pid, start: "555", why: "stat EMFILE" }],
+			signals: [],
+			passed: false,
+		});
+	}, 30_000);
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown taken number", () => {
+	for (const holder of ["marked, survives", "marked, ends", "unmarked"] as const) {
+		const name =
+			holder === "marked, survives"
+				? "judges a marked process that takes a learned child's number after the final scan read it gone, and fails on it"
+				: holder === "marked, ends"
+					? "ends a marked process that takes a learned child's number after the final scan read it gone"
+					: "control: sends nothing to an unmarked process that takes the same number";
+		test(
+			name,
+			async () => {
+				// The only scan reads the number gone on its first stat; every later
+				// read finds another process under start 556.
+				const marked = holder !== "unmarked";
+				const { pid, ended, signals, verdict, printed, after } = await endScripted({
+					known: true,
+					statRefused: ({ stats }) => stats === 1,
+					statError: "ENOENT",
+					start: ({ stats }) => (stats >= 2 ? "556" : "555"),
+					environ: () => (marked ? "marker" : "unmarked"),
+					endsOn: holder === "marked, ends" ? "kill" : undefined,
+				});
+				expect({ ...ended, signals, passed: verdict === "passed", printed, start: after?.[19] }).toEqual({
+					...cleanTeardown,
+					left: holder === "marked, survives" ? [pid] : [],
+					signals: marked ? [SIGKILL_NUMBER] : [],
+					passed: holder !== "marked, survives",
+					printed: [],
+					start: holder === "marked, ends" ? undefined : "556",
+				});
+			},
+			30_000,
+		);
+	}
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown exited leader", () => {
+	test("holds a learned leader that reads Z while its other threads run, until SIGKILL ends them", async () => {
+		const { ended, signals, verdict } = await endScripted({
+			known: true,
+			environ: () => "marker",
+			state: () => "Z",
+			threads: () => true,
+			endsOn: "kill",
+		});
+		expect({ ...ended, signals, passed: verdict === "passed" }).toEqual({
+			...cleanTeardown,
+			signals: termThenKillSignals,
+			passed: true,
+		});
+	}, 30_000);
+
+	for (const placed of [true, false]) {
+		const name = placed
+			? "fails on a leader its session places that reads Z while its other threads run, and names why"
+			: "names a leader nothing places that reads Z while its other threads run";
+		test(
+			name,
+			async () => {
+				const { pid, ended, signals, verdict, printed } = await endScripted({
+					sessionKnown: placed,
+					environ: () => "marker",
+					state: () => "Z",
+					threads: () => true,
+				});
+				expect({
+					...ended,
+					signals,
+					passed: verdict === "passed",
+					named: (placed ? verdict : printed.join("\n")).includes(String(pid)),
+				}).toEqual({
+					...cleanTeardown,
+					...(placed ? { unreadPlaced: [{ pid, error: "leader exited, threads run" }] } : { unread: [pid] }),
+					signals: [],
+					passed: !placed,
+					named: true,
+				});
+			},
+			30_000,
+		);
+	}
+
+	test("holds a learned leader that reads Z when its task list cannot be read", async () => {
+		const { pid, ended, signals, verdict } = await endScripted({
+			known: true,
+			environ: () => "marker",
+			state: () => "Z",
+			threads: () => "EACCES",
+		});
+		expect({ ...ended, signals, passed: verdict === "passed" }).toEqual({
+			...cleanTeardown,
+			left: [pid],
+			unreadPlaced: [{ pid, error: "leader exited, task EACCES" }],
+			signals: termThenKillSignals,
+			passed: false,
+		});
+	}, 30_000);
+
+	test("control: reads a learned zombie with no other thread as gone, and sends it nothing", async () => {
+		const { ended, signals, verdict, printed } = await endScripted({
+			known: true,
+			environ: () => "marker",
+			state: () => "Z",
+			threads: () => false,
+		});
+		expect({ ...ended, signals, passed: verdict === "passed", printed }).toEqual({
+			...cleanTeardown,
+			signals: [],
+			passed: true,
+			printed: [],
+		});
+	}, 30_000);
+});
+
+describe.skipIf(!hasSetsid)("changelog PTY teardown exited leader process", () => {
+	test("ends a learned child whose main thread exited while another of its threads runs", async () => {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		// The main thread leaves by the exit system call alone once a Worker
+		// thread runs, so the process runs on while its leader reads Z.
+		const program = [
+			'new Worker(URL.createObjectURL(new Blob(["setInterval(() => {}, 1000);"])));',
+			"setTimeout(() => {",
+			'\tconst { dlopen, FFIType } = require("bun:ffi");',
+			"\tconst exit = { args: [FFIType.i64, FFIType.i64], returns: FFIType.i64 };",
+			'\tdlopen("libc.so.6", { syscall: exit }).symbols.syscall(60, 0);',
+			"}, 300);",
+		].join("\n");
+		const child = Bun.spawn(["setsid", process.execPath, "-e", program], {
+			stdout: "ignore",
+			stderr: "ignore",
+			env: { ...process.env, [PTY_CHILD_MARKER_VAR]: childMarker },
+		});
+		const threads = async (): Promise<number> =>
+			(await fs.readdir(`/proc/${child.pid}/task`).catch(() => [] as string[])).length;
+		try {
+			// Integration setup: the event is the main thread's exit while the
+			// Worker runs, which only /proc reports.
+			const deadline = Date.now() + 30_000;
+			let fields = await statFields(child.pid);
+			while (!(fields?.[0] === "Z" && (await threads()) > 1) && Date.now() < deadline) {
+				await Bun.sleep(20);
+				fields = await statFields(child.pid);
+			}
+			const environ = await readEnviron(child.pid);
+			// Control: the leader reads Z while other threads run, and its
+			// environment cannot be read, so no scan can find its marker.
+			expect({
+				state: fields?.[0],
+				threadsRun: (await threads()) > 1,
+				environ: Array.isArray(environ) ? "read" : environ.error,
+			}).toEqual({ state: "Z", threadsRun: true, environ: "EACCES" });
+			const scope = await runnerScope();
+			scope.known.set(child.pid, String(fields?.[19]));
+			const mark = ptySends.length;
+			const ended = await endPtyProcessTree(childMarker, scope);
+			expect({
+				left: ended.left,
+				sends: sendsTo([child.pid], mark),
+				threadsRun: (await threads()) > 1,
+			}).toEqual({
+				left: [],
+				sends: [{ via: "pidfd", pid: child.pid, signal: SIGTERM_NUMBER }],
+				threadsRun: false,
+			});
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	}, 60_000);
 });
 
 describe("changelog PTY send log", () => {
