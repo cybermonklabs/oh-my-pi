@@ -1173,6 +1173,8 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
+	/** The continued run ended, also where it stopped before asking the model (a cost cap, a passed deadline). */
+	onEnd?: () => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 };
@@ -7187,6 +7189,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#skipAgentContinue(outcome.reason, request);
 		} else if (outcome.status === "failed") {
 			request.options.onError?.(outcome.error);
+		} else {
+			request.options.onEnd?.();
 		}
 	}
 

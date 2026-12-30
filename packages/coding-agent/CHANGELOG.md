@@ -8,6 +8,7 @@
 - Retry removes only the failure it retries. An earlier failed reply and the messages after it stay in the conversation, and Retry picks the same turn before and after a reopen.
 - A reply cut off mid-stream that omp continued stays in the model's history after a reopen, together with the hidden reminder that continued it.
 - `/context` shows a restored failed reply with its own time and origin.
+- A prompt no longer hangs when the cost cap or the run's deadline stops omp right after a rule interrupted the reply.
 
 ## [19.9.0] - 2026-12-29
 

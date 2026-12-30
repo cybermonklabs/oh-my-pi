@@ -989,13 +989,9 @@ describe("Retry decides the same live and after a reopen", () => {
 					rules: [NO_FORBIDDEN],
 					reply: breaksRule,
 					live: async (session, requests) => {
-						const stopped = stopSecondModelCall(session);
-						const prompted = session.prompt("Prompt whose answer breaks a rule");
-						await stopped;
-						await session.agent.waitForIdle();
-						// The prompt waits for the reply of the continuation, which never comes.
-						await session.abort();
-						await prompted;
+						stopSecondModelCall(session);
+						await session.prompt("Prompt whose answer breaks a rule");
+						await session.waitForIdle();
 						expect(requests).toHaveLength(1);
 					},
 				},
@@ -1011,7 +1007,7 @@ describe("Retry decides the same live and after a reopen", () => {
 				settings: { "retry.enabled": true },
 				reply: turn => (turn === 1 ? eventStream(turn, textBlock(PARTIAL).slice(0, 2)) : undefined),
 				live: async (session, requests) => {
-					void stopSecondModelCall(session);
+					stopSecondModelCall(session);
 					await session.prompt("Prompt whose reply is cut off");
 					await session.waitForIdle();
 					expect(requests).toHaveLength(1);
@@ -1027,7 +1023,7 @@ describe("Retry decides the same live and after a reopen", () => {
 			{
 				reply: turn => (turn === 1 ? failsAfter(turn) : undefined),
 				live: async (session, requests) => {
-					void stopSecondModelCall(session);
+					stopSecondModelCall(session);
 					await session.prompt("Prompt whose answer fails");
 					await sendCard(session, "Background job finished.");
 					expect(requests).toHaveLength(1);
@@ -1142,16 +1138,12 @@ describe("Retry decides the same live and after a reopen", () => {
 	);
 });
 
-/** Stops the session's second model call before it is sent, as a cost cap does; resolves once it did. */
-function stopSecondModelCall(session: AgentSession): Promise<void> {
-	const stopped = Promise.withResolvers<void>();
+/** Stops the session's second model call before it is sent, as a cost cap does. */
+function stopSecondModelCall(session: AgentSession): void {
 	let calls = 0;
-	session.agent.addBeforeModelCall(() => {
-		if (++calls !== 2) return undefined;
-		stopped.resolve();
-		return { stop: true, reason: "stopped before its request" };
-	});
-	return stopped.promise;
+	session.agent.addBeforeModelCall(() =>
+		++calls === 2 ? { stop: true, reason: "stopped before its request" } : undefined,
+	);
 }
 
 describe("a bare resume decides the same live and after a reopen", () => {

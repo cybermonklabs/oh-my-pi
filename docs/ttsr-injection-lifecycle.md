@@ -146,7 +146,7 @@ After the 50ms timeout, the scheduled task first verifies that its retry token, 
 3. if `contextMode === "discard"`, takes the targeted partial assistant output, its tool results, the hook context after them and an empty aborted tail out of the agent's messages, and records each dropped assistant turn with a `retry-replaced-turn` entry (`dropped: true`), so a rebuilt context leaves it out too; if a newer interrupt, a newer prompt or a cancellation arrived meanwhile, it stops here
 4. clears the abort-pending flag and builds injection content from pending rules using `ttsr-interrupt.md` — this is the abort/retry path, where the rule did interrupt the output, so the interrupting template is the truthful one
 5. appends a hidden runtime custom message and stores it, after the entries of the interrupted turn, as a `custom_message` entry with `customType: "ttsr-injection"`, `details.rules` and `startedTurn: true`
-6. marks/persists those rule names through a `ttsr_injection` entry and schedules a continuation with the session's agent-continue scheduler. If the interrupted run is still busy, the scheduler waits for it to settle and retries; skipped or failed continuations release the resume gate.
+6. marks/persists those rule names through a `ttsr_injection` entry and schedules a continuation with the session's agent-continue scheduler. If the interrupted run is still busy, the scheduler waits for it to settle and retries; a continuation that is skipped, fails, or ends without a reply (a cost cap or another gate stopped it before its request, or the run's deadline had passed) releases the resume gate, so the prompt returns.
 
 Template payload is:
 

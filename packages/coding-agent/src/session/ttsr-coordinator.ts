@@ -74,6 +74,8 @@ interface TtsrContinueOptions {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: TtsrContinueSkipReason) => void;
 	onError?: () => void;
+	/** The continued run ended, with or without a reply. */
+	onEnd?: () => void;
 }
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -432,6 +434,14 @@ export class TtsrCoordinator {
 		this.#resumePromise = undefined;
 	}
 
+	/**
+	 * Opens the resume gate when a continuation's run ends: a run stopped before its request has no reply whose end
+	 * opens it. An interrupt made since `retryToken` holds the gate for its own retry.
+	 */
+	#endContinuation(retryToken: number): void {
+		if (this.#retryToken === retryToken) this.resolveResume();
+	}
+
 	#ensureResumePromise(): void {
 		if (this.#resumePromise) return;
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -634,6 +644,7 @@ export class TtsrCoordinator {
 			throw error;
 		}
 		this.#ensureResumePromise();
+		const retryToken = this.#retryToken;
 		const releaseReservation = () => {
 			this.#releaseDeferredReservation(deliveryId, ruleNames);
 			this.resolveResume();
@@ -659,6 +670,7 @@ export class TtsrCoordinator {
 				return true;
 			},
 			onError: releaseReservation,
+			onEnd: () => this.#endContinuation(retryToken),
 		});
 	}
 
@@ -924,6 +936,7 @@ export class TtsrCoordinator {
 					generation,
 					onSkip: () => this.resolveResume(),
 					onError: () => this.resolveResume(),
+					onEnd: () => this.#endContinuation(retryToken),
 				});
 			},
 			{
