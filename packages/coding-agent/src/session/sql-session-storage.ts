@@ -8322,13 +8322,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (stored?.digest !== digest.toString("hex").toUpperCase()) throw new SessionReadConflictError(path);
 	}
 
+	#unmeasured(path: string): Error {
+		return new StoreError(
+			`${this.#table} row ${JSON.stringify(path)} has no byte_len; ` +
+				`run the byte_len backfill in ${SCHEMA_DOCS}.`,
+		);
+	}
+
 	/** The `byte_len` a statement read from `path`'s row, refused when the row has none: a row no build measured. */
 	#measured(path: string, byteLen: number | bigint | string | null): number {
-		if (byteLen === null) {
-			throw new StoreError(
-				`${this.#table} row ${JSON.stringify(path)} has no byte_len; run the byte_len backfill in ${SCHEMA_DOCS}.`,
-			);
-		}
+		if (byteLen === null) throw this.#unmeasured(path);
 		return rowNumber(byteLen);
 	}
 

@@ -15,8 +15,8 @@ import {
 	toError as asError,
 } from "@oh-my-pi/pi-utils";
 import { digestStream } from "../utils/file-hash";
-import { BLOB_PREFIX } from "./blob-store";
-import { IndexedSessionStorage, SessionAppendBatchRolledBackError } from "./indexed-session-storage";
+import { BLOB_PREFIX, decodeJsonEscapes } from "./blob-store";
+import { emptyReadCover, IndexedSessionStorage, SessionAppendBatchRolledBackError } from "./indexed-session-storage";
 import {
 	canonicalSessionIdPrefixEnd,
 	driverText,
@@ -101,6 +101,20 @@ export class Store {
 		return new StoreError(`the store's login lacks ${lacking}`);
 	}
 
+	/** A listed helper whose every path ends in a `return` or a `throw`: an `if` with an `else`, and a `try`. */
+	#unmeasured(path: string): StoreError {
+		if (path === "") {
+			throw new StoreError("a row with no path");
+		} else if (path.startsWith(BLOB_PREFIX)) {
+			return new StoreError(`the blob row ${decodeJsonEscapes(path).text} has no byte_len`);
+		}
+		try {
+			return new StoreError(`the row ${path} has no byte_len`);
+		} finally {
+			logger.debug("a row no build measured", { cover: emptyReadCover(0, 0) });
+		}
+	}
+
 	async thrown(kind: number, path: string, work: Promise<void>): Promise<void> {
 		switch (kind) {
 			case 0:
@@ -157,6 +171,8 @@ export class Store {
 				throw this.#alterRefusal([path], work);
 			case 20:
 				throw this.#grantsRefusal(path);
+			case 21:
+				throw this.#unmeasured(path);
 			default: {
 				const { promise, resolve, reject } = Promise.withResolvers<void>();
 				work.then(resolve, err => reject(err));
