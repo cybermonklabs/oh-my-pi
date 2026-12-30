@@ -4,7 +4,10 @@ import {
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 /**
  * Backend that accepts every lookup but fails the fire-and-forget publish.
@@ -75,12 +78,22 @@ describe("SessionManager persistence latch on drain-only failures", () => {
 		const observed: Error[] = [];
 		manager.onPersistenceError(error => observed.push(error));
 
-		// A real fire-and-forget publish recorded by `writeTextSync`; its rejection
-		// stays invisible until `close()` drains the storage.
-		storage.writeTextSync("/sessions/headless.jsonl", '{"type":"session"}\n');
+		// A real fire-and-forget publish of the session's own file recorded by
+		// `writeTextSync`; its rejection stays invisible until `close()` drains
+		// the storage. A drain reports only its own path's failures, so the
+		// publish is to this manager's file.
+		storage.writeTextSync(manager.getSessionFile() as string, '{"type":"session"}\n');
 
-		await expect(manager.close()).rejects.toBe(backend.failure);
+		const closed = await manager.close().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		// The drain's failure is latched and observed first. The close's terminal
+		// write then meets the same refusing backend and cannot read back a file
+		// the store never took, so the close rejects as indeterminate over it.
 		expect(observed).toEqual([backend.failure]);
+		expect(closed).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect((closed as SessionPersistenceIndeterminateError).operationError).toBe(backend.failure);
 	});
 
 	it("latches a flush() drain failure and notifies observers before rejecting", async () => {
@@ -89,9 +102,25 @@ describe("SessionManager persistence latch on drain-only failures", () => {
 		const observed: Error[] = [];
 		manager.onPersistenceError(error => observed.push(error));
 
-		storage.writeTextSync("/sessions/headless.jsonl", '{"type":"session"}\n');
+		storage.writeTextSync(manager.getSessionFile() as string, '{"type":"session"}\n');
 
 		await expect(manager.flush()).rejects.toBe(backend.failure);
 		expect(observed).toEqual([backend.failure]);
+	});
+
+	it("leaves another session's failed publish to that session's own drain", async () => {
+		// If this regresses, a flush or close of one session takes the refused write of another
+		// session that shares the store as its own: it rejects, and the session the write
+		// belongs to never hears of it.
+		const { backend, storage, manager } = await createManagerWithFailingPublish();
+		const observed: Error[] = [];
+		manager.onPersistenceError(error => observed.push(error));
+
+		storage.writeTextSync("/sessions/headless.jsonl", '{"type":"session"}\n');
+
+		await expect(manager.flush()).resolves.toBeUndefined();
+		await expect(manager.close()).resolves.toBeUndefined();
+		expect(observed).toEqual([]);
+		await expect(storage.drain("/sessions/headless.jsonl")).rejects.toBe(backend.failure);
 	});
 });
