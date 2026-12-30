@@ -211,6 +211,10 @@ export interface AgentLifecycleApi {
 	manages(registry: AgentRegistryApi): boolean;
 	/** True while a park is disposing this agent's session. */
 	isParking(id: string, expected?: AgentRefExpectation): boolean;
+	/** True while a {@link release} of the agent is in flight. */
+	isReleasing(id: string): boolean;
+	/** Settles once no {@link release} of the agent is in flight; at once when none is. */
+	whenReleased(id: string): Promise<void>;
 	/** Dispose the live session of an adopted agent and mark it `parked`. */
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed. */
@@ -290,6 +294,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
 	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
+	/** In-flight releases of each agent id, across its refs ({@link isReleasing}). */
+	readonly #releasingIds = new Map<string, number>();
+	/** {@link whenReleased} waiters of each agent id, settled when its last in-flight release ends. */
+	readonly #releaseWaiters = new Map<string, PromiseWithResolvers<void>>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
 	/** Refs the persisted factory permanently refused; later wakes fail fast with the recorded reason. */
@@ -473,6 +481,28 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return Boolean(
 			park && !park.cancelled && (expected === undefined || park.ref === expected || park.ref.session === expected),
 		);
+	}
+
+	/**
+	 * True while a {@link release} of the agent `id` is in flight: from the moment it fences the ref, before it drops
+	 * the agent's adoption if there is one, until it has ended. A release that took an adoption calls that adoption's
+	 * release hook before it ends; one that took none calls no hook. Matched by id, not by the registered ref, which
+	 * the released session's dispose may unregister while the release goes on; a release of an earlier ref of that id
+	 * counts too.
+	 */
+	isReleasing(id: string): boolean {
+		return this.#releasingIds.has(id);
+	}
+
+	/** Settles once no release of the agent `id` is left in flight ({@link isReleasing}); at once when none is. */
+	whenReleased(id: string): Promise<void> {
+		if (!this.isReleasing(id)) return Promise.resolve();
+		let waiting = this.#releaseWaiters.get(id);
+		if (!waiting) {
+			waiting = Promise.withResolvers<void>();
+			this.#releaseWaiters.set(id, waiting);
+		}
+		return waiting.promise;
 	}
 
 	/**
@@ -841,12 +871,21 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
+		this.#releasingIds.set(id, (this.#releasingIds.get(id) ?? 0) + 1);
 		try {
 			await this.#releaseRef(id, ref, adopted, options);
 			return true;
 		} finally {
 			fence[kind]--;
 			if (fence.kills + fence.removals === 0) this.#releasing.delete(ref);
+			const left = (this.#releasingIds.get(id) ?? 1) - 1;
+			if (left > 0) {
+				this.#releasingIds.set(id, left);
+			} else {
+				this.#releasingIds.delete(id);
+				this.#releaseWaiters.get(id)?.resolve();
+				this.#releaseWaiters.delete(id);
+			}
 		}
 	}
 

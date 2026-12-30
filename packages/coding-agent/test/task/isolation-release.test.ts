@@ -149,20 +149,24 @@ describe("isolated agent release", () => {
 
 	/**
 	 * Runs a patch-mode isolated agent, kept alive unless `oneShot`; `events` records the worktree's captures, commits
-	 * and removal, and `worktreeRemoved` is called at the removal. `registered` runs in the executor once the agent is
-	 * registered, before its lifecycle step. `duringFirstCapture` runs while the first capture is held; a release the
-	 * agent's hook starts then is awaited before it goes on. `deferredCleanup` is handed on as the run's session cleanup
-	 * that outlived it, and `failed` makes the run's result a failure.
+	 * and removal, and `worktreeRemoved` is called at the removal. A capture after the removal fails, as one of a
+	 * worktree that is gone does. `registered` runs in the executor once the agent is registered, before its lifecycle
+	 * step, and `adopted` right after that step, before the run returns. `duringFirstCapture` runs while the first
+	 * capture is held; a release the agent's hook starts then is awaited before it goes on. `deferredCleanup` is handed
+	 * on as the run's session cleanup that outlived it, `failed` makes the run's result a failure, and
+	 * `sessionDispose` is awaited by the agent session's dispose.
 	 */
 	async function patchRun(
 		id: string,
 		steps: {
 			registered?: () => void;
+			adopted?: () => void;
 			duringFirstCapture?: () => void;
 			deferredCleanup?: Promise<void>;
 			failed?: boolean;
 			oneShot?: boolean;
 			worktreeRemoved?: () => void;
+			sessionDispose?: () => Promise<void>;
 		},
 	) {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-patch-run-"));
@@ -188,6 +192,7 @@ describe("isolated agent release", () => {
 		vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async () => {
 			const capture = ++captures;
 			events.push(`capture ${capture}`);
+			if (events.includes("worktree removed")) throw new Error("ENOENT: the isolated worktree is gone");
 			if (capture === 1 && steps.duringFirstCapture) {
 				firstCapture.resolve();
 				await finishFirstCapture.promise;
@@ -201,7 +206,9 @@ describe("isolated agent release", () => {
 		const session = {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
-			dispose: async () => {},
+			dispose: async () => {
+				await steps.sessionDispose?.();
+			},
 		} as unknown as AgentSession;
 		let released: Promise<void> | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -232,6 +239,7 @@ describe("isolated agent release", () => {
 						}
 					: undefined,
 			});
+			steps.adopted?.();
 			return steps.failed ? { ...result, exitCode: 1, error: "the run failed" } : result;
 		});
 
@@ -300,6 +308,58 @@ describe("isolated agent release", () => {
 		expect(settled.patchPath).toBe(patchPath);
 		expect(await Bun.file(patchPath).text()).toBe(patch);
 		expect(events).toEqual(["capture 1", "capture 2", "worktree removed"]);
+	});
+
+	it("leaves a failed run's worktree to a release that took the agent's adoption before the run ended", async () => {
+		// A kill or teardown releases the agent just after its adoption. The release drops the adoption at once, but
+		// calls the agent's release hook only once it has disposed the session. A run that ended meanwhile saw neither
+		// an adoption nor a release asked for, and removed the worktree: the release's capture then failed, and the
+		// changes of the failed run, never captured at its end, were lost.
+		const id = "ReleasedBeforeRunEnd";
+		const lifecycle = AgentLifecycleManager.global();
+		const disposing = Promise.withResolvers<void>();
+		let releasing: Promise<boolean> | undefined;
+		const { settled, patchPath, releaseStarted } = await patchRun(id, {
+			failed: true,
+			sessionDispose: () => disposing.promise,
+			adopted: () => {
+				expect(lifecycle.has(id)).toBe(true);
+				releasing = lifecycle.release(id);
+				expect(lifecycle.has(id)).toBe(false);
+			},
+		});
+
+		expect(settled.exitCode).toBe(1);
+		expect(releaseStarted).toBe(false);
+		expect(events).toEqual([]);
+
+		disposing.resolve();
+		expect(await releasing).toBe(true);
+		expect(events).toEqual(["capture 1", "commit", "worktree removed"]);
+		expect(await Bun.file(patchPath).text()).toBe(patch);
+	});
+
+	it("removes the worktree itself once a release in flight at the run's end ends without calling the agent's hook", async () => {
+		const id = "ReleasedWithoutHook";
+		const lifecycle = AgentLifecycleManager.global();
+		const released = Promise.withResolvers<void>();
+		const removed = Promise.withResolvers<void>();
+		const { settled } = await patchRun(id, {
+			failed: true,
+			adopted: () => {
+				// A release of the id is in flight that holds no adoption, so it calls no hook.
+				vi.spyOn(lifecycle, "has").mockReturnValue(false);
+				vi.spyOn(lifecycle, "isReleasing").mockReturnValue(true);
+				vi.spyOn(lifecycle, "whenReleased").mockReturnValue(released.promise);
+			},
+			worktreeRemoved: () => removed.resolve(),
+		});
+
+		expect(settled.exitCode).toBe(1);
+		expect(events).toEqual([]);
+		released.resolve();
+		await removed.promise;
+		expect(events).toEqual(["worktree removed"]);
 	});
 
 	it.each([

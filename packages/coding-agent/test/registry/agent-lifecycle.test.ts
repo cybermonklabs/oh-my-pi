@@ -788,6 +788,48 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("7-Sub")).toMatchObject({ status: "parked", session: null });
 	});
 
+	it("isReleasing holds from a release dropping the adoption until every release of the id has ended", async () => {
+		const id = "Rel-Wait";
+		const stub = gatedSessionStub();
+		const hookGate = Promise.withResolvers<void>();
+		const releasingInHook: boolean[] = [];
+		registerIdleSub(id, stub.session);
+		lifecycle.adopt(id, {
+			idleTtlMs: 0,
+			onRelease: async () => {
+				releasingInHook.push(lifecycle.isReleasing(id));
+				await hookGate.promise;
+			},
+		});
+		expect(lifecycle.isReleasing(id)).toBe(false);
+		await lifecycle.whenReleased(id);
+
+		// The release that takes the adoption calls its hook after the session's dispose; a second one finds no
+		// adoption, so it calls no hook, and ends first.
+		const withHook = lifecycle.release(id);
+		expect(lifecycle.has(id)).toBe(false);
+		expect(lifecycle.isReleasing(id)).toBe(true);
+		const withoutHook = lifecycle.release(id);
+		let released = false;
+		const waiting = lifecycle.whenReleased(id).then(() => {
+			released = true;
+		});
+		await stub.disposing.promise;
+		stub.finish.resolve();
+		expect(await withoutHook).toBe(true);
+		await flushAsync();
+		expect(lifecycle.isReleasing(id)).toBe(true);
+		expect(released).toBe(false);
+		expect(releasingInHook).toEqual([true]);
+
+		hookGate.resolve();
+		expect(await withHook).toBe(true);
+		await waiting;
+		expect(released).toBe(true);
+		expect(lifecycle.isReleasing(id)).toBe(false);
+		await lifecycle.whenReleased(id);
+	});
+
 	it("does not revive the next owner of an id while the previous owner's park is disposing", async () => {
 		const id = "ReplacedWhileParking";
 		const original = gatedSessionStub();

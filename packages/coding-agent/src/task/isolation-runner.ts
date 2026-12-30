@@ -767,13 +767,30 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				trackLateCleanup(queued, { agentId: opts.agentId, resource: "isolation" });
 				if (deferredCleanup) lateCleanup = queued;
 				else await queued.catch(() => {});
-			} else if (
-				workspace &&
-				!retainWorkspace &&
-				!releasePromise &&
-				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
-			) {
-				if (deferredCleanup) {
+			} else if (workspace && !retainWorkspace && !releasePromise) {
+				const keptAlive = opts.baseOptions.keepAlive !== false;
+				const lifecycle = AgentLifecycleManager.global();
+				// Read the adoption before the release state: from a worker each is a call to main, which can go on
+				// between the two, and a release fences the agent before it drops the adoption.
+				if (keptAlive && lifecycle.has(opts.agentId)) {
+					// The adoption owns the final capture and cleanup.
+				} else if (keptAlive && lifecycle.isReleasing(opts.agentId)) {
+					// A release took the adoption, and calls its hook (the final capture and cleanup) only once it has
+					// disposed the session. Removing the worktree now lost what that capture would find. Once every
+					// release of the agent has ended, the hook's work is done, or no release called it and the worktree
+					// is this run's to remove. The hook writes the patch into the artifacts, so they must outlive this.
+					lateCleanup = lifecycle
+						.whenReleased(opts.agentId)
+						.catch(error => {
+							logger.warn("Isolated subagent's release wait failed", {
+								agentId: opts.agentId,
+								error: String(error),
+							});
+						})
+						.then(() => afterDeferredCleanup(() => releasePromise ?? cleanupHandle()));
+					trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
+					opts.baseOptions.onCleanupDeferred?.(lateCleanup.catch(() => undefined));
+				} else if (deferredCleanup) {
 					lateCleanup = afterDeferredCleanup(cleanupHandle);
 					trackLateCleanup(lateCleanup, {
 						agentId: opts.agentId,
