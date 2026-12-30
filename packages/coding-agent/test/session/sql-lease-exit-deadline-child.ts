@@ -4,7 +4,9 @@
  * runs before the release either returns or never settles, so the pass ends at its deadline; `late-stalled`
  * takes its lease inside that callback, while the pass runs, then never settles; `fatal` ends in a fatal error
  * whose forced exit comes before that callback settles; `process-exit` exits by a bare `process.exit`, past
- * which nothing asynchronous runs.
+ * which nothing asynchronous runs. `keepalive-exit` and `keepalive-late-exit` run that never-settling callback in
+ * a keep-alive `postmortem.cleanup()`, which leaves the exit-only release to an exit pass after it, and exit by a
+ * bare `process.exit` while it runs; the second takes its lease inside the callback, while that pass runs.
  */
 import { SQL } from "bun";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -27,15 +29,23 @@ async function holdLease(): Promise<void> {
 	logger.warn("SQL-LEASE-EXIT-DEADLINE log witness");
 }
 
-if (mode !== "late-stalled") await holdLease();
+const late = mode === "late-stalled" || mode === "keepalive-late-exit";
+const keepAlive = mode === "keepalive-exit" || mode === "keepalive-late-exit";
+const started = Promise.withResolvers<void>();
+if (!late) await holdLease();
 if (mode !== "process-exit") {
 	postmortem.register("sql-lease-exit-deadline-dispose", async () => {
-		if (mode === "late-stalled") await holdLease();
+		if (late) await holdLease();
 		console.log("SQL-LEASE-EXIT-DEADLINE earlier dispose started");
+		started.resolve();
 		if (mode !== "returns") await Promise.withResolvers<void>().promise;
 	});
 }
+if (keepAlive) {
+	void postmortem.cleanup();
+	await started.promise;
+}
 console.log(`SQL-LEASE-EXIT-DEADLINE exiting ${mode}`);
 if (mode === "fatal") await postmortem.fatal(new Error("SQL-LEASE-EXIT-DEADLINE fatal"));
-else if (mode === "process-exit") process.exit(0);
+else if (mode === "process-exit" || keepAlive) process.exit(0);
 else await postmortem.exitAfterCleanup(0);

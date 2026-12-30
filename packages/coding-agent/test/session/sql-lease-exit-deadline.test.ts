@@ -2,8 +2,10 @@
  * An exit that ends before the store's exit release starts: the lease row stays, and the exit names its session
  * and path. A clean exit whose cleanup pass ends at its deadline (a callback that runs before the release never
  * settles) says so beside the pass's own deadline line, also for a lease taken while that pass runs; a fatal
- * error's forced exit and a bare `process.exit` name it too. The control lets that callback return, so the
- * release runs and leaves no row.
+ * error's forced exit and a bare `process.exit` name it too, also a bare `process.exit` during a keep-alive
+ * cleanup, which leaves the exit-only release to an exit pass that never runs, whether the lease was taken
+ * before that cleanup or while it runs. The control lets that callback return, so the release runs and leaves
+ * no row.
  */
 import { expect, it } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -19,9 +21,19 @@ const NAMES = {
 	"late-stalled": "a lease taken while the cleanup pass runs is named when that pass's deadline passes",
 	fatal: "a fatal error's forced exit before the lease release names the lease it left",
 	"process-exit": "a bare process.exit names the lease it left",
+	"keepalive-exit": "a bare process.exit during a keep-alive cleanup names the lease it left",
+	"keepalive-late-exit": "a bare process.exit during a keep-alive cleanup names a lease taken while it runs",
 } as const;
 
-for (const mode of ["returns", "stalled", "late-stalled", "fatal", "process-exit"] as const) {
+for (const mode of [
+	"returns",
+	"stalled",
+	"late-stalled",
+	"fatal",
+	"process-exit",
+	"keepalive-exit",
+	"keepalive-late-exit",
+] as const) {
 	it.skipIf(!mysql?.url)(
 		`mysql: ${NAMES[mode]}`,
 		async () => {

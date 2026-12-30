@@ -113,8 +113,10 @@ interface ActiveCleanupPass {
 	 * Tell each `afterOthers` callback of this pass that has not started, and that the pass would have run,
 	 * that it never will (its `onNotStarted`), once each: at the pass's deadline, and where the process exits
 	 * before the pass ends (a forced fatal exit, or an `exit` event, past which nothing asynchronous runs).
+	 * `exitReason` says the process exits past this call, and why: a keep-alive pass leaves its `exitOnly`
+	 * callbacks to the exit pass after it, which then never runs, so they are told as well, with that reason.
 	 */
-	reportNotStarted(): void;
+	reportNotStarted(exitReason?: Reason): void;
 }
 let activePass: ActiveCleanupPass | undefined;
 const CLEANUP_DEADLINE_MS = 10_000;
@@ -541,15 +543,26 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 			armWatchdogForPass(watchdog);
 		},
 		lateLast,
-		reportNotStarted(): void {
+		reportNotStarted(exitReason?: Reason): void {
 			// What such a callback would have given back (a lease row) is then named rather than left behind in silence.
-			for (const registration of [...lastOnes, ...lateLast]) {
-				if (lastStarted.has(registration) || told.has(registration) || !willInvoke(registration, keepAlive, pass)) {
+			// An `exitOnly` callback this keep-alive pass skipped, registered before it or while it runs, waits for the
+			// exit pass after it; where the process exits now, that pass never runs.
+			const exitOnes =
+				keepAlive && exitReason !== undefined
+					? callbackList.filter(registration => registration.afterOthers && registration.exitOnly)
+					: [];
+			for (const registration of [...lastOnes, ...lateLast, ...exitOnes]) {
+				const exitOnly = exitReason !== undefined && registration.exitOnly;
+				if (
+					lastStarted.has(registration) ||
+					told.has(registration) ||
+					!willInvoke(registration, keepAlive && !exitOnly, pass)
+				) {
 					continue;
 				}
 				told.add(registration);
 				try {
-					registration.onNotStarted?.(reason);
+					registration.onNotStarted?.(exitOnly && exitReason !== undefined ? exitReason : reason);
 				} catch {
 					// A report that fails cannot replace the pass's outcome.
 				}
@@ -1186,8 +1199,9 @@ export async function fatal(error: unknown): Promise<never> {
 // handlers change the process lifecycle, so only {@link installProcessHandlers} adds them.
 process.on("exit", () => {
 	void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
-	// Nothing asynchronous runs past this handler: an `afterOthers` callback that has not started never will.
-	activePass?.reportNotStarted();
+	// Nothing asynchronous runs past this handler: an `afterOthers` callback that has not started never will, nor
+	// an `exitOnly` one a running keep-alive pass left to the exit pass it reserved.
+	activePass?.reportNotStarted(Reason.EXIT);
 });
 
 let processHandlersInstalled = false;
@@ -1348,6 +1362,8 @@ export interface CleanupRegistrationOptions {
 	 * that it joined by registering while the pass ran, ends before the callback started: at the pass's
 	 * deadline, at a fatal error's forced exit, or in the `exit` event of a bare `process.exit`. What it would
 	 * have given back is then still held, and this is where its owner says so (a lease row it leaves, named).
+	 * With `exitOnly` it is called too when a bare `process.exit` comes while a keep-alive {@link cleanup} runs,
+	 * which leaves the callback to an exit pass after it that then never runs; the reason is then `EXIT`.
 	 * At the deadline it runs before the pass reports its deadline; an error it throws is dropped.
 	 */
 	onNotStarted?: (reason: Reason) => void;
