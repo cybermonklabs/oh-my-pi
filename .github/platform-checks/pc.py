@@ -335,8 +335,12 @@ NAMESPACE_TESTS = {
 # sha256, the route (the sealed copy or the file's own descriptor, by execveat or /proc; the
 # descriptor route may say why the sealed copy did not run), and the feature count and list.
 REACH_LINE = re.compile(r"reaches (?P<path>/[^():\n]*): sha256 (?P<digest>[0-9a-f]{64}) "
-                        r"\(run by (?P<route>(?:sealed copy|descriptor) by (?:execveat|/proc))(?:; [^()\n]*)?\), "
+                        r"\(run by (?P<route>(?:sealed copy|descriptor) by (?:execveat|/proc))(?P<why>; [^()\n]*)?\), "
                         r"(?P<count>[0-9]+) features: (?P<features>\[[^\n]*\])")
+
+
+# The feature names the probe requires in obash's answer (reach-probe.py MARKERS).
+REACH_MARKERS = ("trap", "kill", "job-control")
 
 
 def reach_doubt(reach, recorded):
@@ -350,12 +354,18 @@ def reach_doubt(reach, recorded):
     m = REACH_LINE.fullmatch(reach)
     if not m:
         return "it is no whole success record (path, sha256, route, feature count and list)"
+    if m.group("route").startswith("sealed copy") and m.group("why"):
+        return f"it says it ran the sealed copy and gives a reason there was none ({m.group('why')[2:120]})"
+    if len(m.group("count")) > 4:
+        return f"its feature count has {len(m.group('count'))} digits"
     try:
         features = json.loads(m.group("features"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return "its feature list is no JSON"
     if not isinstance(features, list) or len(features) != int(m.group("count")):
         return f"it says {m.group('count')} features and lists {len(features) if isinstance(features, list) else 'none'}"
+    if not all(isinstance(f, str) and f for f in features) or any(k not in features for k in REACH_MARKERS):
+        return f"its feature list is no list the probe accepts (names, holding {', '.join(REACH_MARKERS)})"
     if m.group("digest") != recorded:
         return f"it names sha256 {m.group('digest')}, and the build recorded {recorded}"
     return ""
@@ -1065,8 +1075,19 @@ def classifier_selftest():
                 ("a success line cut off after its route is UNKNOWN",
                  dict(reached, reach=reached["reach"].split("), ", 1)[0] + ")"), "UNKNOWN (1 test(s)"),
                 ("a success line whose feature count contradicts its list is UNKNOWN",
-                 dict(reached, reach=reached["reach"].replace("4 features", "5 features")), "UNKNOWN (1 test(s)")):
-            rows.append((label, want, classify(r, ig, reports(passed), 1, **refusal(meta_, zmw_only))))
+                 dict(reached, reach=reached["reach"].replace("4 features", "5 features")), "UNKNOWN (1 test(s)"),
+                ("a success line by the sealed copy that also says there was no sealed copy is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "sealed copy by execveat; no sealed copy: refused")),
+                 "UNKNOWN (1 test(s)"),
+                ("a success line whose list the probe would refuse is UNKNOWN",
+                 dict(reached, reach=reached["reach"].split("), ", 1)[0] + "), 1 features: [17]"), "UNKNOWN (1 test(s)"),
+                ("a success line with a 5,000-digit feature count is UNKNOWN, and the reader does not stop",
+                 dict(reached, reach=reached["reach"].replace("4 features", "9" * 5000 + " features")), "UNKNOWN (1 test(s)")):
+            try:
+                got_ = classify(r, ig, reports(passed), 1, **refusal(meta_, zmw_only))
+            except Exception as e:  # noqa: BLE001 - a reader that raises is a red row, never a stopped selftest
+                got_ = (f"raised {type(e).__name__}: {e}"[:200], None)
+            rows.append((label, want, got_))
         rows.append(("  the UNKNOWN names both digests",
                      "the build recorded sha256 " + "c" * 64 + "; the success line is no reading: it names sha256 "
                      + "b" * 64 + ", and the build recorded " + "c" * 64,
@@ -1644,13 +1665,13 @@ def archive_selftest():
 
 
 def probe_selftest():
-    """reach-probe.py's own rows (its --selftest): ten rows, none red."""
+    """reach-probe.py's own rows (its --selftest): fourteen rows, none red."""
     p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "reach-probe.py"), "--selftest"],
                        capture_output=True, text=True, timeout=300)
     print(p.stdout + p.stderr, end="")
     rows = p.stdout.count(" reach-probe: ")
-    if p.returncode != 0 or rows != 10:
-        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 10")
+    if p.returncode != 0 or rows != 14:
+        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 14")
         return 1
     return 0
 
