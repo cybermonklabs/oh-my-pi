@@ -107,6 +107,26 @@ describe("isolated agent release", () => {
 		expect(await commitsAcrossRelease(id, patch, releasePatch)).toBe(commits);
 	});
 
+	it("commits follow-up work of an agent whose ref the registry removes without a release", async () => {
+		// An SDK host that disposes the child itself unregisters it (`unregisterUnlessParked`). If this regresses, the
+		// adoption goes with the ref and nothing runs its release hook: the work done since the run-end branch is never
+		// committed and the worktree stays for the life of the process.
+		const id = "RemovedFollowUp";
+		const released = Promise.withResolvers<void>();
+		const commits = await commitsAcrossRelease(id, patch, `${patch}+follow-up\n`, {
+			cleanup: async () => {
+				events.push("worktree removed");
+				released.resolve();
+			},
+			afterRun: async () => {
+				expect(AgentRegistry.global().unregister(id)).toBe(true);
+				await released.promise;
+			},
+		});
+		expect(commits).toBe(2);
+		expect(events).toEqual(["commit", "irc wakes released", "commit", "worktree removed"]);
+	});
+
 	it("lets held peer messages wake the agent only after the run-end branch is committed", async () => {
 		await commitsAcrossRelease("ReleaseAfterCapture", patch, patch);
 		expect(events).toEqual(["commit", "irc wakes released"]);
