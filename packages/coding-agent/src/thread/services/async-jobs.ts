@@ -359,12 +359,15 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 						try {
 							return await sink(jobId, text, job ? toJobWire(job) : undefined);
 						} catch (error) {
-							// The worker's link closed before its sink returned a receipt: a message's notice goes back as
-							// refused, as a closing session's sink refuses it, and on to the next owner captured with it,
-							// whatever the retention. A sink that threw would leave it to a retry that zero retention, or
-							// the end of the window, cuts off.
-							if (error instanceof RpcClosedError && job?.type === "message") return DELIVERY_REFUSED;
-							throw error;
+							if (!(error instanceof RpcClosedError) || job?.type !== "message") throw error;
+							// The worker's link closed before its sink returned a receipt. The worker's injection takes the
+							// result's claim on this row (`delivered`) as it puts the notice in its transcript: with that
+							// claim the notice is the worker's, and nobody else gets it. Without it, the notice goes back
+							// as refused, as a closing session's sink refuses a notice it did not put in its transcript,
+							// and on to the next owner captured with it, whatever the retention.
+							return manager.resultClaimHolder(jobId, job.registration) === "delivered"
+								? undefined
+								: DELIVERY_REFUSED;
 						}
 					},
 					instanceCheckedBySink ? { instanceCheckedBySink: true } : undefined,

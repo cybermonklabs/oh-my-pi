@@ -33,6 +33,7 @@ import { AgentSession, SessionTransitionReentryError } from "@oh-my-pi/pi-coding
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { IrcSessionDelivery } from "@oh-my-pi/pi-coding-agent/session/session-instance";
 import * as sessionStorage from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -4187,5 +4188,95 @@ describe("an open switch decides nothing about a notice until it ends", () => {
 				pending: false,
 			});
 		}, 30_000);
+	}
+});
+
+describe("a worker that saved the notice and then lost its link does not duplicate it", () => {
+	// If this regresses, a worker link that closes after the sender's injection put the notice in its transcript, and
+	// before its sink returned the receipt, sends the notice to the root as well: the worker's transcript and the
+	// root's each hold it. Main holds the injection's claim (`delivered`) in exactly that case; a link that closes
+	// before the injection leaves it unclaimed, and the root takes the notice once.
+	for (const retentionMs of [0, 60_000]) {
+		for (const step of ["before", "after", "connected"] as const) {
+			it(`the link closes ${step === "connected" ? "never" : `${step} the worker saved the notice`} (retention ${retentionMs})`, async () => {
+				const manager = new AsyncJobManager({ retentionMs });
+				cleanups.push(() => manager.dispose());
+				const root = realSession("Root", undefined, undefined, manager);
+				register("Root", root);
+				const tmp = TempDir.createSync("@omp-irc-saved-notice-");
+				cleanups.push(() => tmp.removeSync());
+				const connected = Promise.withResolvers<AgentsProbe>();
+				const probeService: ThreadService = {
+					name: "agents-probe",
+					globals: (): AgentsProbeGlobals => ({ ready: received => connected.resolve(received) }),
+				};
+				const worker = new SubagentWorker({
+					entry: new URL("./fixtures/agents-bridge-worker.ts", import.meta.url),
+					services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
+					initTimeoutMs: 20_000,
+				});
+				cleanups.push(async () => {
+					worker.terminate("test end");
+					await worker.ended;
+				});
+				await worker.ready;
+				const peer = await connected.promise;
+				const firstTurn = "a first turn in the worker's transcript";
+				await peer.open("Sender", { parentId: "Root", sessionDir: tmp.path(), asyncJobManager: manager });
+				await peer.prompt("Sender", firstTurn);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				cleanups.push(() => release.resolve());
+				const file = await peer.interruptNoticeReceipt(
+					"Sender",
+					step === "before" ? "before" : "after",
+					async () => {
+						entered.resolve();
+						await release.promise;
+					},
+				);
+				// The worker's transcript file, read from disk: what a resume of it would hold.
+				const savedNotices = async () => {
+					const loaded = await loadSessionFile(file, undefined, { refresh: true });
+					expect(loaded.entries.some(entry => JSON.stringify(entry).includes(firstTurn))).toBe(true);
+					return loaded.entries.filter(
+						entry =>
+							entry.type === "custom_message" &&
+							entry.customType === "async-result" &&
+							JSON.stringify(entry).includes(formattedFailure),
+					).length;
+				};
+				const id = manager.register(
+					"message",
+					"failure",
+					async () => {
+						throw new Error(formattedFailure);
+					},
+					{
+						ownerId: "Sender",
+						ownerInstanceId: refInstanceId(registry.get("Sender")),
+						messageFailureOwners: [{ id: "Root", instanceId: root.instanceId }],
+						queued: true,
+					},
+				);
+				await entered.promise;
+				const held = {
+					pending: manager.isDeliveryPending(id),
+					saved: await savedNotices(),
+					root: formattedNotices(root),
+				};
+				if (step === "connected") release.resolve();
+				else {
+					worker.terminate("the link closes before the sink returns");
+					await worker.ended;
+				}
+				await settleNotices(manager, root);
+				expect({ held, saved: await savedNotices(), root: formattedNotices(root) }).toEqual({
+					held: { pending: true, saved: step === "before" ? 0 : 1, root: 0 },
+					saved: step === "before" ? 0 : 1,
+					root: step === "before" ? 1 : 0,
+				});
+			}, 30_000);
+		}
 	}
 });
