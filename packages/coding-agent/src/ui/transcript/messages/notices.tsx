@@ -301,6 +301,11 @@ export function TangentResult(props: {
 			case "tan.copy":
 				props.tangents?.copy(report);
 				return;
+			case "tan.retry":
+				// A reply's run was a turn of the tangent's own session, which the tray, retrying `/tan` jobs' runs, never sees.
+				if (details?.jobId === undefined) props.tangents?.retryReply(ref, details?.work ?? "", details?.failedAt);
+				else props.tangents?.act(verb, ref);
+				return;
 			default:
 				props.tangents?.act(verb, ref);
 		}

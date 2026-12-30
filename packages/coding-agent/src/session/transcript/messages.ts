@@ -149,6 +149,11 @@ export interface TanResultDetails {
 	work: string;
 	failed: boolean;
 	durationMs: number;
+	/**
+	 * On a failed reply's card: the `timestamp` of the assistant message that ended it, so its Retry runs that
+	 * turn again and no later one.
+	 */
+	failedAt?: number;
 	/** On the user's breadcrumb: its report (or reply) in full, or why it failed; empty when it said nothing. */
 	report?: string;
 	/** On the user's breadcrumb: what its run cost and the tokens it used, when known. */

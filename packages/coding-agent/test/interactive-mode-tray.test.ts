@@ -10,11 +10,12 @@ import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgDisplayPinnedAgents } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, TAN_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -664,6 +665,198 @@ describe("InteractiveMode tray", () => {
 		expect(mode.focusedAgentId).toBe("TrayNext");
 		expect(dockNode("omp.working")).toBeUndefined();
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
+	});
+
+	/**
+	 * A tangent done with its `/tan` job (the tray shows it done) whose replies come from `responses`, on a
+	 * mode Tern draws natively, with the composer talking to it.
+	 */
+	async function replyingTangent(responses: MockResponse[]) {
+		const main = await working();
+		session = main.built;
+		const mock = createMockModel({ responses });
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const agent = await mockSession(mock, modelRegistry);
+		sessions.push(agent);
+		term = createModeTerminal();
+		const ui = await nativeShell(term.frame.shell, {
+			features: ["tray"],
+			start: driver => term.frame.start({ resizeScrollback: "rebuild", native: true, driver }),
+		});
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
+		await mode.init({ suppressWelcomeIntro: true });
+		sub("TrayNext", { session: agent });
+		pending.push(AgentRegistry.global().syncSessionStatus("TrayNext", agent));
+		for (const status of ["started", "completed"] as const) {
+			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, status, "Scan the configs"));
+		}
+		mode.hud.tangents.onAction?.("tan.focus", "TrayNext");
+		/** Resolves once the tangent's next run ends. */
+		const runEnds = (): Promise<void> => {
+			const ended = Promise.withResolvers<void>();
+			let ran = false;
+			const off = agent.subscribeRunState(state => {
+				if (state === "running") ran = true;
+				else if (ran) ended.resolve();
+			});
+			pending.push(off);
+			return ended.promise.finally(off);
+		};
+		/** Sends `text` from Main and resolves once its run ends. */
+		const ask = async (text: string): Promise<void> => {
+			const ended = runEnds();
+			await mode.submitTangentMessage(text);
+			await ended;
+		};
+		/** The tangents' reply cards Main's session keeps, oldest first. */
+		const replies = () =>
+			session.sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === TAN_RESULT_MESSAGE_TYPE ? [entry.details] : [],
+				);
+		/**
+		 * The Retry buttons Tern holds, oldest card first: by transcript row (`main/<row>/…`), as the document
+		 * keeps no order. Reading the surface first lets the peer apply every frame.
+		 */
+		const retries = () => {
+			ui.surface();
+			const row = (id: string): number => Number(id.split("/")[1]);
+			return [...ui.tern.docs.values()]
+				.flatMap(doc => [...doc.nodes.values()].filter(node => node.k === "button" && node.id.endsWith("/retry")))
+				.toSorted((a, b) => row(a.id) - row(b.id));
+		};
+		return { ui, mock, modelRegistry, runEnds, ask, replies, retries };
+	}
+
+	it("runs a tangent's failed reply to a message again from that reply's Retry", async () => {
+		const { ui, mock, runEnds, ask, replies } = await replyingTangent([
+			{ throw: "503 service unavailable" },
+			{ content: ["Retried."] },
+		]);
+		await using _shell = ui;
+		await ask("one more thing");
+		expect(replies()).toEqual([
+			expect.objectContaining({ agentId: "TrayNext", work: "one more thing", failed: true }),
+		]);
+
+		// The reply's Retry runs its turn again, the message asked once, and the new reply gets a card of its own.
+		const retried = runEnds();
+		ui.click("button", "retry");
+		await retried;
+		expect(mock.calls).toHaveLength(2);
+		const asked = mock.calls[1]!.context.messages.filter(message => message.role === "user");
+		expect(asked).toHaveLength(1);
+		expect(JSON.stringify(asked[0])).toContain("one more thing");
+		expect(replies().at(-1)).toMatchObject({
+			agentId: "TrayNext",
+			work: "one more thing",
+			failed: false,
+			report: "Retried.",
+		});
+	});
+
+	it("runs no later turn from the Retry of a tangent's reply that failed before it", async () => {
+		const { ui, mock, ask, replies, retries } = await replyingTangent([
+			{ throw: "503 service unavailable" },
+			{ throw: "529 overloaded" },
+		]);
+		await using _shell = ui;
+		await ask("one more thing");
+		await ask("newer question");
+		expect(replies()).toEqual([
+			expect.objectContaining({ work: "one more thing", failed: true }),
+			expect.objectContaining({ work: "newer question", failed: true }),
+		]);
+		const told = Promise.withResolvers<string>();
+		spyOn(mode, "showStatus").mockImplementation(message => told.resolve(message));
+
+		// The older card's Retry would run the newer turn, the session's last failure: it says so and runs nothing.
+		const [older, newer] = retries();
+		expect(newer).toBeDefined();
+		ui.send({ ev: "action", sf: ui.sf, id: older!.id, act: "tan.retry=TrayNext" });
+		expect(await told.promise).toContain("Nothing to retry");
+		expect(mock.calls).toHaveLength(2);
+		expect(replies()).toHaveLength(2);
+	});
+
+	it("keeps the reply card of a message still on its way to a tangent when an older reply's Retry is clicked", async () => {
+		const { ui, mock, modelRegistry, runEnds, ask, replies, retries } = await replyingTangent([
+			{ throw: "503 service unavailable" },
+			{ content: ["Answered."] },
+		]);
+		await using _shell = ui;
+		await ask("one more thing");
+
+		// A second message waits for its credential: on its way, no run open yet.
+		const waiting = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string | undefined>();
+		pending.push(() => credential.resolve(undefined));
+		spyOn(modelRegistry, "getApiKey").mockImplementation(() => {
+			waiting.resolve();
+			return credential.promise;
+		});
+		const answered = runEnds();
+		await mode.submitTangentMessage("newer question");
+		await waiting.promise;
+		const told = Promise.withResolvers<string>();
+		spyOn(mode, "showError").mockImplementation(message => told.resolve(message));
+
+		// The failed reply's Retry would take the message's card: it says the tangent is busy and runs nothing.
+		const [failed] = retries();
+		ui.send({ ev: "action", sf: ui.sf, id: failed!.id, act: "tan.retry=TrayNext" });
+		expect(await told.promise).toContain("answering a message");
+		credential.resolve("test-key");
+		await answered;
+		expect(mock.calls).toHaveLength(2);
+		expect(replies().at(-1)).toMatchObject({ work: "newer question", failed: false, report: "Answered." });
+	});
+
+	it("keeps the reply card of a message sent to a tangent while its failed reply's Retry revives it", async () => {
+		const { ui, mock, modelRegistry, runEnds, ask, replies } = await replyingTangent([
+			{ throw: "503 service unavailable" },
+			{ content: ["Answered."] },
+		]);
+		await using _shell = ui;
+		await ask("one more thing");
+
+		// Retry's revive of the tangent is held, and a message sent meanwhile waits for its credential.
+		const lifecycle = AgentLifecycleManager.global();
+		const ensureLive = lifecycle.ensureLive.bind(lifecycle);
+		const reviving = Promise.withResolvers<void>();
+		const revived = Promise.withResolvers<void>();
+		pending.push(() => revived.resolve());
+		let held = true;
+		spyOn(lifecycle, "ensureLive").mockImplementation(async id => {
+			if (held) {
+				held = false;
+				reviving.resolve();
+				await revived.promise;
+			}
+			return ensureLive(id);
+		});
+		const told = Promise.withResolvers<string>();
+		spyOn(mode, "showError").mockImplementation(message => told.resolve(message));
+		ui.click("button", "retry");
+		await reviving.promise;
+		const waiting = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string | undefined>();
+		pending.push(() => credential.resolve(undefined));
+		spyOn(modelRegistry, "getApiKey").mockImplementation(() => {
+			waiting.resolve();
+			return credential.promise;
+		});
+		const answered = runEnds();
+		await mode.submitTangentMessage("newer question");
+		await waiting.promise;
+
+		// Revived, the Retry finds the message owns the tangent's next reply: it says so and runs nothing.
+		revived.resolve();
+		expect(await told.promise).toContain("answering a message");
+		credential.resolve("test-key");
+		await answered;
+		expect(mock.calls).toHaveLength(2);
+		expect(replies().at(-1)).toMatchObject({ work: "newer question", failed: false, report: "Answered." });
 	});
 
 	/**
