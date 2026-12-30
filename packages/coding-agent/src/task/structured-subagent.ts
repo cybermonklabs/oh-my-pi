@@ -1366,10 +1366,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			// a parked child's transcript and published output outlive the delivered result. Any other run
 			// releases that hold here and leaves the lease to its result alone.
 			// The lifecycle says so itself, and from then on it alone lets go of that hold: when it releases the
-			// agent, or when the registry drops it (once a park still disposing its session has finished). A release
-			// or removal already under way when this run ends still writes the transcript, so this run must not let
-			// go of the hold for it. A launch the registry refused, or an adoption the lifecycle refused, never got
-			// that word.
+			// agent, when the registry drops it (once a park still disposing its session has finished), or when a
+			// live session that took the agent's journal over ends. A release or removal already under way when this
+			// run ends still writes the transcript, so this run must not let go of the hold for it. A launch the
+			// registry refused, or an adoption the lifecycle refused, never got that word.
 			const agentHoldsLease = temporaryHolds.agentAdopted();
 			if (!agentHoldsLease) await releaseAgentHold?.();
 			// The cleanup the run left going on may still write here (a failed

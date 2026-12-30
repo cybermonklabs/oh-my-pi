@@ -195,6 +195,34 @@ interface AdoptedAgent {
 	timer?: NodeJS.Timeout;
 }
 
+/** An adoption's {@link AdoptOptions.onRelease}. */
+type ReleaseHook = NonNullable<AdoptOptions["onRelease"]>;
+
+/** The hooks a hook from {@link bothReleaseHooks} runs. */
+const combinedReleaseHooks = new WeakMap<ReleaseHook, readonly ReleaseHook[]>();
+
+/** One hook that runs every hook of both once, and fails as the first that fails. */
+function bothReleaseHooks(first: ReleaseHook | undefined, second: ReleaseHook | undefined): ReleaseHook | undefined {
+	if (!first) return second;
+	if (!second) return first;
+	const hooks = [...(combinedReleaseHooks.get(first) ?? [first])];
+	for (const hook of combinedReleaseHooks.get(second) ?? [second]) if (!hooks.includes(hook)) hooks.push(hook);
+	if (hooks.length === 1) return hooks[0];
+	const combined: ReleaseHook = async wait => {
+		// Each hook is called inside its own async function, so one that throws at once fails alone.
+		const outcomes = await Promise.allSettled(hooks.map(async hook => hook(wait)));
+		const failed = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+		if (failed) throw failed.reason;
+	};
+	combinedReleaseHooks.set(combined, hooks);
+	return combined;
+}
+
+/** Whether two refs name the same journal, so hooks handed to one may go on with the other. */
+function writeSameJournal(one: AgentRef, other: AgentRef): boolean {
+	return Boolean(one.sessionFile && other.sessionFile && isSameJournalFile(one.sessionFile, other.sessionFile));
+}
+
 /** How an adoption holds every reviver: a function called with the parked ref and the adoption's revive state. */
 type HeldReviver = (expected: AgentRef, state: unknown, wait?: AbortSignal) => Promise<AgentSessionHandle>;
 
@@ -411,6 +439,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #releasing = new Map<AgentRef, number>();
 	/** Waiters of {@link whenReleased}, per agent id, settled once no release of that id is left in flight. */
 	readonly #releaseWaiters = new Map<string, PromiseWithResolvers<void>>();
+	/**
+	 * Release hooks of agents whose journal a live session took over under another id ({@link #liveJournalTarget}),
+	 * keyed by that session's ref: what such a hook removes (a temporary transcript) is the live session's now, so
+	 * it runs when that ref goes, not when the agent that wrote the journal first did.
+	 */
+	readonly #handedOver = new Map<AgentRef, ReleaseHook[]>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
 	/** Resolves the TTL applied when a cold-revived ref is adopted on demand (read per revive). */
@@ -447,33 +481,43 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * adopted: its release hook is called now, as late cleanup, without waiting
 	 * for the release's dispose of its session. A hook whose run is still ending
 	 * waits for that end before it releases what the end still uses.
+	 *
+	 * The hook is this lifecycle's from here on, whatever it decides: an adoption
+	 * it refuses runs the hook at once, as nothing else will.
 	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
-		if (id === MAIN_AGENT_ID) {
+		const refuse = (): void => {
 			dropRefusedReviver(opts.revive);
+			if (opts.onRelease) trackLateCleanup(opts.onRelease(this.#teardown.signal), { id, resource: "adopted-agent" });
+		};
+		if (id === MAIN_AGENT_ID) {
+			refuse();
 			return;
 		}
 		const ref = this.#registry.get(id);
 		if (!ref || (expected !== undefined && ref !== expected && ref.session !== expected)) {
 			logger.warn("AgentLifecycleManager.adopt: unknown or replaced agent id", { id });
-			dropRefusedReviver(opts.revive);
+			refuse();
 			return;
 		}
 		if (this.#releasing.has(ref)) {
-			dropRefusedReviver(opts.revive);
-			if (opts.onRelease) trackLateCleanup(opts.onRelease(this.#teardown.signal), { id, resource: "adopted-agent" });
+			refuse();
 			return;
 		}
 		const existing = this.#adopted.get(id);
 		clearTimeout(existing?.timer);
 		const revive = opts.revive;
+		// A second adoption of the same agent keeps the first one's hook as well; one of an earlier generation, which
+		// the registry no longer holds, lets it go.
+		const kept = existing?.ref === ref ? existing.onRelease : undefined;
+		if (existing?.onRelease && existing.ref !== ref) this.#letGo(existing.ref, [existing.onRelease]);
 		const adopted: AdoptedAgent = {
 			ref,
 			idleTtlMs: opts.idleTtlMs,
 			reviver: revive === undefined ? undefined : heldReviver(revive),
 			reviveState: revive === undefined ? undefined : heldReviveState(revive),
 			reviveDropped: revive === undefined || typeof revive === "function" ? undefined : revive.dropped,
-			onRelease: opts.onRelease,
+			onRelease: bothReleaseHooks(kept, opts.onRelease),
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
@@ -1091,7 +1135,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					}
 				}
 				try {
-					await onRelease?.(this.#teardown.signal);
+					// A live session that took the agent's journal over under another id still writes it: what the hook
+					// removes is that session's to let go of now.
+					const successor = onRelease ? this.#successorOf(ref) : undefined;
+					if (successor && onRelease) this.#handOver(successor, [onRelease]);
+					else await onRelease?.(this.#teardown.signal);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 						id,
@@ -1131,6 +1179,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
 		await this.#releaseAll([...new Set([...this.#adopted.keys(), ...this.#parks.keys()])], options, true);
+		// No removal reaches this lifecycle any more. A hook handed to a session that has ended runs now. One whose
+		// journal a live session here still writes (the session it was handed to, or one that opened the journal
+		// since) runs when that session goes, since removing its journal under it would lose what it writes.
+		for (const [ref, hooks] of this.#handedOver) {
+			const writer = this.#registry.get(ref.id) === ref && ref.session ? ref : this.#successorOf(ref);
+			if (writer) {
+				logger.debug("Agent release hooks kept for a live session past the lifecycle's end", { id: writer.id });
+				this.#runWhenGone(writer, hooks);
+				continue;
+			}
+			this.#runReleaseHooks(ref, hooks);
+		}
+		this.#handedOver.clear();
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
@@ -1277,23 +1338,43 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
+		if (event.type === "removed") {
+			// A session that took other agents' journals over has ended: their hooks go on with it.
+			const handed = this.#handedOver.get(event.ref);
+			if (handed) {
+				this.#handedOver.delete(event.ref);
+				this.#letGo(event.ref, handed);
+			}
+		} else if (event.type === "registered") {
+			// A new ref of an agent's id retires the old one without removing it (a killed agent reopened, `reopen`).
+			// Hooks handed to the old ref go with the new one when it writes the same journal, else as the old ref's own.
+			for (const [retired, hooks] of this.#handedOver) {
+				if (retired === event.ref || retired.id !== event.ref.id) continue;
+				this.#handedOver.delete(retired);
+				if (writeSameJournal(retired, event.ref)) this.#handOver(event.ref, hooks);
+				else this.#letGo(retired, hooks);
+			}
+		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {
 			clearTimeout(adopted.timer);
 			this.#adopted.delete(event.ref.id);
 			dropReviver(adopted);
-			// The registry removed the agent without a release (its session's own dispose unregisters it): no
-			// release will run the hook now, so what it holds (a temporary transcript, a retained worktree) goes
-			// with the agent instead of outliving it for the life of the process.
+			// The registry removed the agent without a release (its session's own dispose unregisters it, or a live
+			// session took its journal over): no release will run the hook now, so it goes on from here.
 			const onRelease = adopted.onRelease;
 			if (onRelease) {
 				// A park of this ref may still be disposing its session, which writes what the hook frees: the hook
-				// runs once that park has finished.
-				const park = this.#parks.get(event.ref.id);
-				const runHook = (): Promise<void> => onRelease(this.#teardown.signal);
-				const release = park?.ref === event.ref ? park.promise.then(runHook, runHook) : runHook();
-				trackLateCleanup(release, { id: event.ref.id, resource: "adopted-agent" });
+				// goes on once that park has finished.
+				const ref = event.ref;
+				const park = this.#parks.get(ref.id);
+				if (park?.ref === ref) {
+					const letGo = (): void => this.#letGo(ref, [onRelease]);
+					trackLateCleanup(park.promise.then(letGo, letGo), { id: ref.id, resource: "adopted-agent" });
+				} else {
+					this.#letGo(ref, [onRelease]);
+				}
 			}
 			return;
 		}
@@ -1308,6 +1389,61 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#parks.has(event.ref.id)) return;
 			this.#armTimer(event.ref.id, adopted);
 		}
+	}
+
+	/**
+	 * The live session under another id that holds `ref`'s journal, if one does: {@link #liveJournalTarget} and a
+	 * pane resumed on a subagent's transcript leave the journal to such a session and drop `ref`.
+	 */
+	#successorOf(ref: AgentRef): AgentRef | undefined {
+		const sessionFile = ref.sessionFile;
+		if (!sessionFile) return undefined;
+		return this.#registry
+			.list()
+			.find(
+				other =>
+					other !== ref && other.session && other.sessionFile && isSameJournalFile(other.sessionFile, sessionFile),
+			);
+	}
+
+	/** Keep `hooks` until `successor` goes. */
+	#handOver(successor: AgentRef, hooks: readonly ReleaseHook[]): void {
+		const held = this.#handedOver.get(successor);
+		if (held) held.push(...hooks);
+		else this.#handedOver.set(successor, [...hooks]);
+	}
+
+	/** Run `ref`'s release `hooks` now, unless a live session holds its journal: then that session holds them. */
+	#letGo(ref: AgentRef, hooks: readonly ReleaseHook[]): void {
+		const successor = this.#successorOf(ref);
+		if (!successor) this.#runReleaseHooks(ref, hooks);
+		// No removal reaches an ended lifecycle (a park it waited for can finish after its end): the hooks then
+		// follow the session themselves.
+		else if (this.#disposed) this.#runWhenGone(successor, hooks);
+		else this.#handOver(successor, hooks);
+	}
+
+	#runReleaseHooks(ref: AgentRef, hooks: readonly ReleaseHook[]): void {
+		// Each hook is called inside its own async function, so one that throws at once does not skip the rest.
+		for (const hook of hooks)
+			trackLateCleanup((async () => hook(this.#teardown.signal))(), { id: ref.id, resource: "adopted-agent" });
+	}
+
+	/**
+	 * After this lifecycle's end, when no removal reaches it: run `hooks` once `writer`, a session that writes their
+	 * journal, is removed, or hand them on to what writes the journal then. A new ref of the writer's id retires the
+	 * writer without removing it (a killed writer reopened, `reopen`): the hooks go on with that ref when it writes the
+	 * same journal.
+	 */
+	#runWhenGone(writer: AgentRef, hooks: readonly ReleaseHook[]): void {
+		const stop = this.#registry.onChange(event => {
+			const retired = event.type === "registered" && event.ref !== writer && event.ref.id === writer.id;
+			if (!retired && (event.type !== "removed" || event.ref !== writer)) return;
+			stop();
+			const next = retired && writeSameJournal(writer, event.ref) ? event.ref : this.#successorOf(writer);
+			if (next) this.#runWhenGone(next, hooks);
+			else this.#runReleaseHooks(writer, hooks);
+		});
 	}
 }
 

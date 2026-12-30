@@ -1073,6 +1073,95 @@ describe("structured subagent primitive", () => {
 		}
 	});
 
+	it("keeps a parked agent's transcript while a live session that took its journal over runs, then removes it", async () => {
+		// A second session can open a parked child's transcript under another id (a pane resumed on it). A request
+		// for the child's id then reaches that live session, and the registry drops the child's ref
+		// (`#liveJournalTarget` in `agent-lifecycle.ts`). The transcript in the lease is the live session's journal
+		// now: the delivered result's cleanup must not delete it under that session.
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+		let artifactsDir: string | undefined;
+		let parked: AgentRef | undefined;
+		let released: Promise<void> | undefined;
+		try {
+			mockDiscovery();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const dir = options.artifactsDir ?? "";
+				artifactsDir = dir;
+				await Bun.write(path.join(dir, `${options.id}.md`), "the parked child's report");
+				await Bun.write(path.join(dir, `${options.id}.jsonl`), "{}\n");
+				parked = AgentRegistry.global().register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					session: null,
+					sessionFile: path.join(dir, `${options.id}.jsonl`),
+					status: "parked",
+				});
+				const onRelease = options.onRelease;
+				AgentLifecycleManager.global().adopt(
+					options.id,
+					{
+						idleTtlMs: 0,
+						onRelease: onRelease
+							? () => {
+									released = onRelease();
+									return released;
+								}
+							: undefined,
+					},
+					parked,
+				);
+				// What `finalizeSubagentLifecycle` does once the lifecycle holds the release hook.
+				options.onReleaseAdopted?.();
+				return { ...result(), id: options.id };
+			});
+
+			let evict: (() => Promise<void>) | undefined;
+			const settled = await runStructuredSubagent(
+				request({
+					detached: true,
+					onArtifactsRetained: cleanup => {
+						evict = cleanup;
+					},
+				}),
+			);
+			if (!evict || !parked?.sessionFile) throw new Error("Expected a detached run with an adopted, parked agent");
+			const transcript = parked.sessionFile;
+
+			// The live session that opened the child's transcript under its own id.
+			const successorSession = { dispose: async () => {} } as unknown as AgentSession;
+			const successor = AgentRegistry.global().register({
+				id: "Successor",
+				displayName: "Successor",
+				kind: "sub",
+				session: successorSession,
+				sessionFile: transcript,
+				status: "idle",
+			});
+			// What `#liveJournalTarget` does when a request for the child's id reaches that session.
+			expect(AgentRegistry.global().unregister(settled.result.id, parked)).toBe(true);
+			await released;
+
+			await evict();
+			await expect(fs.stat(transcript)).resolves.toBeDefined();
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+
+			// The session that took the journal over ends: nothing holds the lease any more.
+			expect(AgentRegistry.global().unregister("Successor", successor)).toBe(true);
+			if (!released) throw new Error("Expected the successor's end to run the child's release hook");
+			await released;
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+			InternalUrlRouter.resetForTests();
+			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["a release", "a park a host then unregistered"] as const)(
 		"keeps a detached run's transcript through eviction while %s of its agent that began before the run ended still disposes it",
 		async how => {
