@@ -7292,16 +7292,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				// The process exit is the dispose of a session that binds process state and does not say the
+				// process goes on ({@link AgentSessionDisposeOptions.processContinues}).
+				const processExit = bindsProcessState && !disposeOptions?.processContinues;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
 					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+						// Top-level teardown releases its agents (park timers, adopted subagent
+						// sessions, revivers) while shared resources (kernels, MCP, LSP) are
+						// still live. Subagent disposal must NOT touch the global lifecycle.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -7313,9 +7315,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						// A helper session ends before its host, whose subagents must stay.
+						// Only the process exit tears the global lifecycle down. Any other end (a helper session's, an
+						// ACP session's close, a failed start) releases the agents under this session; the agents of
+						// the sessions the process goes on serving stay.
 						const lifecycle = AgentLifecycleManager.global();
-						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
+						await (processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
 					}
 					await originalDispose(disposeOptions);
 				} finally {
@@ -7798,7 +7802,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	} catch (error) {
 		try {
 			if (hasSession) {
-				await session.dispose();
+				// A failed start ends the session, not the process.
+				await session.dispose({ processContinues: true });
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();

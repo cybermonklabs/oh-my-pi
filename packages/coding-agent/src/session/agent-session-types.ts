@@ -98,6 +98,13 @@ export interface AgentSessionDisposeOptions {
 	 * store did not take. Every other caller releases it, as after a close that lands.
 	 */
 	keepTranscriptAfterFailedClose?: boolean;
+	/**
+	 * The process goes on serving other sessions after this dispose: an ACP server drops one of its sessions (a
+	 * close, a reload, a `session/new` it discards) or the session's start failed. A top-level session then
+	 * releases only the agents under it. Unset, the dispose of a session that binds process state is the process
+	 * exit, which tears the process-wide agent lifecycle down.
+	 */
+	processContinues?: boolean;
 }
 
 /** Listener notified when command metadata changes. */
