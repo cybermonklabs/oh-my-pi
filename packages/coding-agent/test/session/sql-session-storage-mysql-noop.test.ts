@@ -85,6 +85,11 @@ function mysqlFake(): {
 					String(values[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }],
 				);
 			}
+			// The server's max_allowed_packet, which every write's size is checked against: MySQL 8's default, for a
+			// new connection and for the reading one.
+			if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
+				return mysqlResult(0, [{ max_packet: 64 * 1024 * 1024, session_packet: 64 * 1024 * 1024 }]);
+			}
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}

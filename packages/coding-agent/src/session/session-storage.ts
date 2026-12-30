@@ -285,17 +285,30 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 };
 
 /**
- * MySQL server errors, by number, of a server that refuses writes for now (see {@link refusalOf}), as
- * PostgreSQL's SQLSTATEs below are: a server shutting down (1053, `ER_SERVER_SHUTDOWN`) and a connection the
- * server ended for inactivity past `wait_timeout` (4031, `ER_CLIENT_INTERACTION_TIMEOUT`, MySQL 8.0.24 and
- * later); too many connections (1040, `ER_CON_COUNT_ERROR`; 1203, `ER_TOO_MANY_USER_CONNECTIONS`); a
- * read-only server or transaction (1290, `ER_OPTION_PREVENTS_STATEMENT`, which `read_only` and
- * `super_read_only` give; 1836, `ER_READ_ONLY_MODE`; 1792, `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`); and a
- * full disk or table (1021, `ER_DISK_FULL`; 1114, `ER_RECORD_FILE_FULL`). Bun's client gives each as
- * `ERR_MYSQL_SERVER_ERROR` with the number as `errno`. MySQL 5.7 and MariaDB end the connection without a
- * message at a shutdown and an idle timeout, and the client gives `ERR_MYSQL_CONNECTION_CLOSED`.
+ * MySQL server errors, by number, of a server that refuses every write for now (see {@link refusalOf}), as
+ * PostgreSQL's SQLSTATEs below are, each as MySQL's error reference names it: a server shutting down (1053,
+ * `ER_SERVER_SHUTDOWN`) and a connection the server ended for inactivity past `wait_timeout` (4031,
+ * `ER_CLIENT_INTERACTION_TIMEOUT`, MySQL 8.0.24 and later); too many connections (1040, `ER_CON_COUNT_ERROR`; 1203,
+ * `ER_TOO_MANY_USER_CONNECTIONS`); a read-only server (1290, `ER_OPTION_PREVENTS_STATEMENT`, which `read_only` and
+ * `super_read_only` give for the statements the store sends: every other option that gives it governs statements
+ * the store does not send, as `secure_file_priv` governs `LOAD DATA`; 1836, `ER_READ_ONLY_MODE`, which
+ * `innodb_read_only` gives); and a full disk or tablespace (1021, `ER_DISK_FULL`, MySQL 5.7 and MariaDB; 1114,
+ * `ER_RECORD_FILE_FULL`), as `ENOSPC` is for a file store. Each holds for every connection of the server, so while it
+ * lasts no other session's write lands to start a resend, and the first one that lands after it ends does. Bun's
+ * client gives each as `ERR_MYSQL_SERVER_ERROR` with the number as `errno`. MySQL 5.7 and MariaDB end the
+ * connection without a message at a shutdown and an idle timeout, and the client gives
+ * `ERR_MYSQL_CONNECTION_CLOSED`.
  */
-const STORE_REFUSED_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1053, 4031, 1040, 1203, 1290, 1836, 1792, 1021, 1114]);
+const STORE_REFUSED_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1053, 4031, 1040, 1203, 1290, 1836, 1021, 1114]);
+
+/**
+ * MySQL server errors, by number, of a refusal that only a change of a setting ends, which no other session's
+ * landed write shows (a permission refusal, see {@link StoreRefusal}): a read-only transaction (1792,
+ * `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`). A connection takes `transaction_read_only` from the server's global
+ * value when it opens and keeps it, so one connection can refuse every write while the others land theirs: a
+ * resend on each landed write would run and be refused again for as long as that connection lives.
+ */
+const STORE_PERMISSION_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1792]);
 
 /**
  * A store can report a temporary refusal when a write must wait, such as
@@ -445,7 +458,7 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
 	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error) ? "outage" : undefined;
-	return code === "ERR_MYSQL_SERVER_ERROR" && mysqlErrnoRefusal(error) ? "outage" : undefined;
+	return code === "ERR_MYSQL_SERVER_ERROR" ? mysqlErrnoRefusal(error) : undefined;
 }
 
 /** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
@@ -456,9 +469,12 @@ function pgSqlStateRefusal(error: Error): boolean {
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
-/** Whether a MySQL server error, as Bun's client gives it, refuses writes for now (its number is `errno`). */
-function mysqlErrnoRefusal(error: Error): boolean {
-	return "errno" in error && typeof error.errno === "number" && STORE_REFUSED_MYSQL_ERRNOS.has(error.errno);
+/** The kind of refusal a MySQL server error is, as Bun's client gives it (its number is `errno`), if it is one. */
+function mysqlErrnoRefusal(error: Error): StoreRefusal | undefined {
+	const { errno } = error as { errno?: unknown };
+	if (typeof errno !== "number") return undefined;
+	if (STORE_REFUSED_MYSQL_ERRNOS.has(errno)) return "outage";
+	return STORE_PERMISSION_MYSQL_ERRNOS.has(errno) ? "permission" : undefined;
 }
 
 /**

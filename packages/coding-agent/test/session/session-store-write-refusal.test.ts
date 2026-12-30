@@ -11,7 +11,8 @@
  * timeout); MySQL 8's shutdown and idle-timeout errors; a duplicate key; and MariaDB's killed query. The
  * MySQL server errors of a server that refuses writes for now (too many connections, read-only, a full
  * disk or table) take that shape with their own numbers, as PostgreSQL's take theirs; a read-only server
- * (1290) is measured in sql-session-mysql-outage-resend.test.ts.
+ * (1290) is measured in sql-session-mysql-outage-resend.test.ts. A read-only transaction (1792), which one
+ * connection can keep while the others land writes, is a permission refusal, measured there too.
  */
 import { describe, expect, it } from "bun:test";
 import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -113,9 +114,9 @@ const cases: Array<[string, unknown, Kind]> = [
 	],
 	["a MySQL server in read-only mode (1836)", mysqlServerError(1836, "HY000", "Running in read-only mode"), "outage"],
 	[
-		"a read-only MySQL transaction (1792)",
+		"a read-only MySQL transaction (1792), which one connection keeps while the others land writes",
 		mysqlServerError(1792, "25006", "Cannot execute statement in a READ ONLY transaction."),
-		"outage",
+		"permission",
 	],
 	[
 		"a full MySQL disk (1021)",

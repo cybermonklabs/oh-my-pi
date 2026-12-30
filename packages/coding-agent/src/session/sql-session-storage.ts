@@ -602,7 +602,11 @@ interface DialectQueries {
 	lockBlobs(count: number, exclusive: boolean): Statement;
 	/** Blob rows created before `@before` that no reference row names, with their sizes. */
 	sweepCandidates: Statement;
-	/** MySQL and MariaDB: the server's `max_allowed_packet`, which bounds the blob an insert can carry. */
+	/**
+	 * MySQL and MariaDB: the server's `max_allowed_packet` as a new connection takes it (`max_packet`), which bounds
+	 * what one statement can carry, and the value of the connection that reads it (`session_packet`), which it kept
+	 * from when it opened.
+	 */
 	maxPacket: Statement | undefined;
 	/**
 	 * The reference table, `<table>_refs`: one row per session path and blob
@@ -1749,12 +1753,12 @@ const MYSQL_PACKET_HEADROOM = 1024 * 1024;
  */
 const MYSQL_STATEMENT_HEADROOM = 8 * 1024;
 /**
- * Content one statement of an append or a full write carries that goes without a look at the server's
- * `max_allowed_packet`. The store's blobs already need a server whose `max_allowed_packet` is above
- * {@link MYSQL_PACKET_HEADROOM}, which this much content and its statement fit in, so a store whose writes stay
- * under it never sends the look (one statement, read once per store).
+ * Connections a MySQL write that needs more than a connection opened before a raise of `max_allowed_packet` may hold
+ * reserves at most, closing each that holds less, before it gives up (see
+ * `SqlSessionStorageBackend.#onFittingConnection`). The pool hands out an idle connection before it dials one, and
+ * each closed one leaves it for good, so a pool runs out of short ones long before this.
  */
-const MYSQL_UNCHECKED_STATEMENT_BYTES = 64 * 1024;
+const MYSQL_FITTING_CONNECTION_TRIES = 64;
 /**
  * The path prefix of a parted blob's references: a blob larger than one row
  * takes is stored as parts, each a blob row under its own hash, and the row
@@ -3316,7 +3320,12 @@ function buildQueries(
 				`AND NOT EXISTS (SELECT 1 FROM ${refs} AS r WHERE r.sha256 = b.sha256)`,
 		),
 		// Not through `sql`, which reads `@name` as a bound value.
-		maxPacket: mysql ? { sql: "SELECT @@max_allowed_packet AS max_packet", params: [] } : undefined,
+		maxPacket: mysql
+			? {
+					sql: "SELECT @@GLOBAL.max_allowed_packet AS max_packet, @@SESSION.max_allowed_packet AS session_packet",
+					params: [],
+				}
+			: undefined,
 		createRefsTable: mysql
 			? `CREATE TABLE IF NOT EXISTS ${refs} (` +
 				`path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, PRIMARY KEY (path, sha256), ` +
@@ -3959,11 +3968,16 @@ export class SessionRenameRaceError extends Error {
 
 /**
  * A write to a MySQL or MariaDB store whose statement the server's `max_allowed_packet` cannot hold, refused before
- * anything is sent: an append of one line (one statement carries it), or a batch's or a full write's largest part. The
- * server ends the connection on a larger packet, which Bun's client gives as a closed connection
- * (`ERR_MYSQL_CONNECTION_CLOSED`, with no server error number, on MySQL 8.4 and MariaDB 11.8), an outage, so the write
- * would go again on every write another session lands and never land. This error is neither a refusal nor an
- * outage: the session keeps the entries, reports the failure once, and only its own next write tries them again.
+ * anything is sent: an append of one line (one statement carries it), or a batch's or a full write's largest part.
+ * The server refuses a larger packet with error 1153 (`ER_NET_PACKET_TOO_LARGE`) and ends the connection, which Bun's
+ * client gives as that error or as a closed connection (`ERR_MYSQL_CONNECTION_CLOSED`, with no server error number,
+ * on MySQL 8.4 and MariaDB 11.8), an outage, so the write would go again on every write another session lands and
+ * never land. Every write is checked, a resend too, and a write the last value read refuses reads the value again
+ * first, so a write the operator's raise lets through is sent (see `SqlSessionStorageBackend.#refuseOversizedStatement`).
+ * This error is neither a refusal nor an outage: the session keeps the entries in memory alone, reports the failure
+ * once, and only its own next write, or its close, tries them again. Nothing else holds them, so a process that exits
+ * before one of those writes lands loses them; the message says so, and the session's close rejects with an
+ * error that holds this one and its words.
  */
 export class SessionWriteTooLargeError extends Error {
 	readonly path: string;
@@ -3974,7 +3988,7 @@ export class SessionWriteTooLargeError extends Error {
 
 	constructor(path: string, bytes: number, maxAllowedPacket: number) {
 		super(
-			`Session write to ${path} needs a statement of ${bytes} bytes of content, which the server's max_allowed_packet of ${maxAllowedPacket} bytes cannot hold with the ${MYSQL_STATEMENT_HEADROOM} bytes the statement takes beside it; nothing was sent. Raise max_allowed_packet on the server.`,
+			`Session write to ${path} was not saved: it needs a statement of ${bytes} bytes of content, which the server's max_allowed_packet of ${maxAllowedPacket} bytes cannot hold with the ${MYSQL_STATEMENT_HEADROOM} bytes the statement takes beside it, so nothing was sent. The session keeps the entries in memory and tries them again on its next write; they are lost if the process exits first. Raise max_allowed_packet on the server.`,
 		);
 		this.name = "SessionWriteTooLargeError";
 		this.path = path;
@@ -4003,6 +4017,25 @@ export class SessionAppendUnverifiedError extends Error {
 	}
 }
 
+/**
+ * What the store knows of the appends to one path that may have landed (see
+ * `SqlSessionStorageBackend.#mayHaveLanded`).
+ */
+interface LandingMark {
+	/**
+	 * Whole lines a read-back found landed that the session has not been told of: the session's next append to the
+	 * path starts with them, and they are not sent again. It changes only when an append's answer comes, so an append
+	 * that fails again leaves it as it was for the one after it.
+	 */
+	stored: string;
+	/**
+	 * The last append whose statements ran and whose transaction then failed before its commit's answer came: the
+	 * byte its text starts at if it landed, as its own transaction read it, and that text. The next append reads that
+	 * range back before it sends anything.
+	 */
+	unknown?: { at: number; text: string };
+}
+
 /** The `id` field of a JSONL line, when it parses as an object with a string `id`. */
 function lineId(line: string): string | undefined {
 	let record: unknown;
@@ -4018,10 +4051,13 @@ function lineId(line: string): string | undefined {
 
 /**
  * Of the whole lines `text` starts with, how many `stored` starts with, line for line, each told by its entry's id
- * (its `id` field): the count, the characters of `text` they take, and the bytes `stored` holds for them. A stored
- * line counts only when whole (it ends in a newline), and only while every line before it did.
+ * (its `id` field): the count, the characters of `text` and of `stored` they take, and the bytes `stored` holds for
+ * them. A stored line counts only when whole (it ends in a newline), and only while every line before it did.
  */
-function storedLeadingLines(text: string, stored: string): { lines: number; chars: number; storedBytes: number } {
+function storedLeadingLines(
+	text: string,
+	stored: string,
+): { lines: number; chars: number; storedChars: number; storedBytes: number } {
 	let lines = 0;
 	let chars = 0;
 	let storedBytes = 0;
@@ -4037,7 +4073,23 @@ function storedLeadingLines(text: string, stored: string): { lines: number; char
 		chars = end + 1;
 		at = storedEnd + 1;
 	}
-	return { lines, chars, storedBytes };
+	return { lines, chars, storedChars: at, storedBytes };
+}
+
+/**
+ * Whether a MySQL write's `error`, as Bun's client gives it, leaves the server's `max_allowed_packet` as the store
+ * last read it in doubt: a packet the connection refused as too large (1153, `ER_NET_PACKET_TOO_LARGE`), or a closed
+ * connection, after which the pool dials a new one that takes the server's present value.
+ */
+function packetLimitInDoubt(error: unknown): boolean {
+	return (error as { code?: unknown } | undefined)?.code === "ERR_MYSQL_CONNECTION_CLOSED" || isPacketTooLarge(error);
+}
+
+/** Whether `error`, as Bun's client gives it, is MySQL's packet too large (1153, `ER_NET_PACKET_TOO_LARGE`). */
+function isPacketTooLarge(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const { code, errno } = error as { code?: unknown; errno?: unknown };
+	return code === "ERR_MYSQL_SERVER_ERROR" && errno === 1153;
 }
 
 /** Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. */
@@ -4872,15 +4924,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #checkTables}), only by the prefix test, which scans the table.
 	 */
 	#scopeReads: "range" | "scan" = "range";
-	/** MySQL's or MariaDB's `max_allowed_packet` on this server, once read (see {@link #maxPacket}). */
-	#maxPacketBytes: Promise<number> | undefined;
 	/**
-	 * Paths whose last append ran its statements and then failed before the server's answer to its commit came: the
-	 * commit may have landed, as when the connection is lost after the commit is sent. The next append to such a path
-	 * reads back what the store holds where it lands first, and sends only the entries the store lacks (see
-	 * {@link #unsentPart}).
+	 * MySQL's or MariaDB's `max_allowed_packet` as the server gives a new connection, once read (see
+	 * {@link #maxPacket}); read again before a write it refuses is refused, and after a write is refused for its
+	 * size or meets a closed connection.
 	 */
-	readonly #mayHaveLanded = new Set<string>();
+	#maxPacketBytes: Promise<number> | undefined;
+	/** The value {@link #maxPacketBytes} last gave. */
+	#lastPacket: number | undefined;
+	/**
+	 * The most a write's statement may need and still go on any pooled connection, once the store learned that a
+	 * pooled connection may hold less than the server's present `max_allowed_packet` (a connection keeps the value it
+	 * opened with): the value before a raise a read found, the value of a reading connection that held less, or less
+	 * than a statement a connection refused as too large. A write whose statement needs more runs on a connection
+	 * whose own value holds it (see {@link #onFittingConnection}).
+	 */
+	#packetBeforeRaise: number | undefined;
+	/**
+	 * Paths an append may have landed on (its statements ran, and its transaction then failed before the server's
+	 * answer to its commit came, as when the connection is lost after the commit is sent), each with what is known
+	 * of it ({@link LandingMark}). The next append to such a path reads back what the store holds where that append
+	 * landed first, and sends only the entries the store lacks (see {@link #unsentPart}).
+	 */
+	readonly #mayHaveLanded = new Map<string, LandingMark>();
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
 	readonly #maxRowBlobBytes: number;
 	/** The `pgAppendStatementBytes` option, or {@link PG_APPEND_STATEMENT_BYTES}. */
@@ -6129,22 +6195,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * transaction within that bound. MariaDB with `innodb_rollback_on_timeout`
 	 * ON may already have rolled the transaction back (see {@link retryLockRefusals}).
 	 * A SQLite claim has no lease row. `BEGIN IMMEDIATE` excludes other writers
-	 * and the OS lock excludes other claimants.
+	 * and the OS lock excludes other claimants. `packet` is the most one of the
+	 * write's statements needs of MySQL's `max_allowed_packet`, when known (see
+	 * {@link #transaction}).
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		packet?: number,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work);
+		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, packet);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 		for (;;) {
 			try {
-				await this.#transaction(operation, async transaction => {
-					await this.#runFences(transaction, lease, fences, deadline);
-					await work(transaction);
-				});
+				await this.#transaction(
+					operation,
+					async transaction => {
+						await this.#runFences(transaction, lease, fences, deadline);
+						await work(transaction);
+					},
+					packet,
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof FenceLockRefused)) throw err;
@@ -6212,15 +6285,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * append statement ({@link DialectQueries.pgAppend}) and `COMMIT` is the
 	 * third round trip. A PostgreSQL fence timeout aborts the write while
 	 * keeping any claim. A noncanonical session id uses
-	 * {@link #fencedTransaction} with bound values.
+	 * {@link #fencedTransaction} with bound values. `packet` is as
+	 * {@link #fencedTransaction} takes it.
 	 */
 	async #appendTransaction(
 		operation: "append" | "appendBatch",
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		packet?: number,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work);
+		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work, packet);
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
 		let after: string[] = [];
 		if (lease && fence) {
@@ -7099,17 +7174,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Run `work` in one transaction. On SQLite it opens with `BEGIN IMMEDIATE`,
 	 * taking the write lock up front, so a writer in another process makes it
 	 * wait (busy timeout) or fail before anything ran. On PostgreSQL it is a
-	 * write of {@link #postgres}. On PostgreSQL and MySQL a transaction the
-	 * database aborts as a deadlock victim, or on MariaDB as a write conflict,
-	 * runs again; each one recomputes everything under its own locks. A
-	 * refused read-only default is no conflict and does not run again.
+	 * write of {@link #postgres}. On MySQL it is {@link #mysqlTransaction},
+	 * which takes `packet`, the most one of the write's statements needs of
+	 * the server's `max_allowed_packet`, when known. On PostgreSQL and MySQL a
+	 * transaction the database aborts as a deadlock victim, or on MariaDB as a
+	 * write conflict, runs again; each one recomputes everything under its own
+	 * locks. A refused read-only default is no conflict and does not run again.
 	 */
 	#transaction(
 		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		packet?: number,
 	): Promise<void> {
 		if (this.#adapter === "postgres") return this.#retryConflicts(() => this.#postgres(operation, "write", work));
-		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
+		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet);
 		return this.#exclusive(async () => {
 			await this.#client.unsafe("BEGIN IMMEDIATE");
 			try {
@@ -7137,6 +7215,96 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 		});
+	}
+
+	/**
+	 * {@link #transaction} on MySQL and MariaDB: in the client's `transaction()`, or, for a write whose statement needs
+	 * more than a pooled connection may hold (`packet` above {@link #packetBeforeRaise}), on a connection whose own
+	 * value holds it ({@link #onFittingConnection}). A write that meets a packet too large or a closed connection
+	 * ({@link packetLimitInDoubt}) drops the value read, so the next write reads it again; after a packet too large,
+	 * a write that needs as much as this one runs on a fitting connection.
+	 */
+	async #mysqlTransaction(
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		packet: number | undefined,
+	): Promise<void> {
+		try {
+			await this.#retryConflicts(() => {
+				const fits = this.#packetBeforeRaise;
+				return packet !== undefined && fits !== undefined && packet > fits && this.#client.reserve
+					? this.#onFittingConnection(packet, work)
+					: this.#client.transaction(work);
+			});
+		} catch (err) {
+			if (packetLimitInDoubt(err)) {
+				this.#maxPacketBytes = undefined;
+				if (packet !== undefined && isPacketTooLarge(err)) {
+					this.#packetBeforeRaise = Math.min(this.#packetBeforeRaise ?? packet - 1, packet - 1);
+				}
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * Run a MySQL write's `work` in one transaction on a connection whose own `max_allowed_packet` holds `packet`
+	 * ({@link #fittingConnection}). The transaction opens with `START TRANSACTION` and ends with `COMMIT`, or with
+	 * `ROLLBACK` when `work` throws; a connection whose `COMMIT` or `ROLLBACK` fails is closed, so no caller gets it
+	 * with the transaction open.
+	 */
+	async #onFittingConnection(
+		packet: number,
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+	): Promise<void> {
+		const connection = await this.#fittingConnection(packet);
+		try {
+			await connection.unsafe("START TRANSACTION");
+			await work(connection);
+		} catch (err) {
+			try {
+				await connection.unsafe("ROLLBACK");
+			} catch {
+				await connection.close().catch(() => undefined);
+				throw err;
+			}
+			await connection.release();
+			throw err;
+		}
+		try {
+			await connection.unsafe("COMMIT");
+		} catch (err) {
+			await connection.close().catch(() => undefined);
+			throw err;
+		}
+		await connection.release();
+	}
+
+	/**
+	 * A reserved MySQL connection whose own `max_allowed_packet` holds `packet`. A connection keeps the value it
+	 * opened with, and the pool hands out an idle one before it dials one, so each reserved connection that holds less
+	 * is closed: the pool drops it for good, and dials a new one, which takes the server's present value, once no idle
+	 * one is left. Gives up after {@link MYSQL_FITTING_CONNECTION_TRIES} connections.
+	 */
+	async #fittingConnection(packet: number): Promise<SqlSessionStorageReservedConnection> {
+		for (let tries = 0; tries < MYSQL_FITTING_CONNECTION_TRIES; tries++) {
+			const connection = await (this.#client.reserve?.() ??
+				Promise.reject(new StoreError("SqlSessionStorage: a fitting MySQL connection needs reserve()")));
+			let held: number;
+			try {
+				const [row] = (await connection.unsafe("SELECT @@SESSION.max_allowed_packet AS session_packet")) as Array<{
+					session_packet?: unknown;
+				}>;
+				held = Number(row?.session_packet);
+			} catch (err) {
+				await connection.close().catch(() => undefined);
+				throw err;
+			}
+			if (held >= packet) return connection;
+			await connection.close();
+		}
+		throw new StoreError(
+			`SqlSessionStorage: none of ${MYSQL_FITTING_CONNECTION_TRIES} MySQL connections holds a statement of ${packet} bytes`,
+		);
 	}
 
 	/**
@@ -8409,7 +8577,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// Each part goes in a statement of its own, and no part is longer than PART_BYTES (see #replaceParts).
-		await this.#refuseOversizedStatement("writeFull", path, Math.min(bytes.byteLength, PART_BYTES));
+		const packet = await this.#refuseOversizedStatement("writeFull", path, Math.min(bytes.byteLength, PART_BYTES));
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(content);
@@ -8418,16 +8586,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes);
-				await this.#setIdRow(transaction, path, sid);
-				await this.#setSpendRow(transaction, path, mtimeMs, spend);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
+			this.#fencedTransaction(
+				"writeFull",
+				fences,
+				async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes);
+					await this.#setIdRow(transaction, path, sid);
+					await this.#setSpendRow(transaction, path, mtimeMs, spend);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				},
+				packet,
+			),
 		);
 	}
 
@@ -8454,7 +8627,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		spend?: SessionSpend,
 	): Promise<void> {
 		// Each staged part goes in a statement of its own, and no part is longer than PART_BYTES (see utf8Parts).
-		await this.#refuseOversizedStatement("writeFullStream", path, Math.min(byteLength, PART_BYTES));
+		const packet = await this.#refuseOversizedStatement("writeFullStream", path, Math.min(byteLength, PART_BYTES));
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
@@ -8462,7 +8635,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work);
+			await this.#fencedTransaction("writeFullStream", fences, work, packet);
 		};
 		try {
 			let staged = 0;
@@ -8686,61 +8859,71 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const summary = this.#spendSummary(spend);
 		// A line appended alone is one part of its own length, which one statement carries.
-		await this.#refuseOversizedStatement("append", path, Buffer.byteLength(line, "utf8"));
+		const packet = await this.#refuseOversizedStatement("append", path, Buffer.byteLength(line, "utf8"));
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		// Whether the attempt ran its statements: its transaction failing after them may be a commit that landed.
-		let ran = false;
+		// The attempt that ran its statements, where its text lands: its transaction failing after them may be a commit
+		// that landed.
+		let attempt: LandingMark["unknown"];
+		// What stays of the path's landing mark once this append's answer comes (see #unsentPart).
+		let stays: string | undefined;
 		try {
 			await this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction("append", fences, async transaction => {
-					if (ran) this.#mayHaveLanded.add(path);
-					ran = false;
-					const unsent = await this.#unsentPart(transaction, path, expectedSize, line);
-					if (!unsent) return;
-					const { text, expectedSize: at } = unsent;
-					const values = { path, content: text, mtime: mtimeMs, len: Buffer.byteLength(text, "utf8") };
-					if (this.#adapter === "postgres") {
-						const parts = values.len > 0 ? [{ offset: 0, content: text }] : [];
-						await this.#pgAppendRows(transaction, {
-							path,
-							parts,
-							len: values.len,
-							mtimeMs,
-							expectedSize: at,
-							summary,
-							named,
-							allowGone,
-							head: () => text,
-						});
-						ran = true;
-						return;
-					}
-					this.#wrote(path);
-					await this.#checkAppendSize(transaction, path, at);
-					// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
-					const answers: SqlSessionStorageResult[] = [];
-					for (const query of this.#q.append)
-						answers.push(await run(transaction, query, { ...values, now: Date.now() }));
-					// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
-					if (this.#ids && values.len > 0) {
-						const landed = await this.#appendedAt(transaction, path, values.len, at, answers[0]);
-						if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, text);
-					}
-					// The spend summary, after the row grew: an append without one leaves the row, its time now another.
-					if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
-					await this.#addRefs(transaction, path, named, allowGone);
-					ran = true;
-				}),
+				this.#appendTransaction(
+					"append",
+					fences,
+					async transaction => {
+						this.#mayHaveLandedAt(path, attempt);
+						attempt = undefined;
+						const unsent = await this.#unsentPart(transaction, path, expectedSize, line);
+						stays = unsent.stays;
+						if (unsent.text === undefined) return;
+						const { text, expectedSize: at } = unsent;
+						const values = { path, content: text, mtime: mtimeMs, len: Buffer.byteLength(text, "utf8") };
+						if (this.#adapter === "postgres") {
+							const parts = values.len > 0 ? [{ offset: 0, content: text }] : [];
+							const landed = await this.#pgAppendRows(transaction, {
+								path,
+								parts,
+								len: values.len,
+								mtimeMs,
+								expectedSize: at,
+								summary,
+								named,
+								allowGone,
+								head: () => text,
+							});
+							if (values.len > 0) attempt = { at: landed, text };
+							return;
+						}
+						this.#wrote(path);
+						await this.#checkAppendSize(transaction, path, at);
+						// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
+						const answers: SqlSessionStorageResult[] = [];
+						for (const query of this.#q.append)
+							answers.push(await run(transaction, query, { ...values, now: Date.now() }));
+						// Where the line landed: the id row rule's, and the read-back's should the commit's answer not come.
+						const landed =
+							values.len > 0 ? await this.#appendedAt(transaction, path, values.len, at, answers[0]) : undefined;
+						// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
+						if (this.#ids && landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, text);
+						// The spend summary, after the row grew: an append without one leaves the row, its time now another.
+						if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
+						await this.#addRefs(transaction, path, named, allowGone);
+						if (landed !== undefined) attempt = { at: landed, text };
+					},
+					packet,
+				),
 			);
 		} catch (err) {
-			if (ran) this.#mayHaveLanded.add(path);
+			this.#mayHaveLandedAt(path, attempt);
 			throw err;
 		}
+		this.#settleLandingMark(path, stays);
 	}
 
 	/**
@@ -8763,9 +8946,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Throws, so the transaction rolls back: {@link SessionWriteConflictError}
 	 * when the size check found another size, as {@link #checkAppendSize}
 	 * does, and {@link BlobsGoneError} for a blob of this store's that a
-	 * delete took, unless `allowGone`, as {@link #addRefs} does.
+	 * delete took, unless `allowGone`, as {@link #addRefs} does. Returns the
+	 * byte the parts start at, the session's old length, which the statement
+	 * answers with no statement more.
 	 */
-	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
+	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<number> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new StoreError("SqlSessionStorage: a PostgreSQL append statement on another engine");
@@ -8817,17 +9002,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
+		return landed;
 	}
 
 	/**
-	 * Where an append of `len` bytes to `path` landed, for the id row rule, in
-	 * the append's transaction on SQLite and MySQL: SQLite's first statement
-	 * returns the grown `byte_len` (`first`, see {@link DialectQueries.append}).
-	 * MySQL's return nothing: on a store that claims sessions the size check
-	 * before the append already read the size under the row lock and found
-	 * `expectedSize` (see {@link #checkAppendSize}); on any other the size is
-	 * read here, under the row lock the append took, one statement more.
-	 * `undefined` when not known.
+	 * Where an append of `len` bytes to `path` landed, in the append's
+	 * transaction on SQLite and MySQL, for the id row rule and for the read-back
+	 * of an append whose commit's answer does not come ({@link #unsentPart}):
+	 * SQLite's first statement returns the grown `byte_len` (`first`, see
+	 * {@link DialectQueries.append}). MySQL's return nothing: on a store that
+	 * claims sessions the size check before the append already read the size
+	 * under the row lock and found `expectedSize` (see {@link #checkAppendSize});
+	 * on any other the size is read here, under the row lock the append took,
+	 * one statement more. `undefined` when the path has no row, where the
+	 * append stored nothing.
 	 */
 	async #appendedAt(
 		transaction: SqlSessionStorageTransaction,
@@ -9206,51 +9394,81 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * The largest blob one row of the table holds: the `maxBlobBytes` option,
 	 * else {@link MAX_BLOB_BYTES}, or less where MySQL's or MariaDB's
-	 * `max_allowed_packet` is smaller (see {@link #maxPacket}).
+	 * `max_allowed_packet` is smaller (see {@link #maxPacket}), or a pooled
+	 * connection may still hold less ({@link #packetBeforeRaise}): a blob
+	 * insert runs on any pooled connection.
 	 */
 	maxBlobBytes(): Promise<number> {
 		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);
 		const query = this.#q.maxPacket;
 		if (!query) return Promise.resolve(bound);
-		return this.#maxPacket("blob.insert", query).then(packet => Math.min(bound, packet - MYSQL_PACKET_HEADROOM));
+		return this.#maxPacket("blob.insert", query).then(packet =>
+			Math.min(bound, Math.min(packet, this.#packetBeforeRaise ?? packet) - MYSQL_PACKET_HEADROOM),
+		);
 	}
 
 	/**
-	 * MySQL's or MariaDB's `max_allowed_packet` (16 MiB by default on MariaDB, 64 MiB on MySQL 8, 4 MiB on MySQL
-	 * 5.7). Read once, by whichever write needs it first; a failed read is tried again by the next call. On a store
-	 * whose open is pending (see {@link awaitOpen}), the read waits for it, so a server that refuses the connection
-	 * fails the open, worded as the refusal at start-up, before this sends anything.
+	 * MySQL's or MariaDB's `max_allowed_packet` as a new connection takes it (16 MiB by default on MariaDB, 64 MiB on
+	 * MySQL 8, 4 MiB on MySQL 5.7). Read by whichever write needs it first, and kept until a write drops it (see
+	 * {@link #refuseOversizedStatement} and {@link #mysqlTransaction}); a failed read is tried again by the next call.
+	 * Each read notes what it says of the pooled connections ({@link #notePacket}). On a store whose open is pending
+	 * (see {@link awaitOpen}), the read waits for it, so a server that refuses the connection fails the open, worded
+	 * as the refusal at start-up, before this sends anything.
 	 */
 	#maxPacket(operation: PgOperation, query: Statement): Promise<number> {
 		const opening = this.#pendingOpen();
 		if (opening) return opening.then(() => this.#maxPacket(operation, query));
-		this.#maxPacketBytes ??= this.#exclusive(() => this.#readOne(operation, query, {})).then(
+		if (this.#maxPacketBytes) return this.#maxPacketBytes;
+		const reading: Promise<number> = this.#exclusive(() => this.#readOne(operation, query, {})).then(
 			rows => {
-				const packet = Number((rows as Array<{ max_packet?: unknown }>)[0]?.max_packet);
+				const [row] = rows as Array<{ max_packet?: unknown; session_packet?: unknown }>;
+				const packet = Number(row?.max_packet);
 				if (!Number.isFinite(packet) || packet <= 0) {
 					throw new StoreError("SqlSessionStorage: the server answered no max_allowed_packet");
 				}
+				this.#notePacket(packet, Number(row?.session_packet));
 				return packet;
 			},
 			err => {
-				this.#maxPacketBytes = undefined;
+				if (this.#maxPacketBytes === reading) this.#maxPacketBytes = undefined;
 				throw err;
 			},
 		);
-		return this.#maxPacketBytes;
+		this.#maxPacketBytes = reading;
+		return reading;
+	}
+
+	/**
+	 * Note a read of `max_allowed_packet`: the server's value, `packet`, and the reading connection's own, `held`. A
+	 * value above the last one read, or a reading connection that holds less than the server's, means a pooled
+	 * connection may hold less than `packet` ({@link #packetBeforeRaise}).
+	 */
+	#notePacket(packet: number, held: number): void {
+		const last = this.#lastPacket;
+		let fits = this.#packetBeforeRaise;
+		if (last !== undefined && packet > last) fits = Math.min(fits ?? last, last);
+		if (Number.isFinite(held) && held > 0 && held < packet) fits = Math.min(fits ?? held, held);
+		this.#packetBeforeRaise = fits;
+		this.#lastPacket = packet;
 	}
 
 	/**
 	 * Refuse, before anything of it is sent, a write to `path` on MySQL or MariaDB one of whose statements carries
 	 * `bytes` of content that the server's `max_allowed_packet` cannot hold with {@link MYSQL_STATEMENT_HEADROOM}
-	 * beside it ({@link SessionWriteTooLargeError}). Content of at most {@link MYSQL_UNCHECKED_STATEMENT_BYTES} goes
-	 * without the look.
+	 * beside it ({@link SessionWriteTooLargeError}). Every write is checked, whatever its size. A value read before
+	 * that refuses it is read again first, so a raise since that read lets the write through, and only a write the
+	 * value read now refuses too is refused. Returns what the statement needs of the packet, for
+	 * {@link #transaction}, on MySQL and MariaDB.
 	 */
-	async #refuseOversizedStatement(operation: PgOperation, path: string, bytes: number): Promise<void> {
+	async #refuseOversizedStatement(operation: PgOperation, path: string, bytes: number): Promise<number | undefined> {
 		const query = this.#q.maxPacket;
-		if (!query || bytes <= MYSQL_UNCHECKED_STATEMENT_BYTES) return;
+		if (!query) return undefined;
+		const need = bytes + MYSQL_STATEMENT_HEADROOM;
+		if (need <= (await this.#maxPacket(operation, query))) return need;
+		this.#maxPacketBytes = undefined;
 		const packet = await this.#maxPacket(operation, query);
-		if (bytes + MYSQL_STATEMENT_HEADROOM > packet) throw new SessionWriteTooLargeError(path, bytes, packet);
+		if (need <= packet) return need;
+		throw new SessionWriteTooLargeError(path, bytes, packet);
 	}
 
 	/** Of `hashes`, the ones the table holds, each with its size; reads no blob's bytes. */
@@ -9482,7 +9700,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let len = 0;
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
 		// Each part goes in a statement of its own, and no part is longer than PART_BYTES (see appendedParts).
-		await this.#refuseOversizedStatement("appendBatch", path, Math.min(len, PART_BYTES));
+		const packet = await this.#refuseOversizedStatement("appendBatch", path, Math.min(len, PART_BYTES));
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -9503,139 +9721,181 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const pgParts = pgPartsOf(lines);
 		// What a statement of the transaction's last attempt threw, which rolled it back before COMMIT.
 		let statementFailure: { error: unknown } | undefined;
-		// Whether the attempt ran its statements: its transaction failing after them may be a commit that landed.
-		let ran = false;
+		// The attempt that ran its statements, where its text lands: its transaction failing after them may be a commit
+		// that landed.
+		let attempt: LandingMark["unknown"];
+		// What stays of the path's landing mark once this batch's answer comes (see #unsentPart).
+		let stays: string | undefined;
 		try {
 			await this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction("appendBatch", fences, async transaction => {
-					statementFailure = undefined;
-					if (ran) this.#mayHaveLanded.add(path);
-					ran = false;
-					// The lines a landed append already stored are not sent again (see #unsentPart); a read that fails
-					// refuses the batch as it is, which is no statement of the batch rolled back.
-					let sent = lines;
-					let sentLen = len;
-					let sentPgParts = pgParts;
-					let at = expectedSize;
-					if (this.#mayHaveLanded.has(path)) {
-						const unsent = await this.#unsentPart(transaction, path, expectedSize, lines.join(""));
-						if (!unsent) return;
-						if (unsent.expectedSize !== expectedSize) {
-							sent = [unsent.text];
-							sentLen = Buffer.byteLength(unsent.text, "utf8");
-							sentPgParts = pgPartsOf(sent);
-							at = unsent.expectedSize;
-						}
-					}
-					try {
-						if (sentPgParts) {
-							await this.#pgAppendRows(transaction, {
-								path,
-								parts: sentPgParts,
-								len: sentLen,
-								mtimeMs,
-								expectedSize: at,
-								summary,
-								named,
-								allowGone,
-								head: () => appendedHead(sent),
-							});
-							ran = true;
-							return;
-						}
-						this.#wrote(path);
-						await this.#checkAppendSize(transaction, path, at);
-						const [grown] = (await run(transaction, this.#q.growRow, {
-							path,
-							mtime: mtimeMs,
-							len: sentLen,
-						})) as SizeRow[];
-						const size =
-							this.#adapter === "mysql"
-								? await this.#lockSize(transaction, path)
-								: grown
-									? this.#measured(path, grown.byte_len)
-									: null;
-						if (size === null) throw new StoreError(`SqlSessionStorage: an append batch found no row of ${path}`);
-						let offset = size - sentLen;
-						const inWindow = this.#ids && sentLen > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
-						let head = "";
-						for (const part of appendedParts(sent)) {
-							if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
-								head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+				this.#appendTransaction(
+					"appendBatch",
+					fences,
+					async transaction => {
+						statementFailure = undefined;
+						this.#mayHaveLandedAt(path, attempt);
+						attempt = undefined;
+						// The lines a landed append already stored are not sent again (see #unsentPart); a read that fails
+						// refuses the batch as it is, which is no statement of the batch rolled back.
+						let sent = lines;
+						let sentLen = len;
+						let sentPgParts = pgParts;
+						let at = expectedSize;
+						if (this.#mayHaveLanded.has(path)) {
+							const joined = lines.join("");
+							const unsent = await this.#unsentPart(transaction, path, expectedSize, joined);
+							stays = unsent.stays;
+							if (unsent.text === undefined) return;
+							if (unsent.text !== joined) {
+								sent = [unsent.text];
+								sentLen = Buffer.byteLength(unsent.text, "utf8");
+								sentPgParts = pgPartsOf(sent);
+								at = unsent.expectedSize;
 							}
-							// On SQLite each part's rowid comes from the clock read here (see partRowids).
-							await run(transaction, this.#q.insertPart, {
+						}
+						try {
+							if (sentPgParts) {
+								const landed = await this.#pgAppendRows(transaction, {
+									path,
+									parts: sentPgParts,
+									len: sentLen,
+									mtimeMs,
+									expectedSize: at,
+									summary,
+									named,
+									allowGone,
+									head: () => appendedHead(sent),
+								});
+								if (sentLen > 0) attempt = { at: landed, text: sent.join("") };
+								return;
+							}
+							this.#wrote(path);
+							await this.#checkAppendSize(transaction, path, at);
+							const [grown] = (await run(transaction, this.#q.growRow, {
 								path,
-								offset,
-								content: part.content,
-								now: Date.now(),
-							});
-							offset += part.bytes;
+								mtime: mtimeMs,
+								len: sentLen,
+							})) as SizeRow[];
+							const size =
+								this.#adapter === "mysql"
+									? await this.#lockSize(transaction, path)
+									: grown
+										? this.#measured(path, grown.byte_len)
+										: null;
+							if (size === null)
+								throw new StoreError(`SqlSessionStorage: an append batch found no row of ${path}`);
+							let offset = size - sentLen;
+							const inWindow = this.#ids && sentLen > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
+							let head = "";
+							for (const part of appendedParts(sent)) {
+								if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
+									head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+								}
+								// On SQLite each part's rowid comes from the clock read here (see partRowids).
+								await run(transaction, this.#q.insertPart, {
+									path,
+									offset,
+									content: part.content,
+									now: Date.now(),
+								});
+								offset += part.bytes;
+							}
+							// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
+							if (inWindow) {
+								await this.#idRowOfAppend(transaction, path, size - sentLen, head);
+							}
+							// The spend summary of the last line, after the row grew.
+							if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
+							await this.#addRefs(transaction, path, named, allowGone);
+							if (sentLen > 0) attempt = { at: size - sentLen, text: sent.join("") };
+						} catch (err) {
+							statementFailure = { error: err };
+							throw err;
 						}
-						// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
-						if (inWindow) {
-							await this.#idRowOfAppend(transaction, path, size - sentLen, head);
-						}
-						// The spend summary of the last line, after the row grew.
-						if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
-						await this.#addRefs(transaction, path, named, allowGone);
-						ran = true;
-					} catch (err) {
-						statementFailure = { error: err };
-						throw err;
-					}
-				}),
+					},
+					packet,
+				),
 			);
 		} catch (err) {
-			if (ran) this.#mayHaveLanded.add(path);
+			this.#mayHaveLandedAt(path, attempt);
 			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
 			throw err;
 		}
+		this.#settleLandingMark(path, stays);
 	}
 
 	/**
 	 * What of `text`, the whole JSONL lines an append sends to `path` at `expectedSize`, the store does not hold yet,
-	 * when an earlier append to `path` may have landed ({@link #mayHaveLanded}). Under the session row's lock
-	 * ({@link #lockSize}), the bytes the store holds from `expectedSize` on, as many as `text` takes, are read back;
-	 * the lines `text` starts with that the store holds there, line for line, each told by its entry's id, are not
-	 * sent again. The table has no key on an entry's id, so this read stands in for one: the store's index rolled
-	 * back the failed append, so `expectedSize` is where it would have landed. Returns the rest of `text` and the size
-	 * it lands at, or `undefined` when the store holds every line. A store that holds nothing past `expectedSize`, or
-	 * other lines there, holds none of them, and the append is sent whole. The mark is cleared once the read accounts
-	 * for what the store holds past `expectedSize`; it stays only while the store holds every line of `text` and more
-	 * past them, which the next append reads in turn. A read that fails refuses the append
-	 * ({@link SessionAppendUnverifiedError}): what the store holds is unknown, so nothing is sent.
+	 * when an earlier append to `path` may have landed ({@link #mayHaveLanded}). The table has no key on an entry's
+	 * id, so this read stands in for one. First, the last append whose commit's answer did not come is read back,
+	 * under the session row's lock ({@link #lockSize}), which waits for that commit if the server still runs it:
+	 * the bytes from where that append's own transaction found its text landing, as many as the text takes, compared
+	 * byte for byte. Another writer may have appended before it, on a store that claims none, so that place need not
+	 * be `expectedSize`. Its text found there is added to the mark's stored lines; what the read found answers for
+	 * that append whatever this one meets. Then the lines `text` starts with that the stored lines start with, line
+	 * for line, each told by its entry's id, are not sent again. Returns the rest of `text` and the size it lands at
+	 * (`text` undefined when the store holds every line), and what stays of the stored lines once this append's
+	 * answer comes (`stays`, undefined when the path has no mark): the stored lines past `text`, when the store holds
+	 * more than `text`, which the next append reads in turn; none once `text` has lines past them. A read that fails
+	 * refuses the append ({@link SessionAppendUnverifiedError}): what the store holds is unknown, so nothing is sent.
 	 */
 	async #unsentPart(
 		transaction: SqlSessionStorageTransaction,
 		path: string,
 		expectedSize: number | undefined,
 		text: string,
-	): Promise<{ text: string; expectedSize: number | undefined } | undefined> {
-		if (!this.#mayHaveLanded.has(path) || text.length === 0) return { text, expectedSize };
-		let size: number | null;
-		let stored = "";
-		try {
-			size = await this.#lockSize(transaction, path);
-			if (size !== null && expectedSize !== undefined && size > expectedSize) {
-				const span = Math.min(size - expectedSize, Buffer.byteLength(text, "utf8"));
-				const rows = (await run(transaction, this.#q.readRange, {
-					path,
-					...readFromBounds(expectedSize, span),
-				})) as Array<{ bytes: Uint8Array | null }>;
-				const sink = new ConcatSink();
-				for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
-				stored = utf8DecoderKeepingBom.decode(sink.flush() ?? new Uint8Array(0));
+	): Promise<{ text?: string; expectedSize: number | undefined; stays?: string }> {
+		const mark = this.#mayHaveLanded.get(path);
+		if (!mark || text.length === 0) return { text, expectedSize };
+		const unknown = mark.unknown;
+		if (unknown) {
+			let landed: boolean;
+			try {
+				landed = await this.#holdsAt(transaction, path, unknown.at, unknown.text);
+			} catch (err) {
+				throw new SessionAppendUnverifiedError(path, err);
 			}
-		} catch (err) {
-			throw new SessionAppendUnverifiedError(path, err);
+			mark.unknown = undefined;
+			if (landed) mark.stored += unknown.text;
 		}
-		const held = storedLeadingLines(text, stored);
+		if (mark.stored.length === 0) {
+			this.#mayHaveLanded.delete(path);
+			return { text, expectedSize };
+		}
+		const held = storedLeadingLines(text, mark.stored);
 		const rest = text.slice(held.chars);
+		const stays = rest.length > 0 ? "" : mark.stored.slice(held.storedChars);
 		const at = expectedSize === undefined ? undefined : expectedSize + held.storedBytes;
-		if (rest.length > 0 || size === null || at === undefined || size <= at) this.#mayHaveLanded.delete(path);
-		return rest.length === 0 ? undefined : { text: rest, expectedSize: at };
+		return rest.length === 0 ? { expectedSize: at, stays } : { text: rest, expectedSize: at, stays };
+	}
+
+	/** Whether `path` holds `text` from byte `at` on, read under the session row's lock ({@link #lockSize}). */
+	async #holdsAt(transaction: SqlSessionStorageTransaction, path: string, at: number, text: string): Promise<boolean> {
+		const bytes = Buffer.byteLength(text, "utf8");
+		const size = await this.#lockSize(transaction, path);
+		if (size === null || size < at + bytes) return false;
+		const rows = (await run(transaction, this.#q.readRange, { path, ...readFromBounds(at, bytes) })) as Array<{
+			bytes: Uint8Array | null;
+		}>;
+		const sink = new ConcatSink();
+		for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
+		return utf8DecoderKeepingBom.decode(sink.flush() ?? new Uint8Array(0)) === text;
+	}
+
+	/** Note that `attempt`, an append to `path` whose statements ran, may have landed (see {@link #mayHaveLanded}). */
+	#mayHaveLandedAt(path: string, attempt: LandingMark["unknown"]): void {
+		if (!attempt) return;
+		const mark = this.#mayHaveLanded.get(path);
+		if (mark) mark.unknown = attempt;
+		else this.#mayHaveLanded.set(path, { stored: "", unknown: attempt });
+	}
+
+	/** An append to `path` was answered: its mark keeps `stays` of its stored lines (see {@link #unsentPart}). */
+	#settleLandingMark(path: string, stays: string | undefined): void {
+		const mark = this.#mayHaveLanded.get(path);
+		if (stays === undefined || !mark) return;
+		mark.stored = stays;
+		if (stays.length === 0 && !mark.unknown) this.#mayHaveLanded.delete(path);
 	}
 
 	/**
@@ -9889,7 +10149,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		this.#moveLease(src, dst);
 		// An append to `src` that may have landed moved with its bytes; whatever `dst` held is gone.
-		if (this.#mayHaveLanded.delete(src)) this.#mayHaveLanded.add(dst);
+		const landing = this.#mayHaveLanded.get(src);
+		this.#mayHaveLanded.delete(src);
+		if (landing) this.#mayHaveLanded.set(dst, landing);
 		else this.#mayHaveLanded.delete(dst);
 	}
 
