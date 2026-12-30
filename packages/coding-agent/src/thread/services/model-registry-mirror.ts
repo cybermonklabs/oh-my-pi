@@ -352,6 +352,10 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		this.#remote.notify("invalidateCommandConfigs", provider);
 	}
 
+	commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
+		return this.#remote.call("commandKeyRetryAfterMs", provider);
+	}
+
 	/**
 	 * Waits for main's answer, the cooldown that stands there, so the mirror keeps a later deadline main holds before
 	 * main's change reaches it. A link that closed or timed out answers nothing: the mirror keeps its own record.

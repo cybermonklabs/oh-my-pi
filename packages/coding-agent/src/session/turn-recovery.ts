@@ -53,6 +53,7 @@ import {
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
@@ -219,6 +220,7 @@ const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
+const KEY_COMMAND_MAX_RETRIES = 3;
 /** Retry attempts a statusless wire failure keeps on the same model before the fallback chain is consulted. */
 const CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS = 2;
 /** Marker a provider's formatted failure event leaves on the persisted message, e.g. `(code=model_error)`. */
@@ -830,6 +832,7 @@ export class TurnRecovery {
 	 */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
+	#keyCommandFailureStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
 	 * bound below. Cleared when the saga ends: in `resolveRetry()`, which every end of a saga goes through (an
@@ -4588,6 +4591,7 @@ export class TurnRecovery {
 		}
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
+			this.#keyCommandFailureStreak = 0;
 			this.#refusalRetries.clear();
 			this.#retryCancelRequested = false;
 			this.#retryContinuation++;
@@ -4600,6 +4604,9 @@ export class TurnRecovery {
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1
 				: 0;
+		this.#keyCommandFailureStreak = isApiKeyCommandFailureMessage(message.errorMessage)
+			? this.#keyCommandFailureStreak + 1
+			: 0;
 
 		// The saga's promise, made on its first attempt, which waitForRetry() awaits. One
 		// promise per saga: a saga whose end is still running has given up its resolver
@@ -4639,7 +4646,8 @@ export class TurnRecovery {
 		const retryBudgetExhausted =
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
-			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
+			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES ||
+			this.#keyCommandFailureStreak > KEY_COMMAND_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -5168,6 +5176,7 @@ export class TurnRecovery {
 			if (routeAfterFailure === "switch") {
 				this.#retryAttempt = 1;
 				this.#genericAbortStreak = 0;
+				this.#keyCommandFailureStreak = 0;
 			}
 		}
 		if (
@@ -5308,6 +5317,8 @@ export class TurnRecovery {
 		}
 
 		const continuation = ++this.#retryContinuation;
+		// Of this attempt: a failure of its run begins the next attempt before that run's `onEnd` may be heard.
+		const repliesEndedBefore = this.#repliesEndedAtAttempt;
 		// Retry via continue() outside the agent_end event callback chain. A
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
@@ -5337,7 +5348,7 @@ export class TurnRecovery {
 			// the backoff. Then no reply ends the saga. A reply that ended since the attempt began does, however late its
 			// settle runs.
 			onEnd: () => {
-				if (this.#retryContinuation !== continuation || this.#repliesEnded !== this.#repliesEndedAtAttempt) return;
+				if (this.#retryContinuation !== continuation || this.#repliesEnded !== repliesEndedBefore) return;
 				const closed: Promise<unknown> = this.#retryCancelRequested
 					? this.#endCancelledRetry({ detachExtensions: true })
 					: this.#failRetryAfterLocalContinueError(message, new Error("the run ended without a reply"));

@@ -606,6 +606,33 @@ describe("cache warmer lifecycle", () => {
 		},
 	);
 
+	test.each([
+		{ late: 1, sent: 1 },
+		{ late: 5_001, sent: 0 },
+	])("sends $sent refreshes of an 11-second entry when the hold before it ends $late ms late", async ({ late, sent }) => {
+		const hold = Promise.withResolvers<void>();
+		let sends = 0;
+		const h = harness({
+			stream: async (_model, _context, options) => {
+				await options?.beforeDispatch?.();
+				sends++;
+				return replayStream(options);
+			},
+		});
+		const model = makeModel({ cost: { input: 3, output: 15, cacheRead: 0.5, cacheWrite: 7.5 } });
+		model.promptCache = { short: 11 };
+		const touchedAt = Date.now();
+		start(h, { cacheRetention: "short", beforeDispatch: () => hold.promise }, model);
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })));
+		h.warmer.onAgentSettled();
+		await advance(1_000);
+		expect(sends).toBe(0);
+		vi.spyOn(Date, "now").mockReturnValue(touchedAt + 1_000 + late);
+		hold.resolve();
+		await drain();
+		expect(sends).toBe(sent);
+	});
+
 	/**
 	 * An idle 11-second entry, touched at `touchedAt`, whose refresh the provider holds until `release()`, as a
 	 * request queued for a provider slot waits, then calls `onPayload` as it sends. A send the hook refuses never
