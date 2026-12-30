@@ -1,5 +1,5 @@
 import { expect, it, mock } from "bun:test";
-import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { lastDispatchOrigin, transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { modelFixture } from "./helpers/uai9";
 
 function transportFixture(id: string, onAdmit: () => void) {
@@ -53,4 +53,36 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 		await fetch(url, { method: "POST", signal: live });
 		expect(send).toHaveBeenCalledTimes(1);
 	}
+});
+
+// A caller that hands a request to a provider cannot build its transport: the provider builds it
+// from the options the session completes (its delta tunnel among them). The option's check runs
+// in that transport before every attempt, once, however many entry points build it again.
+it.each([
+	["no fetch", false],
+	["a fetch transportFetch already built", true],
+])("runs beforeHttpAttempt once before every attempt of a request with %s", async (_label, built) => {
+	const model = modelFixture({
+		id: `http-attempt-${built}`,
+		api: "openai-completions",
+		provider: `test-http-attempt-${built}`,
+		baseUrl: "https://http-attempt.invalid/v1",
+	});
+	const send = mock(async () => new Response("retryable", { status: 429 }));
+	const order: string[] = [];
+	const own = mock(() => {
+		order.push("own");
+	});
+	const beforeHttpAttempt = mock(() => {
+		order.push("option");
+	});
+	const fetch = built ? transportFetch(model, send, own) : send;
+	const once = withTransportFetch(model, { fetch, beforeHttpAttempt });
+	const again = withTransportFetch(model, once);
+	expect(again.fetch).toBe(once.fetch);
+	await again.fetch?.(`${model.baseUrl}/chat/completions`, { method: "POST" });
+	await again.fetch?.(`${model.baseUrl}/chat/completions`, { method: "POST" });
+	expect(send).toHaveBeenCalledTimes(2);
+	expect(beforeHttpAttempt).toHaveBeenCalledTimes(2);
+	expect(order).toEqual(built ? ["own", "option", "own", "option"] : ["option", "option"]);
 });

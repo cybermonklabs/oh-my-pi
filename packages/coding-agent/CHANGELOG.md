@@ -285,6 +285,9 @@
 - RPC stdin EOF cancels a session's Biome scans but keeps diagnostic outcomes that settle before the session is disposed, and an in-flight write keeps its own outcome when its session owner is disposed ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Retired advisor edit/write tool slates no longer keep session-change callbacks on the primary session, and advisor tool-name discovery registers none ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+### Fixed
+
+- Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
 
 ## [19.9.0] - 2026-12-29
 

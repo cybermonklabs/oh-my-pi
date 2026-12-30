@@ -1133,7 +1133,10 @@ is active** to observe complete refresh lifecycles:
 - `miss`: it read no cached tokens or wrote cache tokens; warming stops.
 - `error`: no response was available or the response reported an error; warming stops. A `prewarm`
   the endpoint rejects (HTTP 400) also leaves the model's entries to expire for the rest of the session.
-- `aborted`: the run was cancelled or replaced while the refresh was in flight.
+- `aborted`: the run was cancelled or replaced while the refresh was in flight, or the refresh was refused
+  as it was sent because too little of the cache entry's lifetime was left. The refused attempt is not
+  sent, though an earlier attempt of the same refresh may have been, and the event carries
+  `warmingStopReason: "cache expiry safety margin reached"`.
 
 `usage` is present only when the refresh was recorded as a `model_usage` entry
 (`purpose: "cache-warm"`, or `"cache-warm:extension-override"` when an extension
