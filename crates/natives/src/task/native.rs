@@ -630,9 +630,10 @@ where
 /// this returns. A walk that does own a promise goes through
 /// [`run_filesystem_future`] instead.
 ///
-/// `None` when the work panicked or was aborted; a panic is logged, since
-/// there is no promise here to reject with it.
-pub(crate) async fn on_filesystem_runtime<T, Fut>(tag: &'static str, work: Fut) -> Option<T>
+/// A panic in the work is an error naming it (as [`run_filesystem_future`]
+/// rejects its promise with it), never a missing value the caller could read
+/// as "nothing found"; so is a task the runtime failed to run.
+pub(crate) async fn on_filesystem_runtime<T, Fut>(tag: &'static str, work: Fut) -> Result<T>
 where
 	Fut: Future<Output = T> + Send + 'static,
 	T: Send + 'static,
@@ -649,12 +650,9 @@ where
 	// A bare `JoinHandle` detaches on drop, which would leave the walk running
 	// after its caller (a closed preview pump, a dropped apply) is gone.
 	match AbortOnDropHandle::new(spawned).await {
-		Ok(Ok(value)) => Some(value),
-		Ok(Err(payload)) => {
-			log::error!("{}", panic_error(tag, payload).reason);
-			None
-		},
-		Err(_) => None,
+		Ok(Ok(value)) => Ok(value),
+		Ok(Err(payload)) => Err(panic_error(tag, payload)),
+		Err(err) => Err(Error::from_reason(format!("native task `{tag}` failed: {err}"))),
 	}
 }
 
@@ -936,6 +934,38 @@ mod tests {
 				 work running"
 			);
 		});
+	}
+
+	/// A panic on the filesystem runtime reaches the caller as an error that
+	/// names it, not as a missing value it could read as "nothing found".
+	/// Formatted, so the row reads the same before the result could carry it
+	/// (`None` then).
+	#[test]
+	fn a_panic_on_the_filesystem_runtime_reaches_the_caller() {
+		let _silence = SilenceHook::new();
+		let host = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let result = host.block_on(on_filesystem_runtime::<u32, _>("fs_panics", async {
+			panic!("planted filesystem panic")
+		}));
+		let result = format!("{result:?}");
+		assert!(
+			result.contains("native task `fs_panics` panicked: planted filesystem panic"),
+			"{result}"
+		);
+	}
+
+	/// Control: work that does not panic hands back its value.
+	#[test]
+	fn work_on_the_filesystem_runtime_hands_back_its_value() {
+		let host = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let result = host.block_on(on_filesystem_runtime("fs_value", async { 42_u32 }));
+		assert!(matches!(result, Ok(42)), "{result:?}");
 	}
 
 	#[test]

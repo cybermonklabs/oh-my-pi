@@ -16,7 +16,9 @@
 //! must-exist path absent on disk is recorded as a miss, the async layer
 //! searches the working tree for its unique trailing-suffix match
 //! (`recover_one`, under a timeout), feeds the answer back into the session,
-//! and reruns the pass.
+//! and reruns the pass. A search that panicked or could not open the working
+//! tree fails the path with its reason, so the edit never reports a file
+//! missing that the search could not rule out.
 //!
 //! [`EditStore`] holds the session-wide snapshot/clipboard/no-op state that
 //! read-side tools populate. The remaining exports are pure helpers used by
@@ -41,11 +43,15 @@ use napi::{
 };
 use napi_derive::napi;
 use omp_edit::{
-	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
+	EditError, EditMode, EditResult, Location, PathPolicy, RecoveryAnswer, Resolved, Session,
+	UrlAnswer,
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
-	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
+	session::{
+		ApplyOutcome, ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest,
+		WriteResponse,
+	},
 	store,
 	stream_json::snapshot_from_text,
 	text::normalize_to_lf,
@@ -558,12 +564,21 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 	}
 }
 
+/// Name of an entry whose visit panics the recovery walk under `cargo test`:
+/// the seam that proves a panicking search reaches the edit as an error.
+#[cfg(test)]
+const PANIC_ENTRY: &str = "omp-test-recovery-walk-panics";
+
 /// The single file or directory below `cwd` whose path ends with the missing
 /// `authored` path (hidden entries included, ignore files honoured, `.git`
-/// pruned). `None` when there is no match, more than one, or the search
-/// outlives [`RECOVERY_TIMEOUT`]; the walk stops at the second match.
-async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
-	let glob = RecoveryGlob::new(authored)?;
+/// pruned): [`RecoveryAnswer::Unmatched`] when there is no match, more than
+/// one, or the search outlives [`RECOVERY_TIMEOUT`]; the walk stops at the
+/// second match. A search that panicked or could not open `cwd` is
+/// [`RecoveryAnswer::Failed`] with its reason, not "no match".
+async fn recover_one(cwd: &Path, authored: &str) -> RecoveryAnswer {
+	let Some(glob) = RecoveryGlob::new(authored) else {
+		return RecoveryAnswer::Unmatched;
+	};
 	let matches = Arc::new(AtomicUsize::new(0));
 	let seen = Arc::clone(&matches);
 	let root = cwd.to_path_buf();
@@ -586,6 +601,8 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 		};
 		let fs = Fs::Native;
 		walk::collect(&fs, &root, &opts, false, move |_, entry| {
+			#[cfg(test)]
+			assert_ne!(entry.name(), PANIC_ENTRY.as_bytes(), "planted panic in the recovery walk");
 			if !glob.matches(entry.path, entry.name(), entry.file_type) {
 				return Action::Skip;
 			}
@@ -599,19 +616,24 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 	});
 	// The deadline stays on the caller's runtime, which is free to fire it;
 	// dropping the timed-out future stops the walk.
-	let found = tokio::time::timeout(RECOVERY_TIMEOUT, search)
-		.await
-		.ok()??
-		.ok()?;
+	let found = match tokio::time::timeout(RECOVERY_TIMEOUT, search).await {
+		Err(_elapsed) => return RecoveryAnswer::Unmatched,
+		Ok(Err(failed)) => return RecoveryAnswer::Failed(failed.reason),
+		Ok(Ok(Err(walk))) => return RecoveryAnswer::Failed(walk.to_string()),
+		Ok(Ok(Ok(found))) => found,
+	};
 	if matches.load(Ordering::Acquire) != 1 {
-		return None;
+		return RecoveryAnswer::Unmatched;
 	}
-	let display = found.iter().next()?.path_lossy().into_owned();
-	Some(Resolved { location: cwd.join(&display).into(), display })
+	let Some(entry) = found.iter().next() else {
+		return RecoveryAnswer::Unmatched;
+	};
+	let display = entry.path_lossy().into_owned();
+	RecoveryAnswer::Found(Resolved { location: cwd.join(&display).into(), display })
 }
 
 /// [`recover_one`] for every path, paired with its answer.
-async fn recover_all(cwd: &Path, paths: Vec<String>) -> Vec<(String, Option<Resolved>)> {
+async fn recover_all(cwd: &Path, paths: Vec<String>) -> Vec<(String, RecoveryAnswer)> {
 	let mut answers = Vec::with_capacity(paths.len());
 	for authored in paths {
 		let answer = recover_one(cwd, &authored).await;
@@ -719,45 +741,9 @@ impl EditSession {
 		let writer = TsfnWriter { tsfn: writer };
 		let request =
 			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
-		// Apply never reuses preview-time answers (resolved before approval,
-		// without this call's abort signal): every URL target the payload names
-		// is asked again, in one pass, before the first stage.
-		let mut resolved = HashSet::new();
-		let resolver = shared.resolver();
-		if let Some(resolver) = &resolver {
-			for url in session.begin_apply_url_targets() {
-				let resolution = resolve_one(resolver, &url).await;
-				resolved.insert(url.clone());
-				session.provide(url, resolution);
-			}
-		}
-		// Missing paths are answered before staging for real, so no write is
-		// ever retried. Misses the payload projection did not predict surface
-		// before the first write, so a retry is safe; each one follows a newly
-		// resolved URL or recovered path, bounding attempts by distinct URLs and
-		// paths + 1.
-		let mut recovered = HashSet::new();
-		let outcome = loop {
-			let mut missing = session.apply_recovery_misses();
-			missing.retain(|authored| recovered.insert(authored.clone()));
-			if !missing.is_empty() {
-				for (authored, answer) in recover_all(&shared.cwd, missing).await {
-					session.provide_recovery(authored, answer);
-				}
-				continue;
-			}
-			let outcome = session.apply(request.clone(), &writer).await;
-			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &resolver
-				&& resolve_misses(&mut session, resolver, &mut resolved).await
-			{
-				continue;
-			}
-			break outcome;
-		};
+		let outcome = apply_locked(&shared, &mut session, &writer, request).await;
 		Shared::release(&mut session);
 		drop(session);
-		drop(resolver);
 		shared.release_resolver();
 		Ok(match outcome {
 			Ok(outcome) => EditApplyOutcome {
@@ -811,6 +797,52 @@ impl EditSession {
 			self.shared.queue.lock().clear();
 			Shared::release(&mut session);
 		}
+	}
+}
+
+/// [`EditSession::apply`]'s work under the session lock: answer the URL
+/// targets and missing paths, then stage and write through `writer`.
+async fn apply_locked(
+	shared: &Shared,
+	session: &mut Session,
+	writer: &dyn EditWriter,
+	request: ApplyRequest,
+) -> EditResult<ApplyOutcome> {
+	// Apply never reuses preview-time answers (resolved before approval,
+	// without this call's abort signal): every URL target the payload names
+	// is asked again, in one pass, before the first stage.
+	let mut resolved = HashSet::new();
+	let resolver = shared.resolver();
+	if let Some(resolver) = &resolver {
+		for url in session.begin_apply_url_targets() {
+			let resolution = resolve_one(resolver, &url).await;
+			resolved.insert(url.clone());
+			session.provide(url, resolution);
+		}
+	}
+	// Missing paths are answered before staging for real, so no write is
+	// ever retried. Misses the payload projection did not predict surface
+	// before the first write, so a retry is safe; each one follows a newly
+	// resolved URL or recovered path, bounding attempts by distinct URLs and
+	// paths + 1.
+	let mut recovered = HashSet::new();
+	loop {
+		let mut missing = session.apply_recovery_misses();
+		missing.retain(|authored| recovered.insert(authored.clone()));
+		if !missing.is_empty() {
+			for (authored, answer) in recover_all(&shared.cwd, missing).await {
+				session.provide_recovery(authored, answer);
+			}
+			continue;
+		}
+		let outcome = session.apply(request.clone(), writer).await;
+		if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
+			&& let Some(resolver) = &resolver
+			&& resolve_misses(session, resolver, &mut resolved).await
+		{
+			continue;
+		}
+		return outcome;
 	}
 }
 
@@ -1181,12 +1213,22 @@ mod tests {
 	const UPDATE_PATCH: &str =
 		"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch\n";
 
+	/// What [`recover_one`] found: `None` for no unique match; a failed search
+	/// fails the test.
+	async fn recovered(cwd: &Path, authored: &str) -> Option<Resolved> {
+		match recover_one(cwd, authored).await {
+			RecoveryAnswer::Found(resolved) => Some(resolved),
+			RecoveryAnswer::Unmatched => None,
+			RecoveryAnswer::Failed(reason) => panic!("the recovery search failed: {reason}"),
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn recovers_the_one_file_with_a_matching_suffix() {
 		let tree = Scratch::new("unique");
 		tree.write("deep/src/a.ts", "");
 		tree.write("deep/src/other.ts", "");
-		let recovered = recover_one(&tree.0, "src/a.ts").await.unwrap();
+		let recovered = recovered(&tree.0, "src/a.ts").await.unwrap();
 		assert_eq!(recovered.display, "deep/src/a.ts");
 		assert_eq!(recovered.location, Location::Disk(tree.0.join("deep/src/a.ts")));
 	}
@@ -1196,13 +1238,13 @@ mod tests {
 		let tree = Scratch::new("hidden");
 		tree.write(".config/app/settings.json", "");
 		assert_eq!(
-			recover_one(&tree.0, "app/settings.json")
+			recovered(&tree.0, "app/settings.json")
 				.await
 				.unwrap()
 				.display,
 			".config/app/settings.json"
 		);
-		assert_eq!(recover_one(&tree.0, "./app/").await.unwrap().display, ".config/app");
+		assert_eq!(recovered(&tree.0, "./app/").await.unwrap().display, ".config/app");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1210,9 +1252,9 @@ mod tests {
 		let tree = Scratch::new("ambiguous");
 		tree.write("deep/src/a.ts", "");
 		tree.write("other/src/a.ts", "");
-		assert!(recover_one(&tree.0, "src/a.ts").await.is_none());
-		assert!(recover_one(&tree.0, "src/missing.ts").await.is_none());
-		assert!(recover_one(&tree.0, "/").await.is_none());
+		assert!(recovered(&tree.0, "src/a.ts").await.is_none());
+		assert!(recovered(&tree.0, "src/missing.ts").await.is_none());
+		assert!(recovered(&tree.0, "/").await.is_none());
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1220,7 +1262,7 @@ mod tests {
 		let tree = Scratch::new("git");
 		tree.write(".git/objects/a.ts", "");
 		tree.write("deep/a.ts", "");
-		assert_eq!(recover_one(&tree.0, "a.ts").await.unwrap().display, "deep/a.ts");
+		assert_eq!(recovered(&tree.0, "a.ts").await.unwrap().display, "deep/a.ts");
 	}
 
 	/// The recovery walk stays off the host scheduler pool. The host's only
@@ -1249,7 +1291,7 @@ mod tests {
 		let (done_tx, done_rx) = std::sync::mpsc::channel();
 		let root = tree.0.clone();
 		std::thread::spawn(move || {
-			let recovered = host.block_on(recover_one(&root, "src/a.ts"));
+			let recovered = host.block_on(recovered(&root, "src/a.ts"));
 			let _ = done_tx.send(recovered.map(|resolved| resolved.display));
 		});
 		let recovered = done_rx.recv_timeout(Duration::from_secs(30));
@@ -1293,6 +1335,91 @@ mod tests {
 				.all(|file| !file.display.ends_with("/src/a.ts")),
 			"{batch:?}"
 		);
+	}
+
+	/// A recovery walk that panics is a failed search, not "no match": its
+	/// answer carries the panic. Formatted, so the row reads the same before
+	/// the answer could carry it (`None` then).
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_panicking_recovery_walk_is_a_failed_search() {
+		let _silence = crate::testing::SilenceHook::new();
+		let tree = Scratch::new("walk-panics");
+		tree.write("deep/src/a.ts", "");
+		tree.write(PANIC_ENTRY, "");
+		let answer = format!("{:?}", recover_one(&tree.0, "src/a.ts").await);
+		assert!(answer.contains("native task `edit.recover` panicked"), "{answer}");
+	}
+
+	/// A working tree the search cannot open is a failed search too, not "no
+	/// match".
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_working_tree_that_cannot_be_opened_is_a_failed_search() {
+		let tree = Scratch::new("absent-root");
+		let absent = tree.0.join("absent");
+		let answer = format!("{:?}", recover_one(&absent, "src/a.ts").await);
+		assert!(answer.starts_with("Failed(") && answer.contains("absent"), "{answer}");
+	}
+
+	/// The edit's preview names a recovery walk that panicked, instead of
+	/// reporting `src/a.ts` missing while `deep/src/a.ts` may be the match the
+	/// search never finished looking for.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn settled_preview_names_a_panicking_recovery_walk() {
+		let _silence = crate::testing::SilenceHook::new();
+		let tree = Scratch::new("preview-walk-panics");
+		tree.write("deep/src/a.ts", "old\n");
+		tree.write(PANIC_ENTRY, "");
+		let shared = Arc::new(shared_with_finished_patch(&tree.0, UPDATE_PATCH));
+		let batch = settled_preview(&shared).await.unwrap();
+		let error = batch
+			.files
+			.first()
+			.and_then(|file| file.error.clone())
+			.unwrap_or_default();
+		assert!(
+			error.contains("Could not search the working tree for src/a.ts")
+				&& error.contains("native task `edit.recover` panicked"),
+			"{batch:?}"
+		);
+	}
+
+	/// Counts the writes it is handed and writes nothing.
+	#[derive(Default)]
+	struct CountingWriter(AtomicUsize);
+
+	#[async_trait]
+	impl EditWriter for CountingWriter {
+		async fn write(&self, request: WriteRequest) -> EditResult<WriteResponse> {
+			self.0.fetch_add(1, Ordering::Relaxed);
+			Ok(WriteResponse {
+				written:          request.content.unwrap_or_default(),
+				diagnostics_json: None,
+			})
+		}
+	}
+
+	/// The apply asks again for a path the preview could not find, and a
+	/// walk that panics then fails the edit before any write, instead of
+	/// reporting the path missing.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_recovery_walk_that_panics_at_apply_fails_the_edit_before_any_write() {
+		let _silence = crate::testing::SilenceHook::new();
+		let tree = Scratch::new("apply-walk-panics");
+		tree.write("deep/src/a.ts", "old\n");
+		tree.write(PANIC_ENTRY, "");
+		let shared = Arc::new(shared_with_finished_patch(&tree.0, UPDATE_PATCH));
+		shared.begin_apply();
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		let writer = CountingWriter::default();
+		let outcome = apply_locked(&shared, &mut session, &writer, ApplyRequest::default()).await;
+		let error = outcome.map_or_else(|err| err.to_string(), |_| String::new());
+		assert!(
+			error.contains("Could not search the working tree for src/a.ts")
+				&& error.contains("native task `edit.recover` panicked"),
+			"{error}"
+		);
+		assert_eq!(writer.0.load(Ordering::Relaxed), 0, "no write after the failed search");
 	}
 
 	fn shared_with_finished_patch(cwd: &Path, patch: &str) -> Shared {

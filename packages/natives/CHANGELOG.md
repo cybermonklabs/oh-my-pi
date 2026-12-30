@@ -7,6 +7,7 @@
 - Added `listProcessesWithEnvPrefixAsync()`, `processInfoAsync()`, and `killProcessFamilyAsync()`. They read the process table on a worker thread and return a promise, so a slow `/proc` read does not block the JavaScript thread.
 ### Fixed
 
+- The edit tool no longer reports a path as not found when its search of the working tree for the missing path panicked or could not open the working tree: the path now fails with `Could not search the working tree for <path>: <reason>`. Before, the edit read such a search as "no file matches".
 - X11 input-device ownership now keeps treating a process as live when its leader thread exited but other threads remain, so another session no longer takes or releases that process's input pair
 ### Fixed
 
