@@ -15148,6 +15148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Validate API key; without one, the run starts on the first route of the retry fallback chain that has one.
+			// With no such route, a key command that failed is left to the turn, whose retry runs it again.
 			let apiKey: string | undefined;
 			let keyRefusal: Error | undefined;
 			try {
@@ -15161,7 +15162,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				keyRefusal = error;
 			}
-			if (!apiKey && !(await this.#serveRequestedModel(setupAbort.signal, { withoutKey: model })).canServe) {
+			if (
+				!apiKey &&
+				!(await this.#serveRequestedModel(setupAbort.signal, { withoutKey: model })).canServe &&
+				!this.#modelRegistry.retriesFailedCommandKey(model.provider)
+			) {
 				if (setupAbort.signal.aborted) return false;
 				if (keyRefusal) throw new PromptPreflightError(keyRefusal.message, { cause: keyRefusal });
 				throw new PromptPreflightError(
