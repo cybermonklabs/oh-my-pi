@@ -51,6 +51,7 @@ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { nextSlice, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -6126,6 +6127,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				signal?: AbortSignal,
 				request?: ProviderContextRequest,
 			): Promise<Context> => {
+				while (sliceExpired()) await nextSlice();
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				const messages = await sessionManager.resolveRequestImages(
@@ -6156,11 +6158,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
-				return injector.transform(
+				transformed = injector.transform(
 					transformed,
 					formatLocalCalendarDate(),
 					normalizePromptPath(sessionManager.getCwd()),
 				);
+				// The first request of a long session has walked its entries by now, and the agent loop builds its body
+				// next: timers and sockets run between the two. The loop also waits for the credential there, so an abort,
+				// a steering message or a tree move in this moment ends as in that wait.
+				while (sliceExpired()) await nextSlice();
+				return transformed;
 			};
 		};
 		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
