@@ -412,7 +412,7 @@ test("an append after rollback extends the repaired branch instead of growing a 
 	});
 });
 
-test("a late usage entry after another session's rollback drops the branch memo without reading its links", async () => {
+test("a late usage entry after another session's rollback reads one link of the branch memo, not all", async () => {
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
@@ -441,6 +441,6 @@ test("a late usage entry after another session's rollback drops the branch memo 
 	);
 	expect(manager.getEntry(usageId!)?.activeLeafId).toBe(leaf);
 	expect(manager.getLeafId()).toBe(leaf);
-	// The usage entry does not extend the branch, so the memo's links are never read.
-	expect(reads.reads).toBe(0);
+	// The usage entry does not extend the branch. The memo is kept unless the entry is the parent its first entry lacks.
+	expect(reads.reads).toBe(1);
 });

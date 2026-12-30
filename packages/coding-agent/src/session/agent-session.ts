@@ -746,21 +746,13 @@ import {
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
-<<<<<<< join frame before merge 11
 import {
 	planTurnPersistence,
 	sameMessageContent,
 	sessionMessagePersistenceKey,
 	TurnPersistenceIndex,
 } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
-||||||| merge base
-import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
-=======
-import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type ReplyEnd, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
->>>>>>> INFRA-9191/late-success-closes-saga-v19.9 56e3d1b7b118
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -5340,7 +5332,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#reloadScope.getStore() === this.#reloadGate ? undefined : this.#reloadGate;
 	}
 
-<<<<<<< join frame (infra-8609/s199/session-store 08ef05df)
 	/**
 	 * Hold new input until the result is disposed. While a transition has the agent disconnected, a turn
 	 * is recorded nowhere: it would run with the outgoing conversation, get its answer and be lost.
@@ -5364,10 +5355,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return turn !== undefined && turn !== this.#sessionTransitionRoot;
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
-||||||| merge base
-	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
-=======
 	#trackRunSetup(outcome: PromptDispatchOutcome, admission: QueuedInputAdmission | undefined): void {
 		outcome.setupGeneration = this.#promptGeneration;
 		outcome.setupAdmission = admission;
@@ -5375,7 +5362,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>, outcome?: PromptDispatchOutcome): Promise<T> {
->>>>>>> infra-8609/s199/extension-user-input 70f9dacb03da
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
 		try {

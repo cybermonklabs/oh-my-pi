@@ -923,6 +923,8 @@ class BranchPositionTable implements BranchPositions {
 interface BranchMemo extends BranchFacts {
 	leaf: string | null | undefined;
 	generation: number;
+	/** The {@link entryLinkEpoch} at which the links along `branch` were last known to hold. */
+	linkEpoch: number;
 	readonly branch: SessionEntry[];
 	readonly compactions: number[];
 	readonly positions: BranchPositionTable;
@@ -1034,28 +1036,7 @@ export class SessionEntryIndex {
 	// grows when such an insert lands, while a leaf change or rebuild starts a
 	// fresh array (the old one is never mutated).
 	#generation = 0;
-<<<<<<< join frame before merge 8
 	#branchCache: BranchMemo | undefined;
-||||||| merge base
-	#branchCache:
-		| {
-				leaf: string | null | undefined;
-				generation: number;
-				branch: SessionEntry[];
-				model?: { revision: number; scanned: number; projected?: SessionEntry[] };
-		  }
-		| undefined;
-=======
-	#branchCache:
-		| {
-				leaf: string | null | undefined;
-				generation: number;
-				linkEpoch: number;
-				branch: SessionEntry[];
-				model?: { revision: number; scanned: number; projected?: SessionEntry[] };
-		  }
-		| undefined;
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 	/**
 	 * Ids of entries that have a sibling and whose own subtree contains a user turn ({@link isUserRequestEntry}). Fork
 	 * readers need only these marks. When an only child gains a sibling, {@link #holdsUserTurn} finds its state from
@@ -1104,8 +1085,21 @@ export class SessionEntryIndex {
 
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
-		const isNew = !this.#entriesById.has(entry.id);
-<<<<<<< join frame before merge 8
+		// Late usage is physically last but replays to the active leaf captured at append time.
+		const nextLeaf = sessionEntryLeafId(entry);
+		const cache = this.#branchCache;
+		const current =
+			cache !== undefined &&
+			cache.generation === this.#generation &&
+			cache.leaf === previousLeaf &&
+			!this.#entriesById.has(entry.id);
+		// The links are read before the entry is indexed: it can be the parent the branch's first entry lacks.
+		const extended =
+			current &&
+			nextLeaf === entry.id &&
+			!!entry.parentId &&
+			entry.parentId === previousLeaf &&
+			this.#branchLinksHold(cache);
 		this.#entriesById.set(entry.id, entry);
 		const { copyOf } = entry;
 		if (copyOf !== undefined) {
@@ -1113,18 +1107,9 @@ export class SessionEntryIndex {
 			if (copies) copies.push(entry);
 			else this.#copies.set(copyOf, [entry]);
 		}
-||||||| merge base
-		this.#entriesById.set(entry.id, entry);
-=======
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
-		// Late usage is physically last but replays to the active leaf captured at append time.
-		const nextLeaf = sessionEntryLeafId(entry);
-		const cache = this.#branchCache;
-<<<<<<< join frame before merge 8
-		const current =
-			isNew && cache !== undefined && cache.generation === this.#generation - 1 && cache.leaf === previousLeaf;
-		let extended = false;
-		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
+		this.#leaf = nextLeaf;
+		this.#generation++;
+		if (extended) {
 			const position = cache.branch.push(entry) - 1;
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
 			cache.fromCut?.view.push(entry);
@@ -1135,36 +1120,8 @@ export class SessionEntryIndex {
 			if (entry.type === "reset_boundary") cache.newestReset = position;
 			cache.notes = contextNotesReadAfter(cache.notes, entry, position);
 			if (isRolloverRequestEntry(entry)) cache.requests.push(position);
-||||||| merge base
-		if (
-			isNew &&
-			nextLeaf === entry.id &&
-			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
-			cache.leaf === previousLeaf &&
-			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
-			cache.branch.push(entry);
-=======
-		const extendsBranch =
-			isNew &&
-			nextLeaf === entry.id &&
-			cache !== undefined &&
-			cache.generation === this.#generation &&
-			cache.leaf === previousLeaf &&
-			!!entry.parentId &&
-			entry.parentId === previousLeaf &&
-			this.#branchLinksHold(cache);
-		this.#entriesById.set(entry.id, entry);
-		this.#leaf = nextLeaf;
-		this.#generation++;
-		if (extendsBranch) {
-			cache.branch.push(entry);
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
-			extended = true;
 		} else if (
 			current &&
 			nextLeaf === previousLeaf &&
@@ -1475,26 +1432,9 @@ export class SessionEntryIndex {
 
 	/** The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. */
 	branchView(): readonly SessionEntry[] {
-<<<<<<< join frame before merge 8
 		return this.#memo().branch;
-||||||| merge base
-		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
-		const branch = this.#walk(this.#leaf);
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
-		return branch;
-=======
-		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation && this.#branchLinksHold(cache)) {
-			return cache.branch;
-		}
-		const branch = this.#walk(this.#leaf);
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, linkEpoch: entryLinkEpoch, branch };
-		return branch;
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 	}
 
-<<<<<<< join frame before merge 8
 	/**
 	 * {@link branchView} from `start`, the cut `compactions` give on it, to the leaf. The same array while the branch
 	 * view, `start`, `compactions` and `revision` (the entries' body revision) hold; an insert that extends the branch
@@ -1519,10 +1459,24 @@ export class SessionEntryIndex {
 		return view;
 	}
 
+	#branchLinksHold(memo: BranchMemo): boolean {
+		if (memo.linkEpoch === entryLinkEpoch) return true;
+		const { branch } = memo;
+		for (let index = branch.length - 1; index > 0; index--) {
+			const parentId = branch[index]!.parentId;
+			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
+		}
+		const parentId = branch[0]?.parentId;
+		// The walk stops at a missing parent or a cycle, but must follow a newly reachable parent.
+		if (parentId && this.#entriesById.has(parentId) && memo.positions.get(parentId) === undefined) return false;
+		memo.linkEpoch = entryLinkEpoch;
+		return true;
+	}
+
 	/** The branch memo, built by one walk from the leaf when the last one no longer holds. */
 	#memo(): BranchMemo {
 		let memo = this.#branchCache;
-		if (memo === undefined || memo.generation !== this.#generation) {
+		if (memo === undefined || memo.generation !== this.#generation || !this.#branchLinksHold(memo)) {
 			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
 			const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
 			let fork = -1;
@@ -1532,51 +1486,11 @@ export class SessionEntryIndex {
 			memo = this.#branchCache = {
 				leaf: this.#leaf,
 				generation: this.#generation,
+				linkEpoch: entryLinkEpoch,
 				branch,
 				...branchFactsOf(branch),
 				fork,
 			};
-||||||| merge base
-	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
-	modelBranchView(revision: number): readonly SessionEntry[] {
-		this.branchView();
-		const cache = this.#branchCache!;
-		const branch = cache.branch;
-		let memo = cache.model;
-		if (!memo || memo.revision !== revision) cache.model = memo = { revision, scanned: 0 };
-		let needsProjection = false;
-		for (let i = memo.scanned; i < branch.length; i++) {
-			const entry = branch[i];
-			memo.projected?.push(entry);
-			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
-=======
-	#branchLinksHold(cache: { linkEpoch: number; branch: readonly SessionEntry[] }): boolean {
-		if (cache.linkEpoch === entryLinkEpoch) return true;
-		const branch = cache.branch;
-		for (let index = branch.length - 1; index > 0; index--) {
-			const parentId = branch[index]!.parentId;
-			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
-		}
-		const parentId = branch[0]?.parentId;
-		// The walk stops at a missing parent or a cycle, but must follow a newly reachable parent.
-		if (parentId && this.#entriesById.has(parentId) && !branch.some(entry => entry.id === parentId)) return false;
-		cache.linkEpoch = entryLinkEpoch;
-		return true;
-	}
-
-	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
-	modelBranchView(revision: number): readonly SessionEntry[] {
-		this.branchView();
-		const cache = this.#branchCache!;
-		const branch = cache.branch;
-		let memo = cache.model;
-		if (!memo || memo.revision !== revision) cache.model = memo = { revision, scanned: 0 };
-		let needsProjection = false;
-		for (let i = memo.scanned; i < branch.length; i++) {
-			const entry = branch[i];
-			memo.projected?.push(entry);
-			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 		}
 		return memo;
 	}
@@ -6538,6 +6452,7 @@ export class SessionManager {
 			return id;
 		};
 		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
+		entryLinkEpoch++;
 		for (const entry of retained) {
 			entry.parentId = retainedAncestor(entry.parentId);
 			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
@@ -7246,7 +7161,6 @@ export class SessionManager {
 					error: inspection.error,
 				});
 			}
-<<<<<<< join frame before merge 8
 			incomplete = inspection.state === "incomplete";
 			archiveFile = paired;
 		}
@@ -7256,26 +7170,6 @@ export class SessionManager {
 				if (!(await storage.exists(archiveFile))) return { kind: "none" };
 			} catch (error) {
 				return SessionManager.#afterRecoveryFailure(requestedFile, archiveFile, error);
-||||||| merge base
-			return id;
-		};
-		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
-		for (const entry of retained) {
-			entry.parentId = retainedAncestor(entry.parentId);
-			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
-			if (typeof entry.activeLeafId === "string") {
-				entry.activeLeafId = retainedAncestor(entry.activeLeafId);
-=======
-			return id;
-		};
-		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
-		entryLinkEpoch++;
-		for (const entry of retained) {
-			entry.parentId = retainedAncestor(entry.parentId);
-			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
-			if (typeof entry.activeLeafId === "string") {
-				entry.activeLeafId = retainedAncestor(entry.activeLeafId);
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 			}
 		}
 		try {
@@ -11822,13 +11716,8 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
-<<<<<<< join frame (infra-8609/s199/session-store 08ef05df)
 		tag?: string,
 		startedTurn?: boolean,
-||||||| merge base
-=======
-		tag?: string,
->>>>>>> infra-8609/s199/extension-user-input 70f9dacb03da
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -11849,13 +11738,8 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
-<<<<<<< join frame (infra-8609/s199/session-store 08ef05df)
 			...(tag !== undefined && { tag }),
 			...(startedTurn ? { startedTurn: true } : {}),
-||||||| merge base
-=======
-			...(tag !== undefined && { tag }),
->>>>>>> infra-8609/s199/extension-user-input 70f9dacb03da
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
@@ -12173,7 +12057,6 @@ export class SessionManager {
 	 * request-only replay policy, pass `measureOnly: true` to leave the agent's
 	 * cold cut alone.
 	 */
-<<<<<<< join frame before merge 8
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;
 		// the ones it leaves behind go cold once the context no longer holds them.
@@ -12187,27 +12070,15 @@ export class SessionManager {
 			resolveFrameData: (data: string) => this.resolveFrameData(data),
 			journal: this.#journal,
 			retainedPrompts: this.retainedPrompts,
-||||||| merge base
-	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildBranchContext(options?.transcript ? this.getBranchView() : this.getModelBranchView(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-=======
-	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		// A frame resolver can append to the live branch while context is being built.
-		const branch = options?.transcript ? this.getBranch() : this.getModelBranch();
-		return buildBranchContext(branch, {
-			resolveFrameData: data => this.resolveFrameData(data),
->>>>>>> INFRA-9191/custom-message-no-rebuild-v19.9 89941ce5b026
 			...options,
 			diagnosticTranscript:
 				options?.diagnosticTranscript || (options?.transcript && isToolArchive(this.#sessionFile)),
 		};
-		const context = buildBranchContext(
-			options?.transcript
-				? this.getBranchView()
-				: this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut),
-			buildOptions,
-		);
+		// A frame resolver can append to the live branch while the context is built.
+		const branch = options?.transcript
+			? this.getBranch()
+			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
+		const context = buildBranchContext(branch, buildOptions);
 		if (stale) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
