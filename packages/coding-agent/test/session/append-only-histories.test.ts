@@ -138,7 +138,7 @@ async function history(seed: number, steps: number, fixed?: string[]): Promise<s
 				if (d && lostStrict) d = firstResponsesDifference(noStrict(last), noStrict(q));
 				if (d) {
 					note(`PREFIX ${d}`);
-					if (process.env.REVIEW_SHOW || true) {
+					if (/block \d+/.test(d)) {
 						const b = Number(/block (\d+)/.exec(d)?.[1]),
 							k = /in (\w+) block/.exec(d)?.[1] as "input" | "tools";
 						const cutAt = (x: any) => JSON.stringify(x?.[b]) ?? "-";
@@ -297,12 +297,15 @@ async function history(seed: number, steps: number, fixed?: string[]): Promise<s
 		authStorage.close();
 		dir.removeSync();
 	}
-	if (process.env.REVIEW_SHOW) console.log("LOG", seed, log.join(" "));
+	if (process.env.HISTORIES_LOG) console.log("LOG", seed, log.join(" "));
 	return bad;
 }
-const [lo, hi, steps] = (process.env.REVIEW_VARIANT || "1-10-14").split("-").map(Number);
-if ((process.env.REVIEW_VARIANT ?? "").startsWith("ops="))
-	for (const row of process.env.REVIEW_VARIANT!.slice(4).split("/"))
+// HISTORIES_RANGE="<first seed>-<last seed>-<steps>" widens the random run (default 1-10-14).
+// HISTORIES_RANGE="ops=<op>,<op>:<arg>/..." replays fixed operation lists instead, one test each; it also enables
+// the "rmore" and "late" operations, which add or restore a tool across a restart.
+const [lo, hi, steps] = (process.env.HISTORIES_RANGE || "1-10-14").split("-").map(Number);
+if ((process.env.HISTORIES_RANGE ?? "").startsWith("ops="))
+	for (const row of process.env.HISTORIES_RANGE!.slice(4).split("/"))
 		it(
 			row,
 			async () => {
