@@ -125,16 +125,20 @@ std::arch::global_asm!(
 	"jz .Lomp_child",
 	"js .Lomp_forkfail",
 	"mov r14, rax",
-	// close(write end); read(read end, errno, 4): end of file once the
-	// program runs (an emulated vfork may not wait for the exec)
+	// close(write end); read(read end, errno, 4), again on EINTR: end of file
+	// once the program runs. Only this read says so where an emulated vfork
+	// does not wait for the exec, or gives the child memory of its own
 	"mov eax, 3",
 	"mov edi, dword ptr [rbx + 220]",
 	"syscall",
+	".Lomp_exec:",
 	"xor eax, eax",
 	"mov edi, dword ptr [rbx + 216]",
 	"mov rsi, rbx",
 	"mov edx, 4",
 	"syscall",
+	"cmp rax, -4",
+	"je .Lomp_exec",
 	// write(FD, errno, 4)
 	"mov eax, 1",
 	"mov rdi, r13",
@@ -330,16 +334,20 @@ std::arch::global_asm!(
 	"cbz x0, .Lomp_child",
 	"tbnz x0, #63, .Lomp_forkfail",
 	"mov x22, x0",
-	// close(write end); read(read end, errno, 4): end of file once the
-	// program runs (an emulated vfork may not wait for the exec)
+	// close(write end); read(read end, errno, 4), again on EINTR: end of file
+	// once the program runs. Only this read says so where an emulated vfork
+	// does not wait for the exec, or gives the child memory of its own
 	"ldr w0, [x20, #220]",
 	"mov x8, #57",
 	"svc #0",
+	".Lomp_exec:",
 	"ldr w0, [x20, #216]",
 	"mov x1, x20",
 	"mov x2, #4",
 	"mov x8, #63",
 	"svc #0",
+	"cmn x0, #4",
+	"b.eq .Lomp_exec",
 	// write(FD, errno, 4)
 	"mov x0, x21",
 	"mov x1, x20",
