@@ -75,6 +75,12 @@ export async function dropSessionStoreTables(
 		`${table}_ids`,
 		`${table}_spend`,
 		`${table}_kept`,
+		`${table}_trees`,
+		`${table}_rtnp`,
+		`${table}_rtnr`,
+		`${table}_rtn`,
+		`${table}_rcpt`,
+		`${table}_capt`,
 		table,
 		...extra,
 	]) {

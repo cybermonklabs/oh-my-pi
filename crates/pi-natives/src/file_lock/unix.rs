@@ -27,7 +27,7 @@ fn claim(options: &mut OpenOptions, path: &str) -> io::Result<Option<PlatformFil
 }
 
 #[cfg(target_os = "linux")]
-fn lock_exclusive(file: &File) -> io::Result<bool> {
+pub(crate) fn lock_exclusive(file: &File) -> io::Result<bool> {
 	match whole_file_lock(file, libc::F_OFD_SETLK, libc::F_WRLCK as libc::c_short) {
 		Ok(_) => Ok(true),
 		Err(error) if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(false),
@@ -36,7 +36,7 @@ fn lock_exclusive(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn lock_exclusive(file: &File) -> io::Result<bool> {
+pub(crate) fn lock_exclusive(file: &File) -> io::Result<bool> {
 	match file.try_lock() {
 		Ok(()) => Ok(true),
 		Err(TryLockError::WouldBlock) => Ok(false),
@@ -45,9 +45,9 @@ fn lock_exclusive(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-const PROBE_COMMAND: libc::c_int = libc::F_OFD_GETLK;
+pub(crate) const PROBE_COMMAND: libc::c_int = libc::F_OFD_GETLK;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-const PROBE_COMMAND: libc::c_int = libc::F_GETLK;
+pub(crate) const PROBE_COMMAND: libc::c_int = libc::F_GETLK;
 
 /// `flock(2)` has no query, but macOS and the BSDs keep `flock` and `fcntl`
 /// locks on one per-vnode list, and `F_GETLK` returns the first lock there
@@ -75,7 +75,7 @@ pub fn is_held(_path: &str) -> io::Result<bool> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn whole_file_lock(
+pub(crate) fn whole_file_lock(
 	file: &File,
 	command: libc::c_int,
 	lock_type: libc::c_short,

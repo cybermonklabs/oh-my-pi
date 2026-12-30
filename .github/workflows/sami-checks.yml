@@ -59,6 +59,8 @@
 #     TS_SMALL_POSTGRES names them and ts.sh gives them its URL), in one job; coding-agent
 #     --isolate over 10 shards by file, with no database; check:ts. The host addon they load is
 #     built once, in the natives job.
+#     Each coding-agent shard runs with a directory where names fold (fold.sh: ext4 casefold,
+#     OMP_TEST_CASEFOLD_DIR for casefold.test.ts).
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -834,6 +836,8 @@ jobs:
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
         run: bash tool/.github/sami-checks/bun.sh chrome
+      - name: A directory where names fold (casefold.test.ts)
+        run: bash tool/.github/sami-checks/fold.sh
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
