@@ -38,7 +38,7 @@ function env(obfuscator?: SecretObfuscator): MessageFaceEnv {
 		promptZones: () => false,
 		magicKeywords: () => [],
 		onUserAction: () => {},
-		tangents: { focused: () => undefined, act: () => {}, copy: copied },
+		tangents: { focused: () => undefined, act: () => {}, retryReply: () => {}, copy: copied },
 		obfuscator: () => obfuscator,
 	};
 }

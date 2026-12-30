@@ -2105,6 +2105,32 @@ export class InteractiveMode implements InteractiveModeContext {
 				observers,
 				revive: id => AgentLifecycleManager.global().ensureLive(id),
 				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				retry: async (id, session, failedAt) => {
+					// As with a message sent to it, the turn runs on the agent's own session here.
+					if (!isAgentViewSession(session)) {
+						throw new Error(`Agent ${id} is homed on another thread: open it to retry.`);
+					}
+					// A card recorded before cards named their failed turn has no `failedAt`: its turn is
+					// unknown, so none runs.
+					if (failedAt === undefined) {
+						this.showStatus("Nothing to retry");
+						return false;
+					}
+					// The session retries its last failed turn: only the card's own, not one that failed since.
+					const last = session.sessionManager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+						)
+						.at(-1);
+					if (last?.timestamp !== failedAt) {
+						this.showStatus(`Nothing to retry: ${id} has replied since this reply failed`);
+						return false;
+					}
+					if (await session.retry()) return true;
+					this.showStatus("Nothing to retry");
+					return false;
+				},
 				open: id => void this.focusAgentSession(id),
 				cancelJob: id => this.session.cancelAsyncJob(id),
 				trayAct: (act, id) => this.#tray.act(act, id),
@@ -2115,6 +2141,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						() => this.showStatus("Copied the tangent's report to clipboard", feedback.receipt),
 						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
 					),
+				showError: error => this.showError(error instanceof Error ? error.message : String(error)),
 			},
 			this.hud.tangents,
 		);

@@ -46,6 +46,11 @@ export interface TangentHost {
 	revive(id: string): Promise<AgentSessionHandle>;
 	/** Send `text` to agent `id` as the user's message. */
 	send(id: string, text: string, images?: readonly ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	/**
+	 * Retry the failed turn that ended the last run of agent `id`'s `session`, when that turn's assistant
+	 * message is the one stamped `failedAt`; false (the user told why) when there is no such turn to retry.
+	 */
+	retry(id: string, session: AgentSessionHandle, failedAt: number | undefined): Promise<boolean>;
 	/** Show agent `id`'s chat. */
 	open(id: string): void;
 	/** Cancel background job `id`. */
@@ -56,6 +61,8 @@ export interface TangentHost {
 	record(details: TanResultDetails): void;
 	/** Copy a report to the clipboard. */
 	copy(text: string): void;
+	/** Show the user why a card's act failed. */
+	showError(error: unknown): void;
 }
 
 /** A `/tan` dispatch's card while its agent is named ({@link TangentFeed.dispatch}). */
@@ -129,6 +136,8 @@ export class TangentFeed {
 	readonly view: TangentView = {
 		focused: this.focused,
 		act: (act, id) => this.act(act, id),
+		retryReply: (id, text, failedAt) =>
+			void this.retryReply(id, text, failedAt).catch((error: unknown) => this.#host.showError(error)),
 		copy: text => this.#host.copy(text),
 	};
 
@@ -273,6 +282,29 @@ export class TangentFeed {
 		}
 	}
 
+	/**
+	 * Run again tangent `id`'s reply to the message `text`, which failed in the turn whose assistant message is
+	 * stamped `failedAt` (the Retry on that reply's card). That turn was the tangent's own session's, so the
+	 * session retries it; watched first, as for {@link submit}, the retried run's reply gets a card.
+	 */
+	async retryReply(id: string, text: string, failedAt: number | undefined): Promise<void> {
+		this.#known.add(id);
+		// A message on its way owns the tangent's next reply and its card.
+		const busy = (): Error => new Error(`${id} is answering a message: retry once it replies.`);
+		if (this.#asked.has(id)) throw busy();
+		const asked: Asked = { text, ran: false };
+		this.#asked.set(id, asked);
+		let retried = false;
+		try {
+			const session = await this.#host.revive(id);
+			if (this.#asked.get(id) !== asked) throw busy();
+			this.#watch(id, session);
+			retried = await this.#host.retry(id, session, failedAt);
+		} finally {
+			if (!retried && this.#asked.get(id) === asked) this.#asked.delete(id);
+		}
+	}
+
 	dispose(): void {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
@@ -389,6 +421,7 @@ export class TangentFeed {
 			failed,
 			durationMs: Math.max(0, now - live.start),
 			report: failed ? (errorText ?? text) : text,
+			...(failed && reply ? { failedAt: reply.timestamp } : {}),
 			...(progress?.cost ? { cost: progress.cost } : {}),
 			...(progress?.tokens ? { tokens: progress.tokens } : {}),
 		});

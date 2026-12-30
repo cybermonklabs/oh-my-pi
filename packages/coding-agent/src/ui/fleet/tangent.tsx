@@ -56,6 +56,11 @@ export interface TangentView {
 	focused(): string | undefined;
 	/** Run a card's act (`tan.focus`, `tan.open`, …) on tangent `id`. */
 	act(act: string, id: string): void;
+	/**
+	 * Run again tangent `id`'s reply to the message `text`, which failed in the turn its assistant message
+	 * stamped `failedAt` ended: the Retry on that reply's card.
+	 */
+	retryReply(id: string, text: string, failedAt: number | undefined): void;
 	/** Copy a settled card's report. */
 	copy(text: string): void;
 }

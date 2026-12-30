@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry on a tangent's failed reply to your message now runs that reply again, and the new reply gets its own card, instead of doing nothing. If the tangent has replied since, or is still answering a newer message, Retry says so and runs nothing.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
