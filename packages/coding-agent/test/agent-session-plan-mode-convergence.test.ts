@@ -68,14 +68,10 @@ interface PlanOptions {
 	yolo?: { write?: boolean; toolCommands?: boolean };
 	rebuildGate?: { fail: boolean };
 	advisorResponses?: MockResponse[];
-<<<<<<< HEAD
 	/** Runs inside the fake `propose`, as a host's proposal handler would. */
 	onPropose?: (session: AgentSession) => void;
-||||||| 571236a1085b
-=======
 	/** Route the session's tool-choice directives to each request, as a live agent does. */
 	observeToolChoice?: boolean;
->>>>>>> 899836acd5f0
 }
 
 const BUILT_INS = ["ask", "write", "read", "bash"];
@@ -83,13 +79,7 @@ const BUILT_INS = ["ask", "write", "read", "bash"];
 /** A plan-mode session; turns past the scripted `responses` answer "planning". */
 function createPlanSession(
 	responses: MockResponse[] = [],
-<<<<<<< HEAD
-	{ yolo, rebuildGate, advisorResponses, onPropose }: PlanOptions = {},
-||||||| 571236a1085b
-function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, advisorResponses }: PlanOptions = {}) {
-=======
-	{ yolo, rebuildGate, advisorResponses, observeToolChoice }: PlanOptions = {},
->>>>>>> 899836acd5f0
+	{ yolo, rebuildGate, advisorResponses, onPropose, observeToolChoice }: PlanOptions = {},
 ) {
 	const toolCommands = yolo?.toolCommands ?? false;
 	const toolRegistry = new Map<string, AgentTool>(BUILT_INS.map(name => [name, fakeTool(name)]));

@@ -188,7 +188,7 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be active");
-		expect(`${advisor.state.model.provider}/${advisor.state.model.id}`).toBe(`${model.provider}/${model.id}`);
+		expect(`${advisor.requireModel().provider}/${advisor.requireModel().id}`).toBe(`${model.provider}/${model.id}`);
 		return advisor;
 	}
 
@@ -274,17 +274,9 @@ describe("AgentSession advisor context maintenance", () => {
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
-<<<<<<< HEAD
-		const { advisor, advisorMock, modelRegistry } = createHarness(key(promotion), true);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.requireModel(), promotion]);
-||||||| 571236a1085b
-		const { advisor, advisorMock, modelRegistry } = createHarness(key(promotion), true);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
-=======
 		const harness = createHarness(`${promotion.provider}/${promotion.id}`, true);
 		const { advisorMock, modelRegistry } = harness;
 		const advisor = requestAdvisorModel(harness, advisorMock, [advisorMock, promotion]);
->>>>>>> 899836acd5f0
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
 		const credentialReturned = Promise.withResolvers<void>();
@@ -321,30 +313,12 @@ describe("AgentSession advisor context maintenance", () => {
 				}),
 				toolSchemasInContext: false,
 			};
-<<<<<<< HEAD
-			const { advisor, advisorMock, modelRegistry, settings } = promote
-				? createHarness(key(promotion), true)
-				: createHarness();
-			if (promote) {
-				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.requireModel(), promotion]);
-				vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-			}
-||||||| 571236a1085b
-			const { advisor, advisorMock, modelRegistry, settings } = promote
-				? createHarness(key(promotion), true)
-				: createHarness();
-			if (promote) {
-				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
-				vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-			}
-=======
 			const harness = promote ? createHarness(key(promotion), true) : createHarness();
 			const { advisorMock, modelRegistry, settings } = harness;
 			const advisor = promote
 				? requestAdvisorModel(harness, advisorMock, [advisorMock, promotion])
 				: harness.advisor;
 			if (promote) vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
->>>>>>> 899836acd5f0
 			const seed: AgentMessage = { role: "user", content: "small stored advisor message", timestamp: 1 };
 			advisor.state.messages.push(seed);
 			const storedTokens = advisor.tokenizer.countMessage(seed, { excludeEncryptedReasoning: true });

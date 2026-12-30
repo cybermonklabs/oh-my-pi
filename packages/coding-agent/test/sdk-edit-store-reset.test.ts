@@ -29,21 +29,13 @@ describe("sdk edit-store session reset", () => {
 	let releases: Array<() => void | Promise<void>> = [];
 	let file: string;
 	beforeEach(() => {
-<<<<<<< HEAD
-		kit = new LeanSessionKit("omp-edit-store-reset-", { keys: ["anthropic"] });
-		file = kit.dir.join("a.rs");
-||||||| 571236a1085b
-		kit = new LeanSessionKit("@omp-edit-store-reset-", { keys: ["anthropic"] });
-		file = kit.dir.join("a.rs");
-=======
-		dir = TempDir.createSync("@omp-edit-store-reset-");
+		dir = TempDir.createSync("omp-edit-store-reset-");
 		releases.push(() => dir.remove());
 		authStorage = createInMemoryAuthStorage();
 		releases.push(() => authStorage.close());
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 		file = dir.join("a.rs");
->>>>>>> 899836acd5f0
 	});
 	afterEach(async () => {
 		const pending = releases.reverse();

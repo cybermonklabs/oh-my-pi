@@ -16,9 +16,8 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { COMMITTED_HEAD_CUSTOM_TYPE, type UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RewindTool, toolCommandDispatches } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -295,19 +294,6 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		expect(hasToolResult(session.sessionManager.buildSessionContext().messages, "task")).toBe(true);
 	});
 
-<<<<<<< HEAD
-	it("records the live head on the rewind branch before the next request", async () => {
-||||||| 571236a1085b
-	it("records the prompt a rewound sibling reply was produced under on the rewind branch", async () => {
-		const promptChangingCheckpoint: AgentTool<typeof goalSchema, { startedAt: string }> = {
-			...checkpointTool,
-			async execute(...args) {
-				// The exploration after the checkpoint runs under a different prompt.
-				session.agent.setSystemPrompt(["Changed"]);
-				return checkpointTool.execute(...args);
-			},
-		};
-=======
 	it("counts the paid sibling assistant and task result once across a rewind and a durable reopen", async () => {
 		const paidTask: AgentTool<typeof goalSchema, unknown> = {
 			...taskTool,
@@ -510,16 +496,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		}
 	});
 
-	it("records the prompt a rewound sibling reply was produced under on the rewind branch", async () => {
-		const promptChangingCheckpoint: AgentTool<typeof goalSchema, { startedAt: string }> = {
-			...checkpointTool,
-			async execute(...args) {
-				// The exploration after the checkpoint runs under a different prompt.
-				session.agent.setSystemPrompt(["Changed"]);
-				return checkpointTool.execute(...args);
-			},
-		};
->>>>>>> 899836acd5f0
+	it("records the live head on the rewind branch before the next request", async () => {
 		const { session } = await createHarness(
 			[checkpoint("checkpoint"), siblingTurn("investigation complete"), DONE],
 			[checkpointTool as AgentTool, rewindTool as AgentTool, taskTool as AgentTool],

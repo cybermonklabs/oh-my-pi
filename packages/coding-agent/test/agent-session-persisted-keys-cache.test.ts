@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -37,7 +37,6 @@ it("does not duplicate a message on re-persist attempts", async () => {
 
 it("deduplicates compacted history without rescanning it on new messages", async () => {
 	const { sessionManager, persist } = setup();
-<<<<<<< HEAD
 	const text = "root".repeat(1024);
 	let reads = 0;
 	const root = sessionManager.appendMessage({
@@ -117,19 +116,15 @@ it("reindexes a reload of the same file and leaf", async () => {
 	await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
 	expect(sessionManager.getLeafId()).toBe(leaf);
 	expect(await persist(user("on disk", 1))).toHaveLength(2);
-||||||| 571236a1085b
-	const getBranch = spyOn(sessionManager, "getBranchView");
-	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
-	expect(getBranch).toHaveBeenCalledTimes(1);
-	getBranch.mockRestore();
-	expect(sessionManager.getBranch().filter(e => e.type === "message")).toHaveLength(25);
-=======
+});
+
+it("caches missing-key checks across a growing branch", async () => {
+	const { sessionManager, persist } = setup();
 	const getBranch = spyOn(sessionManager, "getBranchFromCut");
 	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
 	expect(getBranch).toHaveBeenCalledTimes(1);
 	getBranch.mockRestore();
 	expect(sessionManager.getBranch().filter(e => e.type === "message")).toHaveLength(25);
->>>>>>> 899836acd5f0
 });
 
 it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", async () => {

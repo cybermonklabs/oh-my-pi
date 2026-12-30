@@ -3,16 +3,7 @@ import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-<<<<<<< HEAD
-import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-||||||| 571236a1085b
-import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
-import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-=======
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
->>>>>>> 899836acd5f0
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -81,7 +72,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			resumed?: boolean;
 		} = {},
 	) {
-		const manager = SessionManager.inMemory(harness.cwd);
+		const manager = options.resumed
+			? SessionManager.inMemory(harness.cwd, undefined, { sessionId: Bun.randomUUIDv7() })
+			: SessionManager.inMemory(harness.cwd);
 		const settings = Settings.isolated({ "todo.enabled": false });
 		const toolSession: ToolSession = {
 			cwd: harness.cwd,
@@ -94,16 +87,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		};
 		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
 		const created = harness.create({
-<<<<<<< HEAD
 			sessionManager: manager,
-||||||| 571236a1085b
-			settings: { "todo.enabled": false },
-=======
-			settings: { "todo.enabled": false },
-			sessionManager: options.resumed
-				? SessionManager.inMemory(harness.cwd, undefined, { sessionId: Bun.randomUUIDv7() })
-				: undefined,
->>>>>>> 899836acd5f0
 			config: {
 				settings,
 				agentKind: options.agentKind,

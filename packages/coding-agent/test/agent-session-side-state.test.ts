@@ -1,34 +1,26 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-<<<<<<< HEAD
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
-||||||| 571236a1085b
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
-=======
 import { agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Message,
+	Model,
+	ProviderInputTransformation,
+	ProviderSessionState,
+} from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
->>>>>>> 899836acd5f0
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-<<<<<<< HEAD
-import { logger } from "@oh-my-pi/pi-utils";
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
-import { LeanSessionKit } from "./helpers/sdk-lean-session";
-||||||| 571236a1085b
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
-=======
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { assistantMessage, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 import { testModel } from "./helpers/t-model-3";
->>>>>>> 899836acd5f0
 
 /** A completed Responses stream that answers `text`. */
 function response(id: string, inputTransformations?: ProviderInputTransformation[], text = "Answer"): Response {

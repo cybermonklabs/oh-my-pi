@@ -3,14 +3,8 @@ import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-<<<<<<< HEAD
 import { deleteHistoryRowsForSessions } from "@oh-my-pi/pi-coding-agent/session/session-db-purge";
-import { TempDir } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { TempDir } from "@oh-my-pi/pi-utils";
-=======
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import { readTableSql } from "./helpers/sqlite-inspect";
 
 const LEGACY_TIMESTAMP = 1_700_000_000;

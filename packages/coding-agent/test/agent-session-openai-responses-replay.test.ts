@@ -359,10 +359,6 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				await run;
 			}
 
-<<<<<<< HEAD
-			// The rewrite commits the switch: the session served the old history and closes with the run.
-||||||| 571236a1085b
-=======
 			expect(session.requestedModel?.id).toBe(codexModel.id);
 			expect(session.model?.id).toBe(openaiModel.id);
 			expect(retired).not.toHaveBeenCalled();
@@ -408,7 +404,6 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			}
 
 			expect(codexClose).toHaveBeenCalledTimes(1);
->>>>>>> 899836acd5f0
 			expect(retired).toHaveBeenCalledTimes(1);
 		});
 

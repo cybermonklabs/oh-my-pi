@@ -49,12 +49,8 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-<<<<<<< HEAD
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
-||||||| 571236a1085b
-=======
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
->>>>>>> 899836acd5f0
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;

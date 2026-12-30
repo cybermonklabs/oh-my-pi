@@ -20,17 +20,8 @@ it.each([[false], [true]])("first-use races keep spill IDs and content distinct 
 	if (old !== undefined) expect(await read(manager, old)).toBe("old");
 });
 
-<<<<<<< HEAD
-it("does not clobber a model-written spill name created after scanning", async () => {
-	using dir = TempDir.createSync("omp-artifacts-");
-	const manager = new ArtifactManager(dir.path(), null);
-||||||| 571236a1085b
-it("does not clobber a model-written spill name created after scanning", async () => {
-	using dir = TempDir.createSync("@omp-artifacts-");
-	const manager = new ArtifactManager(dir.path(), null);
-=======
 it("does not clobber a model-written spill name created after the last spill", async () => {
-	using dir = TempDir.createSync("@omp-artifacts-");
+	using dir = TempDir.createSync("omp-artifacts-");
 	// A stopped clock: the store's next id is exactly one past its last.
 	const manager = new ArtifactManager(
 		dir.path(),
@@ -41,7 +32,6 @@ it("does not clobber a model-written spill name created after the last spill", a
 			() => 0,
 		),
 	);
->>>>>>> 899836acd5f0
 	const first = await manager.save("first");
 	const occupied = String(Number(first) + 1);
 	const modelFile = dir.join(spillFileName(occupied));

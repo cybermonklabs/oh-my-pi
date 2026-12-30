@@ -55,7 +55,7 @@ async function withSession(
 	authStorage.keys.setRuntime("openai", "test-key");
 	const cwd = options.cwd ?? tempDir.path();
 	const isFork = options.sessionManager?.getHeader()?.parentSession !== undefined;
-	const settings = Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" });
+	const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
 	let session: AgentSession | undefined;
 	try {
 		({ session } = await createAgentSession({
@@ -68,13 +68,7 @@ async function withSession(
 				cacheDbPath: ":memory:",
 			}),
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-<<<<<<< HEAD
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
-||||||| 571236a1085b
-			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
-=======
 			settings,
->>>>>>> 899836acd5f0
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],

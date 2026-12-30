@@ -1,12 +1,5 @@
-<<<<<<< HEAD
-import { afterEach, describe, expect, it, vi } from "bun:test";
-||||||| 571236a1085b
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import { setImmediate } from "node:timers/promises";
-=======
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
->>>>>>> 899836acd5f0
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
@@ -161,13 +154,6 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-<<<<<<< HEAD
-		// Only credential and model lookups are needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key", find: () => undefined } as unknown as ModelRegistry;
-||||||| 571236a1085b
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
-=======
 		// Only credential lookup is needed, a model list for a manual compaction to read, and the lookup and
 		// cooldown reads of each run's route choice; requests use the local scripted provider.
 		const registry = {
@@ -176,7 +162,6 @@ describe("queued user delivery policy", () => {
 			find: () => undefined,
 			selectorSuppression: () => undefined,
 		} as unknown as ModelRegistry;
->>>>>>> 899836acd5f0
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {

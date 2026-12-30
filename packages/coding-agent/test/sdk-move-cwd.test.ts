@@ -19,17 +19,11 @@ describe("createAgentSession cwd after /move", () => {
 	let agentDir: string;
 	let ambientConfigFiles: string | undefined;
 	beforeEach(() => {
-<<<<<<< HEAD
-		kit = new LeanSessionKit("pi-sdk-move-cwd-", { keys: ["openai"] });
-||||||| 571236a1085b
-		kit = new LeanSessionKit("@pi-sdk-move-cwd-", { keys: ["openai"] });
-=======
 		// `PI_CONFIG_FILES` overlays outrank a project's config.yml, so an overlay in the shell
 		// running the suite would replace the memory backend these cases configure per project.
 		ambientConfigFiles = process.env.PI_CONFIG_FILES;
 		delete process.env.PI_CONFIG_FILES;
-		kit = new LeanSessionKit("@pi-sdk-move-cwd-", { keys: ["openai"] });
->>>>>>> 899836acd5f0
+		kit = new LeanSessionKit("pi-sdk-move-cwd-", { keys: ["openai"] });
 		[cwdA, cwdB, agentDir] = ["cwd-a", "cwd-b", "agent"].map(name => kit.dir.join(name));
 	});
 	afterEach(async () => {

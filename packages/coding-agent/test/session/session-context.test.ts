@@ -2,22 +2,14 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-<<<<<<< HEAD
-import {
-	type CompactionSummaryMessage,
-	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	SKILL_PROMPT_MESSAGE_TYPE,
-	wrapSteeringForModel,
-||||||| 571236a1085b
-import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
-=======
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
 import {
 	type CompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	kPersistedSessionEntryId,
 	type PersistedAssistantMessage,
->>>>>>> 899836acd5f0
+	SKILL_PROMPT_MESSAGE_TYPE,
+	wrapSteeringForModel,
 } from "../../src/session/messages";
 import {
 	buildSessionContext,

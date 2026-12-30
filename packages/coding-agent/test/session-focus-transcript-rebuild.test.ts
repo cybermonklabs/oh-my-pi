@@ -20,19 +20,13 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-<<<<<<< HEAD
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-||||||| 571236a1085b
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-=======
 import type {
 	SessionContext,
 	TranscriptSessionContextOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
->>>>>>> 0937feb22ad2
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
@@ -224,7 +218,6 @@ function makeSession(
 		toolExecutionUpdate: (toolCallId: string) => activeToolUpdates.get(toolCallId),
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
-<<<<<<< HEAD
 		requests: new RequestMonitor(),
 		sessionManager: {
 			getCwd: () => process.cwd(),
@@ -233,14 +226,6 @@ function makeSession(
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
 			bodyRevision: 0,
-||||||| 571236a1085b
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },
-=======
-		sessionManager: {
-			getCwd: () => process.cwd(),
-			getEntries: () => messages,
-			getLeafId: () => null,
->>>>>>> 0937feb22ad2
 			getConversationTip: () => undefined,
 		},
 	};

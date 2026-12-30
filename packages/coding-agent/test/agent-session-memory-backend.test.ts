@@ -107,17 +107,11 @@ describe("AgentSession memory backend lifecycle", () => {
 	let ambientConfigFiles: string | undefined;
 
 	beforeEach(() => {
-<<<<<<< HEAD
-		tempDir = TempDir.createSync("memory-backend-lifecycle-");
-||||||| 571236a1085b
-		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
-=======
 		// `PI_CONFIG_FILES` overlays outrank a project's config.yml, so an overlay in the shell
 		// running the suite would replace the backend, scoping and retention these cases write there.
 		ambientConfigFiles = process.env.PI_CONFIG_FILES;
 		delete process.env.PI_CONFIG_FILES;
-		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
->>>>>>> 899836acd5f0
+		tempDir = TempDir.createSync("memory-backend-lifecycle-");
 		authStorage = createInMemoryAuthStorage();
 		settings = Settings.isolated({
 			"compaction.enabled": false,

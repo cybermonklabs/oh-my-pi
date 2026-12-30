@@ -26,7 +26,6 @@ describe("executeCompaction UI lifecycle", () => {
 			}),
 			viewInterruptKey: () => "escape",
 			present: vi.fn(),
-<<<<<<< HEAD
 			session,
 			viewSession: session,
 			eventController: {
@@ -34,13 +33,8 @@ describe("executeCompaction UI lifecycle", () => {
 				setManualCompactionSpec() {},
 				clearManualCompactionSpec() {},
 			},
-||||||| 571236a1085b
-			session: { compact },
-=======
-			session: { compact },
 			// handleCompactCommand compacts only a session with at least two messages.
 			sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
->>>>>>> 0937feb22ad2
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),

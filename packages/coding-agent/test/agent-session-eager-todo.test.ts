@@ -98,18 +98,12 @@ describe("AgentSession eager todo enforcement", () => {
 		const tools = [todoTool, bashTool, ...(useThink ? [thinkTool] : [])];
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-<<<<<<< HEAD
-			initialState: { model: sessionModel, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
-||||||| 571236a1085b
-			initialState: { model, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
-=======
 			initialState: {
-				model: useThink ? { ...model, reasoning: false } : model,
+				model: useThink ? { ...sessionModel, reasoning: false } : sessionModel,
 				systemPrompt: ["Test"],
 				tools,
 				messages: [],
 			},
->>>>>>> 899836acd5f0
 			convertToLlm,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,

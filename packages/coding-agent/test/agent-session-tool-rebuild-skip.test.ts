@@ -242,17 +242,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: {
 				getApiKey: async () => "test-key",
-<<<<<<< HEAD
 				find: (provider: string, id: string) =>
 					provider === model.provider && id === model.id ? model : undefined,
 				isUsingOAuth: () => false,
-||||||| 571236a1085b
-			modelRegistry: { getApiKey: async () => "test-key" } as never,
-=======
-				find: () => undefined,
 				selectorSuppression: () => undefined,
 				getAvailable: () => [],
->>>>>>> 899836acd5f0
 			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,

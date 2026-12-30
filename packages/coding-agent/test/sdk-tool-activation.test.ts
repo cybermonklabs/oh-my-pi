@@ -226,20 +226,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const stalled: { signal?: AbortSignal } = {};
 		const original = session.setActiveToolPresentation.bind(session);
 		vi.spyOn(session, "setActiveToolPresentation")
-<<<<<<< HEAD
-			.mockImplementationOnce((_toolNames, _mounted, signal) =>
-				untilAborted(signal, Promise.withResolvers<void>().promise),
-			)
-||||||| 571236a1085b
-			.mockImplementationOnce((_toolNames, _mounted, _force, signal) =>
-				untilAborted(signal, Promise.withResolvers<void>().promise),
-			)
-=======
-			.mockImplementationOnce((_toolNames, _mounted, _force, signal) => {
+			.mockImplementationOnce((_toolNames, _mounted, signal) => {
 				stalled.signal = signal;
 				return untilAborted(signal, Promise.withResolvers<void>().promise);
 			})
->>>>>>> 899836acd5f0
 			.mockImplementation(async (...args) => {
 				await original(...args);
 				afterApply?.(args[0]);
@@ -1540,37 +1530,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(selected)).toContain("security://");
 	});
 
-<<<<<<< HEAD
-	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
-||||||| 571236a1085b
-	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
-		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
-		const session = await open({ settings });
-		expect(mountedNames(session)).toContain("tts");
-		expect(promptText(session)).toContain("`tts`");
-
-		cfgSpeechgenEnabled.override(settings, false);
-		await session.reconcileBuiltinTools();
-		expect(mountedNames(session)).not.toContain("tts");
-		expect(promptText(session)).not.toContain("`tts`");
-	});
-
-	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
-=======
-	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
-		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
-		const session = await open({ settings });
-		expect(mountedNames(session)).toContain("tts");
-		expect(promptText(session)).toContain("`tts`");
-
-		cfgSpeechgenEnabled.override(settings, false);
-		await session.reconcileBuiltinTools();
-		expect(mountedNames(session)).not.toContain("tts");
-		expect(promptText(session)).not.toContain("`tts`");
-	});
-
 	it("rebuilds auto-learn prompt guidance when autolearn.enabled removes the built-in tools", async () => {
->>>>>>> 899836acd5f0
 		const settings = Settings.isolated({ "tools.commands": false, "autolearn.enabled": true });
 		const session = await open({ settings });
 		// The guidance names a built-in only while the request offers it: an inactive one gets none.

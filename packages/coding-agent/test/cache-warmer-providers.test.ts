@@ -8,18 +8,12 @@ import type {
 	SimpleStreamOptions,
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
-<<<<<<< HEAD
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import { withEnv } from "../../ai/test/helpers";
-||||||| 571236a1085b
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-=======
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import * as awsCredentials from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
->>>>>>> 899836acd5f0
+import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
