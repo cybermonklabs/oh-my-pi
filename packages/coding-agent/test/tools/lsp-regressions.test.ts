@@ -368,12 +368,40 @@ function completedProcess(stdout = "", stderr = "", exitCode = 0): Subprocess {
 	} as Subprocess;
 }
 
+/**
+ * A spawn call as the test reads it. A bounded run (runBounded) spawns its supervisor, which carries the command's
+ * argv in `OMP_BOUNDED_RUN_ARG_<n>` and its cwd in the spec; the call is recorded as that command in that cwd.
+ */
+function spawnedCall(cmd: string[], options?: BunSpawnOptions): BunSpawnCall {
+	const env = options?.env;
+	const spec = env?.OMP_BOUNDED_RUN_SPEC;
+	if (!env || !spec) return { cmd, options };
+	const argv: string[] = [];
+	for (let arg = env.OMP_BOUNDED_RUN_ARG_0, i = 0; arg !== undefined; arg = env[`OMP_BOUNDED_RUN_ARG_${++i}`]) {
+		argv.push(arg);
+	}
+	const parsed: unknown = JSON.parse(spec);
+	const cwd = parsed && typeof parsed === "object" && "cwd" in parsed ? String(parsed.cwd) : undefined;
+	return { cmd: argv, options: { ...options, cwd } };
+}
+
 function recordBunSpawn(calls: BunSpawnCall[], outputForCommand: (cmd: string[]) => BunSpawnOutput = () => ({})): void {
 	vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: BunSpawnOptions) => {
-		const recordedCmd = [...cmd];
-		calls.push({ cmd: recordedCmd, options });
-		const output = outputForCommand(recordedCmd);
-		return completedProcess(output.stdout, output.stderr, output.exitCode);
+		const call = spawnedCall([...cmd], options);
+		calls.push(call);
+		const output = outputForCommand(call.cmd);
+		if (call.options === options) return completedProcess(output.stdout, output.stderr, output.exitCode);
+		// A supervisor that ran the command to its exit and reports it over IPC, then exits cleanly.
+		const supervisor = Object.assign(completedProcess(output.stdout, output.stderr), {
+			exitCode: 0,
+			signalCode: null,
+			send: () => true,
+			disconnect: () => {},
+			unref: () => {},
+		});
+		const ipc = options?.ipc as ((message: unknown, subprocess: Subprocess) => void) | undefined;
+		queueMicrotask(() => ipc?.({ t: "done", exit: { code: output.exitCode ?? 0 }, mode: "subreaper" }, supervisor));
+		return supervisor;
 	}) as typeof Bun.spawn);
 }
 
@@ -2086,19 +2114,21 @@ describe("lsp regressions", () => {
 	});
 
 	it.each([
-		{ root: "a go.work-only root", use: ["./service"], builds: ["./service/..."] },
+		{ root: "a go.work-only root", use: ["./service"], builds: ["service/..."] },
 		{
 			root: "go.work beside go.mod",
 			use: [".", "./service", "./tools/helper"],
-			builds: ["./...", "./service/...", "./tools/helper/..."],
+			builds: ["...", "service/...", "tools/helper/..."],
 		},
 	])("builds every go.work use module for workspace diagnostics in $root", async ({ use, builds }) => {
 		const calls: BunSpawnCall[] = [];
-		recordBunSpawn(calls, cmd =>
-			cmd.join(" ") === "go work edit -json"
-				? { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) }
-				: {},
-		);
+		recordBunSpawn(calls, cmd => {
+			const command = cmd.join(" ");
+			if (command === "go work edit -json") {
+				return { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) };
+			}
+			return command === "go env GOWORK" ? { stdout: `${path.join(cwd, "go.work")}\n` } : {};
+		});
 		for (const dir of use) await Bun.write(path.join(cwd, dir, "go.mod"), "module example.com/m\n\ngo 1.22\n");
 		await Bun.write(path.join(cwd, "go.work"), `go 1.22\n\nuse (\n${use.map(dir => `\t${dir}\n`).join("")})\n`);
 
@@ -2106,7 +2136,7 @@ describe("lsp regressions", () => {
 
 		const buildCalls = calls.filter(call => call.cmd[0] === "go" && call.cmd[1] === "build");
 		expect(buildCalls).toHaveLength(1);
-		expect(buildCalls[0].cmd.slice(2).sort()).toEqual([...builds]);
+		expect(buildCalls[0].cmd.slice(2).sort()).toEqual(builds.map(pattern => path.join(cwd, pattern)).sort());
 		expect(buildCalls[0].options?.cwd).toBe(cwd);
 		expect(output).toContain("Workspace diagnostics (");
 		expect(output).toContain("go build");
