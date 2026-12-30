@@ -5842,4 +5842,504 @@ describe("a loss notice's hold is its own, and a row changes owner only by its h
 			}).toEqual({ owner: "Sender", instance: bound, kept: [true], described: bound });
 		});
 	}
+
+	// Round 26, owner decisions on the LM readers. Owner's task result, its reports lost by hand (`lose`); Owner's
+	// session keeps each notice in its mailbox and holds the admission of loss notice `gated` (counted from 1) until
+	// `release(gated)`. The retention windows armed are captured; `runWindow` runs the last of them.
+	function lmOwner(retentionMs: number, gated: number[]) {
+		const owner = realSession("Owner", "owner-lm");
+		register("Owner", owner);
+		const gates = new Map(gated.map(index => [index, Promise.withResolvers<void>()]));
+		const entered = new Map(gated.map(index => [index, Promise.withResolvers<void>()]));
+		for (const gate of gates.values()) cleanups.push(() => gate.resolve());
+		let admissions = 0;
+		vi.spyOn(owner, "deliverIrcMessage").mockImplementation(async message => {
+			// Only loss notices count: a withdrawal or a filler message is kept at once.
+			if (!/Job \S+ keeps its result/.test(message.body)) throw new Error("Owner keeps this in its mailbox");
+			const index = ++admissions;
+			entered.get(index)?.resolve();
+			await gates.get(index)?.promise;
+			throw new Error("Owner keeps this in its mailbox");
+		});
+		const windows: (() => void)[] = [];
+		const actualTimer = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: Parameters<typeof setTimeout>[0],
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === retentionMs && typeof handler === "function") {
+				windows.push(() => (handler as (...rest: unknown[]) => void)(...args));
+			}
+			return actualTimer(handler, delay, ...args);
+		}) as typeof setTimeout);
+		const manager = new AsyncJobManager({ retentionMs });
+		cleanups.push(() => manager.dispose());
+		const bus = IrcBus.global();
+		const publish = (label: string) => {
+			const id = manager.publishCompleted(
+				"task",
+				label,
+				{ text: label, silent: true },
+				{
+					ownerId: "Owner",
+					ownerInstanceId: "owner-lm",
+					ownerConversation: { instanceId: "owner-lm" },
+					agentId: "Child",
+				},
+			);
+			const registration = manager.getJob(id)?.registration;
+			if (registration === undefined) throw new Error("the result was not published");
+			const ref = { id, registration };
+			return {
+				id,
+				ref,
+				lose: () => {
+					const attempt = manager.claimResult(ref, {
+						route: "report",
+						instanceId: undefined,
+						holdsEntry: undefined,
+					});
+					if (!attempt.won) throw new Error(`a report could not take the result: ${attempt.reason}`);
+					attempt.settle(false);
+				},
+				readable: () => manager.inspectResult(ref, { instanceId: "owner-lm", holdsEntry: undefined }).visible,
+			};
+		};
+		return {
+			manager,
+			bus,
+			windows,
+			publish,
+			entered: (index: number) => entered.get(index)!.promise,
+			release: (index: number) => gates.get(index)!.resolve(),
+			runWindow: () => {
+				const fire = windows.at(-1);
+				if (!fire) throw new Error("no retention window was armed for this row");
+				fire();
+			},
+			unread: () => bus.unreadCount("Owner"),
+			take: () => bus.take("Owner", undefined, "owner-lm")?.body,
+			takeAll: () => {
+				const read: string[] = [];
+				for (
+					let body = bus.take("Owner", undefined, "owner-lm")?.body;
+					body;
+					body = bus.take("Owner", undefined, "owner-lm")?.body
+				) {
+					read.push(body);
+				}
+				return read;
+			},
+		};
+	}
+
+	/** Copy 1 lands in Owner's mailbox and copy 2 is in Owner's admission (admission 2 is gated). */
+	async function twoCopies(f: ReturnType<typeof lmOwner>, job: ReturnType<ReturnType<typeof lmOwner>["publish"]>) {
+		job.lose();
+		await Bun.sleep(0);
+		expect(f.unread()).toBe(1);
+		job.lose();
+		await f.entered(2);
+		expect(f.unread()).toBe(1);
+		expect(job.readable()).toBe(true);
+	}
+
+	// Decision (a). If this regresses, a third copy holds the row past the window that started at Owner's read of
+	// copy 1, the bound drops copy 2 (still in admission) while copy 3 still holds, and Owner's read of copy 3 ends
+	// every hold: the window from that read removes the result, and copy 2 lands later saying `wait` takes a result
+	// that is gone, with no withdrawal after it. A copy any read of Owner's leaves on its way takes the drop path when
+	// its window ends, and the withdrawal follows it, also past a later read. Control: copy 3 stays unread.
+	for (const readThird of [false, true]) {
+		it(`a copy a read left on its way is followed by a withdrawal past a later read of a third copy (read third: ${readThird})`, async () => {
+			const f = lmOwner(27_319, [2]);
+			const job = f.publish("three copies");
+			await twoCopies(f, job);
+			expect(f.take()).toContain(keeps(job.id));
+			job.lose();
+			await Bun.sleep(0);
+			expect(f.unread()).toBe(1);
+			f.runWindow();
+			await Bun.sleep(0);
+			expect(job.readable()).toBe(true);
+			if (readThird) {
+				expect(f.take()).toContain(keeps(job.id));
+				f.runWindow();
+				await Bun.sleep(0);
+			}
+			const readable = job.readable();
+			f.release(2);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			const notices = f.takeAll();
+			expect({
+				readable,
+				promises: notices.filter(body => body.includes(keeps(job.id))).length,
+				withdrew: notices.some(body => body.includes(withdrawn(job.id))),
+				lastIsWithdrawal: notices.at(-1)?.includes(withdrawn(job.id)) ?? false,
+			}).toEqual({
+				readable: !readThird,
+				promises: readThird ? 1 : 2,
+				withdrew: readThird,
+				lastIsWithdrawal: readThird,
+			});
+		});
+	}
+
+	// Decision (b). If this regresses, Owner's read while a `wait` watches the row arms no window and queues none for
+	// after the watch: copy 2, left on its way by that read, holds the result with no bound, and nothing follows it.
+	// The read starts the window also under a watch; it runs once the watch ends. Control: no watch.
+	for (const watched of [false, true]) {
+		it(`a read under a watch starts the window that runs after the watch ends (watched: ${watched})`, async () => {
+			const f = lmOwner(27_323, [2]);
+			const job = f.publish("watched read");
+			await twoCopies(f, job);
+			const windowsBeforeRead = f.windows.length;
+			if (watched) expect(f.manager.watchJobs([job.id])).toBe(1);
+			expect(f.take()).toContain(keeps(job.id));
+			if (watched) expect(f.manager.unwatchJobs([job.id])).toBe(1);
+			const newWindow = f.windows.length === windowsBeforeRead + 1;
+			f.runWindow();
+			await Bun.sleep(0);
+			const readable = job.readable();
+			f.release(2);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			expect({ newWindow, readable, late: f.take(), further: f.take() }).toEqual({
+				newWindow: true,
+				readable: false,
+				late: expect.stringContaining(keeps(job.id)),
+				further: expect.stringContaining(withdrawn(job.id)),
+			});
+		});
+	}
+
+	// Decision (c). If this regresses, one withdrawal that names two jobs goes once the first job's late copy lands,
+	// while the second job's late copy is still in admission: the second promise lands after the withdrawal that
+	// names its job. An aggregate withdrawal names a job only once every promise of that job has landed. Control:
+	// the second job's copy lands first.
+	for (const secondFirst of [true, false]) {
+		it(`a withdrawal of two jobs never names the second before its late promise lands (second lands first: ${secondFirst})`, async () => {
+			const f = lmOwner(27_329, [2, 4]);
+			const announce = async (label: string, admission: number) => {
+				const job = f.publish(label);
+				job.lose();
+				await Bun.sleep(0);
+				job.lose();
+				await f.entered(admission);
+				expect(f.take()).toContain(keeps(job.id));
+				f.runWindow();
+				await Bun.sleep(0);
+				return job;
+			};
+			const first = await announce("first result", 2);
+			const second = await announce("second result", 4);
+			const seen: string[] = [];
+			const release = async (admission: number) => {
+				f.release(admission);
+				await Bun.sleep(0);
+				await Bun.sleep(0);
+				seen.push(...f.takeAll());
+			};
+			await release(secondFirst ? 4 : 2);
+			await release(secondFirst ? 2 : 4);
+			const evidence = seen.map(body =>
+				body.includes(keeps(second.id))
+					? "second promise"
+					: body.includes(keeps(first.id))
+						? "first promise"
+						: body.includes("no longer keep") && body.includes(second.id)
+							? "withdrawal naming second"
+							: body.includes("no longer keep") && body.includes(first.id)
+								? "withdrawal naming first"
+								: body,
+			);
+			const afterSecond = evidence.slice(evidence.indexOf("second promise") + 1);
+			expect({
+				firstPromise: evidence.includes("first promise"),
+				secondPromise: evidence.includes("second promise"),
+				withdrawalFollowsSecond: afterSecond.includes("withdrawal naming second"),
+				namedSecondBeforeItsPromise: evidence
+					.slice(0, evidence.indexOf("second promise"))
+					.includes("withdrawal naming second"),
+			}).toEqual({
+				firstPromise: true,
+				secondPromise: true,
+				withdrawalFollowsSecond: true,
+				namedSecondBeforeItsPromise: false,
+			});
+		});
+	}
+
+	/** Sender's failed message row (falls back to Root), its result claimed by a report and the row evicted. */
+	async function formerOwnerRow(retentionMs: number, senderGated: boolean) {
+		const sender = realSession("Sender", "sender");
+		const root = realSession("Root", "root");
+		register("Sender", sender);
+		register("Root", root);
+		const senderGate = Promise.withResolvers<void>();
+		const senderEntered = Promise.withResolvers<void>();
+		cleanups.push(() => senderGate.resolve());
+		let senderAdmissions = 0;
+		vi.spyOn(sender, "deliverIrcMessage").mockImplementation(async () => {
+			if (++senderAdmissions === 1) {
+				senderEntered.resolve();
+				if (senderGated) await senderGate.promise;
+			}
+			throw new Error("Sender keeps this in its mailbox");
+		});
+		vi.spyOn(root, "deliverIrcMessage").mockImplementation(async () => {
+			throw new Error("Root keeps this in its mailbox");
+		});
+		const windows: (() => void)[] = [];
+		const actualTimer = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: Parameters<typeof setTimeout>[0],
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === retentionMs && typeof handler === "function") {
+				windows.push(() => (handler as (...rest: unknown[]) => void)(...args));
+			}
+			return actualTimer(handler, delay, ...args);
+		}) as typeof setTimeout);
+		const manager = new AsyncJobManager({ retentionMs });
+		cleanups.push(() => manager.dispose());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<typeof DELIVERY_REFUSED | undefined>();
+		const releaseFallback = Promise.withResolvers<void>();
+		cleanups.push(
+			() => release.resolve(undefined),
+			() => releaseFallback.resolve(),
+		);
+		cleanups.push(
+			manager.registerDeliverySink(
+				"Sender",
+				() => {
+					entered.resolve();
+					return release.promise;
+				},
+				{ instanceId: () => "sender" },
+			),
+		);
+		cleanups.push(manager.registerDeliverySink("Root", () => releaseFallback.promise, { instanceId: () => "root" }));
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				throw new Error("the message reached no one");
+			},
+			{
+				ownerId: "Sender",
+				ownerInstanceId: "sender",
+				ownerConversation: { instanceId: "sender" },
+				agentId: "Child",
+				messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+				queued: true,
+			},
+		);
+		await entered.promise;
+		await Bun.sleep(0);
+		const registration = manager.getJob(id)?.registration;
+		if (registration === undefined) throw new Error("the settled message has no registration");
+		const ref = { id, registration };
+		const attempt = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+		if (!attempt.won) throw new Error(`a report could not take the result: ${attempt.reason}`);
+		expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const sends: { to: string; kind: string; receipt: Promise<IrcDeliveryReceipt> }[] = [];
+		const kindOf = (body: string) =>
+			body.includes(keeps(id))
+				? "keeps"
+				: body.includes("no longer keep") && body.includes(id)
+					? "withdrawn"
+					: "other";
+		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+			const receipt = send(message, signal, onKept);
+			sends.push({ to: message.to, kind: kindOf(message.body), receipt });
+			return receipt;
+		});
+		const takeAll = (owner: string, instance: string): string[] => {
+			const read: string[] = [];
+			for (
+				let message = bus.take(owner, undefined, instance);
+				message;
+				message = bus.take(owner, undefined, instance)
+			) {
+				read.push(kindOf(message.body));
+			}
+			return read;
+		};
+		return {
+			manager,
+			id,
+			sends,
+			takeAll,
+			senderEntered: senderEntered.promise,
+			releaseSender: () => senderGate.resolve(),
+			lose: () => manager.settleResultClaim(ref, false),
+			swap: () => manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true }),
+			runWindow: () => {
+				const fire = windows.at(-1);
+				if (!fire) throw new Error("no retention window was armed for this row");
+				fire();
+			},
+			withdrawals: () => sends.filter(sent => sent.kind === "withdrawn").map(sent => sent.to),
+		};
+	}
+
+	// Decision (d). If this regresses, the bound drops the former owner Sender's copy (in Sender's admission at Root's
+	// read), the result goes, and only Root hears the withdrawal: Sender's late copy says `wait` takes a result that
+	// is gone, with nothing after it. A former owner with a copy still out hears the withdrawal too, after that copy.
+	// Control: Sender's copy landed and Sender read it before the window ended, so no copy of Sender's is out.
+	for (const senderCopyOut of [false, true]) {
+		it(`a former owner with a copy still out hears the withdrawal too (copy out: ${senderCopyOut})`, async () => {
+			const f = await formerOwnerRow(27_331, senderCopyOut);
+			f.lose();
+			await f.senderEntered;
+			f.swap();
+			for (let i = 0; i < 50 && f.sends.length < 2; i++) await Bun.sleep(1);
+			await Bun.sleep(0);
+			const senderReadEarly = senderCopyOut ? [] : f.takeAll("Sender", "sender");
+			const rootRead = f.takeAll("Root", "root");
+			f.runWindow();
+			await Bun.sleep(0);
+			const rowAtWindowEnd = f.manager.getJob(f.id)?.ownerId;
+			const withdrawalsBeforeSenderLands = f.withdrawals();
+			f.releaseSender();
+			for (let i = 0; i < 200 && f.withdrawals().length < (senderCopyOut ? 2 : 0); i++) await Bun.sleep(1);
+			await Bun.sleep(0);
+			expect({
+				senderReadEarly,
+				rootRead,
+				rowAtWindowEnd,
+				withdrawalsBeforeSenderLands,
+				withdrawals: f.withdrawals().sort(),
+				senderMailbox: f.takeAll("Sender", "sender"),
+				rootMailbox: f.takeAll("Root", "root"),
+			}).toEqual(
+				senderCopyOut
+					? {
+							senderReadEarly: [],
+							rootRead: ["keeps"],
+							rowAtWindowEnd: undefined,
+							withdrawalsBeforeSenderLands: [],
+							withdrawals: ["Root", "Sender"],
+							senderMailbox: ["keeps", "withdrawn"],
+							rootMailbox: ["withdrawn"],
+						}
+					: {
+							senderReadEarly: ["keeps"],
+							rootRead: ["keeps"],
+							rowAtWindowEnd: undefined,
+							withdrawalsBeforeSenderLands: [],
+							withdrawals: [],
+							senderMailbox: [],
+							rootMailbox: [],
+						},
+			);
+		});
+	}
+
+	/** Lose the reports of `count` results of Filler's, so each is held for a notice in Filler's mailbox. */
+	function loseFillerResults(manager: AsyncJobManager, count: number) {
+		const filler = realSession("Filler", "filler-lm");
+		register("Filler", filler);
+		vi.spyOn(filler, "deliverIrcMessage").mockImplementation(async () => {
+			throw new Error("Filler keeps this in its mailbox");
+		});
+		for (let n = 0; n < count; n++) {
+			const id = manager.publishCompleted(
+				"task",
+				`filler ${n}`,
+				{ text: `filler ${n}`, silent: true },
+				{
+					ownerId: "Filler",
+					ownerInstanceId: "filler-lm",
+					ownerConversation: { instanceId: "filler-lm" },
+					agentId: "Child",
+				},
+			);
+			const registration = manager.getJob(id)?.registration;
+			if (registration === undefined) throw new Error("the filler result was not published");
+			const attempt = manager.claimResult(
+				{ id, registration },
+				{ route: "report", instanceId: undefined, holdsEntry: undefined },
+			);
+			if (!attempt.won) throw new Error(`a report could not take the filler result: ${attempt.reason}`);
+			attempt.settle(false);
+		}
+	}
+
+	// Decision (a) with the budget. If this regresses, the row's eviction after the budget's withdrawal says the
+	// withdrawal again for the copy past its window, with nothing to wait for: the owner reads the withdrawal before
+	// that copy, which lands last saying `wait` takes a result that is gone. Copy 3 (unread) holds the row past the
+	// window that dropped copy 2. Control: copy 2 lands before the burst.
+	for (const landsFirst of [true, false]) {
+		it(`a budget withdrawal of a row whose copy outlived its window follows that copy (copy lands first: ${landsFirst})`, async () => {
+			const f = lmOwner(27_337, [2]);
+			const job = f.publish("budget past window");
+			await twoCopies(f, job);
+			expect(f.take()).toContain(keeps(job.id));
+			job.lose();
+			await Bun.sleep(0);
+			expect(f.unread()).toBe(1);
+			f.runWindow();
+			await Bun.sleep(0);
+			expect(job.readable()).toBe(true);
+			if (landsFirst) {
+				f.release(2);
+				await Bun.sleep(0);
+				await Bun.sleep(0);
+			}
+			loseFillerResults(f.manager, 99);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			const early = f.takeAll();
+			const readable = job.readable();
+			f.release(2);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			const seen = [...early, ...f.takeAll()].filter(body => body.includes(job.id));
+			expect({
+				readable,
+				lastIsWithdrawal: seen.at(-1)?.includes(withdrawn(job.id)) ?? false,
+				withdrawals: seen.filter(body => body.includes(withdrawn(job.id))).length,
+			}).toEqual({ readable: false, lastIsWithdrawal: true, withdrawals: 1 });
+		});
+	}
+
+	// Decision (b) with a later loss. If this regresses, a loss under the watch after Owner's read drops the window
+	// the read queued for the watch's end: copy 2 (left on its way by that read) keeps the result with no bound, and
+	// once a full mailbox drops copy 3 unread nothing ends it. Control: no watch.
+	for (const watched of [false, true]) {
+		it(`a later loss under the watch keeps the window the read started (watched: ${watched})`, async () => {
+			const f = lmOwner(27_341, [2]);
+			const job = f.publish("watched later loss");
+			await twoCopies(f, job);
+			if (watched) expect(f.manager.watchJobs([job.id])).toBe(1);
+			expect(f.take()).toContain(keeps(job.id));
+			job.lose();
+			await Bun.sleep(0);
+			expect(f.unread()).toBe(1);
+			if (watched) expect(f.manager.unwatchJobs([job.id])).toBe(1);
+			f.runWindow();
+			await Bun.sleep(0);
+			// A full mailbox drops its oldest message: copy 3, unread.
+			for (let i = 0; i < 100; i++) await f.bus.send({ from: "Filler", to: "Owner", body: `filler ${i}` });
+			await Bun.sleep(0);
+			const readable = job.readable();
+			f.release(2);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			const seen = f
+				.takeAll()
+				.filter(body => body.includes(job.id))
+				.map(body =>
+					body.includes(withdrawn(job.id)) ? "withdrawn" : body.includes(keeps(job.id)) ? "keeps" : body,
+				);
+			expect({ readable, seen }).toEqual({ readable: false, seen: ["keeps", "withdrawn"] });
+		});
+	}
 });
