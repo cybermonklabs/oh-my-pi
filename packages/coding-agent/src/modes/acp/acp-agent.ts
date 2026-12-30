@@ -68,6 +68,7 @@ import {
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
+import { createExtensionAgentActions } from "../../extensibility/extensions/agents-handler";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
@@ -136,7 +137,6 @@ import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { formatPersistenceNotice } from "../persistence-failure";
-import { createExtensionAgentActions } from "../runtime-init";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
 	buildUserMessageChunks,

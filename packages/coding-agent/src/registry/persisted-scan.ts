@@ -843,6 +843,25 @@ function scopedPersistedAgentId(
 	}
 }
 
+/**
+ * The id an unscoped scan registers a transcript under: its bare name, unless a scoped scan already gave the transcript
+ * a qualified id. A second ref for one transcript would let two wakes open it twice.
+ */
+function rosterPersistedAgentId(
+	registry: AgentRegistryApi,
+	ownerId: string,
+	fsId: string,
+	sessionFile: string,
+): string {
+	if (registry.get(fsId)?.sessionFile === sessionFile) return fsId;
+	for (let ordinal = 1; ; ordinal++) {
+		const id = qualifyPersistedAgentId(ownerId, fsId, ordinal);
+		const ref = registry.get(id);
+		if (!ref) return fsId;
+		if (ref.sessionFile === sessionFile) return id;
+	}
+}
+
 async function registerPersistedSubagentsFromDir(
 	registry: AgentRegistryApi,
 	dir: string,
@@ -875,6 +894,8 @@ async function registerPersistedSubagentsFromDir(
 		if (typeof entry !== "string" && entry.isDirectory()) childDirectories.add(entry.name);
 	}
 	const resolvedDir = storage ? path.resolve(dir) : dir;
+	const ownerId = parentId ?? MAIN_AGENT_ID;
+	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
 	let entriesSinceYield = 0;
 	for (const entry of entries) {
 		if (!shouldContinue()) return;
@@ -942,8 +963,7 @@ async function registerPersistedSubagentsFromDir(
 			continue;
 		}
 		const fsId = name.slice(0, -6);
-		const ownerId = parentId ?? MAIN_AGENT_ID;
-		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
+		let id = agentIdFor(registry, ownerId, fsId, sessionFile);
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
 		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(fsId)) continue;
@@ -1021,14 +1041,11 @@ async function registerPersistedSubagentsFromDir(
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
-			// Metadata reads yield. A spawn may claim the id while this scan is
-			// inspecting the file; never replace that live generation with a
-			// transcript-derived parked ref.
-			let current = registry.get(id);
-			if (scoped && expected === null && current && current.sessionFile !== sessionFile) {
-				id = scopedPersistedAgentId(registry, ownerId, fsId, sessionFile);
-				current = registry.get(id);
-			}
+			// Metadata reads yield. A spawn may claim the id, or another scan register
+			// this transcript, while this scan is inspecting the file; never replace
+			// that generation with a transcript-derived parked ref.
+			id = agentIdFor(registry, ownerId, fsId, sessionFile);
+			const current = registry.get(id);
 			const stillUnclaimed = expected === null && !current;
 			const stillReplaceable =
 				expected !== null && current === expected && current.status === "parked" && current.session === null;
