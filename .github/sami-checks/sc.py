@@ -1634,10 +1634,21 @@ def platform_results(pc_dir, commit):
                     "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))
             kept = ([line] if status == "FAIL" else []) + ([note] if note else [])
             status, note = "UNKNOWN", "; ".join(kept + [told])
-        if unplaced:
+        # Where the report's test list holds no test of the platform (its line says why), this
+        # reader places none of the leg's tests: that is one fact, and the tests that passed are
+        # counted in the note, not named one by one there (results.json's `unreadable` names
+        # each). The tests that did not pass are named as everywhere else.
+        counted_only = [n for n in unplaced if n not in unplaced_failed] if not mine else []
+        shown = [n for n in unplaced if n not in counted_only]
+        if shown:
             note = "; ".join(([note] if note else []) + [
                 f"{os.path.basename(__file__)}: the leg's JUnit report holds tests the platform report's test list does "
-                "not: " + "; ".join(f"{n}: {unreadable[n]}" for n in unplaced)])
+                "not: " + "; ".join(f"{n}: {unreadable[n]}" for n in shown)])
+        if counted_only:
+            note = "; ".join(([note] if note else []) + [
+                f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so this "
+                f"reader places none of the {len(counted_only)} tests its leg's JUnit report reads as passed (results.json's "
+                "`unreadable` names each)"])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
         res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad) + len(unplaced_failed), len(bad),
@@ -5619,19 +5630,22 @@ def selftest():
     # shared reader: a flaky entry gives KNOWN only when a retry passed (<flakyFailure> then a pass);
     # failing every try (<rerunFailure>) reads NEW; a repeat that passed is not a retry and counts
     # for nothing; a test that passed only on its retry and has no entry reads NEW, as flaky.
-    def platform_run(name, line, verdict, passed, cases, other=("PASS", "2/2", ""), shape=None, leg=True, extra=()):
+    def platform_run(name, line, verdict, passed, cases, other=("PASS", "2/2", ""), shape=None, leg=True, extra=(),
+                     listed=True):
         """platform_results and the summary on one platform report: tests.tsv's rows for transposes
         (VERDICT, PASSED) and for other (OTHER: verdict, passed, its case in every repeat), with
         SHAPE as transposes' shape in a last `shape` column when it is given; and, with LEG, the
         leg's JUnit report, one repeat per case of CASES for transposes, each repeat also holding
-        EXTRA's cases [(test, case)], tests tests.tsv does not list."""
+        EXTRA's cases [(test, case)], tests tests.tsv does not list. Without LISTED, tests.tsv holds
+        no test (the report made no test list)."""
         os.makedirs(os.path.join(d, name, "pc-report"))
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
         write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
         last = ("", "") if shape is None else ("\tshape", "\t")
         write(f"{name}/pc-report/tests.tsv", f"platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run{last[0]}\n"
-              f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
-              f"macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\t{other[0]}\t{other[1]}\t0\t0\t0\t0{last[1]}\n")
+              + (f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
+                 f"macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\t{other[0]}\t{other[1]}\t0\t0\t0\t0{last[1]}\n"
+                 if listed else ""))
         if leg:
             os.makedirs(os.path.join(d, name, "pc-results-macos-head-user-1"))
             write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
@@ -5844,6 +5858,25 @@ def selftest():
                                     "PASS", "1/1", [""], extra=extra)
         check("a PASS line beside a leg test its list does not hold reads UNKNOWN" if extra
               else "  the control: the same PASS line with no such test reads PASS", (r["status"], row_is(out), rc), want)
+    # A report that made no test list for the platform (its line says so) beside a leg that ran:
+    # this reader places none of the leg's tests. The tests that did not pass are named, each a
+    # failure; the ones that passed are counted in the note, not named one by one there (run
+    # 52710110450: 1176 names made one 200 KB line of the summary), and results.json's
+    # `unreadable` names each. Red before: the note named every passed test. The control: with a
+    # test list, a test the list does not hold that passed is named in the note.
+    no_list = ("UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+               "(leg 2: no results (the leg failed early, or the scan refused its logs))")
+    for listed, want in ((False, ("UNKNOWN", [tn], True, False, True, True, "UNKNOWN", 2)),
+                         (True, ("FAIL", [tn], False, True, True, True, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-unplaced-no-list-{listed}", no_list if not listed else counted, "FAIL", "0/1",
+                                    [plain_fail], extra=[("unlisted", "")], listed=listed)
+        check("a leg beside a report with no test list: its failures named, its passes counted in the note" if not listed
+              else "  the control: with a test list, a test the list does not hold that passed is named in the note",
+              (r["status"], sorted(r["failures"]),
+               "this reader places none of the 2 tests its leg's JUnit report reads as passed" in r["note"],
+               f"{ex}: the platform report's test list does not hold it" in r["note"],
+               other_n in (r.get("unreadable") or {}) if not listed else ex in (r.get("unreadable") or {}),
+               f"FAILED `{tn}`: " in out, row_is(out), rc), want)
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")

@@ -157,7 +157,8 @@
 # platform leg's JUnit report holds and the platform report's test list does not is named as well,
 # and no known failure beside it makes its unit KNOWN: one that did not pass is a failure of its
 # own (NEW unless a known-failure entry names it), UNKNOWN whatever an entry says when it has such a
-# shape, and one that passed reads UNKNOWN. A row
+# shape, and one that passed reads UNKNOWN (where the platform report's test list holds no test of
+# the platform, the unit's note counts those, and sc-report's results.json names each). A row
 # the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
 # ran passed, 1 when it found a fault (a row failed, a known-failure entry is listed for removal:
 # only when its own test was read and passed, or is gone from its unit,
