@@ -5512,9 +5512,9 @@ fn line_reader_slice_input(mut file: impl Read) -> io::Result<LineReader<'static
 }
 
 impl<'a> LineReader<'a> {
-	/// Open the specified file for line input; under -u (`unbuffered`) input
-	/// is read without read-ahead, so input past the last line read stays
-	/// unread.
+	/// Open the specified file for line input; under -u (`unbuffered`) the
+	/// standard input and non-regular files are read without read-ahead, so
+	/// input past the last line read stays unread for the next reader.
 	// Use "-" to read from the standard input.
 	pub fn open_with_host(path: &PathBuf, host: &mut Host, unbuffered: bool) -> io::Result<Self> {
 		if path.as_os_str() == "-" {
@@ -5528,20 +5528,20 @@ impl<'a> LineReader<'a> {
 		if file.metadata().is_ok_and(|meta| meta.is_dir()) {
 			return Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"));
 		}
+		let regular = file.metadata().is_ok_and(|meta| meta.is_file());
 
 		// Regular host files are read whole, never memory-mapped: sed runs in
 		// the host process, where truncating a mapped file under it raises
 		// SIGBUS and kills the host. Provider files and non-regular host files
-		// (pipes, process substitution) stream.
+		// (pipes, process substitution) stream. Under -u a regular file is
+		// still read whole and as bytes: a file opened by name has its own
+		// offset, so no other reader loses input to the read-ahead.
 		#[cfg(unix)]
-		if !unbuffered
-			&& file.native().is_some()
-			&& file.metadata().is_ok_and(|meta| meta.is_file())
-		{
+		if regular && file.native().is_some() {
 			return line_reader_slice_input(file);
 		}
 
-		line_reader_read_input(file, unbuffered)
+		line_reader_read_input(file, unbuffered && !regular)
 	}
 
 	/// Opens a file directly for unit tests.
@@ -5703,6 +5703,10 @@ impl OutputBuffer {
 
 	/// Copy the specified file, opened through `fs`, to the output.
 	pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path) -> io::Result<()> {
+		// The newline owed after an unterminated line comes first, also when
+		// the file can't be read, as in GNU sed's `dump_append_queue`.
+		self.flush_pending_newline()?;
+
 		// Flush snapshot writes, if any.
 		#[cfg(unix)]
 		{
@@ -8102,13 +8106,15 @@ fn range_applies(
 		return Ok(true);
 	};
 
-	// The range is active: see if this line ends it.
+	// The range is active: see if this line ends it. A `,+N` or `,~N` end
+	// wraps, as GNU sed's unsigned line numbers do, so a huge N gives GNU's
+	// output and no overflow.
 	let (ends_here, selected) = match addr2 {
 		// A line-number end passed over (`b`, `N`) ends the range unselected.
 		Address::Line(n) => (linenum >= *n, linenum <= *n),
-		Address::RelLine(n) => (linenum >= start + *n, true),
+		Address::RelLine(n) => (linenum >= start.wrapping_add(*n), true),
 		// The end is the first multiple of the step after the start.
-		Address::StepEnd(n) => (linenum >= start + *n - start % *n, true),
+		Address::StepEnd(n) => (linenum >= start.wrapping_add(*n).wrapping_sub(start % *n), true),
 		_ => (match_address(addr2, reader, pattern, context, &command.location)?, true),
 	};
 	if ends_here {
@@ -10413,6 +10419,133 @@ mod tests {
 			if ok { "PASS" } else { "FAIL" },
 		);
 		assert!(ok, "{}", capture.err());
+	}
+
+	#[test]
+	fn second_review_rows_match_gnu_sed_4_9() {
+		// One row for each finding of the review of 409c3a36. Each expected
+		// value is what GNU sed 4.9 printed for the same arguments, input and
+		// files. The rows compare bytes, as some inputs are not UTF-8. Every
+		// row runs, and the test lists each mismatch.
+		type Files = &'static [(&'static str, &'static [u8])];
+		struct Row {
+			name:   &'static str,
+			args:   &'static [&'static str],
+			stdin:  &'static str,
+			files:  Files,
+			stdout: &'static [u8],
+			after:  Files,
+		}
+		fn row(name: &'static str, args: &'static [&'static str], stdin: &'static str) -> Row {
+			Row { name, args, stdin, files: &[], stdout: b"", after: &[] }
+		}
+		const LATIN1: &[u8] = b"caf\xe9\nx\n";
+		const THIRD: &[u8] = b"a\nb\ncaf\xe9\nd\n";
+		const THIRD_TWICE: &[u8] = b"a\na\nb\nb\ncaf\xe9\ncaf\xe9\nd\nd\n";
+		let five = "1\n2\n3\n4\n5\n";
+		let rows = [
+			// N1: under -u a regular file operand is still read as bytes, so a
+			// byte that is not UTF-8 passes through.
+			Row {
+				files: &[("f", LATIN1)],
+				stdout: b"caf\xe9\ncaf\xe9\nx\nx\n",
+				..row("N1 -u p on a non-UTF-8 file", &["-u", "p", "f"], "")
+			},
+			Row {
+				files: &[("f", LATIN1)],
+				stdout: b"x\n",
+				..row("N1 -u $p on a non-UTF-8 file", &["-u", "-n", "$p", "f"], "")
+			},
+			Row {
+				files: &[("f", LATIN1)],
+				after: &[("f", b"caf\xe9\ny\n")],
+				..row("N1 -u -i on a non-UTF-8 file", &["-u", "-i", "s/x/y/", "f"], "")
+			},
+			Row {
+				files: &[("f", THIRD)],
+				stdout: THIRD_TWICE,
+				..row("N1 -u p, non-UTF-8 third line", &["-u", "p", "f"], "")
+			},
+			Row {
+				files: &[("f", THIRD)],
+				after: &[("f", THIRD_TWICE)],
+				..row("N1 -u -i p, non-UTF-8 third line", &["-u", "-i", "p", "f"], "")
+			},
+			Row {
+				files: &[("f1", b"a\n"), ("f2", b"caf\xe9\n")],
+				stdout: b"a\na\ncaf\xe9\ncaf\xe9\n",
+				..row("N1 -u p, non-UTF-8 second file", &["-u", "p", "f1", "f2"], "")
+			},
+			// N3: the newline owed after an unterminated line is written
+			// before an `r` file, also when the file cannot be read.
+			Row {
+				files: &[("f1", b"a"), ("f2", b"b\n"), ("ins", b"X\n")],
+				stdout: b"a\nX\nb\nX\n",
+				..row("N3 r after an unterminated file", &["r ins", "f1", "f2"], "")
+			},
+			Row {
+				files: &[("f1", b"a"), ("f2", b"b\n"), ("ins", b"X\n")],
+				stdout: b"a\nX\nb\nX\n",
+				..row("N3 the same under -s", &["-s", "r ins", "f1", "f2"], "")
+			},
+			Row {
+				files: &[("f1", b"a"), ("f2", b"b\n"), ("ins", b"X\n")],
+				stdout: b"a\nX\nb\n",
+				..row("N3 1r after an unterminated file", &["1r ins", "f1", "f2"], "")
+			},
+			Row {
+				files: &[("f1", b"a"), ("ins", b"X\n")],
+				stdout: b"a\nX\n",
+				..row("N3 r after the unterminated last line", &["r ins", "f1"], "")
+			},
+			Row {
+				files: &[("f1", b"a"), ("f2", b"b"), ("ins", b"X\n")],
+				stdout: b"a\nb\nX\n",
+				..row("N3 $r after two unterminated files", &["$r ins", "f1", "f2"], "")
+			},
+			Row {
+				files: &[("f1", b"a")],
+				stdout: b"a\n",
+				..row("N3 r of a missing file", &["r missing", "f1"], "")
+			},
+			Row {
+				files: &[("f1", b"a"), ("ins", b"X\n")],
+				after: &[("f1", b"a\nX\n")],
+				..row("N3 r under -i", &["-i", "r ins", "f1"], "")
+			},
+			// N4: `,+N` and `,~N` ends wrap as GNU's unsigned line numbers do.
+			Row {
+				stdout: b"2\n3\n",
+				..row("N4 a ,+N end past the largest line", &["-n", "2,+18446744073709551615p"], five)
+			},
+			Row {
+				stdout: b"2\n3\n4\n5\n",
+				..row("N4 a ,~N end past the largest line", &["-n", "2,~18446744073709551615p"], five)
+			},
+		];
+		let mut failed = Vec::new();
+		for Row { name, args, stdin, files, stdout, after } in rows {
+			let dir = tempfile::tempdir().unwrap();
+			for (file, content) in files {
+				std::fs::write(dir.path().join(file), content).unwrap();
+			}
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let got: Vec<Vec<u8>> =
+				after.iter().map(|(file, _)| std::fs::read(dir.path().join(file)).unwrap()).collect();
+			let want: Vec<&[u8]> = after.iter().map(|(_, content)| *content).collect();
+			let (out, err) = (capture.stdout(), capture.err());
+			let ok = code == 0 && out == stdout && got == want && err.is_empty();
+			println!(
+				"{} {name}: {args:?} exit {code} stdout \"{}\" files {:?} stderr {err:?}",
+				if ok { "PASS" } else { "FAIL" },
+				out.escape_ascii(),
+				got.iter().map(|g| g.escape_ascii().to_string()).collect::<Vec<_>>(),
+			);
+			if !ok {
+				failed.push(name);
+			}
+		}
+		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:?}");
 	}
 
 	#[test]
