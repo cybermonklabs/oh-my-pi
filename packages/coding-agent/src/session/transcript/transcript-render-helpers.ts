@@ -1,17 +1,9 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-<<<<<<< HEAD
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
 import { LIVE_MODEL } from "../../live/protocol";
-||||||| 571236a1085b
-import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
-=======
-import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
-import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";

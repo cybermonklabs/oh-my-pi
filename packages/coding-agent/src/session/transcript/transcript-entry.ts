@@ -48,13 +48,7 @@ export function customMessageEntryMessage(
 	if (!isCustomMessageContent(entry.content)) return undefined;
 	const normalized = normalizeCustomMessagePayload(entry);
 	const attribution = entry.attribution === undefined ? undefined : normalized.attribution;
-<<<<<<< HEAD
 	const message: CustomMessage & Pick<Message, "shakeRewriteAt"> = createCustomMessage(
-||||||| 571236a1085b
-	return createCustomMessage(
-=======
-	const message = createCustomMessage(
->>>>>>> 899836acd5f0
 		normalized.customType,
 		normalized.content,
 		normalized.display,
@@ -63,8 +57,9 @@ export function customMessageEntryMessage(
 		attribution,
 		normalized.excludeFromContext,
 	);
-<<<<<<< HEAD
 	if (entry.shakeRewriteAt !== undefined) message.shakeRewriteAt = entry.shakeRewriteAt;
+	if (entry.tag !== undefined) message.tag = entry.tag;
+	if (entry.startedTurn === true) message.startedTurn = true;
 	return message;
 }
 
@@ -91,12 +86,6 @@ export function liveTranscriptEntryMessage(data: unknown, timestamp: string): Li
 		excludeFromContext: true,
 		timestamp: at,
 	};
-||||||| 571236a1085b
-=======
-	if (entry.tag !== undefined) message.tag = entry.tag;
-	if (entry.startedTurn === true) message.startedTurn = true;
-	return message;
->>>>>>> 899836acd5f0
 }
 
 /** Restore the message represented by a transcript entry. */
