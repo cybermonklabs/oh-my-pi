@@ -19,10 +19,13 @@
  * also when its copy at a tag `--recover` reads is not UTF-8 text or a blob git cannot read (a tag
  * whose tree does not hold it has no copy), or when its diff since the baseline adds a note under a
  * release heading and its copy at the baseline is not UTF-8 text.
- * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
- * a lone CR is a line break, as LF is, write mode keeps a changelog's CRLF line breaks, and the
- * size ceiling is that of the file as written. A `--recover` that leaves a changelog UNKNOWN does
- * not advise `--pin`, which would keep a later `--recover` from reading that changelog's older tags.
+ * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it, and reads
+ * each tag as refs/tags/<name> exactly, or names it. A CRLF or a lone CR is a line break, as LF is,
+ * write mode keeps a changelog's CRLF line breaks, and the size ceiling is that of the file as
+ * written. A collapse's footer links a commit whose copy holds every line the collapse cuts (the
+ * last that changed the file, or a tag `--recover` read); with none, the changelog is UNKNOWN and
+ * left as it is. A `--recover` that leaves a changelog UNKNOWN does not advise `--pin`, which
+ * would keep a later `--recover` from reading that changelog's older tags.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -35,6 +38,7 @@ import { $ } from "bun";
 import {
 	collectPromotableAddedItemLines,
 	fixChangelogContent,
+	MAX_CHANGELOG_BYTES,
 	runChangelogFixer,
 } from "../../../../scripts/fix-changelogs";
 import { parseChangelog, RECENT_CHANGELOG_ENTRY_LIMIT } from "../../src/utils/changelog";
@@ -1640,33 +1644,33 @@ describe("the size ceiling is that of the file as written, in its line break", (
 	}
 });
 
+/** An empty repository with no tag; `git` commits as `t`, with no user or system config. */
+async function withRepo(run: (repoRoot: string, git: Git) => Promise<void>) {
+	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-tags-"));
+	try {
+		const identity = {
+			GIT_AUTHOR_NAME: "t",
+			GIT_AUTHOR_EMAIL: "t@t",
+			GIT_COMMITTER_NAME: "t",
+			GIT_COMMITTER_EMAIL: "t@t",
+		};
+		const git: Git = async (...args: string[]) =>
+			$`git ${args}`
+				.cwd(repoRoot)
+				.quiet()
+				.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...identity }));
+		await git("init", "-b", "main");
+		await run(repoRoot, git);
+	} finally {
+		await fs.rm(repoRoot, { recursive: true, force: true });
+	}
+}
+
 describe("--recover reads each tag's snapshot, or names the tag", () => {
 	const aiPath = "packages/ai/CHANGELOG.md";
 	const tuiPath = "packages/tui/CHANGELOG.md";
 	const intro = "# Changelog\n\n## [Unreleased]\n\n";
 	const release = (note: string) => `${intro}## [2.0.0] - 2025-01-01\n\n### Fixed\n\n- ${note}\n`;
-
-	/** An empty repository with no tag; `git` commits as `t`, with no user or system config. */
-	async function withRepo(run: (repoRoot: string, git: Git) => Promise<void>) {
-		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-tags-"));
-		try {
-			const identity = {
-				GIT_AUTHOR_NAME: "t",
-				GIT_AUTHOR_EMAIL: "t@t",
-				GIT_COMMITTER_NAME: "t",
-				GIT_COMMITTER_EMAIL: "t@t",
-			};
-			const git: Git = async (...args: string[]) =>
-				$`git ${args}`
-					.cwd(repoRoot)
-					.quiet()
-					.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...identity }));
-			await git("init", "-b", "main");
-			await run(repoRoot, git);
-		} finally {
-			await fs.rm(repoRoot, { recursive: true, force: true });
-		}
-	}
 
 	for (const [name, unreadable] of [
 		["a tag whose tree does not hold the changelog (the control)", false],
@@ -1768,6 +1772,96 @@ describe("--recover reads each tag's snapshot, or names the tag", () => {
 					(await Bun.file(file).text()) === release("current"),
 				]).toEqual([2, true, false, true]);
 				if (tagName === undefined) expect(recovered.stdout).toContain("cannot be read as refs/tags/v2.0.0");
+			});
+		}, 60_000);
+	}
+});
+
+describe("a collapse's footer links a commit that holds every line it cuts, or names the changelog", () => {
+	const aiPath = "packages/ai/CHANGELOG.md";
+	const intro = "# Changelog\n\n## [Unreleased]\n\n";
+	const section = (version: string, note: string) => `## [${version}] - 2025-01-01\n\n### Fixed\n\n- ${note}\n`;
+	const current = `${intro}${section("2.0.0", "current")}`;
+	/** `current` and a 1.0.0 release holding `note`, padded to one byte below the ceiling with LF. */
+	const belowCeiling = (note: string, pad: string) => {
+		const seed = `${current}\n${section("1.0.0", note)}`;
+		return `${seed}${pad.repeat(MAX_CHANGELOG_BYTES - 1 - Buffer.byteLength(seed) - 1)}\n`;
+	};
+	/** Whether `key` is in `written`, or in the copy at the commit its footer links. */
+	async function reachable(git: Git, written: string, key: string): Promise<boolean> {
+		const linked = written.match(/\/blob\/([0-9a-f]{40})\//)?.[1];
+		const archived = linked === undefined ? "" : (await git("cat-file", "blob", `${linked}:${aiPath}`)).text();
+		return written.includes(key) || archived.includes(key);
+	}
+
+	for (const [name, lineBreak] of [
+		["LF, below the ceiling (the control)", "\n"],
+		["CRLF, over the ceiling", "\r\n"],
+	] as const) {
+		test(`a release --recover restores stays reachable: ${name}`, async () => {
+			await withRepo(async (repoRoot, git) => {
+				const key = "historical-only-671";
+				const restored = belowCeiling(key, "x");
+				const file = path.join(repoRoot, aiPath);
+				await Bun.write(file, `${intro}${restored.slice(current.length + 1)}`);
+				await git("add", "-A");
+				await git("commit", "-m", "v1.0.0");
+				await git("tag", "v1.0.0");
+				await Bun.write(file, current.replaceAll("\n", lineBreak));
+				await git("commit", "-am", "v2.0.0");
+				await git("tag", "v2.0.0");
+				// The instrument: only v1.0.0 holds the release, and restored it is at the ceiling with
+				// LF (one byte below it) and over it with CRLF.
+				expect((await git("status", "--porcelain")).text()).toBe("");
+				expect((await git("cat-file", "blob", `v1.0.0:${aiPath}`)).text()).toContain(key);
+				expect(await Bun.file(file).text()).not.toContain(key);
+				expect(Buffer.byteLength(restored)).toBe(MAX_CHANGELOG_BYTES - 1);
+
+				const recovered = await runFormatter(repoRoot, ["--recover"]);
+
+				const written = await Bun.file(file).text();
+				expect({
+					exitCode: recovered.exitCode,
+					collapsed: written.includes("Older entries are archived in"),
+					reachable: await reachable(git, written, key),
+				}).toEqual({ exitCode: 0, collapsed: lineBreak === "\r\n", reachable: true });
+			});
+		}, 60_000);
+	}
+
+	for (const [name, committed] of [
+		["the commit holds the text it cuts (the control)", true],
+		["only the file on disk holds an edit to the text it cuts", false],
+	] as const) {
+		test(`a CRLF collapse cuts no text the linked commit lacks: ${name}`, async () => {
+			await withRepo(async (repoRoot, git) => {
+				const key = "only-copy-8942";
+				const input = belowCeiling(key, "z").replaceAll("\n", "\r\n");
+				const file = path.join(repoRoot, aiPath);
+				await Bun.write(file, committed ? input : input.replace(key, "other-copy-098"));
+				await git("add", "-A");
+				await git("commit", "-m", "v2.0.0");
+				await git("tag", "v2.0.0");
+				await Bun.write(file, input);
+				// The instrument: the file is over the ceiling, and the commit holds the edit only in the
+				// control.
+				expect(Buffer.byteLength(input)).toBeGreaterThan(MAX_CHANGELOG_BYTES);
+				expect((await git("cat-file", "blob", `HEAD:${aiPath}`)).text().includes(key)).toBe(committed);
+
+				const formatted = await runFormatter(repoRoot, []);
+
+				const written = await Bun.file(file).text();
+				expect({
+					exitCode: formatted.exitCode,
+					collapsed: written.includes("Older entries are archived in"),
+					reachable: await reachable(git, written, key),
+					unknown: formatted.stdout.includes(`UNKNOWN: ${aiPath}: `),
+					unchanged: written === input,
+				}).toEqual(
+					committed
+						? { exitCode: 0, collapsed: true, reachable: true, unknown: false, unchanged: false }
+						: { exitCode: 2, collapsed: false, reachable: true, unknown: true, unchanged: true },
+				);
 			});
 		}, 60_000);
 	}

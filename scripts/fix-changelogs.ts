@@ -1297,18 +1297,69 @@ async function historicalChangelogText(
 }
 
 /**
+ * Each `## ` section of `text`, by its heading line: the set of its other lines that are not blank,
+ * each trimmed and with each run of whitespace as one space, so that what the formatter changes in a
+ * section it keeps (a `###` heading's spacing, a dropped blank line, a merged heading) is no
+ * difference.
+ */
+function sectionLineSets(text: string): Map<string, Set<string>> {
+	const sections = new Map<string, Set<string>>();
+	let lines: Set<string> | undefined;
+	for (const line of splitContentLines(text)) {
+		const key = line.trim().replace(/\s+/g, " ");
+		if (isSectionHeading(line)) {
+			lines = sections.get(key) ?? new Set<string>();
+			sections.set(key, lines);
+		} else if (lines && key !== "") {
+			lines.add(key);
+		}
+	}
+	return sections;
+}
+
+/**
+ * The commit a collapse's footer links: the first of `candidates` (commits, or tags' full refnames)
+ * whose copy of the changelog holds each line of each section of `removed`, the text the collapse
+ * cuts, under the same heading, and ends with `priorFooter`, the footer the collapse replaces, when
+ * there is one, so that the new footer still reaches every note the collapse cuts. Undefined when
+ * none does (a release the run restored, an edit not committed yet).
+ */
+async function archiveHoldingTail(
+	repoRoot: string,
+	changelogPath: string,
+	removed: string,
+	priorFooter: string | undefined,
+	candidates: readonly string[],
+): Promise<string | undefined> {
+	const needed = sectionLineSets(removed);
+	for (const candidate of candidates) {
+		let copy: { body: string; archiveLink: string | undefined };
+		try {
+			copy = splitArchiveFooter(await historicalChangelogText(repoRoot, candidate, changelogPath));
+		} catch {
+			continue;
+		}
+		const held = sectionLineSets(copy.body);
+		const holdsTail = [...needed].every(([heading, lines]) => [...lines].every(line => held.get(heading)?.has(line)));
+		if (!holdsTail || (priorFooter !== undefined && copy.archiveLink !== priorFooter)) continue;
+		return (await git(["rev-parse", "--verify", `${candidate}^{commit}`], repoRoot)).trim();
+	}
+	return undefined;
+}
+
+/**
  * The releases `--recover` restores, from every tag's snapshot of each changelog, each tag read as
- * `refs/tags/<name>` ({@link listTags}). A tag's tree says which changelogs it holds; one it does
- * not hold is skipped. A changelog whose snapshot at some tag cannot be read as text (not UTF-8
- * text, or a blob git cannot read), or every changelog when git cannot read a tag's tree or a tag
- * cannot be read as `refs/tags/<name>`, is in `unread`, with a reason that names the tag, and has no
- * recovery: the run never rewrites it.
+ * `refs/tags/<name>` ({@link listTags}), and those tags, oldest version first. A tag's tree says
+ * which changelogs it holds; one it does not hold is skipped. A changelog whose snapshot at some tag
+ * cannot be read as text (not UTF-8 text, or a blob git cannot read), or every changelog when git
+ * cannot read a tag's tree or a tag cannot be read as `refs/tags/<name>`, is in `unread`, with a
+ * reason that names the tag, and has no recovery: the run never rewrites it.
  */
 async function collectHistoricalReleaseRecovery(
 	repoRoot: string,
 	paths: readonly string[],
 	unread: Map<string, string>,
-): Promise<Map<string, HistoricalReleaseRecovery>> {
+): Promise<{ recoveryByPath: Map<string, HistoricalReleaseRecovery>; tags: ListedTag[] }> {
 	const { tags, unresolved } = await recoveryTags(repoRoot);
 	const recoveryByPath = new Map<string, HistoricalReleaseRecovery>();
 	const [refused] = unresolved;
@@ -1316,7 +1367,7 @@ async function collectHistoricalReleaseRecovery(
 		for (const changelogPath of paths) {
 			unread.set(changelogPath, `the tag ${refused} cannot be read as refs/tags/${refused}`);
 		}
-		return recoveryByPath;
+		return { recoveryByPath, tags: [] };
 	}
 
 	for (const tag of tags) {
@@ -1366,7 +1417,7 @@ async function collectHistoricalReleaseRecovery(
 		}
 	}
 
-	return recoveryByPath;
+	return { recoveryByPath, tags };
 }
 
 export async function changelogPaths(repoRoot: string): Promise<string[]> {
@@ -1690,9 +1741,13 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	}
 	// A changelog whose snapshot at a tag cannot be read as text: never rewritten.
 	const historicalUnread = new Map<string, string>();
-	const historicalRecoveryByPath = options.recover
+	const historical = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths, historicalUnread)
-		: new Map<string, HistoricalReleaseRecovery>();
+		: { recoveryByPath: new Map<string, HistoricalReleaseRecovery>(), tags: [] };
+	const historicalRecoveryByPath = historical.recoveryByPath;
+	// The tags a recovery read, newest first: what a collapse may link after the last commit that
+	// changed the changelog, as a release the recovery restored is in no commit since.
+	const archiveTags = historical.tags.map(tag => tag.ref).reverse();
 	const changedFiles: ChangedChangelogSummary[] = [];
 	const differOnDisk: string[] = [];
 
@@ -1781,22 +1836,44 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		const projectedBytes =
 			serializedBytes(body, lineBreak) + (archiveLink ? serializedBytes(`\n${archiveLink}\n`, lineBreak) : 0);
 		if (projectedBytes > maxBytes) {
-			// The last commit touching this file still holds every section being
-			// collapsed (plus any earlier footer, chaining further back).
-			const archiveCommit = (await gitMaybe(["rev-list", "-1", "HEAD", "--", changelogPath], repoRoot))?.trim();
-			if (archiveCommit) {
-				const candidateLink = archiveLinkLine(changelogPath, archiveCommit);
+			// The footer a collapse writes must reach every line the collapse cuts. The last commit that
+			// changed the file holds them, unless the run restored them from a tag or the file holds an
+			// edit not committed yet: so the footer links the first of that commit and the tags the
+			// recovery read whose copy holds them ({@link archiveHoldingTail}), and with none the file
+			// is unread and not rewritten.
+			const lastCommit = (await gitMaybe(["rev-list", "-1", "HEAD", "--", changelogPath], repoRoot))?.trim();
+			if (lastCommit) {
 				const collapsed = collapseChangelogTail(
 					body,
-					candidateLink,
+					archiveLinkLine(changelogPath, lastCommit),
 					maxBytes,
 					MIN_KEPT_RELEASES_BY_PATH[changelogPath],
 					lineBreak,
 				);
 				if (collapsed.collapsedReleases > 0) {
+					const candidates = [lastCommit, ...archiveTags];
+					// The collapse keeps the first lines of the body; the rest is what it cuts.
+					const kept = splitContentLines(collapsed.content).length;
+					const removed = splitContentLines(body).slice(kept).join("\n");
+					const archive = await archiveHoldingTail(
+						repoRoot,
+						changelogPath,
+						removed,
+						existingArchiveLink,
+						candidates,
+					);
+					if (archive === undefined) {
+						unread.set(
+							changelogPath,
+							`it is over the size ceiling, and no commit a collapse could link (${lastCommit.slice(0, 12)}, ` +
+								`the last that changed it${archiveTags.length > 0 ? ", or a tag the recovery read" : ""}) ` +
+								"holds all the text the collapse would cut, so it is left as it is: commit it, then run again",
+						);
+						continue;
+					}
 					body = collapsed.content;
 					collapsedReleases = collapsed.collapsedReleases;
-					archiveLink = candidateLink;
+					archiveLink = archiveLinkLine(changelogPath, archive);
 				}
 			}
 		}
@@ -1900,8 +1977,11 @@ function usage(): string {
 		"### category headings.",
 		"",
 		`Changelogs over ${MAX_CHANGELOG_BYTES / 1024} KiB are collapsed: the oldest release sections are removed`,
-		"and replaced with a footer linking the last commit that still contains them. Repeated",
-		"collapses chain — each footer's commit carries the previous footer.",
+		"and replaced with a footer linking a commit whose copy holds them, and the previous footer:",
+		"the last commit that changed the file, else a tag --recover read. When no such commit holds",
+		"them (releases --recover restored that no one tag holds, an edit not committed yet), the",
+		"changelog is named on an UNKNOWN line and left as it is. Repeated collapses chain — each",
+		"footer's commit carries the previous footer.",
 		"",
 		`The late-note baseline is the '${CHANGELOG_BASELINE_NAME}' ref (the last authoritative rewrite) when it is in`,
 		"HEAD's history and the newest v* tag merged into HEAD does not hold it, otherwise that tag —",
