@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
+	type AuthExportEntry,
 	AuthTransferError,
 	exportAuthCredentials,
 	importAuthCredentials,
@@ -57,4 +58,95 @@ it("rejects a credential with a broker-owned refresh token", () => {
 	});
 	expect(() => parseAuthExport(doc)).toThrow(AuthTransferError);
 	expect(() => parseAuthExport(doc)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
+});
+
+const subscription: OAuthCredential = {
+	type: "oauth",
+	access: "subscription-access",
+	refresh: "subscription-refresh",
+	expires: 1_900_000_000_000,
+	email: "dev@example.com",
+	orgId: "org-shared",
+};
+// A newer omp keeps an Anthropic Console sign-in under `anthropic` beside the
+// subscription login of the same email and organization, records the login that
+// minted it, and scopes it to a Console workspace. This omp has no Console login:
+// it would refresh the grant through the subscription login, which cannot.
+const consoleLogin = {
+	...subscription,
+	access: "console-access",
+	refresh: "console-refresh",
+	workspaceId: "wrkspc_fixture",
+	loginProvider: "anthropic-console",
+};
+
+const entry = (credential: AuthCredential, provider = "anthropic"): AuthExportEntry => ({ provider, credential });
+
+/** Store `stored`, import an export of `entries` over it, and return the summary and every stored credential. */
+async function importOver(stored: AuthExportEntry[], entries: AuthExportEntry[]) {
+	using dir = TempDir.createSync("omp-auth-transfer-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		for (const { provider, credential } of stored) await store.upsertAuthCredential(provider, credential);
+		const doc = parseAuthExport(JSON.stringify({ version: 1, credentials: entries }));
+		const summary = await importAuthCredentials(store, doc);
+		return { summary, stored: store.listAuthCredentials().map(row => entry(row.credential, row.provider)) };
+	} finally {
+		store.close();
+	}
+}
+
+it.each([
+	["later in the same export", [], [entry(subscription), entry(consoleLogin)], 1],
+	["already stored", [entry(subscription)], [entry(consoleLogin)], 0],
+] as const)(
+	"keeps a login of the account that this omp can refresh over one it cannot (usable login %s)",
+	async (_where, stored, entries, imported) => {
+		const result = await importOver([...stored], [...entries]);
+		expect(result.stored).toEqual([entry(subscription)]);
+		expect(result.summary).toEqual({
+			imported,
+			providers: imported > 0 ? ["anthropic"] : [],
+			skipped: [entry(consoleLogin)],
+		});
+	},
+);
+
+it("still replaces a login of the same account when this omp can refresh both", async () => {
+	const renewed = { ...subscription, access: "renewed-access", refresh: "renewed-refresh" };
+	const result = await importOver([], [entry(subscription), entry(renewed)]);
+	expect(result.stored).toEqual([entry(renewed)]);
+	expect(result.summary.skipped).toEqual([]);
+});
+
+it.each([
+	["alone", [entry(consoleLogin)], consoleLogin],
+	["before a refreshable login of the account", [entry(consoleLogin), entry(subscription)], subscription],
+] as const)(
+	"imports a login this omp cannot refresh as before when it replaces none it can (%s)",
+	async (_case, entries, kept) => {
+		const result = await importOver([], [...entries]);
+		expect(result.stored).toEqual([entry(kept)]);
+		expect(result.summary.skipped).toEqual([]);
+	},
+);
+
+it("lets a login from an alias this omp knows replace one of the account, as before", async () => {
+	const codex: OAuthCredential = {
+		type: "oauth",
+		access: "codex-access",
+		refresh: "codex-refresh",
+		expires: 1_900_000_000_000,
+		email: "dev@example.com",
+	};
+	// `openai-codex-device` stores under `openai-codex`, whose login refreshes its grants.
+	const deviceLogin = {
+		...codex,
+		access: "device-access",
+		refresh: "device-refresh",
+		loginProvider: "openai-codex-device",
+	};
+	const result = await importOver([entry(codex, "openai-codex")], [entry(deviceLogin, "openai-codex")]);
+	expect(result.stored).toEqual([entry(deviceLogin, "openai-codex")]);
+	expect(result.summary.skipped).toEqual([]);
 });

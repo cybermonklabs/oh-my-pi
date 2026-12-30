@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp auth import` keeps a login it can refresh when the export also holds a login of the same account that this omp cannot refresh, such as an Anthropic Console sign-in from a newer omp, and warns about each login it skipped.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

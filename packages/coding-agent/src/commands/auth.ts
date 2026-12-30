@@ -6,7 +6,8 @@
  * included. `omp auth import <file>` merges such a file into the local store:
  * an imported OAuth login replaces the stored login of the same provider
  * account, an imported API key replaces the provider's stored API key, and
- * everything else is kept. `omp auth key` prints the master key that encrypts
+ * everything else is kept. An imported login that this omp cannot refresh never
+ * replaces one it can. `omp auth key` prints the master key that encrypts
  * `agent.db`; `omp auth key <key|->` installs one and re-encrypts under it.
  */
 import {
@@ -22,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
@@ -47,10 +49,15 @@ export interface AuthExport {
 
 /** Result of {@link importAuthCredentials}. */
 export interface AuthImportSummary {
-	/** Number of credentials written. */
+	/** Number of credentials taken from the export (those in {@link skipped} excluded). */
 	imported: number;
 	/** Providers that received credentials, in first-seen order. */
 	providers: string[];
+	/**
+	 * Imported logins left out: each would have replaced a login of the same account that
+	 * this omp can refresh with one it cannot.
+	 */
+	skipped: AuthExportEntry[];
 }
 
 /** A malformed or unsupported credential export. */
@@ -143,9 +150,30 @@ function replacesCredential(provider: string, existing: AuthCredential, incoming
 }
 
 /**
+ * Whether this omp can refresh `credential` once it is stored under `provider`.
+ * A newer omp records, as `loginProvider`, the login that minted a grant it stores
+ * under another provider id, such as an Anthropic Console sign-in kept under
+ * `anthropic`. This omp refreshes a stored grant through the login of the provider
+ * it is stored under, which serves the login aliases it knows; a grant minted by
+ * any other login cannot be refreshed here, so it stops working when its access
+ * token expires. The import loads no extensions, so a login alias that an extension
+ * registers counts as unknown too: such a login is kept out only where it would
+ * replace one that refreshes, which then stays.
+ */
+function refreshesHere(provider: string, credential: AuthCredential): boolean {
+	if (credential.type !== "oauth") return true;
+	const loginProvider = "loginProvider" in credential ? credential.loginProvider : undefined;
+	if (typeof loginProvider !== "string" || loginProvider === provider) return true;
+	return getOAuthCredentialProvider(loginProvider) === provider;
+}
+
+/**
  * Merge `data` into `store`, one provider at a time: stored credentials that
  * an imported one replaces (same provider and account) are swapped for it,
- * all others are kept. Each provider is written in one store transaction.
+ * all others are kept. An imported login that this omp cannot refresh is left
+ * out when it would replace one it can, stored or imported earlier, and is
+ * reported in {@link AuthImportSummary.skipped}. Each provider is written in
+ * one store transaction.
  */
 export async function importAuthCredentials(
 	store: Pick<AuthCredentialStore, "listAuthCredentials" | "replaceAuthCredentials">,
@@ -157,15 +185,40 @@ export async function importAuthCredentials(
 		if (list) list.push(credential);
 		else byProvider.set(provider, [credential]);
 	}
+	let imported = 0;
+	const providers: string[] = [];
+	const skipped: AuthExportEntry[] = [];
 	for (const [provider, incoming] of byProvider) {
 		let merged = store.listAuthCredentials(provider).map(row => row.credential);
+		let taken = 0;
 		for (const credential of incoming) {
-			merged = merged.filter(existing => !replacesCredential(provider, existing, credential));
+			const replaced = merged.filter(existing => replacesCredential(provider, existing, credential));
+			if (!refreshesHere(provider, credential) && replaced.some(existing => refreshesHere(provider, existing))) {
+				skipped.push({ provider, credential });
+				continue;
+			}
+			merged = merged.filter(existing => !replaced.includes(existing));
 			merged.push(credential);
+			taken++;
 		}
+		if (taken === 0) continue;
 		await store.replaceAuthCredentials(provider, merged);
+		imported += taken;
+		providers.push(provider);
 	}
-	return { imported: data.credentials.length, providers: [...byProvider.keys()] };
+	return { imported, providers, skipped };
+}
+
+/**
+ * The warning `omp auth import` prints for a login it left out. It names no account: the
+ * import also runs in CI jobs, whose logs keep what it prints.
+ */
+function describeSkippedLogin({ provider, credential }: AuthExportEntry): string {
+	const login =
+		"loginProvider" in credential && typeof credential.loginProvider === "string"
+			? credential.loginProvider
+			: "another login";
+	return `skipped an imported ${provider} login signed in through ${login}: this omp knows no ${login} login that refreshes ${provider} logins, so it may be unable to refresh it, and it would have replaced a login of the same account that this omp can refresh.`;
 }
 
 /**
@@ -309,11 +362,16 @@ export default class Auth extends Command {
 		const store = await openLocalAuthCredentialStore();
 		try {
 			const summary = await importAuthCredentials(store, data);
-			process.stderr.write(
-				summary.imported === 0
-					? "No credentials to import.\n"
-					: `Imported ${summary.imported} credential(s) for ${summary.providers.join(", ")}.\n`,
-			);
+			for (const entry of summary.skipped) {
+				process.stderr.write(`${chalk.yellow(`warning: ${describeSkippedLogin(entry)}`)}\n`);
+			}
+			if (summary.imported > 0) {
+				process.stderr.write(`Imported ${summary.imported} credential(s) for ${summary.providers.join(", ")}.\n`);
+			} else if (summary.skipped.length > 0) {
+				process.stderr.write("Imported no credentials.\n");
+			} else {
+				process.stderr.write("No credentials to import.\n");
+			}
 		} finally {
 			store.close();
 		}
