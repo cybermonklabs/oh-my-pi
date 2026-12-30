@@ -331,20 +331,33 @@ NAMESPACE_TESTS = {
 }
 
 
+# A probe success line, whole (reach-probe.py's main): the path (no colon, no parenthesis), the
+# sha256, the route (the sealed copy or the file's own descriptor, by execveat or /proc; the
+# descriptor route may say why the sealed copy did not run), and the feature count and list.
+REACH_LINE = re.compile(r"reaches (?P<path>/[^():\n]*): sha256 (?P<digest>[0-9a-f]{64}) "
+                        r"\(run by (?P<route>(?:sealed copy|descriptor) by (?:execveat|/proc))(?:; [^()\n]*)?\), "
+                        r"(?P<count>[0-9]+) features: (?P<features>\[[^\n]*\])")
+
+
 def reach_doubt(reach, recorded):
-    """Why a `reaches` line stands for nothing, or "" when it stands. It must name the sha256 the build
-    recorded (meta.env's obash_sha256) and a descriptor route: leg.sh hands the probe that record,
-    so a line that names no digest, another digest, or the path as its route, or that has no
-    recorded digest beside it, is no reading of the obash this job built."""
+    """Why a `reaches` line stands for nothing, or "" when it stands. The whole line must parse into
+    its fields (REACH_LINE), its feature count must match its list, and its sha256 must be the one the
+    build recorded (meta.env's obash_sha256), which leg.sh hands the probe. A line cut short, one
+    whose fields contradict each other, one run by any other route, and one with no recorded digest
+    beside it are no reading of the obash this job built. No field is taken from a part of the line."""
     if not re.fullmatch(r"[0-9a-f]{64}", recorded):
         return "there is no recorded sha256 to compare it with"
-    m = re.search(r": sha256 ([0-9a-f]{64}) \(run by ([^)]*)\)", reach)
+    m = REACH_LINE.fullmatch(reach)
     if not m:
-        return "it names no sha256 and no route"
-    if m.group(1) != recorded:
-        return f"it names sha256 {m.group(1)}, and the build recorded {recorded}"
-    if m.group(2) not in ("descriptor by execveat", "descriptor by /proc"):
-        return f"it ran by {m.group(2)}, which does not tie the program that ran to the digest"
+        return "it is no whole success record (path, sha256, route, feature count and list)"
+    try:
+        features = json.loads(m.group("features"))
+    except ValueError:
+        return "its feature list is no JSON"
+    if not isinstance(features, list) or len(features) != int(m.group("count")):
+        return f"it says {m.group('count')} features and lists {len(features) if isinstance(features, list) else 'none'}"
+    if m.group("digest") != recorded:
+        return f"it names sha256 {m.group('digest')}, and the build recorded {recorded}"
     return ""
 
 
@@ -1039,7 +1052,20 @@ def classifier_selftest():
                  dict(reached, reach='reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'),
                  "UNKNOWN (1 test(s)"),
                 ("a success line run by name is UNKNOWN",
-                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "name")), "UNKNOWN (1 test(s)")):
+                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "name")), "UNKNOWN (1 test(s)"),
+                ("a success line by the sealed copy passes (the control)",
+                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "sealed copy by execveat")), "PASS ("),
+                ("a success line by the descriptor that says why the sealed copy did not run passes",
+                 dict(reached, reach=reached["reach"].replace("descriptor by execveat", "descriptor by execveat; no sealed copy: "
+                                                              "[Errno 38] Function not implemented")), "PASS ("),
+                ("a success line whose path holds the recorded sha256 and a descriptor route, run by name, is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace("/obash: sha256", ": sha256 " + "b" * 64 + " (run by descriptor by "
+                                                              "execveat), x/obash: sha256 " + "d" * 64 + " (run by name), y: sha256", 1)),
+                 "UNKNOWN (1 test(s)"),
+                ("a success line cut off after its route is UNKNOWN",
+                 dict(reached, reach=reached["reach"].split("), ", 1)[0] + ")"), "UNKNOWN (1 test(s)"),
+                ("a success line whose feature count contradicts its list is UNKNOWN",
+                 dict(reached, reach=reached["reach"].replace("4 features", "5 features")), "UNKNOWN (1 test(s)")):
             rows.append((label, want, classify(r, ig, reports(passed), 1, **refusal(meta_, zmw_only))))
         rows.append(("  the UNKNOWN names both digests",
                      "the build recorded sha256 " + "c" * 64 + "; the success line is no reading: it names sha256 "
@@ -1618,13 +1644,13 @@ def archive_selftest():
 
 
 def probe_selftest():
-    """reach-probe.py's own rows (its --selftest): four rows, none red."""
+    """reach-probe.py's own rows (its --selftest): ten rows, none red."""
     p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "reach-probe.py"), "--selftest"],
                        capture_output=True, text=True, timeout=300)
     print(p.stdout + p.stderr, end="")
     rows = p.stdout.count(" reach-probe: ")
-    if p.returncode != 0 or rows != 4:
-        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 4")
+    if p.returncode != 0 or rows != 10:
+        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 10")
         return 1
     return 0
 

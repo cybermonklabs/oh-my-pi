@@ -2,25 +2,38 @@
 
 usage: python3 reach-probe.py <path to obash> <the sha256 the job recorded for it>
        python3 reach-probe.py --selftest
-Writes one line: "reaches <path>: ..." or "does not reach <path>: <why>".
+Writes one line: "reaches <path>: sha256 <digest> (run by <route>), <n> features: <list>" or
+"does not reach <path>: <why>".
 
-It reads nothing by name twice: the file is opened once, without following a link (O_NOFOLLOW) and
-without waiting for a writer (O_NONBLOCK), fstat must call it a regular file, the bytes of that one
-descriptor are hashed, and the program run is that same descriptor: execveat(AT_EMPTY_PATH) on it,
-else /proc/<pid>/fd/N. A kernel that runs neither gives no reading: a run by the path can run another
-file than the one hashed (a directory above it swapped while it runs), so that route never reads
-"reaches". After the run the descriptor must still be the same file (device, inode, size and ctime)
-and must hash to the same digest, so the digest reported is the digest of what ran. One edit stays
-unseen: one written after the hash and put back before the hash after the run, inside one tick of
-the file system's ctime (the hosted legs mount the build read-only). A version line proved too
-little (any bash prints one), and a text match on the feature list proved too little as well:
-partial or malformed output holding the marker passed, and so did another program printing the list. So the output must decode whole, as
-JSON, into obash's shape (a list of feature names holding "job-control"), and the digest must be
-the one the job recorded for the binary it built.
+What runs must be what was hashed. The file is opened once, without following a link (O_NOFOLLOW)
+and without waiting for a writer (O_NONBLOCK), and fstat must call it a regular file with an
+execute bit. Its bytes are copied into a memfd that is then sealed against writes, growth,
+shrinking and further seals (F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_SEAL). The digest is
+taken from the sealed bytes, and the program run is that memfd, by execveat(AT_EMPTY_PATH), else
+/proc/<pid>/fd/N. Nobody can change sealed bytes, so the digest is the digest of what ran.
+
+A kernel that refuses the memfd, its seals, or both ways of running it gets the file's own
+descriptor instead, bracketed by two fstat samples: fstat, hash, run, hash, fstat. Every change to
+the file moves its ctime, so an edit made after the first sample shows in the last, and the bytes
+must hash the same both times. One edit stays unseen on this route: one whose write and revert
+both fall inside the tick of ctime that the first sample read. The line names the route, and the
+fallback route also says why the sealed copy did not run.
+
+No route runs the path: a run by the path can run another file than the one hashed (a directory
+above it swapped while it runs), so a kernel that runs neither descriptor gives no reading. The
+run has a bound (BOUND seconds) that holds until the child is reaped: a child that closes its
+output and stays alive is killed at the bound and gives no answer.
+
+A version line proved too little (any bash prints one), and a text match on the feature list
+proved too little as well: partial or malformed output holding the marker passed, and so did
+another program printing the list. So the output must decode whole, as JSON, into obash's shape
+(a list of feature names holding "job-control"), and the digest must be the one the job recorded
+for the binary it built.
 
 This file is the same text in .github/platform-checks (the platform-checks leg) and
 .github/sami-checks (the gVisor rows); the two must not drift.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -35,10 +48,12 @@ import time
 # hold each of these: a list of two words, one of them the marker, is no obash feature list.
 MARKERS = ("trap", "kill", "job-control")
 BOUND = 20
+SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
 def run_it(program, fd):
-    """obash's answer to --supported, or None when it did not answer inside the bound."""
+    """obash's answer to --supported, or None when it did not answer inside the bound. subprocess.run
+    holds the bound until the child exits, and kills it at the bound."""
     try:
         return subprocess.run([program, "--supported"], capture_output=True, text=True, timeout=BOUND, pass_fds=(fd,))
     except subprocess.TimeoutExpired:
@@ -54,10 +69,10 @@ class Answer:
 
 def run_fd(fd):
     """obash's answer to --supported, run from the descriptor itself with execveat(AT_EMPTY_PATH)
-    (os.execve of an fd): no /proc, no name, so nothing can be put in the way between the hash and
-    the run. None when it did not answer inside the bound. Raises OSError when the kernel has no
-    such call, which is the signal to try the other routes. gVisor runs it (measured on both gVisor
-    legs of run 52634280586: `execveat on a descriptor: yes`)."""
+    (os.execve of an fd): no /proc, no name. None when it did not answer inside the bound, which
+    holds until the child is reaped: one that closed both pipes and stays alive is killed at the
+    bound. Raises OSError when the kernel refuses the call, which is the signal to try /proc.
+    gVisor runs it (measured on both gVisor legs of run 52634280586: `execveat on a descriptor: yes`)."""
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     pid = os.fork()
@@ -90,11 +105,16 @@ def run_fd(fd):
                 os.close(f)
     for f in open_fds:
         os.close(f)
-    if open_fds:  # it was still writing at the bound
+    done, status = 0, 0
+    while not open_fds:  # both pipes ended; the child is reaped under the same deadline
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    if not done:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
         return None
-    _, status = os.waitpid(pid, 0)
     code = os.waitstatus_to_exitcode(status)
     if 200 <= code <= 250:
         raise OSError(code - 200, "the kernel refused execveat on the descriptor")
@@ -102,10 +122,58 @@ def run_fd(fd):
                   chunks[err_r] and b"".join(chunks[err_r]).decode("utf-8", "replace") or "")
 
 
+def run_by_descriptor(fd):
+    """(the answer, the route) of running fd by execveat, else by /proc/<pid>/fd/N. Raises OSError
+    naming both refusals: there is no route by name."""
+    try:
+        return run_fd(fd), "execveat"
+    except OSError as no_execveat:
+        try:
+            return run_it(f"/proc/{os.getpid()}/fd/{fd}", fd), "/proc"
+        except OSError as no_proc:
+            raise OSError(f"execveat: {no_execveat}; /proc/<pid>/fd: {no_proc}") from None
+
+
+def digest_of(fd):
+    """The sha256 of every byte of fd, read by offset (the descriptor's own offset is not used)."""
+    digest, off = hashlib.sha256(), 0
+    while True:
+        block = os.pread(fd, 1 << 20, off)
+        if not block:
+            return digest.hexdigest()
+        digest.update(block)
+        off += len(block)
+
+
+def sealed_copy(fd):
+    """A memfd holding the bytes of fd, sealed against writes, growth, shrinking and further seals.
+    It is not close-on-exec, so a script's interpreter can read it as /dev/fd/N. Raises OSError where
+    the kernel has no memfd or no seals."""
+    m = os.memfd_create("obash", os.MFD_ALLOW_SEALING)
+    try:
+        off = 0
+        while True:
+            block = os.pread(fd, 1 << 20, off)
+            if not block:
+                break
+            view = memoryview(block)
+            while view:
+                view = view[os.write(m, view):]
+            off += len(block)
+        fcntl.fcntl(m, fcntl.F_ADD_SEALS, SEALS)
+        if fcntl.fcntl(m, fcntl.F_GET_SEALS) & SEALS != SEALS:
+            raise OSError(0, "the seals did not hold")
+    except OSError:
+        os.close(m)
+        raise
+    return m
+
+
 def identity(st):
-    """What must not change between the hash and the run: the file, its length and the moment its
-    metadata last changed. A write moves st_ctime_ns, and no user call sets it back, so an edit
-    that is reverted before the second read still shows here."""
+    """What must not change from the first sample (before any byte is read) to the last (after the
+    second hash): the file, its length and the moment its metadata last changed. A write moves
+    st_ctime_ns and no user call sets it back, so an edit made after the first sample shows in the
+    last unless its write and its revert both fall inside the tick of ctime the first one read."""
     return (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns)
 
 
@@ -113,74 +181,13 @@ def said(what):
     return f"device {what[0]} inode {what[1]}, {what[2]} bytes, ctime {what[3]}"
 
 
-def reading(path, want):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        return f"the kernel refused it: {e}"
-    st = os.fstat(fd)
-    if not stat_is_regular(st.st_mode):
-        # Before any read: open() on a directory succeeds, and reading one raises instead of
-        # giving a reading, so the kind is read from the descriptor itself first.
-        os.close(fd)
-        return f"it is no regular file (mode {oct(st.st_mode)})"
-    with open(fd, "rb", closefd=False) as fh:
-        digest = hashlib.sha256()
-        while True:
-            block = fh.read(1 << 20)
-            if not block:
-                break
-            digest.update(block)
-    got = digest.hexdigest()
-    if not want:
-        # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
-        # read "reaches" for any file at that path and pc.py credited a PASS.
-        return "no expected digest: this leg recorded no sha256 for the binary it built"
-    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want.lower()):
-        return f"the expected digest is no sha256: {want[:80]!r}"
-    if got != want:
-        return f"it is not the obash this job built: it holds sha256 {got}, the build wrote {want}"
-    # The program run is the descriptor that was hashed. execveat(AT_EMPTY_PATH) runs that
-    # descriptor with no name and no /proc at all, and gVisor runs it for a mapped user (measured
-    # on both gVisor legs of run 52634280586), so it is the route here. A kernel without it falls
-    # back to /proc/<pid>/fd/N, which gVisor refuses for a mapped user (EACCES, run 52586523264).
-    # There is no third route. A run by the path can run another file than the one hashed: a reader
-    # swapped a directory above it between the checks and the run, and another program ran under
-    # this digest. So a kernel that runs neither descriptor route gives no reading, and says so.
-    by = "descriptor by execveat"
-    before = os.fstat(fd)
-    try:
-        r = run_fd(fd)
-    except OSError as no_execveat:
-        by = "descriptor by /proc"
-        try:
-            r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
-        except OSError as no_proc:
-            os.close(fd)
-            return (f"the kernel ran the hashed descriptor by neither route (execveat: {no_execveat}; "
-                    f"/proc/<pid>/fd: {no_proc}), and a run by name is no reading: that route cannot tie "
-                    f"the program that ran to the digest")
-    except subprocess.TimeoutExpired:
-        os.close(fd)
-        return f"it did not answer --supported within {BOUND} s"
+def not_built(got, want):
+    return f"it is not the obash this job built: it holds sha256 {got}, the build wrote {want}"
+
+
+def answer(r, got, by):
     if r is None:
-        os.close(fd)
         return f"it did not answer --supported within {BOUND} s"
-    after = os.fstat(fd)
-    again = hashlib.sha256()
-    os.lseek(fd, 0, os.SEEK_SET)
-    while True:
-        block = os.read(fd, 1 << 20)
-        if not block:
-            break
-        again.update(block)
-    os.close(fd)
-    if identity(after) != identity(before):
-        # ctime, not the bytes: an edit written and put back while it ran leaves the two samples
-        # equal, and only the moment of the metadata change says it happened.
-        return f"the file changed while it ran: {said(identity(before))} became {said(identity(after))}"
-    if again.hexdigest() != got:
-        return f"the file changed while it ran: {got} became {again.hexdigest()}"
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0:
         return f"exit {r.returncode}: {out.strip()[:200] or 'no output'}"
@@ -197,62 +204,181 @@ def reading(path, want):
     return None, got, features, by
 
 
+def reading(path, want):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return f"the kernel refused it: {e}"
+    try:
+        return reading_fd(fd, want)
+    finally:
+        os.close(fd)
+
+
+def reading_fd(fd, want):
+    first = os.fstat(fd)  # the first sample, before any byte is read
+    if not stat_is_regular(first.st_mode):
+        # Before any read: open() on a directory succeeds, and reading one raises instead of
+        # giving a reading, so the kind is read from the descriptor itself first.
+        return f"it is no regular file (mode {oct(first.st_mode)})"
+    if not first.st_mode & 0o111:
+        return f"it has no execute bit (mode {oct(first.st_mode)})"
+    if not want:
+        # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
+        # read "reaches" for any file at that path and pc.py credited a PASS.
+        return "no expected digest: this leg recorded no sha256 for the binary it built"
+    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want.lower()):
+        return f"the expected digest is no sha256: {want[:80]!r}"
+    try:
+        m = sealed_copy(fd)
+    except OSError as e:
+        m, why_not = None, f"no sealed copy: {e}"
+    if m is not None:
+        try:
+            got = digest_of(m)
+            if got != want:
+                return not_built(got, want)
+            try:
+                r, how = run_by_descriptor(m)
+            except OSError as e:
+                why_not = f"the sealed copy ran by neither route: {e}"
+            else:
+                return answer(r, got, f"sealed copy by {how}")
+        finally:
+            os.close(m)
+    # The fallback: the file's own descriptor, bracketed by the first sample above and the last
+    # below (fstat, hash, run, hash, fstat). The line says why the sealed copy did not run.
+    note = "; " + why_not.replace("(", "[").replace(")", "]")
+    got = digest_of(fd)
+    if got != want:
+        return not_built(got, want)
+    try:
+        r, how = run_by_descriptor(fd)
+    except OSError as e:
+        return (f"the kernel ran the hashed descriptor by neither route ({e}), and a run by name is no reading: "
+                f"that route cannot tie the program that ran to the digest{note}")
+    if r is None:
+        return answer(r, got, "")
+    again = digest_of(fd)
+    last = os.fstat(fd)
+    if identity(last) != identity(first):
+        return f"the file changed while it ran: {said(identity(first))} became {said(identity(last))}"
+    if again != got:
+        return f"the file changed while it ran: {got} became {again}"
+    return answer(r, got, f"descriptor by {how}{note}")
+
+
 def stat_is_regular(mode):
     return (mode & 0o170000) == 0o100000
 
 
 def selftest():
-    """The probe's own rows, on a stand-in obash (a script that answers --supported) in a directory of
-    its own. A script's descriptor is close-on-exec, so execveat refuses it and the rows take the
-    /proc route; the CI legs take execveat. Each row has its control."""
-    global run_fd, run_it, identity
-    real = (run_fd, run_it, identity)
+    """The probe's own rows, on stand-in obash scripts (REAL and EVIL, the same size, each naming
+    itself as its last feature) in a directory of its own. Each row has its control."""
+    global run_fd, run_it, identity, sealed_copy, BOUND
+    real = {"run_fd": run_fd, "run_it": run_it, "identity": identity, "sealed_copy": sealed_copy, "BOUND": BOUND}
+    real_fstat = os.fstat
 
-    def no_execveat(fd):
-        raise OSError(38, "execveat refused for this row")
-
-    def no_proc(program, fd):
-        if program.startswith("/proc/"):
-            raise OSError(13, "/proc refused for this row")
-        return real[1](program, fd)
-
-    def ctime_blind(st):
-        # The sample a coarse ctime gives when an edit lands inside one tick: the same file, nothing
-        # else to compare.
-        return (st.st_dev, st.st_ino)
-
-    bad = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        prog = os.path.join(tmp, "obash")
-        text = ("#!/bin/sh\n"
-                "echo '[\"trap\", \"kill\", \"job-control\"]'\n"
+    def stand_in(name):
+        return ("#!/bin/sh\n"
+                "if [ \"${REACH_SELFTEST_MODE:-}\" = stall ]; then exec >&- 2>&-; exec sleep 10; fi\n"
+                f"echo '[\"trap\", \"kill\", \"job-control\", \"{name}\"]'\n"
                 "if [ -n \"${REACH_SELFTEST_EDIT:-}\" ]; then printf '#' >> \"$REACH_SELFTEST_EDIT\"; fi\n"
                 "exit 0\n")
-        digest = hashlib.sha256(text.encode()).hexdigest()
-        for name, patch, edit, want in (
-                ("a descriptor route reaches the stand-in (the control)", {}, False, "reaches"),
-                ("with neither descriptor route the name route gives no reading, and the line names it",
-                 {"run_fd": no_execveat, "run_it": no_proc}, False,
-                 "the kernel ran the hashed descriptor by neither route"),
-                ("an edit the ctime sample cannot see is caught by the digest after the run",
-                 {"identity": ctime_blind}, True, "the file changed while it ran: " + digest),
-                ("  its control: the same blind sample and no edit reaches", {"identity": ctime_blind}, False, "reaches")):
-            with open(prog, "w") as f:
+
+    good, bad_text = stand_in("real"), stand_in("evil")
+    digest = hashlib.sha256(good.encode()).hexdigest()
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        prog = os.path.join(tmp, "obash")
+
+        def put(text):
+            with open(prog, "r+" if os.path.exists(prog) else "w") as f:
+                f.seek(0)
                 f.write(text)
+                f.truncate()
+
+        def no_execveat(fd):
+            raise OSError(38, "execveat refused for this row")
+
+        def no_proc(program, fd):
+            if program.startswith("/proc/"):
+                raise OSError(13, "/proc refused for this row")
+            return real["run_it"](program, fd)
+
+        def no_seal(fd):
+            raise OSError(22, "no seals for this row")
+
+        def ctime_blind(st):
+            return (st.st_dev, st.st_ino)
+
+        def swapped(fn):
+            # EVIL is in the file while the program runs, and REAL is back before anything after it.
+            def wrapper(*a):
+                put(bad_text)
+                try:
+                    return fn(*a)
+                finally:
+                    put(good)
+            return wrapper
+
+        def fstat_edit(fd):
+            # The sample-order case: EVIL lands just before the second fstat, REAL is back just
+            # after the third (an order that compares the second with the third sees nothing).
+            fstat_edit.calls += 1
+            if fstat_edit.calls == 2:
+                put(bad_text)
+            st = real_fstat(fd)
+            if fstat_edit.calls == 3:
+                put(good)
+            return st
+
+        cases = (
+            ("the sealed copy reaches the stand-in (the control)", {}, {}, "reaches (run by sealed copy by execveat) real"),
+            ("with neither descriptor route the name route gives no reading, and the line names it",
+             {"run_fd": no_execveat, "run_it": no_proc}, {}, "the kernel ran the hashed descriptor by neither route"),
+            ("what runs is what was hashed: a program swapped in for the run and back does not reach as EVIL",
+             {"identity": ctime_blind, "run_fd": "swap", "run_it": "swap"}, {}, "reaches (run by sealed copy by execveat) real"),
+            ("  its control: the same blind sample, nothing swapped", {"identity": ctime_blind}, {},
+             "reaches (run by sealed copy by execveat) real"),
+            ("sample order: with no sealed copy, an edit before the second fstat put back after the third is no reach of EVIL",
+             {"sealed_copy": no_seal, "fstat": True}, {}, "the file changed while it ran"),
+            ("  its control: no sealed copy and no edit reaches by the file's descriptor", {"sealed_copy": no_seal}, {},
+             "reaches (run by descriptor by /proc; no sealed copy: [Errno 22] no seals for this row) real"),
+            ("the bound holds until the child is reaped: one that closes its output and stays alive is no answer",
+             {"BOUND": 3}, {"REACH_SELFTEST_MODE": "stall"}, "it did not answer --supported within 3 s"),
+            ("  its control: the same bound, an ordinary answer reaches", {"BOUND": 3}, {}, "reaches (run by sealed copy by execveat) real"),
+            ("with no sealed copy, an edit the ctime sample cannot see is caught by the digest after the run",
+             {"sealed_copy": no_seal, "identity": ctime_blind}, {"REACH_SELFTEST_EDIT": prog}, "the file changed while it ran: " + digest),
+            ("  its control: no sealed copy, the same blind sample and no edit reaches", {"sealed_copy": no_seal, "identity": ctime_blind},
+             {}, "reaches (run by descriptor by /proc; no sealed copy: [Errno 22] no seals for this row) real"),
+        )
+        for name, patch, env, want in cases:
+            put(good)
             os.chmod(prog, 0o755)
-            run_fd, run_it, identity = (patch.get(k, v) for k, v in zip(("run_fd", "run_it", "identity"), real))
-            if edit:
-                os.environ["REACH_SELFTEST_EDIT"] = prog
+            run_fd = swapped(real["run_fd"]) if patch.get("run_fd") == "swap" else patch.get("run_fd", real["run_fd"])
+            run_it = swapped(real["run_it"]) if patch.get("run_it") == "swap" else patch.get("run_it", real["run_it"])
+            identity = patch.get("identity", real["identity"])
+            sealed_copy = patch.get("sealed_copy", real["sealed_copy"])
+            BOUND = patch.get("BOUND", real["BOUND"])
+            fstat_edit.calls = 0
+            if patch.get("fstat"):
+                os.fstat = fstat_edit
+            os.environ.update(env)
+            started = time.monotonic()
             try:
                 got = reading(prog, digest)
             finally:
-                run_fd, run_it, identity = real
-                os.environ.pop("REACH_SELFTEST_EDIT", None)
-            said_ = got if isinstance(got, str) else f"reaches (run by {got[3]})"
-            ok = said_.startswith(want)
-            print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {said_[:300]}")
-            bad += not ok
-    return 1 if bad else 0
+                os.fstat = real_fstat
+                for k in env:
+                    os.environ.pop(k, None)
+                run_fd, run_it, identity, sealed_copy, BOUND = (real[k] for k in ("run_fd", "run_it", "identity", "sealed_copy", "BOUND"))
+            took = time.monotonic() - started
+            text = got if isinstance(got, str) else f"reaches (run by {got[3]}) {got[2][-1]}"
+            ok = text.startswith(want) and took < 8  # the stalled child sleeps 10 s
+            print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {text[:300]} ({took:.1f} s)")
+            rows.append(ok)
+    return 0 if all(rows) else 1
 
 
 def main(argv):
