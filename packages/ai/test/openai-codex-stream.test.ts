@@ -28,6 +28,7 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -417,6 +418,33 @@ describe("openai-codex streaming", () => {
 			}),
 		});
 		expect(fetchMock.requests[0]?.body).toMatchObject({ input, prompt_cache_key: "replacement-cache-key" });
+	});
+
+	// A normal turn builds its body without `buildTransformedCodexRequestBody`, so the request it
+	// sends must also compact stored native history carried on a user message (#22900).
+	it("sends stored native history with oversized function call arguments compacted", async () => {
+		const fetchMock = captureFetch();
+		const call = {
+			type: "function_call",
+			call_id: "call_stored",
+			name: "read",
+			arguments: `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`,
+		};
+		const result = { type: "function_call_output", call_id: "call_stored", output: "file contents" };
+		const context = createCodexTestContext();
+		context.messages.unshift({
+			role: "user",
+			content: "Stored history",
+			timestamp: 0,
+			providerPayload: createOpenAIResponsesHistoryPayload("openai-codex", [call, result]),
+		});
+
+		await runCodex(createSseTestModel(), context, { fetch: fetchMock });
+
+		const input = fetchMock.requests[0]?.body.input as Json[] | undefined;
+		const sent = input?.find(item => item.type === "function_call" && item.call_id === "call_stored");
+		expect(sent?.arguments).toBe('{"path":"notes.txt","limit":1.50}');
+		expect(input?.find(item => item.type === "function_call_output")?.output).toBe("file contents");
 	});
 
 	it.each([
