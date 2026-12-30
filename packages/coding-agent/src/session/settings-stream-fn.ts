@@ -203,12 +203,9 @@ export function createSettingsAwareStreamFn(
 		const nativeHistoryReplay =
 			providerHasInFlightLimit(model.provider, maxInFlightRequests) ||
 			openAIResponsesReplaysNativeHistory(model, streamOptions?.providerSessionState);
-		// JSON, not a separator: a provider or id is free text, so a joined key could give two models one slot.
-		const tokenizerKey = JSON.stringify([model.provider, model.api, model.id, nativeHistoryReplay]);
+		const tokenizerKey = `${model.provider}\0${model.api}\0${model.id}\0${nativeHistoryReplay}`;
 		let tokenizer = tokenizers.get(tokenizerKey);
-		// The key names the model, not what it counts with: a model registered again (another tokenizer family, say)
-		// gets a tokenizer built for it.
-		if (!tokenizer?.countsAlike(model, { nativeHistoryReplay })) {
+		if (!tokenizer) {
 			tokenizer = new Tokenizer(model, { nativeHistoryReplay });
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
