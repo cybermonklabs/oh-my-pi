@@ -28,6 +28,12 @@
  * snapshot tells eval activity before the cut from what a cold entry keeps in memory, so no context rebuild
  * reads them back into the cold store's cache of the records it read last.
  *
+ * A request's own copies of those messages are not values the live context keeps: every message reaches an
+ * api as a copy built new from its role's provider fields (`toProviderContext`), and a turn with a tool call
+ * as fragments of its own, each made for the one request. They are read apart from the holders above, by
+ * identity, because a holder that keeps one after its request may discard the body first, leaving the message
+ * itself as all there is to see.
+ *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
  */
@@ -46,7 +52,9 @@ interface ProbeResult {
 	persistedKeysSeenBefore: number;
 	dateCwdKeysSeenBefore: number;
 	keysUnseenBefore: string[];
+	requestCopiesObserved: number;
 	reachableAtCompaction: string[];
+	requestCopiesAtCompaction: string[];
 	agentMessagesAtCompaction: string[];
 	appendOnlyLogAtCompaction: string[];
 	heapStringsAtCompaction: string[];
@@ -54,6 +62,7 @@ interface ProbeResult {
 	dateCwdKeysAtCompaction: string[];
 	dateCwdInjectionAtCompaction: boolean;
 	reachableAfterNextRequest: string[];
+	requestCopiesAfterNextRequest: string[];
 	dateCwdInjectionAfterNextRequest: boolean;
 	heapStringsAfterNextRequest: string[];
 	persistedKeysAfterNextRequest: string[];
@@ -69,12 +78,14 @@ const LIST_FIELDS = [
 	"unheldBefore",
 	"keysUnseenBefore",
 	"reachableAtCompaction",
+	"requestCopiesAtCompaction",
 	"agentMessagesAtCompaction",
 	"appendOnlyLogAtCompaction",
 	"heapStringsAtCompaction",
 	"persistedKeysAtCompaction",
 	"dateCwdKeysAtCompaction",
 	"reachableAfterNextRequest",
+	"requestCopiesAfterNextRequest",
 	"heapStringsAfterNextRequest",
 	"persistedKeysAfterNextRequest",
 	"dateCwdKeysAfterNextRequest",
@@ -92,6 +103,7 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.dateCwdKeyTargets === "number" &&
 		typeof fields.persistedKeysSeenBefore === "number" &&
 		typeof fields.dateCwdKeysSeenBefore === "number" &&
+		typeof fields.requestCopiesObserved === "number" &&
 		typeof fields.dateCwdInjectionAfterNextRequest === "boolean" &&
 		typeof fields.dateCwdInjectionAtCompaction === "boolean" &&
 		typeof fields.tokenizerChecked === "number" &&
@@ -149,10 +161,14 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 			"steering wrapper",
 			"convertToLlm output array",
 			"append-only log entry",
-			"last request message",
 		]) {
 			expect(result.observed[holder] ?? 0, `${holder}: ${output}`).toBeGreaterThan(0);
 		}
+		// No message of the last request is a value a holder of the session keeps: the provider boundary builds
+		// each one new (`toProviderContext`), so the request's messages are all its own copies, which the
+		// readings follow by identity (`requestCopiesObserved` below).
+		expect(result.observed["last request message"] ?? 0, output).toBe(0);
+		expect(result.requestCopiesObserved, output).toBeGreaterThan(0);
 		expect(result.unheldBefore, output).toEqual([]);
 		expect(result.persistedKeyTargets, output).toBeGreaterThan(0);
 		expect(result.dateCwdKeyTargets, output).toBeGreaterThan(0);
@@ -184,6 +200,7 @@ it("keeps nothing of the messages before a compaction's cut at the compaction, b
 	const { output, result } = await probeOnce();
 
 	expect(result.reachableAtCompaction, output).toEqual([]);
+	expect(result.requestCopiesAtCompaction, output).toEqual([]);
 	expect(result.dateCwdInjectionAtCompaction, output).toBe(false);
 	expect(result.agentMessagesAtCompaction, output).toEqual([]);
 	expect(result.appendOnlyLogAtCompaction, output).toEqual([]);
@@ -199,6 +216,7 @@ it("keeps nothing of the messages before a compaction's cut once the next reques
 	const { output, result } = await probeOnce();
 
 	expect(result.reachableAfterNextRequest, output).toEqual([]);
+	expect(result.requestCopiesAfterNextRequest, output).toEqual([]);
 	expect(result.heapStringsAfterNextRequest, output).toEqual([]);
 	expect(result.dateCwdKeysAfterNextRequest, output).toEqual([]);
 	expect(result.tokenizerChecked, output).toBeGreaterThan(0);

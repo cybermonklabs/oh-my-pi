@@ -35,6 +35,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import {
 	DATE_CWD_REMINDER_CUSTOM_TYPE,
+	DateCwdReminderInjector,
 	isDateCwdReminderControl,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import {
@@ -146,6 +147,28 @@ const probeTool = {
 const cwd = path.join(root, "home", "work");
 await fs.mkdir(cwd, { recursive: true });
 
+/**
+ * The copy of the first turn the date/cwd reminder injector last returned, its reminder prepended, read from the
+ * injector's own output. A request is given a copy of every message (`toProviderContext`), so the message the mock
+ * records for that turn is the request's own, not the one the injector keeps and sends again.
+ */
+let injectorFirstTurn: WeakRef<object> | undefined;
+const injectorTransform = DateCwdReminderInjector.prototype.transform;
+DateCwdReminderInjector.prototype.transform = function (
+	this: DateCwdReminderInjector,
+	context: Context,
+	date: string,
+	cwd: string,
+): Context {
+	const transformed = injectorTransform.call(this, context, date, cwd);
+	const given = new Set<object>(context.messages);
+	const injected = transformed.messages.find(
+		message => !given.has(message) && message.role === "user" && textOf(message).includes(WARM_UP),
+	);
+	if (injected) injectorFirstTurn = new WeakRef(injected);
+	return transformed;
+};
+
 registerMockApi("test/compaction-live-context-release-probe");
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("mock", "test-key");
@@ -205,9 +228,22 @@ interface Observed {
 }
 
 const observed: Observed[] = [];
+/**
+ * The messages of the last request no holder of the session keeps: the copy built new from its role's provider
+ * fields that every message reaches an api as (`toProviderContext`), and the fragments a turn with a tool call
+ * reaches it as (`convertToLlm`). Each is made for the one request, so none is held when the request is over and
+ * none is a value the precondition reads; a holder that keeps one past the cut keeps that message itself, with or
+ * without the body it was sent with, which the readings of {@link copiesHeld} find by identity.
+ */
+const requestCopies: Observed[] = [];
 
 function observe(holder: string, value: object, marker = markerOf(value)): void {
 	if (marker) observed.push({ holder, marker, ref: new WeakRef(value) });
+}
+
+function observeRequestCopy(value: object): void {
+	const marker = markerOf(value);
+	if (marker) requestCopies.push({ holder: "request copy", marker, ref: new WeakRef(value) });
 }
 
 /** A turn of a provider request as the date/cwd reminder injector keys it (`#keysOf` in date-cwd-reminder.ts). */
@@ -301,7 +337,7 @@ function seenOf(labels: readonly string[], holder: string, seen: ReadonlySet<str
 
 /** The provider turns of the last request before the compaction. */
 let lastRequestTurns: ProviderTurn[] = [];
-/** The copy of the first turn the date/cwd reminder injector sent, its reminder prepended. */
+/** The injector's copy of the first turn, its reminder prepended, as the reading before the compaction found it. */
 let firstTurnInjection: WeakRef<object> | undefined;
 
 function injectionReachable(): boolean {
@@ -342,19 +378,41 @@ function observeLiveContext(): void {
 	});
 	const output = convertToLlm(messages);
 	for (const marker of markersIn(JSON.stringify(output))) observe("convertToLlm output array", output, marker);
+	const sessionHeld = new Set<object>(messages);
 	for (const fragment of session.agent.appendOnlyContext?.log.toMessages() ?? []) {
+		sessionHeld.add(fragment);
 		if (!entryMessages.has(fragment)) observe("append-only log entry", fragment);
 	}
 	const lastRequest = mock.calls.at(-1)?.context.messages ?? [];
-	for (const fragment of lastRequest) {
-		if (!entryMessages.has(fragment)) observe("last request message", fragment);
-	}
 	lastRequestTurns = providerTurns(lastRequest);
-	// Once its request is done, only the injector keeps this copy.
-	const injected = lastRequest.find(message => message.role === "user" && textOf(message).includes(WARM_UP));
-	if (injected && !entryMessages.has(injected)) firstTurnInjection = new WeakRef(injected);
+	// Once its request is done, only the injector keeps this copy: the request had a copy of it of its own.
+	const injected = injectorFirstTurn?.deref();
+	if (injected && !entryMessages.has(injected)) {
+		sessionHeld.add(injected);
+		firstTurnInjection = new WeakRef(injected);
+	}
+	// Only a value of the request that a holder of the session keeps is one the precondition reads: its message
+	// list, the entries, the append-only log, the reminder injector's copy. Every message reaches an api as a copy
+	// built new from its role's provider fields (`toProviderContext`), and a turn with a tool call as fragments of
+	// its own (`convertToLlm`); both are made for the one request and kept by nothing once it is over. What such a
+	// copy keeps alive while it lives is the body it shares, which the `body` holder observes; the copy itself is
+	// observed apart, as a holder of it past the cut keeps that message whether or not it still has the body.
+	for (const fragment of lastRequest) {
+		if (entryMessages.has(fragment)) continue;
+		if (sessionHeld.has(fragment)) observe("last request message", fragment);
+		else observeRequestCopy(fragment);
+	}
 	// The mock's own record of the requests is the probe's, not the session's.
 	mock.reset();
+}
+
+/**
+ * The marker of each message of the last request, copied for it alone, that something still keeps: by its
+ * identity, so a holder that keeps the message and discards its body is one of these and holds no body.
+ */
+function copiesHeld(markers: ReadonlySet<string>): string[] {
+	const held = requestCopies.filter(({ marker, ref }) => markers.has(marker) && ref.deref() !== undefined);
+	return [...new Set(held.map(({ marker }) => marker))].sort();
 }
 
 /** `holder marker` of each observed value whose marker is in `markers` and is still reachable. */
@@ -461,10 +519,16 @@ const liveTurns = new Set(
 );
 const preCutTurns = lastRequestTurns.filter(turn => !liveTurns.has(turnId(turn)));
 
+// Every value of a message before the cut released: the live ones, the copies a request was sent as, and the
+// reminder's injection.
+const released = (): boolean =>
+	reachable(preCut).length === 0 && copiesHeld(preCut).length === 0 && !injectionReachable();
+
 // At the compaction itself, before any further request: an idle session after `/compact` may send none for a
 // long time.
-await collect(() => reachable(preCut).length === 0 && !injectionReachable());
+await collect(released);
 const reachableAtCompaction = reachable(preCut);
+const requestCopiesAtCompaction = copiesHeld(preCut);
 const dateCwdInjectionAtCompaction = injectionReachable();
 const agentMessagesAtCompaction = [...markersIn(JSON.stringify(session.agent.state.messages))]
 	.filter(marker => preCut.has(marker))
@@ -485,8 +549,9 @@ sessionManager.appendCustomEntry("compaction-live-context-release-probe");
 await session.prompt(body("PROMPT", TURNS));
 await session.waitForIdle();
 mock.reset();
-await collect(() => reachable(preCut).length === 0 && !injectionReachable());
+await collect(released);
 const reachableAfterNextRequest = reachable(preCut);
+const requestCopiesAfterNextRequest = copiesHeld(preCut);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
 const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
 const heapStringsAfterNextRequest = afterNextRequest.markers;
@@ -535,7 +600,9 @@ process.stdout.write(
 		persistedKeysSeenBefore: seenOf(preCutKeys, PERSISTED_INDEX, keysHeldBefore),
 		dateCwdKeysSeenBefore: seenOf(preCutKeys, DATE_CWD_REMINDER, keysHeldBefore),
 		keysUnseenBefore,
+		requestCopiesObserved: requestCopies.filter(({ marker }) => preCut.has(marker)).length,
 		reachableAtCompaction,
+		requestCopiesAtCompaction,
 		agentMessagesAtCompaction,
 		appendOnlyLogAtCompaction,
 		heapStringsAtCompaction,
@@ -543,6 +610,7 @@ process.stdout.write(
 		dateCwdKeysAtCompaction: ofHolder(atCompaction.keys, DATE_CWD_REMINDER),
 		dateCwdInjectionAtCompaction,
 		reachableAfterNextRequest,
+		requestCopiesAfterNextRequest,
 		dateCwdInjectionAfterNextRequest,
 		heapStringsAfterNextRequest,
 		persistedKeysAfterNextRequest: ofHolder(afterNextRequest.keys, PERSISTED_INDEX),
