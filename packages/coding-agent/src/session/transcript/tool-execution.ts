@@ -12,6 +12,27 @@ export function asyncJobId(details: unknown): string | undefined {
 	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
 }
 
+/**
+ * Every background job a tool card's result names: `details.async.jobId`, `details.async.jobIds`
+ * and each `details.progress` row's `jobId`.
+ */
+export function asyncJobIds(details: unknown): string[] {
+	if (!isRecord(details)) return [];
+	const ids: string[] = [];
+	if (isRecord(details.async)) {
+		if (typeof details.async.jobId === "string") ids.push(details.async.jobId);
+		if (Array.isArray(details.async.jobIds)) {
+			for (const id of details.async.jobIds) if (typeof id === "string") ids.push(id);
+		}
+	}
+	if (Array.isArray(details.progress)) {
+		for (const row of details.progress) {
+			if (isRecord(row) && typeof row.jobId === "string") ids.push(row.jobId);
+		}
+	}
+	return ids;
+}
+
 /** The background job state a tool result reports (`details.async.state`: running, completed, failed, cancelled). */
 export function asyncJobState(details: unknown): string | undefined {
 	if (!isRecord(details) || !isRecord(details.async)) return undefined;

@@ -41,6 +41,7 @@ import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from ".
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
+import { asyncJobIds, asyncJobState } from "./transcript/tool-execution";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -246,6 +247,22 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/**
+	 * In a full transcript (`collapseCompactedHistory` unset), emit at most about this many stored
+	 * messages from before the collapsed transcript's start (the latest compaction's kept region,
+	 * or the entry after a later `/clear`), from the first entry of a turn ({@link isTurnStartEntry},
+	 * not an agent's custom message). The collapsed transcript's own messages are always emitted.
+	 * Unset or 0 emits the whole path. The live TUI sets it: drawing every stored message of a long
+	 * session blocks the event loop for as long as building and painting them takes.
+	 */
+	transcriptHistoryMessages?: number;
+	/**
+	 * With `transcriptHistoryMessages`: the background jobs still running, by job id and by the call
+	 * ids their progress frames name. A bounded transcript then starts no later than the turn of the
+	 * earliest `task` call it would skip whose job is among them, so the replay draws that call and its
+	 * card stays parked for the job's later frames.
+	 */
+	transcriptRunningJobs?: { readonly jobIds: ReadonlySet<string>; readonly callIds: ReadonlySet<string> };
 	/** In the interactive replay only, project finished voice turns from journal metadata. */
 	includeLiveTranscript?: boolean;
 	/**
@@ -289,7 +306,7 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "includeLiveTranscript"
+	"collapseCompactedHistory" | "includeLiveTranscript" | "transcriptHistoryMessages" | "transcriptRunningJobs"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -496,6 +513,90 @@ export function buildSessionContext(
 	}
 	path.reverse();
 	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
+}
+
+/**
+ * The path index the collapsed display transcript's emission starts at: after a `/clear`
+ * boundary that follows the latest compaction, at the latest compaction's kept region, or at the
+ * path's start without either. Mirrors the collapsed branch of {@link buildBranchContext} with
+ * `transcript` set; that branch may still trim the kept region forward to a turn start.
+ */
+function collapsedTranscriptStart(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry | null,
+	resetBoundaryIdx: number,
+): number {
+	const compactionIdx = compaction ? path.findIndex(e => e.type === "compaction" && e.id === compaction.id) : -1;
+	if (resetBoundaryIdx >= 0 && resetBoundaryIdx > compactionIdx) return resetBoundaryIdx + 1;
+	if (!compaction || compactionIdx < 0) return 0;
+	const firstKeptIdx = path.findIndex(
+		(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
+	);
+	if (firstKeptIdx >= 0) return firstKeptIdx;
+	if (getAnthropicCompactionPayload(compaction.preserveData) && compaction.firstKeptEntryId === "") {
+		const snapshotIdx = compaction.providerReplayThroughEntryId
+			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
+			: -1;
+		if (snapshotIdx >= 0 && snapshotIdx < compactionIdx) return snapshotIdx + 1;
+	}
+	return compactionIdx;
+}
+
+/**
+ * Whether a bounded full transcript may start at `entry`: a turn start ({@link isTurnStartEntry})
+ * other than an agent's custom message, so the window never opens partway through a reply.
+ */
+function opensBoundedTranscript(entry: SessionEntry): boolean {
+	return isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry));
+}
+
+/**
+ * Where a full transcript bounded by {@link BuildSessionContextOptions.transcriptHistoryMessages}
+ * starts: the newest entry that opens a turn ({@link opensBoundedTranscript}) and leaves at least
+ * `limit` stored messages before `anchor`, or 0 when the path holds no more than that before it.
+ * The walk reads only fields a stowed entry keeps in memory (its type, a message's role and
+ * attribution).
+ */
+function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, limit: number | undefined): number {
+	if (limit === undefined || !(limit > 0)) return 0;
+	let messages = 0;
+	for (let index = anchor - 1; index >= 0; index--) {
+		const entry = path[index];
+		if (entry.type === "message" || entry.type === "custom_message") messages++;
+		if (messages >= limit && opensBoundedTranscript(entry)) return index;
+	}
+	return 0;
+}
+
+/**
+ * Where a bounded transcript starting at `from` starts instead so that it draws every `task` call
+ * whose background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}): the
+ * start of the turn holding the earliest such call before `from`, else `from`. Only a `task` card
+ * follows its job on every surface, and a stowed `task` result keeps its details in memory, so the
+ * walk reads no record back. Nothing is walked while no job runs.
+ */
+function runningJobTurnStart(
+	path: readonly SessionEntry[],
+	from: number,
+	running: BuildSessionContextOptions["transcriptRunningJobs"],
+): number {
+	if (from === 0 || !running || (running.jobIds.size === 0 && running.callIds.size === 0)) return from;
+	let turnStart = 0;
+	for (let index = 0; index < from; index++) {
+		const entry = path[index];
+		if (opensBoundedTranscript(entry)) {
+			turnStart = index;
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role !== "toolResult" || message.toolName !== "task") continue;
+		if (asyncJobState(message.details) !== "running") continue;
+		if (running.callIds.has(message.toolCallId) || asyncJobIds(message.details).some(id => running.jobIds.has(id))) {
+			return turnStart;
+		}
+	}
+	return from;
 }
 
 /** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
@@ -721,7 +822,24 @@ export function buildBranchContext(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		// A bounded transcript (`transcriptHistoryMessages`) skips the oldest turns, but not the turn
+		// of a call whose background job still runs; the skipped entries still drive the cache-miss
+		// tracking, so the emitted messages carry the markers the whole path gives them.
+		const from = runningJobTurnStart(
+			path,
+			boundedTranscriptStart(
+				path,
+				collapsedTranscriptStart(path, compaction, resetBoundaryIdx),
+				options.transcriptHistoryMessages,
+			),
+			options.transcriptRunningJobs,
+		);
+		for (let index = 0; index < from; index++) {
+			const entry = path[index];
+			handleEntryResetTracking(entry);
+			if (entry.type === "message") trackMessageCacheState(entry.message);
+		}
+		for (let index = from; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {

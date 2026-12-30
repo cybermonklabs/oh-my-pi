@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With `display.collapseCompacted` off, resuming a long session no longer blocks input for tens of seconds while the transcript replays, and a prompt or provider error that lands during that replay no longer triggers a second, synchronous replay of the whole history. The live transcript now draws at most `display.historyReplayMessages` (default 1000) stored messages from before the latest compaction's kept region, starting at a turn's first message, and reaches back further only to the turn of a `task` call whose background job still runs; set it to 0 to draw the whole history.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

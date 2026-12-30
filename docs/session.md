@@ -624,7 +624,7 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 ## Context Reconstruction (`buildSessionContext`)
 
-`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` instead builds a display transcript. Full transcript mode preserves compactions inline; `collapseCompactedHistory` renders only the current compacted tail, and `keepDanglingToolCalls` preserves still-running tool calls during a mid-turn UI rebuild.
+`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` instead builds a display transcript. Full transcript mode preserves compactions inline; `collapseCompactedHistory` renders only the current compacted tail, `transcriptHistoryMessages` bounds a full transcript to that many stored messages before the collapsed tail (from a turn's first message, and no later than the turn of a `task` call whose job `transcriptRunningJobs` names), and `keepDanglingToolCalls` preserves still-running tool calls during a mid-turn UI rebuild.
 
 Algorithm:
 
