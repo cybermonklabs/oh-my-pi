@@ -6,7 +6,7 @@ import { findPersistedRecall, persistRecall } from "../memory-backend/recall-ent
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
+import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
 import { HindsightAppendRetainer } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
@@ -15,8 +15,10 @@ import {
 	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
+	recallIncludeOptions,
 	sliceLastTurnsByUserBoundary,
 	truncateRecallQuery,
+	withRecallReferences,
 } from "./content";
 import {
 	ensureMentalModels,
@@ -565,7 +567,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
 		try {
-			const response = await this.client.recall(this.bankId, query, {
+			const response = await this.#recall(query, {
 				budget: this.config.recallBudget,
 				maxTokens: this.config.recallMaxTokens,
 				types: this.config.recallTypes.length > 0 ? this.config.recallTypes : undefined,
@@ -604,6 +606,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (!trimmed) return undefined;
 		const parsed = new Date(trimmed);
 		return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+	}
+
+	/**
+	 * A recall of this state's bank that, with `hindsight.recallReferenceKeys`, asks for the source
+	 * facts and gives each memory its reference ({@link withRecallReferences}).
+	 */
+	async #recall(query: string, options: RecallOptions): Promise<RecallResponse> {
+		const keys = this.config.recallReferenceKeys;
+		const include = recallIncludeOptions(keys);
+		const response = await this.client.recall(this.bankId, query, include ? { ...options, include } : options);
+		return withRecallReferences(response, keys);
 	}
 
 	/**

@@ -55,11 +55,25 @@ export interface RecallResult {
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
+	/** The metadata of the document the memory came from; `null` when it was retained without any. */
+	metadata?: Record<string, unknown> | null;
+	/** For an observation, the ids of the facts it was consolidated from (keys of {@link RecallResponse.source_facts}). */
+	source_fact_ids?: string[] | null;
+	[key: string]: unknown;
+}
+
+/** One source fact of a recall answer asked for with `include.source_facts`. */
+export interface RecallSourceFact {
+	metadata?: Record<string, unknown> | null;
 	[key: string]: unknown;
 }
 
 export interface RecallResponse {
 	results: RecallResult[];
+	/** Source facts by id, with `include.source_facts`; `null` when none were returned. */
+	source_facts?: Record<string, RecallSourceFact> | null;
+	/** True when the source-fact budget left some referenced facts out. */
+	source_facts_truncated?: boolean;
 	[key: string]: unknown;
 }
 
@@ -157,6 +171,12 @@ export interface RecallOptions extends HindsightRequestOptions {
 	budget?: Budget;
 	tags?: string[];
 	tagsMatch?: TagsMatch;
+	include?: RecallIncludeOptions;
+}
+
+/** `include` of a recall request; `source_facts.max_tokens: -1` lifts the source-fact budget. */
+export interface RecallIncludeOptions {
+	source_facts?: { max_tokens?: number };
 }
 
 export interface ReflectOptions extends HindsightRequestOptions {
@@ -410,6 +430,7 @@ export class HindsightApi implements HindsightClientApi {
 					budget: options?.budget ?? "mid",
 					tags: options?.tags,
 					tags_match: options?.tagsMatch,
+					include: options?.include,
 				},
 				signal: options?.signal,
 				timeoutMs: this.#recallTimeoutMs,

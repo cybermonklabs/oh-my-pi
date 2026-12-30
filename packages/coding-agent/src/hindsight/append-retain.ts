@@ -6,6 +6,8 @@
  * `append-entry.ts`.
  */
 import { scheduler } from "node:timers/promises";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry } from "../session/session-entries";
@@ -49,7 +51,7 @@ const FINAL_OPERATION_STATES: Record<string, "completed" | "lost"> = {
 };
 /** Statuses that refuse the request body itself; every other failure is retried. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
-/** No text is cut from what a retain sends. */
+/** `hindsight.retainExcludePatterns` when a config built field by field leaves it unset. */
 const NO_PATTERNS: readonly string[] = [];
 
 /** `auto` after a turn, `remaining` at session end, `forced` for `/memory enqueue`. */
@@ -88,6 +90,29 @@ interface RetainOwnership {
 type AppendOutcome = "sent" | "conflict" | "no-text" | "refused";
 
 /**
+ * The repository path (`owner/name`) of a git remote URL in the `https://`, `ssh://` or
+ * `git@host:` form, without userinfo and a trailing `.git`; undefined for any other form.
+ */
+function repositoryPath(remoteUrl: string | null | undefined): string | undefined {
+	const trimmed = remoteUrl?.trim();
+	if (!trimmed) return undefined;
+	let repoPath: string | undefined;
+	if (trimmed.includes("://")) {
+		const url = URL.parse(trimmed);
+		if (url && (url.protocol === "https:" || url.protocol === "http:" || url.protocol === "ssh:")) {
+			repoPath = url.pathname;
+		}
+	} else {
+		repoPath = /^(?:[^@/\s]+@)?[^:/\s]+:(.+)$/.exec(trimmed)?.[1];
+	}
+	const name = repoPath
+		?.replace(/^\/+/, "")
+		.replace(/\/+$/, "")
+		.replace(/\.git$/, "");
+	return name || undefined;
+}
+
+/**
  * Every entry of the session file, abandoned branches included, that a retain may read: those from
  * {@link retentionStart} on. It can be the manager's live view, so read it again after an await.
  */
@@ -115,6 +140,8 @@ export class HindsightAppendRetainer {
 	readonly #requestRetain: (kind: "auto" | "forced") => void;
 	/** The bank's resolved `store_document_text`; read once per retainer, and again after a refused append. */
 	#bankKeepsText?: boolean;
+	/** Metadata sources of `hindsight.retainMetadata` already logged as having no known form. */
+	readonly #warnedMetadataSources = new Set<string>();
 	#heldTimer?: NodeJS.Timeout;
 	#heldTries = 0;
 	#heldForced = false;
@@ -149,7 +176,7 @@ export class HindsightAppendRetainer {
 		const documentId = appendDocumentId(headerId, scope);
 		const extract: AppendExtractOptions = {
 			cwd: sessionManager.getCwd(),
-			excludePatterns: NO_PATTERNS,
+			excludePatterns: config.retainExcludePatterns ?? NO_PATTERNS,
 			editMode: resolveEditMode(this.#host.session),
 		};
 		const waits = (userTurns: number) => gate !== undefined && userTurns - gate.lastUserTurn < gate.everyNTurns;
@@ -198,6 +225,9 @@ export class HindsightAppendRetainer {
 						return undefined;
 					}
 				}
+				const metadata = await this.#resolveMetadata(extract.cwd);
+				if (!this.#owns(sessionManager, ownership)) return undefined;
+
 				// No await from here to the claim: a switch in between would write the claim into another session's file.
 				entries = retentionEntries(sessionManager);
 				if (findUnfinishedClaim(entries, scope)) continue;
@@ -235,7 +265,12 @@ export class HindsightAppendRetainer {
 					text,
 				);
 				const files = [...new Set(window.flatMap(record => record.files))];
-				const entities: RetainEntity[] = files.map(file => ({ text: file, type: "file" }));
+				const entities: RetainEntity[] = [
+					...(config.retainEntityKeys ?? []).flatMap(key =>
+						metadata[key] ? [{ text: metadata[key], type: key }] : [],
+					),
+					...files.map(file => ({ text: file, type: "file" })),
+				];
 				const data = {
 					version: 1 as const,
 					scopeCodes: toCodes(scope),
@@ -246,7 +281,7 @@ export class HindsightAppendRetainer {
 					parts,
 					sourceTime: sessionSourceTime(sessionManager) ?? Date.now(),
 					sessionIdCodes: toCodes(headerId),
-					metadata: {},
+					metadata,
 					entities,
 					...(window[0] ? { firstEntryCodes: toCodes(window[0].entryId) } : {}),
 				};
@@ -459,6 +494,45 @@ export class HindsightAppendRetainer {
 			this.#bankKeepsText = response.config?.store_document_text !== false;
 		}
 		return this.#bankKeepsText;
+	}
+
+	/**
+	 * The values of `hindsight.retainMetadata` at this retain: `env:<NAME>` from the process's
+	 * environment, `repository` (the `origin` remote's path) and `commit` (the head commit) from
+	 * the working directory's git repository. A key with no value is left out, and a source of no
+	 * known form is logged once and left out; `session_id` is the client's own.
+	 */
+	async #resolveMetadata(cwd: string): Promise<Record<string, string>> {
+		const metadata: Record<string, string> = {};
+		let repo: VcsGitRepo | null | undefined;
+		const gitRepo = (): VcsGitRepo | null => {
+			if (repo === undefined) repo = vcs.git(cwd);
+			return repo;
+		};
+		for (const [key, source] of Object.entries(this.#host.config.retainMetadata ?? {})) {
+			if (key === "session_id") continue;
+			let value: string | null | undefined;
+			try {
+				if (source.startsWith("env:")) value = Bun.env[source.slice("env:".length)];
+				else if (source === "repository") value = repositoryPath(await gitRepo()?.remoteUrl("origin"));
+				else if (source === "commit") value = gitRepo()?.headSync().commit;
+				else {
+					if (!this.#warnedMetadataSources.has(source)) {
+						this.#warnedMetadataSources.add(source);
+						logger.warn("Hindsight: retain metadata source has no known form; leaving its key out", {
+							key,
+							source,
+						});
+					}
+					continue;
+				}
+			} catch (err) {
+				logger.debug("Hindsight: retain metadata source gave no value", { key, source, error: String(err) });
+				continue;
+			}
+			if (value) metadata[key] = value;
+		}
+		return metadata;
 	}
 
 	/** The tags of a transcript retain: the state's retain tags and `hindsight.conversationTags`, as `full-session` sends. */

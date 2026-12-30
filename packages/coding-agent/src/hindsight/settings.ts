@@ -6,6 +6,8 @@ import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
 const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_STRING_RECORD: Record<string, string> = {};
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
 function parseEnvInteger(raw: string): number | undefined {
@@ -198,6 +200,30 @@ export const cfgHindsightConversationTags = register({
 	default: HINDSIGHT_CONVERSATION_TAGS_DEFAULT,
 });
 
+/**
+ * Append mode: metadata key to source, where a source is `env:<NAME>`, `repository` (the
+ * `origin` remote's `owner/name`) or `commit` (the working directory's head commit).
+ */
+export const cfgHindsightRetainMetadata = register({
+	id: "hindsight.retainMetadata",
+	type: "record",
+	default: EMPTY_STRING_RECORD,
+});
+
+/** Append mode: metadata keys whose values are also sent as entities (`{ text: value, type: key }`). */
+export const cfgHindsightRetainEntityKeys = register({
+	id: "hindsight.retainEntityKeys",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
+/** Append mode: regular-expression sources (flags `gm`) whose matches are cut from every text sent. */
+export const cfgHindsightRetainExcludePatterns = register({
+	id: "hindsight.retainExcludePatterns",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",
 	env: "HINDSIGHT_RECALL_BUDGET",
@@ -231,6 +257,13 @@ export const cfgHindsightRecallTypes = register({
 	id: "hindsight.recallTypes",
 	type: "array",
 	default: HINDSIGHT_RECALL_TYPES_DEFAULT,
+});
+
+/** Metadata keys whose values the recall output shows after each memory; empty shows none. */
+export const cfgHindsightRecallReferenceKeys = register({
+	id: "hindsight.recallReferenceKeys",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
 });
 
 export const cfgHindsightDebug = register({

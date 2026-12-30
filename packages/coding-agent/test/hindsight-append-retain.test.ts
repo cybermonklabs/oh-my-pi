@@ -10,6 +10,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	BankProfileResponse,
 	CreateBankOptions,
+	RecallOptions,
+	RecallResponse,
 	RetainOptions,
 	RetainResponse,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
@@ -30,6 +32,8 @@ interface SentRetain {
 /** A bank that answers every request and keeps each retain. */
 class FakeBank extends HindsightApi {
 	readonly retains: SentRetain[] = [];
+	readonly recalls: { query: string; options: RecallOptions & { include?: unknown } }[] = [];
+	recallAnswer: RecallResponse = { results: [] };
 
 	constructor() {
 		super({ baseUrl: "http://localhost:8888" });
@@ -52,6 +56,11 @@ class FakeBank extends HindsightApi {
 	override async retain(_bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
 		this.retains.push({ transcript, options: options ?? {} });
 		return {};
+	}
+
+	override async recall(_bankId: string, query: string, options?: RecallOptions): Promise<RecallResponse> {
+		this.recalls.push({ query, options: options ?? {} });
+		return this.recallAnswer;
 	}
 }
 
@@ -178,5 +187,73 @@ describe("hindsight.retainMode: append", () => {
 		expect(second.options.documentId).toBe(first.options.documentId);
 		expect(second.options.operationId).toBeString();
 		expect(second.options.operationId).not.toBe(first.options.operationId);
+	});
+});
+
+describe("the append mode's settings and hindsight.recallReferenceKeys", () => {
+	let dir: TempDir;
+	let omp: AppendProcess | undefined;
+	const envNames = ["HS_APPEND_TEST_REPO", "HS_APPEND_TEST_TEAM"];
+
+	beforeEach(() => {
+		dir = TempDir.createSync("@hindsight-append-settings-");
+	});
+
+	afterEach(async () => {
+		await omp?.exit();
+		omp = undefined;
+		dir.removeSync();
+		for (const name of envNames) delete Bun.env[name];
+	});
+
+	it("hindsight.retainMetadata sends each source's value as the document's metadata", async () => {
+		Bun.env.HS_APPEND_TEST_REPO = "owner/repo-from-env";
+		omp = new AppendProcess(dir, {
+			"hindsight.retainMetadata": { repo: "env:HS_APPEND_TEST_REPO", unset: "env:HS_APPEND_TEST_UNSET" },
+		});
+		await omp.turn("question one");
+
+		const [sent] = omp.bank.retains;
+		expect(sent.options.metadata).toEqual({
+			repo: "owner/repo-from-env",
+			session_id: omp.sessionManager.getHeader()?.id ?? "",
+		});
+	});
+
+	it("hindsight.retainEntityKeys sends those metadata values as entities", async () => {
+		Bun.env.HS_APPEND_TEST_TEAM = "platform";
+		omp = new AppendProcess(dir, {
+			"hindsight.retainMetadata": { team: "env:HS_APPEND_TEST_TEAM" },
+			"hindsight.retainEntityKeys": ["team"],
+		});
+		await omp.turn("question one");
+
+		const [sent] = omp.bank.retains;
+		expect(sent.options.entities).toContainEqual({ text: "platform", type: "team" });
+	});
+
+	it("hindsight.retainExcludePatterns cuts each match from the text sent", async () => {
+		omp = new AppendProcess(dir, { "hindsight.retainExcludePatterns": ["TOKEN-[A-Za-z0-9]+"] });
+		await omp.turn("question one about TOKEN-abc123 and more");
+
+		const [sent] = omp.bank.retains;
+		expect(sent.transcript).toContain("question one about");
+		expect(sent.transcript).not.toContain("TOKEN-abc123");
+	});
+
+	it("hindsight.recallReferenceKeys asks for source facts and shows each memory's reference", async () => {
+		omp = new AppendProcess(dir, { "hindsight.recallReferenceKeys": ["repo"] });
+		omp.bank.recallAnswer = {
+			results: [
+				{ text: "fact with its own metadata", metadata: { repo: "owner/own" } },
+				{ text: "observation from a source fact", source_fact_ids: ["f1"] },
+			],
+			source_facts: { f1: { metadata: { repo: "owner/source" } } },
+		};
+		const outcome = await omp.state.recallForContext("question");
+
+		expect(omp.bank.recalls[0]?.options.include).toEqual({ source_facts: { max_tokens: -1 } });
+		expect(outcome.context).toContain("- fact with its own metadata — source: repo: owner/own");
+		expect(outcome.context).toContain("- observation from a source fact — sources: repo: owner/source");
 	});
 });
