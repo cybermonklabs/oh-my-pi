@@ -130,11 +130,20 @@ junit=$res/logs/gv-builtins-$who.junit.xml
 # pass TMPDIR FILTERSET JUNIT: one nextest run as WHO; returns its exit code.
 pass() {
 	# Only this attempt's own report is the unit's evidence (nextest.sh's rule): the copy an earlier
-	# attempt left at JUNIT is removed before this one runs, as are the producer's reports below, and a
-	# producer's report older than this attempt's start (a removal that did not take) is not read.
-	local stamp
-	stamp=$(mktemp /scratch/attempt.XXXXXX)
-	rm -f "$3"
+	# attempt left at JUNIT and the producer's reports below are removed before this one runs, and each
+	# must then be absent, whatever its time; one still there stops the attempt before nextest runs, and
+	# it reads UNKNOWN (`nothing`, sc.py ran-nothing). A pass that ran no test (exit 94 or 4) sets
+	# `nothing` to its exit.
+	local p
+	rm -f "$3" "${junits[@]}"
+	for p in "$3" "${junits[@]}"; do
+		if [ -e "$p" ] || [ -L "$p" ]; then
+			echo "::error::gvisor-run.sh: $p is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $p" >> "$log"
+			nothing=${nothing:-not-cleared}
+			return 1
+		fi
+	done
 	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
 	echo "nextest filterset: $2" >> "$log"
 	rm -f "${junits[@]}"
@@ -143,16 +152,14 @@ pass() {
 		--workspace-remap "$SC_TREE" --target-dir-remap "$CARGO_TARGET_DIR" --tool-config-file "sami-checks:$cfg" \
 		-E "$2" --no-fail-fast) >> "$log" 2>&1 < /dev/null
 	local rc=$? j
+	case $rc in
+		94 | 4) nothing=${nothing:-$rc} ;;
+	esac
 	for j in "${junits[@]}"; do
 		[ -f "$j" ] || continue
-		if [ "$j" -ot "$stamp" ]; then
-			echo "::error::gvisor-run.sh: $j is older than this attempt of gv-builtins-$who, so this attempt did not write it; it is not read"
-			continue
-		fi
 		cp "$j" "$3"
 		break
 	done
-	rm -f "$stamp"
 	return "$rc"
 }
 # Where names fold: the host's casefold ext4 (gvisor-host.sh), bind-mounted at /scratch/fold. Whether
@@ -168,6 +175,7 @@ echo "FOLD $who: names fold in $fold under gVisor: $folds (SC_FOLDED: ${SC_FOLDE
 # unit JUNIT: the unit's run, one pass or two where names fold; returns its exit.
 unit() {
 	local out=$1 rc rc1 rc2 c
+	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
 	if [ "$folds" = no ]; then
 		pass "$tmp" 'package(pi-builtins)' "$out"
 		return
@@ -194,6 +202,7 @@ unit() {
 s=$(date +%s)
 unit "$junit"
 rc=$?
+ran0=${nothing:-$rc}
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" > "$res/gv-builtins.json"
 mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$tool/known-failures.txt")
@@ -202,8 +211,8 @@ for try in 1 2; do
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
 	unit "$rj"
 	rrc=$?
-	# A retry that exited 94 or 4 ran nothing: the unit reads UNKNOWN, whatever report it left.
-	python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" "$try" "$rrc" "$log" > /dev/null
+	# A retry that ran no test in a pass, or did not run: the unit reads UNKNOWN, and its report is not read.
+	python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" "$try" "${nothing:-$rrc}" "$log" "$rj" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc")
@@ -212,8 +221,9 @@ for try in 1 2; do
 	done
 	flaky=(${left[@]+"${left[@]}"})
 done
-# A run that exited 94 or 4 ran no test of a filterset: the unit reads UNKNOWN, and lends no pass (read
-# here, after its retries, as the result is final; nextest.sh reads it at once).
-python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" 0 "$rc" "$log" > /dev/null
+# A run that ran no test in a pass (exit 94 or 4), or did not run: the unit reads UNKNOWN, lends no pass,
+# and no reader reads its report (read here, after its retries, as the result is final; nextest.sh reads
+# it at once).
+python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" 0 "$ran0" "$log" "$junit" > /dev/null
 echo "ROW gv-builtins-$who: nextest exit $rc in ${secs}s; $(grep -E '^ *Summary ' "$log" | tr -s ' \n' ' ')"
 tail -n 40 "$log"

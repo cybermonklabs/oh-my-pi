@@ -27,9 +27,11 @@
   sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
                                            SCOPE whole-unit (the default) or own-process (nextest)
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
-  sc.py ran-nothing RESULT TRY EXIT LOG    after nextest attempt TRY of RESULT's unit (0: its run, N: its retry N): an
-                                           attempt that exited 94 or 4 ran no test, so the unit is UNKNOWN and lends no
-                                           pass to any row; LOG names the filterset that matched nothing (RESULT rewritten)
+  sc.py ran-nothing RESULT TRY EXIT LOG [REPORT...]  after nextest attempt TRY of RESULT's unit (0: its run, N: its
+                                           retry N): an attempt that exited 94 or 4 in any pass ran no test, and one
+                                           that exited not-cleared did not run, so the unit is UNKNOWN, lends no pass to
+                                           any row, and no reader reads its REPORTs or LOG; LOG names the filterset that
+                                           matched nothing or the report path left (RESULT rewritten)
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p pi-shell`: each broken intra-doc link (docs.sh)
   sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
@@ -896,10 +898,14 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
 # INVALID_FILTERSET, which nextest also gives when an operator matches no package of the tree (a
 # workflow's `package(omp-shell)` on a tree whose crate is pi-shell: runs 52560986878 to 52561166814),
 # and 4, NO_TESTS_RUN, when the filterset matched no test. nextest.sh writes each pass's filterset
-# to the unit's log first, on a line that starts NEXTEST_FILTERSET.
+# to the unit's log first, on a line that starts NEXTEST_FILTERSET. An attempt whose report paths were
+# still there after their removal did not run nextest at all (NOT_CLEARED, from the script's lines that
+# start NOT_CLEARED_LINE): no report there is that attempt's own.
 NEXTEST_RAN_NOTHING = {94: "INVALID_FILTERSET", 4: "NO_TESTS_RUN"}
 NEXTEST_FILTERSET = "nextest filterset: "
 NO_PACKAGE = "didn't match any packages"
+NOT_CLEARED = "not-cleared"
+NOT_CLEARED_LINE = "sami-checks: not cleared: "
 
 
 def nextest_unmatched(text):
@@ -936,49 +942,93 @@ def nextest_unmatched(text):
     return out
 
 
-def nextest_ran_nothing(res, log, exit_code=None, attempt=0):
-    """A nextest attempt that exited 94 or 4 ran no test of a pass's filterset: the unit's run (ATTEMPT 0,
-    whose exit is RES's own unless EXIT_CODE is given) or its retry ATTEMPT. The unit is then UNKNOWN, never
-    PASS or KNOWN, whatever report any attempt left, and it lends no pass to any row: its passing tests,
-    self-skips and partial passes are dropped, so none counts here or covers another user's self-skip, and
-    only its failures stay. Its note names each filterset that matched nothing (nextest_unmatched), or says
-    that the log does not, and keeps the reading of the run when only a retry ran nothing. Any other exit
-    leaves RES as it is."""
-    try:
-        code = int(res["exit"] if exit_code is None else exit_code)
-    except (TypeError, ValueError):
-        return res
-    if code not in NEXTEST_RAN_NOTHING:
-        return res
-    try:
-        found = nextest_unmatched(open(log, encoding="utf-8", errors="replace").read()) if log else []
-        why = "" if found else f"its log ({log}) names no filterset that matched nothing"
-    except OSError as e:
-        found, why = [], f"its log cannot be read: {e}"
+def nextest_ran_nothing(res, log, exit_code=None, attempt=0, reports=(), base=None):
+    """A nextest attempt that exited 94 or 4 in any of its passes ran no test of that pass's filterset, and
+    one that exited NOT_CLEARED did not run: the unit's run (ATTEMPT 0, whose exit is RES's own unless
+    EXIT_CODE is given) or its retry ATTEMPT. The unit is then UNKNOWN, never PASS or KNOWN, whatever
+    report any attempt left, and it lends no pass to any row: its passing tests, self-skips and partial
+    passes are dropped, so none counts here or covers another user's self-skip, and only its failures stay.
+    The tests its reading held stay named in `tests_unread`, so a later retry is still measured against
+    the whole unit. The attempt's REPORTS and LOG are named in `unread_reports` (relative to BASE, the
+    result's directory): no reader takes evidence from them (record_retry, skip_lines). Its note names
+    each filterset that matched nothing (nextest_unmatched), or each report path that was not cleared, or
+    says that the log does not, and keeps the reading of the run when only a retry ran nothing. Any other
+    exit leaves RES as it is."""
+    given = res["exit"] if exit_code is None else exit_code
     attempt = int(attempt)
-    ran = len(res.get("tests") or [])
-    said = (f"{f'retry {attempt}: ' if attempt else ''}nextest exit {code} ({NEXTEST_RAN_NOTHING[code]}): "
-            + ("; ".join(found) or why)
-            + f"; {f'its report lists {ran} test(s), and none counts as a pass' if ran else 'no test ran'}, "
-            "and a filterset that matched nothing is no pass")
+    try:
+        text = open(log, encoding="utf-8", errors="replace").read() if log else ""
+        unread_log = ""
+    except OSError as e:
+        text, unread_log = "", f"its log cannot be read: {e}"
+    if given == NOT_CLEARED:
+        left = [ln[len(NOT_CLEARED_LINE):].strip() for ln in text.splitlines() if ln.startswith(NOT_CLEARED_LINE)]
+        said = (f"{f'retry {attempt}: ' if attempt else ''}a report path was still there after its removal, so nextest "
+                "did not run and no report there is this attempt's own: "
+                + (", ".join(f"`{p}`" for p in left) or unread_log or f"its log ({log}) names no such path"))
+    else:
+        try:
+            code = int(given)
+        except (TypeError, ValueError):
+            return res
+        if code not in NEXTEST_RAN_NOTHING:
+            return res
+        found = nextest_unmatched(text) if text else []
+        why = unread_log or ("" if found else f"its log ({log}) names no filterset that matched nothing")
+        # The tests the attempt's own REPORTS list (gvisor-run.sh reads its run after its retries, which have
+        # emptied the reading); without REPORTS, the reading's for the run and none for a retry.
+        ran = len(res.get("tests") or [])
+        if reports or attempt:
+            ran = 0
+            for p in reports:
+                try:
+                    ran += sum(1 for _ in junit_cases(p))
+                except (OSError, ET.ParseError):
+                    pass
+        said = (f"{f'retry {attempt}: ' if attempt else ''}nextest exit {code} ({NEXTEST_RAN_NOTHING[code]}): "
+                + ("; ".join(found) or why)
+                + f"; {f'its report lists {ran} test(s), and none counts as a pass' if ran else 'no test ran'}, "
+                "and a filterset that matched nothing is no pass")
     # Each attempt that ran nothing, in order; [-1, the run's own note] while only a retry did.
     attempts = [a for a in res.get("ran_nothing", []) if not (a[0] < 0 and attempt == 0)]
     if not attempts and attempt and res.get("note"):
         attempts.append([-1, res["note"]])
     attempts = sorted(attempts + [[attempt, said]])
+    unread = set(res.get("unread_reports", [])) | {os.path.relpath(p, base) if base else p for p in (*reports, log) if p}
+    held = set(res.get("tests_unread", [])) | {n for n, _ in res.get("tests") or []}
     return dict(res, status="UNKNOWN", note="; ".join(s for _, s in attempts), ran_nothing=attempts,
-                passed=0, tests=[], self_skipped=[], skip_lines={}, partial=[], skip_only=False)
+                passed=0, tests=[], self_skipped=[], skip_lines={}, partial=[], skip_only=False,
+                unread_reports=sorted(unread), tests_unread=sorted(held))
 
 
-def cmd_ran_nothing(result_path, attempt, exit_code, log):
-    """`sc.py ran-nothing RESULT TRY EXIT LOG` (nextest.sh, gvisor-run.sh): nextest_ran_nothing for attempt TRY of
-    RESULT's unit (0: its run, N: its retry N), which exited EXIT and wrote LOG. RESULT is written again when
-    that attempt ran nothing. Returns the unit's status."""
+def cmd_ran_nothing(result_path, attempt, exit_code, log, *reports):
+    """`sc.py ran-nothing RESULT TRY EXIT LOG [REPORT...]` (nextest.sh, gvisor-run.sh): nextest_ran_nothing for
+    attempt TRY of RESULT's unit (0: its run, N: its retry N), which exited EXIT (94 or 4 when any of its passes
+    did, `not-cleared` when it did not run), wrote LOG and left REPORT. RESULT is written again when that attempt
+    ran nothing. Returns the unit's status."""
     r = json.load(open(result_path, encoding="utf-8"))
-    out = nextest_ran_nothing(r, log, exit_code, attempt)
+    out = nextest_ran_nothing(r, log, exit_code, attempt, reports, os.path.dirname(os.path.abspath(result_path)))
     if out is not r:
         json.dump(out, open(result_path, "w", encoding="utf-8"))
     return out["status"]
+
+
+def disqualified_reports(results_dir):
+    """The reports and logs of each attempt that ran nothing or did not run (nextest_ran_nothing's
+    `unread_reports`, each relative to its result's directory), as paths under RESULTS_DIR."""
+    out = set()
+    for dp, _, files in os.walk(results_dir):
+        for f in files:
+            if not f.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(dp, f), encoding="utf-8") as fh:
+                    r = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(r, dict) and isinstance(r.get("unread_reports"), list):
+                out |= {os.path.normpath(os.path.join(dp, p)) for p in r["unread_reports"] if isinstance(p, str)}
+    return out
 
 
 def parse_bun(junit, log, exit_code, secs, row, unit):
@@ -1802,7 +1852,11 @@ def skip_lines(results_dir, exceptions_path):
     pats = [re.compile(r"[ \t]*" + ".*?".join(re.escape(p) for p in e[1].split("x")))
             for e in read_not_markers(exceptions_path)]
     unread, tests, unreadable = {}, 0, []
+    # No evidence from an attempt that ran nothing or did not run (nextest_ran_nothing's unread_reports).
+    gone = disqualified_reports(results_dir)
     for p, name, out in passing_outputs(results_dir, unreadable):
+        if os.path.normpath(p) in gone:
+            continue
         tests += 1
         for line in out.splitlines():
             if SKIP_WORD.search(line) and not SKIP_MARKER.search(line) and not any(r.match(line) for r in pats):
@@ -1843,7 +1897,10 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
     each test a process of its own (nextest), so its retry alone is that same process again, as in
-    nextest's own retries; a pass then counts however many tests ran. Returns the outcome."""
+    nextest's own retries; a pass then counts however many tests ran. A retry that ran nothing or did
+    not run (its report in the result's `unread_reports`, nextest_ran_nothing) is `unread`, 0 tests:
+    its report is no reading of it. The unit's tests are those its reading holds, with those of an
+    attempt that ran nothing (`tests_unread`). Returns the outcome."""
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
     outcome, ran = "fail", set()
@@ -1868,9 +1925,11 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
                 if ev.get("name") == test:
                     outcome = "fail" if ev["event"] == "failed" else passed_attempt(ev.get("stdout"))
     r = json.load(open(result_path, encoding="utf-8"))
-    unit = {n for n, _ in r["tests"]} | set(r["failures"])
+    unit = {n for n, _ in r["tests"]} | set(r["failures"]) | set(r.get("tests_unread", []))
     of = len(unit)
     n = len(ran & unit)
+    if os.path.relpath(report, os.path.dirname(os.path.abspath(result_path))) in r.get("unread_reports", []):
+        outcome, n = "unread", 0
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
     r.setdefault("retries", {}).setdefault(test, []).append(
@@ -2828,8 +2887,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             f" These rows could not be read either and read UNKNOWN: {named('UNKNOWN')}. A fault outranks a row that "
             "could not be read, so the exit is 1, not 2." if "UNKNOWN" in shown else "")
     elif "UNKNOWN" in shown:
-        said = (f"it found no fault, but these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. This run did "
-                "not look at everything it was to check; each reason is in the list below. 2 is not the failure code.")
+        # A unit that could not be read may still list failures (a run that failed and also ran nothing):
+        # the line then says they are there, rather than that the run found no fault.
+        held = [f"`{f}` ({r['unit']}, {r['who']})" for k in ROW_KEYS if row_verdicts.get(k) == "UNKNOWN"
+                for r in verdicts.get(k, (None, []))[1] if r["status"] == "UNKNOWN" for f in r["failures"]]
+        said = ((f"these rows could not be read and read UNKNOWN: {named('UNKNOWN')}; their units that could not be "
+                 f"read list {len(held)} failure(s) that this run could not judge: {', '.join(held[:12])}"
+                 f"{', and more' if len(held) > 12 else ''}. " if held else
+                 f"it found no fault, but these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. ")
+                + "This run did not look at everything it was to check; each reason is in the list below. 2 is not the failure code.")
     else:
         said = f"every row that ran passed, but {unwritten}, so no reader can see this pass. 2 is not the failure code."
     top[:0] = [f"**Exit {code} ({verdict})**: {said}", ""]
@@ -4974,7 +5040,7 @@ def selftest():
         return nextest_unit(report, code, 1, "builtins", "pi-builtins", who, nlog94, then)
 
     # The other user's unit: runner's test skipped itself, and root's unit exited 94 beside a report in which
-    # that test passed (Sol's coverage-stale-report; the reader's F2): runner's self-skip stays open. Controls:
+    # that test passed: runner's self-skip stays open. Controls:
     # no report beside the exit 94, and root's unit that ran and passed the test, which covers the self-skip.
     runner_skip = host_unit(one_skip, "0", "runner")
     check("nextest ran nothing: a unit that exited 94 covers no other user's self-skip, through the summary",
@@ -4983,7 +5049,7 @@ def selftest():
                                 ("ran and passed it (control)", one_pass, "0"))},
           {"beside a passing report": ("UNKNOWN", "0 / 0 / 0 / 2", 2), "no report (control)": ("UNKNOWN", "0 / 0 / 0 / 2", 2),
            "ran and passed it (control)": ("PASS", "2 / 0 / 0 / 0", 0)})
-    # Root's own unit: its only test skipped itself, and runner passed it (the reader's F1). `sc.py nextest`
+    # Root's own unit: its only test skipped itself, and runner passed it. `sc.py nextest`
     # alone keeps exit 94 UNKNOWN with nothing for the summary to cover; `sc.py ran-nothing` does so for a
     # reading that counted 94 as ok. Control: the same unit at exit 0 is covered, and the row passes.
     runner_pass = host_unit(one_pass, "0", "runner")
@@ -4996,11 +5062,13 @@ def selftest():
            "exit 0 (control)": host_row(runner_pass, host_unit(one_skip, "0", "root"))},
           {"sc.py nextest alone": ("UNKNOWN", "1 / 0 / 0 / 1", 2), "ran-nothing on a reading that counted 94 ok": ("UNKNOWN", "1 / 0 / 0 / 1", 2),
            "exit 0 (control)": ("PASS", "2 / 0 / 0 / 0", 0)})
-    # nextest.sh itself (Sol's retry-stale-report): its run fails a test listed `flaky: `, and the unit runs
-    # again, through a cargo-nextest that writes what nextest 0.9.151 writes (a report, or none on exit 94)
-    # and a sudo that runs its command. A retry is read only from a report the same attempt wrote, and a
-    # retry that ran nothing leaves the unit UNKNOWN. Controls: a retry that passed with its own report
-    # reads KNOWN, and a retry that ran nothing with no report left reads as with one.
+    # nextest.sh itself: its run fails a test listed `flaky: `, and the unit runs again, through a cargo-nextest
+    # that writes what nextest 0.9.151 writes (a report; none on exit 94; one that lists no test on exit 4) and a
+    # sudo that runs its command. A retry is read only from a report the same attempt wrote. An attempt with a pass
+    # that ran no test (exit 94 or 4, whatever the other pass's exit) leaves the unit UNKNOWN, and no reader reads
+    # its report: the retry is `unread`, the next retry still runs, and skip-lines leaves it out. An attempt whose
+    # report path is still there after its removal, whatever that report's time, does not run and reads UNKNOWN.
+    # Controls: a retry that passed with its own report reads KNOWN, and so does a folded one.
     a_test = "pi-builtins::a_test"
     diag = open(os.path.join(d, "b94.log"), encoding="utf-8").read().split("\n", 1)[1]
 
@@ -5008,16 +5076,26 @@ def selftest():
         return ('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="a_test" time="0.1">'
                 + ('<failure message="a probe failure"/>' if failed else "") + "</testcase></testsuite></testsuites>")
 
-    def wrapper_unit(retry_exit, retry_report=None, stale_copy=False, stale_producer=False):
-        """(the unit's status, its retries of a_test, the builtins row, the summary's exit) after nextest.sh runs
-        builtins pi-builtins runner: the run fails a_test (exit 100); each retry exits RETRY_EXIT and writes
-        RETRY_REPORT (None: no report). STALE_COPY: a passing report already at the first retry's copy;
-        STALE_PRODUCER: a passing report already at a producer's path, which the wrapper's removal leaves."""
+    def xml(*cases):
+        """A JUnit report of CASES, each (name, failed); with none, a report that lists no test (nextest exit 4)."""
+        return ('<testsuites><testsuite name="pi-builtins">' + "".join(
+            f'<testcase classname="pi-builtins" name="{n}" time="0.1">'
+            + ('<failure message="a probe failure"/>' if f else "<system-out>ran\n</system-out>") + "</testcase>"
+            for n, f in cases) + "</testsuite></testsuites>")
+
+    def wrapper_unit(passes, folded=False, stale_copy=False, keep=None, filt="all()"):
+        """(the unit's result, its directory, how many times nextest ran) after nextest.sh runs builtins pi-builtins
+        runner. PASSES: what each nextest call does in turn, (exit, report or None: no report), the last again for
+        any call after it. FOLDED: SC_FOLDED is test(folded_case), so each attempt is two passes. STALE_COPY: a
+        passing report already at the first retry's copy, which the removal takes. KEEP: a passing report the
+        removal leaves: `producer`, at a producer's path from the start and 600 s old; `producer-new`, written at a
+        producer's path by the run's first call and an hour ahead of the clock; `copy`, at the first retry's copy."""
         w = tempfile.mkdtemp(prefix="wrapper-", dir=d)
         tool = os.path.join(w, "tool", ".github", "sami-checks")
         logs = os.path.join(w, "sc", "res", "logs")
         producers = [os.path.join(w, "tree", "target", "nextest", "default", "junit.xml"),
                      os.path.join(w, "target", "nextest", "default", "junit.xml")]
+        copy1 = os.path.join(logs, "builtins-pi-builtins-runner.retry1.xml")
         for p in (os.path.join(w, "bin"), logs, *(os.path.dirname(p) for p in producers)):
             os.makedirs(p, exist_ok=True)
         # The tool's directory where CI has it twice: the dispatch branch's checkout and the tested tree's (either may
@@ -5027,61 +5105,124 @@ def selftest():
             open(os.path.join(p, "known-failures.txt"), "w").write(f"builtins\trunner\tpi-builtins\t{a_test}\tflaky: a probe\n")
         import time
         old = time.time() - 600
-        for want, p in ((stale_copy, os.path.join(logs, "builtins-pi-builtins-runner.retry1.xml")), (stale_producer, producers[1])):
+        for want, p in ((stale_copy or keep == "copy", copy1), (keep == "producer", producers[1])):
             if want:
                 open(p, "w").write(a_report(False))
                 os.utime(p, (old, old))
         counter = os.path.join(w, "attempts")
         fake = os.path.join(w, "bin", "cargo-nextest")
         open(fake, "w").write(
-            f"#!{sys.executable} -I\nimport os, sys\nn = int(open({counter!r}).read()) + 1 if os.path.exists({counter!r}) else 1\n"
-            f"open({counter!r}, 'w').write(str(n))\nreport = {a_report(True)!r} if n == 1 else {retry_report!r}\n"
+            f"#!{sys.executable} -I\nimport os, sys, time\nn = int(open({counter!r}).read()) + 1 if os.path.exists({counter!r}) else 1\n"
+            f"open({counter!r}, 'w').write(str(n))\npasses = {passes!r}\ncode, report = passes[min(n, len(passes)) - 1]\n"
             f"if report is not None:\n    open({producers[0]!r}, 'w').write(report)\n"
-            f"if n > 1 and {retry_exit} == 94:\n    print({diag!r}, end='')\nsys.exit(100 if n == 1 else {retry_exit})\n")
-        keep = producers[1] if stale_producer else ""
+            f"if n == 1 and {keep == 'producer-new'!r}:\n    open({producers[1]!r}, 'w').write({a_report(False)!r})\n"
+            f"    t = time.time() + 3600\n    os.utime({producers[1]!r}, (t, t))\n"
+            f"if code == 94:\n    print({diag!r}, end='')\nif code == 4:\n    print('error: no tests to run')\nsys.exit(code)\n")
+        left = {"producer": producers[1], "producer-new": producers[1], "copy": copy1}.get(keep, "")
         sudo = os.path.join(w, "bin", "sudo")
         open(sudo, "w").write('#!/bin/sh\nif [ "$1" = rm ]; then\n\tshift\n\tfor f in "$@"; do\n'
-                              f'\t\t[ "$f" = -f ] || [ "$f" = "{keep}" ] || rm -f -- "$f"\n\tdone\n\texit 0\nfi\nexec "$@"\n')
+                              f'\t\t[ "$f" = -f ] || [ "$f" = "{left}" ] || rm -f -- "$f"\n\tdone\n\texit 0\nfi\nexec "$@"\n')
         for p in (fake, sudo):
             os.chmod(p, 0o755)
         env = dict(os.environ, PATH=os.path.join(w, "bin") + os.pathsep + os.environ["PATH"], SC=os.path.join(w, "sc"),
                    SC_TREE=os.path.join(w, "tree"), CARGO_TARGET_DIR=os.path.join(w, "target"), SC_TEST_PATH=os.environ["PATH"],
-                   SC_STICKY_FIFO=os.path.join(w, "fifo"), GITHUB_WORKSPACE=w, SC_FOLDED="", HOME=w)
-        p = subprocess.run(["bash", os.path.join(tool, "nextest.sh"), "builtins", "pi-builtins", "runner", "all()"], cwd=w, env=env,
+                   SC_STICKY_FIFO=os.path.join(w, "fifo"), GITHUB_WORKSPACE=w, SC_FOLDED="test(folded_case)" if folded else "", HOME=w)
+        p = subprocess.run(["bash", os.path.join(tool, "nextest.sh"), "builtins", "pi-builtins", "runner", filt], cwd=w, env=env,
                            capture_output=True, text=True, timeout=600)
+        calls = int(open(counter).read()) if os.path.exists(counter) else 0
         try:
-            return json.load(open(os.path.join(w, "sc", "res", "builtins-pi-builtins-runner.json")))
+            return json.load(open(os.path.join(w, "sc", "res", "builtins-pi-builtins-runner.json"))), w, calls
         except (OSError, ValueError) as e:
-            return {"status": f"no result: {e}; nextest.sh exit {p.returncode}: {(p.stdout + p.stderr)[-600:]}"}
+            return {"status": f"no result: {e}; nextest.sh exit {p.returncode}: {(p.stdout + p.stderr)[-600:]}"}, w, calls
 
     import concurrent.futures
+    fail_a, pass_a = (100, a_report(True)), (0, a_report(False))
+    fold_empty, fold_pass = (4, xml()), (0, xml(("folded_case", False)))
+    with_b = (100, xml(("a_test", True), ("b_test", False)))
+    copy_left, producer_left = "a passing report the removal leaves at the first retry's copy", \
+        "a passing report the removal leaves at a producer's path, written during the run, an hour ahead of the clock"
+    folded_4, folded_101 = "folded: each retry's second pass ran no test (exit 4)", \
+        "folded: each retry's first pass ended 101 and its second ran no test (exit 4)"
     wrapper_cases = {
-        "a retry that ran nothing, a passing report left at its copy": (94, None, True, False),
-        "a retry that ran nothing, no report left (control)": (94, None, False, False),
-        "a retry that failed with no report, a passing report left at its copy": (100, None, True, False),
-        "a retry that failed with no report, a passing report the removal left at a producer's path": (100, None, False, True),
-        "a retry that passed with its own report (control)": (0, a_report(False), False, False),
+        "a retry that ran nothing, a passing report left at its copy": ([fail_a, (94, None)], False, True, None),
+        "a retry that ran nothing, no report left (control)": ([fail_a, (94, None)], False, False, None),
+        "a retry that failed with no report, a passing report left at its copy": ([fail_a, (100, None)], False, True, None),
+        "a passing report the removal leaves at a producer's path, there from the start, 600 s old": ([fail_a, (100, None)], False, False, "producer"),
+        producer_left: ([fail_a, (100, None)], False, False, "producer-new"),
+        copy_left: ([fail_a, (100, None)], False, False, "copy"),
+        "a retry that passed with its own report (control)": ([fail_a, pass_a], False, False, None),
+        folded_4: ([fail_a, fold_empty, pass_a, fold_empty, pass_a, fold_empty], True, False, None),
+        folded_101: ([fail_a, fold_empty, (101, a_report(False)), fold_empty, (101, a_report(False)), fold_empty], True, False, None),
+        "folded: the run's second pass ran no test, and each retry passed a_test alone of the run's tests":
+            ([with_b, fold_empty, pass_a, fold_pass, pass_a, fold_pass], True, False, None),
+        "folded: a retry that passed with its own reports (control)": ([fail_a, fold_pass, pass_a, fold_pass], True, False, None),
+        "folded: the run ran a_test and b_test, each retry's second pass ran no test":
+            ([with_b, fold_pass, pass_a, fold_empty, pass_a, fold_empty], True, False, None),
+        "folded: the run passed, and its second pass ran no test": ([pass_a, fold_empty], True, False, None),
+        "folded: the run passed (control)": ([pass_a, fold_pass], True, False, None),
     }
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wrapper_cases)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         wrapped = dict(zip(wrapper_cases, pool.map(lambda c: wrapper_unit(*c), wrapper_cases.values())))
-    seen = {}
-    for what, r in wrapped.items():
+        ran94, ran94_dir, _ = pool.submit(wrapper_unit, [(94, None)], filt="package(omp-builtins)").result()
+    seen, heads, scans = {}, {}, {}
+    exc = os.path.join(d, "no-exceptions.txt")
+    open(exc, "w").close()
+    for what, (r, w, calls) in [*wrapped.items(), ("the run exited 94", (ran94, ran94_dir, 1))]:
+        scans[what] = cmd_skip_lines(os.path.join(w, "sc", "res"), exc)["status"]
         if "row" not in r:
-            seen[what] = (r.get("status"), [], None, None)
+            seen[what] = (r.get("status"), [], None, None, calls)
             continue
         json.dump(r, open(os.path.join(res, "b-runner.json"), "w"))
         json.dump(result("builtins", "pi-builtins", "root", "PASS", 0, 1, passed=1, tests=[(a_test, 0.1)]),
                   open(os.path.join(res, "b-root.json"), "w"))
         open(known_file, "w").write(zle_k + f"builtins\trunner\tpi-builtins\t{a_test}\tflaky: a probe\n")
         rc, out = summary()
+        heads[what] = next((ln for ln in out.splitlines() if ln.startswith("**Exit ")), None)
         seen[what] = (r.get("status"), [t["outcome"] for t in r.get("retries", {}).get(a_test, [])],
-                      next((v for v in ("PASS", "KNOWN", "FAIL", "UNKNOWN") if f"| pi-builtins, nextest default profile | **{v}** |" in out), None), rc)
-    check("nextest.sh: a retry is read only from its own report, and one that ran nothing leaves the unit UNKNOWN", seen, {
-        "a retry that ran nothing, a passing report left at its copy": ("UNKNOWN", ["fail", "fail"], "UNKNOWN", 2),
-        "a retry that ran nothing, no report left (control)": ("UNKNOWN", ["fail", "fail"], "UNKNOWN", 2),
-        "a retry that failed with no report, a passing report left at its copy": ("FAIL", ["fail", "fail"], "FAIL", 1),
-        "a retry that failed with no report, a passing report the removal left at a producer's path": ("FAIL", ["fail", "fail"], "FAIL", 1),
-        "a retry that passed with its own report (control)": ("FAIL", ["pass"], "KNOWN", 0)})
+                      next((v for v in ("PASS", "KNOWN", "FAIL", "UNKNOWN") if f"| pi-builtins, nextest default profile | **{v}** |" in out), None),
+                      rc, calls)
+    unread2 = ("UNKNOWN", ["unread", "unread"], "UNKNOWN", 2)
+    check("nextest.sh: a retry is read only from its own report; an attempt that ran nothing or did not run leaves the unit "
+          "UNKNOWN, its report unread (status, retries of a_test, the row, the summary's exit, nextest calls)",
+          {k: v for k, v in seen.items() if k != "the run exited 94"}, {
+              "a retry that ran nothing, a passing report left at its copy": (*unread2, 3),
+              "a retry that ran nothing, no report left (control)": (*unread2, 3),
+              "a retry that failed with no report, a passing report left at its copy": ("FAIL", ["fail", "fail"], "FAIL", 1, 3),
+              "a passing report the removal leaves at a producer's path, there from the start, 600 s old": ("UNKNOWN", [], "UNKNOWN", 2, 0),
+              producer_left: (*unread2, 1),
+              copy_left: ("UNKNOWN", ["unread", "fail"], "UNKNOWN", 2, 2),
+              "a retry that passed with its own report (control)": ("FAIL", ["pass"], "KNOWN", 0, 2),
+              folded_4: (*unread2, 6),
+              folded_101: (*unread2, 6),
+              "folded: the run's second pass ran no test, and each retry passed a_test alone of the run's tests":
+                  ("UNKNOWN", ["partial", "partial"], "UNKNOWN", 2, 6),
+              "folded: a retry that passed with its own reports (control)": ("FAIL", ["pass"], "KNOWN", 0, 4),
+              "folded: the run ran a_test and b_test, each retry's second pass ran no test": (*unread2, 6),
+              "folded: the run passed, and its second pass ran no test": ("UNKNOWN", [], "UNKNOWN", 2, 2),
+              "folded: the run passed (control)": ("PASS", [], "PASS", 0, 2)})
+    m = re.search(r"retry 1: nextest exit 4 [^;]*(?:; [^;]*)*?; its report lists (\d+) test",
+                  wrapped["folded: the run ran a_test and b_test, each retry's second pass ran no test"][0].get("note", ""))
+    nc = wrapped["a passing report the removal leaves at a producer's path, there from the start, 600 s old"][0].get("note", "")
+    check("nextest.sh: each note names what the attempt's own report and log hold (a retry's report count, the filterset "
+          "of a run that exited 94, the report path that was not cleared)",
+          (m and m.group(1), ran94.get("status"), ran94.get("note", "").startswith("nextest exit 94 (INVALID_FILTERSET): "),
+           "`omp-builtins`" in ran94.get("note", ""),
+           nc.startswith("a report path was still there after its removal, so nextest did not run") and
+           nc.endswith(os.path.join("target", "nextest", "default", "junit.xml") + "`")),
+          ("1", "UNKNOWN", True, True, True))
+    check("skip-lines reads no report of an attempt that ran nothing",
+          {k: scans[k] for k in ("folded: the run passed, and its second pass ran no test", "folded: the run passed (control)")},
+          {"folded: the run passed, and its second pass ran no test": "UNKNOWN", "folded: the run passed (control)": "PASS"})
+    check("the summary's first line names the failures of a unit that could not be read, and says no fault only without any",
+          {k: heads.get(k) for k in ("a retry that ran nothing, no report left (control)", "the run exited 94")},
+          {"a retry that ran nothing, no report left (control)":
+               "**Exit 2 (UNKNOWN)**: these rows could not be read and read UNKNOWN: pi-builtins, nextest default profile "
+               "(`builtins`); their units that could not be read list 1 failure(s) that this run could not judge: "
+               f"`{a_test}` (pi-builtins, runner). This run did not look at everything it was to check; each reason is in "
+               "the list below. 2 is not the failure code.",
+           "the run exited 94": "**Exit 2 (UNKNOWN)**: it found no fault, but these rows could not be read and read UNKNOWN: "
+               "pi-builtins, nextest default profile (`builtins`). This run did not look at everything it was to check; each "
+               "reason is in the list below. 2 is not the failure code."})
     for f in ("b-runner.json", "b-root.json", "gvb-uid1000.json", "gvb-root.json"):
         os.remove(os.path.join(res, f))
     for f, text in kept.items():
