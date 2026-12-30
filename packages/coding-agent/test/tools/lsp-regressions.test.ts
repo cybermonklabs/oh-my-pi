@@ -15,6 +15,7 @@ import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -57,6 +58,7 @@ import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 import { toolCallText, toolText } from "../helpers/tool-text";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 import { getLanguageFromPath } from "@oh-my-pi/pi-coding-agent/utils/lang-from-path";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -1950,6 +1952,95 @@ describe("lsp regressions", () => {
 		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
 		expect(capabilities.isError).toBe(true);
 	});
+
+	/** A stand-in `biome` that runs `source` and then reports one error on the file it lints (its last argument). */
+	function biomeStandIn(name: string, source: string): string {
+		const report = `process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals",
+	severity: "error", message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+	start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));`;
+		return writeFakeExecutable(cwd, name, source.replace("REPORT", report));
+	}
+
+	it.skipIf(process.platform !== "linux")(
+		"reports a Biome lint its memory cap ends as a failed server, not as a clean file",
+		async () => {
+			await initTheme();
+			const target = path.join(cwd, "target.ts");
+			await Bun.write(target, "export const target = 1;\n");
+			const command = biomeStandIn(
+				"biome-allocate",
+				`const held = [];
+setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
+`,
+			);
+			useServers({
+				biome: {
+					...FAKE_TS,
+					command: "biome",
+					resolvedCommand: command,
+					createClient: (config, root) => new BiomeClient(config, root, { maxRssBytes: 128 * 1024 * 1024 }),
+				},
+			});
+
+			const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "diagnostics", file: target });
+
+			expect(result.details?.success).toBe(false);
+			expect(textResult(result)).toContain("all language servers failed (biome)");
+		},
+		30_000,
+	);
+
+	it("gives a Biome lint the lsp call's timeout when it is longer than the runner's own bound", async () => {
+		const target = path.join(cwd, "target.ts");
+		await Bun.write(target, "export const target = 1;\n");
+		const command = biomeStandIn("biome-slow", "setTimeout(() => { REPORT }, 2_500);\n");
+		useServers({
+			biome: {
+				...FAKE_TS,
+				command: "biome",
+				resolvedCommand: command,
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 1_000 }),
+			},
+		});
+
+		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
+	}, 30_000);
+
+	it("puts the content back when the write's budget ends a Biome format, and writes nothing after it returns", async () => {
+		const target = path.join(cwd, "target.ts");
+		const command = biomeStandIn(
+			"biome-format-hang",
+			`require("node:fs").writeFileSync(process.argv[process.argv.length - 1], "export const val");
+setInterval(() => {}, 1_000);
+`,
+		);
+		// The runner's own bound outlasts the write's 5 s budget and the 4.5 s the write then waits for the formatter,
+		// so only the budget's abort can end this run before the later write below.
+		useServers({
+			biome: {
+				...FAKE_TS,
+				command: "biome",
+				resolvedCommand: command,
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 12_000 }),
+			},
+		});
+		const content = "export const value = 1;\n";
+		const started = Date.now();
+
+		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+		);
+
+		expect(result.finalContent).toBe(content);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+		const later = "export const later = 2;\n";
+		fs.writeFileSync(target, later);
+		// Real time: the bound that would end an unaborted run is the 12 s timer of a real child process, and a write
+		// the format makes after its run ends can land only before that bound plus its own write-back.
+		await Bun.sleep(Math.max(0, started + 13_000 - Date.now()));
+		expect(fs.readFileSync(target, "utf8")).toBe(later);
+	}, 40_000);
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {

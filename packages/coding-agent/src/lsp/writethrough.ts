@@ -32,6 +32,29 @@ import { summarizeDiagnosticMessages } from "./utils";
 
 const TSSERVER_REQUEST_COMMAND = "typescript.tsserverRequest";
 
+/**
+ * How long a writethrough whose budget or caller ended a custom formatter waits for that formatter to settle before
+ * it puts its content back. The abort ends the formatter's run, so the wait covers only the end of its process tree.
+ */
+const FORMAT_SETTLE_TIMEOUT_MS = 4_500;
+
+/** Wait for `run` to settle, at most `timeoutMs`; its outcome is not reported. */
+async function settleWithin(run: Promise<unknown>, timeoutMs: number): Promise<void> {
+	const { promise: elapsed, resolve } = Promise.withResolvers<void>();
+	const timer = setTimeout(resolve, timeoutMs);
+	try {
+		await Promise.race([
+			run.then(
+				() => {},
+				() => {},
+			),
+			elapsed,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 function supportsTsserverRequest(capabilities: unknown): boolean {
 	if (!isRecord(capabilities)) return false;
 	const executeCommandProvider = capabilities.executeCommandProvider;
@@ -505,6 +528,10 @@ async function runLspWritethrough(
 	let timedOut = false;
 	let synced = false;
 	let operationSignal: AbortSignal | undefined;
+	/** A custom formatter's run, which writes the file itself, while it has not settled. */
+	let pendingFormat: Promise<unknown> | undefined;
+	/** Ends that run once this write stops waiting for it, whatever ended the wait. */
+	const formatStop = new AbortController();
 	// The overlay leads disk from the first sync below until the write commits;
 	// bar disk-reconciliation for the file so a concurrent semantic query cannot
 	// revert the server to pre-write content.
@@ -519,6 +546,7 @@ async function runLspWritethrough(
 			{ once: true },
 		);
 		operationSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+		const formatSignal = AbortSignal.any([operationSignal, formatStop.signal]);
 		await untilAborted(operationSignal, async () => {
 			if (enableDiagnostics) {
 				// The target overlay leads disk until commit; reconcile only other
@@ -534,13 +562,18 @@ async function runLspWritethrough(
 				// Custom linters operate on on-disk input; the shared pre-write also
 				// supports implementations that inspect the file before formatting.
 				if (diskContent !== content) await writeContent(content);
-				const [formattedContent, capturedVersions] = await Promise.all([
-					formatContent(documentPath, content, cwd, customLinterServers, operationSignal),
-					minVersionsPromise,
-				]);
+				const formatting = formatContent(documentPath, content, cwd, customLinterServers, formatSignal);
+				pendingFormat = formatting;
+				const [formattedContent, capturedVersions] = await Promise.all([formatting, minVersionsPromise]);
+				// An abort while the formatter ran hands the file to the catch below, which puts the content back once the
+				// formatter has settled: this run, which goes on after that abort, must not write the file as well.
+				formatSignal.throwIfAborted();
+				pendingFormat = undefined;
 				finalContent = formattedContent.content;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
+					// A failed formatter may have left part of its output on disk: the commit below writes the content back.
+					diskContent = undefined;
 					formatter = FileFormatResult.FAILED;
 				} else if (formattedContent.unsupported) {
 					formatter = FileFormatResult.UNSUPPORTED;
@@ -608,6 +641,13 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch {
+		if (pendingFormat) {
+			// End the custom formatter's run, which writes the file itself and, once aborted, writes nothing more. Let
+			// it end before the content goes back, so that no write of it lands after this returns.
+			formatStop.abort();
+			await settleWithin(pendingFormat, FORMAT_SETTLE_TIMEOUT_MS);
+			diskContent = undefined;
+		}
 		// The commit (and its hook) precedes the late fetch below, so that fetch
 		// cannot lint the file before the bytes and their metadata are final.
 		await commitFinalWrite();
