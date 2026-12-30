@@ -33,6 +33,9 @@
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
 - Extensions can list and wake the session's subagents with `pi.agents` (`list`, `get`, `ensureLive`, `prompt`): a parked or killed subagent, or one from before a restart, takes messages again. An ACP session refuses one from before a restart, with the reason.
 - A `tool_call` handler can return `deadlineMs` to bound execution, excluding approval waits. The smallest handler deadline applies; expired calls abort and return one error even when the tool ignores its signal. Direct wrapper dispatches, mounted tool commands and Cursor calls use the same deadline.
+- `retry.fallbackNotice` (off by default): after a fallback, and again after the return, the model is told in a hidden note which model it stands in for and why.
+- `retry.rateLimitFallbackMaxContextTokens` (100,000 by default): a session's own rate limit does not move it to another model while its context is larger. The turn retries on its model within `retry.maxDelayMs` instead of writing the whole context to a cold prompt cache.
+- `task.namedModelFallback: false` holds a subagent whose model a selector names to the models that selector lists: no configured fallback chain, parent's model, prewalk target, context promotion or server-side fallback takes its place, also after a revive. A spawn none of whose models has working credentials fails.
 
 ### Changed
 

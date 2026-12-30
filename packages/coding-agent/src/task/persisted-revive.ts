@@ -470,8 +470,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	const spawnModelPattern =
-		init.modelRole && init.modelRole !== "default"
+	// A named model held to its own list at spawn stays held: only the models of that list stand behind it.
+	const heldChain = init.retryFallback?.exclusive ? init.retryFallback.chain : undefined;
+	const spawnModelPattern = heldChain
+		? [...(init.resolvedModel ? [init.resolvedModel] : []), ...heldChain]
+		: init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
 			: init.resolvedModel;
 	// A session-local switch since spawn (a prewalk handoff) is the model the agent
@@ -533,7 +536,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
+			modelPatternParentFallback: init.perCallModel || heldChain ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
 			agentId: ref.id,
@@ -558,6 +561,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}
+				: {}),
+			...(heldChain
+				? { exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id), disableServerSideFallback: true }
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
@@ -625,6 +631,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			await session.dispose();
 			throw error;
 		}
+	}
+	if (heldChain && !session.model) {
+		mcpFollower?.dispose();
+		await session.dispose();
+		throw new Error(
+			`Cannot revive subagent "${ref.id}": its named model ${init.resolvedModel ?? init.retryFallback?.primary} and every later model of its list are unavailable, and its spawn held it to that list (task.namedModelFallback: false).`,
+		);
 	}
 	// The ceiling cannot clamp a model with no effort at or below it, so a marked revive onto one fails,
 	// as its spawn does, instead of sending its first request above task.maxEffort / task.maxEffortByModel.

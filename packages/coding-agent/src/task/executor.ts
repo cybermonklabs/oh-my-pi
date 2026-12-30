@@ -194,6 +194,7 @@ import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
+	cfgTaskNamedModelFallback,
 	cfgTaskPrewalk,
 	cfgTaskAgentMcp,
 	cfgTaskAgentPrewalk,
@@ -562,6 +563,8 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
+	modelInherited?: true;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -5859,6 +5862,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+	// `task.namedModelFallback` off: a model a selector named walks only the later entries of its own list. A role
+	// alias keeps its role's chain, an inherited parent model keeps the parent's routing, and a per-call `model`
+	// never falls back at all.
+	const namedModelsOnly =
+		!cfgTaskNamedModelFallback.get(settings) &&
+		modelPatterns.length > 0 &&
+		!options.perCallModelGrants &&
+		!options.modelInherited &&
+		(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined;
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -5996,8 +6008,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					null)
 				: undefined;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain =
-				configuredModelPatterns.length === 1
+			const inheritedRetryFallbackChain = namedModelsOnly
+				? []
+				: configuredModelPatterns.length === 1
 					? resolveSubagentInheritedRetryFallbackChain(
 							subagentSettings,
 							modelRegistry,
@@ -6009,15 +6022,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				thinkingLevel: resolvedThinkingLevel,
 				explicitThinkingLevel,
 				authFallbackUsed,
+				unauthenticatedModels,
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
-					options.pinnedModel ? undefined : options.parentActiveModelPattern,
+					options.pinnedModel || namedModelsOnly ? undefined : options.parentActiveModelPattern,
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{ exactOnly: !!options.perCallModelGrants, allowedProvider, listOnly: namedModelsOnly },
 				),
 			);
 			if (cfgOffline.get(settings) && !model) {
@@ -6042,6 +6056,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						);
 					}
 				}
+			}
+			// A host that resolves credentials itself is the only judge of them.
+			if (unauthenticatedModels && !options.getApiKey) {
+				throw new Error(
+					`Agent \`${agent.name}\` was not started: ${unauthenticatedModels.join(", ")} has no working credentials, and with task.namedModelFallback off no model its selector does not list runs in its place.`,
+				);
 			}
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
@@ -6234,7 +6254,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!perCallModelGrants && !namedModelsOnly && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -6339,13 +6360,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
-					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
-					modelPatternParentFallback:
-						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
-					modelPatternFallbackRole:
-						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
-					modelPatternDefaultFallbackChain:
-						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
+					...(model || (modelOverride === undefined && !namedModelsOnly)
+						? {}
+						: {
+								modelPattern: modelPatterns,
+								modelPatternParentFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
+								modelPatternFallbackRole: subagentRetryFallbackRole(id),
+								modelPatternDefaultFallbackChain: inheritedRetryFallbackChain,
+							}),
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
@@ -6358,6 +6380,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
+						: {}),
+					...(namedModelsOnly
+						? { exclusiveRetryFallbackRole: subagentRetryFallbackRole(id), disableServerSideFallback: true }
 						: {}),
 					thinkingLevelCeiling: spawnEffortCeiling,
 					// Bridge long tool waits (a third of them happen in subagents), but never
@@ -6601,6 +6626,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				toolNames !== undefined && !toolNames.includes("write")
 					? enabledSubagentTools.filter(name => name !== "write")
 					: enabledSubagentTools;
+			const retryFallback = getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id));
 
 			session.sessionManager.appendSessionInit({
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
@@ -6625,7 +6651,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				...(parentEffort !== undefined ? { parentEffortCeiling: parentEffort } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
-				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
+				retryFallback: namedModelsOnly && retryFallback ? { ...retryFallback, exclusive: true } : retryFallback,
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,

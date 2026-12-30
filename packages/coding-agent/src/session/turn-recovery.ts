@@ -62,11 +62,12 @@ import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
+import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import { AUTO_THINKING } from "../thinking/levels";
-import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import { type ConfiguredThinkingLevel, previewLine } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
@@ -98,6 +99,7 @@ import {
 	withFailedTurnInPlace,
 	withoutFailedTurn,
 } from "./left-out-turns";
+import { escapeHarnessTags } from "./harness-tags";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "./session-context";
 import {
 	assistantTurnProducedOutput,
@@ -105,6 +107,7 @@ import {
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
 	isUserAuthoredMessage,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	operatorTitleText,
 } from "./messages";
 import {
@@ -162,7 +165,9 @@ import {
 	cfgFeaturesYieldToAsk,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryFallbackNotice,
 	cfgRetryModelFallback,
+	cfgRetryRateLimitFallbackMaxContextTokens,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
@@ -185,6 +190,7 @@ const CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS = 2;
 /** Marker a provider's formatted failure event leaves on the persisted message, e.g. `(code=model_error)`. */
 const PROVIDER_FAILURE_EVENT_CODE_RE = /\(code=[^)]+\)/;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+const MODEL_FALLBACK_REASON_MAX_CHARS = 400;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
@@ -402,6 +408,10 @@ export interface TurnRecoveryHost {
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
+	/** The tokens of the context the next request sends, `excludedMessage` left out as by {@link contextFitsModel}. */
+	contextTokens(excludedMessage?: AssistantMessage): number;
+	/** Queues a hidden message for the next request the session makes anyway; it starts no turn. */
+	queueHiddenNextTurnMessage?(message: Pick<CustomMessage, "customType" | "content" | "details">): void;
 	textOutput(): TextOutputSink;
 	/** The effort the serving route runs at. */
 	thinkingLevel(): ThinkingLevel | undefined;
@@ -504,6 +514,11 @@ export interface TurnRecoveryOptions {
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip construction-time fallback-chain validation; the owner runs {@link TurnRecovery.validateRetryFallbackChains}. */
 	deferFallbackChainValidation?: boolean;
+	/**
+	 * The one chain key the session's own model walks: no model-selector, wildcard, other role or `default` chain
+	 * applies to it. A hinted role (the advisor's) still resolves its own chain.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/**
 	 * Override for the unexpected-stop judge verdict budget (default 15s).
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
@@ -705,6 +720,16 @@ export class TurnRecovery {
 	 * {@link #lastServed}.
 	 */
 	#runFallback: { routed: RoutedFallback; sessionId: string } | undefined;
+	/**
+	 * Why the session moved off the model its context names, kept until a turn is served on another model
+	 * (`retry.fallbackNotice`). Anchored like {@link #lastServed}: a move in another transcript says nothing here.
+	 */
+	#servingChange:
+		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
+		| undefined;
+	/** Identity the context last named as serving it, anchored to that transcript like {@link #lastServed}. */
+	#contextServing: { identity: string; sessionId: string } | undefined;
+	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** Whether the requested model changed while a run was in flight, until the next run's route. */
 	#requestedChangedDuringRun = false;
 	/** When the requested model last changed (epoch ms). */
@@ -808,6 +833,7 @@ export class TurnRecovery {
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
+		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
 		if (options.initialRetryFallback) {
 			const { role, originalSelector, usageResetAt } = options.initialRetryFallback;
 			this.#routedFallback = { role, served: false, recorded: true };
@@ -961,6 +987,13 @@ export class TurnRecovery {
 		if (this.#runFallback?.sessionId === previousSessionId) {
 			this.#runFallback = { ...this.#runFallback, sessionId };
 		}
+		// A cloned transcript names what its source named.
+		if (this.#servingChange?.sessionId === previousSessionId) {
+			this.#servingChange = { ...this.#servingChange, sessionId };
+		}
+		if (this.#contextServing?.sessionId === previousSessionId) {
+			this.#contextServing = { ...this.#contextServing, sessionId };
+		}
 		if (this.#demotedReasoningOmittedFor === previousSessionId) {
 			this.#demotedReasoningOmittedFor = sessionId;
 		}
@@ -1076,6 +1109,7 @@ export class TurnRecovery {
 			// when the pick was made still answers on its own route, so the pick stays pending.
 			if (!this.#requestedChangedDuringRun) this.#picked = undefined;
 			this.#pickedCache = undefined;
+			this.#announceServingChange(this.#lastServed.attribution);
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
@@ -1447,7 +1481,8 @@ export class TurnRecovery {
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
 	 *  caller mark the exact moment its own run went live. `refuse` is asked before each claim:
-	 *  when it answers true no run starts. Resolves whether a run was claimed. */
+	 *  when it answers true no run starts, and what it adds to `messages` goes with that claim.
+	 *  Resolves whether a run was claimed. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
@@ -3000,7 +3035,11 @@ export class TurnRecovery {
 			candidates.push(candidate);
 			return true;
 		};
-		if (requested.provider === "fireworks" && isFireworksFastModelId(requested.id)) {
+		if (
+			requested.provider === "fireworks" &&
+			isFireworksFastModelId(requested.id) &&
+			this.#exclusiveRetryFallbackRole === undefined
+		) {
 			const standard = registry.find("fireworks", toFireworksBaseModelId(requested.id));
 			if (standard) {
 				add({ model: standard, spelling: formatModelStringWithRouting(standard), role: FIREWORKS_FAST_ROLE });
@@ -3139,6 +3178,14 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether the context the retry of a rate-limited request sends (without `dropped`, the failed turn it replaces) is
+	 * too large to go to another model for that limit.
+	 */
+	#staysOnRateLimit(dropped?: AssistantMessage): boolean {
+		return this.#host.contextTokens(dropped) > cfgRetryRateLimitFallbackMaxContextTokens.get(this.#host.settings);
+	}
+
+	/**
 	 * The usage test of a route choice. The check before a model call judges the requested model
 	 * ({@link maybeApplyUsageAwareFallback}); while a fallback serves, it is judged here: it serves again once no
 	 * reading shows its usage spent or at the reserve, and after a move for its usage only on a healthy reading.
@@ -3192,6 +3239,9 @@ export class TurnRecovery {
 		currentModel: Model | null | undefined = this.#host.model(),
 		roleHint?: string,
 	): string | undefined {
+		if (roleHint === undefined && this.#exclusiveRetryFallbackRole !== undefined) {
+			return this.#exclusiveRetryFallbackRole;
+		}
 		return resolveRetryFallbackChainKey(
 			this.#getRetryFallbackResolutionContext(),
 			currentSelector,
@@ -3461,7 +3511,7 @@ export class TurnRecovery {
 		const route = formatModelStringWithRouting(candidate.model);
 		let follow: (() => Promise<void>) | undefined;
 		if (!requested || route === formatModelStringWithRouting(requested)) {
-			if (!routedModelsAreEqual(from, candidate.model)) follow = this.#returnToRequested(route);
+			if (!routedModelsAreEqual(from, candidate.model)) follow = this.#returnToRequested(route, move);
 		} else if (!this.#fallbackRouted || !from || formatModelStringWithRouting(from) !== route) {
 			follow = this.#moveToFallback(route, move, requested, failure);
 		}
@@ -3485,15 +3535,18 @@ export class TurnRecovery {
 		failure: RetryFallbackCause | undefined,
 	): () => Promise<void> {
 		// A model the session served for an earlier request was not left for this fallback: the requested one was.
-		const left =
-			this.#fallbackRouted || routedModelsAreEqual(from, requested)
-				? fromSelector
-				: formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
+		const leavesServing = this.#fallbackRouted || routedModelsAreEqual(from, requested);
+		const left = leavesServing
+			? fromSelector
+			: formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
 		const cause = failure ?? (passedOver ? passedOverCause(passedOver) : undefined);
 		const role = candidate.role ?? "fallback";
 		const recorded = this.#routedFallback?.recorded === true || cause !== undefined;
 		this.#markFallbackRouted();
 		this.#routedFallback = { role, served: false, recorded };
+		const reason =
+			cause && (role === FIREWORKS_FAST_ROLE ? describeFastDegrade(cause) : describeFallbackCause(cause));
+		this.#noteServingChange(left, leavesServing ? from : requested, reason);
 		return async () => {
 			if (cause) {
 				this.#recordMove(route, { from: left, ...cause });
@@ -3519,7 +3572,7 @@ export class TurnRecovery {
 				from: left,
 				to: candidate.spelling ?? route,
 				role,
-				reason: cause && (role === FIREWORKS_FAST_ROLE ? describeFastDegrade(cause) : describeFallbackCause(cause)),
+				reason,
 			});
 		};
 	}
@@ -3533,12 +3586,13 @@ export class TurnRecovery {
 	 * Ends the fallback the session served on. The transcript keeps the return after a recorded move, so a reader
 	 * of the newest entry reports the requested model, not the fallback.
 	 */
-	#returnToRequested(route: string): (() => Promise<void>) | undefined {
+	#returnToRequested(route: string, { from, fromSelector }: RouteMove): (() => Promise<void>) | undefined {
 		const returning = this.#fallbackRouted;
 		const recorded = this.#routedFallback?.recorded === true;
 		const recovered = this.#usageLeft?.recovered === true;
 		this.endFallback();
 		if (!returning) return undefined;
+		this.#noteServingChange(fromSelector, from, "The primary model is available again.");
 		return async () => {
 			if (recorded) {
 				this.#host.sessionManager.appendModelChange(route, EPHEMERAL_MODEL_CHANGE_ROLE, { fallbackReturn: true });
@@ -3551,6 +3605,47 @@ export class TurnRecovery {
 				message: `Back on ${route}: its usage recovered.`,
 			});
 		};
+	}
+
+	/** Records that a fallback's move left `fromSelector`, for the notice {@link #announceServingChange} gives. */
+	#noteServingChange(fromSelector: string, from: Model | undefined, reason: string | undefined): void {
+		if (!cfgRetryFallbackNotice.get(this.#host.settings)) return;
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const pending = this.#servingChange?.sessionId === sessionId ? this.#servingChange : undefined;
+		this.#servingChange = pending ?? {
+			fromSelector,
+			fromIdentity: from ? formatModelStringWithRouting(from) : fromSelector,
+			reason,
+			sessionId,
+		};
+	}
+
+	/**
+	 * Gives the session's context one notice for a change of serving model, once a turn has been served on the new
+	 * one. A move that ended on the model the context already names, a switch no fallback caused (`/model`), and a
+	 * move made in another transcript add nothing.
+	 */
+	#announceServingChange(served: ServingModel): void {
+		if (!cfgRetryFallbackNotice.get(this.#host.settings)) return;
+		const identity = served.modelIdentity ?? served.selector;
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const change = this.#servingChange?.sessionId === sessionId ? this.#servingChange : undefined;
+		this.#servingChange = undefined;
+		const named =
+			(this.#contextServing?.sessionId === sessionId ? this.#contextServing.identity : undefined) ??
+			change?.fromIdentity;
+		this.#contextServing = { identity, sessionId };
+		if (!change || named === identity) return;
+		const reason = change.reason?.trim();
+		this.#host.queueHiddenNextTurnMessage?.({
+			customType: MODEL_FALLBACK_NOTICE_TYPE,
+			content: prompt.render(modelFallbackNoticeTemplate, {
+				from: change.fromSelector,
+				to: served.selector,
+				reason: reason ? escapeHarnessTags(previewLine(reason, MODEL_FALLBACK_REASON_MAX_CHARS)) : undefined,
+			}),
+			details: { from: change.fromSelector, to: served.selector },
+		});
 	}
 
 	/** Forgets the fallback the session served on: another transcript or another requested model has none yet. */
@@ -3578,6 +3673,7 @@ export class TurnRecovery {
 		this.#pinnedRole = undefined;
 		this.endFallback();
 		this.#lastFailureCause = undefined;
+		this.#servingChange = undefined;
 	}
 
 	/** Ends the turn the route hook stopped before any request: `message` is kept, and an open retry saga closes. */
@@ -3746,11 +3842,12 @@ export class TurnRecovery {
 	 * is worth retrying on the base id. Skips failures the base model shares:
 	 * context overflow (compaction's job), usage limits and auth errors (same
 	 * account/key), and turns that already emitted any replay-unsafe output.
-	 * Requires the base model to exist in the registry.
+	 * Requires the base model to exist in the registry, and a session that is
+	 * not held to its own chain: that list may not name the base model.
 	 */
 	isFireworksFastFallbackEligible(message: AssistantMessage): boolean {
 		const model = this.#activeFireworksFastModel();
-		if (!model) return false;
+		if (!model || this.#exclusiveRetryFallbackRole !== undefined) return false;
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
@@ -4406,6 +4503,7 @@ export class TurnRecovery {
 						? parsedRetryAfterMs
 						: delayMs,
 				);
+			const rateLimited = message.errorStatus === 429 && !AIError.is(id, AIError.Flag.UsageLimit);
 			// A Fireworks Fast failure walks to its Standard model whatever the role-fallback
 			// setting says: degrading to Standard is intrinsic to the Fast contract (speed
 			// best-effort) and triggers on hard router errors the generic retry
@@ -4419,6 +4517,7 @@ export class TurnRecovery {
 					!sameModelSteerReplay &&
 					(!waitForSiblingCredential || billingCap) &&
 					!refusalWalkRepeats &&
+					!(rateLimited && this.#staysOnRateLimit(preserveFailedTurn ? undefined : message)) &&
 					!connectionHold) ||
 					options?.fireworksFastFallback === true);
 			if (walks) {

@@ -964,6 +964,19 @@ export const cfgRetryRateLimitWalksChain = register({
 	},
 });
 
+export const cfgRetryRateLimitFallbackMaxContextTokens = register({
+	id: "retry.rateLimitFallbackMaxContextTokens",
+	type: "number",
+	default: 100_000,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Fallback Context Cap",
+		description:
+			"A session's own rate limit does not move it down retry.fallbackChains while its context is larger than this many tokens: the turn keeps retrying the rate-limited model and, once retry.maxRetries is spent or the stated wait is past retry.maxDelayMs, ends with the provider's error. The new model would have to write the whole context to its prompt cache.",
+	},
+});
+
 export const cfgRetryUsageAwareFallback = register({
 	id: "retry.usageAwareFallback",
 	type: "boolean",
@@ -1064,6 +1077,19 @@ export const cfgRetryFallbackRevertPolicy = register({
 	},
 });
 
+export const cfgRetryFallbackNotice = register({
+	id: "retry.fallbackNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Fallback Notice",
+		description:
+			"Tell the session which model serves it when a retry fallback moves it to another model and again when it returns to its primary: one hidden notice per change, in the style of the startup `Fallback:` line, with the refusal or error behind the move. Sent only once a turn on the new model has been served: a run that goes on gets it with its next model request, otherwise it rides with the next prompt, steer or follow-up; it never starts a turn by itself. Off (the default), the session's context never names the serving model.",
+	},
+});
+
 /** Retry/backoff and usage-aware fallback policy (`retry.*` except fallback chains/revert policy). */
 export const cfgRetry = combine({
 	enabled: cfgRetryEnabled,
@@ -1074,6 +1100,7 @@ export const cfgRetry = combine({
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
+	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,

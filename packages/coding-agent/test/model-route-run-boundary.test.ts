@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, Effort, type Message, type ModelUsageHealth, type ToolCall } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -25,6 +26,7 @@ import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	account,
 	bundled,
+	errorStream,
 	FLASH,
 	GPT4O,
 	HAIKU,
@@ -990,6 +992,82 @@ describe("the record of cooling models", () => {
 		h.registry.suppressSelector(SONNET, later, { cause: "usage: weekly limit" });
 		h.registry.suppressSelector(SONNET, Date.now() + 1000, { cause: "error: overloaded" });
 		expect(h.registry.selectorSuppression(SONNET)).toMatchObject({ untilMs: later, cause: "usage: weekly limit" });
+	});
+});
+
+describe("a rate limit and a context past retry.rateLimitFallbackMaxContextTokens", () => {
+	const settings = {
+		"retry.rateLimitWalksChain": true,
+		"retry.rateLimitFallbackMaxContextTokens": 10_000,
+		"retry.maxDelayMs": 1000,
+		"retry.maxRetries": 1,
+		"retry.baseDelayMs": 1,
+	};
+	const BIG = "word ".repeat(40_000);
+	const SMALL = "hello";
+	const LONG_MS = 10 * 60_000;
+	/** Per-minute rate limits as Anthropic sends them: HTTP 429, no usage limit, with a stated wait. */
+	const limits = async (waitMs: number) => {
+		const failure = await AIError.finalize(
+			Object.assign(
+				new Error(
+					`429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit of 10,000,000 input tokens per minute."}} retry-after-ms=${waitMs}`,
+				),
+				{ status: 429 },
+			),
+			{ api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
+		);
+		return () =>
+			errorStream(bundled(SONNET), {
+				errorMessage: failure.message,
+				errorStatus: failure.status,
+				errorId: failure.id,
+			});
+	};
+	/** One prompt of a session whose SONNET answers only with rate limits. */
+	const limited = async (waitMs: number, text: string) => {
+		const limit = await limits(waitMs);
+		const run = h.fallback({
+			chains: [MINI],
+			settings,
+			respond: model => (sel(model) === SONNET ? limit() : { content: ["ok"] }),
+		});
+		await turn(run.session, text);
+		return run;
+	};
+	/** Another session of the process meets the rate limit, and moves: its own context is small. */
+	const anotherSession = async () => {
+		expect((await limited(LONG_MS, SMALL)).requested).toEqual([SONNET, MINI]);
+	};
+
+	it.each([
+		{ wait: "long", ms: LONG_MS, big: [SONNET] as string[] },
+		{ wait: "short", ms: 20, big: [SONNET, SONNET] as string[] },
+	])("of its own, with a $wait wait, moves a small session and no big one", async ({ ms, big }) => {
+		expect((await limited(ms, BIG)).requested).toEqual(big);
+		h.registry.clearSuppressedSelectors();
+		expect((await limited(ms, SMALL)).requested).toEqual([SONNET, MINI]);
+	});
+
+	it.each([
+		{ size: "big", text: BIG },
+		{ size: "small", text: SMALL },
+	])("of another session, before the next prompt, moves a $size one", async ({ text }) => {
+		const { session, requested } = h.fallback({ chains: [MINI], settings });
+		await turn(session, text);
+		await anotherSession();
+		await turn(session, "Go on");
+		expect(requested).toEqual([SONNET, MINI]);
+	});
+
+	it("moves a big session for a server error", async () => {
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings,
+			respond: { [SONNET]: [{ throw: `503 overloaded retry-after-ms=${LONG_MS}` }] },
+		});
+		await turn(session, BIG);
+		expect(requested.at(-1)).toBe(MINI);
 	});
 });
 
