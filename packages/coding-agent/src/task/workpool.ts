@@ -551,7 +551,6 @@ export class WorkPool {
 							schemaMode: "strict",
 							workPoolYieldItems,
 							keepAlive: true,
-							retainArtifacts: true,
 							enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 							signal,
 							onProgress,

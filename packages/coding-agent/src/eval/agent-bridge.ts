@@ -244,7 +244,6 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						identity: { id, label: parsed.label },
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
-						retainArtifacts: true,
 						keepAlive: true,
 						signal,
 						onProgress: progress => {

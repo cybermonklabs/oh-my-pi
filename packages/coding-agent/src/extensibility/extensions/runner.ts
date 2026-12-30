@@ -1943,6 +1943,9 @@ export class ExtensionRunner {
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
 			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
+			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
@@ -2040,6 +2043,9 @@ export class ExtensionRunner {
 			// The spread snapshots the other context properties, but withdrawal follows abort's binding.
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
+			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
 			},
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),

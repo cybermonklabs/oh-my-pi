@@ -4,3 +4,4 @@
 # sc.py skip-lines fails on any such line a passing test printed unless it matches an entry here
 # (from the line's start, each x any text). At 509a2d77 no print of the tree needs an entry.
 # One per line, tab-separated: <path under the tree> <start of the printed text, arguments as x> <reason>.
+crates/pi-shell/src/shell/tests/read_runaway.rs	x did not run in its own process: x	the assert! message of a row that must run in a child process of its own: when the child did not run it, the row fails; no row skips

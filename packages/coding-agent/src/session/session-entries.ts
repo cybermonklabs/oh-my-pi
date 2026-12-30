@@ -497,7 +497,7 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
-	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	/** Caller correlation id of the input this message came from (the `tag` of an extension's `sendUserInput` or `sendMessage`). */
 	tag?: string;
 	/** True when this custom message actually initiated a model turn (distinguishes it from a `triggerTurn: false` note). */
 	startedTurn?: boolean;

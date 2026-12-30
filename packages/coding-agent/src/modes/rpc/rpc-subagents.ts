@@ -6,7 +6,12 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
-import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	type SessionStorage,
+	transcriptStorageFor,
+} from "../../session/session-storage";
 import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	type SubagentEventPayload,
@@ -80,7 +85,9 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
  * rewrite that still ends a record right before the cursor goes unseen: the
  * read then goes on from the cursor in the new body. The window's
  * `entry_patch` records are applied to its entries and stay among them, so a
- * caller that holds entries from earlier windows applies them there.
+ * caller that holds entries from earlier windows applies them there. A
+ * transcript in a temporary subagent lease (a subagent of a session without a
+ * file) is read in the lease's file store, whatever `storage` is.
  */
 export async function readRpcSubagentTranscript(
 	sessionFile: string,
@@ -88,10 +95,11 @@ export async function readRpcSubagentTranscript(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
+	const store = transcriptStorageFor(sessionFile, storage);
 	let text: string;
 	try {
 		// From the byte before the cursor: the newline of the record the caller read last.
-		({ text } = await readSessionLinesFrom(storage, sessionFile, Math.max(0, startByte - 1)));
+		({ text } = await readSessionLinesFrom(store, sessionFile, Math.max(0, startByte - 1)));
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
 		return {
@@ -110,7 +118,7 @@ export async function readRpcSubagentTranscript(
 		// The transcript was rewritten shorter, or with no record ending at the cursor: read it again from the start.
 		startByte = 0;
 		reset = true;
-		text = (await readSessionLinesFrom(storage, sessionFile, 0)).text;
+		text = (await readSessionLinesFrom(store, sessionFile, 0)).text;
 	}
 
 	const lastNewline = text.lastIndexOf("\n");

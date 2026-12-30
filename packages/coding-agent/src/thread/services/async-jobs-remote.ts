@@ -10,8 +10,7 @@
  *   call per job id while anyone awaits it);
  * - `abortController` is a local controller aborted with main's reason;
  * - `process` and `widgetInputs` are the original live objects for jobs this
- *   worker registered, and a pids snapshot otherwise;
- * - assigning `retainedArtifactsCleanup` forwards the closure to main's row.
+ *   worker registered, and a pids snapshot otherwise.
  *
  * A job registered here keeps its body in this thread: main calls the `run`
  * function across the link and aborts it through the run context's signal.
@@ -166,7 +165,6 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
-	#cleanup: (() => Promise<void>) | undefined;
 
 	constructor(manager: RemoteAsyncJobManager, wire: AsyncJobWire, local: LocalInputs | undefined) {
 		this.#manager = manager;
@@ -202,16 +200,6 @@ export class RemoteAsyncJob implements AsyncJob {
 	/** Local controller aborted when main aborts the job. */
 	get abortController(): AbortController {
 		return this.#manager.controllerFor(this.id);
-	}
-
-	get retainedArtifactsCleanup(): (() => Promise<void>) | undefined {
-		return this.#cleanup;
-	}
-
-	/** Hands the cleanup to main's row, which runs it on eviction. */
-	set retainedArtifactsCleanup(cleanup: (() => Promise<void>) | undefined) {
-		this.#cleanup = cleanup;
-		this.#manager.setRetainedArtifactsCleanup(this.id, cleanup);
 	}
 }
 
@@ -498,11 +486,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			if (this.#controllers.get(jobId) === controller) this.#controllers.delete(jobId);
 		});
 		return controller;
-	}
-
-	/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
-	setRetainedArtifactsCleanup(jobId: string, cleanup: (() => Promise<void>) | undefined): void {
-		this.#remote.notify("setRetainedArtifactsCleanup", jobId, cleanup);
 	}
 
 	/** A row of `wire`, with this worker's live inputs only when it is the row their registration made. */

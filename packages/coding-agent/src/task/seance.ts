@@ -9,7 +9,7 @@ import { buildSessionContext, getRestorableSessionModels } from "../session/sess
 import { listSessionsReadOnly, readSessionIds, sessionFilesForIdPrefix } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, type SessionStorage, transcriptStorageFor } from "../session/session-storage";
 import { SessionManager, type PersistedSessionInit } from "../session/session-manager";
 import { loadSessionFile } from "../session/session-loader";
 import type { ModelRegistry } from "../config/model-registry";
@@ -89,7 +89,7 @@ function savedModelSelectors(entries: SessionEntry[]): string[] {
 async function validateSourceFile(file: string, storage: SessionStorage): Promise<ResolvedSeanceSource> {
 	let loaded;
 	try {
-		loaded = await loadSessionFile(file, storage, { throwIfMissing: true });
+		loaded = await loadSessionFile(file, transcriptStorageFor(file, storage), { throwIfMissing: true });
 	} catch {
 		throw new Error("Unable to read the selected session.");
 	}
@@ -106,7 +106,8 @@ async function validateSourceFile(file: string, storage: SessionStorage): Promis
  * Ids search the caller's artifact tree, then the current project; `includeGlobal` (user-typed
  * `/seance` ids) also searches every project's sessions. A store with an id table finds a project's
  * sessions of the id through it ({@link sessionFilesForIdPrefix}), reading only those files' headers;
- * any other store reads every session of each scope.
+ * any other store reads every session of each scope. A file or session dir in a temporary lease is read from the
+ * lease's file store ({@link transcriptStorageFor}), whatever `storage` is.
  */
 export async function resolveSeanceSource(
 	selector: string,
@@ -123,7 +124,7 @@ export async function resolveSeanceSource(
 	const storage = options.storage ?? defaultSessionStorage();
 	if (source.includes("/") || source.includes("\\") || source.endsWith(".jsonl")) {
 		const file = resolveToCwd(source, options.cwd);
-		if (!(await storage.exists(file))) {
+		if (!(await transcriptStorageFor(file, storage).exists(file))) {
 			throw new Error("The selected session file was not found or could not be accessed.");
 		}
 		return validateSourceFile(file, storage);
@@ -145,9 +146,12 @@ export async function resolveSeanceSource(
 		if (match) return validateSourceFile(match.path, storage);
 	}
 	const sessionDir = options.sessionDirHint ?? sessionDirForCwd(options.cwd);
+	const dirStorage = transcriptStorageFor(sessionDir, storage);
 	// A store with an id table names the files of a matching id in one read; each is confirmed by its header.
-	const byId = await sessionFilesForIdPrefix(source, sessionDir, storage);
-	const local = byId ? await readSessionIds(byId.local, storage) : await listSessionsReadOnly(sessionDir, storage);
+	const byId = await sessionFilesForIdPrefix(source, sessionDir, dirStorage);
+	const local = byId
+		? await readSessionIds(byId.local, dirStorage)
+		: await listSessionsReadOnly(sessionDir, dirStorage);
 	const localMatch = chooseId(local, source);
 	if (localMatch) return validateSourceFile(localMatch.path, storage);
 	if (options.includeGlobal) {
@@ -224,7 +228,7 @@ export function validateSeanceParams(context: {
 
 export async function prepareSeance(context: {
 	session: ToolSession;
-	/** Storage the consult fork is written to; the source is resolved and read there too. */
+	/** Storage the source is resolved and read in; a path in a temporary lease is read from the lease's file store. */
 	storage: SessionStorage;
 	invocationKind: "task" | "eval";
 	agent: AgentDefinition;

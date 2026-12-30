@@ -23,7 +23,7 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, refTranscriptStorage } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
@@ -1400,9 +1400,11 @@ export class CollabHost {
 		}
 		try {
 			// Through the session's storage, which holds its subagent tree: under
-			// `session.storage: sql` the transcript is a row, not a file.
+			// `session.storage: sql` the transcript is a row, not a file. A subagent
+			// of a session without a file has its transcript in a temporary lease,
+			// in the file store its ref names.
 			const { text, size } = await readSessionTextFrom(
-				this.#ctx.sessionManager.getStorage(),
+				refTranscriptStorage(ref, this.#ctx.sessionManager.getStorage()),
 				ref.sessionFile,
 				fromByte,
 				TRANSCRIPT_READ_CAP,

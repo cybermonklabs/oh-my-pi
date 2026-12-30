@@ -13,6 +13,7 @@ import {
 	readSessionTextFrom,
 	type SessionStorage,
 	type SessionStorageStat,
+	transcriptStorageFor,
 } from "../session/session-storage";
 export type {
 	AgentActivityRow,
@@ -504,8 +505,9 @@ export class AgentActivityIndex {
 	}
 
 	async #syncLocal(agentId: string, sessionFile: string): Promise<void> {
-		// Through the session storage: under `session.storage: sql` the transcript is a row, not a file.
-		const storage = this.#storage ?? defaultSessionStorage();
+		// Through the session storage: under `session.storage: sql` the transcript is a row, not a file. One in a
+		// temporary subagent lease is a file under every store, read in the lease's file store.
+		const storage = transcriptStorageFor(sessionFile, this.#storage ?? defaultSessionStorage());
 		let stat: SessionStorageStat;
 		try {
 			// A key-indexed store answers the synchronous stat only for a path it loaded.
