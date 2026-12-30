@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { buildAnthropicClientOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context, TJsonSchema, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -45,7 +46,7 @@ describe("issue #5572 — custom Anthropic endpoints reject eager_input_streamin
 	it("omits eager_input_streaming from custom endpoint tool definitions", async () => {
 		const model = buildModel(CUSTOM_MODEL_SPEC);
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: "sk-ant-test",
 			signal: aborted(),
 			onPayload: payload => resolve(payload),
@@ -84,7 +85,7 @@ describe("issue #5572 — custom Anthropic endpoints reject eager_input_streamin
 		model.baseUrl = "https://proxy.example.com";
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: "sk-ant-test",
 			signal: aborted(),
 			onPayload: payload => resolve(payload),
@@ -112,7 +113,7 @@ describe("issue #5572 — custom Anthropic endpoints reject eager_input_streamin
 		model.baseUrl = "https://proxy.example.com";
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: "sk-ant-test",
 			signal: aborted(),
 			onPayload: payload => resolve(payload),
@@ -129,7 +130,7 @@ describe("issue #5572 — custom Anthropic endpoints reject eager_input_streamin
 		});
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: "sk-ant-test",
 			signal: aborted(),
 			onPayload: payload => resolve(payload),

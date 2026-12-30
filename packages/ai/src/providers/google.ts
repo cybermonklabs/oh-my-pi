@@ -1,6 +1,6 @@
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
-import type { Context, Model, StreamFunction } from "../types";
+import type { Model, ProviderContext, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
 import {
@@ -9,6 +9,7 @@ import {
 	type GoogleSharedStreamOptions,
 	streamGoogleGenAI,
 } from "./google-shared";
+import { providerRequestContext } from "../provider-context";
 
 export type GoogleOptions = GoogleSharedStreamOptions;
 
@@ -16,9 +17,10 @@ const DEFAULT_GENERATIVE_LANGUAGE_BASE = "https://generativelanguage.googleapis.
 
 export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 	model: Model<"google-generative-ai">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: GoogleOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider);
 	if (!apiKey) {
 		throw new AIError.MissingApiKeyError(

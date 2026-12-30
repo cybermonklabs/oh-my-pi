@@ -10,6 +10,7 @@ import type {
 	ToolResultMessage,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -580,12 +581,16 @@ describe("isolated auto-learn capture", () => {
 						...options,
 						convertToLlm,
 						streamFn: (_model, context, streamOptions) =>
-							streamOpenAIResponses(model as Model<"openai-responses">, context, {
-								...streamOptions,
-								apiKey: "test-key",
-								fetch: fetchMock,
-								statefulResponses: false,
-							}),
+							streamOpenAIResponses(
+								model as Model<"openai-responses">,
+								toProviderContext(context, model as Model<"openai-responses">),
+								{
+									...streamOptions,
+									apiKey: "test-key",
+									fetch: fetchMock,
+									statefulResponses: false,
+								},
+							),
 					}),
 			});
 			const previousOpenRouterResponses = Bun.env.PI_OPENROUTER_RESPONSES;
@@ -674,7 +679,7 @@ describe("isolated auto-learn capture", () => {
 					...options,
 					convertToLlm,
 					streamFn: (_requestModel, context, streamOptions) =>
-						streamGoogle(model, context, {
+						streamGoogle(model, toProviderContext(context, model), {
 							...streamOptions,
 							apiKey: "test-key",
 							fetch: fetchMock,

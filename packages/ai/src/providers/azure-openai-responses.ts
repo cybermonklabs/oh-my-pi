@@ -42,6 +42,7 @@ import {
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
 } from "./openai-shared";
+import { providerRequestContext, toProviderContext } from "../provider-context";
 
 export { parseAzureDeploymentNameMap } from "./openai-shared";
 
@@ -275,7 +276,12 @@ const streamAzureOpenAIResponsesOnce = (
  * synchronously here — callers of the direct entrypoint get the immediate
  * `ConfigurationError` rather than a stream whose `.result()` rejects later.
  */
-export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"> = (model, context, options) => {
+export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"> = (
+	model,
+	providerContext,
+	options,
+) => {
+	const context = providerRequestContext(providerContext, model);
 	if (options?.promptCache?.mode === "explicit" && resolveCacheRetention(options.cacheRetention) !== "none") {
 		throw new AIError.ConfigurationError(
 			`OpenAI explicit prompt caching is unsupported for ${model.provider}/${model.id}; Azure Responses does not emit explicit cache controls.`,
@@ -383,7 +389,7 @@ function buildParams(
 	const systemRole = model.reasoning && model.compat.supportsDeveloperRole ? "developer" : "system";
 	const messages = buildResponsesInput({
 		model,
-		context,
+		context: toProviderContext(context, model),
 		strictResponsesPairing: true,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 		systemRole,

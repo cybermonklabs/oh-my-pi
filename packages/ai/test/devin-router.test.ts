@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { gunzipSync } from "node:zlib";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -150,7 +151,8 @@ describe("streamDevin router assignment", () => {
 			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
 		});
 
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
+		const requestModel = devinModel({ modelRouter: true });
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "header.payload.signature",
 			fetch: fetchImpl,
 			conversationId: "cascade-42",
@@ -192,7 +194,8 @@ describe("streamDevin router assignment", () => {
 			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
 		});
 
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
+		const requestModel = devinModel({ modelRouter: true });
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "sk-ws-01-legacy",
 			fetch: fetchImpl,
 		}).result();
@@ -209,7 +212,8 @@ describe("streamDevin router assignment", () => {
 			chat: { actualModelUid: "gpt-5-codex" },
 		});
 
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
+		const requestModel = devinModel({ modelRouter: true });
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -220,7 +224,8 @@ describe("streamDevin router assignment", () => {
 	it("fails the turn when the assignment is incomplete instead of chatting with the router uid", async () => {
 		const { fetch: fetchImpl, recorded } = fakeDevin({ assignment: { assignmentJwt: "", modelUid: "" } });
 
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
+		const requestModel = devinModel({ modelRouter: true });
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -233,7 +238,8 @@ describe("streamDevin router assignment", () => {
 	it("skips assignment for non-router models", async () => {
 		const { fetch: fetchImpl, recorded } = fakeDevin({});
 
-		const result = await streamDevin(devinModel({}, "claude-sonnet-4-5"), context, {
+		const requestModel = devinModel({}, "claude-sonnet-4-5");
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 			sessionId: "session-7",
@@ -251,7 +257,11 @@ describe("streamDevin router assignment", () => {
 			chat: { creditCost: 3, committedCreditCost: 2, committedAcuCost: 0.25 },
 		});
 
-		const result = await streamDevin(devinModel({}), context, { apiKey: "token", fetch: fetchImpl }).result();
+		const requestModel = devinModel({});
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.usage.credits).toEqual({ cost: 3, committedCost: 2, acuCost: 0.25 });
 	});
@@ -259,18 +269,27 @@ describe("streamDevin router assignment", () => {
 	it("leaves credits unset when the response reports no billing", async () => {
 		const { fetch: fetchImpl } = fakeDevin({});
 
-		const result = await streamDevin(devinModel({}), context, { apiKey: "token", fetch: fetchImpl }).result();
+		const requestModel = devinModel({});
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.usage.credits).toBeUndefined();
 	});
 
 	it("enables parallel tool calls only when compat advertises support", async () => {
 		const off = fakeDevin({});
-		await streamDevin(devinModel({}), context, { apiKey: "token", fetch: off.fetch }).result();
+		const requestModel = devinModel({});
+		await streamDevin(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "token",
+			fetch: off.fetch,
+		}).result();
 		expect(off.recorded.chat?.disableParallelToolCalls).toBe(true);
 
 		const on = fakeDevin({});
-		await streamDevin(devinModel({ supportsParallelToolCalls: true }), context, {
+		const requestModel2 = devinModel({ supportsParallelToolCalls: true });
+		await streamDevin(requestModel2, toProviderContext(context, requestModel2), {
 			apiKey: "token",
 			fetch: on.fetch,
 		}).result();
@@ -295,7 +314,8 @@ describe("streamDevin router assignment", () => {
 			],
 		};
 
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), geminiContext, {
+		const requestModel = devinModel({}, "gemini-3-7-flash-medium");
+		const result = await streamDevin(requestModel, toProviderContext(geminiContext, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -327,7 +347,8 @@ describe("streamDevin router assignment", () => {
 			],
 		};
 
-		await streamDevin(devinModel({ modelRouter: true }), toolContext, {
+		const requestModel = devinModel({ modelRouter: true });
+		await streamDevin(requestModel, toProviderContext(toolContext, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -356,7 +377,8 @@ describe("streamDevin router assignment", () => {
 			],
 		};
 
-		await streamDevin(devinModel({}, "claude-sonnet-4-5"), toolContext, {
+		const requestModel = devinModel({}, "claude-sonnet-4-5");
+		await streamDevin(requestModel, toProviderContext(toolContext, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -383,7 +405,8 @@ describe("streamDevin router assignment", () => {
 			return auth.fetch(input, init);
 		}) as typeof fetch;
 
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
+		const requestModel = devinModel({}, "gemini-3-7-flash-medium");
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -413,7 +436,8 @@ describe("streamDevin router assignment", () => {
 			return auth.fetch(input, init);
 		}) as typeof fetch;
 
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
+		const requestModel = devinModel({}, "gemini-3-7-flash-medium");
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -436,7 +460,8 @@ describe("streamDevin router assignment", () => {
 			return auth.fetch(input, init);
 		}) as typeof fetch;
 
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
+		const requestModel = devinModel({}, "gemini-3-7-flash-medium");
+		const result = await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: fetchImpl,
 		}).result();
@@ -450,7 +475,11 @@ describe("streamDevin router assignment", () => {
 	it("sends the native CLI's completion configuration by default", async () => {
 		const edge = fakeDevin({});
 
-		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, { apiKey: "token", fetch: edge.fetch }).result();
+		const requestModel = devinModel({}, "gpt-5-6-sol-medium");
+		await streamDevin(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "token",
+			fetch: edge.fetch,
+		}).result();
 
 		expect(edge.recorded.chat?.configuration).toMatchObject({
 			numCompletions: 1n,
@@ -470,7 +499,8 @@ describe("streamDevin router assignment", () => {
 	it("keeps explicit completion overrides without adding stop patterns", async () => {
 		const edge = fakeDevin({});
 
-		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, {
+		const requestModel = devinModel({}, "gpt-5-6-sol-medium");
+		await streamDevin(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "token",
 			fetch: edge.fetch,
 			maxTokens: 32_000,

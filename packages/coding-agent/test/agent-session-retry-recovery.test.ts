@@ -4003,4 +4003,101 @@ describe("AgentSession retry recovery", () => {
 			failureAfterTheInput: false,
 		});
 	});
+
+	/** The session file's entries in the order they were written: the order is what a reader of the file sees. */
+	async function writtenEntries(
+		sessionManager: SessionManager,
+	): Promise<{ message?: { content?: unknown; stopReason?: string } }[]> {
+		return (await Bun.file(sessionManager.getSessionFile()!).text())
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as { message?: { content?: unknown; stopReason?: string } });
+	}
+
+	// A cancelled retry's close writes the failed attempt, then its abort record, across the attempt's waits. A newer
+	// turn's input stored while the attempt's write waited gets no abort record after it: there it reads as that
+	// turn's outcome. The control writes the abort record once.
+	for (const newerInput of [false, true]) {
+		it(`keeps a cancelled retry's abort record on its own input (newer input: ${newerInput})`, async () => {
+			const held = createEndHoldingSession([{ throw: RETRIABLE_SERVER_ERROR }], []);
+			const inputWritten = Promise.withResolvers<void>();
+			held.session.subscribe(event => {
+				if (event.type !== "auto_retry_start") return;
+				held.session.abortRetry();
+				queueMicrotask(() => {
+					if (newerInput) {
+						held.sessionManager.appendMessage({
+							role: "user",
+							content: "Input after cancellation",
+							timestamp: Date.now(),
+						});
+					}
+					inputWritten.resolve();
+				});
+			});
+			await held.session.prompt("First task.");
+			await withTimeout(inputWritten.promise, 5000, "The retry never started");
+			await held.session.waitForIdle();
+			expect(held.retryEvents).toEqual(["start 1", "end 1: Retry cancelled"]);
+			const entries = await writtenEntries(held.sessionManager);
+			const input = entries.findIndex(entry => entry.message?.content === "Input after cancellation");
+			const aborts = entries.flatMap((entry, index) => (entry.message?.stopReason === "aborted" ? [index] : []));
+			if (newerInput) {
+				expect(input).toBeGreaterThan(0);
+				expect(aborts.filter(index => index > input)).toEqual([]);
+			} else {
+				expect(aborts).toHaveLength(1);
+			}
+		});
+	}
+
+	// A retry policy writes the failed attempt it retries after the attempt's request capture settles. A newer turn's
+	// input stored while that capture is held gets no old failure after it. The control writes the failure once.
+	for (const newerInput of [false, true]) {
+		it(`writes no pending retry's failure after a newer turn's input (newer input: ${newerInput})`, async () => {
+			const held = createEndHoldingSession([{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered."] }], []);
+			const writeHeld = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			held.session.subscribe(event => {
+				if (
+					event.type !== "message_end" ||
+					event.message.role !== "assistant" ||
+					event.message.stopReason !== "error"
+				) {
+					return;
+				}
+				requestCapture.pendingRequestCaptures.set(event.message, {
+					finish: async () => {
+						writeHeld.resolve();
+						await release.promise;
+					},
+				} as never);
+			});
+			const prompt = held.session.prompt("First task.");
+			try {
+				await withTimeout(writeHeld.promise, 5000, "The retry policy did not reach its write");
+				expect(held.mock.calls).toHaveLength(1);
+				if (newerInput) {
+					held.sessionManager.appendMessage({
+						role: "user",
+						content: "Input after the policy began",
+						timestamp: Date.now(),
+					});
+				}
+			} finally {
+				release.resolve();
+				await prompt;
+				await held.session.waitForIdle();
+			}
+			const entries = await writtenEntries(held.sessionManager);
+			const input = entries.findIndex(entry => entry.message?.content === "Input after the policy began");
+			const failures = entries.flatMap((entry, index) => (entry.message?.stopReason === "error" ? [index] : []));
+			if (newerInput) {
+				expect(input).toBeGreaterThan(0);
+				expect(failures.filter(index => index > input)).toEqual([]);
+			} else {
+				expect(failures).toHaveLength(1);
+			}
+		});
+	}
 });

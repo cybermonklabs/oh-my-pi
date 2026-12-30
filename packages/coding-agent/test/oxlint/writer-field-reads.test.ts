@@ -1,6 +1,6 @@
 /**
  * omp/writer-field-reads (scripts/oxlint/rules/writer-field-reads.mjs): the private fields that hold a full type beside
- * a view of the same object (AgentSession's `#journal`, `#jobEnder` and `#ownedAsyncJobManager`, TurnRecovery's
+ * a view of the same object (AgentSession's `#journal`, `#jobEnder` and `#ownedAsyncJobManager`, RecoveryJournal's
  * `#leafWriter`) are read only in the members WRITER_READS lists, only as the object of a call, a test or a listed
  * handoff, and in a nested function only when it is a callback written directly as an argument of a listed call. Real
  * oxlint over scripts/oxlint/fixtures/writer-field-reads: each planted read in `bad` is found at its line, and `good`,
@@ -47,8 +47,8 @@ describe("omp/writer-field-reads", () => {
 			[`${SESSION}:177`, "`#journal` is read in AgentSession.#peekLeaf, which WRITER_READS does not list"],
 			[`${SESSION}:181`, "`#jobEnder` is read in AgentSession.#stopEverything, which WRITER_READS does not list"],
 			// A listed callback site whose callback no longer reads the field, and an unlisted mover.
-			[`${RECOVERY}:54`, "CALLBACK_SITES counts 1 callback(s) reading a writer field passed to"],
-			[`${RECOVERY}:59`, "`#leafWriter` is read in TurnRecovery.#jumpTo, which WRITER_READS does not list"],
+			[`${RECOVERY}:83`, "CALLBACK_SITES counts 1 callback(s) reading a writer field passed to"],
+			[`${RECOVERY}:89`, "`#leafWriter` is read in RecoveryJournal.#jumpTo, which WRITER_READS does not list"],
 		];
 		expect(findings.map(({ rule, file, line }) => `${rule} ${file}:${line}`)).toEqual(
 			expected.map(([at]) => `omp/writer-field-reads ${at}`),

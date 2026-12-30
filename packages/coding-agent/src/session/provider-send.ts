@@ -67,6 +67,7 @@ import {
 	synthesizeSpeech,
 	synthesizeXaiSpeech,
 	type TextBackend,
+	toProviderContext,
 	type TranscriptionOptions,
 	type TranscriptionRequest,
 	type TranscriptionResult,
@@ -983,6 +984,7 @@ export function ticketedTransportFetch(ticket: SendTicket, model: Model<Api>, ho
  * One stream a provider's own function sends (`open`), under the model-call guards and the send's gates as
  * {@link sendStream} has them: the cost gate read before anything is built, the in-flight caps (pi-ai's chat dispatch
  * takes no slot for a provider's own function), the ticket's hold over the caller's, and the reply's cost metered.
+ * Each caller hands the provider the provider-only context (`toProviderContext`), as `stream`'s entry does.
  */
 function sendProviderStream<TOptions extends { signal?: AbortSignal; beforeDispatch?: DispatchHold }>(
 	model: Model<Api>,
@@ -1012,7 +1014,9 @@ export function sendOpenAIResponsesStream(
 	options: OpenAIResponsesOptions,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return sendProviderStream(model, options, ticket, sent => streamOpenAIResponses(model, context, sent));
+	return sendProviderStream(model, options, ticket, sent =>
+		streamOpenAIResponses(model, toProviderContext(context, model), sent),
+	);
 }
 
 /** Stream one OpenAI Chat Completions request with the provider's own options ({@link sendProviderStream}). */
@@ -1022,7 +1026,9 @@ export function sendOpenAICompletionsStream(
 	options: OpenAICompletionsOptions,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return sendProviderStream(model, options, ticket, sent => streamOpenAICompletions(model, context, sent));
+	return sendProviderStream(model, options, ticket, sent =>
+		streamOpenAICompletions(model, toProviderContext(context, model), sent),
+	);
 }
 
 /** Stream one Anthropic Messages request with the provider's own options ({@link sendProviderStream}). */
@@ -1032,7 +1038,9 @@ export function sendAnthropicStream(
 	options: AnthropicOptions | undefined,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return sendProviderStream(model, options ?? {}, ticket, sent => streamAnthropic(model, context, sent));
+	return sendProviderStream(model, options ?? {}, ticket, sent =>
+		streamAnthropic(model, toProviderContext(context, model), sent),
+	);
 }
 
 /**

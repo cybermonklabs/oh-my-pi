@@ -14,6 +14,7 @@ import type {
 	FetchImpl,
 	Message,
 	Model,
+	ProviderContext,
 	ProviderSessionState,
 	StreamFunction,
 	StreamOptions,
@@ -30,6 +31,7 @@ import { toolWireSchema } from "../utils/schema/wire";
 import { withoutDispatchHold, withoutDispatchReport } from "../utils/transport-fetch";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
+import { providerRequestContext } from "../provider-context";
 
 export const GITLAB_DUO_WORKFLOW_PROVIDER_ID = "gitlab-duo-agent";
 export const GITLAB_DUO_WORKFLOW_API = "gitlab-duo-agent";
@@ -460,9 +462,10 @@ export interface GitLabAvailableModelsPayload {
 
 export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	model: Model<"gitlab-duo-agent">,
-	context: Context,
+	providerContext: ProviderContext,
 	options: GitLabDuoWorkflowOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 	const output = createAssistantMessage(model);
 	stream.push({ type: "start", partial: output });

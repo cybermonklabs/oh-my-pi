@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -56,7 +57,7 @@ async function fixture() {
 					model.api === "openai-codex-responses"
 						? await buildTransformedCodexRequestBody(
 								model as Model<"openai-codex-responses">,
-								context,
+								toProviderContext(context, model as Model<"openai-codex-responses">),
 								cacheOptions,
 							)
 						: buildParams(model as Model<"openai-responses">, context, cacheOptions, undefined).params;

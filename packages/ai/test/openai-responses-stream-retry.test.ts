@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import type {
 	AssistantMessageEvent,
@@ -279,7 +280,7 @@ describe("OpenAI Responses transient stream retry", () => {
 				: createCompletedTextResponse("Recovered", "resp_recovered");
 		}) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -309,7 +310,7 @@ describe("OpenAI Responses transient stream retry", () => {
 			]),
 		) as FetchImpl;
 		try {
-			const result = await streamOpenAIResponses(model, context, {
+			const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 				providerRetryWait: async () => {
@@ -350,7 +351,7 @@ describe("OpenAI Responses transient stream retry", () => {
 			},
 		};
 
-		const responseStream = streamOpenAIResponses(model, context, options);
+		const responseStream = streamOpenAIResponses(model, toProviderContext(context, model), options);
 		const events = await collectEvents(responseStream);
 		const result = await responseStream.result();
 
@@ -373,9 +374,12 @@ describe("OpenAI Responses transient stream retry", () => {
 
 		const followup = await streamOpenAIResponses(
 			model,
-			{
-				messages: [firstUser, result, { role: "user", content: "What did it contain?", timestamp: 1_001 }],
-			},
+			toProviderContext(
+				{
+					messages: [firstUser, result, { role: "user", content: "What did it contain?", timestamp: 1_001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 		expect(followup.stopReason).toBe("stop");
@@ -420,9 +424,13 @@ describe("OpenAI Responses transient stream retry", () => {
 			statefulResponses: true,
 		};
 
-		const baseline = await streamOpenAIResponses(model, context, options).result();
+		const baseline = await streamOpenAIResponses(model, toProviderContext(context, model), options).result();
 		const secondUser = { role: "user" as const, content: "Continue after baseline", timestamp: 1_001 };
-		const responseStream = streamOpenAIResponses(model, { messages: [firstUser, baseline, secondUser] }, options);
+		const responseStream = streamOpenAIResponses(
+			model,
+			toProviderContext({ messages: [firstUser, baseline, secondUser] }, model),
+			options,
+		);
 		const events = await collectEvents(responseStream);
 		const recovered = await responseStream.result();
 
@@ -442,15 +450,18 @@ describe("OpenAI Responses transient stream retry", () => {
 
 		const followup = await streamOpenAIResponses(
 			model,
-			{
-				messages: [
-					firstUser,
-					baseline,
-					secondUser,
-					recovered,
-					{ role: "user", content: "One more question", timestamp: 1_002 },
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						firstUser,
+						baseline,
+						secondUser,
+						recovered,
+						{ role: "user", content: "One more question", timestamp: 1_002 },
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 		expect(followup.stopReason).toBe("stop");
@@ -461,7 +472,7 @@ describe("OpenAI Responses transient stream retry", () => {
 	it("forwards text and tool deltas live with their delta-time partial state", async () => {
 		const gated = createGatedTextAndToolResponse();
 		const fetchMock = vi.fn(async () => gated.response) as FetchImpl;
-		const responseStream = streamOpenAIResponses(model, context, {
+		const responseStream = streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -535,7 +546,7 @@ describe("OpenAI Responses transient stream retry", () => {
 		]);
 		const fetchMock = vi.fn(async () => partialWithDelta) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -547,7 +558,7 @@ describe("OpenAI Responses transient stream retry", () => {
 
 	it("does not retry after a reasoning summary part completion emitted thinking", async () => {
 		const fetchMock = vi.fn(async () => createTruncatedReasoningPartDoneResponse()) as FetchImpl;
-		const responseStream = streamOpenAIResponses(model, context, {
+		const responseStream = streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -564,7 +575,7 @@ describe("OpenAI Responses transient stream retry", () => {
 	it("bounds repeated pre-output stream corruption to one retry", async () => {
 		const fetchMock = vi.fn(async () => createTruncatedPendingToolResponse()) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -578,7 +589,7 @@ describe("OpenAI Responses transient stream retry", () => {
 		const controller = new AbortController();
 		const fetchMock = vi.fn(async () => createTruncatedPendingToolResponse()) as FetchImpl;
 
-		const responseStream = streamOpenAIResponses(model, context, {
+		const responseStream = streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			signal: controller.signal,
@@ -618,7 +629,7 @@ describe("OpenAI Responses transient stream retry", () => {
 				]),
 			) as FetchImpl;
 
-			const result = await streamOpenAIResponses(model, context, {
+			const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 				providerRetryWait: async () => {},
@@ -639,7 +650,7 @@ describe("OpenAI Responses transient stream retry", () => {
 				: createCompletedTextResponse("recovered", "resp_ordinary_408");
 		}) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -686,7 +697,7 @@ describe("OpenAI Responses transient stream retry", () => {
 				: createCompletedTextResponse("must not be requested", "resp_body_timeout");
 		}) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -720,10 +731,10 @@ describe("OpenAI Responses transient stream retry", () => {
 			sessionId: "stateful-408-test",
 			statefulResponses: true,
 		};
-		const baseline = await streamOpenAIResponses(model, context, options).result();
+		const baseline = await streamOpenAIResponses(model, toProviderContext(context, model), options).result();
 		const followup = { role: "user" as const, content: "Continue", timestamp: 1_001 };
 		const statefulContext = { messages: [firstUser, baseline, followup] };
-		const recovered = await streamOpenAIResponses(model, statefulContext, options).result();
+		const recovered = await streamOpenAIResponses(model, toProviderContext(statefulContext, model), options).result();
 
 		expect(recovered).toMatchObject({ stopReason: "stop" });
 		expect(bodies).toHaveLength(3);
@@ -741,7 +752,7 @@ describe("OpenAI Responses transient stream retry", () => {
 				: createCompletedTextResponse("recovered", "resp_payload_delta");
 		}) as FetchImpl;
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			onPayload: payload => ({ ...(payload as Record<string, unknown>), previous_response_id: "resp_from_payload" }),

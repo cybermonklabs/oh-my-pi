@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -82,7 +83,7 @@ function capturePayload(
 	overrides?: { context?: Context; toolChoice?: ToolChoice },
 ): Promise<ChatCompletionsPayload> {
 	const { promise, resolve } = Promise.withResolvers<ChatCompletionsPayload>();
-	streamOpenAICompletions(target, overrides?.context ?? context, {
+	streamOpenAICompletions(target, toProviderContext(overrides?.context ?? context, target), {
 		apiKey: "test-key",
 		toolChoice: overrides?.toolChoice ?? forcedResolve,
 		signal: abortedSignal(),
@@ -97,7 +98,7 @@ function captureResponsesPayload(
 	toolChoice: ToolChoice,
 ): Promise<ResponsesPayload> {
 	const { promise, resolve } = Promise.withResolvers<ResponsesPayload>();
-	streamOpenAIResponses(target, requestContext, {
+	streamOpenAIResponses(target, toProviderContext(requestContext, target), {
 		apiKey: "test-key",
 		toolChoice,
 		signal: abortedSignal(),

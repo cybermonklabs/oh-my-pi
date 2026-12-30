@@ -9,6 +9,7 @@ import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getNativeFinishReasonError } from "@oh-my-pi/pi-ai/providers/native-finish-reason";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -70,7 +71,7 @@ describe("final tool-call arguments", () => {
 	async function streamCall(raw: string | Record<string, unknown>, finishReason: string) {
 		return streamOpenAICompletions(
 			completionsModel,
-			{ ...baseContext(), tools: [tool] },
+			toProviderContext({ ...baseContext(), tools: [tool] }, completionsModel),
 			{
 				apiKey: "test-key",
 				fetch: createSseFetch([
@@ -152,10 +153,14 @@ describe("finish_reason: error", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toMatch(RETRYABLE_PATTERN);
@@ -188,10 +193,14 @@ describe("finish_reason: error", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toMatch(RETRYABLE_PATTERN);
@@ -213,7 +222,7 @@ describe("native_finish_reason", () => {
 
 	it("rejects a billed malformed response normalized to stop, retaining trailing usage and response ID", async () => {
 		const usage = { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 };
-		const stream = streamOpenAICompletions(completionsModel, baseContext(), {
+		const stream = streamOpenAICompletions(completionsModel, toProviderContext(baseContext(), completionsModel), {
 			apiKey: "test-key",
 			maxHttpAttempts: 1,
 			fetch: createSseFetch([
@@ -249,7 +258,7 @@ describe("native_finish_reason", () => {
 	it.each(["malformed_function_call", "Unexpected_Tool_Call", "NETWORK_ERROR"])(
 		"rejects %s despite an earlier valid tool call and a normalized tool_calls finish",
 		async nativeFinishReason => {
-			const stream = streamOpenAICompletions(completionsModel, baseContext(), {
+			const stream = streamOpenAICompletions(completionsModel, toProviderContext(baseContext(), completionsModel), {
 				apiKey: "test-key",
 				fetch: createSseFetch([
 					completionChunk({ choices: [{ index: 0, delta: toolDelta }] }),
@@ -297,18 +306,22 @@ describe("native_finish_reason", () => {
 		{ branch: "continuation", native: "TOOL_CALLS", normalized: "tool_calls", expected: "toolUse", tools: true },
 		{ branch: "unknown", native: "FUTURE_VENDOR_REASON", normalized: "stop", expected: "stop", tools: false },
 	])("preserves normalized $branch behavior for native $native", async ({ native, normalized, expected, tools }) => {
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: createSseFetch([
-				completionChunk({
-					choices: [{ index: 0, delta: tools ? toolDelta : { role: "assistant", content: "Hello" } }],
-				}),
-				completionChunk({
-					choices: [{ index: 0, delta: {}, finish_reason: normalized, native_finish_reason: native }],
-				}),
-				"[DONE]",
-			]),
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: createSseFetch([
+					completionChunk({
+						choices: [{ index: 0, delta: tools ? toolDelta : { role: "assistant", content: "Hello" } }],
+					}),
+					completionChunk({
+						choices: [{ index: 0, delta: {}, finish_reason: normalized, native_finish_reason: native }],
+					}),
+					"[DONE]",
+				]),
+			},
+		).result();
 
 		expect(result.stopReason).toBe(expected);
 		expect(result.errorMessage).toBeUndefined();
@@ -338,10 +351,14 @@ describe("in-band SSE error envelope", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(503);
@@ -351,10 +368,14 @@ describe("in-band SSE error envelope", () => {
 	it("surfaces a flat error string carried inside a successful HTTP stream", async () => {
 		const fetchMock = createSseFetch([{ error: "rate limit exceeded" }, "[DONE]"]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("rate limit exceeded");
@@ -374,10 +395,14 @@ describe("in-band SSE error envelope", () => {
 			const failure = { message: `${code}: Request rejected.`, type: "invalid_request", code };
 			const fetchMock = createSseFetch([shape === "flat" ? failure : { error: failure }, "[DONE]"]);
 
-			const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: fetchMock,
-			}).result();
+			const result = await streamOpenAICompletions(
+				completionsModel,
+				toProviderContext(baseContext(), completionsModel),
+				{
+					apiKey: "test-key",
+					fetch: fetchMock,
+				},
+			).result();
 
 			expect(result.stopReason).toBe("error");
 			expect(AIError.isCyberPolicyRefusal(result)).toBe(refusal);
@@ -388,10 +413,14 @@ describe("in-band SSE error envelope", () => {
 	it("surfaces a flat message-only error carried inside a successful HTTP stream", async () => {
 		const fetchMock = createSseFetch([{ message: "provider temporarily unavailable" }, "[DONE]"]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("provider temporarily unavailable");
@@ -414,10 +443,14 @@ describe("in-band SSE error envelope", () => {
 			return baseFetch(input, init);
 		};
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(attempts).toBe(1);
 		expect(result.stopReason).toBe("error");
@@ -438,10 +471,14 @@ describe("finish_reason: insufficient_system_resource", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toMatch(RETRYABLE_PATTERN);
@@ -453,7 +490,7 @@ describe("finish_reason: network_error and unknown", () => {
 	// an unknown finish reason. Both must surface as retryable errors, but a
 	// recognised terminal reason with the same shape must not.
 	async function finishWith(finishReason: string) {
-		return streamOpenAICompletions(completionsModel, baseContext(), {
+		return streamOpenAICompletions(completionsModel, toProviderContext(baseContext(), completionsModel), {
 			apiKey: "test-key",
 			fetch: createSseFetch([
 				completionChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] }),
@@ -503,10 +540,14 @@ describe("premature stream closure", () => {
 
 		const eventTypes: string[] = [];
 		let errorMessage: string | undefined;
-		for await (const event of streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		})) {
+		for await (const event of streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		)) {
 			eventTypes.push(event.type);
 			if (event.type === "error") errorMessage = event.error.errorMessage;
 		}
@@ -546,10 +587,14 @@ describe("premature stream closure", () => {
 			});
 		}
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock as typeof fetch,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock as typeof fetch,
+			},
+		).result();
 
 		expect(attempts).toBeGreaterThan(1);
 		expect(result.stopReason).toBe("stop");
@@ -569,10 +614,14 @@ describe("uppercase finish_reason", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
@@ -585,10 +634,14 @@ describe("uppercase finish_reason", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("length");
 		expect(result.errorMessage).toBeUndefined();
@@ -606,10 +659,14 @@ describe("non-string finish_reason", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("Provider finish_reason: 42");

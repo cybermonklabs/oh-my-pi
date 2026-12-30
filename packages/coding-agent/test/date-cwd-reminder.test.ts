@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
-import type { Api, AssistantMessage, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai";
-import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Context, Message, Model, ModelSpec, ProviderContext } from "@oh-my-pi/pi-ai";
+import { clearCustomApis, registerCustomApi, toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1224,7 +1224,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	it("keeps the date/cwd out of the system prompt and pins the reminder to the first user turn across requests", async () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		const api = "test-date-cwd-reminder";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -1311,7 +1311,7 @@ describe("date-cwd reminder on the provider wire", () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const api = "test-date-cwd-reminder-steer";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		const pushReadCall = (stream: AssistantMessageEventStream, id: string) => {
 			const toolCall = { type: "toolCall" as const, id, name: "read", arguments: { path: "notes.txt" } };
 			const message: AssistantMessage = {
@@ -1422,7 +1422,7 @@ describe("date-cwd reminder on the provider wire", () => {
 				`- type: plain\n  content: ${secret}\n  mode: replace\n  replacement: "[redacted]"\n`,
 			);
 			const api = "test-date-cwd-reminder-copies";
-			const contexts: Context[] = [];
+			const contexts: ProviderContext[] = [];
 			registerCustomApi(api, (_model, context) => {
 				contexts.push(context);
 				const stream = new AssistantMessageEventStream();
@@ -1511,7 +1511,7 @@ describe("date-cwd reminder on the provider wire", () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const api = "test-date-cwd-reminder-recreated";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -1619,7 +1619,7 @@ describe("date-cwd reminder on the provider wire", () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const api = "test-date-cwd-reminder-per-call";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -1731,7 +1731,10 @@ describe("date-cwd reminder on the provider wire", () => {
 						{ status: 400, headers: { "Content-Type": "application/json" } },
 					);
 				}) as typeof fetch;
-				await streamAnthropic(anthropicModel, context, { apiKey: "sk-ant-api-test", fetch: fetchMock })
+				await streamAnthropic(anthropicModel, toProviderContext(context, anthropicModel), {
+					apiKey: "sk-ant-api-test",
+					fetch: fetchMock,
+				})
 					.result()
 					.catch(() => undefined);
 				if (!body) throw new Error("wire body was not captured");
@@ -1789,7 +1792,7 @@ describe("date-cwd reminder on the provider wire", () => {
 	it("resends the first user turn with its own date when the session is reopened on a later day", async () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		const api = "test-date-cwd-reminder-reopen";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -1869,7 +1872,7 @@ describe("date-cwd reminder on the provider wire", () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-reminder-");
 		await Bun.write(tempDir.join("notes.txt"), "notes");
 		const api = "test-date-cwd-reminder-compaction";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();

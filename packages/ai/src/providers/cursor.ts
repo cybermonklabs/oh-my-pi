@@ -273,6 +273,13 @@ import {
 } from "./cursor/exec-modern";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
+import { providerRequestContext } from "../provider-context";
+import {
+	type CursorTurnBinding,
+	cursorTurnDigest,
+	hashCursorToolResult,
+	hashCursorUserMessage,
+} from "./cursor/turn-digest";
 
 export const CURSOR_API_URL = CURSOR_DEFAULT_BASE_URL;
 export { CURSOR_CLIENT_VERSION };
@@ -2493,8 +2500,12 @@ function resumeParkedCursorRun(
 }
 
 /** Streams a Cursor Agent turn, retrying a discovered effort id when its normalized wire id is unavailable. */
-export const streamCursor: StreamFunction<"cursor-agent"> = (model, context, options) =>
-	resumeParkedCursorRun(model, context, options) ?? streamCursorWithWireMode(model, context, options, "normalized");
+export const streamCursor: StreamFunction<"cursor-agent"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
+	return (
+		resumeParkedCursorRun(model, context, options) ?? streamCursorWithWireMode(model, context, options, "normalized")
+	);
+};
 
 export type ToolCallState = ToolCall & {
 	[kStreamingBlockIndex]: number;
@@ -6408,41 +6419,6 @@ function readCursorBlob(blobStore: Map<string, Uint8Array>, blobId: Uint8Array):
 const CURSOR_USER_RECORD_PREFIX = '{"role":"user"';
 const cursorRecordDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-/** What a turn's server records stand for; replay requires all of it unchanged. */
-interface CursorTurnBinding {
-	/** The wire route (requested model, details id, max mode, parameters) the records were written under. */
-	wireRoute: string;
-	/** The user message that opened the turn. */
-	userMessage: Message | undefined;
-	content: AssistantMessage["content"];
-	toolResults: ReadonlyMap<string, ToolResultMessage>;
-}
-
-/** Chains `Bun.hash` over message parts from `seed`, without copying them. */
-function hashCursorParts(
-	parts: string | readonly (TextContent | ImageContent)[],
-	seed: number | bigint,
-): number | bigint {
-	if (typeof parts === "string") return Bun.hash(parts, seed);
-	let hash = seed;
-	for (const item of parts) {
-		hash = Bun.hash(item.type, hash);
-		if (item.type === "text") hash = Bun.hash(item.text, hash);
-		else hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
-	}
-	return hash;
-}
-
-/** Hash of a tool result's error state and content, chained from `seed`. */
-function hashCursorToolResult(result: ToolResultMessage, seed: number | bigint = 0): number | bigint {
-	return hashCursorParts(result.content, Bun.hash(result.isError ? "error" : "ok", seed));
-}
-
-/** Hash of the user or developer message that opened a turn, chained from `seed`. */
-function hashCursorUserMessage(message: Message | undefined, seed: number | bigint = 0): number | bigint {
-	return message?.role === "user" || message?.role === "developer" ? hashCursorParts(message.content, seed) : seed;
-}
-
 /** The wire route a Run request selects: requested model, its details id, max mode and parameters. */
 function cursorWireRoute(
 	requested: { modelId: string; maxMode?: boolean; parameters: readonly { id: string; value: string }[] } | undefined,
@@ -6462,28 +6438,6 @@ function hashCursorBlobIds(ids: readonly Uint8Array[]): number | bigint {
 	let hash: number | bigint = ids.length;
 	for (const id of ids) hash = Bun.hash(id, hash);
 	return hash;
-}
-
-/**
- * Digest of an assistant turn as its server records stand for it: the user
- * message that opened it, its content, and the result persisted for each call.
- * Pruning, snapcompact, secret redaction or an edit changes it, and the turn
- * then rebuilds from content. Each field seeds the next one's hash, so no copy
- * of the turn is built.
- */
-function cursorTurnDigest({ userMessage, content, toolResults }: Omit<CursorTurnBinding, "wireRoute">): string {
-	let digest = hashCursorUserMessage(userMessage);
-	for (const block of content) {
-		digest = Bun.hash(block.type, digest);
-		if (block.type === "text") digest = Bun.hash(block.text, digest);
-		else if (block.type === "thinking") digest = Bun.hash(block.thinking, digest);
-		else if (block.type === "toolCall") {
-			digest = Bun.hash(JSON.stringify(block.arguments), Bun.hash(block.name, Bun.hash(block.id, digest)));
-			const result = toolResults.get(block.id);
-			digest = result === undefined ? Bun.hash("unpaired", digest) : hashCursorToolResult(result, digest);
-		}
-	}
-	return digest.toString(36);
 }
 
 /**

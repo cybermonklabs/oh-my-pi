@@ -15,7 +15,8 @@ import {
 	isRecoverableDisabledCredential,
 	oauthAccountKey,
 } from "@oh-my-pi/pi-ai/auth-storage";
-import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { type CustomStreamSimpleFn, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { providerRequestContext } from "@oh-my-pi/pi-ai/provider-context";
 import {
 	providerPauseReason,
 	registerOAuthProvider,
@@ -5261,7 +5262,10 @@ export class ModelRegistry {
 		);
 
 		if (config.streamSimple && config.api) {
-			const streamSimple = config.streamSimple;
+			const extensionStreamSimple = config.streamSimple;
+			// The extension's stream takes a plain `Context`: it gets the provider-only context as a copy it owns.
+			const streamSimple: CustomStreamSimpleFn = (model, context, options) =>
+				extensionStreamSimple(model, providerRequestContext(context, model), options);
 			// pi-ai reads the request's hold in the step that calls `streamSimple`; an extension that reads it at its
 			// own wire says so, and pi-ai records that (`CustomApiOptions.readsDispatchHoldAtWire`).
 			registerCustomApi(

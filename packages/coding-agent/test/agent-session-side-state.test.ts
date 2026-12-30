@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, agentPauseGate, type StreamFn, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -101,7 +102,12 @@ describe("one-shot side request state", () => {
 			return response(`resp_${requests.length}`);
 		};
 		const session = createSession((_model, context, options) =>
-			streamOpenAIResponses(model, context, { ...options, apiKey: "test-key", statefulResponses: true, fetch }),
+			streamOpenAIResponses(model, toProviderContext(context, model), {
+				...options,
+				apiKey: "test-key",
+				statefulResponses: true,
+				fetch,
+			}),
 		);
 		const mainContext: Context = { systemPrompt: ["main system"], messages: session.messages as Message[] };
 		const mainOptions = {
@@ -111,7 +117,7 @@ describe("one-shot side request state", () => {
 			statefulResponses: true,
 			fetch,
 		};
-		const mainReply = await streamOpenAIResponses(model, mainContext, mainOptions).result();
+		const mainReply = await streamOpenAIResponses(model, toProviderContext(mainContext, model), mainOptions).result();
 		const sideReply = await session.runEphemeralTurn({ promptText: "Side question", conversationKey: "topic" });
 		const state = session.providerSessionState.get("openai-responses:openai") as ResponsesState;
 		expect(state.chains.size).toBe(2);
@@ -127,10 +133,17 @@ describe("one-shot side request state", () => {
 		});
 		await streamOpenAIResponses(
 			model,
-			{
-				...mainContext,
-				messages: [...mainContext.messages, mainReply, { role: "user", content: "Main follow-up", timestamp: 3 }],
-			},
+			toProviderContext(
+				{
+					...mainContext,
+					messages: [
+						...mainContext.messages,
+						mainReply,
+						{ role: "user", content: "Main follow-up", timestamp: 3 },
+					],
+				},
+				model,
+			),
 			mainOptions,
 		).result();
 		expect(requests[2].previous_response_id).toBeUndefined();
@@ -144,7 +157,7 @@ describe("one-shot side request state", () => {
 		const finish = Promise.withResolvers<void>();
 		let requests = 0;
 		const session = createSession((_model, context, options) =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				...options,
 				apiKey: "test-key",
 				statefulResponses: true,
@@ -176,7 +189,7 @@ describe("one-shot side request state", () => {
 	it("preserves learned strict-tool fallback across completed one-shot requests", async () => {
 		const strictFlags: Array<boolean | undefined> = [];
 		const session = createSession((_model, context, options) =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				...options,
 				apiKey: "test-key",
 				statefulResponses: true,
@@ -220,7 +233,7 @@ describe("one-shot side request state", () => {
 		const entered = Promise.withResolvers<void>();
 		const abort = new AbortController();
 		const session = createSession((_model, context, options) =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				...options,
 				apiKey: "test-key",
 				statefulResponses: true,
@@ -268,22 +281,23 @@ describe("one-shot side request state", () => {
 		};
 		const session = createSession(
 			(_model, context, options) =>
-				streamOpenAIResponses(astra, context, { ...options, apiKey: "test-key", statefulResponses: false, fetch }),
+				streamOpenAIResponses(astra, toProviderContext(context, astra), {
+					...options,
+					apiKey: "test-key",
+					statefulResponses: false,
+					fetch,
+				}),
 			astra,
 		);
 		const main = (messages: Message[], reasoning: "high" | "medium") =>
-			streamOpenAIResponses(
-				astra,
-				{ systemPrompt: ["system prompt"], messages },
-				{
-					apiKey: "test-key",
-					sessionId: session.sessionId,
-					providerSessionState: session.providerSessionState,
-					statefulResponses: false,
-					reasoning,
-					fetch,
-				},
-			).result();
+			streamOpenAIResponses(astra, toProviderContext({ systemPrompt: ["system prompt"], messages }, astra), {
+				apiKey: "test-key",
+				sessionId: session.sessionId,
+				providerSessionState: session.providerSessionState,
+				statefulResponses: false,
+				reasoning,
+				fetch,
+			}).result();
 		const first: Message = { role: "user", content: "Main question", timestamp: 1 };
 		const firstReply = await main([first], "high");
 		const second: Message = { role: "user", content: "Follow-up", timestamp: 2 };

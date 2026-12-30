@@ -45,6 +45,7 @@ import type {
 	FetchImpl,
 	Message,
 	Model,
+	ProviderContext,
 	StreamFunction,
 	StreamOptions,
 	TextContent,
@@ -73,6 +74,7 @@ import {
 	responsesCallComponent,
 	transformMessages,
 } from "./transform-messages";
+import { providerRequestContext } from "../provider-context";
 
 /** Base host for Codeium/Windsurf's Cascade chat API (Connect protocol over HTTP/1.1). */
 export const DEVIN_API_URL = DEVIN_DEFAULT_BASE_URL;
@@ -177,9 +179,10 @@ function createDevinHttpError(operation: string, response: Response, payload: Ui
 
 export const streamDevin: StreamFunction<"devin-agent"> = (
 	model: Model<"devin-agent">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: DevinOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {

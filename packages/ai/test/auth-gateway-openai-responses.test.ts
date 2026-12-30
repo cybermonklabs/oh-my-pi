@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -380,7 +381,7 @@ describe("openai-responses parseRequest", () => {
 
 		const wireInput = buildResponsesInput({
 			model,
-			context,
+			context: toProviderContext(context, model),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -422,7 +423,7 @@ describe("openai-responses parseRequest", () => {
 
 		const replayInput = buildResponsesInput({
 			model,
-			context: parsed.context,
+			context: toProviderContext(parsed.context, model),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -476,7 +477,7 @@ describe("openai-responses parseRequest", () => {
 
 		const replay = buildResponsesInput({
 			model,
-			context: parsed.context,
+			context: toProviderContext(parsed.context, model),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -735,7 +736,7 @@ describe("openai-responses parseRequest", () => {
 		} satisfies ModelSpec<"openai-responses">);
 		const replay = buildResponsesInput({
 			model: replayModel,
-			context: parsed.context,
+			context: toProviderContext(parsed.context, replayModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -763,7 +764,7 @@ describe("openai-responses parseRequest", () => {
 		});
 		const systemReplay = buildResponsesInput({
 			model: replayModel,
-			context: systemParsed.context,
+			context: toProviderContext(systemParsed.context, replayModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -802,9 +803,10 @@ describe("openai-responses parseRequest", () => {
 			expect(parsed.context.tools).toBeUndefined();
 			expect(parsed.options.toolChoice).toBe(toolChoice);
 
+			const requestModel = createCodexModel("gpt-6-astra", { applyPatchToolType: "freeform" });
 			const body = await buildTransformedCodexRequestBody(
-				createCodexModel("gpt-6-astra", { applyPatchToolType: "freeform" }),
-				parsed.context,
+				requestModel,
+				toProviderContext(parsed.context, requestModel),
 				{ toolChoice },
 			);
 			expect(body.tool_choice).toBe(toolChoice);

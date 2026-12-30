@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { configureCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -73,7 +74,10 @@ async function captureRequestBody(
 		return createSseResponse();
 	});
 
-	const stream = streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchMock });
+	const stream = streamOpenAIResponses(model, toProviderContext(context, model), {
+		apiKey: "test-key",
+		fetch: fetchMock,
+	});
 	for await (const event of stream) {
 		if (event.type === "done" || event.type === "error") break;
 	}

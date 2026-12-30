@@ -3,6 +3,7 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { transformRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -71,7 +72,7 @@ describe("first-class max reasoning tier wire coverage", () => {
 			body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 			return chatSse();
 		});
-		for await (const event of streamOpenAICompletions(model, context, {
+		for await (const event of streamOpenAICompletions(model, toProviderContext(context, model), {
 			apiKey: "k",
 			fetch: fetchMock,
 			reasoning: "max",
@@ -105,7 +106,7 @@ describe("first-class max reasoning tier wire coverage", () => {
 			body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 			return responsesSse();
 		});
-		for await (const event of streamOpenAIResponses(model, context, {
+		for await (const event of streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "k",
 			fetch: fetchMock,
 			reasoning: "max",
@@ -144,7 +145,7 @@ describe("first-class max reasoning tier wire coverage", () => {
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const controller = new AbortController();
 		controller.abort();
-		streamAnthropic(model, context, {
+		streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			isOAuth: false,
 			signal: controller.signal,

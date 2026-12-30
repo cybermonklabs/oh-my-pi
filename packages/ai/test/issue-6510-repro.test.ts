@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildAnthropicClientOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -59,7 +60,10 @@ describe("issue #6510 — opencode-zen Anthropic auth + context_management", () 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		await streamAnthropic(
 			ZEN_ANTHROPIC_MODEL,
-			{ systemPrompt: [], messages: [{ role: "user", content: "continue", timestamp: 0 }] },
+			toProviderContext(
+				{ systemPrompt: [], messages: [{ role: "user", content: "continue", timestamp: 0 }] },
+				ZEN_ANTHROPIC_MODEL,
+			),
 			{
 				apiKey: "sk-zen-test",
 				thinkingEnabled: true,

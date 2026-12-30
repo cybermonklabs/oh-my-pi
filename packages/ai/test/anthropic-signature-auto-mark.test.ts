@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -232,7 +233,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 			return successRequest() as never;
 		});
 
-		const stream = streamAnthropic(model, priorTurnContext, {
+		const stream = streamAnthropic(model, toProviderContext(priorTurnContext, model), {
 			apiKey: "sk-ant-test",
 			providerSessionState,
 		});
@@ -277,7 +278,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 			return successRequest() as never;
 		});
 
-		const stream = streamAnthropic(model, priorTurnContext, {
+		const stream = streamAnthropic(model, toProviderContext(priorTurnContext, model), {
 			apiKey: "sk-ant-test",
 			providerSessionState,
 		});
@@ -314,7 +315,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 			replayUnsignedThinkingDisabled: true,
 		} as ProviderSessionState);
 
-		const stream = streamAnthropic(model, priorTurnContext, {
+		const stream = streamAnthropic(model, toProviderContext(priorTurnContext, model), {
 			apiKey: "sk-ant-test",
 			providerSessionState,
 		});
@@ -349,7 +350,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 		});
 
 		const run = async () => {
-			const stream = streamAnthropic(prefixModel, prefixBoundContext, {
+			const stream = streamAnthropic(prefixModel, toProviderContext(prefixBoundContext, prefixModel), {
 				apiKey: "sk-ant-test",
 				providerSessionState,
 			});
@@ -381,7 +382,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 			} as never;
 		});
 
-		const stream = streamAnthropic(prefixModel, prefixBoundContext, {
+		const stream = streamAnthropic(prefixModel, toProviderContext(prefixBoundContext, prefixModel), {
 			apiKey: "sk-ant-test",
 			providerSessionState,
 			anthropicPrefixMismatchBehavior: "error",
@@ -412,7 +413,7 @@ describe("#4297 anthropic-messages runtime signing auto-mark", () => {
 			} as never;
 		});
 
-		const stream = streamAnthropic(model, priorTurnContext, {
+		const stream = streamAnthropic(model, toProviderContext(priorTurnContext, model), {
 			apiKey: "sk-ant-test",
 			providerSessionState,
 		});

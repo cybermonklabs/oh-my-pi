@@ -19,6 +19,7 @@ import {
 	type Context,
 	type Model,
 	type ModelSpec,
+	type ProviderContext,
 	registerCustomApi,
 } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -698,7 +699,9 @@ function providerModel(fields: { baseUrl: string; headers?: Record<string, strin
 }
 
 /** Streams for {@link SECRET_MODEL_API}: yields when offered `yield`, else answers; records each call's model. */
-function answeringStream(models: Model<Api>[]): (model: Model<Api>, context: Context) => AssistantMessageEventStream {
+function answeringStream(
+	models: Model<Api>[],
+): (model: Model<Api>, context: ProviderContext) => AssistantMessageEventStream {
 	return (model, context) => {
 		models.push(model);
 		const stream = new AssistantMessageEventStream();

@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -139,7 +140,8 @@ it("resumes from the latest replay-safe checkpoint after an incomplete stream", 
 
 	try {
 		const delays: number[] = [];
-		const response = streamCursor(makeModel(`http://127.0.0.1:${address.port}`), context, {
+		const requestModel = makeModel(`http://127.0.0.1:${address.port}`);
+		const response = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			providerRetryWait: async delayMs => {
 				delays.push(delayMs);
@@ -212,7 +214,7 @@ it.each([
 	});
 
 	try {
-		const response = streamCursor(model, context, {
+		const response = streamCursor(model, toProviderContext(context, model), {
 			apiKey: "not-a-secret",
 			providerRetryWait: async () => {
 				if (holdIn === "backoff") held = true;
@@ -335,7 +337,8 @@ async function runStaleCheckpointScenario(dropAfterResult: boolean) {
 
 	try {
 		let handlerRuns = 0;
-		const response = streamCursor(makeModel(`http://127.0.0.1:${address.port}`), context, {
+		const requestModel = makeModel(`http://127.0.0.1:${address.port}`);
+		const response = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			providerRetryWait: async () => {},
 			execHandlers: {

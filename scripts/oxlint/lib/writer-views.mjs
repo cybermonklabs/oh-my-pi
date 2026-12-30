@@ -136,11 +136,12 @@ export function managerAliasTracker() {
 /**
  * Per class: its file and the private fields that hold the full type of an object whose view the class also holds
  * (`AgentSession.#journal` beside `sessionManager`, `#jobEnder` beside `#asyncJobManager`, `#ownedAsyncJobManager`,
- * the manager the session owns and disposes; `TurnRecovery.#leafWriter` beside its host's `sessionManager`).
+ * the manager the session owns and disposes; `RecoveryJournal.#leafWriter`, the one writer of the recovery and retry
+ * rows, beside the `sessionManager` view that TurnRecovery's host holds).
  */
 export const WRITER_FIELDS = {
 	AgentSession: { file: SESSION_FILE, fields: ["#journal", "#jobEnder", "#ownedAsyncJobManager"] },
-	TurnRecovery: { file: RECOVERY_FILE, fields: ["#leafWriter"] },
+	RecoveryJournal: { file: RECOVERY_FILE, fields: ["#leafWriter"] },
 };
 
 /** The writer fields of the classes declared in `file`. */

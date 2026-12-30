@@ -37,6 +37,7 @@ import {
 } from "../utils/stream-markup-healing";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { providerRequestContext } from "../provider-context";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -824,6 +825,6 @@ const streamOllamaOnce = (
 
 /** Retry EOS-only Ollama completions before the agent loop sees an empty stop. */
 export const streamOllama: StreamFunction<"ollama-chat"> = (model, context, options) =>
-	withReplaySafeStreamRetry(model, context, options, streamOllamaOnce, {
+	withReplaySafeStreamRetry(model, providerRequestContext(context, model), options, streamOllamaOnce, {
 		retryEmptyCompletion: true,
 	});

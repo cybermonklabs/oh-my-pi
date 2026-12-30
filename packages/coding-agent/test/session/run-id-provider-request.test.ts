@@ -1,7 +1,7 @@
 /**
  * A run's id (`runId`) is omp's own record of which run wrote an assistant turn or a tool result. Every copy of a
  * run's message keeps it, the session file included, and no provider request carries it: the stream entries hand a
- * provider each message without omp's local fields (`toProviderContext`), and a message that records one does not
+ * provider each message built from its role's provider fields alone (`toProviderContext`), and a message that records one does not
  * type-check as a provider message. The gateway case drives a real `AgentSession` through `streamSimple` over the
  * pi-native transport, which serializes its whole context into the POST, against a fake gateway.
  */
@@ -154,12 +154,15 @@ test("a message that records a run id does not type-check as a provider message"
 		timestamp: 1,
 		runId: "21a753c9-75a2-47ec-aa11-98d1d72103df",
 	};
-	// @ts-expect-error `runId` is a local field (`LOCAL_MESSAGE_FIELDS`): no provider message carries one.
+	// @ts-expect-error `runId` is not a provider field (`PROVIDER_MESSAGE_FIELDS`): no provider message carries one.
 	const direct: ProviderMessage = result;
 	expect(runId(direct)).toBe("21a753c9-75a2-47ec-aa11-98d1d72103df");
 	// The one way to a provider message: the stream entries' projection, which leaves the caller's message as it is.
-	const [sent] = toProviderContext({ messages: [result] }).messages;
-	expect(sent).toEqual({ ...result, runId: undefined });
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Missing bundled model");
+	const [sent] = toProviderContext({ messages: [result] }, model).messages;
+	// Every field of the result but its run id, compared as plain data (no provider message type names a run id).
+	expect<unknown>(sent).toEqual({ ...result, runId: undefined });
 	expect(sent && "runId" in sent).toBe(false);
 	expect(runId(result)).toBe("21a753c9-75a2-47ec-aa11-98d1d72103df");
 });

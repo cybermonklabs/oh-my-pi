@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { FetchImpl, Message, Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -142,7 +143,7 @@ function runLoop(fetch: FetchImpl, calls: string[], signal?: AbortSignal) {
 		},
 		signal,
 		(_model, context, options) =>
-			streamAnthropic(fable, context, {
+			streamAnthropic(fable, toProviderContext(context, fable), {
 				apiKey: "sk-ant-test",
 				thinkingEnabled: true,
 				fallbacks: [{ model: "claude-opus-4-8" }],

@@ -10,6 +10,7 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { providerRequestContext } from "@oh-my-pi/pi-ai/provider-context";
 import { isTinyLocalModelKey } from "./models";
 import { tinyModelClient } from "./title-client";
 import type { TinyChatMessage } from "./title-protocol";
@@ -169,7 +170,12 @@ export function streamLocalInferenceSimple(
 
 /** Register the local-inference transport with the shared API registry. */
 export function registerLocalInferenceApi(): void {
-	registerCustomApi(LOCAL_INFERENCE_API, streamLocalInferenceSimple, LOCAL_INFERENCE_SOURCE, undefined, {
-		readsDispatchHoldAtWire: true,
-	});
+	// The registered route gets the provider-only context; the tiny worker reads a plain copy of it.
+	registerCustomApi(
+		LOCAL_INFERENCE_API,
+		(model, context, options) => streamLocalInferenceSimple(model, providerRequestContext(context, model), options),
+		LOCAL_INFERENCE_SOURCE,
+		undefined,
+		{ readsDispatchHoldAtWire: true },
+	);
 }

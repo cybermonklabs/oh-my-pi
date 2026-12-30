@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import {
 	bedrockTestModel,
@@ -25,7 +25,8 @@ describe("amazon-bedrock requestMetadata", () => {
 	it("merges model tags with per-call tags, per-call winning on collision", async () => {
 		const seen: { body?: unknown } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model({ team: "growth", environment: "prod" }), context, {
+			const requestModel = model({ team: "growth", environment: "prod" });
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				requestMetadata: { environment: "staging", run: "42" },
@@ -40,7 +41,8 @@ describe("amazon-bedrock requestMetadata", () => {
 	it("drops malformed entries but keeps well-formed siblings", async () => {
 		const seen: { body?: unknown } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, {
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				requestMetadata: {
@@ -61,7 +63,8 @@ describe("amazon-bedrock requestMetadata", () => {
 		const many: Record<string, string> = {};
 		for (let i = 0; i < 17; i++) many[`k${i}`] = `v${i}`;
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, {
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				requestMetadata: many,
@@ -76,7 +79,8 @@ describe("amazon-bedrock requestMetadata", () => {
 	it("validates onPayload-injected tags after the hook, keeping valid siblings", async () => {
 		const seen: { body?: unknown } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, {
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				onPayload: payload => ({
@@ -94,7 +98,11 @@ describe("amazon-bedrock requestMetadata", () => {
 	it("omits requestMetadata entirely when nothing is set anywhere", async () => {
 		const seen: { body?: unknown } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, { region: "us-east-1", fetch: capturingBedrockFetch(seen) });
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
+				region: "us-east-1",
+				fetch: capturingBedrockFetch(seen),
+			});
 			await stream.result();
 		});
 

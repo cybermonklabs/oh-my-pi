@@ -5,9 +5,11 @@ import type {
 	CursorExecHandlers,
 	ImageContent,
 	Message,
+	ProviderContext,
 	TextContent,
 	ToolCall,
 } from "../types";
+import { keepProviderTurnCredential } from "../provider-context";
 import { getStreamingPartialJson, setStreamingPartialJson } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
 import glyphNotice from "./glyph-notice.md" with { type: "text" };
@@ -24,12 +26,12 @@ const GLYPH_PENDING_TAIL = /⟦(?:U[0-9a-fA-F]{0,6}|E)?$/uy;
 
 const kGlyphEncoded = Symbol("provider.context.glyphEncoded");
 
-interface GlyphEncodedContext extends Context {
-	[kGlyphEncoded]: true;
+interface GlyphEncodedContext {
+	readonly [kGlyphEncoded]: true;
 }
 
 /** Per-request glyph codec applied at the provider wire boundary. */
-export interface GlyphCodec<C extends Context = Context> {
+export interface GlyphCodec<C extends Context | ProviderContext = Context> {
 	/** Context with model-bound glyphs encoded and one conditional convention notice. */
 	context: C;
 	/** Decodes glyph tokens live: text and tool-call deltas, partial snapshots, completed tool calls, and the terminal message. */
@@ -58,7 +60,7 @@ export function decodeGlyphText(text: string): string {
  * Encode a context for the provider wire without mutating stored history.
  * Reapplying it to the returned branded context is an inert identity pass.
  */
-export function applyGlyphCodec<C extends Context>(context: C): GlyphCodec<C> {
+export function applyGlyphCodec<C extends Context | ProviderContext>(context: C): GlyphCodec<C> {
 	if (isGlyphEncodedContext(context)) {
 		return {
 			context,
@@ -72,7 +74,6 @@ export function applyGlyphCodec<C extends Context>(context: C): GlyphCodec<C> {
 	let noticeAdded = false;
 	let systemPrompt = context.systemPrompt;
 	let tools = context.tools;
-	let messages: Message[] = context.messages;
 
 	// Context.systemPrompt is typed string[], but legacy (earendil-works)
 	// extensions pass a bare string; provider paths tolerate it via
@@ -109,27 +110,30 @@ export function applyGlyphCodec<C extends Context>(context: C): GlyphCodec<C> {
 		tools = output;
 	}
 
-	for (const [index, message] of context.messages.entries()) {
+	const sourceMessages: readonly Message[] = context.messages;
+	let encodedMessages: Message[] | undefined;
+	for (const [index, message] of sourceMessages.entries()) {
 		const encoded = encodeMessage(message);
 		if (encoded === message) continue;
 		active = true;
-		if (messages === context.messages) messages = [...context.messages];
-		messages[index] = noticeAdded ? encoded : encodeMessageWithNotice(message);
+		encodedMessages ??= [...sourceMessages];
+		encodedMessages[index] = noticeAdded ? encoded : encodeMessageWithNotice(message);
 		noticeAdded = true;
 	}
+	const messages = encodedMessages ?? sourceMessages;
 
-	const encodedContext: GlyphEncodedContext = {
+	const encodedContext = {
 		...context,
 		...(systemPrompt === undefined ? {} : { systemPrompt }),
 		...(tools === undefined ? {} : { tools }),
 		messages,
-		[kGlyphEncoded]: true,
+		[kGlyphEncoded]: true as const,
 	};
 	let cursorHandlersWrapped = false;
 	return {
 		// The encoded messages are the given ones with only their text replaced, so they keep the given shape (a
-		// `ProviderContext` stays one).
-		context: encodedContext as GlyphEncodedContext & C,
+		// `ProviderContext` stays one, its brand spread over from `context`).
+		context: encodedContext as unknown as GlyphEncodedContext & C,
 		wrap(inner) {
 			return active || cursorHandlersWrapped ? wrapGlyphStream(inner) : inner;
 		},
@@ -159,7 +163,7 @@ function appendGlyphNotice(text: string): string {
 	return `${text}\n\n${glyphNotice}`;
 }
 
-function isGlyphEncodedContext(context: Context): context is GlyphEncodedContext {
+function isGlyphEncodedContext<C extends Context | ProviderContext>(context: C): context is C & GlyphEncodedContext {
 	return kGlyphEncoded in context;
 }
 
@@ -269,7 +273,11 @@ function transformMessage(message: Message, transform: GlyphTextTransform): Mess
 		}
 		case "assistant": {
 			const content = transformAssistantContent(message.content, transform);
-			return content === message.content ? message : { ...message, content };
+			if (content === message.content) return message;
+			const copy = { ...message, content };
+			// The projection keeps a turn's credential id beside it, not on it: the copy keeps it beside itself too.
+			keepProviderTurnCredential(message, copy);
+			return copy;
 		}
 	}
 }

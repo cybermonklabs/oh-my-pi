@@ -22,7 +22,7 @@ import {
 import { streamOpenAIAnthropicShim } from "@oh-my-pi/pi-ai/providers/openai-anthropic-shim";
 import { resolveOpenAIReasoningEffortFallback } from "@oh-my-pi/pi-ai/providers/openai-reasoning-fallback";
 import * as registerBuiltins from "@oh-my-pi/pi-ai/providers/register-builtins";
-import { completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { completeSimple, stream, streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -161,8 +161,9 @@ describe("a refusal at the wire, after the payload hook", () => {
 			let hookRan = false;
 			const { hold, refusal, refusals } = staleHold(() => hookRan);
 			const started = performance.now();
+			const apple = model("apple-foundation-models", "apple", "");
 			const got = await reached(
-				streamAppleFoundationModels(model("apple-foundation-models", "apple", ""), context, {
+				streamAppleFoundationModels(apple, toProviderContext(context, apple), {
 					beforeDispatch: hold,
 					onPayload: () => {
 						hookRan = true;
@@ -680,7 +681,7 @@ describe("a provider that routes to another provider hands it the hold", () => {
 			if (!target) throw new Error(`GitLab Duo model ${alias} is missing`);
 			const spy = spyOn(registerBuiltins, routed);
 			const hold = openHold();
-			await streamGitLabDuo(target, context, {
+			await streamGitLabDuo(target, toProviderContext(context, target), {
 				apiKey: "gitlab-token",
 				beforeDispatch: hold,
 				onPayload: stop,
@@ -709,7 +710,8 @@ describe("a provider that routes to another provider hands it the hold", () => {
 		test(`Factory Droid ${wire} wire → ${routed}`, async () => {
 			const spy = spyOn(registerBuiltins, routed);
 			const hold = openHold();
-			await streamFactoryDroid(droidModel(), context, {
+			const droid = droidModel();
+			await streamFactoryDroid(droid, toProviderContext(context, droid), {
 				apiKey: WORKOS_TOKEN,
 				fetch: captureFetch([], [...chunks]),
 				beforeDispatch: hold,
@@ -723,7 +725,8 @@ describe("a provider that routes to another provider hands it the hold", () => {
 	test("Factory Droid generate wire → streamFactoryDroidGemini", async () => {
 		const spy = spyOn(droidGemini, "streamFactoryDroidGemini");
 		const hold = openHold();
-		await streamFactoryDroid(gemini(), context, {
+		const droid = gemini();
+		await streamFactoryDroid(droid, toProviderContext(context, droid), {
 			apiKey: WORKOS_TOKEN,
 			fetch: captureFetch([], geminiChunks("OK")),
 			beforeDispatch: hold,
@@ -741,9 +744,10 @@ describe("a provider that routes to another provider hands it the hold", () => {
 		test(`the OpenAI/Anthropic shim (Kimi, Synthetic), ${format} format → ${routed}`, async () => {
 			const spy = spyOn(registerBuiltins, routed);
 			const hold = openHold();
+			const shim = model("openai-completions", "wire-probe-shim", "https://shim.invalid/v1");
 			await streamOpenAIAnthropicShim(
-				model("openai-completions", "wire-probe-shim", "https://shim.invalid/v1"),
-				context,
+				shim,
+				toProviderContext(context, shim),
 				{ apiKey: "shim-key", format, beforeDispatch: hold, onPayload: stop, fetch: fakeWire().fetch },
 				{ anthropicBaseUrl: "https://shim.invalid/anthropic", defaultFormat: "openai" },
 			).result();

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, FetchImpl, Message, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -67,9 +68,10 @@ async function roundTrip(
 ): Promise<{ assistant: AssistantMessage; replayed: Record<string, unknown> }> {
 	const payloads: unknown[] = [];
 	const fetchMock = createFetch(firstTurn, payloads);
+	const requestModel = liteLLMModel();
 	const assistant = await streamOpenAICompletions(
-		liteLLMModel(),
-		{ messages: [userMessage] },
+		requestModel,
+		toProviderContext({ messages: [userMessage] }, requestModel),
 		{ apiKey: "k", fetch: fetchMock },
 	).result();
 	const toolCall = assistant.content.find(block => block.type === "toolCall");
@@ -84,7 +86,7 @@ async function roundTrip(
 	};
 	await streamOpenAICompletions(
 		replayModel,
-		{ messages: [userMessage, assistant, toolResult] },
+		toProviderContext({ messages: [userMessage, assistant, toolResult] }, replayModel),
 		{ apiKey: "k", fetch: fetchMock },
 	).result();
 	const messages = Reflect.get(payloads[1] as object, "messages");

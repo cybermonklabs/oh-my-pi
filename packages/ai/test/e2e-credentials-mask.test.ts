@@ -14,7 +14,7 @@ import { getClaudeCodeUserAgent } from "@oh-my-pi/pi-ai/providers/claude-code-fi
 import { coworkFetch } from "@oh-my-pi/pi-ai/providers/cowork-fetch";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { stream } from "@oh-my-pi/pi-ai/stream";
+import { stream, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -499,7 +499,7 @@ describe("a secret e2eApiKey gave out", () => {
 					for (let reply = 1; reply <= 3; reply++) {
 						const response = streamOpenAIResponses(
 							model,
-							{ messages: [{ role: "user", content: "test", timestamp: 1 }] },
+							toProviderContext({ messages: [{ role: "user", content: "test", timestamp: 1 }] }, model),
 							{
 								apiKey: key,
 								preferWebsockets: websocket,

@@ -45,6 +45,7 @@ export const FULL_CARRIERS = new Set([
 	"FilesystemReadOptions",
 	"ForeignSessionStore",
 	"FsNode",
+	"HeldTranscript",
 	"HistoryProtocolHandler",
 	"HostNode",
 	"InternalUrlFilesystemOptions",

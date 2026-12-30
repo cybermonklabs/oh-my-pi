@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { retriable } from "@oh-my-pi/pi-ai/error";
 import { bedrockStreamExceptionStatus, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { crc32 } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -89,7 +90,11 @@ async function failWithFrame(frame: Uint8Array): Promise<AssistantMessage> {
 			),
 	) as unknown as typeof fetch;
 
-	const stream = streamBedrock(model(), context, { bearerToken: "test-token", fetch: fetchMock });
+	const requestModel = model();
+	const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
+		bearerToken: "test-token",
+		fetch: fetchMock,
+	});
 	for await (const event of stream) {
 		if (event.type === "error") return event.error;
 	}

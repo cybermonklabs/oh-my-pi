@@ -1,3 +1,4 @@
+import { keepProviderTurnCredential, providerTurnCredentialId } from "../provider-context";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
@@ -336,7 +337,7 @@ function deduplicateToolCallIds(
 		}
 
 		if (!contentChanged) return msg;
-		return { ...msg, content };
+		return withTurnCredential(msg, { ...msg, content });
 	});
 
 	return { messages: transformed, realToolResultsById, validToolUseIds };
@@ -473,7 +474,9 @@ function sanitizeMalformedToolCalls(messages: Message[], model: Model): Message[
 				filtered.push(block);
 			}
 			if (filtered.length === 0) continue;
-			result.push(filtered.length === msg.content.length ? msg : { ...msg, content: filtered });
+			result.push(
+				filtered.length === msg.content.length ? msg : withTurnCredential(msg, { ...msg, content: filtered }),
+			);
 			continue;
 		}
 		if (msg.role === "toolResult") {
@@ -599,9 +602,20 @@ export function latestHistoryRewriteAt(messages: readonly HistoryRewriteMarker[]
 }
 
 /**
+ * `copy`, a copy of the assistant turn `turn`, still answering {@link providerTurnCredentialId}: the projection keeps
+ * the credential id a turn was minted with beside the turn and never on it, so every copy a request makes of a turn
+ * must keep it beside itself too, or the copy's reasoning rides a request that another credential signs.
+ */
+function withTurnCredential<T extends object>(turn: AssistantMessage, copy: T): T {
+	keepProviderTurnCredential(turn, copy);
+	return copy;
+}
+
+/**
  * Whether `model`'s request unbinds `turn`'s reasoning (thinking and redacted
  * thinking). It is bound to the credential that minted it, so a signing
- * Anthropic target reached with another `credentialId` drops it; unknown
+ * Anthropic target reached with another `credentialId` (the turn's own, or the one
+ * the projection kept beside it: `providerTurnCredentialId`) drops it; unknown
  * provenance on either side keeps legacy replay for imported and older
  * sessions. On a prefix-bound target (`thinking.prefixBinding`) it is also
  * bound to the history before it, so a rewrite of that history at or after
@@ -616,9 +630,9 @@ function unbindsThinking(
 	const foreignCredential =
 		isAnthropicMessagesModel(model) &&
 		model.compat.signingEndpoint === true &&
-		turn.credentialId !== undefined &&
 		credentialId !== undefined &&
-		turn.credentialId !== credentialId;
+		providerTurnCredentialId(turn) !== undefined &&
+		providerTurnCredentialId(turn) !== credentialId;
 	return (
 		foreignCredential ||
 		(model.thinking?.prefixBinding === true &&
@@ -666,7 +680,7 @@ export function withoutUnreplayedBlocks(
 			content?.push(block);
 		}
 	}
-	return content ? { ...turn, content } : turn;
+	return content ? withTurnCredential(turn, { ...turn, content }) : turn;
 }
 
 /** Whether `msg` carries mid-conversation Anthropic request controls (`clearAt`, `effort`, `toolChanges`). */
@@ -1082,7 +1096,7 @@ function redactSensitiveCredentialsInAssistant(msg: AssistantMessage): Assistant
 		}
 		return block;
 	});
-	return changed ? { ...msg, content } : msg;
+	return changed ? withTurnCredential(msg, { ...msg, content }) : msg;
 }
 
 export function transformMessages<TApi extends Api>(
@@ -1509,10 +1523,7 @@ export function transformMessages<TApi extends Api>(
 			// sets hold every assistant id, never a partial build.
 			recordToolCallOriginScope(assistantMsg, transformedContent, responsesComponents, opaqueCompositeCallIds);
 
-			return {
-				...assistantMsg,
-				content: transformedContent,
-			};
+			return withTurnCredential(assistantMsg, { ...assistantMsg, content: transformedContent });
 		}
 		return msg;
 	});

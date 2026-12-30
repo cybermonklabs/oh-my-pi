@@ -22,6 +22,7 @@ import {
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 	type Tool,
+	toProviderContext,
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
@@ -1796,7 +1797,7 @@ function buildOpenAiResponsesCompactionInput(
 ): Array<Record<string, unknown>> {
 	const input = buildResponsesInput({
 		model,
-		context: { messages },
+		context: toProviderContext({ messages }, model),
 		strictResponsesPairing: model.compat.strictResponsesPairing,
 		supportsImageDetailOriginal: openAiCompatSupportsImageDetailOriginal(model),
 		developerPromptChanges: isAppendOnlyModel(model),
@@ -2087,7 +2088,7 @@ export async function compact(
 				}
 				codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt: remoteSystemPrompt, messages, tools: summaryOptions.tools },
+					toProviderContext({ systemPrompt: remoteSystemPrompt, messages, tools: summaryOptions.tools }, model),
 					{
 						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
 						forceReasoningOff: summaryOptions.thinkingLevel === ThinkingLevel.Off,
@@ -2116,7 +2117,7 @@ export async function compact(
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
 						model,
-						{ messages: [message] },
+						toProviderContext({ messages: [message] }, model),
 						{ responsesLite: model.useResponsesLite },
 					);
 					retainedUserItems.push(...(userBody.input ?? []));
@@ -2271,7 +2272,7 @@ export async function compact(
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
 		const whole = buildOpenAiNativeHistory(
-			convertToLlm(remoteMessages),
+			toProviderContext({ messages: convertToLlm(remoteMessages) }, model).messages,
 			model,
 			previousReplacementHistory,
 			supportsOriginalDetail,
@@ -2282,7 +2283,7 @@ export async function compact(
 					() => sendV1(whole, !canCompactBeforeTail),
 					async () => {
 						const prefix = buildOpenAiNativeHistory(
-							convertToLlm(remotePrefixMessages),
+							toProviderContext({ messages: convertToLlm(remotePrefixMessages) }, model).messages,
 							model,
 							previousReplacementHistory,
 							supportsOriginalDetail,

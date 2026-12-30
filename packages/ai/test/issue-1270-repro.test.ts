@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { __resetVertexTokenCache } from "@oh-my-pi/pi-ai/providers/google-auth";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -41,7 +42,7 @@ describe("issue #1270: Vertex AI global endpoint", () => {
 		delete Bun.env.GOOGLE_APPLICATION_CREDENTIALS;
 
 		const urls: string[] = [];
-		const stream = streamGoogleVertex(model, context, {
+		const stream = streamGoogleVertex(model, toProviderContext(context, model), {
 			project: "vertex-project",
 			location: "global",
 			fetch: async input => {
@@ -81,7 +82,7 @@ describe("issue #1270: Vertex AI global endpoint", () => {
 		delete Bun.env.GOOGLE_APPLICATION_CREDENTIALS;
 
 		const urls: string[] = [];
-		const stream = streamGoogleVertex(model, context, {
+		const stream = streamGoogleVertex(model, toProviderContext(context, model), {
 			project: "vertex-project",
 			location,
 			fetch: async input => {

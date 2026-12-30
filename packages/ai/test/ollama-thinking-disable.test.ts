@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, Context, Tool, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { ollamaChatDropsOwnThinking, streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -78,7 +79,8 @@ describe("Ollama chat thinking controls", () => {
 			messages: [{ role: "user", content: "What is 17*23?", timestamp: 0 }],
 		};
 
-		await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			disableReasoning: true,
 			fetch: fetchMock,
@@ -106,7 +108,8 @@ describe("Ollama chat thinking controls", () => {
 			messages: [{ role: "user", content: "Continue the task.", timestamp: 0 }],
 		};
 
-		const result = await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		const result = await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -168,7 +171,8 @@ describe("Ollama chat thinking controls", () => {
 			tools: [tool],
 		};
 
-		await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -242,7 +246,8 @@ describe("Ollama chat thinking controls", () => {
 			],
 		};
 
-		await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -287,7 +292,8 @@ describe("Ollama chat thinking controls", () => {
 			],
 		};
 
-		await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -334,7 +340,8 @@ describe("Ollama chat thinking controls", () => {
 			messages: [{ role: "user", content: "Inspect the page", timestamp: now - 1 }, assistantMessage, toolResult],
 		};
 
-		await streamOllama(createReasoningOllamaModel(), context, {
+		const requestModel = createReasoningOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -386,7 +393,8 @@ describe("Ollama chat thinking controls", () => {
 			messages: [{ role: "user", content: "Inspect the page", timestamp: now - 1 }, assistantMessage, toolResult],
 		};
 
-		await streamOllama(createReasoningOllamaModel(["text", "image"]), context, {
+		const requestModel = createReasoningOllamaModel(["text", "image"]);
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -426,7 +434,7 @@ describe("Ollama chat sampling options", () => {
 			provider: "ollama",
 			baseUrl: "http://127.0.0.1:11434",
 		});
-		await streamOllama(selfHosted, context, {
+		await streamOllama(selfHosted, toProviderContext(context, selfHosted), {
 			apiKey: "test-key",
 			temperature: 0,
 			topP: 0.9,
@@ -455,7 +463,7 @@ describe("Ollama chat sampling options", () => {
 
 		const model = createReasoningOllamaModel();
 		model.omitMaxOutputTokens = true;
-		await streamOllama(model, context, {
+		await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			maxTokens: 1024,
 			fetch: fetchMock,
@@ -532,7 +540,10 @@ describe("Ollama assistant thinking history", () => {
 					},
 				],
 			};
-			const result = await streamOllama(model, context, { apiKey: "test-key", fetch: fetchMock }).result();
+			const result = await streamOllama(model, toProviderContext(context, model), {
+				apiKey: "test-key",
+				fetch: fetchMock,
+			}).result();
 			expect(result.stopReason).toBe("stop");
 			const assistantMessages = payload?.messages?.filter(message => message.role === "assistant");
 			expect(assistantMessages?.map(message => message.thinking)).toEqual(

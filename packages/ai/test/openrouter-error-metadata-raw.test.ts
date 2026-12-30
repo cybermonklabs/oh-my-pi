@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -53,21 +54,18 @@ function buildOpenRouterModel(api: "openrouter" | "openai-responses"): Model<"op
 
 describe("OpenRouter error metadata.raw (#10906)", () => {
 	it("surfaces the routed upstream's explanation alongside the generic 403 on chat completions", async () => {
+		const requestModel = buildOpenRouterModel("openrouter") as unknown as Model<"openai-completions">;
 		const message = await runToTerminal(
-			streamOpenAICompletions(
-				buildOpenRouterModel("openrouter") as unknown as Model<"openai-completions">,
-				context,
-				{
-					apiKey: "test-key",
-					fetch: create403Fetch({
-						error: {
-							message: "Access denied by security policy",
-							code: 403,
-							metadata: { raw: UPSTREAM_RAW, provider_name: "Anthropic" },
-						},
-					}),
-				},
-			),
+			streamOpenAICompletions(requestModel, toProviderContext(context, requestModel), {
+				apiKey: "test-key",
+				fetch: create403Fetch({
+					error: {
+						message: "Access denied by security policy",
+						code: 403,
+						metadata: { raw: UPSTREAM_RAW, provider_name: "Anthropic" },
+					},
+				}),
+			}),
 		);
 
 		expect(message.errorStatus).toBe(403);
@@ -78,21 +76,18 @@ describe("OpenRouter error metadata.raw (#10906)", () => {
 	});
 
 	it("surfaces the routed upstream's explanation on the responses API too", async () => {
+		const requestModel = buildOpenRouterModel("openai-responses") as unknown as Model<"openai-responses">;
 		const message = await runToTerminal(
-			streamOpenAIResponses(
-				buildOpenRouterModel("openai-responses") as unknown as Model<"openai-responses">,
-				context,
-				{
-					apiKey: "test-key",
-					fetch: create403Fetch({
-						error: {
-							message: "Access denied by security policy",
-							code: 403,
-							metadata: { raw: UPSTREAM_RAW, provider_name: "Anthropic" },
-						},
-					}),
-				},
-			),
+			streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
+				apiKey: "test-key",
+				fetch: create403Fetch({
+					error: {
+						message: "Access denied by security policy",
+						code: 403,
+						metadata: { raw: UPSTREAM_RAW, provider_name: "Anthropic" },
+					},
+				}),
+			}),
 		);
 
 		expect(message.errorStatus).toBe(403);
@@ -101,17 +96,14 @@ describe("OpenRouter error metadata.raw (#10906)", () => {
 	});
 
 	it("does not append a bare status line when the 403 carries no upstream detail", async () => {
+		const requestModel = buildOpenRouterModel("openrouter") as unknown as Model<"openai-completions">;
 		const message = await runToTerminal(
-			streamOpenAICompletions(
-				buildOpenRouterModel("openrouter") as unknown as Model<"openai-completions">,
-				context,
-				{
-					apiKey: "test-key",
-					fetch: create403Fetch({
-						error: { message: "Access denied by security policy", code: 403 },
-					}),
-				},
-			),
+			streamOpenAICompletions(requestModel, toProviderContext(context, requestModel), {
+				apiKey: "test-key",
+				fetch: create403Fetch({
+					error: { message: "Access denied by security policy", code: 403 },
+				}),
+			}),
 		);
 
 		expect(message.errorMessage).toContain("Access denied by security policy");

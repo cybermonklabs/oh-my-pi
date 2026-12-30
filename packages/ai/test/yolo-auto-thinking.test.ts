@@ -4,6 +4,7 @@ import { buildModel } from "../../catalog/src/build";
 import { Effort } from "../../catalog/src/effort";
 import { seedModels } from "../../catalog/src/compat/providers";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { toProviderContext } from "../src/stream";
 
 const seed = seedModels("yolo-auto").find(entry => entry.id === "qwen3.8-27b");
 if (!seed) throw new Error("Yolo-Auto qwen3.8-27b seed missing");
@@ -40,7 +41,11 @@ async function outgoingBody(options: {
 	disableReasoning?: boolean;
 }): Promise<Record<string, unknown>> {
 	const { bodies, fetch } = captureRequest();
-	await streamOpenAICompletions(model, context, { apiKey: "yolo-test-key", fetch, ...options }).result();
+	await streamOpenAICompletions(model, toProviderContext(context, model), {
+		apiKey: "yolo-test-key",
+		fetch,
+		...options,
+	}).result();
 	const body = bodies[0];
 	if (!body) throw new Error("Yolo-Auto request was not captured");
 	return body;

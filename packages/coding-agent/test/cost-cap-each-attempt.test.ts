@@ -30,6 +30,7 @@ import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -117,67 +118,75 @@ const CALLERS: Caller[] = [
 	{
 		name: "Ollama /api/chat (streamOllama)",
 		attempts: 5,
-		run: fetch =>
-			streamOllama(
-				testModel("ollama-chat", "ollama-cloud", "gpt-oss:120b", "https://ollama.com") as Model<"ollama-chat">,
-				context,
-				{ apiKey: "not-a-secret", fetch, providerRetryWait: async () => {} },
-			)
+		run: fetch => {
+			const model = testModel(
+				"ollama-chat",
+				"ollama-cloud",
+				"gpt-oss:120b",
+				"https://ollama.com",
+			) as Model<"ollama-chat">;
+			return streamOllama(model, toProviderContext(context, model), {
+				apiKey: "not-a-secret",
+				fetch,
+				providerRetryWait: async () => {},
+			})
 				.result()
-				.then(replyEnding),
+				.then(replyEnding);
+		},
 	},
 	{
 		name: "Bedrock (streamBedrock)",
 		attempts: 5,
-		run: fetch =>
-			streamBedrock(
-				testModel(
-					"bedrock-converse-stream",
-					"amazon-bedrock",
-					"openai.gpt-oss-120b-1:0",
-					"https://bedrock-runtime.us-east-1.amazonaws.com",
-				) as Model<"bedrock-converse-stream">,
-				context,
-				{ bearerToken: "test-token", fetch, maxTokens: 16 },
-			)
+		run: fetch => {
+			const model = testModel(
+				"bedrock-converse-stream",
+				"amazon-bedrock",
+				"openai.gpt-oss-120b-1:0",
+				"https://bedrock-runtime.us-east-1.amazonaws.com",
+			) as Model<"bedrock-converse-stream">;
+			return streamBedrock(model, toProviderContext(context, model), {
+				bearerToken: "test-token",
+				fetch,
+				maxTokens: 16,
+			})
 				.result()
-				.then(replyEnding),
+				.then(replyEnding);
+		},
 	},
 	{
 		name: "Codex /responses over HTTP (streamOpenAICodexResponses)",
 		attempts: 6,
-		run: fetch =>
-			streamOpenAICodexResponses(
-				testModel("openai-codex-responses", "openai-codex", "gpt-6-sol", "https://api.openai.com/v1", {
-					reasoning: true,
-					preferWebsockets: false,
-				}) as Model<"openai-codex-responses">,
-				context,
-				{ apiKey: codexToken("acct-each-attempt"), fetch },
-			)
+		run: fetch => {
+			const model = testModel("openai-codex-responses", "openai-codex", "gpt-6-sol", "https://api.openai.com/v1", {
+				reasoning: true,
+				preferWebsockets: false,
+			}) as Model<"openai-codex-responses">;
+			return streamOpenAICodexResponses(model, toProviderContext(context, model), {
+				apiKey: codexToken("acct-each-attempt"),
+				fetch,
+			})
 				.result()
-				.then(replyEnding),
+				.then(replyEnding);
+		},
 	},
 	{
 		name: "Gemini CLI on Antigravity's daily and sandbox endpoints (streamGoogleGeminiCli)",
 		attempts: 5,
-		run: fetch =>
-			streamGoogleGeminiCli(
-				testModel(
-					"google-gemini-cli",
-					"google-antigravity",
-					"gpt-oss-120b-medium",
-					GEMINI_DAILY,
-				) as Model<"google-gemini-cli">,
-				context,
-				{
-					apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-					antigravityEndpointMode: "auto",
-					fetch,
-				},
-			)
+		run: fetch => {
+			const model = testModel(
+				"google-gemini-cli",
+				"google-antigravity",
+				"gpt-oss-120b-medium",
+				GEMINI_DAILY,
+			) as Model<"google-gemini-cli">;
+			return streamGoogleGeminiCli(model, toProviderContext(context, model), {
+				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+				antigravityEndpointMode: "auto",
+				fetch,
+			})
 				.result()
-				.then(replyEnding),
+				.then(replyEnding);
+		},
 	},
 	{
 		name: "the shared OpenAI-compatible SSE post (postOpenAIStream)",

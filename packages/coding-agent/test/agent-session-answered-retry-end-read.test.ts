@@ -399,16 +399,19 @@ describe("the end of a retry whose read of the stored branch throws", () => {
 	);
 
 	// The run's terminal step still runs after the close (its rejection no longer aborts the route), and leaves the
-	// turn the user was told of unwritten: the user gets the one notice.
+	// turn the user was told of unwritten: the user gets one notice for it. The first policy call's read is refused
+	// too, so the policy does not write the first attempt's failed turn either, and names it in a notice of its own.
 	it("names in its warning the failed turn a spent budget's close did not write", async () => {
 		const run = await spentBudgetRun(true);
 		expect(run.refused.throws).toBeGreaterThan(0);
 		expect(run.events.notices.map(({ level, source }) => ({ level, source }))).toEqual([
 			{ level: "warning", source: "retry" },
+			{ level: "warning", source: "retry" },
 		]);
-		expect(run.events.notices[0]?.message).toBe(
+		expect(run.events.notices.map(({ message }) => message)).toEqual([
+			`The attempt ended, but the session could not read the end of its saved conversation (${READ_REFUSED}). So it did not save the failed turn (${SERVER_ERROR}).`,
 			`The retry ended, but the session could not read the end of its saved conversation (${READ_REFUSED}). So it did not save the failed turn (Retry budget exhausted after 1 retry: ${SERVER_ERROR}).`,
-		);
+		]);
 	}, 60_000);
 
 	// The close's persistence checks before an append read the session too, when its index of written turns must be

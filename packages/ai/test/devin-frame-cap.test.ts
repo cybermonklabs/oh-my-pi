@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
@@ -64,7 +65,10 @@ describe("streamDevin frame length cap", () => {
 			);
 		}) as typeof fetch;
 
-		const stream = streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl });
+		const stream = streamDevin(devinModel, toProviderContext(context, devinModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		});
 		const result = await stream.result();
 
 		expect(result.stopReason).toBe("error");
@@ -94,7 +98,10 @@ describe("streamDevin frame length cap", () => {
 			);
 		}) as typeof fetch;
 
-		const stream = streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl });
+		const stream = streamDevin(devinModel, toProviderContext(context, devinModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		});
 		let errorEvent:
 			| {
 					type: "error";

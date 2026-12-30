@@ -36,6 +36,7 @@ import type {
 	DispatchHold,
 	FetchImpl,
 	Model,
+	ProviderContext,
 	ProviderSessionState,
 	RawSseEvent,
 	ServiceTier,
@@ -170,6 +171,7 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
+import { providerRequestContext, toProviderContext } from "../provider-context";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -1397,7 +1399,12 @@ async function buildCodexRequestContext(
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
 	const promptCacheKey = getOpenAIPromptCacheKey(options);
-	const transformedBody = await buildTransformedCodexRequestBody(model, context, options, promptCacheKey);
+	const transformedBody = await buildTransformedCodexRequestBody(
+		model,
+		toProviderContext(context, model),
+		options,
+		promptCacheKey,
+	);
 	return createCodexRequestContext(model, transformedBody, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
@@ -1424,11 +1431,12 @@ function codexReasoningControls(
 /** Serialize normal Codex turns and V2 compaction with the same cacheable prefix. */
 export async function buildTransformedCodexRequestBody(
 	model: Model<"openai-codex-responses">,
-	context: Context,
+	providerContext: ProviderContext,
 	options: OpenAICodexResponsesOptions | undefined,
 	promptCacheKey = getOpenAIPromptCacheKey(options),
 	inputPrefix?: InputItem[],
 ): Promise<RequestBody> {
+	const context = providerRequestContext(providerContext, model);
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
 		model: model.requestModelId ?? model.id,
@@ -3291,9 +3299,10 @@ class CodexStreamProcessor {
 
 export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"> = (
 	model: Model<"openai-codex-responses">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: OpenAICodexResponsesOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {

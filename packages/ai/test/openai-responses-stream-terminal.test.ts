@@ -12,6 +12,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
@@ -923,7 +924,7 @@ describe("processResponsesStream: terminal events", () => {
 		});
 		const upstream = streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 0 }] }, model),
 			{ apiKey: "test-key", fetch: fetchImpl },
 		);
 

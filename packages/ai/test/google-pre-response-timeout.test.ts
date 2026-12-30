@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -57,7 +58,7 @@ describe("native Google stream pre-response timeout", () => {
 			return promise;
 		});
 
-		const result = await streamGoogle(model, context, {
+		const result = await streamGoogle(model, toProviderContext(context, model), {
 			apiKey: "test",
 			fetch,
 			streamFirstEventTimeoutMs: 50,
@@ -91,7 +92,7 @@ describe("native Google stream pre-response timeout", () => {
 			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 		});
 
-		const result = await streamGoogle(model, context, {
+		const result = await streamGoogle(model, toProviderContext(context, model), {
 			apiKey: "test",
 			fetch,
 			streamFirstEventTimeoutMs: 50,

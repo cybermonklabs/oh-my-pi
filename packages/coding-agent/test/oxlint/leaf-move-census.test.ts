@@ -1,6 +1,6 @@
 /**
- * omp/leaf-move-census (scripts/oxlint/rules/leaf-move-census.mjs): every member of AgentSession and TurnRecovery
- * that moves the active leaf through its session manager is in the census, classified apply, keep or delegates, and
+ * omp/leaf-move-census (scripts/oxlint/rules/leaf-move-census.mjs): every member of AgentSession, TurnRecovery and
+ * RecoveryJournal that moves the active leaf through its session manager is in the census, classified apply, keep or delegates, and
  * no other code of packages/coding-agent/src moves it. The rule reads syntax: a name only the session manager declares
  * (`resetLeaf`, `appendMessageToBranch`, …) is a move on any receiver, and `branch` or `fork` is one on a writer field
  * (`this.#journal`) or on a receiver named as a session manager (`sessionManager`, `config.sessionManager`, `manager`). Real oxlint over scripts/oxlint/fixtures/leaf-move-census: each planted mover in `bad` is found at
@@ -53,8 +53,10 @@ describe("omp/leaf-move-census", () => {
 			[`${SESSION}:98`, "AgentSession.#forkQuietly moves the active leaf (`.fork(`"],
 			// Outside the class.
 			[`${SESSION}:118`, "`.resetLeaf(` moves the active leaf"],
-			// The file holds no TurnRecovery, so its movers cannot be read; its move is outside the census.
+			// The file holds no TurnRecovery and no RecoveryJournal, so their movers cannot be read; its move is outside
+			// the census.
 			[`${RECOVERY}:1`, "No class TurnRecovery in this file"],
+			[`${RECOVERY}:1`, "No class RecoveryJournal in this file"],
 			[`${RECOVERY}:18`, "`.resetLeaf(` moves the active leaf"],
 			// A new function on the full manager a carrier type hands on (`config.sessionManager`), and on one taken by
 			// a manager's name: called, called optionally, and taken off it. (A shell's `branch` and `fork`, at :20 and

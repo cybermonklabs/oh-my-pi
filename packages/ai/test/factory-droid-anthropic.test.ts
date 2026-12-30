@@ -4,7 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamAnthropic } from "../src/providers/anthropic";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
-import { streamSimple } from "../src/stream";
+import { streamSimple, toProviderContext } from "../src/stream";
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
@@ -46,9 +46,10 @@ function perCallStream(
 	chunks: string[],
 	captured: CapturedRequest[] = [],
 ): AssistantMessageEventStream {
+	const requestModel = factoryModel(requested);
 	return streamFactoryDroid(
-		factoryModel(requested),
-		{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+		requestModel,
+		toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 		{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, chunks), disableServerSideFallback: true },
 	);
 }
@@ -63,9 +64,10 @@ async function eventTypes(stream: AssistantMessageEventStream): Promise<string[]
 describe("Factory Droid anthropic wire (Claude)", () => {
 	it("does not invent effort when the registry default leaves thinking off", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel("claude-sonnet-4-5-20250929");
 		await streamFactoryDroid(
-			factoryModel("claude-sonnet-4-5-20250929"),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, anthropicChunks("OK")) },
 		).result();
 		expect((captured[0].body.output_config as Record<string, unknown> | undefined)?.effort).toBeUndefined();
@@ -79,7 +81,7 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		model.factoryDroidApiProviders = ["vertex_anthropic"];
 		await streamFactoryDroid(
 			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, model),
 			{
 				apiKey: WORKOS_TOKEN,
 				fetch: captureFetch(captured, anthropicChunks("OK")),
@@ -139,9 +141,10 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 
 	it.each([false, true])("sends the refusal chain only without disableServerSideFallback: %p", async disabled => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel("claude-fable-5", ["anthropic"]);
 		await streamFactoryDroid(
-			factoryModel("claude-fable-5", ["anthropic"]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				fetch: captureFetch(captured, anthropicChunksFrom("claude-fable-5", "OK")),
@@ -163,7 +166,7 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 			model.factoryDroidRefusalFallbacks = available;
 			await streamFactoryDroid(
 				model,
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, model),
 				{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, anthropicChunks("OK")), reasoning: Effort.High },
 			).result();
 			return captured[0]!;
@@ -221,9 +224,10 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 
 		// Org B's credential on the first attempt gets none either.
 		const direct: CapturedRequest[] = [];
+		const requestModel = discovered();
 		await streamFactoryDroid(
-			discovered(),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ ...orgB, fetch: captureFetch(direct, anthropicChunks("OK")) },
 		).result();
 		expect(direct[0]!.body.fallbacks).toBeUndefined();
@@ -239,9 +243,13 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		"writes long retention on the %s upstream as ttl %p without the extended-cache beta",
 		async (upstream, ttl) => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = factoryModel("claude-opus-4-6", [upstream]);
 			await streamFactoryDroid(
-				factoryModel("claude-opus-4-6", [upstream]),
-				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+				toProviderContext(
+					{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+					requestModel,
+				),
 				{ apiKey: WORKOS_TOKEN, cacheRetention: "long", fetch: captureFetch(captured, anthropicChunks("OK")) },
 			).result();
 
@@ -259,12 +267,16 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		[{ type: "function", function: { name: "Read" } }, (toolName: string) => ({ type: "tool", name: toolName })],
 	] as const)("maps caller tool choice %j onto Anthropic's tool_choice", async (toolChoice, expected) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel("claude-sonnet-4-5-20250929");
 		await streamFactoryDroid(
-			factoryModel("claude-sonnet-4-5-20250929"),
-			{
-				messages: [{ role: "user", content: "read it", timestamp: 1 }],
-				tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [{ role: "user", content: "read it", timestamp: 1 }],
+					tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
+				},
+				requestModel,
+			),
 			{
 				apiKey: WORKOS_TOKEN,
 				toolChoice,
@@ -285,9 +297,10 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		["claude-opus-4-8", "azure_anthropic", false],
 	] as const)("%s via %s binds thinking to drop stale blocks: %p", async (id, upstream, bound) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id, [upstream]);
 		await streamFactoryDroid(
-			factoryModel(id, [upstream]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ apiKey: WORKOS_TOKEN, reasoning: Effort.High, fetch: captureFetch(captured, anthropicChunks("OK")) },
 		).result();
 		const thinking = captured[0].body.thinking as { type: string; block_binding?: unknown };
@@ -303,9 +316,10 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		["claude-opus-5-5", "adaptive", true],
 	] as const)("%s via azure_anthropic at Off sends %s with binding and beta together: %p", async (id, type, bound) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id, ["azure_anthropic"]);
 		await streamFactoryDroid(
-			factoryModel(id, ["azure_anthropic"]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ apiKey: WORKOS_TOKEN, disableReasoning: true, fetch: captureFetch(captured, anthropicChunks("OK")) },
 		).result();
 		const thinking = captured[0].body.thinking as { type: string; block_binding?: unknown };
@@ -394,9 +408,13 @@ describe("Factory Droid native thinking-history boundary", () => {
 		["claude-opus-4-5-20251101", "thinkingless", "off", "omitted"],
 	] as const)("%s with %s history at effort %s sends thinking %s", async (id, kind, reasoning, thinkingType) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id);
 		await streamFactoryDroid(
-			factoryModel(id),
-			{ messages: history(kind, { provider: "factory-droid", model: id }), tools: readTool },
+			requestModel,
+			toProviderContext(
+				{ messages: history(kind, { provider: "factory-droid", model: id }), tools: readTool },
+				requestModel,
+			),
 			{
 				apiKey: WORKOS_TOKEN,
 				...(reasoning === "off" ? { disableReasoning: true } : { reasoning }),
@@ -416,16 +434,20 @@ describe("Factory Droid native thinking-history boundary", () => {
 		const id = "claude-sonnet-4-5-20250929";
 		const error = assistant([{ type: "text", text: " \t\n" }], { provider: "factory-droid", model: id });
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id);
 		await streamFactoryDroid(
-			factoryModel(id),
-			{
-				messages: [
-					{ role: "user", content: "one", timestamp: 1 },
-					{ ...error, stopReason: "error", timestamp: 2 },
-					{ role: "user", content: "two", timestamp: 3 },
-				],
-				tools: readTool,
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "one", timestamp: 1 },
+						{ ...error, stopReason: "error", timestamp: 2 },
+						{ role: "user", content: "two", timestamp: 3 },
+					],
+					tools: readTool,
+				},
+				requestModel,
+			),
 			{ apiKey: WORKOS_TOKEN, reasoning: Effort.High, fetch: captureFetch(captured, anthropicChunks("OK")) },
 		).result();
 		const { body, headers } = captured[0];
@@ -455,7 +477,10 @@ describe("Factory Droid native thinking-history boundary", () => {
 		const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 		streamAnthropic(
 			model,
-			{ messages: history("thinkingless", { provider: "anthropic", model: model.id }), tools: readTool },
+			toProviderContext(
+				{ messages: history("thinkingless", { provider: "anthropic", model: model.id }), tools: readTool },
+				model,
+			),
 			{
 				apiKey: "sk-ant-api-test",
 				signal: controller.signal,
@@ -477,9 +502,13 @@ describe("Factory Droid native thinking-history boundary", () => {
 		["claude-haiku-5-5", "bedrock_anthropic"],
 	] as const)("%s via %s at Off sends disabled thinking and replays no thinking", async (id, upstream) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id, [upstream]);
 		await streamFactoryDroid(
-			factoryModel(id, [upstream]),
-			{ messages: history("thinking-led", { provider: "factory-droid", model: id }), tools: readTool },
+			requestModel,
+			toProviderContext(
+				{ messages: history("thinking-led", { provider: "factory-droid", model: id }), tools: readTool },
+				requestModel,
+			),
 			{ apiKey: WORKOS_TOKEN, disableReasoning: true, fetch: captureFetch(captured, anthropicChunks("OK")) },
 		).result();
 		const body = captured[0].body;
@@ -498,9 +527,10 @@ describe("Factory Droid native thinking-history boundary", () => {
 		"sends Sonnet 5.5 Off via %s as between_tools pinned to high effort, effort beta %p",
 		async (upstream, beta) => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = factoryModel("claude-sonnet-5-5", [upstream]);
 			await streamFactoryDroid(
-				factoryModel("claude-sonnet-5-5", [upstream]),
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 				{ apiKey: WORKOS_TOKEN, disableReasoning: true, fetch: captureFetch(captured, anthropicChunks("OK")) },
 			).result();
 			expect(captured[0].body.thinking).toEqual({ type: "between_tools" });
@@ -512,9 +542,10 @@ describe("Factory Droid native thinking-history boundary", () => {
 	it("sends the effort beta when a forfeited Sonnet 5.5 Off redemption rebuilds on Bedrock", async () => {
 		const captured: CapturedRequest[] = [];
 		const respond = captureFetch(captured, anthropicChunks("OK"));
+		const requestModel = factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]);
 		await streamFactoryDroid(
-			factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				disableReasoning: true,
@@ -575,9 +606,10 @@ describe("Factory Droid native thinking-history boundary", () => {
 				return expiryReads++ === 0 ? Date.now() + 60_000 : 0;
 			},
 		};
+		const requestModel = factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]);
 		await streamFactoryDroid(
-			factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				reasoning: Effort.High,

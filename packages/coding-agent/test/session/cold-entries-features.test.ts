@@ -558,9 +558,11 @@ describe("features that read older entries, on a session whose older bodies are 
 				});
 				expect(await session.restoreInterruptedTurn()).toBe(true);
 				await session.waitForIdle();
-				// What the model is sent (`toProviderContext`, which `stream` applies): each restore is a run of its own,
-				// whose random id its messages record, and no request carries that id.
-				const sent = mock.calls.map(call => toProviderContext(call.context).messages);
+				// What the model is sent (`toProviderContext` for the session's model, which `stream` applies): each
+				// restore is a run of its own, whose random id its messages record, and no request carries that id.
+				const model = session.model;
+				if (!model) throw new Error("Expected the session to have a model");
+				const sent = mock.calls.map(call => toProviderContext(call.context, model).messages);
 				return { executed, sent: wireUndated(sent) };
 			};
 			const fromCold = await restored(cold);

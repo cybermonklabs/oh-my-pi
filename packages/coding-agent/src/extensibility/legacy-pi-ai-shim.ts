@@ -26,7 +26,6 @@ import {
 	type Context,
 	type Model,
 	type SimpleStreamOptions,
-	toProviderContext,
 } from "@oh-my-pi/pi-ai";
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -224,10 +223,10 @@ export const getModels = getBundledModels;
 
 const ANTHROPIC_MESSAGES_API = {
 	// Loads the Anthropic transport on first invocation, not extension setup; passes the process's
-	// model-call guard and the legacy extension ticket's check, as `streamSimple` does, and the context
-	// without omp's local message fields as `stream` does.
+	// model-call guard and the legacy extension ticket's check, as `streamSimple` does, and the provider-only
+	// context as `stream` does: the send point projects the plain `Context` a legacy extension hands it.
 	stream: (model: Model<"anthropic-messages">, context: Context, options?: AnthropicOptions) =>
-		sendAnthropicStream(model, toProviderContext(context), options, TICKET),
+		sendAnthropicStream(model, context, options, TICKET),
 	streamSimple: (model: Model<"anthropic-messages">, context: Context, options?: SimpleStreamOptions) =>
 		sendStream(model, context, options, TICKET),
 };

@@ -5,6 +5,7 @@ import { restoreOpenAICompletionsStrictToolsFallback } from "@oh-my-pi/pi-ai/pro
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { restoreOpenAIResponsesStrictToolsFallback } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { providerFallbacks } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
 	Context,
@@ -154,7 +155,7 @@ function captureCompletionsPayload(
 	context: Context = testContext,
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, context, {
+	streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		onPayload: payload => resolve(payload),
@@ -164,7 +165,7 @@ function captureCompletionsPayload(
 
 function captureResponsesPayload(model: Model<"openai-responses">, context: Context = testContext): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		onPayload: payload => resolve(payload),
@@ -331,7 +332,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -390,7 +391,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -450,7 +451,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -464,7 +465,7 @@ describe("OpenAI tool strict mode", () => {
 		expect(result.content).toContainEqual({ type: "text", text: "Recovered" });
 		expect(strictFlags).toEqual([[true], [false]]);
 
-		const nextResult = await streamOpenAICompletions(model, testContext, {
+		const nextResult = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -515,7 +516,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -570,10 +571,13 @@ describe("OpenAI tool strict mode", () => {
 
 		const result = await streamOpenAIResponses(
 			model,
-			{
-				...testContext,
-				tools: [testTool, looseYieldTool],
-			},
+			toProviderContext(
+				{
+					...testContext,
+					tools: [testTool, looseYieldTool],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				providerSessionState,
@@ -622,7 +626,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -684,7 +688,7 @@ describe("OpenAI tool strict mode", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -695,7 +699,7 @@ describe("OpenAI tool strict mode", () => {
 		expect(strictFlags).toEqual([[true], [false]]);
 
 		// The schema is static per session — later requests skip the doomed strict attempt.
-		const nextResult = await streamOpenAICompletions(model, testContext, {
+		const nextResult = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -732,7 +736,7 @@ describe("OpenAI tool strict mode", () => {
 		);
 
 		for (let request = 0; request < 2; request += 1) {
-			const result = await streamOpenAICompletions(model, testContext, {
+			const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 				apiKey: "test-key",
 				providerSessionState,
 				fetch: fetchMock,
@@ -777,7 +781,7 @@ describe("OpenAI tool strict mode", () => {
 		);
 		const context: Context = { ...testContext, tools: [testTool] };
 
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -785,7 +789,7 @@ describe("OpenAI tool strict mode", () => {
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
 
-		const nextResult = await streamOpenAIResponses(model, context, {
+		const nextResult = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: fetchMock,
@@ -837,16 +841,24 @@ describe("OpenAI tool strict mode", () => {
 			);
 			const send = (sent: Model<Api>, providerSessionState: Map<string, ProviderSessionState>) =>
 				(api === "openai-responses"
-					? streamOpenAIResponses(sent as Model<"openai-responses">, testContext, {
-							apiKey: "not-a-secret",
-							providerSessionState,
-							fetch: fetchMock,
-						})
-					: streamOpenAICompletions(sent as Model<"openai-completions">, testContext, {
-							apiKey: "not-a-secret",
-							providerSessionState,
-							fetch: fetchMock,
-						})
+					? streamOpenAIResponses(
+							sent as Model<"openai-responses">,
+							toProviderContext(testContext, sent as Model<"openai-responses">),
+							{
+								apiKey: "not-a-secret",
+								providerSessionState,
+								fetch: fetchMock,
+							},
+						)
+					: streamOpenAICompletions(
+							sent as Model<"openai-completions">,
+							toProviderContext(testContext, sent as Model<"openai-completions">),
+							{
+								apiKey: "not-a-secret",
+								providerSessionState,
+								fetch: fetchMock,
+							},
+						)
 				).result();
 
 			// The process before met the 400 and kept the fallback, which its session recorded.

@@ -36,17 +36,23 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { toProviderContext } from "../provider-context";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
- * `AbortSignal`, the provider-session `Map`) or server-controlled
+ * `AbortSignal`, the provider-session `Map`), server-controlled
  * (`apiKey`, which the gateway injects from its own credential store; the
  * client's `apiKey` is the gateway *bearer*, sent in the `Authorization`
- * header rather than the request body).
+ * header rather than the request body), or this process's own record of the
+ * credential serving the request (`credentialId`, a row id of its credential
+ * store, and `oauthIdentity`), which the gateway never reads: it serves the
+ * request with a credential of its own.
  */
 const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"signal",
 	"apiKey",
+	"credentialId",
+	"oauthIdentity",
 	"fetch",
 	"onPayload",
 	"onResponse",
@@ -153,8 +159,9 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
  * latency, so we always stream rather than maintaining a parallel
  * non-streaming path.
  *
- * `context` is serialized whole into the request body, so it takes a {@link ProviderContext}: no local message field
- * (`turnId`, a held call's mark) can reach the gateway.
+ * `context` is serialized whole into the request body, so it takes a {@link ProviderContext} and is projected again
+ * here, on entry: a value cast to that type or changed after the projection still sends only the fields
+ * `PROVIDER_MESSAGE_FIELDS` allows, never a local one (`turnId`, a held call's mark, `completedAt`).
  */
 export function streamPiNative<TApi extends Api>(
 	model: Model<TApi>,
@@ -162,6 +169,7 @@ export function streamPiNative<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStreamType {
 	const stream = new AssistantMessageEventStream();
+	const wireContext = toProviderContext(context, model);
 
 	void (async () => {
 		const callerSignal = options?.signal;
@@ -195,7 +203,7 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context,
+				context: wireContext,
 				options: buildWireOptions(options),
 				stream: true,
 			});

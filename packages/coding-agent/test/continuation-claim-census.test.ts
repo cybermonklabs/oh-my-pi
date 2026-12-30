@@ -19,6 +19,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import {
+	type JournalPlace,
+	journalPlace,
+	RecoveryJournal,
 	type RecoveryCompactionResult,
 	TurnRecovery,
 	type TurnRecoveryHost,
@@ -214,7 +217,7 @@ function maintenanceFixture(
 		current?: Model;
 		shake?: Partial<ShakeResult>;
 	} = {},
-): { maintenance: SessionMaintenance; scope: TurnRecovery; scheduled: Scheduled[] } {
+): { maintenance: SessionMaintenance; scope: TurnRecovery; scheduled: Scheduled[]; place: JournalPlace } {
 	const scope = recoveryFixture().recovery;
 	const { scheduled, schedule } = recorder(() => scope);
 	const current = options.current ?? model;
@@ -319,7 +322,19 @@ function maintenanceFixture(
 		chooseSideRoute: async (models: readonly Model[]) => models[0],
 		sideRouteServes: async (models: readonly Model[]) => models.length > 0,
 	} as unknown as SessionMaintenanceHost;
-	return { maintenance: new SessionMaintenance(host), scope, scheduled };
+	// The deciding end's place, read as the end begins: where the fixture's stored branch ends (its last message).
+	const reader = new RecoveryJournal(
+		{
+			appendSessionMessage: () => {
+				throw new Error("the census's place reader writes no row");
+			},
+			withBashBranchTransition: () => {
+				throw new Error("the census's place reader moves no leaf");
+			},
+		},
+		sessionManager,
+	);
+	return { maintenance: new SessionMaintenance(host), scope, scheduled, place: journalPlace(reader.branchEnd()) };
 }
 
 /** The summarizer's answer for a compaction that runs for real: a short summary that keeps the cut it was given. */
@@ -360,7 +375,9 @@ const DRIVERS: Record<string, Driver> = {
 	"empty-stop-retry": async () => {
 		const stop = reply([], "stop");
 		const { recovery, scheduled } = recoveryFixture([stop]);
-		const end = await withinNewEnd(recovery, token => recovery.handleEmptyAssistantStop(stop, token));
+		// The end's place, read as the end begins: the branch ends where the run's own messages left it.
+		const place = journalPlace(recovery.storedBranchEnd());
+		const end = await withinNewEnd(recovery, token => recovery.handleEmptyAssistantStop(stop, token, place));
 		return { end, scheduled };
 	},
 	"malformed-function-call-retry": async () => {
@@ -443,26 +460,26 @@ const DRIVERS: Record<string, Driver> = {
 		return { end, scheduled };
 	},
 	"incomplete-retry": async () => {
-		const { maintenance, scope, scheduled } = maintenanceFixture({ methodOrder: ["shake"] });
+		const { maintenance, scope, scheduled, place } = maintenanceFixture({ methodOrder: ["shake"] });
 		const stop = reply([], "length", { usage: { ...USAGE, cacheRead: 100 } });
-		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(stop));
+		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(stop, place));
 		return { end, scheduled };
 	},
 	"context-promotion-incomplete": async () => {
-		const { maintenance, scope, scheduled } = maintenanceFixture({ methodOrder: ["shake"], promotion: true });
+		const { maintenance, scope, scheduled, place } = maintenanceFixture({ methodOrder: ["shake"], promotion: true });
 		vi.spyOn(maintenance, "resolveContextPromotionTarget").mockResolvedValue(largeModel);
 		const stop = reply([], "length", { usage: { ...USAGE, cacheRead: 100 } });
-		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(stop));
+		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(stop, place));
 		return { end, scheduled };
 	},
 	"context-promotion-overflow": async () => {
-		const { maintenance, scope, scheduled } = maintenanceFixture({ promotion: true });
+		const { maintenance, scope, scheduled, place } = maintenanceFixture({ promotion: true });
 		vi.spyOn(maintenance, "resolveContextPromotionTarget").mockResolvedValue(largeModel);
 		const overflow = reply([], "error", {
 			errorMessage: CONTEXT_OVERFLOW,
 			errorId: AIError.create(AIError.Flag.ContextOverflow),
 		});
-		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(overflow));
+		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(overflow, place));
 		return { end, scheduled };
 	},
 	"promoted-model-overflow": async () => {
@@ -471,14 +488,14 @@ const DRIVERS: Record<string, Driver> = {
 			[smallModel, largeModel].find(candidate => candidate.id === id),
 		);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([smallModel, largeModel]);
-		const { maintenance, scope, scheduled } = maintenanceFixture({ promotion: true, current: largeModel });
+		const { maintenance, scope, scheduled, place } = maintenanceFixture({ promotion: true, current: largeModel });
 		const overflow = reply(
 			[],
 			"error",
 			{ errorMessage: CONTEXT_OVERFLOW, errorId: AIError.create(AIError.Flag.ContextOverflow) },
 			smallModel,
 		);
-		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(overflow));
+		const end = await withinNewEnd(scope, () => maintenance.checkCompaction(overflow, place));
 		return { end, scheduled };
 	},
 	"compaction-retry": async () => {

@@ -11,6 +11,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, TextContent } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
@@ -4090,7 +4091,7 @@ describe("native replay secret obfuscation", () => {
 		const input = buildParams(model, { messages: scrubbed }, undefined, undefined).params.input;
 		const responsesInput = buildResponsesInput({
 			model,
-			context: { messages: scrubbed },
+			context: toProviderContext({ messages: scrubbed }, model),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: false,
 			nativeHistory: { replay: true, filterReasoning: false },

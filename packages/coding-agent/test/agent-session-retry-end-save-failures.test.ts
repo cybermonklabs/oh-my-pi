@@ -131,10 +131,14 @@ describe("a retry's end, or the run's, that cannot save what it records", () => 
 		vi.spyOn(manager, "readReducer").mockImplementation((...args: Parameters<typeof read>) => {
 			if (!closing) return read(...args);
 			const stack = new Error().stack ?? "";
+			// A read of the end inside the failed turn's write is the journal's check before its append (`admits`); the
+			// read after the append only moves the journal's place to the new end, and decides nothing for this turn.
 			const label =
 				args[0] === lastMessageReducer
 					? stack.includes("#persistTerminalEmptyErrorTurn")
-						? "append guard"
+						? stack.includes("admits")
+							? "append guard"
+							: "other reducer"
 						: "close snapshot"
 					: args[0] === turnPersistenceReducer && stack.includes("buildPersistedMessageKeys")
 						? "persistence index"
@@ -306,12 +310,12 @@ describe("a retry's end, or the run's, that cannot save what it records", () => 
 		let tailCalls = 0;
 		const terminalWrite = TurnRecovery.prototype.persistRunTerminalTurn;
 		vi.spyOn(TurnRecovery.prototype, "persistRunTerminalTurn").mockImplementation(
-			async function (this: TurnRecovery, message) {
+			async function (this: TurnRecovery, message, guard) {
 				tailCalls++;
 				if (stale) manager.appendCustomEntry("retry-end-save-failures", {});
 				armed = fault !== "none";
 				try {
-					return await terminalWrite.call(this, message);
+					return await terminalWrite.call(this, message, guard);
 				} finally {
 					armed = false;
 				}

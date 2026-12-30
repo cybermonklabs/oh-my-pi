@@ -8,6 +8,7 @@ import {
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -177,7 +178,10 @@ describe("Muse Code provider", () => {
 					{ type: "response.completed", response: { id: "resp_1", status: "completed", output: [] } },
 				]);
 			};
-			const result = await streamOpenAIResponses(model, context, { apiKey: "LLM|key", fetch }).result();
+			const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+				apiKey: "LLM|key",
+				fetch,
+			}).result();
 			return { body: body!, result };
 		};
 

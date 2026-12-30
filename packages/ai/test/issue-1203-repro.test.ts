@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { minimaxTokenPlanOpenAIModel } from "./helpers";
 
@@ -64,7 +65,7 @@ describe("issue #1203 - MiniMax Coding Plan CN think tags", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -132,7 +133,7 @@ describe("issue #1203 - MiniMax Coding Plan CN think tags", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();

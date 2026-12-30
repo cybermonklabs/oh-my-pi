@@ -9,6 +9,7 @@ import {
 	prepareCompaction,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	buildCompactionV2Request,
@@ -241,7 +242,11 @@ describe("buildOpenAiNativeHistory custom tool calls", () => {
 			timestamp: Date.now(),
 		};
 
-		const items = buildOpenAiNativeHistory([assistant, toolResult], makeOpenAiModel());
+		const requestModel = makeOpenAiModel();
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant, toolResult] }, requestModel).messages,
+			requestModel,
+		);
 
 		const call = items.find(item => item.type === "custom_tool_call");
 		expect(call).toBeDefined();
@@ -284,7 +289,11 @@ describe("buildOpenAiNativeHistory custom tool calls", () => {
 			},
 			stopReason: "toolUse",
 		};
-		const items = buildOpenAiNativeHistory([assistant], makeOpenAiModel());
+		const requestModel = makeOpenAiModel();
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant] }, requestModel).messages,
+			requestModel,
+		);
 		expect(items.find(item => item.type === "function_call")).toBeDefined();
 		expect(items.find(item => item.type === "custom_tool_call")).toBeUndefined();
 	});
@@ -315,7 +324,11 @@ describe("buildOpenAiNativeHistory custom tool calls", () => {
 			stopReason: "toolUse",
 		};
 
-		const items = buildOpenAiNativeHistory([assistant], makeOpenAiModel());
+		const requestModel = makeOpenAiModel();
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant] }, requestModel).messages,
+			requestModel,
+		);
 		const call = items.find(item => item.type === "function_call");
 
 		expect(call?.arguments).toBe('{"rowId":"9007199254740993"}');
@@ -341,7 +354,11 @@ describe("buildOpenAiNativeHistory custom tool calls", () => {
 			stopReason: "toolUse",
 		};
 
-		const items = buildOpenAiNativeHistory([assistant], makeOpenAiModel());
+		const requestModel = makeOpenAiModel();
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant] }, requestModel).messages,
+			requestModel,
+		);
 
 		expect(items.find(item => item.type === "function_call")?.arguments).toBe(nestedChainJson());
 	});
@@ -432,7 +449,7 @@ describe("buildOpenAiNativeHistory multimodal tool results", () => {
 		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
 
 		const items = buildOpenAiNativeHistory(
-			[codexAssistant([{ callId: "call_image" }], true), result],
+			toProviderContext({ messages: [codexAssistant([{ callId: "call_image" }], true), result] }, model).messages,
 			model,
 			undefined,
 			true,
@@ -477,7 +494,10 @@ describe("buildOpenAiNativeHistory interleaved assistant message (#8789)", () =>
 			stopReason: "toolUse",
 		};
 
-		const items = buildOpenAiNativeHistory([assistant, toolResultFor("call_a"), toolResultFor("call_b")], model);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant, toolResultFor("call_a"), toolResultFor("call_b")] }, model).messages,
+			model,
+		);
 
 		expect(items.map(item => item.type)).toEqual([
 			"message",
@@ -493,7 +513,10 @@ describe("buildOpenAiNativeHistory interleaved assistant message (#8789)", () =>
 describe("buildOpenAiNativeHistory call-id tracking", () => {
 	test("registers function_call ids carried in providerPayload so later tool results are emitted", () => {
 		const items = buildOpenAiNativeHistory(
-			[codexAssistant([{ callId: "call_1" }], true), toolResultFor("call_1")],
+			toProviderContext(
+				{ messages: [codexAssistant([{ callId: "call_1" }], true), toolResultFor("call_1")] },
+				CODEX_MODEL,
+			).messages,
 			CODEX_MODEL,
 		);
 		const output = items.find(item => item.type === "function_call_output");
@@ -506,7 +529,10 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 
 	test("registers custom_tool_call ids from providerPayload so outputs use the custom wire shape", () => {
 		const items = buildOpenAiNativeHistory(
-			[codexAssistant([{ callId: "call_2", custom: true }], true), toolResultFor("call_2", true)],
+			toProviderContext(
+				{ messages: [codexAssistant([{ callId: "call_2", custom: true }], true), toolResultFor("call_2", true)] },
+				CODEX_MODEL,
+			).messages,
 			CODEX_MODEL,
 		);
 		expect(items.find(item => item.type === "custom_tool_call_output")?.call_id).toBe("call_2");
@@ -515,13 +541,18 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 
 	test("a full-snapshot providerPayload resets known call ids so stale outputs are dropped", () => {
 		const items = buildOpenAiNativeHistory(
-			[
-				codexAssistant([{ callId: "call_old" }], true),
-				// dt: false → splices the running history; call_old's function_call is gone.
-				codexAssistant([{ callId: "call_new" }], false),
-				toolResultFor("call_old"),
-				toolResultFor("call_new"),
-			],
+			toProviderContext(
+				{
+					messages: [
+						codexAssistant([{ callId: "call_old" }], true),
+						// dt: false → splices the running history; call_old's function_call is gone.
+						codexAssistant([{ callId: "call_new" }], false),
+						toolResultFor("call_old"),
+						toolResultFor("call_new"),
+					],
+				},
+				CODEX_MODEL,
+			).messages,
 			CODEX_MODEL,
 		);
 		expect(items.some(item => item.type === "function_call_output" && item.call_id === "call_old")).toBe(false);
@@ -553,7 +584,10 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 			},
 		} as unknown as UserMessage;
 		const items = buildOpenAiNativeHistory(
-			[replacementHistory, assistant, toolResultFor("call_bad"), toolResultFor("call_ok")],
+			toProviderContext(
+				{ messages: [replacementHistory, assistant, toolResultFor("call_bad"), toolResultFor("call_ok")] },
+				CODEX_MODEL,
+			).messages,
 			CODEX_MODEL,
 		);
 		expect(items.flatMap(item => (typeof item.call_id === "string" ? [[item.type, item.call_id]] : []))).toEqual([
@@ -580,7 +614,8 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 			},
 		];
 		const items = buildOpenAiNativeHistory(
-			[assistant, toolResultFor("call_a"), toolResultFor("call_b")],
+			toProviderContext({ messages: [assistant, toolResultFor("call_a"), toolResultFor("call_b")] }, CODEX_MODEL)
+				.messages,
 			CODEX_MODEL,
 			previousReplacementHistory,
 		);
@@ -613,7 +648,10 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 				],
 			},
 		} as unknown as UserMessage;
-		const items = buildOpenAiNativeHistory([history], CODEX_MODEL);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [history] }, CODEX_MODEL).messages,
+			CODEX_MODEL,
+		);
 		expect(
 			items.flatMap(item =>
 				typeof item.call_id === "string" ? [[item.type, item.call_id, item.output ?? item.name]] : [],
@@ -642,7 +680,10 @@ describe("buildOpenAiNativeHistory call-id tracking", () => {
 				],
 			},
 		} as unknown as UserMessage;
-		const items = buildOpenAiNativeHistory([history], CODEX_MODEL);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [history] }, CODEX_MODEL).messages,
+			CODEX_MODEL,
+		);
 		expect(items.map(item => [item.type, item.role, item.call_id, item.name ?? item.output])).toEqual([
 			["message", "developer", undefined, undefined],
 			["function_call", undefined, shared, "read"],
@@ -696,7 +737,10 @@ describe("buildOpenAiNativeHistory computer calls", () => {
 				acknowledgedSafetyChecks,
 			},
 		};
-		const items = buildOpenAiNativeHistory([computerAssistant(), result], computerModel);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [computerAssistant(), result] }, computerModel).messages,
+			computerModel,
+		);
 		expect(items).toEqual([
 			{
 				type: "computer_call",
@@ -745,7 +789,10 @@ describe("buildOpenAiNativeHistory computer calls", () => {
 				acknowledgedSafetyChecks: [],
 			},
 		};
-		const items = buildOpenAiNativeHistory([assistant, result], computerModel);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [assistant, result] }, computerModel).messages,
+			computerModel,
+		);
 		expect(items[0]?.id).toBe("item_raw_stable");
 		expect(items[1]).toEqual({
 			type: "computer_call_output",
@@ -764,7 +811,10 @@ describe("buildOpenAiNativeHistory computer calls", () => {
 			isError: true,
 			timestamp: Date.now(),
 		};
-		const items = buildOpenAiNativeHistory([computerAssistant(), failed], computerModel);
+		const items = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [computerAssistant(), failed] }, computerModel).messages,
+			computerModel,
+		);
 		expect(items).toHaveLength(1);
 		const recovery = items[0];
 		expect(recovery).toMatchObject({
@@ -793,8 +843,14 @@ describe("buildOpenAiNativeHistory computer calls", () => {
 				acknowledgedSafetyChecks: [{ id: "safe_downgraded" }],
 			},
 		};
-		const first = buildOpenAiNativeHistory([computerAssistant(), result], unsupportedModel);
-		const second = buildOpenAiNativeHistory([computerAssistant(), result], unsupportedModel);
+		const first = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [computerAssistant(), result] }, unsupportedModel).messages,
+			unsupportedModel,
+		);
+		const second = buildOpenAiNativeHistory(
+			toProviderContext({ messages: [computerAssistant(), result] }, unsupportedModel).messages,
+			unsupportedModel,
+		);
 		expect(first).toHaveLength(2);
 		for (const note of first) {
 			expect(note).toMatchObject({ type: "message", role: "assistant" });
@@ -1874,7 +1930,7 @@ describe("Responses Lite remote compaction", () => {
 			];
 			const normalBody = await buildTransformedCodexRequestBody(
 				model,
-				{ systemPrompt, messages },
+				toProviderContext({ systemPrompt, messages }, model),
 				{ sessionId: "codex-cache-session", responsesLite, forceReasoningOff: true },
 			);
 			const preparation: CompactionPreparation = {

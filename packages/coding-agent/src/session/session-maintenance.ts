@@ -202,6 +202,7 @@ import {
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersCacheRetention, cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import type { JournalPlace, RecoveryCompactionOptions } from "./turn-recovery";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -879,7 +880,12 @@ export interface SessionMaintenanceHost {
 		options?: SessionHandoffOptions,
 	): Promise<HandoffResult | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<void>;
+	/**
+	 * Drops a persisted failed turn (`TurnRecovery.dropPersistedAssistantTurn`). With `place`, the deciding end's own
+	 * ({@link JournalPlace}), `reminder` is stored after the dropped turn at that place, or not at all once a newer turn's
+	 * input is stored past it: the live context takes the reminder from the caller.
+	 */
+	dropPersistedAssistantTurn(message: AssistantMessage, place?: JournalPlace, reminder?: Message): Promise<void>;
 	/** {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once (a branch marker). */
 	dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void>;
 	/**
@@ -890,7 +896,7 @@ export interface SessionMaintenanceHost {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: RecoveryCompactionOptions,
 	): Promise<CompactionCheckResult>;
 	/** Provider retry timing from the error text and the delay its response headers asked for. */
 	parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs?: number): number | undefined;
@@ -4615,6 +4621,8 @@ export class SessionMaintenance {
 	 */
 	async checkCompaction(
 		assistantMessage: AssistantMessage,
+		/** The deciding end's place ({@link JournalPlace}): a recovery compaction restores the turn only there. */
+		place: JournalPlace,
 		skipAbortedCheck = true,
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
@@ -4790,6 +4798,7 @@ export class SessionMaintenance {
 				const compactionResult = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
+					place,
 				});
 				// A statically usable method (per `hasUsableCompactionMethod`) can still
 				// reclaim nothing at runtime — e.g. `methodOrder: ["shake"]` with no
@@ -5021,12 +5030,12 @@ export class SessionMaintenance {
 				if (!windowExhausted) {
 					// Nothing delivered and the window still has room: compaction would
 					// only rewrite history the next attempt does not need shrunk.
-					await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// The dropped turn spent the output cap on reasoning. Re-sending the
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
+					let reminder: Message | undefined;
 					if (assistantMessage.usage.output > 0) {
-						const reminder: Message = {
+						reminder = {
 							role: "developer",
 							content: [
 								{
@@ -5041,9 +5050,11 @@ export class SessionMaintenance {
 							attribution: "agent",
 							timestamp: Date.now(),
 						};
-						this.#host.agent.appendMessage(reminder);
-						this.#host.sessionManager.appendMessage(reminder);
 					}
+					// The reminder is stored through the recovery journal, after the dropped turn at the end's place:
+					// a newer turn's input stored during the end's waits or the drop's gets no reminder after it.
+					await this.#host.dropPersistedAssistantTurn(assistantMessage, place, reminder);
+					if (reminder) this.#host.agent.appendMessage(reminder);
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
 						promptTokens: incompletePromptTokens,
@@ -5067,6 +5078,7 @@ export class SessionMaintenance {
 				return await this.#host.runRecoveryCompactionWithRollback("incomplete", assistantMessage, {
 					autoContinue,
 					triggerContextTokens: calculateContextTokens(assistantMessage.usage),
+					place,
 				});
 			}
 			// Neither promotion nor compaction is available — surface the dead-end so

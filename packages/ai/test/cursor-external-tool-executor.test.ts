@@ -5,6 +5,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { encodeStream as encodeAnthropicMessagesStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { encodeStream as encodeChatCompletionsStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	DispatchHold,
@@ -268,11 +269,12 @@ async function runReadTurn(options: Omit<CursorOptions, "apiKey">): Promise<{
 }> {
 	const observed: ObservedRun = {};
 	const assistant = await withCursorServer(readTurn(observed), async baseUrl => {
-		const response = streamCursor(
-			model(baseUrl),
-			{ messages: [user], tools },
-			{ sessionId: `external-${crypto.randomUUID()}`, ...options, apiKey: "test-token" },
-		);
+		const requestModel = model(baseUrl);
+		const response = streamCursor(requestModel, toProviderContext({ messages: [user], tools }, requestModel), {
+			sessionId: `external-${crypto.randomUUID()}`,
+			...options,
+			apiKey: "test-token",
+		});
 		for await (const _event of response) {
 			// drain
 		}
@@ -500,7 +502,8 @@ function relayOptions(
 
 /** One gateway request, as its client receives the reply over pi-native: plain JSON. */
 async function respond(baseUrl: string, messages: Message[], options: CursorOptions): Promise<AssistantMessage> {
-	const response = streamCursor(model(baseUrl), { messages, tools }, options);
+	const requestModel = model(baseUrl);
+	const response = streamCursor(requestModel, toProviderContext({ messages, tools }, requestModel), options);
 	for await (const _event of response) {
 		// drain
 	}
@@ -929,9 +932,10 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 		await withCursorServer(relayingCursor(runs, false), async baseUrl => {
 			const handedOff = await respond(baseUrl, [user], relayOptions(states));
 			const controller = new AbortController();
+			const requestModel = model(baseUrl);
 			const response = streamCursor(
-				model(baseUrl),
-				{ messages: [user, handedOff, readResult], tools },
+				requestModel,
+				toProviderContext({ messages: [user, handedOff, readResult], tools }, requestModel),
 				relayOptions(states, { signal: controller.signal }),
 			);
 			for await (const event of response) {
@@ -963,9 +967,10 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 				throw refusal;
 			};
 			hold.requiresWireRead = true;
+			const resuming = model(baseUrl);
 			const response = streamCursor(
-				model(baseUrl),
-				{ messages: [user, handedOff, readResult], tools },
+				resuming,
+				toProviderContext({ messages: [user, handedOff, readResult], tools }, resuming),
 				relayOptions(states, { beforeDispatch: hold }),
 			);
 			for await (const _event of response) {
@@ -1021,7 +1026,12 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 				// One gateway request on the route: the calls its client assembles from
 				// the stream, and the reply its history keeps.
 				const request = async (messages: Message[]) => {
-					const response = streamCursor(model(baseUrl), { messages, tools }, relayOptions(states));
+					const requestModel = model(baseUrl);
+					const response = streamCursor(
+						requestModel,
+						toProviderContext({ messages, tools }, requestModel),
+						relayOptions(states),
+					);
 					const body = await new Response(encode(response, "composer-2.5")).text();
 					return { calls: clientCalls(body), message: await response.result() };
 				};

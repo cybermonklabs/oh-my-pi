@@ -22,6 +22,7 @@ import {
 	type Model,
 	streamSimple,
 	type ToolResultMessage,
+	toProviderContext,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
@@ -177,11 +178,15 @@ function geminiPrimary(turns: PrimaryTurn[]): PrimarySetup {
 		options: {
 			model,
 			streamFn: (requested, context, options) =>
-				streamGoogle(requested as Model<"google-generative-ai">, context, {
-					...options,
-					apiKey: `${requested.provider}-test-key`,
-					fetch: geminiFetch as FetchImpl,
-				}),
+				streamGoogle(
+					requested as Model<"google-generative-ai">,
+					toProviderContext(context, requested as Model<"google-generative-ai">),
+					{
+						...options,
+						apiKey: `${requested.provider}-test-key`,
+						fetch: geminiFetch as FetchImpl,
+					},
+				),
 		},
 	};
 }
@@ -521,11 +526,15 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		const result = await runAndReopen([], {
 			model,
 			streamFn: (requested, context, options) =>
-				streamGoogle(requested as Model<"google-generative-ai">, context, {
-					...options,
-					apiKey: `${requested.provider}-test-key`,
-					fetch: geminiFetch as FetchImpl,
-				}),
+				streamGoogle(
+					requested as Model<"google-generative-ai">,
+					toProviderContext(context, requested as Model<"google-generative-ai">),
+					{
+						...options,
+						apiKey: `${requested.provider}-test-key`,
+						fetch: geminiFetch as FetchImpl,
+					},
+				),
 		});
 
 		expect(geminiRequests).toBe(2);
@@ -1163,12 +1172,16 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			options: {
 				model,
 				streamFn: (requested, context, options) =>
-					streamGoogle(requested as Model<"google-generative-ai">, context, {
-						...options,
-						apiKey: `${requested.provider}-test-key`,
-						fetch: geminiFetch as FetchImpl,
-						providerRetryWait: async () => {},
-					}),
+					streamGoogle(
+						requested as Model<"google-generative-ai">,
+						toProviderContext(context, requested as Model<"google-generative-ai">),
+						{
+							...options,
+							apiKey: `${requested.provider}-test-key`,
+							fetch: geminiFetch as FetchImpl,
+							providerRetryWait: async () => {},
+						},
+					),
 			},
 			held: held.promise,
 		};

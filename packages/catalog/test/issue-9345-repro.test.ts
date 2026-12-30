@@ -19,6 +19,7 @@
  * carries `reasoning_effort` instead of `enable_thinking`.
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -71,7 +72,7 @@ async function captureVeniceQwenBody(options: VeniceReasoningOptions) {
 	const context: Context = {
 		messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 	};
-	const stream = streamOpenAICompletions(model, context, {
+	const stream = streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "vn-test",
 		...options,
 		fetch: fetchMock,

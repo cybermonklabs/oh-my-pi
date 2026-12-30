@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { stream } from "@oh-my-pi/pi-ai/stream";
+import { stream, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -159,16 +159,19 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		expect(firstResponse.stopReason).toBe("stop");
 		const secondResponse = await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 		expect(secondResponse.stopReason).toBe("stop");
@@ -205,15 +208,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -245,15 +251,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, explicitPromptCacheModel),
 			options,
 		).result();
 		const secondResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 
@@ -280,14 +289,17 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [firstUser] },
+			toProviderContext({ messages: [firstUser] }, explicitPromptCacheModel),
 			options,
 		).result();
 		const secondResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 
@@ -314,19 +326,22 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [firstUser] },
+			toProviderContext({ messages: [firstUser] }, explicitPromptCacheModel),
 			{ ...baseOptions, promptCache: { mode: "explicit", breakpoint: "none" } },
 		).result();
 		const secondUser = { role: "user" as const, content: "Second question", timestamp: 1001 };
 		const secondResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [firstUser, firstResponse, secondUser] },
+			toProviderContext({ messages: [firstUser, firstResponse, secondUser] }, explicitPromptCacheModel),
 			{ ...baseOptions, promptCache: { mode: "explicit" } },
 		).result();
 		const thirdUser = { role: "user" as const, content: "Third question", timestamp: 1002 };
 		await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [firstUser, firstResponse, secondUser, secondResponse, thirdUser] },
+			toProviderContext(
+				{ messages: [firstUser, firstResponse, secondUser, secondResponse, thirdUser] },
+				explicitPromptCacheModel,
+			),
 			{ ...baseOptions, promptCache: { mode: "explicit" } },
 		).result();
 
@@ -356,23 +371,29 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1001 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [oldestUser, firstUser] },
+			toProviderContext({ messages: [oldestUser, firstUser] }, explicitPromptCacheModel),
 			options,
 		).result();
 		const secondUser = { role: "user" as const, content: "Second question", timestamp: 1002 };
 		const secondResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				messages: [oldestUser, firstUser, firstResponse, secondUser],
-			},
+			toProviderContext(
+				{
+					messages: [oldestUser, firstUser, firstResponse, secondUser],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 		const thirdUser = { role: "user" as const, content: "Third question", timestamp: 1003 };
 		const thirdResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				messages: [oldestUser, firstUser, firstResponse, secondUser, secondResponse, thirdUser],
-			},
+			toProviderContext(
+				{
+					messages: [oldestUser, firstUser, firstResponse, secondUser, secondResponse, thirdUser],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 
@@ -417,25 +438,34 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ systemPrompt: ["Original system prompt"], messages: [firstUser] },
+			toProviderContext(
+				{ systemPrompt: ["Original system prompt"], messages: [firstUser] },
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 		const secondUser = { role: "user" as const, content: "Second question", timestamp: 1001 };
 		const secondResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				systemPrompt: ["Edited system prompt"],
-				messages: [firstUser, firstResponse, secondUser],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Edited system prompt"],
+					messages: [firstUser, firstResponse, secondUser],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 		const thirdUser = { role: "user" as const, content: "Third question", timestamp: 1002 };
 		await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				systemPrompt: ["Edited system prompt"],
-				messages: [firstUser, firstResponse, secondUser, secondResponse, thirdUser],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Edited system prompt"],
+					messages: [firstUser, firstResponse, secondUser, secondResponse, thirdUser],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 
@@ -465,20 +495,23 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1001 };
 		const firstResponse = await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{ messages: [oldestUser, firstUser] },
+			toProviderContext({ messages: [oldestUser, firstUser] }, explicitPromptCacheModel),
 			options,
 		).result();
 
 		await streamOpenAIResponses(
 			explicitPromptCacheModel,
-			{
-				messages: [
-					{ ...oldestUser, content: "Edited oldest question" },
-					firstUser,
-					firstResponse,
-					{ role: "user", content: "Second question", timestamp: 1002 },
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ ...oldestUser, content: "Edited oldest question" },
+						firstUser,
+						firstResponse,
+						{ role: "user", content: "Second question", timestamp: 1002 },
+					],
+				},
+				explicitPromptCacheModel,
+			),
 			options,
 		).result();
 
@@ -517,7 +550,7 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		expect(firstResponse.stopReason).toBe("stop");
@@ -528,10 +561,13 @@ describe("openai-responses stateful chaining", () => {
 
 		const secondResponse = await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 		expect(secondResponse.stopReason).toBe("stop");
@@ -560,19 +596,22 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		const mutatedResponse = await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [
-					{ role: "user", content: "First question EDITED", timestamp: 1000 },
-					firstResponse,
-					{ role: "user", content: "Second question", timestamp: 1001 },
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [
+						{ role: "user", content: "First question EDITED", timestamp: 1000 },
+						firstResponse,
+						{ role: "user", content: "Second question", timestamp: 1001 },
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -615,15 +654,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		const secondResponse = await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -667,15 +709,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		const secondResponse = await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -720,7 +765,11 @@ describe("openai-responses stateful chaining", () => {
 
 		const messages: Context["messages"] = [{ role: "user", content: "Question 1", timestamp: 1000 }];
 		for (let turn = 1; turn <= 5; turn++) {
-			const result = await streamOpenAIResponses(model, { systemPrompt, messages }, options).result();
+			const result = await streamOpenAIResponses(
+				model,
+				toProviderContext({ systemPrompt, messages }, model),
+				options,
+			).result();
 			expect(result.stopReason).toBe("stop");
 			messages.push(result, { role: "user", content: `Question ${turn + 1}`, timestamp: 1000 + turn });
 		}
@@ -767,7 +816,11 @@ describe("openai-responses stateful chaining", () => {
 		const messages: Context["messages"] = [];
 		for (let turn = 1; turn <= 3; turn++) {
 			messages.push({ role: "user", content: `Question ${turn}`, timestamp: 1000 + turn });
-			const result = await streamOpenAIResponses(model, { systemPrompt, messages }, options).result();
+			const result = await streamOpenAIResponses(
+				model,
+				toProviderContext({ systemPrompt, messages }, model),
+				options,
+			).result();
 			expect(result.stopReason).toBe("stop");
 			messages.push(result);
 		}
@@ -867,15 +920,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		await streamOpenAIResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -906,15 +962,18 @@ describe("openai-responses stateful chaining", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAIResponses(
 			proxyModel,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, proxyModel),
 			options,
 		).result();
 		await streamOpenAIResponses(
 			proxyModel,
-			{
-				systemPrompt,
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				proxyModel,
+			),
 			options,
 		).result();
 

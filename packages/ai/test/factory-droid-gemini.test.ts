@@ -2,6 +2,7 @@ import { describe, expect, it, mock } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type } from "@oh-my-pi/omptype";
 import { type FactoryDroidGeminiOptions, streamFactoryDroidGemini } from "../src/providers/factory-droid/gemini";
+import { toProviderContext } from "../src/provider-context";
 import * as AIError from "../src/error";
 import { SKIP_THOUGHT_SIGNATURE } from "../src/providers/google-shared";
 import { withCredentialRedaction } from "../src/providers/transform-messages";
@@ -22,7 +23,10 @@ async function run(
 	const captured: CapturedRequest[] = [];
 	const result = await streamFactoryDroidGemini(
 		model,
-		typeof context === "string" ? { messages: [{ role: "user", content: context, timestamp: 1 }] } : context,
+		toProviderContext(
+			typeof context === "string" ? { messages: [{ role: "user", content: context, timestamp: 1 }] } : context,
+			model,
+		),
 		{ baseUrl: BASE_URL, headers: { "x-api-provider": "google" }, fetch: captureFetch(captured, chunks), ...options },
 	).result();
 	return { result, captured, contents: (captured[0]?.body.contents ?? []) as Contents };
@@ -163,9 +167,9 @@ describe("Factory Droid gemini wire — history replay", () => {
 				finishChunk("STOP"),
 			]),
 		};
-		const first = await streamFactoryDroidGemini(gemini(), context, options).result();
+		const first = await streamFactoryDroidGemini(gemini(), toProviderContext(context, gemini()), options).result();
 		context.messages.push(first);
-		await streamFactoryDroidGemini(gemini(), context, options).result();
+		await streamFactoryDroidGemini(gemini(), toProviderContext(context, gemini()), options).result();
 		for (const request of captured) {
 			const history = JSON.stringify(request.body.contents);
 			expect(history).not.toContain("foreign private reasoning");
@@ -987,7 +991,7 @@ describe("Factory Droid gemini wire — stream watchdog", () => {
 	])("$name", async ({ prefix, streamFirstEventTimeoutMs, sawText }) => {
 		const stream = streamFactoryDroidGemini(
 			gemini(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, gemini()),
 			{
 				baseUrl: BASE_URL,
 				headers: { "x-api-provider": "google" },
@@ -1185,20 +1189,23 @@ describe("Factory Droid gemini wire — tool schema allowlist", () => {
 		};
 		const first = await streamFactoryDroidGemini(
 			model,
-			{ messages: [{ role: "user", content: "read", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "read", timestamp: 1 }] }, model),
 			options,
 		).result();
 		const firstCall = first.content.find(block => block.type === "toolCall");
 		if (!firstCall || firstCall.type !== "toolCall") throw new Error("Expected first tool call");
 		const second = await streamFactoryDroidGemini(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "read", timestamp: 1 },
-					first,
-					toolResult(firstCall.id, "body", firstCall.name),
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "read", timestamp: 1 },
+						first,
+						toolResult(firstCall.id, "body", firstCall.name),
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 		const secondCall = second.content.find(block => block.type === "toolCall");

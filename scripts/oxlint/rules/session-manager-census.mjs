@@ -320,7 +320,8 @@ const CENSUS = {
 		},
 	},
 	"packages/coding-agent/src/session/turn-recovery.ts": {
-		"TurnRecovery.#leafWriter": { SessionManager: 1 },
+		"RecoveryJournal.#leafWriter": { SessionManager: 1 },
+		"RecoveryJournal.constructor": { SessionManager: 1 },
 		"TurnRecovery.constructor": { SessionManager: 1 },
 	},
 	"packages/coding-agent/src/spotlight/session.ts": {

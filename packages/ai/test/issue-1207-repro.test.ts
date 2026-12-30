@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -36,7 +37,7 @@ async function capturePayload(
 	options: CaptureOptions = {},
 ): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, contextWithTools(options.tools), {
+	streamOpenAICompletions(model, toProviderContext(contextWithTools(options.tools), model), {
 		apiKey: "test-key",
 		signal: abortedSignal(),
 		reasoning: options.disableReasoning ? undefined : (options.reasoning ?? Effort.High),

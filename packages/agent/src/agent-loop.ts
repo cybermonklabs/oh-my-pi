@@ -15,12 +15,14 @@ import {
 	isApiKeyResolver,
 	type Message,
 	type Model,
+	PROVIDER_TOOL_FIELDS,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
 	type ServiceTier,
 	streamSimple,
 	stripSchemaDescriptions,
 	type ThinkingBudgets,
+	type Tool,
 	type ToolCallProviderMetadata,
 	type ToolChoice,
 	type ToolResultMessage,
@@ -591,6 +593,26 @@ function carriesProviderOutput(message: AssistantMessage): boolean {
 	);
 }
 
+/**
+ * Starts the assistant turn `message` holds when it has no identity yet: it takes the `turnId` of `from` (the message
+ * of the same turn it replaces, such as the streaming partial a final message follows) or a new random id. The loop
+ * calls it where it takes a turn's message as its own, before any copy, so every copy keeps the id.
+ */
+export function startAssistantTurn(message: AssistantMessage, from?: AssistantMessage | null): AssistantMessage {
+	message.turnId ??= from?.turnId ?? crypto.randomUUID();
+	return message;
+}
+
+/**
+ * Stamps `message`, a copy the loop owns of the turn it streams, with that turn's id, over any id the copy holds. The
+ * loop mints the id once per turn: a provider may hand back an object an earlier turn already carried (a start
+ * snapshot it reuses), so an id found on a provider's message is never taken as this turn's.
+ */
+function stampAssistantTurn(message: AssistantMessage, turnId: string): AssistantMessage {
+	message.turnId = turnId;
+	return message;
+}
+
 function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
 	return {
 		...message,
@@ -985,6 +1007,7 @@ function createGateStopMessage(model: Model, reason: string | undefined): Assist
 		stopReason: "aborted",
 		errorMessage: reason ?? "Stopped before model call",
 		timestamp: Date.now(),
+		turnId: crypto.randomUUID(),
 	};
 }
 
@@ -1207,6 +1230,20 @@ export interface NormalizeToolsOptions {
 	pruneDescriptions?: boolean;
 }
 
+/**
+ * The provider-bound spec of `tool`: the fields `PROVIDER_TOOL_FIELDS` lists, with the wire `parameters` and
+ * `description`. Nothing else of the agent tool (its label, load mode, session, runner, `lenientArgValidation`, which
+ * the loop reads itself) goes with it.
+ */
+function wireTool(tool: AgentTool, parameters: TSchema, description: string): Tool {
+	const built: Record<string, unknown> = {};
+	for (const field of PROVIDER_TOOL_FIELDS) {
+		const value: unknown = Reflect.get(tool, field);
+		if (value !== undefined) built[field] = value;
+	}
+	return { ...(built as Partial<Tool>), name: tool.name, parameters, description };
+}
+
 export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
 	const pruneDescriptions = options.pruneDescriptions === true;
 	const injectIntent = options.injectIntent && Bun.env.PI_NO_INTENT !== "1";
@@ -1226,16 +1263,19 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 			const parameters = (
 				doInjectIntent ? memoizedInjectIntentIntoSchema(stripped, intentMode, undefined) : stripped
 			) as TSchema;
-			return { ...t, parameters, description: "" };
+			return wireTool(t, parameters, "");
 		}
 		const wire = toolWireSchema(t);
 		const parameters = (
 			doInjectIntent ? memoizedInjectIntentIntoSchema(wire, intentMode, intentDescription) : wire
 		) as TSchema;
 		const description = t.description ?? "";
-		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
-		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return { ...t, parameters, description: finalDescription };
+		// The examples block is rendered from the provider-bound spec, whose fields are read the way the wire reads
+		// them (`wireTool`'s `Reflect.get`): a tool class that answers `examples` from its prototype — which a spread
+		// over the tool drops — describes on the wire the examples the wire carries.
+		const spec = wireTool(t, parameters, description);
+		const examplesBlock = renderToolExamples(spec, doInjectIntent ? INTENT_FIELD : undefined);
+		return examplesBlock ? { ...spec, description: `${description}\n\n${examplesBlock}` } : spec;
 	});
 }
 
@@ -2545,7 +2585,7 @@ async function runLoopBody(
 					// repaired mark rides the snapshot (object spread), and the minted
 					// ids are already claimed at run scope.
 					ensureUniqueToolCallIds(message, toolCallIdsDispatchedUnder(currentContext));
-					message = snapshotAssistantMessage(message);
+					message = startAssistantTurn(snapshotAssistantMessage(message));
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 					stream.push(
@@ -3441,6 +3481,8 @@ async function streamAssistantResponse(
 			}
 
 			let partialMessage: AssistantMessage | null = null;
+			// This turn's id, minted here; every message of the turn the loop keeps or emits carries it.
+			const turnId = crypto.randomUUID();
 			let addedPartial = false;
 			// Previous `message_update` snapshot for the incremental rebuild below;
 			// null until the turn's `start` event seeds it.
@@ -3565,7 +3607,7 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
-						finalMessage = snapshotAssistantMessage(finalMessage);
+						finalMessage = stampAssistantTurn(snapshotAssistantMessage(finalMessage), turnId);
 						// Unhealed DSML markup must not reach history, including reasoning
 						// and turns with a valid structured call. Only a failed text-only
 						// call needs the recovery nudge.
@@ -3692,7 +3734,8 @@ async function streamAssistantResponse(
 
 					switch (event.type) {
 						case "start":
-							partialMessage = event.partial;
+							// The loop's own copy of the provider's partial: the provider's object keeps its fields.
+							partialMessage = stampAssistantTurn({ ...event.partial }, turnId);
 							if (addedPartial) {
 								context.messages[context.messages.length - 1] = partialMessage;
 								completedToolCallIds.clear();
@@ -3787,7 +3830,7 @@ async function streamAssistantResponse(
 										);
 									}
 								}
-								partialMessage = event.partial;
+								partialMessage = stampAssistantTurn({ ...event.partial }, turnId);
 								context.messages[context.messages.length - 1] = partialMessage;
 								config.onAssistantMessageEvent?.(partialMessage, event);
 								// Track which blocks are still streaming: open blocks are
@@ -3872,7 +3915,7 @@ async function streamAssistantResponse(
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
-				trailing = snapshotAssistantMessage(trailing);
+				trailing = stampAssistantTurn(snapshotAssistantMessage(trailing), turnId);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
@@ -4113,7 +4156,7 @@ function emitAbortedAssistantMessage(
 	if (toolCallAbortMessages) {
 		retained.toolCallAbortMessages = toolCallAbortMessages;
 	}
-	const abortedMessage = snapshotAssistantMessage(retained);
+	const abortedMessage = startAssistantTurn(snapshotAssistantMessage(retained));
 	if (addedPartial) {
 		context.messages[context.messages.length - 1] = abortedMessage;
 	} else {

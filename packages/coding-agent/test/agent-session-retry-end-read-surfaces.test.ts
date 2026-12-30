@@ -89,9 +89,10 @@ describe("a retry's end that cannot read the stored branch, on each surface", ()
 
 	/**
 	 * A session whose every request fails with {@link OVERLOAD}: one retry, then the close of the spent budget, which
-	 * writes the failed turn after the branch end it read. Inside the retry policy's window, the reads of the branch
-	 * end are numbered, and read `refuseRead` (1: the close's own read, 2: its check just before the append) is
-	 * refused.
+	 * writes the failed turn after the branch end it read. Inside the window of the close's policy call (the second:
+	 * the first writes the failed first attempt through its own check), the reads of the branch end are numbered, and
+	 * read `refuseRead` (1: the close's own read, 2: its check just before the append) is refused. The journal reads the
+	 * end once more after an append, to move the decision's place past the row (`place move`).
 	 */
 	async function spentBudgetRun(refuseRead: 0 | 1 | 2, surface: Surface = "session") {
 		const manager = sessions.createSessionManager();
@@ -106,6 +107,7 @@ describe("a retry's end that cannot read the stored branch, on each surface", ()
 		const events = recordEvents(session);
 
 		let armed = false;
+		let calls = 0;
 		const reads: string[] = [];
 		const refused: string[] = [];
 		const isLoaded = manager.isHistoryLoaded.bind(manager);
@@ -114,7 +116,11 @@ describe("a retry's end that cannot read the stored branch, on each surface", ()
 		vi.spyOn(manager, "readReducer").mockImplementation((...args: Parameters<typeof read>) => {
 			if (!armed || args[0] !== lastMessageReducer) return read(...args);
 			const stack = new Error().stack ?? "";
-			const call = stack.includes("#persistTerminalEmptyErrorTurn") ? "append guard" : "close snapshot";
+			const call = stack.includes("admits")
+				? "append guard"
+				: stack.includes("#persistTerminalEmptyErrorTurn")
+					? "place move"
+					: "close snapshot";
 			reads.push(call);
 			if (reads.length !== refuseRead) return read(...args);
 			refused.push(call);
@@ -124,7 +130,8 @@ describe("a retry's end that cannot read the stored branch, on each surface", ()
 		// Restored after the run: a second run in the same row spies on the method again.
 		const policy = vi.spyOn(TurnRecovery.prototype, "handleRetryableError");
 		policy.mockImplementation(async function (this: TurnRecovery, message, options) {
-			armed = true;
+			calls++;
+			armed = calls > 1;
 			try {
 				return await handle.call(this, message, options);
 			} finally {
@@ -169,7 +176,7 @@ describe("a retry's end that cannot read the stored branch, on each surface", ()
 
 	it("saves the spent budget's failed turn and warns of nothing when no read is refused (control)", async () => {
 		const run = await spentBudgetRun(0);
-		expect(run.reads).toEqual(["close snapshot", "append guard"]);
+		expect(run.reads).toEqual(["close snapshot", "append guard", "place move"]);
 		expect(run.refused).toEqual([]);
 		expect(run.restoredUsers).toBe(1);
 		expect(run.onDisk).toContain(SPENT);

@@ -5,7 +5,7 @@ import type { GoogleGeminiCliOptions } from "@oh-my-pi/pi-ai/providers/google-ge
 import { buildGoogleGenerateContentParams, mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import { parseRequest as parsePiNativeRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { ApiOptionsMap, AssistantMessageEvent, Context, FetchImpl, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -154,7 +154,7 @@ describe("Google caller-owned cachedContent", () => {
 	it("sets exact cachedContent on the direct Gemini GenerateContent wire body", async () => {
 		const { fetch, calls } = capturingFetch();
 		await drain(
-			streamGoogle(geminiModel, cacheOnlyContext, {
+			streamGoogle(geminiModel, toProviderContext(cacheOnlyContext, geminiModel), {
 				apiKey: "k",
 				cachedContent: CACHE_NAME,
 				fetch,
@@ -174,7 +174,7 @@ describe("Google caller-owned cachedContent", () => {
 	it("sets exact cachedContent on the Vertex GenerateContent wire body", async () => {
 		const { fetch, calls } = capturingFetch();
 		await drain(
-			streamGoogleVertex(vertexModel, cacheOnlyContext, {
+			streamGoogleVertex(vertexModel, toProviderContext(cacheOnlyContext, vertexModel), {
 				apiKey: "k",
 				project: "demo-project",
 				location: "us-central1",
@@ -271,7 +271,7 @@ describe("Google caller-owned cachedContent", () => {
 	it("rejects blank cachedContent in the stream before any fetch", async () => {
 		const { fetch, calls } = capturingFetch();
 		const events = await drain(
-			streamGoogle(geminiModel, cacheOnlyContext, {
+			streamGoogle(geminiModel, toProviderContext(cacheOnlyContext, geminiModel), {
 				apiKey: "k",
 				cachedContent: "  ",
 				fetch,
@@ -337,7 +337,7 @@ describe("Google caller-owned cachedContent", () => {
 			}),
 		);
 		const events = await drain(
-			streamGoogle(geminiModel, cacheOnlyContext, {
+			streamGoogle(geminiModel, toProviderContext(cacheOnlyContext, geminiModel), {
 				apiKey: "k",
 				cachedContent: CACHE_NAME,
 				fetch,

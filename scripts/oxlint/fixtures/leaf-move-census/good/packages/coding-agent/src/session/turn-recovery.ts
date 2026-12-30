@@ -12,9 +12,13 @@ interface RecoveryHost {
 	withBashBranchTransition(operation: () => void): void;
 }
 
-// Each member that moves the active leaf is in the census, and moves it through the writer field `#leafWriter`; the
-// public members that only call them are not movers.
-export class TurnRecovery {
+interface JournalGuard {
+	owns(): boolean;
+}
+
+// Each member of the journal that moves the active leaf is in the census, and moves it through the writer field
+// `#leafWriter`.
+export class RecoveryJournal {
 	readonly #host: RecoveryHost;
 	readonly #leafWriter: SessionManager;
 
@@ -23,15 +27,52 @@ export class TurnRecovery {
 		this.#leafWriter = leafWriter;
 	}
 
-	#branchPastAssistantTurn(parentId: string | null): void {
+	appendTurnAt(guard: JournalGuard, parentId: string): boolean {
+		if (!guard.owns()) return false;
+		this.#moveLeaf(parentId);
+		this.#leafWriter.appendEntryCopies([]);
+		return true;
+	}
+
+	appendEntryCopies(guard: JournalGuard, entries: never[]): boolean {
+		if (!guard.owns()) return false;
+		this.#leafWriter.appendEntryCopies(entries);
+		return true;
+	}
+
+	moveLeaf(guard: JournalGuard, parentId: string | null): boolean {
+		if (!guard.owns()) return false;
+		this.#moveLeaf(parentId);
+		this.#leafWriter.appendEntryCopies([]);
+		return true;
+	}
+
+	#moveLeaf(parentId: string | null): void {
 		this.#host.withBashBranchTransition(() => {
 			if (parentId === null) this.#leafWriter.resetLeaf();
 			else this.#leafWriter.branch(parentId);
 		});
 	}
 
+	discardTurn(guard: JournalGuard, entryId: string, durably: boolean): void {
+		if (!guard.owns()) return;
+		if (durably) void this.#leafWriter.discardEntryDurably(entryId, []);
+		else this.#leafWriter.appendEntryCopies([]);
+	}
+}
+
+// Each member of the recovery that moves the active leaf is in the census: through the journal's `appendEntryCopies`
+// (read as a move), or as a delegate of the journal's movers. The public members that only call them are not movers.
+export class TurnRecovery {
+	readonly #journal: RecoveryJournal;
+	readonly #guard: JournalGuard = { owns: () => true };
+
+	constructor(host: RecoveryHost, leafWriter: SessionManager) {
+		this.#journal = new RecoveryJournal(host, leafWriter);
+	}
+
 	#discardAssistantTurn(_message: AssistantMessage): string | undefined {
-		this.#leafWriter.appendEntryCopies([]);
+		this.#journal.discardTurn(this.#guard, "reply", false);
 		return undefined;
 	}
 
@@ -44,27 +85,22 @@ export class TurnRecovery {
 	}
 
 	async dropPersistedAssistantTurnDurably(_message: AssistantMessage): Promise<void> {
-		await this.#leafWriter.discardEntryDurably("reply", []);
+		this.#journal.discardTurn(this.#guard, "reply", true);
 	}
 
 	#restoreFailedAssistantTurn(): void {
-		this.#leafWriter.appendEntryCopies([]);
+		this.#journal.appendEntryCopies(this.#guard, []);
 	}
 
 	async #dropRefusedTurn(entryId: string): Promise<void> {
-		await this.#leafWriter.discardEntryDurably(entryId, [], { recordErrorMessage: false });
+		this.#journal.discardTurn(this.#guard, entryId, true);
 	}
 
 	#stripForToolReplay(anchorId: string): void {
-		this.#host.withBashBranchTransition(() => {
-			this.#leafWriter.branch(anchorId);
-		});
+		this.#journal.moveLeaf(this.#guard, anchorId);
 	}
 
 	#discardAcceptedTerminalEmptyStop(parentId: string | null): void {
-		this.#host.withBashBranchTransition(() => {
-			if (parentId === null) this.#leafWriter.resetLeaf();
-			else this.#leafWriter.branch(parentId);
-		});
+		this.#journal.moveLeaf(this.#guard, parentId);
 	}
 }

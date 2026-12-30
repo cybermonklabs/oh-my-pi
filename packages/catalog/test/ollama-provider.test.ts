@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import type { Context, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -165,7 +166,7 @@ describe("ollama tool forcing", () => {
 		} satisfies Context;
 
 		const eventTypes: string[] = [];
-		for await (const event of streamOllama(model, context, {
+		for await (const event of streamOllama(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			toolChoice: { type: "function", name: "write" },
 			fetch: fetchMock,

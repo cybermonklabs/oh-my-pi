@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -83,7 +83,7 @@ describe("null maxTokens fallback wire tests", () => {
 
 		// streamAnthropic triggers fetch. We ignore errors.
 		try {
-			await streamAnthropic(model, ctx, { apiKey: "test-key", fetch: mockFetch }).result();
+			await streamAnthropic(model, toProviderContext(ctx, model), { apiKey: "test-key", fetch: mockFetch }).result();
 		} catch {
 			// expected 400
 		}
@@ -113,7 +113,7 @@ describe("null maxTokens fallback wire tests", () => {
 			return completionsSse();
 		};
 
-		await streamOpenAICompletions(model, ctx, {
+		await streamOpenAICompletions(model, toProviderContext(ctx, model), {
 			apiKey: "test-key",
 			maxTokens: 100000, // requested max tokens
 			fetch: mockFetch,
@@ -144,7 +144,7 @@ describe("null maxTokens fallback wire tests", () => {
 			return completionsSse();
 		};
 
-		await streamOpenAICompletions(model, ctx, {
+		await streamOpenAICompletions(model, toProviderContext(ctx, model), {
 			apiKey: "test-key",
 			fetch: mockFetch,
 		}).result();
@@ -207,7 +207,7 @@ describe("null maxTokens fallback wire tests", () => {
 			return responsesSse();
 		};
 
-		await streamOpenAIResponses(model, ctx, {
+		await streamOpenAIResponses(model, toProviderContext(ctx, model), {
 			apiKey: "test-key",
 			maxTokens: 100000, // requested max tokens
 			fetch: mockFetch,

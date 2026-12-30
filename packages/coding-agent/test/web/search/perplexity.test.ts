@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as piAi from "@oh-my-pi/pi-ai";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import * as openaiCompletions from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { PerplexityProvider, searchPerplexity } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity";
@@ -96,6 +99,32 @@ describe("Perplexity API-key request shape", () => {
 		else process.env.PI_PERPLEXITY_RESPONSES = savedResponsesMode;
 		if (savedApiModel === undefined) delete process.env.PI_PERPLEXITY_API_MODEL;
 		else process.env.PI_PERPLEXITY_API_MODEL = savedApiModel;
+	});
+
+	it("the direct Completions request is built from the provider-only context", async () => {
+		const observe = vi.spyOn(piAi, "toProviderContext");
+		const send = vi.spyOn(openaiCompletions, "streamOpenAICompletions");
+		// The control: the spy sees a call made through the package's export.
+		const control = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!control) throw new Error("Missing control model");
+		piAi.toProviderContext({ messages: [{ role: "user", content: "Boundary control", timestamp: 1 }] }, control);
+		expect(observe).toHaveBeenCalledTimes(1);
+		observe.mockClear();
+		let wire: Record<string, unknown> | undefined;
+		const result = await searchPerplexity({
+			query: "provider boundary control query",
+			authStorage: apiKeyAuthStorage,
+			fetch: mockApi(body => {
+				wire = body;
+			}, baseResponse()),
+		});
+		expect(result.answer).toContain("answer");
+		expect(JSON.stringify(wire)).toContain("provider boundary control query");
+		// The adapter projects the context again on entry, so a projection call alone proves nothing: Perplexity must
+		// hand the adapter the context that its own projection returned.
+		expect(send).toHaveBeenCalledTimes(1);
+		const projections = observe.mock.results.flatMap(entry => (entry.type === "return" ? [entry.value] : []));
+		expect(projections).toContain(send.mock.calls[0]?.[1]);
 	});
 
 	it("requests comprehensive defaults: 20 results, high context, related questions", async () => {

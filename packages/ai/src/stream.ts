@@ -66,22 +66,21 @@ import {
 	streamOpenAICompletions,
 	streamOpenAIResponses,
 } from "./providers/register-builtins";
+import { toProviderContext } from "./provider-context";
 import { getProviderDefinition } from "./registry";
-import {
-	type Api,
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type Context,
-	type FetchImpl,
-	LOCAL_MESSAGE_FIELDS,
-	type Message,
-	type Model,
-	type OptionsForApi,
-	type ProviderContext,
-	type SimpleStreamOptions,
-	type StreamOptions,
-	type ThinkingBudgets,
-	type ToolChoice,
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	FetchImpl,
+	Model,
+	OptionsForApi,
+	ProviderContext,
+	SimpleStreamOptions,
+	StreamOptions,
+	ThinkingBudgets,
+	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { dispatchWhenOpen, runChatDispatch, runDispatch } from "./utils/dispatch-hold";
@@ -1033,27 +1032,7 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
-/**
- * `context` as an api receives it: each message that carries a local field ({@link LOCAL_MESSAGE_FIELDS}: a held
- * call's mark, the stamp from outside the runs, the run id, the agent loop's turn id) is a copy without it, so no
- * request an api builds can carry one. It is the one maker of a {@link ProviderContext}: `stream` and `streamSimple`
- * call it, and each step from them to an api takes that shape. The caller's messages are left as they are; `context`
- * itself is returned when no message carries a local field.
- */
-export function toProviderContext(context: Context): ProviderContext {
-	const fields = Object.keys(LOCAL_MESSAGE_FIELDS);
-	let messages: Message[] | undefined;
-	for (let index = 0; index < context.messages.length; index++) {
-		const message = context.messages[index];
-		if (!fields.some(field => field in message)) continue;
-		const copy: Record<string, unknown> = { ...message };
-		for (const field of fields) delete copy[field];
-		messages ??= context.messages.slice();
-		messages[index] = copy as unknown as Message;
-	}
-	// No message holds a local field now, which is what a ProviderContext states.
-	return (messages ? { ...context, messages } : context) as ProviderContext;
-}
+export { providerRequestContext, toProviderContext } from "./provider-context";
 
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
@@ -1061,7 +1040,8 @@ export function stream<TApi extends Api>(
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);
-	const sent = toProviderContext(context);
+	// The provider-only shape, built once here: a message the caller adds later is not sent.
+	const sent = toProviderContext(context, model);
 	return guardModelCall(model, () => streamUnguarded(model, sent, options));
 }
 
@@ -1436,7 +1416,8 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const sent = toProviderContext(context);
+	// The provider-only shape, built once here: a message the caller adds later is not sent.
+	const sent = toProviderContext(context, model);
 	return guardModelCall(model, () => streamSimpleUnguarded(model, sent, options));
 }
 

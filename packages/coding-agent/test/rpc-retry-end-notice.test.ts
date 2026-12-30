@@ -2,7 +2,8 @@
  * An RPC client is told when the end of a retry could not save the failed turn: the `retry` notice reaches it as a
  * session event frame. Drives a real SDK session in `runRpcMode` over the RPC client
  * (`fixtures/retry-end-read-rpc-agent.ts`); only the model is scripted, and the read of the stored branch's end is
- * refused inside the retry policy when the row asks for it. The control is the same run with no read refused.
+ * refused inside the retry policy when the row asks for it, in each of its calls. The control is the same run with no
+ * read refused.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -60,7 +61,13 @@ describe("RPC retry-end notice", () => {
 		const notices = events.flatMap(event =>
 			event.type === "notice" && event.source === "retry" ? [{ level: event.level, message: event.message }] : [],
 		);
+		// The fixture refuses the read in every policy call, the first included: the first attempt's failed turn is
+		// not written either, and is named as the attempt ends.
 		expect(notices).toEqual([
+			{
+				level: "warning",
+				message: `The attempt ended, but the session could not read the end of its saved conversation (${REFUSAL}). So it did not save the failed turn (${OVERLOAD}).`,
+			},
 			{
 				level: "warning",
 				message: `The retry ended, but the session could not read the end of its saved conversation (${REFUSAL}). So it did not save the failed turn (Retry budget exhausted after 1 retry: ${OVERLOAD}).`,

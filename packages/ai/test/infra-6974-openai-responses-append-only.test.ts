@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
 import { buildParams, convertTools, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, DeveloperMessage, Model, Tool, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -290,7 +291,7 @@ describe("Responses fresh chain payload hook", () => {
 			sent.push(JSON.parse(String(init?.body)));
 			return completedResponse("resp_fixture");
 		});
-		const stream = streamOpenAIResponses(model, context, {
+		const stream = streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			preferWebsockets: false,
 			fetch,
@@ -306,7 +307,7 @@ describe("Responses fresh chain payload hook", () => {
 
 	test("refuses an extra-body anchor the chain builder did not select", async () => {
 		const fetch = vi.fn(async () => completedResponse("resp_fixture"));
-		const response = await streamOpenAIResponses(model, context, {
+		const response = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			preferWebsockets: false,
 			fetch,
@@ -410,13 +411,13 @@ describe("Responses fresh chain payload hook", () => {
 			providerSessionState: new Map(),
 		};
 		const lineage = { ...prefix, reasoningEpoch: "current-chain" };
-		const accepted = await streamOpenAIResponses(model, context, {
+		const accepted = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			...options,
 			openAIResponsesPrefix: { ...lineage, startsFreshChain: true },
 		}).result();
 		const next = await streamOpenAIResponses(
 			model,
-			{ ...context, messages: [...context.messages, accepted, user(NEXT, 2)] },
+			toProviderContext({ ...context, messages: [...context.messages, accepted, user(NEXT, 2)] }, model),
 			{
 				...options,
 				openAIResponsesPrefix: lineage,

@@ -38,7 +38,7 @@ import {
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import { rerank } from "../src/rerank";
 import { synthesizeSpeech } from "../src/speech";
-import { stream, streamSimple } from "../src/stream";
+import { stream, streamSimple, toProviderContext } from "../src/stream";
 import type { Api, Context, FetchImpl, Model, StreamOptions } from "../src/types";
 import { AssistantMessageEventStream } from "../src/utils/event-stream";
 import { fetchAuthorizedAtWire, transportFetch, withTransportFetch } from "../src/utils/transport-fetch";
@@ -4070,7 +4070,7 @@ describe("a provider retry never sends a held request", () => {
 			const message = await guardModelCall(model, () =>
 				streamOpenAICompletions(
 					model as Model<"openai-completions">,
-					{ messages: [{ role: "user", content: "Hello", timestamp: 0 }] },
+					toProviderContext({ messages: [{ role: "user", content: "Hello", timestamp: 0 }] }, model),
 					{
 						apiKey: "send-guard-key",
 						onPayload: async () => {

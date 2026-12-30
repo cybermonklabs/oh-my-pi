@@ -13,7 +13,7 @@
 // `appendMessageToBranch` with `preserveActiveLeaf: false` (or options the rule cannot read). Code outside
 // session-manager.ts holds the session manager as `SessionJournalView`, a type of the same object without these
 // members, so `check:types` stops a move through it. The full type is held only where omp/session-manager-census
-// counts it, and in the writer fields `AgentSession.#journal` and `TurnRecovery.#leafWriter`, which
+// counts it, and in the writer fields `AgentSession.#journal` and `RecoveryJournal.#leafWriter`, which
 // omp/writer-field-reads lets a listed member read only as the object of a call. So the rule reads syntax, not types:
 // - no class of packages/*/src but SessionManager declares the names of MANAGER_ONLY, so a call of one is a leaf
 //   move on any receiver, in any file (`const journal = destination.manager; journal.resetLeaf(…)` included), and so
@@ -26,8 +26,10 @@
 //   `const mgr = manager; mgr.fork()`, `const { manager: mgr } = host; mgr.fork()`), whatever its type, as the rule
 //   did before the views: so a full manager that a carrier type hands on, that a scope holds (sdk.ts's
 //   `createAgentSessionScoped`), or that a local name takes, is read by its name.
-// In `AgentSession` (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes
-// a leaf move is in LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which
+// In `AgentSession` (session/agent-session.ts), and in `TurnRecovery` and the one writer of its rows,
+// `RecoveryJournal` (session/turn-recovery.ts), each member that makes a leaf move is in LEAF_MOVERS. RecoveryJournal
+// declares `appendEntryCopies` too, so TurnRecovery's call of it is read as a move, which is what it does through the
+// journal. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which
 // implements the moves) a leaf move is reported: the commands, modes and controllers move the leaf through
 // AgentSession (`session.branch`, `navigateTree`, `fork`, `rollBackMove`), and the bash runner appends to the branch a
 // command started on without moving the active leaf (`appendMessageKeepingLeaf`). A listed member that no longer moves
@@ -157,15 +159,54 @@ const LEAF_MOVERS = {
 	TurnRecovery: {
 		file: "packages/coding-agent/src/session/turn-recovery.ts",
 		members: {
-			"#branchPastAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
-			"#discardAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#discardAssistantTurn": {
+				class: "delegates",
+				calls: ["this.#journal.discardTurn"],
+				why: "it takes the failed turn out through the journal's discardTurn, in the step that read the branch",
+			},
 			"#restoreFailedAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
-			"#dropRefusedTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
-			"#stripForToolReplay": { class: "apply", why: NEVER_CUTS_AN_ASK },
-			dropPersistedAssistantTurnDurably: { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#dropRefusedTurn": {
+				class: "delegates",
+				calls: ["this.#journal.discardTurn"],
+				why: "it takes the refused reply out through the journal's durable discardTurn",
+			},
+			"#stripForToolReplay": {
+				class: "delegates",
+				calls: ["this.#journal.moveLeaf"],
+				why: "it moves the leaf to the replay's anchor through the journal's moveLeaf, checked at its place",
+			},
+			dropPersistedAssistantTurnDurably: {
+				class: "delegates",
+				calls: ["this.#journal.discardTurn"],
+				why: "it takes the persisted turn out through the journal's durable discardTurn",
+			},
 			"#discardAcceptedTerminalEmptyStop": {
+				class: "delegates",
+				calls: ["this.#journal.moveLeaf"],
+				why: "it moves the leaf off the accepted empty stop through the journal's moveLeaf, checked at its place",
+			},
+		},
+	},
+	RecoveryJournal: {
+		file: "packages/coding-agent/src/session/turn-recovery.ts",
+		members: {
+			appendTurnAt: {
 				class: "apply",
-				why: "it can also remove the turn's custom prompt, but that turn made no tool call, so it holds no ask",
+				why:
+					"it puts a failed turn back before the rows stored after its place; those rows are copied back after " +
+					"it and keep their asks through `copyOf`",
+			},
+			appendEntryCopies: { class: "apply", why: NEVER_CUTS_AN_ASK },
+			moveLeaf: {
+				class: "apply",
+				why:
+					"it drops only the newest reply or tool batch of the current turn (and an accepted empty stop's " +
+					"custom prompt); rows stored after the decision's place are copied back and keep their asks through `copyOf`",
+			},
+			"#moveLeaf": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			discardTurn: {
+				class: "apply",
+				why: "it drops only the failed or refused turn; the rows after it are kept, as copies that keep their asks through `copyOf`",
 			},
 		},
 	},
@@ -218,8 +259,8 @@ export default {
 				"The leaf-move census lists {{className}}.{{member}}, which {{why}}. Update LEAF_MOVERS in " +
 				`${RULE_FILE}.`,
 			outside:
-				"{{site}} moves the active leaf through the session manager outside the AgentSession and " +
-				"TurnRecovery members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
+				"{{site}} moves the active leaf through the session manager outside the AgentSession, TurnRecovery and " +
+				"RecoveryJournal members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
 				`add that member to LEAF_MOVERS in ${RULE_FILE} as apply or keep.`,
 		},
 		schema: [],

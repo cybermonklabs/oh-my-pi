@@ -51,6 +51,7 @@ import {
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
+	startAssistantTurn,
 	steeringQueueState,
 	unpairedToolCallTail,
 	withEventOrder,
@@ -4164,7 +4165,8 @@ export class Agent {
 			);
 			const retainedToolCallIds = new Set(completedToolCallIds);
 			for (const { toolCallId } of bufferedCursorResults) retainedToolCallIds.add(toolCallId);
-			const errorMsg: AssistantMessage =
+			// A turn the run ends on: the partial's turn when it had one, else a turn that starts here.
+			const errorMsg: AssistantMessage = startAssistantTurn(
 				shouldEmitVisibleError && assistantPartial
 					? {
 							...assistantPartial,
@@ -4195,7 +4197,8 @@ export class Agent {
 							errorId,
 							credentialUnavailable,
 							timestamp: Date.now(),
-						};
+						},
+			);
 			// A call a guard held sent nothing, whichever layer ended the run with the hold's error (a dispatch hold's
 			// probe that refused it, say): the reply is the hold's (`isHeldModelCall`), so turn recovery neither retries
 			// it nor falls back from it, and no classifier reads a provider refusal into its reason.

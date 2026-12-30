@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import { AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, streamSimple, type ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, streamSimple, type ToolResultMessage, toProviderContext } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
@@ -1369,7 +1369,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			});
 			const message = await streamFactoryDroidGemini(
 				factoryGemini(),
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+				toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, factoryGemini()),
 				{
 					baseUrl: "https://api.factory.ai/api/llm/g/v1",
 					headers: { "x-api-provider": "google" },

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -67,7 +68,7 @@ async function captureReplayPayload(model: Model<"bedrock-converse-stream">, con
 	controller.abort();
 	const { promise, resolve } = Promise.withResolvers<unknown>();
 
-	void streamBedrock(model, context, {
+	void streamBedrock(model, toProviderContext(context, model), {
 		bearerToken: "test-token",
 		signal: controller.signal,
 		maxTokens: 16,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -74,7 +75,8 @@ function capturePayload(
 		messages: [{ role: "user", content: "check coverage", timestamp: 0 }],
 		tools,
 	};
-	streamOpenAICompletions(makeModel(provider), context, {
+	const requestModel = makeModel(provider);
+	streamOpenAICompletions(requestModel, toProviderContext(context, requestModel), {
 		apiKey: "test-key",
 		toolChoice,
 		signal: abortedSignal(),

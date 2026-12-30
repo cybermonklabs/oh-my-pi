@@ -14,6 +14,7 @@ import {
 	type AuthStorage,
 	type Context,
 	type FetchImpl,
+	toProviderContext,
 	type Usage,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
@@ -534,7 +535,8 @@ async function callPerplexityApi(
 	};
 
 	// Direct provider calls (Perplexity's own wire options) go through the send point, which passes the process's
-	// model-call guard and checks the request's ticket inside the `/pause` gate, as `stream`/`streamSimple` callers do.
+	// model-call guard, hands the provider the provider-only context (`toProviderContext`) and checks the request's
+	// ticket inside the `/pause` gate, as `stream`/`streamSimple` callers do.
 	let events: AssistantMessageEventStream;
 	if (config.useResponses) {
 		const model = buildPerplexityResponsesModel(request);

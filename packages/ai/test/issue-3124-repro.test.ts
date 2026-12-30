@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { crc32 } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -162,7 +163,8 @@ function abortedSignal(): AbortSignal {
 
 function captureBedrockPayload(context: Context): Promise<BedrockToolConfigPayload> {
 	const { promise, resolve } = Promise.withResolvers<BedrockToolConfigPayload>();
-	void streamBedrock(model(), context, {
+	const requestModel = model();
+	void streamBedrock(requestModel, toProviderContext(context, requestModel), {
 		signal: abortedSignal(),
 		toolChoice: "none",
 		onPayload: payload => {
@@ -182,7 +184,8 @@ describe("issue #3124 — Bedrock /btw with tool history", () => {
 	});
 
 	it("filters sentinel toolUse blocks before they reach normal tool execution", async () => {
-		const result = await streamBedrock(model(), toolHistoryContext(), {
+		const requestModel = model();
+		const result = await streamBedrock(requestModel, toProviderContext(toolHistoryContext(), requestModel), {
 			toolChoice: "none",
 			fetch: sentinelToolUseFetch(),
 		}).result();
@@ -202,7 +205,8 @@ describe("issue #3124 — Bedrock /btw with tool history", () => {
 			tools: [userTool],
 		};
 
-		const result = await streamBedrock(model(), context, {
+		const requestModel = model();
+		const result = await streamBedrock(requestModel, toProviderContext(context, requestModel), {
 			toolChoice: "auto",
 			fetch: sentinelToolUseFetch(),
 		}).result();

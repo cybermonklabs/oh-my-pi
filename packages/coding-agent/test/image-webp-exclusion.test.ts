@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Api, Message, Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -258,7 +259,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 
 		const wire = buildResponsesInput({
 			model,
-			context: { messages },
+			context: toProviderContext({ messages }, model),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -296,7 +297,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 
 		const wire = buildResponsesInput({
 			model,
-			context: { messages },
+			context: toProviderContext({ messages }, model),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },

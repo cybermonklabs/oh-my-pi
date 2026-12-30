@@ -45,7 +45,7 @@ import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/mode
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
-import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { journalPlace, TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
@@ -295,9 +295,9 @@ function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string,
 /**
  * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
  * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
- * it reads the entries before the cut), which changes no entry. The id of each agent run, which its messages record
- * (`runId`, the whole minted id), is named the same way: it is made when the run starts, after a different count of
- * ids on each path.
+ * it reads the entries before the cut), which changes no entry. A whole minted id a message records is named the same
+ * way: the id of each agent run (`runId`) is made when the run starts, and each turn's id (`turnId`) when the turn
+ * starts, after a different count of ids on each path.
  */
 function withMintedIdsNamed(value: unknown): string {
 	const names = new Map<string, string>();
@@ -319,8 +319,8 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 /**
  * `entry` {@link withRecordStatesDecoded}, with each body digest its memory transcript state holds checked against the
  * entry its stored line in `file` holds ({@link memoryTranscriptBodyDigest}; a later patch of the entry is not in that
- * line) and taken again over that entry with each whole minted id named by its order in the line: a run's id, which
- * its messages record, is made when the run starts, after a different count of ids on each path
+ * line) and taken again over that entry with each whole minted id named by its order in the line: a run's id and a
+ * turn's id, which its message records, are minted after a different count of ids on each path
  * ({@link withMintedIdsNamed}), which changes the digest of its body and nothing else. A digest that does not match
  * its line's entry stays as stored. With `plant`, each digest whose line holds a minted id is first replaced by
  * `plant.digest` (counted): the control that a wrong digest is not taken again.
@@ -472,10 +472,14 @@ const DROPS: Record<
 	// The live context no longer holds the turn: the drop is recorded by a mark.
 	recordDroppedTurn: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
 	// No compaction runs: the turn is taken out, then restored.
-	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
+	runRecoveryCompactionWithRollback: (manager, prompt, turn) => {
+		const recovery = recoveryOver(manager, [prompt, turn]);
+		// The end's place, read as the end begins: the branch ends at the stored turn.
+		return recovery.runRecoveryCompactionWithRollback("overflow", turn, {
 			autoContinue: false,
-		}),
+			place: journalPlace(recovery.storedBranchEnd()),
+		});
+	},
 };
 
 /** A turn that started a checkpoint: the request, the reply that called `checkpoint`, and the call's result. */
@@ -1279,7 +1283,8 @@ describe("release readers after a partial resume", () => {
 	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
 	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
 	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
-	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
+	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about. The
+	 * request and the reply land after the end's place, so they are no rows of the end's: they stay on the branch.
 	 */
 	const EMPTY_STOP_INTERLEAVINGS = {
 		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
@@ -1380,9 +1385,11 @@ describe("release readers after a partial resume", () => {
 					expect(
 						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
 					).toBe(true);
-					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					// The empty reply the recovery was asked about left the branch. The request and reply stored after it
+					// while the recovery waited stay, copied back in their place after the leaf's move.
 					expect(active.some(entry => entry.id === originalId)).toBe(false);
 					expect(active.some(entry => entry.id === laterId)).toBe(false);
+					expect(active.some(entry => entry.copyOf === laterId)).toBe(true);
 				} finally {
 					await opened.close();
 				}

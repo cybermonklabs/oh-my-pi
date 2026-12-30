@@ -1449,9 +1449,9 @@ export function isFromOutsideRuns(message: AgentMessage): boolean {
  * a tool result or a kept turn is, is read from this id; the persistence key and the tool-call ids are checked only
  * after it. A message that records no id and has no outside stamp was stored before run ids existed, or is a record
  * the session wrote itself (the abort record of a cut-off turn, the results of its interrupted calls): the rules from
- * before run ids apply to it. The id is omp's own record, a local field (`LOCAL_MESSAGE_FIELDS`): `stream` and
- * `streamSimple` hand a provider each message without it (`toProviderContext`), so no request carries it, and a
- * message that records one does not type-check as a `ProviderMessage`.
+ * before run ids apply to it. The id is omp's own record, not a provider field (`PROVIDER_MESSAGE_FIELDS`): `stream`
+ * and `streamSimple` hand a provider each message built from its role's provider fields alone (`toProviderContext`),
+ * so no request carries it, and a message that records one does not type-check as a `ProviderMessage`.
  */
 export type RunMessage = (AssistantMessage | ToolResultMessage) & { runId?: string };
 

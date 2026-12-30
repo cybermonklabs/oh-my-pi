@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AnthropicCompat, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -72,7 +73,7 @@ async function payloadFor(target: Model<"anthropic-messages">, context: Context)
 	const controller = new AbortController();
 	controller.abort();
 	let payload: unknown;
-	await streamAnthropic(target, context, {
+	await streamAnthropic(target, toProviderContext(context, target), {
 		apiKey: "sk-ant-api-test",
 		signal: controller.signal,
 		thinkingEnabled: false,
@@ -152,22 +153,18 @@ async function haikuRequest(
 	reasoning: Effort | undefined,
 ): Promise<{ body: Payload & { thinking?: { type: string; block_binding?: unknown } }; beta: string }> {
 	let captured: { body: Payload & { thinking?: { type: string; block_binding?: unknown } }; beta: string } | undefined;
-	await streamAnthropic(
-		target,
-		{ messages },
-		{
-			apiKey: "sk-ant-api-test",
-			thinkingEnabled: reasoning !== undefined,
-			reasoning,
-			fetch: async (_url, init) => {
-				captured ??= {
-					body: JSON.parse(String(init?.body)),
-					beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
-				};
-				return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
-			},
+	await streamAnthropic(target, toProviderContext({ messages }, target), {
+		apiKey: "sk-ant-api-test",
+		thinkingEnabled: reasoning !== undefined,
+		reasoning,
+		fetch: async (_url, init) => {
+			captured ??= {
+				body: JSON.parse(String(init?.body)),
+				beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+			};
+			return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
 		},
-	).result();
+	}).result();
 	if (!captured) throw new Error("expected a captured request");
 	return captured;
 }
@@ -185,7 +182,7 @@ describe("Anthropic thinking-binding beta follows block_binding", () => {
 			controller.abort();
 			const first: AssistantMessage = await streamAnthropic(
 				target,
-				{ messages: [{ role: "user", content: "q0", timestamp: 1 }] },
+				toProviderContext({ messages: [{ role: "user", content: "q0", timestamp: 1 }] }, target),
 				{
 					apiKey: "sk-ant-api-test",
 					signal: controller.signal,
@@ -217,7 +214,7 @@ describe("Anthropic thinking-binding beta follows block_binding", () => {
 			controller.abort();
 			const first: AssistantMessage = await streamAnthropic(
 				target,
-				{ messages: [{ role: "user", content: "q0", timestamp: 1 }] },
+				toProviderContext({ messages: [{ role: "user", content: "q0", timestamp: 1 }] }, target),
 				{ apiKey: "sk-ant-api-test", signal: controller.signal, thinkingEnabled: true, reasoning: Effort.XHigh },
 			).result();
 			const fallback = await haikuRequest(
@@ -243,7 +240,7 @@ describe("Anthropic thinking-binding beta follows block_binding", () => {
 		let beta = "";
 		await streamAnthropic(
 			target,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, target),
 			{
 				apiKey: "sk-ant-api-test",
 				thinkingEnabled: false,
@@ -305,7 +302,7 @@ describe("Anthropic thinking-binding beta follows block_binding", () => {
 			let body: { anthropic_beta?: string[] } = {};
 			await streamAnthropic(
 				vertexFable,
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, vertexFable),
 				{
 					apiKey: "sk-ant-api-test",
 					thinkingEnabled: true,

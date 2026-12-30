@@ -6,6 +6,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { normalizeResponsesToolCallIdForTransform } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { createCodexModel } from "./helpers";
 
@@ -196,7 +197,7 @@ describe("OpenAI Codex call_id sanitization and 64-char limit", () => {
 		};
 
 		const model = createCodexModel("gpt-5.5");
-		const body = await buildTransformedCodexRequestBody(model, context, undefined);
+		const body = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), undefined);
 
 		expect(body.input).toBeDefined();
 		for (let i = 0; i < body.input!.length; i++) {

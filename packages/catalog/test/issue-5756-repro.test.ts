@@ -11,6 +11,7 @@
  * (K3 does NOT accept the K2.x binary `thinking: { type }` block).
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -105,7 +106,7 @@ describe("issue #5756 — moonshot kimi-k3 pricing and wire format", () => {
 		const context: Context = {
 			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 		};
-		const stream = streamOpenAICompletions(model, context, {
+		const stream = streamOpenAICompletions(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			reasoning: "max",
 			fetch: fetchMock,
@@ -162,7 +163,7 @@ describe("issue #5756 — moonshot kimi-k3 pricing and wire format", () => {
 			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 			tools: [{ name: "plan", description: "plan", parameters: { type: "object", properties: {} } }],
 		};
-		const stream = streamOpenAICompletions(model, context, {
+		const stream = streamOpenAICompletions(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			reasoning: "max",
 			maxTokens: 131_072,

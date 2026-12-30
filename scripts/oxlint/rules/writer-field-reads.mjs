@@ -4,8 +4,10 @@
 // AgentSession (session/agent-session.ts) holds its session manager twice: `sessionManager`, the view
 // (`SessionJournalView`), and `#journal`, the full `SessionManager`; its job manager as `#asyncJobManager`, the view,
 // and `#jobEnder` and `#ownedAsyncJobManager`, full. TurnRecovery (session/turn-recovery.ts) holds the view through
-// its host and the full manager as `#leafWriter`. The writers (the leaf moves, the file changes, the transcript's
-// release, the job endings) are reachable only through these fields, so this rule holds where they are read:
+// its host; the one writer of its recovery and retry rows, RecoveryJournal (the same file), holds the full manager
+// as `#leafWriter`, handed on by TurnRecovery's constructor. The writers (the leaf moves, the file changes, the
+// transcript's release, the job endings) are reachable only through these fields, so this rule holds where they are
+// read:
 // - each read of a field is in a member that WRITER_READS lists for it, with why the member needs the writer;
 // - a read is the object of a call (`this.#journal.branch(id)`, `this.#jobEnder?.cancelAll(…)`), a test
 //   (`if (this.#ownedAsyncJobManager)`, `this.#jobEnder === undefined`), or a handoff HANDOFFS lists (the argument at
@@ -82,16 +84,29 @@ const WRITER_READS = {
 			"#disposeOwnedAsyncJobs": "Stops and disposes the job manager the session made and owns.",
 		},
 	},
-	TurnRecovery: {
+	RecoveryJournal: {
 		"#leafWriter": {
-			dropPersistedAssistantTurnDurably:
-				"Drops the persisted assistant turn from the journal (`discardEntryDurably`).",
-			"#restoreFailedAssistantTurn": "Appends the restored assistant turn (`appendEntryCopies`).",
-			"#discardAcceptedTerminalEmptyStop": "Moves the leaf off the empty stop it discards (`resetLeaf`, `branch`).",
-			"#discardAssistantTurn": "Appends the entries kept after the dropped turn (`appendEntryCopies`).",
-			"#branchPastAssistantTurn": "Moves the leaf past the assistant turn (`resetLeaf`, `branch`).",
-			"#dropRefusedTurn": "Drops the refused turn from the journal (`discardEntryDurably`).",
-			"#stripForToolReplay": "Moves the leaf to the anchor the tool replay starts from (`branch`).",
+			branchEnd: "Reads where the stored branch ends, the place each row is checked against (`storedLastMessage`).",
+			appendTurnAt:
+				"Appends a failed turn in its own place: moves the leaf back before the rows stored since and copies them " +
+				"after it (`getLoadedBranch`, `appendEntryCopies`).",
+			appendMessage:
+				"Appends a hidden reminder or a restored failed turn at the decision's place (`appendMessage`).",
+			appendEntryCopies: "Appends a restored turn's entry, copied, at the decision's place (`appendEntryCopies`).",
+			appendCustomMessage: "Appends a retry's hidden redirect at the decision's place (`appendCustomMessage`).",
+			appendCustomMessageEntry: "Appends a continue reminder at the decision's place (`appendCustomMessageEntry`).",
+			appendMark: "Appends a mark that names its entry by id (`appendCustomEntry`).",
+			moveLeaf:
+				"Moves the leaf back over rows a decision takes out, copying back the rows stored after its place " +
+				"(`getLoadedBranch`, `appendEntryCopies`).",
+			"#moveLeaf": "Moves the leaf inside the bash runner's branch transition (`resetLeaf`, `branch`).",
+			discardTurn:
+				"Takes a turn out of the stored branch and keeps the rows after it (`discardEntryDurably`, " +
+				"`appendEntryCopies`).",
+			patch:
+				"Writes the stamps on stored entries and reads whether the store latched a failure doing it " +
+				"(`patchEntries`, `getPersistenceFailure`).",
+			judgmentUsage: "Records a judge's usage on the branch it began on (`journalJudgmentUsage`).",
 		},
 	},
 };
@@ -108,7 +123,9 @@ const HANDOFFS = {
 			field: "#journal",
 			callee: "new TurnRecovery",
 			slot: 2,
-			why: "TurnRecovery moves the leaf for the turns it recovers; it holds the manager as `#leafWriter`.",
+			why:
+				"TurnRecovery moves the leaf for the turns it recovers: it hands the manager to its RecoveryJournal, " +
+				"which holds it as `#leafWriter`.",
 		},
 		{
 			member: "#doDispose",
@@ -131,7 +148,22 @@ const HANDOFFS = {
 			why: "The getter serves the callers outside the class that end a job (the job tool's cancel).",
 		},
 	],
-	TurnRecovery: [],
+	RecoveryJournal: [
+		{
+			member: "branchEnd",
+			field: "#leafWriter",
+			callee: "storedLastMessage",
+			slot: 0,
+			why: "It reads the branch's last message (`readReducer`, `getBranch`), and writes nothing.",
+		},
+		{
+			member: "judgmentUsage",
+			field: "#leafWriter",
+			callee: "journalJudgmentUsage",
+			slot: 0,
+			why: "It appends the judge's usage row (`appendModelUsage`), which moves no leaf and records no turn.",
+		},
+	],
 };
 
 /**
@@ -172,17 +204,27 @@ const CALLBACK_SITES = {
 			},
 		},
 	},
-	TurnRecovery: Object.fromEntries(
-		["#discardAcceptedTerminalEmptyStop", "#branchPastAssistantTurn", "#stripForToolReplay"].map(member => [
-			member,
-			{
-				"this.#host.withBashBranchTransition": {
-					count: 1,
-					why: "The host runs the callback at once, inside the bash runner's branch transition, and keeps no reference to it.",
-				},
+	RecoveryJournal: {
+		...Object.fromEntries(
+			["appendTurnAt", "appendMessage", "appendEntryCopies", "appendCustomMessage", "appendCustomMessageEntry"].map(
+				member => [
+					member,
+					{
+						"this.#row": {
+							count: 1,
+							why: "`#row` runs the append at once, between its guard's check and the move of the place, and keeps no reference to it.",
+						},
+					},
+				],
+			),
+		),
+		"#moveLeaf": {
+			"this.#host.withBashBranchTransition": {
+				count: 1,
+				why: "The host runs the callback at once, inside the bash runner's branch transition, and keeps no reference to it.",
 			},
-		]),
-	),
+		},
+	},
 };
 
 const FUNCTIONS = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);

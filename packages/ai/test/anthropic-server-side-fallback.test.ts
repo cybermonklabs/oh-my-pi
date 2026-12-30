@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { MessageParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -147,7 +148,7 @@ describe("anthropic server-side fallback opt-in", () => {
 			return createMockRequest(createFallbackServedEvents("continued", "claude-opus-4-8")) as never;
 		});
 
-		const s = streamAnthropic(fableModel, context, {
+		const s = streamAnthropic(fableModel, toProviderContext(context, fableModel), {
 			apiKey: "sk-ant-test",
 			fallbacks: [{ model: "claude-opus-4-8" }],
 		});
@@ -164,7 +165,7 @@ describe("anthropic server-side fallback opt-in", () => {
 			() => createMockRequest(createFallbackServedEvents("continued", "claude-opus-4-8")) as never,
 		);
 
-		const s = streamAnthropic(fableModel, context, {
+		const s = streamAnthropic(fableModel, toProviderContext(context, fableModel), {
 			apiKey: "sk-ant-test",
 			fallbacks: [{ model: "claude-opus-4-8" }],
 		});
@@ -190,7 +191,7 @@ describe("anthropic server-side fallback opt-in", () => {
 			() => createMockRequest(createFallbackServedEvents("continued", "claude-opus-4-8-20260615")) as never,
 		);
 
-		const s = streamAnthropic(fableModel, context, {
+		const s = streamAnthropic(fableModel, toProviderContext(context, fableModel), {
 			apiKey: "sk-ant-test",
 			fallbacks: [{ model: "claude-opus-4-8" }],
 		});
@@ -213,7 +214,7 @@ describe("anthropic server-side fallback opt-in", () => {
 			() => createMockRequest(createFallbackServedEvents("continued", "claude-opus-4-8")) as never,
 		);
 
-		const s = streamAnthropic(fableModel, context, { apiKey: "sk-ant-test" });
+		const s = streamAnthropic(fableModel, toProviderContext(context, fableModel), { apiKey: "sk-ant-test" });
 		for await (const _ of s) {
 			// drain
 		}
@@ -267,7 +268,7 @@ describe("anthropic server-side fallback opt-in", () => {
 			]) as never;
 		});
 
-		const s = streamAnthropic(fableModel, context, { apiKey: "sk-ant-test" });
+		const s = streamAnthropic(fableModel, toProviderContext(context, fableModel), { apiKey: "sk-ant-test" });
 		for await (const _ of s) {
 			// drain
 		}
@@ -685,7 +686,11 @@ describe("mid-turn fallback a gateway opted into", () => {
 		});
 		const options = { apiKey: "sk-gateway", thinkingEnabled: true };
 		const user = { role: "user", content: "Read a.txt", timestamp: 0 } as const;
-		const turn = await streamAnthropic(gatewayModel, { messages: [user] }, options).result();
+		const turn = await streamAnthropic(
+			gatewayModel,
+			toProviderContext({ messages: [user] }, gatewayModel),
+			options,
+		).result();
 		const result: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "toolu_read",
@@ -694,7 +699,11 @@ describe("mid-turn fallback a gateway opted into", () => {
 			isError: false,
 			timestamp: 0,
 		};
-		await streamAnthropic(gatewayModel, { messages: [user, turn, result] }, options).result();
+		await streamAnthropic(
+			gatewayModel,
+			toProviderContext({ messages: [user, turn, result] }, gatewayModel),
+			options,
+		).result();
 
 		const replayed = requests[1]?.messages.find(message => message.role === "assistant")?.content;
 		if (!Array.isArray(replayed)) throw new Error("expected the fallback turn on the wire");
@@ -785,7 +794,11 @@ describe("mid-turn fallback a gateway opted into", () => {
 			providerSessionState: new Map<string, ProviderSessionState>(),
 		};
 
-		const recovered = await streamAnthropic(gatewayModel, { messages: markerlessHistory }, options).result();
+		const recovered = await streamAnthropic(
+			gatewayModel,
+			toProviderContext({ messages: markerlessHistory }, gatewayModel),
+			options,
+		).result();
 		expect(recovered.stopReason).toBe("stop");
 		expect(requests).toHaveLength(2);
 		const [earlier, latest] = requests[1]!.messages.filter(message => message.role === "assistant");
@@ -794,7 +807,11 @@ describe("mid-turn fallback a gateway opted into", () => {
 		expect(earlier?.content).toContainEqual(expect.objectContaining({ type: "thinking", signature: "sig-earlier" }));
 
 		// The session's next request replays the same prefix on its first attempt.
-		await streamAnthropic(gatewayModel, { messages: markerlessHistory }, options).result();
+		await streamAnthropic(
+			gatewayModel,
+			toProviderContext({ messages: markerlessHistory }, gatewayModel),
+			options,
+		).result();
 		expect(requests).toHaveLength(3);
 	});
 
@@ -804,7 +821,7 @@ describe("mid-turn fallback a gateway opted into", () => {
 
 		const recovered = await streamAnthropic(
 			gatewayModel,
-			{ messages: markerlessHistory },
+			toProviderContext({ messages: markerlessHistory }, gatewayModel),
 			{ apiKey: "sk-gateway", thinkingEnabled: true },
 		).result();
 		expect(recovered.stopReason).toBe("stop");
@@ -819,11 +836,11 @@ describe("mid-turn fallback a gateway opted into", () => {
 		refuseLatestTurnThinking(requests);
 		const steered: Message[] = [...markerlessHistory, { role: "user", content: "Also check b.txt", timestamp: 0 }];
 
-		const recovered = await streamAnthropic(
-			gatewayModel,
-			{ messages: steered },
-			{ apiKey: "sk-gateway", thinkingEnabled: true, providerSessionState: new Map<string, ProviderSessionState>() },
-		).result();
+		const recovered = await streamAnthropic(gatewayModel, toProviderContext({ messages: steered }, gatewayModel), {
+			apiKey: "sk-gateway",
+			thinkingEnabled: true,
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		}).result();
 		expect(recovered.stopReason).toBe("stop");
 		expect(requests).toHaveLength(2);
 		const [earlier, latest] = requests[1]!.messages.filter(message => message.role === "assistant");
@@ -853,7 +870,8 @@ describe("fallback-credit continuation after a mid-turn fallback", () => {
 			]) as never;
 		});
 
-		const redeemed = await streamAnthropic({ ...fableModel, id: "claude-opus-4-8" }, context, {
+		const requestModel = { ...fableModel, id: "claude-opus-4-8" };
+		const redeemed = await streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_mid_turn_fallback",
@@ -927,18 +945,14 @@ describe("thinking-led classification with a fallback boundary", () => {
 		const controller = new AbortController();
 		controller.abort();
 		let payload: unknown;
-		await streamAnthropic(
-			strippingModel,
-			{ messages },
-			{
-				apiKey: "sk-ant-test",
-				thinkingEnabled: true,
-				signal: controller.signal,
-				onPayload: built => {
-					payload = built;
-				},
+		await streamAnthropic(strippingModel, toProviderContext({ messages }, strippingModel), {
+			apiKey: "sk-ant-test",
+			thinkingEnabled: true,
+			signal: controller.signal,
+			onPayload: built => {
+				payload = built;
 			},
-		).result();
+		}).result();
 		if (!payload) throw new Error("expected a built payload");
 		return payload as Payload;
 	}

@@ -28,10 +28,25 @@
  * snapshot tells eval activity before the cut from what a cold entry keeps in memory, so no context rebuild
  * reads them back into the cold store's cache of the records it read last.
  *
- * A request's own copies of those messages are not values the live context keeps: a message that carries a
- * local field reaches an api as a copy without it, and a turn with a tool call as fragments of its own, each
- * made for the one request. They are read apart from the holders above, by identity, because a holder that
- * keeps one after its request may discard the body first, leaving the message itself as all there is to see.
+ * A request's own copies of those messages are not values the live context keeps: every message reaches an
+ * api as a copy built new from its role's provider fields (`toProviderContext`), its content and blocks built
+ * new too, and a turn with a tool call as fragments of its own, each made for the one request. They are read
+ * apart from the holders above, by identity, because a holder that keeps one after its request may discard the
+ * body first, leaving the message itself as all there is to see. So each is followed whether or not it carries
+ * a body's marker, and judged by the turn it belongs to: the warm-up turn and its answer carry none. Both copies
+ * are followed: the one `stream` hands the provider route, and the one the mock projects from it and reads. They
+ * are followed for every request before the compaction, from the warm-up's on, not only for the last: a holder may
+ * keep a copy of an earlier request.
+ *
+ * The mock provider keeps nothing between requests, so the probe does not cover what a real provider keeps.
+ * Some keep the wire form of the last request, for the next request on that session to extend or diff
+ * against: the Anthropic message-thread anchor (with message threads on), openai-codex `lastRequest`, the
+ * openai-responses chain's `lastParams`, the Responses session transport's `#lastRequest`, and a paused GitLab
+ * Duo workflow's `startPayload`. Each keeps that request's text until the next request on that session
+ * replaces or clears it, or the session closes. A request with per-call context messages goes without a
+ * thread, so the Anthropic anchor stays until the next request that has one. Cursor keeps a conversation's
+ * serialized turns in a blob store that no request prunes, a compaction included, until the conversation
+ * leaves its cache of 128 conversations or its id is rotated.
  * A body copied out of its string as bytes is in no string either: the readings count the heap's buffers of
  * a body's worth of bytes, and the probe keeps one of its own so that a reading showing none says it saw no
  * buffer at all rather than reading as a release.
@@ -55,6 +70,9 @@ interface ProbeResult {
 	dateCwdKeysSeenBefore: number;
 	keysUnseenBefore: string[];
 	requestCopiesObserved: number;
+	unmarkedRequestCopiesObserved: number;
+	sentRequestCopiesObserved: number;
+	warmUpRequestCopyObserved: boolean;
 	reachableAtCompaction: string[];
 	requestCopiesAtCompaction: string[];
 	agentMessagesAtCompaction: string[];
@@ -132,6 +150,9 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.tokenizerChecked === "number" &&
 		typeof fields.tokenizerKeptEstimates === "number" &&
 		typeof fields.requestCopiesObserved === "number" &&
+		typeof fields.unmarkedRequestCopiesObserved === "number" &&
+		typeof fields.sentRequestCopiesObserved === "number" &&
+		typeof fields.warmUpRequestCopyObserved === "boolean" &&
 		typeof fields.bufferWitnessAtCompaction === "number" &&
 		typeof fields.bufferWitnessAfterNextRequest === "number" &&
 		typeof fields.bufferWitnessBytes === "number" &&
@@ -192,10 +213,15 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 			"steering wrapper",
 			"convertToLlm output array",
 			"append-only log entry",
-			"last request message",
 		]) {
 			expect(result.observed[holder] ?? 0, `${holder}: ${output}`).toBeGreaterThan(0);
 		}
+		// No message of the last request is a value a holder of the session keeps: the provider boundary builds
+		// each one new (`toProviderContext`), so the request's messages are all its own copies, which the
+		// readings follow by identity (`requestCopiesObserved` below): the route's (`sent`) and the mock's. They
+		// follow a copy with no marker as one with a marker: the warm-up turn's, whose user message and answer
+		// carry no body.
+		expect(result.observed["last request message"] ?? 0, output).toBe(0);
 		expect(result.unheldBefore, output).toEqual([]);
 		expect(result.persistedKeyTargets, output).toBeGreaterThan(0);
 		expect(result.dateCwdKeyTargets, output).toBeGreaterThan(0);
@@ -219,6 +245,9 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 		// each buffer reading names what the session holds beyond the buffers it had before any body was sent,
 		// and every buffer the size of a body before the cut whatever it held then.
 		expect(result.requestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.unmarkedRequestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.sentRequestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.warmUpRequestCopyObserved, output).toBe(true);
 		expect(result.bufferWitnessBytes, output).toBeGreaterThan(0);
 		expect(result.bufferWitnessAtCompaction, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);
 		expect(result.bufferWitnessAfterNextRequest, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);

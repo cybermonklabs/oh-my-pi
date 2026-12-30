@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { GetChatMessageResponseSchema, GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
@@ -74,7 +75,10 @@ async function runTrailerError(context: Context, code: string, message: string, 
 		);
 	}) as typeof fetch;
 
-	return streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+	return streamDevin(devinModel, toProviderContext(context, devinModel), {
+		apiKey: "token",
+		fetch: fetchImpl,
+	}).result();
 }
 
 describe("streamDevin large request recovery", () => {
