@@ -1449,10 +1449,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	const RETIRED = "retired-gateway/openai/gpt-4o-mini";
 	const MIGRATED = "openai/gpt-4o-mini";
 
-	/** A transcript saved on `saved` (a `[selector, role]` pair keeps a role), with OpenAI keyed unless `keyed` is false. */
+	/**
+	 * A transcript saved on `saved` (a `[selector, role]` pair keeps a role), with OpenAI keyed unless `keyed` is
+	 * false, and `settings` over the chains.
+	 */
 	function retiredResumeOptions(
 		chains: Record<string, string[]> = { [RETIRED]: [MIGRATED] },
-		{ saved = [RETIRED], keyed = true }: { saved?: Array<string | [string, string]>; keyed?: boolean } = {},
+		{
+			saved = [RETIRED],
+			keyed = true,
+			settings = {},
+		}: { saved?: Array<string | [string, string]>; keyed?: boolean; settings?: Record<string, unknown> } = {},
 	) {
 		const options = resumeOptions();
 		hideEnvAuth(options.authStorage);
@@ -1462,25 +1469,43 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const [selector, role] = typeof entry === "string" ? [entry, undefined] : entry;
 			options.sessionManager.appendModelChange(selector, role);
 		}
-		options.settings = withRoles({ default: SONNET }, { "retry.fallbackChains": chains });
+		options.settings = withRoles({ default: SONNET }, { "retry.fallbackChains": chains, ...settings });
 		return options;
 	}
 
+	// Only a resume that would refuse to start moves the saved model.
 	test.each([
-		["headless", {}],
-		["tool-UI-only", { hasUI: true, allowSessionModelFallback: false }],
-		["interactive", { hasUI: true }],
-	] as Array<[string, CreateAgentSessionOptions]>)(
-		"resumes a %s session on the same model under the provider its saved model's chain key names",
-		async (_host, host) => {
-			const { session, modelFallbackMessage } = await start({ ...retiredResumeOptions(), ...host });
+		["headless", {}, {}],
+		["tool-UI-only", { hasUI: true, allowSessionModelFallback: false }, {}],
+		["interactive, retry.modelFallback off", { hasUI: true }, { "retry.modelFallback": false }],
+	] as Array<[string, CreateAgentSessionOptions, Record<string, unknown>]>)(
+		"resumes on the same model under the provider its saved model's chain key names (%s)",
+		async (_host, host, settings) => {
+			const { session, modelFallbackMessage } = await start({
+				...retiredResumeOptions(undefined, { settings }),
+				...host,
+			});
 			expect(modelKey(session.model)).toBe(MIGRATED);
 			expect(modelFallbackMessage).toBeUndefined();
 		},
 	);
 
-	test("moves a removed provider's preferred role before an older saved default", async () => {
-		const { session } = await start(retiredResumeOptions(undefined, { saved: [SONNET, [RETIRED, "task"]] }));
+	test("keeps an interactive resume of a removed provider's saved model on the default model, with a notice", async () => {
+		const { session, modelFallbackMessage } = await start({ ...retiredResumeOptions(), hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain(`Could not restore model ${RETIRED}`);
+	});
+
+	test("keeps an older saved default that restores before a removed provider's preferred role", async () => {
+		const { session, modelFallbackMessage } = await start(
+			retiredResumeOptions(undefined, { saved: [SONNET, [RETIRED, "task"]] }),
+		);
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain(`Could not restore model ${RETIRED}`);
+	});
+
+	test("moves a removed provider's preferred role when no older saved model restores either", async () => {
+		const { session } = await start(retiredResumeOptions(undefined, { saved: [MISSING, [RETIRED, "task"]] }));
 		expect(modelKey(session.model)).toBe(MIGRATED);
 	});
 

@@ -3870,6 +3870,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// downstream fallback filling `model`). Reclaim it here so resume
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
+		// These hosts refuse to start when no saved model restores (below); an interactive host moves
+		// to the default model with a notice instead.
+		const sessionModelRestoreRefuses =
+			!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings);
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
 			const retryCandidates = sessionModelStrings.slice(0, sessionRetryLimit);
 			const adoptRestoredSessionModel = (restored: RestoredSessionModel, index: number): void => {
@@ -3894,8 +3898,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return false;
 			};
-			// A saved model whose provider was removed moves to the same model
-			// under the provider its own model-key `retry.fallbackChains` entry names.
+			// A saved model whose provider was removed moves to the same model under the provider its
+			// own model-key `retry.fallbackChains` entry names, but only where the resume would refuse
+			// otherwise: no saved model restored, on a host that refuses.
 			const migrateRetiredSessionModel = (): void => {
 				for (let i = 0; i < retryCandidates.length; i++) {
 					const resolution = resolveRetiredSessionModel(modelRegistry, settings, retryCandidates[i]);
@@ -3912,17 +3917,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// trigger a cache-aware, provider-scoped discovery pass and retry
 				// before resume silently downgrades to the default role. The
 				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh. The same pass fetches the
-				// chain targets of a saved model whose provider was removed.
+				// in the SDK's startup background refresh. Where a removed provider's
+				// saved model may move, the same pass fetches its chain targets.
 				const disabledProviders = disabledProviderIds(settings);
+				const mayMigrate = restoredSessionModelIndex < 0 && sessionModelRestoreRefuses;
 				const candidateProviders = sessionModelDiscoveryProviders(
 					modelRegistry,
 					retryCandidates,
 					disabledProviders,
 				);
-				for (const selector of retryCandidates) {
-					for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
-						if (!disabledProviders.has(provider)) candidateProviders.add(provider);
+				if (mayMigrate) {
+					for (const selector of retryCandidates) {
+						for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
+							if (!disabledProviders.has(provider)) candidateProviders.add(provider);
+						}
 					}
 				}
 				let restored = false;
@@ -3935,16 +3943,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					);
 					restored = restoreSessionModel();
 				}
-				if (!restored) migrateRetiredSessionModel();
+				if (!restored && mayMigrate) migrateRetiredSessionModel();
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
-		if (
-			sessionModelStrings.length > 0 &&
-			restoredSessionModelIndex < 0 &&
-			(!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings))
-		) {
+		if (sessionModelStrings.length > 0 && restoredSessionModelIndex < 0 && sessionModelRestoreRefuses) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
 		}
 		// Resolve deferred --model/subagent patterns now that extension models are
