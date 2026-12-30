@@ -3864,6 +3864,23 @@ export class SessionTools {
 		};
 	}
 
+	/** The current model's committed head. */
+	#currentHead(): CommittedHead | undefined {
+		return this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+	}
+
+	/**
+	 * Renders the head again when a fold since `previous` made it and no request has sent it: that fold
+	 * rendered memory that a cancelled turn has since given back, which the next request must not carry.
+	 */
+	#refoldUnsentHeadSince(previous: CommittedHead | undefined): void {
+		const head = this.#currentHead();
+		if (!head || head === previous || this.#headSent(head)) return;
+		this.proposeHeadRefresh().catch(error => {
+			logger.debug("Head refresh after a given-back memory recall failed", { error: String(error) });
+		});
+	}
+
 	/** Stages memory prompt injection; the owning turn commits it together with extension policy. */
 	async buildSystemPromptForAgentStart(
 		promptText: string,
@@ -3881,11 +3898,19 @@ export class SessionTools {
 			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
 			// first turn); a warm resumed transcript keeps its head and gets the notice alone.
 			if (!injected || !this.#headFoldAllowed(false)) {
+				let headAtCommit: CommittedHead | undefined;
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
-					commit: () => isCurrent() && memory.commit(),
-					rollback: () => memory.rollback?.(),
+					commit: () => {
+						if (!isCurrent() || !memory.commit()) return false;
+						headAtCommit = this.#currentHead();
+						return true;
+					},
+					rollback: () => {
+						memory.rollback?.();
+						this.#refoldUnsentHeadSince(headAtCommit);
+					},
 				};
 			}
 

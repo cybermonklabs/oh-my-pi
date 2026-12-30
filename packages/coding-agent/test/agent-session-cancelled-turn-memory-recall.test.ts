@@ -30,10 +30,11 @@ interface RecallLog {
 
 /**
  * A memory backend that recalls once per conversation, as Hindsight and Mnemopi do: a committed recall is adopted
- * into the memory instructions and is not offered again unless the turn gives it back. The first `failures` turns
- * get no recall; a recall carries a notice of what changed since, as Mnemopi's resumed recall does.
+ * into the memory instructions and is not offered again unless the turn gives it back. The first `failures` turns,
+ * and the attempts `declined` numbers, get no recall; a recall carries a notice of what changed since, as Mnemopi's
+ * resumed recall does.
  */
-function recallingBackend(log: RecallLog, failures: number): MemoryBackend {
+function recallingBackend(log: RecallLog, failures: number, declined: readonly number[]): MemoryBackend {
 	let attempts = 0;
 	let adopted: string | undefined;
 	return {
@@ -45,7 +46,7 @@ function recallingBackend(log: RecallLog, failures: number): MemoryBackend {
 		async clear() {},
 		async enqueue() {},
 		async beforeAgentStartPrompt() {
-			if (adopted !== undefined || ++attempts <= failures) return undefined;
+			if (adopted !== undefined || ++attempts <= failures || declined.includes(attempts)) return undefined;
 			return {
 				context: MEMORIES,
 				notice: { content: NOTICE, details: undefined },
@@ -71,12 +72,15 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 	async function run(
 		failures: number,
 		steps: Array<string | ((session: AgentSession) => Promise<void>)>,
+		declined: readonly number[] = [],
 	): Promise<{ requests: MessagesRequest[]; log: RecallLog }> {
 		using tempDir = TempDir.createSync("@pi-cancelled-turn-recall-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const log: RecallLog = { commits: 0, rollbacks: 0 };
 		const { requests, restore: restoreFetch } = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
-		vi.spyOn(memoryBackendResolve, "resolveMemoryBackend").mockResolvedValue(recallingBackend(log, failures));
+		vi.spyOn(memoryBackendResolve, "resolveMemoryBackend").mockResolvedValue(
+			recallingBackend(log, failures, declined),
+		);
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
@@ -166,6 +170,37 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 		if (!first || !third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
 
 		expect(copiesIn(third.messages, NOTICE)).toBe(1);
+		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	it("renders a recall given back after a fold out of the head that fold left unsent", async () => {
+		// The second turn's commit adopts the recall, a reload during its maintenance folds it into the head, and the
+		// turn is cancelled. The third turn is offered no recall; the fourth is offered it again.
+		const { requests, log } = await run(
+			1,
+			[
+				"first",
+				async session => {
+					vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+						async () => {
+							await session.reloadContext();
+							await session.abort();
+						},
+					);
+					await session.prompt("second");
+				},
+				"third",
+				"fourth",
+			],
+			[3],
+		);
+		const [, third, fourth] = requests;
+		if (!third || !fourth || requests.length !== 3) throw new Error("Expected the first, third and fourth requests");
+
+		expect(copiesIn(third.system, "alpha-7")).toBe(0);
+		expect(copiesIn(third.messages, NOTICE)).toBe(0);
+		expect(copiesIn(fourth.system, "alpha-7") + copiesIn(fourth.messages, "alpha-7")).toBe(0);
+		expect(copiesIn(fourth.messages, NOTICE)).toBe(1);
 		expect(log).toEqual({ commits: 2, rollbacks: 1 });
 	}, 30_000);
 
