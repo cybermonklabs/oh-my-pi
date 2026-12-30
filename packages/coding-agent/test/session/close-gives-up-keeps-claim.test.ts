@@ -1,9 +1,9 @@
 /**
  * A close that gives up while work of its own still runs keeps the session's claim until that work settles. The
- * work here is the check a write's claim owes a read adopted with no claim held (init-from-cut's recheck), and the
- * close's own publish waiting behind it: both can still write once the close has returned, and a write may land
- * only under a claim this process holds. The close still rejects at its bound with SessionCloseNotDrainedError, and
- * the session says it holds its transcript; once the work settles clean the claim goes, and another process can
+ * work here is the check a claim owes a read adopted with no claim held (init-from-cut's recheck), started by a
+ * write's claim, with the close's own publish waiting behind it, or by a resume's explicit claim: each can still
+ * write once the close has returned, and a write may land only under a claim this process holds. The close still
+ * rejects at its bound with SessionCloseNotDrainedError, never resolves, and the session says it holds its transcript; once the work settles clean the claim goes, and another process can
  * take it. That other process is a child process (`close-gives-up-keeps-claim-child.ts`), so a SQLite claim, an OS
  * lock this process holds, can refuse it. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -105,93 +105,176 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 		resetSettingsForTest();
 	});
 
+	// `write`: the next turn's claim starts the check, and the turn waits for it. `explicit`: a resume's explicit claim
+	// (claimOpenedSession) starts it.
 	for (const { adapter, url } of LEASE_BACKENDS) {
-		// If this regresses, a close that gives up at the claim's check releases the claim while the check, and the
-		// write waiting behind it, still run: another process takes the claim, and those writes land under it.
+		for (const start of ["write", "explicit"] as const) {
+			// If this regresses, a close that gives up at the claim's check releases the claim while the check, and the
+			// write waiting behind it, still run: another process takes the claim, and those writes land under it. For an
+			// explicit claim's check, the close returned as if it had settled.
+			it.skipIf(!url)(
+				start === "write"
+					? `${adapter}: a close that gives up at the claim's check keeps the claim until the check settles`
+					: `${adapter}: a close that gives up at an explicit claim's check keeps the claim until the check settles`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const file = db.dir.join("sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+					const old = await db.open({ claims: false });
+					const peer = await db.open({ claims: true, lease: STILL });
+					const reader = await db.open({ claims: true, lease: STILL });
+					const a = transcript(ID, "answer seen by A", db.dir.path());
+					// B is A's session with m2 for m1, of A's size: the size tells the claim nothing, so it checks.
+					const b = transcript(ID, "replacement by B", db.dir.path()).replace('"id":"m1"', '"id":"m2"');
+					await old.writeText(file, a);
+					await old.drain();
+					const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					// The control that the open adopted A.
+					expect(manager.getLeafId()).toBe("m1");
+					// A peer that claims puts B there, then lets its claim go.
+					const peerRelease = await peer.acquireSessionClaim!(ID, file);
+					if (!peerRelease) throw new Error("UNKNOWN: the peer did not acquire the claim");
+					await peer.writeText(file, b);
+					await peer.drain();
+					peerRelease();
+					await peer.drain();
+					const scan = holdFirstWholeRead(reader, file);
+					let letGone = false;
+					let claim: Promise<void> | undefined;
+					try {
+						// The claim starts the check, whose scan the row holds.
+						if (start === "write") manager.appendMessage(userTurn("pending A turn"));
+						else claim = manager.claimOpenedSession();
+						await scan.inScan;
+						// The control that the second process sees this claim: while the check runs, before any close, the
+						// second process is refused.
+						const refusedBeforeClose = !(await secondProcessClaims(db, file));
+						const refusal = await manager.close().then(
+							() => undefined,
+							(error: unknown) => error,
+						);
+						const atGiveUp = {
+							refusal: refusal instanceof SessionCloseNotDrainedError ? refusal.name : String(refusal),
+							wait: refusal instanceof SessionCloseNotDrainedError ? (refusal.wait ?? "") : "",
+							holds: manager.holdsTranscript(),
+						};
+						// A second process tries to claim the session while the check still runs.
+						const refusedWhileChecking = !(await secondProcessClaims(db, file));
+						scan.letGo();
+						letGone = true;
+						const claimed = claim ? await settled(claim) : "resolved";
+						await until(() => !manager.holdsTranscript(), 15_000, { what: "the check to settle" });
+						const secondClose = await settled(manager.close());
+						// The control that the claim goes once the check settled: the second process takes it now.
+						const takenAfterSettle = await secondProcessClaims(db, file);
+						const sibling = notices[0]?.to;
+						const saved = sibling ? ((await db.row(sibling))?.content ?? "") : "";
+						const seen = {
+							...atGiveUp,
+							claimed,
+							scanned: scan.held(),
+							refusedBeforeClose,
+							refusedWhileChecking,
+							secondClose,
+							holdsAfter: manager.holdsTranscript(),
+							takenAfterSettle,
+							notices: notices.map(notice => notice.reason),
+							journal: (await db.row(file))?.content === b ? "untouched" : "changed",
+							// What an explicit claim's sibling holds is the member's (init-from-cut's publish at the leave).
+							...(start === "write"
+								? {
+										siblingKeepsA: saved.includes("answer seen by A"),
+										siblingKeepsTurn: saved.includes("pending A turn"),
+									}
+								: {}),
+						};
+						expect(seen, JSON.stringify(seen)).toEqual({
+							refusal: "SessionCloseNotDrainedError",
+							wait: expect.stringContaining(SESSION_WAIT.claimRecheck),
+							holds: true,
+							claimed: "resolved",
+							scanned: true,
+							refusedBeforeClose: true,
+							refusedWhileChecking: true,
+							secondClose: "resolved",
+							holdsAfter: false,
+							takenAfterSettle: true,
+							notices: ["replaced"],
+							journal: "untouched",
+							...(start === "write" ? { siblingKeepsA: true, siblingKeepsTurn: true } : {}),
+						});
+					} finally {
+						if (!letGone) scan.letGo();
+						if (claim) await settled(claim);
+						await settled(manager.close());
+					}
+				},
+				60_000,
+			);
+		}
+
+		// If this regresses, a close while a resume's explicit claim is still being taken resolves, and the claim lands
+		// after it: the closed session holds the claim, and its check runs, until the process exits.
 		it.skipIf(!url)(
-			`${adapter}: a close that gives up at the claim's check keeps the claim until the check settles`,
+			`${adapter}: a close while an explicit claim is taken leaves no claim behind`,
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const file = db.dir.join("sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 				const old = await db.open({ claims: false });
-				const peer = await db.open({ claims: true, lease: STILL });
 				const reader = await db.open({ claims: true, lease: STILL });
-				const a = transcript(ID, "answer seen by A", db.dir.path());
-				// B is A's session with m2 for m1, of A's size: the size tells the claim nothing, so it checks.
-				const b = transcript(ID, "replacement by B", db.dir.path()).replace('"id":"m1"', '"id":"m2"');
-				await old.writeText(file, a);
+				await old.writeText(file, transcript(ID, "answer seen by A", db.dir.path()));
 				await old.drain();
+				// The control that the second process sees the claim: refused while a manager holds it, taken once closed.
+				const first = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+				await first.claimOpenedSession();
+				const refusedWhileHeld = !(await secondProcessClaims(db, file));
+				await first.close();
+				const takenAfterClose = await secondProcessClaims(db, file);
 				const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
-				const notices: SessionPersistenceNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice));
-				// The control that the open adopted A.
-				expect(manager.getLeafId()).toBe("m1");
-				// A peer that claims puts B there, then lets its claim go.
-				const peerRelease = await peer.acquireSessionClaim!(ID, file);
-				if (!peerRelease) throw new Error("UNKNOWN: the peer did not acquire the claim");
-				await peer.writeText(file, b);
-				await peer.drain();
-				peerRelease();
-				await peer.drain();
-				const scan = holdFirstWholeRead(reader, file);
-				let letGone = false;
+				// Hold the explicit claim's acquire of the store until the close has run.
+				const entered = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				const acquire = reader.acquireSessionClaim!.bind(reader);
+				let gated = false;
+				spyOn(reader, "acquireSessionClaim").mockImplementation(async (sessionId, sessionFile, options) => {
+					if (!gated && options?.writer) {
+						gated = true;
+						entered.resolve();
+						await gate.promise;
+					}
+					return acquire(sessionId, sessionFile, options);
+				});
+				let opened = true;
 				try {
-					// The next turn's claim starts the check, whose scan the row holds.
-					manager.appendMessage(userTurn("pending A turn"));
-					await scan.inScan;
-					// The control that the second process sees this claim: while the check runs, before any close, the
-					// second process is refused.
-					const refusedBeforeClose = !(await secondProcessClaims(db, file));
-					const refusal = await manager.close().then(
-						() => undefined,
-						(error: unknown) => error,
-					);
-					const atGiveUp = {
-						refusal: refusal instanceof SessionCloseNotDrainedError ? refusal.name : String(refusal),
-						wait: refusal instanceof SessionCloseNotDrainedError ? (refusal.wait ?? "") : "",
-						holds: manager.holdsTranscript(),
-					};
-					// A second process tries to claim the session while the check still runs.
-					const refusedWhileChecking = !(await secondProcessClaims(db, file));
-					scan.letGo();
-					letGone = true;
-					await until(() => !manager.holdsTranscript(), 15_000, { what: "the check to settle" });
-					const secondClose = await settled(manager.close());
-					// The control that the claim goes once the check settled: the second process takes it now.
-					const takenAfterSettle = await secondProcessClaims(db, file);
-					const sibling = notices[0]?.to;
-					const saved = sibling ? ((await db.row(sibling))?.content ?? "") : "";
+					const claim = manager.claimOpenedSession();
+					await entered.promise;
+					const closed = await settled(manager.close());
+					gate.resolve();
+					const claimed = await settled(claim);
+					const takenAfterRace = await secondProcessClaims(db, file);
+					opened = false;
 					const seen = {
-						...atGiveUp,
-						scanned: scan.held(),
-						refusedBeforeClose,
-						refusedWhileChecking,
-						secondClose,
-						holdsAfter: manager.holdsTranscript(),
-						takenAfterSettle,
-						notices: notices.map(notice => notice.reason),
-						journal: (await db.row(file))?.content === b ? "untouched" : "changed",
-						siblingKeepsA: saved.includes("answer seen by A"),
-						siblingKeepsTurn: saved.includes("pending A turn"),
+						refusedWhileHeld,
+						takenAfterClose,
+						gated,
+						closed,
+						claimed,
+						holds: manager.holdsTranscript(),
+						takenAfterRace,
 					};
 					expect(seen, JSON.stringify(seen)).toEqual({
-						refusal: "SessionCloseNotDrainedError",
-						wait: expect.stringContaining(SESSION_WAIT.claimRecheck),
-						holds: true,
-						scanned: true,
-						refusedBeforeClose: true,
-						refusedWhileChecking: true,
-						secondClose: "resolved",
-						holdsAfter: false,
-						takenAfterSettle: true,
-						notices: ["replaced"],
-						journal: "untouched",
-						siblingKeepsA: true,
-						siblingKeepsTurn: true,
+						refusedWhileHeld: true,
+						takenAfterClose: true,
+						gated: true,
+						closed: "resolved",
+						claimed: "resolved",
+						holds: false,
+						takenAfterRace: true,
 					});
 				} finally {
-					if (!letGone) scan.letGo();
-					await settled(manager.close());
+					gate.resolve();
+					if (opened) await settled(manager.close());
 				}
 			},
 			60_000,

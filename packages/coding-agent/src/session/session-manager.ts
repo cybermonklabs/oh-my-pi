@@ -3716,6 +3716,13 @@ export class SessionManager {
 	 */
 	#claimRecheckWait: { settled: Promise<void>; rewrite: boolean } | undefined;
 	/**
+	 * Every run of that check until it settles ({@link #recheckUnderClaim}), whichever claim started it: a write's,
+	 * which {@link #claimRecheckWait} also tracks with the write it holds, or an explicit claim's
+	 * ({@link claimOpenedSession}), which nothing else tracks. Each can still move the session and write, so
+	 * {@link close} waits for them, and keeps the claim while one runs on ({@link #claimChecksSettled}).
+	 */
+	readonly #claimChecks = new Set<Promise<void>>();
+	/**
 	 * Ids of the entries whose line, as this manager last loaded or wrote it,
 	 * holds {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside: a collab
 	 * guest cannot fetch such a line, so {@link patchEntries} rewrites the file
@@ -4540,7 +4547,8 @@ export class SessionManager {
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
 	 * refused write-path claim), or `superseded` when another open or switch
-	 * replaced the session while the storage answered. A claim the database
+	 * replaced the session, or a close or a seal let it go, while the storage
+	 * answered: a claim that lands then goes at once. A claim the database
 	 * could not take rejects with `SessionClaimRefusedError` once its tries
 	 * are spent (see `SessionAcquireOptions.waitMs`), the claim left unset.
 	 * It moves nothing. A storage without `acquireSessionClaim` answers
@@ -4556,6 +4564,7 @@ export class SessionManager {
 		if (current?.sessionId === sessionId && current.release) return "held";
 		if (current && current.sessionId !== sessionId) current.release?.();
 		this.#sessionClaim = undefined;
+		const closes = this.#closes;
 		// Opening for writing claims as the journal's one writer, as #claimSession does.
 		const release = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
 			...options,
@@ -4563,7 +4572,14 @@ export class SessionManager {
 			handover: this.#reclaimsJournalHandedToClone(sessionId, sessionFile),
 			onLost: () => this.#onSessionClaimLost(sessionId),
 		});
-		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) {
+		// A close or a seal meanwhile let the session go: a claim that lands after it goes at once, so a closed manager
+		// does not take the session back from the next process (as #waitForOpenFileClaim).
+		if (
+			this.#released ||
+			this.#closes !== closes ||
+			this.#sessionId !== sessionId ||
+			this.#sessionFile !== sessionFile
+		) {
 			release?.();
 			return "superseded";
 		}
@@ -4978,6 +4994,11 @@ export class SessionManager {
 			},
 		);
 		if (tracked) tracked.run = run;
+		this.#claimChecks.add(run);
+		const forget = () => {
+			this.#claimChecks.delete(run);
+		};
+		void run.then(forget, forget);
 		return run;
 	}
 
@@ -5051,6 +5072,11 @@ export class SessionManager {
 	/** Wait until no check a write's claim started runs ({@link #claimRecheckWait}), one started meanwhile too. */
 	async #claimRecheckSettled(): Promise<void> {
 		while (this.#claimRecheckWait) await this.#claimRecheckWait.settled;
+	}
+
+	/** Wait until no run of the claim's check runs ({@link #claimChecks}), one started meanwhile too. Never rejects. */
+	async #claimChecksSettled(): Promise<void> {
+		while (this.#claimChecks.size > 0) await Promise.allSettled([...this.#claimChecks]);
 	}
 
 	/**
@@ -12695,8 +12721,10 @@ export class SessionManager {
 			if (this.#scopeLoad && (await within(SESSION_WAIT.scopeLoad, this.#scopeSettled())) !== "done") {
 				notDrained = [...new Set([...notDrained, ...closingNow()])];
 			}
-			// So is the check the claim owes a read adopted with no claim held (init-from-cut's recheck).
-			if ((await within(SESSION_WAIT.claimRecheck, this.#claimRecheckSettled())) !== "done") {
+			// So is the check the claim owes a read adopted with no claim held (init-from-cut's recheck), whichever claim
+			// started it: a write's, with the write that waits for it, or an explicit claim's (claimOpenedSession).
+			const checks = Promise.all([this.#claimRecheckSettled(), this.#claimChecksSettled()]);
+			if ((await within(SESSION_WAIT.claimRecheck, checks)) !== "done") {
 				notDrained = [...new Set([...notDrained, ...closingNow()])];
 			}
 			if (!this.#persist) {
