@@ -462,9 +462,10 @@ async function standaloneWarning(later: number) {
 			{ id, agentId: "NewChild", ownerId: fillerOwner },
 		);
 		report.settle(false);
+		const lostText = `Job ${id} (registration ${old.registration}) no longer keeps its result`;
 		await until(
 			actualTimer,
-			() => kept.some(k => k.to === ownerId && k.body.includes(`Job ${id} no longer keeps its result`)),
+			() => kept.some(k => k.to === ownerId && k.body.includes(lostText)),
 			"setup: the standalone warning never entered the owner's mailbox",
 		);
 		for (let n = 0; n < later; n++) {
@@ -473,7 +474,7 @@ async function standaloneWarning(later: number) {
 		}
 		for (let n = 0; n < 5; n++) await nextTurn(actualTimer);
 		return {
-			namesLostJob: takeAll(ownerId).some(body => body.includes(`Job ${id} no longer keeps its result`)),
+			namesLostJob: takeAll(ownerId).some(body => body.includes(lostText)),
 			oldResult: resultState(manager, old),
 		};
 	} finally {

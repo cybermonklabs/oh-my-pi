@@ -157,7 +157,7 @@ test("a lost report whose id a later job took promises the owner nothing", async
 		dropped = true;
 		AgentRegistry.global().setStatus(ownerId, "parked");
 		const notice = await withTimeout(told.promise, 5_000, "the owner was not told the report was lost");
-		expect(notice.body).toContain(`Job ${id} no longer keeps its result`);
+		expect(notice.body).toContain(`Job ${id} (registration ${registration}) no longer keeps its result`);
 		// Control: the later job's row is the one the id names, and the lost result is no longer there to take.
 		expect(manager.getJob(id)?.ownerId).toBe("OtherOwner");
 		const claim = manager.claimResult(

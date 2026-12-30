@@ -285,7 +285,7 @@ test.each([false, true])(
 			const newRef = row(manager, id, root);
 			expect(newRef.registration).not.toBe(old.registration);
 			report.settle(false);
-			const oldNoticeText = "Job reused-job no longer keeps its result";
+			const oldNoticeText = `Job reused-job (registration ${old.registration}) no longer keeps its result`;
 			const oldWarning = () => notices.find(({ body }) => body.includes(oldNoticeText));
 			await until(() => oldWarning() !== undefined, "no warning for the old registration");
 			expect((await withTimeout(oldWarning()!.receipt, 5_000, "the warning never finished")).kept).toBe(true);

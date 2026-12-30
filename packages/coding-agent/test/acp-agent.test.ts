@@ -19,6 +19,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { UNTOLD_LOSSES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
@@ -1203,6 +1204,52 @@ describe("ACP agent", () => {
 				}),
 			},
 		]);
+	});
+
+	/** An `irc_message` relay observation of `customType` that says `text`, as the IRC bridge emits one. */
+	const ircObservation = (customType: string, text: string): AgentSessionEvent => ({
+		type: "irc_message",
+		message: { role: "custom", customType, content: text, display: true, attribution: "agent", timestamp: 1 },
+	});
+
+	/** Emits `before`, opens lifetime delivery, emits `after`, and returns the message chunks the client got. */
+	async function outsideTurn(before: AgentSessionEvent, after: AgentSessionEvent): Promise<string[]> {
+		const harness = await createHarness();
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		const emit = (event: AgentSessionEvent) => {
+			for (const listener of session.listeners()) listener(event);
+		};
+		const chunks = () =>
+			harness.updates.flatMap(notification =>
+				notification.sessionId === created.sessionId &&
+				notification.update.sessionUpdate === "agent_message_chunk" &&
+				notification.update.content.type === "text"
+					? [notification.update.content.text]
+					: [],
+			);
+		emit(before);
+		const early = chunks().length;
+		await advanceBootstrapGuard();
+		emit(after);
+		await Promise.resolve();
+		return [`held until known: ${early === 0}`, ...chunks()];
+	}
+
+	it("tells the person of untold lost results while no turn runs, held until the client knows the session", async () => {
+		expect(
+			await outsideTurn(
+				ircObservation(UNTOLD_LOSSES_MESSAGE_TYPE, "UNTOLD-BEFORE"),
+				ircObservation(UNTOLD_LOSSES_MESSAGE_TYPE, "UNTOLD-AFTER"),
+			),
+		).toEqual(["held until known: true", "UNTOLD-BEFORE", "UNTOLD-AFTER"]);
+	});
+
+	it("sends other IRC relay observations nowhere while no turn runs (control)", async () => {
+		expect(
+			await outsideTurn(ircObservation("irc:relay", "PEER-BEFORE"), ircObservation("irc:relay", "PEER-AFTER")),
+		).toEqual(["held until known: true"]);
 	});
 
 	it("pushes config_option_update when thinking level changes internally", async () => {

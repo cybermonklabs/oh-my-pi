@@ -143,7 +143,12 @@ async function retractScenario(goneFrom: string): Promise<{ unread: string[] }> 
 		report.settle(false);
 		await until(
 			actualTimer,
-			() => kept.some(k => k.to === ownerId && k.body.includes(`Job ${goneId} no longer keeps its result`)),
+			() =>
+				kept.some(
+					k =>
+						k.to === ownerId &&
+						k.body.includes(`Job ${goneId} (registration ${goneRef.registration}) no longer keeps its result`),
+				),
 			"setup: the owner's mailbox never kept the gone-x notice",
 		);
 		// The two oldest held results are the owner's; the budget withdraws one, then the other, so the second
@@ -380,7 +385,9 @@ test("withdrawals of two children nobody read are one notice that names each job
 		count: withdrawals.length,
 		namesBoth: withdrawals.some(body => names(body, "first-x") && names(body, "second-y")),
 		eachWithItsChild: withdrawals.some(
-			body => body.includes("first-x (from Child)") && body.includes("second-y (from ChildB)"),
+			body =>
+				/first-x \(from Child; registration [^)]+\)/.test(body) &&
+				/second-y \(from ChildB; registration [^)]+\)/.test(body),
 		),
 	}).toEqual({ count: 1, namesBoth: true, eachWithItsChild: true });
 }, 120_000);
@@ -531,7 +538,9 @@ test("a promise a full mailbox dropped unread ends in a withdrawal that names it
 		expect({
 			rowBeforeWindow,
 			result: result.visible ? "readable" : result.reason,
-			withdrawalNamesIt: unread.some(body => body.includes(`Job ${id} no longer keeps its result`)),
+			withdrawalNamesIt: unread.some(body =>
+				body.includes(`Job ${id} (registration ${ref.registration}) no longer keeps its result`),
+			),
 		}).toEqual({ rowBeforeWindow: true, result: "gone", withdrawalNamesIt: true });
 	} finally {
 		vi.restoreAllMocks();

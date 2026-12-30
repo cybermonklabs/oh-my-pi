@@ -333,7 +333,10 @@ async function readOldAfterNewLoss(reuse: boolean) {
 	let gated = false;
 	vi.spyOn(bus, "send").mockImplementation(async (...args) => {
 		const target = args[0].to === ownerId && args[0].from === "Child";
-		const waitHere = target && !gated && args[0].body.includes(`Job ${firstId} no longer keeps its result`);
+		const waitHere =
+			target &&
+			!gated &&
+			new RegExp(`Job ${firstId} \\(registration [^)]+\\) no longer keeps its result`).test(args[0].body);
 		if (waitHere) {
 			gated = true;
 			entered.resolve();
@@ -370,7 +373,7 @@ async function readOldAfterNewLoss(reuse: boolean) {
 			5_000,
 			"setup: the owner failed to take the first withdrawal",
 		);
-		if (!firstRead?.includes(`Job ${firstId} no longer keeps its result`)) {
+		if (!firstRead?.includes(`Job ${firstId} (registration ${first.registration}) no longer keeps its result`)) {
 			throw new Error(`setup: the owner took ${firstRead}`);
 		}
 		for (let n = 0; n < 10; n++) await nextTurn(actualTimer);
@@ -413,7 +416,7 @@ async function reuseScenario(secondId: string) {
 	});
 	const { actualTimer } = captureRetentionWindows(retentionMs);
 	try {
-		loseReport(manager, "reuse-x", "JZ-X1");
+		const first = loseReport(manager, "reuse-x", "JZ-X1");
 		await until(
 			actualTimer,
 			() => kept.some(k => k.to === ownerId && k.body.includes("Job reuse-x keeps its result")),
@@ -422,7 +425,12 @@ async function reuseScenario(secondId: string) {
 		for (let n = 0; n < budget; n++) loseReport(manager, `fill-${n}`, `JZ-F${n}`, fillerOwner, "Filler");
 		await until(
 			actualTimer,
-			() => kept.some(k => k.to === ownerId && k.body.includes("Job reuse-x no longer keeps its result")),
+			() =>
+				kept.some(
+					k =>
+						k.to === ownerId &&
+						k.body.includes(`Job reuse-x (registration ${first.registration}) no longer keeps its result`),
+				),
 			"setup: the withdrawal of reuse-x was never kept",
 		);
 		if (manager.getJob("reuse-x") !== undefined) throw new Error("setup: reuse-x (first) was not evicted");
@@ -436,8 +444,12 @@ async function reuseScenario(secondId: string) {
 		await nextTurn(actualTimer);
 		const secondEvicted = manager.getJob(secondId) === undefined;
 		// The owner reads what Child sent it so far: the first promise and the first withdrawal.
-		const readFirstWithdrawal = takeAll(ownerId, "Child").some(body =>
-			body.includes("Job reuse-x no longer keeps its result"),
+		// It names the first registration by its registration, or as the earlier job once a later reuse-x stands.
+		const readFirstWithdrawal = takeAll(ownerId, "Child").some(
+			body =>
+				body.includes("no longer keep") &&
+				(body.includes(`registration ${first.registration}`) ||
+					body.includes("earlier job reuse-x (not the job reuse-x there is now)")),
 		);
 		resume.resolve();
 		await until(
@@ -476,3 +488,59 @@ test("a read of an earlier withdrawal leaves a later job of its own id to be sai
 		toldOrReadable: true,
 	});
 }, 120_000);
+
+/**
+ * `first-x` is withdrawn by the budget, and nothing else of the owner's is. With `reuseBeforeSay`, a later live job
+ * of the owner's takes the id in the same tick, before the withdrawal is said; else the withdrawal is said and kept
+ * first, then the live job takes the id. The owner reads its mailbox some turns later.
+ */
+async function staleSingle(reuseBeforeSay: boolean) {
+	const manager = new AsyncJobManager({ retentionMs: 45_000, retainedArtifactsCleanupGraceMs: 0 });
+	const { kept } = owners([ownerId, fillerOwner]);
+	const actualTimer = globalThis.setTimeout;
+	const withdrawals = () => kept.filter(k => k.to === ownerId && k.body.includes("no longer keep"));
+	try {
+		loseReport(manager, "first-x", "JZ-X");
+		await until(
+			actualTimer,
+			() => kept.some(k => k.to === ownerId && k.body.includes("Job first-x keeps its result")),
+			"setup: the first-x promise was never kept",
+		);
+		for (let n = 0; n < budget; n++) loseReport(manager, `fill-${n}`, `F${n}`, fillerOwner, "Filler");
+		if (manager.getJob("first-x") !== undefined) throw new Error("setup: first-x was not evicted");
+		let liveRef: { id: string; registration: string | undefined } | undefined;
+		const publishLive = () => {
+			const liveId = manager.publishCompleted(
+				"task",
+				"a later live job under the same id",
+				{ text: "LIVE" },
+				{ id: "first-x", agentId: "Child", ownerId, ownerConversation: { instanceId: "owner-conversation" } },
+			);
+			liveRef = { id: liveId, registration: manager.getJob(liveId)?.registration };
+		};
+		if (reuseBeforeSay) publishLive();
+		await until(actualTimer, () => withdrawals().length >= 1, "setup: the withdrawal was never kept");
+		if (!reuseBeforeSay) publishLive();
+		for (let n = 0; n < 20; n++) await nextTurn(actualTimer);
+		const last =
+			takeAll(ownerId)
+				.filter(body => body.includes("no longer keep"))
+				.at(-1) ?? "";
+		return {
+			liveVisible: liveRef ? manager.inspectResult(liveRef, viewer).visible : false,
+			callsLiveGone: callsGone(last, "first-x"),
+			earlierNamed: namesEarlier(last, "first-x"),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await manager.dispose();
+	}
+}
+
+test("a withdrawal said before a live job takes its id is said again as the earlier job's", async () => {
+	expect(await staleSingle(false)).toEqual({ liveVisible: true, callsLiveGone: false, earlierNamed: true });
+}, 60_000);
+
+test("a withdrawal said after a live job took its id names the earlier job (control)", async () => {
+	expect(await staleSingle(true)).toEqual({ liveVisible: true, callsLiveGone: false, earlierNamed: true });
+}, 60_000);

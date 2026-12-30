@@ -23,6 +23,7 @@ import {
 	mapToolKind,
 	normalizeReplayToolArguments,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
+import { UNTOLD_LOSSES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { expectAcpStructure } from "./helpers/acp-schema";
@@ -1288,5 +1289,35 @@ describe("ACP event mapper", () => {
 			kind: "edit",
 			locations: [{ path: path.resolve("/repo", "src/foo.ts") }],
 		});
+	});
+
+	/** An `irc_message` relay observation of `customType` that says `text`, as the IRC bridge emits one. */
+	function ircObservation(customType: string, text: string): AgentSessionEvent {
+		return {
+			type: "irc_message",
+			message: { role: "custom", customType, content: text, display: true, attribution: "agent", timestamp: 1 },
+		};
+	}
+
+	it("shows the person the warning that no message could tell an agent its lost results are gone", () => {
+		const warning = "Warning: Owner could not be told that results of lost reports are gone.";
+		const updates = mapAgentSessionEventToAcpSessionUpdates(
+			ircObservation(UNTOLD_LOSSES_MESSAGE_TYPE, warning),
+			"session-1",
+		);
+		for (const notification of updates) expectAcpStructure(arkSessionNotification, notification);
+		expect(updates.map(notification => notification.update)).toEqual([
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: warning },
+				messageId: expect.any(String),
+			},
+		]);
+	});
+
+	it("keeps other IRC relay observations off the ACP session stream (control)", () => {
+		expect(mapAgentSessionEventToAcpSessionUpdates(ircObservation("irc:relay", "peer chatter"), "session-1")).toEqual(
+			[],
+		);
 	});
 });
