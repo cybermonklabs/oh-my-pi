@@ -344,6 +344,8 @@ async function installPrimaryState(
 		config,
 		session,
 		banksSet,
+		// The bank gets no value the session file masks (`secrets.maskSessionStore`).
+		storeMask: () => session.sessionManager.storeMask(),
 		lastRetainedTurn: 0,
 		hasRecalledForFirstTurn: false,
 	});
