@@ -43,6 +43,7 @@ import { loadDirenvEnv } from "./direnv";
 import { LIVE_IDLE_RATIO, LIVE_MAX_MS } from "./live-frames";
 import {
 	hasShellJobTransport,
+	keepsShellJobs,
 	shellJobController,
 	type ShellJobLaunch,
 	type PublishedShellJob,
@@ -501,9 +502,12 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
 /** Keeps `shell` alive while it has live background jobs; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
 	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
-	// still needs the old retention path if one of those left an external behind.
+	// still needs the old retention path if one of those left an external behind, and so does a
+	// shell whose rows retire at session end without a kill (`bash.reapBackground` off).
 	const onlyObserved = () =>
-		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
+		hasShellJobTransport(shell) &&
+		!keepsShellJobs(shell) &&
+		!shell.heldProcesses().some(proc => proc.job === undefined);
 	if (onlyObserved()) return false;
 	let live: number;
 	try {

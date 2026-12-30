@@ -299,6 +299,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Added
+
+- The `bash.reapBackground` setting is back. It defaults to `true`, which keeps the current behaviour. Set it to `false` on an interactive host that manages the processes its agents start: omp then skips the leftover-process scan and its reminder when the agent stops, and kills nothing that bash calls left running (`cmd &`, `nohup`) when the session ends or is replaced, tracked `&` jobs included. Only work that runs nothing but shell builtins, such as a loop around the builtin `sleep`, still ends with the session. The bash tool's notice for such a job then says that it keeps running.
 
 ## [19.9.0] - 2026-12-29
 

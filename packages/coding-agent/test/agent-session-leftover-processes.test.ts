@@ -8,9 +8,11 @@ import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as natives from "@oh-my-pi/pi-natives";
 import type { TaggedProcess } from "@oh-my-pi/pi-natives";
@@ -122,10 +124,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 			extensionRunner?: ExtensionRunner;
 			asyncJobManager?: AsyncJobManager;
+			settings?: Readonly<Record<string, unknown>>;
 		} = {},
 	) {
 		const manager = SessionManager.inMemory(harness.cwd);
-		const settings = Settings.isolated({ "todo.enabled": false });
+		const settings = Settings.isolated({ "todo.enabled": false, ...options.settings });
 		const toolSession: ToolSession = {
 			cwd: harness.cwd,
 			settings,
@@ -266,6 +269,150 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			await session.dispose();
 			expect(scan).not.toHaveBeenCalled();
 			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it.each([undefined, "sub"] as const)(
+		"never scans, reminds or reaps on an interactive host with bash.reapBackground off (%s)",
+		async agentKind => {
+			const session = createSession({ agentKind, settings: { "bash.reapBackground": false } });
+			const leftovers = await spawnLeftovers();
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
+
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(scan).not.toHaveBeenCalled();
+			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it.each([undefined, true])(
+		"scans, reminds and reaps with bash.reapBackground %p",
+		async reapBackground => {
+			const session = createSession(
+				reapBackground === undefined ? {} : { settings: { "bash.reapBackground": reapBackground } },
+			);
+			await runTagged("/bin/sleep 307 >/dev/null 2>&1 &");
+			const leftover = await pidOf("/bin/sleep 307");
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
+
+			const [reminder, ...rest] = await stopTurn(session);
+			expect(rest).toEqual([]);
+			expect(reminder).toContain(`pid ${leftover} (&,`);
+			await session.dispose();
+			expect(scan).toHaveBeenCalled();
+			await waitFor(() => !alive(leftover), "the unregistered leftover to die");
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	/**
+	 * A main session that owns `jobs`, as the SDK sets one up, with the real bash tool on its
+	 * tool session: a `cmd &` the tool starts is a shell-child job owned by the main agent.
+	 */
+	function createBashSession(settings: Readonly<Record<string, unknown>>) {
+		const manager = SessionManager.inMemory(harness.cwd);
+		const jobs = new AsyncJobManager({ backgroundLifecycle: "interactive" });
+		const sessionSettings = Settings.isolated({
+			"todo.enabled": false,
+			"bashInterceptor.enabled": false,
+			...settings,
+		});
+		const toolSession: ToolSession = {
+			cwd: harness.cwd,
+			settings: sessionSettings,
+			hasUI: false,
+			backgroundLifecycle: "interactive",
+			asyncJobManager: jobs,
+			getAgentId: () => MAIN_AGENT_ID,
+			getSessionId: () => manager.getSessionId(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		};
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+		const created = harness.create({
+			sessionManager: manager,
+			config: {
+				settings: sessionSettings,
+				evalToolSession: toolSession,
+				ownedAsyncJobManager: jobs,
+				agentId: MAIN_AGENT_ID,
+			},
+		});
+		sessionManager = created.sessionManager;
+		return { session: created.session, jobs, tool: new BashTool(toolSession) };
+	}
+
+	it.each([
+		[false, "keeps"],
+		[undefined, "kills"],
+		[true, "kills"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s a bash tool `&` child",
+		async (reapBackground, fate) => {
+			const { session, jobs, tool } = createBashSession(
+				reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground },
+			);
+			const result = await tool.execute("bg", { command: "/bin/sleep 308 >/dev/null 2>&1 &" });
+			const [job] = result.details?.backgroundJobs ?? [];
+			if (!job) throw new Error("the `&` child was not published as a job");
+			expect(jobs.getJob(job.id)?.origin).toBe("shellChild");
+			let child = 0;
+			await waitFor(() => {
+				const pids = [...(jobs.getJob(job.id)?.process?.pids() ?? [])];
+				child = natives.processInfo(pids).find(proc => proc.command.includes("sleep 308"))?.pid ?? 0;
+				return child > 0;
+			}, "the `&` child's pid");
+			spawned.push(child);
+
+			await session.dispose();
+			if (fate === "kills") {
+				await waitFor(() => !alive(child), "the `&` child to die");
+			} else {
+				// Survival is real OS process state with no event to await: sample it for 1 s. On a head
+				// that kills it, the child is gone at the first sample.
+				for (let i = 0; i < 10; i++) {
+					expect(alive(child)).toBe(true);
+					await Bun.sleep(100);
+				}
+			}
+			// The notice tells the agent which of the two happens.
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			if (fate === "kills") {
+				expect(text).toContain("Killed at session end unless registered.");
+			} else {
+				expect(text).toContain("Keeps running after the session ends, unless only shell builtins are running.");
+				expect(text).not.toContain("Killed at session end");
+			}
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it.each([
+		[false, "keeps"],
+		[undefined, "kills"],
+		[true, "kills"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s a bash tool `nohup` child",
+		async (reapBackground, fate) => {
+			const { session, tool } = createBashSession(
+				reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground },
+			);
+			await tool.execute("nohup", { command: "nohup /bin/sleep 309 >/dev/null 2>&1 &" });
+			const child = await pidOf("/bin/sleep 309");
+
+			await session.dispose();
+			if (fate === "kills") {
+				await waitFor(() => !alive(child), "the `nohup` child to die");
+			} else {
+				// Survival is real OS process state with no event to await: sample it for 1 s.
+				for (let i = 0; i < 10; i++) {
+					expect(alive(child)).toBe(true);
+					await Bun.sleep(100);
+				}
+			}
 		},
 		SLOW_ROW_TIMEOUT_MS,
 	);

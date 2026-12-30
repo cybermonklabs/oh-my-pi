@@ -23,7 +23,7 @@ import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { shellCommandsWithO2ctl } from "../o2ctl";
-import { cfgBashGitGuard } from "../exec/settings";
+import { cfgBashGitGuard, reapsBackground } from "../exec/settings";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
@@ -185,7 +185,10 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	if (result.outputIncomplete) chunks.unshift(`[${formatOutputIncompleteNotice(result.exitCode)}]\n`);
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const jobs = result.backgroundJobs;
-	const promoted = jobs?.length ? shellJobNotice(jobs, session.backgroundLifecycle === "interactive") : undefined;
+	const lifecycle = session.backgroundLifecycle;
+	const promoted = jobs?.length
+		? shellJobNotice(jobs, lifecycle === "interactive", reapsBackground(lifecycle, session.settings))
+		: undefined;
 	const jobStatus = jobs?.length && options.emitStatus ? { backgroundJobIds: jobs.map(job => job.id) } : undefined;
 	if (promoted) chunks.push("\n\n", promoted);
 	const output = chunks.join("");

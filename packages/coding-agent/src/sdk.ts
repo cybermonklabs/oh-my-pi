@@ -539,6 +539,7 @@ import {
 	startupSessionModelPreset,
 } from "./config/model-presets";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
+import { reapsBackground } from "./exec/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
 	cfgImagesEvictionStep,
@@ -3018,7 +3019,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const asyncJobManager =
 		!options.parentTaskPrefix || !options.asyncJobManager
 			? new AsyncJobManager({
-					backgroundLifecycle: options.backgroundLifecycle,
+					// With `bash.reapBackground` off, a shell child outlives its owner and the manager.
+					backgroundLifecycle: () =>
+						reapsBackground(options.backgroundLifecycle, settings) ? "interactive" : "externalHost",
 					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
 				})
 			: undefined;

@@ -5,6 +5,7 @@ import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { shellJobController } from "../exec/shell-job-controller";
 import { killLeftoverProcesses, type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
+import { reapsBackground } from "../exec/settings";
 import { listRegisteredServicePids } from "../launch/services";
 import leftoverProcessesPrompt from "../prompts/system/leftover-processes.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -13,6 +14,11 @@ import type { SessionManager } from "./session-manager";
 
 /** How long a service listing may hold up a yield or a dispose. */
 const SERVICE_LIST_TIMEOUT_MS = 5_000;
+
+/** Only a host that reaps what bash calls leave running scans for it: see {@link reapsBackground}. */
+function scansLeftovers(toolSession: ToolSession | undefined): toolSession is ToolSession {
+	return toolSession !== undefined && reapsBackground(toolSession.backgroundLifecycle, toolSession.settings);
+}
 
 /** Capabilities the leftover-process tracker borrows from its owning session. */
 export interface LeftoverProcessHost {
@@ -30,8 +36,9 @@ export interface LeftoverProcessHost {
 /**
  * Processes the session's bash calls left running (`cmd &`, `(cmd &)`, `nohup cmd &`) that this
  * omp process owns: its own, and those of an omp that ran the session and is gone. A reminder
- * when the main agent yields, and cleanup at session end. Only interactive hosts scan; another
- * live omp holding the same session id never touches the first host's processes.
+ * when the main agent yields, and cleanup at session end. Only interactive hosts scan, unless
+ * `bash.reapBackground` is off; another live omp holding the same session id never touches the
+ * first host's processes.
  */
 export class LeftoverProcessTracker {
 	readonly #host: LeftoverProcessHost;
@@ -49,7 +56,7 @@ export class LeftoverProcessTracker {
 	 */
 	async remind(overtaken: () => boolean = () => false): Promise<boolean> {
 		const toolSession = this.#host.toolSession();
-		if (toolSession?.backgroundLifecycle !== "interactive" || this.#host.agentKind() !== "main") return false;
+		if (!scansLeftovers(toolSession) || this.#host.agentKind() !== "main") return false;
 		const leftovers = await this.#list(this.#host.sessionManager.getSessionId());
 		if (!leftovers) return false;
 		// The listing runs off the JS thread and can take seconds. A session that began to dispose, or a turn that an
@@ -99,7 +106,7 @@ export class LeftoverProcessTracker {
 	 * `releaseShellSessions` hands the session's shells off, while their held pids still count.
 	 */
 	async reap(sessionId = this.#host.sessionManager.getSessionId()): Promise<void> {
-		if (this.#host.toolSession()?.backgroundLifecycle !== "interactive") return;
+		if (!scansLeftovers(this.#host.toolSession())) return;
 		this.#reported.clear();
 		const manager = this.#host.asyncJobManager();
 		if (manager && sessionId === this.#host.sessionManager.getSessionId()) {
