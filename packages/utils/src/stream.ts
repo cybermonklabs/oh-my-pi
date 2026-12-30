@@ -701,6 +701,15 @@ function* parseJsonlWindows<T>(buffer: string, options: LenientJsonlOptions, bud
 	return entries ?? [];
 }
 
+/** {@link parseJsonlLenient} as a generator: it pauses after about `maxChars` parsed characters, between values. */
+export function parseJsonlLenientSteps<T>(
+	buffer: string,
+	options: LenientJsonlOptions = {},
+	maxChars = Number.POSITIVE_INFINITY,
+): Generator<void, T[]> {
+	return parseJsonlWindows<T>(buffer, options, maxChars);
+}
+
 /**
  * Parse a complete JSONL string, skipping malformed lines instead of throwing.
  *
