@@ -1139,17 +1139,28 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// business — the macOS failures of `process_signals`'
 /// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
 /// 40 runs at Cut18 where the Linux legs of the same trees showed none.
+///
+/// A reading takes each thread, and each process, in turn, not at one
+/// instant: a thread read asleep may have woken before the last one was
+/// read. obash's first thread, read asleep on its spawn's futex, wakes once
+/// its launcher has posted the spawn and gone back to sleep, as the reading
+/// comes to the launcher. So the wait returns only once two readings 5 ms
+/// apart both find nothing running: a thread that woke between them runs
+/// at the second, unless it has blocked again by then.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
 	let deadline = Instant::now() + TIMEOUT;
+	// Whether the reading before this one found nothing running.
+	let mut quiet = false;
 	loop {
 		let mut running = Vec::new();
 		running_below(pid, &mut running);
-		if running.is_empty() {
+		if running.is_empty() && quiet {
 			return;
 		}
+		quiet = running.is_empty();
 		assert!(
-			Instant::now() < deadline,
+			quiet || Instant::now() < deadline,
 			"after {TIMEOUT:?}, still running below {pid} (pid or thread id, state, name): \
 			 {running:?}"
 		);
