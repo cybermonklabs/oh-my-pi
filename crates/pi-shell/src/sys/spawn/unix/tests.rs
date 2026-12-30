@@ -3414,8 +3414,12 @@ mod refused_calls {
 		16 + 8 * n as u32
 	}
 
-	/// A condition on a call: its number, or one of its arguments, which the
-	/// kernel passes as 64 bits.
+	/// The offset in `seccomp_data` of the low word of the address a call
+	/// was made from; its high word follows.
+	const IP: u32 = 8;
+
+	/// A condition on a call: its number, one of its arguments, which the
+	/// kernel passes as 64 bits, or the address it was made from.
 	enum Cond {
 		Nr(libc::c_long),
 		/// The argument's low 32 bits are this value.
@@ -3424,6 +3428,8 @@ mod refused_calls {
 		In(usize, Range<u64>),
 		/// The argument lies outside the range.
 		Out(usize, Range<u64>),
+		/// The call was made from an address in the range.
+		Caller(Range<u64>),
 	}
 
 	impl Cond {
@@ -3434,8 +3440,9 @@ mod refused_calls {
 			let mut ops = match self {
 				Self::Nr(nr) => vec![(LOAD, 0, Next, Next), (JEQ, *nr as u32, Holds, Miss)],
 				Self::Is(n, value) => vec![(LOAD, arg(*n), Next, Next), (JEQ, *value, Holds, Miss)],
-				Self::In(n, range) => within(*n, range, Miss, Holds),
-				Self::Out(n, range) => within(*n, range, Holds, Miss),
+				Self::In(n, range) => within(arg(*n), range, Miss, Holds),
+				Self::Out(n, range) => within(arg(*n), range, Holds, Miss),
+				Self::Caller(range) => within(IP, range, Miss, Holds),
 			};
 			let len = ops.len();
 			for (i, op) in ops.iter_mut().enumerate() {
@@ -3449,23 +3456,23 @@ mod refused_calls {
 		}
 	}
 
-	/// The instructions that check whether argument `n` lies in `range`: on
-	/// to `inside` or to `outside`.
-	fn within(n: usize, range: &Range<u64>, outside: To, inside: To) -> Vec<Op> {
+	/// The instructions that check whether the 64-bit word at offset `at` of
+	/// `seccomp_data` lies in `range`: on to `inside` or to `outside`.
+	fn within(at: u32, range: &Range<u64>, outside: To, inside: To) -> Vec<Op> {
 		use To::{Next, Skip};
 		let (start, end) = (range.start, range.end);
 		vec![
 			// At or above the start: the high words decide, or else the low.
-			(LOAD, arg(n) + 4, Next, Next),
+			(LOAD, at + 4, Next, Next),
 			(JGT, (start >> 32) as u32, Skip(3), Next),
 			(JEQ, (start >> 32) as u32, Next, outside),
-			(LOAD, arg(n), Next, Next),
+			(LOAD, at, Next, Next),
 			(JGE, start as u32, Next, outside),
 			// Below the end, likewise.
-			(LOAD, arg(n) + 4, Next, Next),
+			(LOAD, at + 4, Next, Next),
 			(JGT, (end >> 32) as u32, outside, Next),
 			(JEQ, (end >> 32) as u32, Next, inside),
-			(LOAD, arg(n), Next, Next),
+			(LOAD, at, Next, Next),
 			(JGE, end as u32, outside, inside),
 		]
 	}
@@ -3576,16 +3583,21 @@ mod refused_calls {
 		}
 	}
 
-	/// The launchers of this process: its threads named `omp-spawn`.
-	fn launchers() -> usize {
+	/// The threads of this process named `name`.
+	fn threads_named(name: &str) -> usize {
 		std::fs::read_dir("/proc/self/task")
 			.unwrap()
 			.filter_map(Result::ok)
 			.filter(|task| {
 				std::fs::read_to_string(task.path().join("comm"))
-					.is_ok_and(|comm| comm.trim_end() == "omp-spawn")
+					.is_ok_and(|comm| comm.trim_end() == name)
 			})
 			.count()
+	}
+
+	/// The launchers of this process: its threads named `omp-spawn`.
+	fn launchers() -> usize {
+		threads_named("omp-spawn")
 	}
 
 	/// Whether the launchers of this process number `n` at most, within
@@ -4148,6 +4160,66 @@ mod refused_calls {
 			started.result
 		);
 		assert!(started.launcher_ended, "the launcher that could not start runs on");
+	}
+
+	/// Where libc's `syscall` lies: its first 64 bytes, which hold its
+	/// system call instruction, the address the kernel sees each call it
+	/// makes come from.
+	fn libc_syscall() -> Range<u64> {
+		// SAFETY: a lookup of a C string's symbol in the objects this process
+		// loaded.
+		let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"syscall".as_ptr()) } as u64;
+		assert_ne!(at, 0, "UNKNOWN: no libc `syscall` to refuse calls from");
+		at..at + 64
+	}
+
+	/// Failure mode: the spawning thread cannot get its own mask back after
+	/// it started the reaper or a launcher (a filter refuses that return),
+	/// and the start succeeds anyway: the thread keeps the host's signals
+	/// blocked, a trap of one never runs, and the command that started a
+	/// program exits 0 with nothing on its standard error. The filter
+	/// refuses only that return: a `SIG_SETMASK` with a set on the spawning
+	/// thread's stack, made through libc's `syscall` (glibc's own return of
+	/// the mask after the clone in `pthread_create` makes the system call
+	/// itself, and runs). The process's first start under it starts the
+	/// reaper, its second a launcher.
+	#[test]
+	fn a_refused_return_of_the_spawning_threads_mask_fails_the_start() {
+		if !alone("a_refused_return_of_the_spawning_threads_mask_fails_the_start") {
+			return;
+		}
+		let syscall = libc_syscall();
+		for start in ["the reaper's", "a launcher's"] {
+			let started = under(
+				true,
+				|stack| {
+					let restore = [
+						Cond::Is(0, libc::SIG_SETMASK as u32),
+						Cond::In(1, stack),
+						Cond::Caller(syscall.clone()),
+					];
+					Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+				},
+				vfork::prepare,
+			);
+			assert_ne!(
+				started.mask & (1 << (libc::SIGTRAP - 1)),
+				0,
+				"UNKNOWN: the filter refused no return of the mask after {start} start"
+			);
+			assert_eq!(
+				started
+					.result
+					.as_ref()
+					.err()
+					.and_then(io::Error::raw_os_error),
+				Some(REFUSED),
+				"{start} start, its return of the mask refused: {:?}",
+				started.result
+			);
+			assert!(started.launcher_ended, "the launcher of {start} failed start runs on");
+		}
+		assert_eq!(threads_named("omp-reap"), 1, "the process's reapers");
 	}
 
 	/// Failure mode: the program starts without a limit its child could not
