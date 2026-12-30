@@ -38,6 +38,21 @@ fail() {
 	exit 1
 }
 [ -n "$kernel" ] || fail "no kernel name for platform $PC_PLATFORM, so pi-shell's FIFO read-open test would check nothing"
+# pi-vfs's test of a handle on a volume with no drive letter reads the volume's GUID path from
+# PI_VFS_TEST_DRIVELESS_DIR. The runner's user on a Windows leg is an administrator, so the leg
+# makes such a volume (driveless.ps1, a VHDX) and names it. A leg that cannot make it says why in
+# driveless.log and leaves the variable unset: the test then checks nothing and is UNCHECKED.
+if [ "$PC_PLATFORM" = windows ]; then
+	# pipefail (above): the status is powershell's when it fails.
+	driveless=$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+		-File "$GITHUB_WORKSPACE/.github/platform-checks/driveless.ps1" 2> "$res/driveless.log" | tr -d '\r' | tail -n 1)
+	made=$?
+	echo "pi_vfs_test_driveless_exit=$made" >> "$meta"
+	if [ "$made" = 0 ] && [ -n "$driveless" ]; then
+		export PI_VFS_TEST_DRIVELESS_DIR=$driveless
+	fi
+	echo "pi_vfs_test_driveless_dir=${PI_VFS_TEST_DRIVELESS_DIR:-unset}" >> "$meta"
+fi
 
 archive=$PC/archive/$PC_TREE.tar.zst
 [ -s "$archive" ] || fail "no archive of $PC_TREE: its build failed or did not run"
