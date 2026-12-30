@@ -456,6 +456,17 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 }
 
 /**
+ * The live-session types. They wait for startup and skip the serial queue together, so the four resume in the order
+ * the host sent them: a `live_stop` read after a `live_start` finds the session that start is opening.
+ */
+const LIVE_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["type"]>([
+	"live_start",
+	"live_connect",
+	"live_stop",
+	"live_mute",
+]);
+
+/**
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
  * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
  * the serial tail.) `abort_bash` must overtake the session change that holds its
@@ -468,8 +479,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
 	"abort_bash",
 	"predict_word",
-	"live_start",
-	"live_connect",
+	...LIVE_TYPES,
 	"btw_cancel",
 	"abort_branch_summary",
 ]);
@@ -489,7 +499,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
- * connected or recording, so they are backgrounded and their stop commands can cancel them.
+ * connected or recording, so they are backgrounded; so are `live_stop` and `live_mute`, which act
+ * on a session still connecting.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
@@ -567,10 +578,42 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 };
 
 /**
+ * Types an `abort` withdraws while startup holds them: they are answered `{ cancelled: true }` instead of run. Only
+ * types whose success answer already has that shape; the other held types run when startup ends, abort or not.
+ */
+const ABORT_WITHDRAWN_HELD_TYPES: ReadonlySet<string> = new Set<RpcCommand["type"]>([
+	"new_session",
+	"switch_session",
+	"fork",
+	"navigate_tree",
+]);
+
+/** Types that wait for startup, besides the `goal` ops {@link waitsForStartup} adds. */
+const STARTUP_HELD_TYPES: ReadonlySet<string> = new Set<string>([
+	...Object.keys(USER_INPUT_TYPES),
+	...Object.keys(SESSION_CHANGE_TYPES),
+	...ABORT_WITHDRAWN_HELD_TYPES,
+	"compact",
+	"handoff",
+	...LIVE_TYPES,
+]);
+
+/**
+ * Whether `command` waits until startup has finished. A frame that starts a turn, changes the session or changes the
+ * goal would run ahead of the extensions' `session_start` handlers and of the goal reconcile that follows them. A
+ * host waits only a few seconds for its handshake (`negotiate_protocol`, `get_state`), so every other command is
+ * answered while startup still runs.
+ */
+function waitsForStartup(command: RpcCommand): boolean {
+	if (command.type === "goal") return command.op !== "get";
+	return STARTUP_HELD_TYPES.has(command.type);
+}
+
+/**
  * Orders user input and decides whether an accepted frame is still wanted.
  *
- * Every user-input, abort and session-change frame gets a sequence number when it
- * is accepted (read from stdin), not when its handler runs. An abort invalidates
+ * Every user-input, abort and session-change frame, and every other frame an abort can withdraw,
+ * gets a sequence number when it is accepted (read from stdin), not when its handler runs. An abort invalidates
  * input accepted before it immediately. A session change invalidates input accepted
  * before the change frame, and only once the change succeeds: a vetoed change keeps
  * that input, and input pipelined after the change still runs in the new session.
@@ -588,7 +631,8 @@ export class RpcUserInputGate {
 		if (
 			!isAbort &&
 			!Object.hasOwn(USER_INPUT_TYPES, command.type) &&
-			!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)
+			!Object.hasOwn(SESSION_CHANGE_TYPES, command.type) &&
+			!ABORT_WITHDRAWN_HELD_TYPES.has(command.type)
 		) {
 			return;
 		}
@@ -2174,29 +2218,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
 		output(error(id, command, promptError.message, rpcBusyCode(promptError)));
 
-	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Until the
-	// command loop below exists, a dialog answer and the ask-dialog opt-in are handled at once and every
-	// other frame is held, in arrival order, for that loop.
-	let heldFrames: unknown[] | undefined = [];
-	const receiveFrame = (parsed: unknown): void => {
-		if (!heldFrames) {
-			inputDispatcher.dispatch(parsed);
-		} else if (isRpcExtensionUIResponse(parsed)) {
-			pendingExtensionRequests.get(parsed.id)?.resolve(parsed);
-		} else if (isRecord(parsed) && parsed.type === "set_ask_dialog") {
-			output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
-		} else {
-			heldFrames.push(parsed);
-		}
-	};
-	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
-	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
-	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
-	const rejectStartupDialogs = (): void => {
-		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
-	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
-
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
 	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
@@ -2240,63 +2261,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	};
 
-	// Set up extensions with RPC-based UI context
-	await initializeExtensions(session, {
-		mode: "rpc",
-		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
-		wrapSessionChange: <T extends { cancelled: boolean }>(
-			change: () => Promise<T>,
-			{ detachesRun }: { detachesRun: boolean },
-		): Promise<T> =>
-			withSessionChange(async () => {
-				await stopDictationForSessionChange();
-				await btw.close();
-				await goalController.beginSessionChange();
-				using runEnd = watchRunEnd(session);
-				let result: T | undefined;
-				try {
-					result = await change();
-					return result;
-				} finally {
-					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
-					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
-					await goalController.endSessionChange({
-						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
-					});
-					// A reconcile this change queued behind a running one can outlast every handler's hold:
-					// hold settlement until it has run. Never awaited here, since an extension hook inside
-					// that running reconcile may be what started this change.
-					const releaseTail = settleWatcher.hold();
-					void goalController.settled().then(releaseTail, releaseTail);
-					if (result && !result.cancelled) {
-						// As for the host's new/switch commands: a detached run never yields, so
-						// close the prompts it was answering. Branch and navigation leave a live
-						// run streaming to its normal yield.
-						if (detachesRun) promptResults.abortOpen();
-						void settleWatcher.check();
-					}
-				}
-			}),
-		reportSendError: (action, err) => {
-			output(error(undefined, action, err.message));
-		},
-		reportRuntimeError: err => {
-			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
-		},
-		onShutdown: () => {
-			shutdownState.requested = true;
-			dictationBridge.dispose();
-		},
-		trackAgentInvokingMessage: task => {
-			extensionUserMessageTracker.trackAgentMessageTask(task);
-		},
-		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
-		uiContext: headless ? undefined : rpcUiContext,
-		slashCommandHost,
-		drainSends: false,
-	});
-
-	// Output all agent events as JSON; prompt results follow the frame that settled them.
+	// Output all agent events as JSON; prompt results follow the frame that settled them. Installed before the stdin
+	// reader below starts, so a command or a `session_start` handler that starts work during startup loses no event.
 	session.subscribe(event => {
 		sessionEvents.forward(event);
 		// Before the prompt-result and settle reports: a goal continuation or loop iteration decided at this
@@ -2306,8 +2272,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
-	await goalController.reconcile();
-	await goalController.settled();
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
@@ -2371,11 +2335,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's).
 		return postmortem.exitAfterCleanup(0);
 	};
-
-	session.subscribeCommandMetadataChanged(() => {
-		void emitAvailableCommandsUpdate();
-	});
-	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
@@ -3587,17 +3546,38 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 
-	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+	const runCommand = (command: RpcCommand): Promise<RpcResponse> => {
 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
 		return withSessionChange(() => handleCommandImpl(command));
+	};
+
+	let startupComplete = false;
+	const startupSettled = Promise.withResolvers<void>();
+	const framesReadDuringStartup = new WeakSet<object>();
+
+	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+		if (waitsForStartup(command)) {
+			await startupSettled.promise;
+			// Only a frame read during startup is withdrawn: reading the gate for every frame would also cancel one that
+			// arrived before a later session change that succeeded.
+			if (
+				framesReadDuringStartup.has(command) &&
+				ABORT_WITHDRAWN_HELD_TYPES.has(command.type) &&
+				!inputGate.isCurrent(command)
+			) {
+				return success(command.id, command.type, { cancelled: true });
+			}
+		}
+		return runCommand(command);
 	};
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
 	// process while a background-dispatched bash still owes the client its
 	// response frame. The coordinator drains tracked tasks before exiting and
-	// re-checks the request as each task settles.
+	// re-checks the request as each task settles. A shutdown requested during
+	// startup waits for startup to end, which checks it once more.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
-		isShutdownRequested: () => shutdownState.requested,
+		isShutdownRequested: () => startupComplete && shutdownState.requested,
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
@@ -3622,17 +3602,99 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			inputGate.accept(command);
+			// A frame is untrusted input, and a WeakSet takes no primitive.
+			if (!startupComplete && isRecord(command)) framesReadDuringStartup.add(command);
+		},
 	});
 
-	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
-	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
-	// remains background-dispatched so abort_bash can overtake it. readRpcInputFrames reads line-by-line so a
-	// single malformed line is reported as an error frame and the loop keeps running instead of throwing out of
-	// the reader and killing the whole process (issue #5194).
-	const held = heldFrames;
-	heldFrames = undefined;
-	for (const parsed of held) inputDispatcher.dispatch(parsed);
+	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
+	// dispatches as it arrives, startup included; `handleCommand` holds the ones startup must finish before.
+	const receiveFrame = (parsed: unknown): void => {
+		// An extension that opens a dialog during startup reads this setting, so it overtakes a held serial command.
+		if (!startupComplete && isRecord(parsed) && parsed.type === "set_ask_dialog") {
+			output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
+		} else {
+			inputDispatcher.dispatch(parsed);
+		}
+	};
+	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
+	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
+	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
+	const rejectStartupDialogs = (): void => {
+		if (!startupComplete) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
+	};
+	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+
+	// Set up extensions with RPC-based UI context
+	await initializeExtensions(session, {
+		mode: "rpc",
+		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
+		wrapSessionChange: <T extends { cancelled: boolean }>(
+			change: () => Promise<T>,
+			{ detachesRun }: { detachesRun: boolean },
+		): Promise<T> =>
+			withSessionChange(async () => {
+				await stopDictationForSessionChange();
+				await btw.close();
+				await goalController.beginSessionChange();
+				using runEnd = watchRunEnd(session);
+				let result: T | undefined;
+				try {
+					result = await change();
+					return result;
+				} finally {
+					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
+					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
+					await goalController.endSessionChange({
+						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
+					});
+					// A reconcile this change queued behind a running one can outlast every handler's hold:
+					// hold settlement until it has run. Never awaited here, since an extension hook inside
+					// that running reconcile may be what started this change.
+					const releaseTail = settleWatcher.hold();
+					void goalController.settled().then(releaseTail, releaseTail);
+					if (result && !result.cancelled) {
+						// As for the host's new/switch commands: a detached run never yields, so
+						// close the prompts it was answering. Branch and navigation leave a live
+						// run streaming to its normal yield.
+						if (detachesRun) promptResults.abortOpen();
+						void settleWatcher.check();
+					}
+				}
+			}),
+		reportSendError: (action, err) => {
+			output(error(undefined, action, err.message));
+		},
+		reportRuntimeError: err => {
+			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
+		},
+		onShutdown: () => {
+			shutdownState.requested = true;
+			dictationBridge.dispose();
+		},
+		trackAgentInvokingMessage: task => {
+			extensionUserMessageTracker.trackAgentMessageTask(task);
+		},
+		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
+		uiContext: headless ? undefined : rpcUiContext,
+		slashCommandHost,
+		drainSends: false,
+	});
+
+	await goalController.reconcile();
+	await goalController.settled();
+	session.subscribeCommandMetadataChanged(() => {
+		void emitAvailableCommandsUpdate();
+	});
+	await emitAvailableCommandsUpdate();
+	startupComplete = true;
+	startupSettled.resolve();
+	// The coordinator drains only background tasks: checking before the serial queue has drained could exit without the
+	// answer of a held serial command.
+	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
+
 	await inputRead;
 
 	// Cancel current native requests without invalidating accepted-input reports.
