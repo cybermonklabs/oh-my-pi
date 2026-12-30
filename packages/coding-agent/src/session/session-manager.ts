@@ -2856,6 +2856,30 @@ export interface SessionPersistenceNotice {
 }
 
 /**
+ * What {@link SessionManager.close} rejects with when the check a claim owes a read adopted with no claim held ran
+ * once the session was sealed ({@link SessionManager.seal}) and found that another writer had replaced the journal:
+ * a sealed session moves to no sibling, so it writes nothing more anywhere, and never on a journal that no longer
+ * holds what it wrote there. Its entries stay in the manager's memory (kept after the close with `keepEntries`) and
+ * are not saved.
+ */
+export class SessionJournalReplacedError extends Error {
+	constructor(
+		readonly sessionId: string,
+		/** The journal another writer replaced. */
+		readonly sessionFile: string,
+		/** How many entries the session holds in memory. */
+		readonly entries: number,
+		/** How many of them it had never handed to storage: the turns the refusal kept from that journal. */
+		readonly unsaved: number,
+	) {
+		super(
+			`Session ${sessionId} wrote nothing more to ${sessionFile}: another writer replaced that journal while the session closed. Its ${entries} entries, ${unsaved} of them never written, stay in memory and are not saved.`,
+		);
+		this.name = "SessionJournalReplacedError";
+	}
+}
+
+/**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
  * once an `OMP_SESSION_EXCLUSIVE=1` stop sealed a session whose storage does not hold every entry: the stop writes
  * nothing more, so those entries are never saved, and the process ends. {@link SessionManager.setSessionFile}
@@ -3172,6 +3196,12 @@ export class SessionManager {
 	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * The journal whose claim's check, run once the session was sealed, found another writer replaced it
+	 * ({@link #onJournalReplaced}): a sealed session moves to no sibling, so it writes nothing more there, the
+	 * terminal write of {@link close} included, and that close rejects ({@link SessionJournalReplacedError}).
+	 */
+	#sealedJournalReplaced: string | undefined;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -4114,8 +4144,7 @@ export class SessionManager {
 		const sessionId = this.#sessionId;
 		const held = this.#storeHeldEntries(sessionFile);
 		if (held.length === 0 || (await this.#storeHoldsWritten(sessionFile, sessionId, held)) === "held") return;
-		if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-		this.#leaveReplacedJournal();
+		this.#onJournalReplaced(sessionFile, sessionId);
 	}
 
 	/**
@@ -4178,8 +4207,7 @@ export class SessionManager {
 			this.#heldByMigratedRead(sessionFile) ||
 			(await this.#storeHoldsWritten(sessionFile, sessionId, held)) !== "held"
 		) {
-			if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-			this.#leaveReplacedJournal();
+			this.#onJournalReplaced(sessionFile, sessionId);
 			return;
 		}
 		if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
@@ -4187,8 +4215,7 @@ export class SessionManager {
 			await this.#setSessionFile(sessionFile, { keepClaim: true, owned: { sessionId, entries: held } });
 		} catch (error) {
 			if (!(error instanceof JournalOwnershipLostError)) throw error;
-			if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
-			this.#leaveReplacedJournal();
+			this.#onJournalReplaced(sessionFile, sessionId);
 			return;
 		}
 		const waiting = entries.slice(handed).filter(entry => recorded.has(entry));
@@ -4292,6 +4319,17 @@ export class SessionManager {
 			if (!entry || entry.type !== mine.type || entry.parentId !== mine.parentId) return false;
 			return this.#patchedInPlace(mine, patched) || this.#lineFor(mine) === this.#lineFor(entry);
 		});
+	}
+
+	/**
+	 * The journal at `sessionFile`, session `sessionId`'s when the claim's check began, was replaced: leave it for a
+	 * sibling ({@link #leaveReplacedJournal}). A sealed session moves to no sibling: it writes nothing more there
+	 * ({@link #sealedJournalReplaced}), and its close says so. Nothing when the session moved meanwhile.
+	 */
+	#onJournalReplaced(sessionFile: string, sessionId: string): void {
+		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
+		if (this.#released) this.#sealedJournalReplaced = sessionFile;
+		else this.#leaveReplacedJournal();
 	}
 
 	/**
@@ -11179,6 +11217,8 @@ export class SessionManager {
 		if (this.#exclusiveStop) return;
 		if ((this.#released && !afterSeal) || this.#entriesReleased || this.#atomicEntryBatch) return;
 		if (this.#pendingDropOfSessionFile()) return;
+		// Nor on a journal another writer replaced, found once sealed: that close rejects instead.
+		if (this.#sessionFile !== undefined && this.#sealedJournalReplaced === this.#sessionFile) return;
 		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch === this.#diskEpoch) return;
 		// A queued write's conflict recovery publishes the whole transcript (see #recoverQueuedConflict).
 		if (this.#queuedConflictRecovery) return;
@@ -11409,7 +11449,10 @@ export class SessionManager {
 	 * manager last: an older entry of it cannot be read once its store is
 	 * closed. Rejects only while storage is still not proven to hold every
 	 * entry, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
-	 * ({@link SessionExclusiveStopError}) while it does not. While a
+	 * ({@link SessionExclusiveStopError}) while it does not. A sealed
+	 * session whose claim's check found another writer replaced its journal
+	 * writes nothing more there and rejects with
+	 * {@link SessionJournalReplacedError}, its entries kept in memory. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
 	 * session's writes keeps the transcript (see {@link #hold}); a sealed
@@ -11441,6 +11484,7 @@ export class SessionManager {
 			if (
 				this.#waitsForStore() &&
 				this.#sessionFile &&
+				this.#sealedJournalReplaced !== this.#sessionFile &&
 				!this.#entriesReleased &&
 				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
@@ -12172,6 +12216,8 @@ export class SessionManager {
 			!this.#exclusiveStop &&
 			// Nor one whose claim's check of the read it adopted failed: what the store holds is not known.
 			!this.#claimRecheckFailed(this.#sessionFile) &&
+			// Nor one whose check found the journal replaced once sealed: it no longer holds what this session wrote.
+			this.#sealedJournalReplaced !== this.#sessionFile &&
 			this.#hasUnsavedEntries()
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
@@ -12195,6 +12241,15 @@ export class SessionManager {
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		// A sealed session whose claim's check found its journal replaced wrote nothing more there: its close never
+		// resolves as if the store held its entries.
+		const replaced = this.#sealedJournalReplaced;
+		if (replaced !== undefined && replaced === this.#sessionFile) {
+			const durable = this.#durable;
+			const handed = durable?.generation === this.#entriesGeneration ? durable.issued : 0;
+			const entries = this.#entries.length;
+			throw new SessionJournalReplacedError(this.#sessionId, replaced, entries, entries - handed);
+		}
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
