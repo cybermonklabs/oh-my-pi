@@ -10,6 +10,7 @@ export * from "./color";
 export * from "./dirs";
 export * from "./project-trust";
 export * from "./env";
+export * from "./error-text";
 export * from "./executable";
 export * from "./fetch-retry";
 export * from "./file-lock";
