@@ -23,6 +23,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { lastMessageReducer } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -42,6 +43,7 @@ const HISTORY_DENIED = "storage failed while reading the older history";
 const VIEW_DENIED = "storage refused the read of the branch";
 const END_DENIED = "storage refused the read of the branch end";
 const RECORD_CHANGED = "the resume record no longer holds";
+const MARK_WRITE_DENIED = "storage refused the write of the continued mark";
 const OVERLOAD = "503 service unavailable: overloaded_error";
 const SPENT = `Retry budget exhausted after 1 retry: ${OVERLOAD}`;
 const PARTIAL = `assistant[text:${FIRST_TEXT}]`;
@@ -130,7 +132,10 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 	 * the failed partial reply (and `continued`, where the session kept that reply). The fault starts with the first
 	 * publication of the answered retry's end; `text` runs it as `omp -p` in text mode.
 	 */
-	async function answeredRun(fault: Fault, options: { text?: boolean } = {}) {
+	async function answeredRun(
+		fault: Fault,
+		options: { text?: boolean; hideAtMark?: boolean; refuseMarkWrite?: boolean } = {},
+	) {
 		const manager = sessions.createSessionManager();
 		await manager.ensureOnDisk();
 		const file = manager.getSessionFile();
@@ -157,6 +162,30 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		// From that publication on (`real`).
 		let realOn = false;
 		const refusedAt: string[] = [];
+		// While the run's end marks its kept turns: `hideAtMark` leaves the failed turns out of the branch that mark
+		// reads (a read that succeeds without its target), `refuseMarkWrite` refuses that mark's write.
+		let markingEnd = false;
+		let hiddenAtMark = 0;
+		let refusedMarkWrites = 0;
+		const markAtEnd = TurnRecovery.prototype.markKeptTurnsAtRunEnd;
+		const markSpy = vi
+			.spyOn(TurnRecovery.prototype, "markKeptTurnsAtRunEnd")
+			.mockImplementation(function (this: TurnRecovery) {
+				markingEnd = true;
+				const work = markAtEnd.call(this);
+				if (!work) markingEnd = false;
+				return work?.finally(() => {
+					markingEnd = false;
+				});
+			});
+		const patch = manager.patchEntries.bind(manager);
+		vi.spyOn(manager, "patchEntries").mockImplementation(async (...args: Parameters<typeof patch>) => {
+			if (options.refuseMarkWrite && markingEnd && refusedMarkWrites === 0) {
+				refusedMarkWrites++;
+				throw new Error(MARK_WRITE_DENIED);
+			}
+			return patch(...args);
+		});
 		const isLoaded = manager.isHistoryLoaded.bind(manager);
 		vi.spyOn(manager, "isHistoryLoaded").mockImplementation(() => {
 			if (endArmed || (realOn && endRead())) return false;
@@ -200,7 +229,15 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 				refusedAt.push("branch (outcome)");
 				throw new Error(VIEW_DENIED);
 			}
-			return (view as (...a: unknown[]) => unknown)(...args);
+			const rows = (view as (...a: unknown[]) => SessionEntry[])(...args);
+			if (!options.hideAtMark || !markingEnd || !onStack("storedBranchFor")) return rows;
+			return rows.filter(row => {
+				if (row.type !== "message" || row.message.role !== "assistant" || row.message.stopReason !== "error") {
+					return true;
+				}
+				hiddenAtMark++;
+				return false;
+			});
 		}) as never);
 		let publication: string | undefined;
 		let first = true;
@@ -263,6 +300,7 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 			realOn = false;
 			observeSpy.mockRestore();
 			publicationSpy.mockRestore();
+			markSpy.mockRestore();
 		}
 		const live = liveAtDispose ?? modelConversation(session.agent.state.messages);
 		const retried = sessions.requestMessages[1];
@@ -275,6 +313,8 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 			notices,
 			retryNotices: notices.filter(notice => notice.source === "retry").map(notice => notice.message),
 			refusedAt,
+			hiddenAtMark,
+			refusedMarkWrites,
 			publication,
 			replies,
 			observed,
@@ -362,6 +402,44 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		expect(run.publication).toBe("resolved");
 		expect([...run.observed].sort()).toEqual([...run.replies].sort());
 	}, 30_000);
+
+	it.each([
+		{ hideAtMark: false, refuseMarkWrite: false },
+		{ hideAtMark: true, refuseMarkWrite: false },
+		{ hideAtMark: false, refuseMarkWrite: true },
+	])(
+		"after the end left its kept turn to the next mark, the run's end saves it or names it (hide $hideAtMark, refuse write $refuseMarkWrite)",
+		async ({ hideAtMark, refuseMarkWrite }) => {
+			const run = await answeredRun("history", { hideAtMark, refuseMarkWrite });
+			expect(run.refusedAt).toEqual(["older history (outcome)"]);
+			expect(run.prompt).toBe("settled");
+			expect(run.idle).toBe("settled");
+			expect(run.publication).toBe("resolved");
+			expect(run.live).toContain(PARTIAL);
+			expect(run.hiddenAtMark > 0).toBe(hideAtMark);
+			expect(run.refusedMarkWrites).toBe(refuseMarkWrite ? 1 : 0);
+			const error = run.failed[0]?.error ?? "no failed turn";
+			const deferred = unfound(HISTORY_DENIED, error, "recovered") + nextMark(error);
+			if (!hideAtMark && !refuseMarkWrite) {
+				// The target is in the branch the run's end reads: it saves `continued`, and a reload keeps the reply.
+				expect(run.failed).toEqual([expect.objectContaining({ outcome: "none", continued: true })]);
+				expect(run.rebuilt).toEqual(run.live);
+				expect(run.retryNotices).toEqual([deferred]);
+				return;
+			}
+			// No `continued` was saved: a reload leaves out the partial reply the live context keeps, and the run's end
+			// says so.
+			expect(run.failed).toEqual([expect.objectContaining({ outcome: "none", continued: false })]);
+			expect(run.rebuilt).not.toContain(PARTIAL);
+			expect(run.retryNotices).toEqual([
+				deferred,
+				hideAtMark
+					? `The run ended, but the session could not find the failed turn (${error}) in its saved conversation. So it did not save that the answer continued from it, and a reloaded session leaves it out.`
+					: `The run ended, but the session may not have saved that the answer continued from the failed turn (${error}) (${MARK_WRITE_DENIED}). It tries again at its next mark, so a session reloaded before then may not show it.`,
+			]);
+		},
+		30_000,
+	);
 
 	it("exits 0 in text mode when the outcome is saved, with no warning (control)", async () => {
 		const run = await answeredRun("none", { text: true });
