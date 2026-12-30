@@ -400,115 +400,6 @@ export function claimStage1Jobs(
 	} = params;
 	const maxAgeSec = maxRolloutAgeDays * 24 * 60 * 60;
 	const minIdleSec = minRolloutIdleHours * 60 * 60;
-<<<<<<< HEAD
-	const runningCountRow = db
-		.prepare(
-			"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
-		)
-		.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
-	let runningCount = runningCountRow?.count ?? 0;
-	if (runningCount >= runningConcurrencyCap) return [];
-	const candidateRows = listRecentThreads(db, threadScanLimit);
-	const claims: Stage1Claim[] = [];
-	const excluded = new Set(excludeThreadIds);
-	for (const row of candidateRows) {
-		if (claims.length >= maxRolloutsPerStartup) break;
-		if (excluded.has(row.id)) continue;
-		if (row.sourceKind !== "cli" && row.sourceKind !== "app") continue;
-		if (nowSec - row.updatedAt > maxAgeSec) continue;
-		if (nowSec - row.updatedAt < minIdleSec) continue;
-		if (runningCount >= runningConcurrencyCap) break;
-		const stage1 = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?").get(row.id) as
-			| { source_updated_at?: number }
-			| undefined;
-		if ((stage1?.source_updated_at ?? 0) >= row.updatedAt) continue;
-		ensureStage1Job(db, row.id);
-		const ownershipToken = crypto.randomUUID();
-		const leaseUntil = nowSec + leaseSeconds;
-		const claimed = db
-			.prepare(`
-UPDATE jobs
-SET status = 'running', worker_id = ?, ownership_token = ?, started_at = ?, finished_at = NULL,
-	lease_until = ?, retry_at = NULL, last_error = NULL, input_watermark = ?,
-	retry_remaining = CASE
-		WHEN input_watermark IS NULL THEN ?
-		WHEN input_watermark < ? THEN ?
-		ELSE retry_remaining
-	END
-WHERE kind = ? AND job_key = ?
-	AND (last_success_watermark IS NULL OR last_success_watermark < ?)
-	AND NOT (status = 'running' AND lease_until IS NOT NULL AND lease_until > ?)
-	AND (
-		input_watermark IS NULL
-		OR input_watermark < ?
-		OR (
-			retry_remaining > 0
-			AND (retry_at IS NULL OR retry_at <= ?)
-		)
-	)
-`)
-			.run(
-				workerId,
-				ownershipToken,
-||||||| 571236a1085b
-	const runningCountRow = db
-		.prepare(
-			"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
-		)
-		.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
-	let runningCount = runningCountRow?.count ?? 0;
-	if (runningCount >= runningConcurrencyCap) return [];
-	const candidateRows = db
-		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
-		.all(threadScanLimit) as Array<{
-		id: string;
-		updated_at: number;
-		rollout_path: string;
-		cwd: string;
-		source_kind: string;
-	}>;
-	const claims: Stage1Claim[] = [];
-	const excluded = new Set(excludeThreadIds);
-	for (const row of candidateRows) {
-		if (claims.length >= maxRolloutsPerStartup) break;
-		if (excluded.has(row.id)) continue;
-		if (row.source_kind !== "cli" && row.source_kind !== "app") continue;
-		if (nowSec - row.updated_at > maxAgeSec) continue;
-		if (nowSec - row.updated_at < minIdleSec) continue;
-		if (runningCount >= runningConcurrencyCap) break;
-		const stage1 = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?").get(row.id) as
-			| { source_updated_at?: number }
-			| undefined;
-		if ((stage1?.source_updated_at ?? 0) >= row.updated_at) continue;
-		ensureStage1Job(db, row.id);
-		const ownershipToken = crypto.randomUUID();
-		const leaseUntil = nowSec + leaseSeconds;
-		const claimed = db
-			.prepare(`
-UPDATE jobs
-SET status = 'running', worker_id = ?, ownership_token = ?, started_at = ?, finished_at = NULL,
-	lease_until = ?, retry_at = NULL, last_error = NULL, input_watermark = ?,
-	retry_remaining = CASE
-		WHEN input_watermark IS NULL THEN ?
-		WHEN input_watermark < ? THEN ?
-		ELSE retry_remaining
-	END
-WHERE kind = ? AND job_key = ?
-	AND (last_success_watermark IS NULL OR last_success_watermark < ?)
-	AND NOT (status = 'running' AND lease_until IS NOT NULL AND lease_until > ?)
-	AND (
-		input_watermark IS NULL
-		OR input_watermark < ?
-		OR (
-			retry_remaining > 0
-			AND (retry_at IS NULL OR retry_at <= ?)
-		)
-	)
-`)
-			.run(
-				workerId,
-				ownershipToken,
-=======
 	const findCandidates = (): Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }> => {
 		const runningCountRow = db
 			.query(
@@ -527,19 +418,7 @@ WHERE kind = ? AND job_key = ?
 				threadScanLimit,
 				STAGE1_KIND,
 				JSON.stringify(excludeThreadIds),
->>>>>>> 899836acd5f0
 				nowSec,
-<<<<<<< HEAD
-				leaseUntil,
-				row.updatedAt,
-				DEFAULT_RETRY_REMAINING,
-				row.updatedAt,
-||||||| 571236a1085b
-				leaseUntil,
-				row.updated_at,
-				DEFAULT_RETRY_REMAINING,
-				row.updated_at,
-=======
 				maxAgeSec,
 				minIdleSec,
 				budget,
@@ -563,48 +442,8 @@ WHERE kind = ? AND job_key = ?
 				workerId,
 				nowSec,
 				nowSec + leaseSeconds,
->>>>>>> 899836acd5f0
 				DEFAULT_RETRY_REMAINING,
 				STAGE1_KIND,
-<<<<<<< HEAD
-				row.id,
-				row.updatedAt,
-				nowSec,
-				row.updatedAt,
-				nowSec,
-			);
-		if (Number(claimed.changes ?? 0) <= 0) continue;
-		claims.push({
-			threadId: row.id,
-			ownershipToken,
-			inputWatermark: row.updatedAt,
-			sourceUpdatedAt: row.updatedAt,
-			rolloutPath: row.rolloutPath,
-			cwd: row.cwd,
-		});
-		runningCount += 1;
-	}
-	return claims;
-||||||| 571236a1085b
-				row.id,
-				row.updated_at,
-				nowSec,
-				row.updated_at,
-				nowSec,
-			);
-		if (Number(claimed.changes ?? 0) <= 0) continue;
-		claims.push({
-			threadId: row.id,
-			ownershipToken,
-			inputWatermark: row.updated_at,
-			sourceUpdatedAt: row.updated_at,
-			rolloutPath: row.rollout_path,
-			cwd: row.cwd,
-		});
-		runningCount += 1;
-	}
-	return claims;
-=======
 				JSON.stringify(candidates.map((row, index) => [row.id, row.updated_at, tokens[index]])),
 			) as Array<{ job_key: string }>;
 		const claimed = new Set(claimedRows.map(row => row.job_key));
@@ -623,7 +462,6 @@ WHERE kind = ? AND job_key = ?
 		return claims;
 	});
 	return claim.immediate();
->>>>>>> 899836acd5f0
 }
 
 export function enqueueGlobalWatermark(
