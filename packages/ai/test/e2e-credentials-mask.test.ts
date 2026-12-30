@@ -5,12 +5,13 @@
  * Cowork rejection log. Settings that are not secrets reach the test as they came. Each row holds its control: the
  * same upstream without the echo.
  *
- * A secret repeated encoded (percent-encoded or form-encoded, in any mix, any number of times over, a `%` escape of its
- * own kept as it came) is masked in each text the mask reads whole: a header's value, a reason phrase, a response's
- * URL, a WebSocket text frame or close reason, an error and the final message of a stream, and the Cowork log. The
- * limit: a body, a binary frame, a header's name and a stream's deltas, with the text each partial message shows from
- * them, are matched only as they came, so a secret percent-encoded there reaches the reader encoded
- * (./helpers/key-mask.ts).
+ * A secret repeated encoded (percent-encoded or form-encoded, in any mix, any number of times over, each character at
+ * a depth of its own, a `%` escape of its own kept as it came or decoded) is masked in every text the mask reads: a
+ * header's name and value, a reason phrase, a response's URL, a body (an escape a chunk cuts off included), a WebSocket
+ * frame or close reason, a stream's deltas (an escape a delta cuts off included) and the text each partial message
+ * shows from them, an error and the final message of a stream, and the Cowork log. An error's copy keeps its message,
+ * class, code, cause and stack, and every print of it gives the masked text it gave first. The limit: a secret in any
+ * other encoding (base64, a JSON `\u` escape, an HTML entity) reaches the reader so written (./helpers/key-mask.ts).
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as http from "node:http";
@@ -29,7 +30,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { endpoint, send, sse, textEvents } from "./fixtures/openai-responses-server";
 import { withEnv } from "./helpers";
-import { maskKey, withoutMasking } from "./helpers/key-mask";
+import { maskedError, maskKey, maskKeys, withoutMasking } from "./helpers/key-mask";
 import { selfSignedCertificate } from "./helpers/self-signed-cert";
 // A namespace, so a helper without e2eSetting fails only the rows that call it.
 import * as oauth from "./oauth";
@@ -2235,7 +2236,7 @@ describe("the events of a provider stream", () => {
 		});
 	});
 
-	it("gives a reader the masked rendering in place of the copy when a custom inspect function puts a secret together from parts, and keeps the copy of an error whose custom inspect shows none", async () => {
+	it("keeps the message, class and stack of an error whose custom inspect function puts a secret together from parts, and prints the masked rendering for it; keeps the copy of an error whose custom inspect shows none", async () => {
 		const parts = [secret.slice(0, 10), secret.slice(10)];
 		const custom = Symbol.for("nodejs.util.inspect.custom");
 		const joined = Object.assign(new Error("fixture failure"), { [custom]: () => parts.join("") });
@@ -2249,16 +2250,66 @@ describe("the events of a provider stream", () => {
 		const quietCopies = await failureCopies(new Quiet("fixture failure"));
 		expect({
 			joined: joinedCopies.map(copy => ({
-				leaks: Bun.inspect(copy).includes(secret),
-				masked: copy instanceof Error && copy.message.includes("[STREAM_KEY]"),
+				leaks: [Bun.inspect(copy), String(copy), JSON.stringify(copy)].some(text => text.includes(secret)),
+				printsMasked: Bun.inspect(copy).includes("[STREAM_KEY]"),
+				message: copy instanceof Error ? copy.message : "not an Error",
+				stackKept: copy instanceof Error && copy.stack === joined.stack,
 			})),
 			quiet: quietCopies.map(copy => ({ classKept: copy instanceof Quiet, rendered: Bun.inspect(copy) })),
 			// The instrument: the provider's error renders the secret, and each part of it holds none.
 			instrument: Bun.inspect(joined).includes(secret) && !parts.includes(secret),
 		}).toEqual({
-			joined: Array(2).fill({ leaks: false, masked: true }),
+			joined: Array(2).fill({ leaks: false, printsMasked: true, message: "fixture failure", stackKept: true }),
 			quiet: Array(2).fill({ classKept: true, rendered: "quiet error" }),
 			instrument: true,
+		});
+	});
+
+	it("masks a secret percent-encoded in a stream's deltas when a delta cuts off one of its escapes (`%2` at its end), and passes an ordinary escape cut so as it came", async () => {
+		const encoded = secret.replaceAll("-", "%2D");
+		const cut = encoded.indexOf("%2D") + 2;
+		const masked = await readStream([`before ${encoded.slice(0, cut)}`, `${encoded.slice(cut)} after`], true);
+		const ordinary = await readStream(["before neutral%2", "0text after"], true);
+		expect({
+			deltas: masked.deltas,
+			final: masked.final,
+			leaks: [masked.deltas, masked.final, ...masked.partials].some(text => text.includes(secret.slice(0, 9))),
+			ordinary: [ordinary.deltas, ordinary.final],
+			// The instrument: the first delta ends in the cut escape.
+			instrument: encoded.slice(0, cut).endsWith("%2"),
+		}).toEqual({
+			deltas: "before [STREAM_KEY] after",
+			final: "before [STREAM_KEY] after",
+			leaks: false,
+			ordinary: ["before neutral%20text after", "before neutral%20text after"],
+			instrument: true,
+		});
+	});
+
+	/** End a stream with a message whose text blocks are `parts`, and read the final message's text joined. */
+	async function finalText(parts: readonly string[]): Promise<string> {
+		const output = new AssistantMessageEventStream();
+		const result = output.result();
+		output.push({ type: "done", reason: "stop", message: startedMessage(parts) });
+		return joinedText(await result);
+	}
+
+	it("masks a secret written at mixed depths in the final message, in one text block and cut across two inside an escape, and passes an ordinary escape cut so as it came", async () => {
+		const key = "mv%2Fstream é+fixture";
+		// The key's own %2F as it came, the space, é and + each encoded at a depth of its own.
+		const mixed = "mv%2Fstream%20%C3%25A9%252Bfixture";
+		maskKey(key, "MV_STREAM");
+		const split = mixed.indexOf("%20") + 2;
+		expect({
+			raw: await finalText([`before ${key.slice(0, 9)}`, `${key.slice(9)} after`]),
+			oneBlock: await finalText([`before ${mixed} after`]),
+			twoBlocks: await finalText([`before ${mixed.slice(0, split)}`, `${mixed.slice(split)} after`]),
+			ordinary: await finalText(["before neutral%2", "0+id after"]),
+		}).toEqual({
+			raw: "before [MV_STREAM] after",
+			oneBlock: "before [MV_STREAM] after",
+			twoBlocks: "before [MV_STREAM] after",
+			ordinary: "before neutral%20+id after",
 		});
 	});
 });
@@ -2290,4 +2341,481 @@ describe("fetch", () => {
 			}
 		});
 	}
+});
+
+describe("a secret written at depths of its own, decoded, cut, or put together by a print", () => {
+	/** A seeded stream of numbers in [0, 1): a row draws the same cases on each run. */
+	function seeded(seed: number): () => number {
+		let state = seed >>> 0;
+		return () => {
+			state = (state + 0x6d2b79f5) >>> 0;
+			let t = state;
+			t = Math.imul(t ^ (t >>> 15), t | 1);
+			t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+
+	/** `c`'s UTF-8 bytes as escapes, each hex digit in a letter case drawn at random. */
+	function escaped(c: string, draw: () => number): string {
+		return [...Buffer.from(c, "utf8")]
+			.map(byte => {
+				const hex = byte.toString(16).padStart(2, "0");
+				return `%${[...hex].map(digit => (draw() < 0.5 ? digit.toUpperCase() : digit.toLowerCase())).join("")}`;
+			})
+			.join("");
+	}
+
+	/**
+	 * `value` written by `depth` layers, each of which writes each character of what the layer before wrote as itself,
+	 * percent-encoded (`encodeShare` of them), or a space as `+`. Whether each layer reads back as the one before is kept.
+	 */
+	function perCharacter(value: string, depth: number, draw: () => number, encodeShare: number) {
+		let current = value;
+		let readsBack = true;
+		const changedPerLayer: number[] = [];
+		for (let layer = 0; layer < depth; layer++) {
+			const pairs: [string, string][] = [];
+			for (const c of current) {
+				const r = draw();
+				if (c === " " && r < 0.25) pairs.push([c, "+"]);
+				else if (r < encodeShare) pairs.push([c, escaped(c, draw)]);
+				else pairs.push([c, c]);
+			}
+			readsBack &&= pairs.map(([read]) => read).join("") === current;
+			changedPerLayer.push(pairs.filter(([read, wrote]) => read !== wrote).length);
+			current = pairs.map(([, wrote]) => wrote).join("");
+		}
+		return { encoded: current, readsBack, layers: changedPerLayer.length };
+	}
+
+	/** `count` cases of `value`, each written by 1 to `maxDepth` layers. */
+	function drawCases(value: string, count: number, maxDepth: number, seed: number) {
+		const draw = seeded(seed);
+		return Array.from({ length: count }, () =>
+			perCharacter(value, 1 + Math.floor(draw() * maxDepth), draw, 0.2 + draw() * 0.4),
+		);
+	}
+
+	/** Fail a stream with `error` and give back what `result()` and a waiting reader get. */
+	async function streamFailureCopies(error: unknown): Promise<unknown[]> {
+		const output = new AssistantMessageEventStream();
+		const result = output.result().then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		const reader = output[Symbol.asyncIterator]()
+			.next()
+			.then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+		output.fail(error);
+		return [await result, await reader];
+	}
+
+	/** The message of the copy maskedError gives for an Error whose message is `text`. */
+	function maskedMessage(text: string): string {
+		const copy = maskedError(new Error(text));
+		return copy instanceof Error ? copy.message : "not an Error";
+	}
+
+	// A secret with an escape of its own (%2F, %41), a space, a +, /, =, and 2-, 3- and 4-byte characters.
+	const deepSecret = "depth%2Fkey é+日😀 a/b=c%41";
+	const deepOrdinary = "ordinary%2Ftext é+日😀 q/r=s%42";
+
+	it("masks a secret written one character at a time at a depth of its own (1 to 5 layers of percent and form encoding, an escape's % and digits encoded again) in maskKeys, an error's copy and both stream readers (300 cases)", async () => {
+		maskKey(deepSecret, "DEPTH_KEY");
+		const drawn = drawCases(deepSecret, 300, 5, 1313);
+		const leaks = drawn.filter(({ encoded }) => maskKeys(`pre ${encoded} post`) !== "pre [DEPTH_KEY] post");
+		const copyLeaks = drawn.filter(({ encoded }) => maskedMessage(`pre ${encoded} post`) !== "pre [DEPTH_KEY] post");
+		const streamed = await streamFailureCopies(new Error(`pre ${drawn[11].encoded} post`));
+		expect({
+			// The instrument: each case reads back layer by layer, differs from the secret, and many are deep.
+			readsBack: drawn.every(item => item.readsBack),
+			allChanged: drawn.every(item => item.encoded !== deepSecret),
+			deep: drawn.filter(item => item.layers >= 3).length > 100,
+			leaks: leaks.map(item => item.encoded).slice(0, 3),
+			copyLeaks: copyLeaks.length,
+			streamed: streamed.map(copy => (copy instanceof Error ? copy.message : "not an Error")),
+		}).toEqual({
+			readsBack: true,
+			allChanged: true,
+			deep: true,
+			leaks: [],
+			copyLeaks: 0,
+			streamed: ["pre [DEPTH_KEY] post", "pre [DEPTH_KEY] post"],
+		});
+	});
+
+	it("passes ordinary text written the same way as it came, and masks the secret as it came (control, 100 cases)", () => {
+		maskKey(deepSecret, "DEPTH_KEY");
+		const drawn = drawCases(deepOrdinary, 100, 5, 77);
+		expect({
+			changed: drawn.filter(({ encoded }) => maskKeys(`pre ${encoded} post`) !== `pre ${encoded} post`).length,
+			raw: maskKeys(`pre ${deepSecret} post`),
+		}).toEqual({ changed: 0, raw: "pre [DEPTH_KEY] post" });
+	});
+
+	it("masks a secret the server decoded: its own escape decoded (%2F as /), or its + read as a space; and the secret as it came (control)", () => {
+		const own = "decoded%2Fkey 5b81d0c4";
+		const plus = "decoded+plus/3c9a77e1";
+		maskKey(own, "DECODED_OWN");
+		maskKey(plus, "DECODED_PLUS");
+		expect({
+			ownDecoded: maskKeys(`refused ${decodeURIComponent(own)}`),
+			plusFormDecoded: maskKeys(`refused ${new URLSearchParams(`t=${plus}`).get("t")}`),
+			ownAsItCame: maskKeys(`refused ${own}`),
+			plusAsItCame: maskKeys(`refused ${plus}`),
+		}).toEqual({
+			ownDecoded: "refused [DECODED_OWN]",
+			plusFormDecoded: "refused [DECODED_PLUS]",
+			ownAsItCame: "refused [DECODED_OWN]",
+			plusAsItCame: "refused [DECODED_PLUS]",
+		});
+	});
+
+	it("masks a secret whose UTF-8 bytes, + and own escape are each encoded at a depth of their own in an error's message, and passes ordinary text with escapes (control)", () => {
+		const key = "split%2Fkey é+λ🦊z";
+		maskKey(key, "SPLIT_KEY");
+		// The key's own %2F as it came; the % and digit of the next escape encoded apart.
+		const echo = "split%2Fkey%25%320%C3%25A9%252B%CE%BB%F0%9F%A6%8Az";
+		const neutral = "ordinary+diagnostic%25suffix";
+		expect({
+			echo: maskedMessage(`before ${echo} after`),
+			raw: maskedMessage(`before ${key} after`),
+			neutral: maskedMessage(neutral),
+		}).toEqual({ echo: "before [SPLIT_KEY] after", raw: "before [SPLIT_KEY] after", neutral });
+	});
+
+	it("masks a text within a bound on hostile input: 100 KB of %25 chains, of repeated escapes and of random % digits", () => {
+		maskKey(deepSecret, "DEPTH_KEY");
+		const draw = seeded(5);
+		const alphabet = ["%", "2", "5", "3", "4", "1", "F", "f", "+", "a"];
+		const texts = {
+			chains: `%${"25".repeat(50_000)}41`,
+			repeated: "%2525%2541%%32F+".repeat(6_000),
+			random: Array.from({ length: 100_000 }, () => alphabet[Math.floor(draw() * alphabet.length)]).join(""),
+		};
+		const slow: string[] = [];
+		for (const [name, text] of Object.entries(texts)) {
+			const started = performance.now();
+			maskKeys(text);
+			if (performance.now() - started >= 30_000) slow.push(name);
+		}
+		expect(slow).toEqual([]);
+	}, 200_000);
+
+	it("masks a secret percent-encoded in a body when a chunk cuts off one of its escapes (`%2` at its end), and passes an ordinary escape cut so as it came", async () => {
+		const key = `cut-body-${crypto.randomUUID()}`;
+		maskKey(key, "CUT_BODY");
+		const encoded = key.replaceAll("-", "%2D");
+		const cut = encoded.indexOf("%2D") + 2;
+		const read = async (first: string, rest: string): Promise<string[]> => {
+			const chunks: string[] = [];
+			await withPlain(
+				(_request, response) => {
+					response.writeHead(200, { "content-type": "text/plain" });
+					response.write(first);
+					// A real pause between the two writes: only it makes them reach the client as two chunks.
+					setTimeout(() => response.end(rest), 50);
+				},
+				async port => {
+					const response = await fetch(`http://127.0.0.1:${port}`);
+					const reader = response.body!.getReader();
+					for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+						chunks.push(Buffer.from(chunk.value).toString());
+					}
+				},
+			);
+			return chunks;
+		};
+		const masked = await read(`ordinary ${encoded.slice(0, cut)}`, `${encoded.slice(cut)} done`);
+		const ordinary = await read("ordinary neutral%2", "0text done");
+		expect({
+			masked: masked.join(""),
+			leaks: masked.some(chunk => chunk.includes("cut%2") || chunk.includes(encoded)),
+			ordinary: ordinary.join(""),
+			// The instrument: the first write ends in the cut escape.
+			instrument: encoded.slice(0, cut).endsWith("%2"),
+		}).toEqual({
+			masked: "ordinary [CUT_BODY] done",
+			leaks: false,
+			ordinary: "ordinary neutral%20text done",
+			instrument: true,
+		});
+	});
+
+	it("masks a secret percent-encoded in a response header's name, and passes an ordinary name with an escape as it came", async () => {
+		const key = `encoded-header-${crypto.randomUUID()}`;
+		maskKey(key, "ENCODED_HEADER");
+		const encoded = key.replaceAll("-", "%2D");
+		await withPlain(
+			(_request, response) => {
+				response.writeHead(401, { "x-ordinary%2Dname": "ordinary", [`echo-${encoded}`]: "refused" });
+				response.end("denied");
+			},
+			async port => {
+				const response = await fetch(`http://127.0.0.1:${port}`);
+				const names = Array.from(response.headers.keys());
+				await response.text();
+				expect({
+					ordinary: response.headers.get("x-ordinary%2dname"),
+					masked: names.includes("echo--encoded_header-"),
+					leaks: names.some(name => name.includes("encoded%2dheader")),
+				}).toEqual({ ordinary: "ordinary", masked: true, leaks: false });
+			},
+		);
+	});
+
+	/** The request-id each rejection cowork-fetch logs, for requests that send `sent` and get `echoes` back. */
+	async function rejectedRequestIds(sent: string, echoes: readonly string[]) {
+		const logged: unknown[] = [];
+		const received: string[] = [];
+		const spy = spyOn(logger, "debug").mockImplementation((message: string, details?: unknown) => {
+			if (message !== "cowork transport rejected") return;
+			logged.push(((details ?? {}) as { headers?: Record<string, unknown> }).headers?.["request-id"]);
+		});
+		try {
+			await withTls(
+				(request, response) => {
+					received.push(String(request.headers["x-api-key"]));
+					const index = Number((request.url ?? "/0").slice(1));
+					response.writeHead(401, { "request-id": echoes[index] ?? "none" });
+					response.end("denied");
+				},
+				async (port, cert) => {
+					for (const index of echoes.keys()) {
+						const response = await withoutMasking(() => cowork(port, cert, `/${index}`, sent));
+						await response.text();
+					}
+				},
+			);
+		} finally {
+			spy.mockRestore();
+		}
+		return { logged, received };
+	}
+
+	// ASCII only: a header value carries no other character.
+	const coworkSecret = "cw%2Fdepth key+x/y=z%7Eq5";
+	const coworkOrdinary = "ord%2Finary id+x/y=w%7E";
+
+	it("redacts in the Cowork log a sent value written one character at a time at a depth of its own (1 to 5 layers, 40 cases)", async () => {
+		const drawn = drawCases(coworkSecret, 40, 5, 909);
+		const { logged, received } = await rejectedRequestIds(
+			coworkSecret,
+			drawn.map(item => `req ${item.encoded} end`),
+		);
+		expect({
+			readsBack: drawn.every(item => item.readsBack),
+			received: received.length === 40 && received.every(value => value === coworkSecret),
+			logged: logged.length,
+			leaks: drawn.filter((_, index) => logged[index] !== "req [redacted] end").map(item => item.encoded),
+		}).toEqual({ readsBack: true, received: true, logged: 40, leaks: [] });
+	}, 90_000);
+
+	it("logs ordinary request-ids written the same way as they came in the Cowork log (control, 20 cases)", async () => {
+		const drawn = drawCases(coworkOrdinary, 20, 5, 31);
+		const echoes = drawn.map(item => `req ${item.encoded} end`);
+		expect((await rejectedRequestIds(coworkSecret, echoes)).logged).toEqual(echoes);
+	}, 90_000);
+
+	it("redacts in the Cowork log a sent value the server decoded (its own escape as the byte it writes), and one whose UTF-8 bytes are encoded at depths of their own; logs an ordinary request-id as it came (control)", async () => {
+		const own = "cw%2Fdecoded{4d2e91b0}";
+		const decoded = await rejectedRequestIds(own, [`req ${decodeURIComponent(own)} end`, "ordinary+id%25x"]);
+		const latin = "cw%2Fheader é+mark";
+		const deep = await rejectedRequestIds(latin, ["before cw%2Fheader+%C3%25A9%252Bmark after", latin]);
+		// The instrument: the server got the value's UTF-8 bytes, which it reads as Latin-1 (é as Ã©).
+		const asSent = Buffer.from(latin).toString("latin1");
+		expect({ decoded: decoded.logged, deep: deep.logged, received: deep.received }).toEqual({
+			decoded: ["req [redacted] end", "ordinary+id%25x"],
+			deep: ["before [redacted] after", "[redacted]"],
+			received: [asSent, asSent],
+		});
+	}, 60_000);
+
+	const printedSecret = "printed-secret-41c9e07a";
+	/** An error class whose toString puts the secret together from two parts that each hold none. */
+	class Joining extends Error {
+		code = "E_FIXTURE_CODE";
+		parts = [printedSecret.slice(0, 9), printedSecret.slice(9)];
+		override toString(): string {
+			return `Joining: ${this.parts.join("")}`;
+		}
+	}
+	/** An error of the same message, code and cause, of an ordinary class. */
+	class Plain extends Error {
+		code = "E_FIXTURE_CODE";
+	}
+	function thrownAtFixtureSite(plain: boolean): Error {
+		const cause = { cause: { detail: "fixture-cause-fact" } };
+		return plain ? new Plain("fixture failure message", cause) : new Joining("fixture failure message", cause);
+	}
+	/** What a reader can read from `copy`: whether a print shows the secret, and its message, code, cause and stack. */
+	function facts(copy: unknown, plain: boolean) {
+		const prints: string[] = [];
+		for (const print of [() => Bun.inspect(copy, { depth: 10 }), () => String(copy), () => JSON.stringify(copy)]) {
+			try {
+				prints.push(String(print()));
+			} catch {
+				prints.push("<throws>");
+			}
+		}
+		const error = copy instanceof Error ? copy : undefined;
+		return {
+			leaks: prints.some(text => text.includes(printedSecret)),
+			message: error?.message,
+			code: Reflect.get(error ?? {}, "code"),
+			cause: JSON.stringify(error?.cause ?? null).includes("fixture-cause-fact"),
+			stack: (error?.stack ?? "").includes("thrownAtFixtureSite"),
+			classKept: plain ? copy instanceof Plain : copy instanceof Joining,
+		};
+	}
+
+	for (const plain of [false, true]) {
+		it(
+			plain
+				? "keeps the message, code, cause, stack and class of an ordinary error in its copy (control)"
+				: "shows no secret in any print of an error whose class's toString puts one together from parts, and keeps its message, code, cause, stack and class",
+			async () => {
+				maskKey(printedSecret, "PRINTED_KEY");
+				const copies = [
+					maskedError(thrownAtFixtureSite(plain)),
+					...(await streamFailureCopies(thrownAtFixtureSite(plain))),
+				];
+				expect({
+					copies: copies.map(copy => facts(copy, plain)),
+					// The instrument: the error's own print shows the secret.
+					instrument: String(thrownAtFixtureSite(plain)).includes(printedSecret),
+				}).toEqual({
+					copies: Array(3).fill({
+						leaks: false,
+						message: "fixture failure message",
+						code: "E_FIXTURE_CODE",
+						cause: true,
+						stack: true,
+						classKept: true,
+					}),
+					instrument: !plain,
+				});
+			},
+		);
+	}
+
+	const customInspect = Symbol.for("nodejs.util.inspect.custom");
+	const inspectParts = ["joined-print", "-credential-7f3a"];
+	/** A provider error whose custom inspect function shows its preview, put together from parts. */
+	class ProviderError extends Error {
+		readonly code = "RETRY_QUOTA";
+		constructor(
+			readonly preview: string[],
+			cause: Error,
+		) {
+			super("quota response was rejected", { cause });
+		}
+		[customInspect](): string {
+			return `provider preview ${this.preview.join("")}`;
+		}
+	}
+
+	for (const clean of [true, false]) {
+		it(
+			clean
+				? "keeps the class, message, code, cause and stack of an error whose custom inspect shows no secret (control)"
+				: "prints the masked rendering for an error whose class's custom inspect puts a secret together, and keeps its class, message, code, cause and stack",
+			() => {
+				const joined = inspectParts.join("");
+				maskKey(joined, "INSPECT_KEY");
+				const original = new ProviderError(
+					clean ? ["clean", " diagnostics"] : inspectParts,
+					new Error("origin status 429"),
+				);
+				const shown = maskedError(original);
+				const error = shown instanceof ProviderError ? shown : undefined;
+				expect({
+					classKept: error !== undefined,
+					message: error?.message,
+					code: error?.code,
+					cause: error?.cause instanceof Error ? error.cause.message : undefined,
+					stack: error?.stack === original.stack,
+					leaks: Bun.inspect(shown).includes(joined),
+					masked: Bun.inspect(shown).includes("[INSPECT_KEY]"),
+					// The instrument: the error's own print shows the secret.
+					instrument: Bun.inspect(original).includes(joined),
+				}).toEqual({
+					classKept: true,
+					message: "quota response was rejected",
+					code: "RETRY_QUOTA",
+					cause: "origin status 429",
+					stack: true,
+					leaks: false,
+					masked: !clean,
+					instrument: !clean,
+				});
+			},
+		);
+	}
+
+	for (const stateful of [true, false]) {
+		it(
+			stateful
+				? "gives every later print of an error's copy the masked text its first print gave, when the error's custom inspect shows a secret only on a later call"
+				: "prints an ordinary error's copy the same each time (control)",
+			() => {
+				const joined = inspectParts.join("");
+				maskKey(joined, "INSPECT_KEY");
+				let calls = 0;
+				const original = stateful
+					? Object.assign(new Error("broken"), {
+							[customInspect]: () => (++calls === 1 ? "initial inspection" : inspectParts.join("")),
+						})
+					: new Error("broken");
+				const shown = maskedError(original);
+				const printed = [Bun.inspect(shown), Bun.inspect(shown), String(shown), String(shown)];
+				expect({
+					leaks: printed.some(text => text.includes(joined)),
+					same: printed[0] === printed[1] && printed[2] === printed[3],
+					message: printed[2].includes("broken"),
+				}).toEqual({ leaks: false, same: true, message: true });
+			},
+		);
+	}
+
+	for (const sparse of [true, false]) {
+		it(
+			sparse
+				? "keeps an array's length and its trailing holes in an error's copy"
+				: "keeps a dense array's elements and length in an error's copy (control)",
+			() => {
+				const value: number[] = sparse ? [17] : [17, 18];
+				if (sparse) value.length = 4;
+				const shown = maskedError(new Error("broken", { cause: value }));
+				const cause: unknown = shown instanceof Error ? shown.cause : undefined;
+				expect(
+					Array.isArray(cause) ? { length: cause.length, lastHeld: 3 in cause, first: cause[0] } : "not an array",
+				).toEqual(sparse ? { length: 4, lastHeld: false, first: 17 } : { length: 2, lastHeld: false, first: 17 });
+			},
+		);
+	}
+
+	it("masks a string name and a symbol name on one array in an error's copy, and keeps the array's element and an ordinary symbol's value (control in the same array)", () => {
+		const arrayKey = "fixture-array-secret-name";
+		maskKey(arrayKey, "ARRAY_KEY");
+		const ordinary = Symbol("ordinary");
+		const value = Object.assign([17], { [arrayKey]: 19, [Symbol(arrayKey)]: 23, [ordinary]: 29 });
+		const shown = maskedError(new Error("broken", { cause: value }));
+		const cause: unknown = shown instanceof Error ? shown.cause : undefined;
+		const properties =
+			cause && typeof cause === "object"
+				? Reflect.ownKeys(cause).map(name => [String(name), Reflect.get(cause, name)])
+				: [];
+		expect({
+			element: Array.isArray(cause) ? cause[0] : undefined,
+			stringName: properties.some(([name, held]) => name === "[ARRAY_KEY]" && held === 19),
+			symbolName: properties.some(([name, held]) => name === "Symbol([ARRAY_KEY])" && held === 23),
+			ordinary: properties.some(([name, held]) => name === "Symbol(ordinary)" && held === 29),
+			leaks: properties.some(([name]) => String(name).includes(arrayKey)),
+		}).toEqual({ element: 17, stringName: true, symbolName: true, ordinary: true, leaks: false });
+	});
 });

@@ -2,24 +2,28 @@
  * Replace a file in one call and keep the file it replaced, for the auth-file write of ../oauth.ts.
  *
  * `fileSwap.swapInto(replacement, target, old)` puts the file at `replacement` at `target`, and the file `target`
- * named at that instant at `old`, whoever wrote it last, in the same call: the replaced file has no name but `target`
- * and then `old`, so a writer killed at any step leaves it at one of the two. Linux `renameat2(RENAME_EXCHANGE)` and
- * macOS `renamex_np(RENAME_SWAP)` exchange two names in one call, so the replacement is first renamed to `old` and then
- * exchanged with `target`: a writer killed between the two leaves its replacement at `old`. Windows `ReplaceFileW`
- * moves the replaced file to its backup name, `old`. It gives back:
+ * named at that instant at `old`, whoever wrote it last: the replaced file has no name but `target`, then
+ * `replacement`, then `old`, so a writer killed at any step leaves it at one of them. Linux
+ * `renameat2(RENAME_EXCHANGE)` and macOS `renamex_np(RENAME_SWAP)` exchange two names in one call, so the replacement is
+ * exchanged with `target`, and the replaced file, then at the replacement's name, is renamed to `old`: a writer killed
+ * between the two leaves it at the replacement's name, and an exchange that fails leaves both files as they were.
+ * Windows `ReplaceFileW` moves the replaced file to its backup name, `old`. It gives back:
  * - `swapped`: `target` holds the replacement, `old` the file it replaced;
+ * - `taken`: `ReplaceFileW` moved the replaced file to `old` and could not move the replacement in (error 1177), and
+ *   another writer put a file at `target` before the replacement could follow: that file stays, and the replacement
+ *   keeps its own name;
  * - `missing`: `target` does not exist, and nothing changed;
  * - `unsupported`: the platform or the filesystem cannot swap (NFS, for one), and nothing changed.
- * Any other failure throws, the replacement at its own name again. The error code is read with a second call into the
- * same library right after the first: nothing in between makes a system call, but the runtime does not promise it.
+ * Any other failure throws. The error code is read with a second call into the same library right after the first:
+ * nothing in between makes a system call, but the runtime does not promise it.
  */
 import * as fs from "node:fs/promises";
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 
-type Swapped = "swapped" | "missing" | "unsupported";
+type Swapped = "swapped" | "taken" | "missing" | "unsupported";
 
 /** One platform's swap call: its outcome, or the system error code it failed with. */
-type Swap = (replacement: string, target: string, old: string) => Swapped | number;
+type Swap = (replacement: string, target: string, old: string) => Exclude<Swapped, "taken"> | number;
 
 /** A NUL-terminated copy of `text` in the encoding the platform's path calls take. */
 function cString(text: string, encoding: "utf8" | "utf16le"): Buffer {
@@ -94,8 +98,7 @@ function windowsSwap(): Swap {
 
 /**
  * `ReplaceFileW`'s error when it moved the replaced file to its backup name and then could not move the replacement
- * in: the replacement still has its own name, and `target` none until the rename that follows. A file a writer that
- * takes no lock puts at `target` in that moment is replaced unseen.
+ * in: the replacement still has its own name, and `target` none until the replacement follows it there.
  */
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 = 1177;
 
@@ -111,22 +114,30 @@ const platformSwap: Swap | undefined = (() => {
 	return undefined;
 })();
 
+/** The system error code of `error`, a Node error; undefined for any other value. */
+function codeOf(error: unknown): unknown {
+	return typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+}
+
 async function swapInto(replacement: string, target: string, old: string): Promise<Swapped> {
 	if (!platformSwap) return "unsupported";
-	// An exchange leaves the replaced file at the name the replacement had: the replacement takes `old` first, so the
-	// replaced file lands at `old` in the exchange itself, and no step after it moves the file. ReplaceFileW moves it to
-	// `old` itself.
-	const exchange = process.platform !== "win32";
-	if (exchange) await fs.rename(replacement, old);
-	// Until the call answers, nothing swapped: the replacement goes back to its own name if the call throws.
-	let outcome: Swapped | number = "unsupported";
-	try {
-		outcome = platformSwap(exchange ? old : replacement, target, old);
-	} finally {
-		if (exchange && outcome !== "swapped") await fs.rename(old, replacement);
+	const outcome = platformSwap(replacement, target, old);
+	if (outcome === "swapped" && process.platform !== "win32") {
+		// The exchange left the replaced file at the replacement's name.
+		await fs.rename(replacement, old);
+		return "swapped";
 	}
-	if (outcome === ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !exchange) {
-		await fs.rename(replacement, target);
+	if (outcome === ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && process.platform === "win32") {
+		// A hard link puts the replacement in only where no file is: a file another writer put at `target` meanwhile
+		// stays. Where the filesystem has no hard links, a rename puts it in over whatever is there.
+		try {
+			await fs.link(replacement, target);
+		} catch (error) {
+			if (codeOf(error) === "EEXIST") return "taken";
+			await fs.rename(replacement, target);
+			return "swapped";
+		}
+		await fs.rm(replacement, { force: true });
 		return "swapped";
 	}
 	if (typeof outcome === "number") {

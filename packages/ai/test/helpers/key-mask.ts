@@ -22,9 +22,12 @@
  *   reaches the reader as a masked copy (`maskedError`), along its whole cause chain, with its own property names, an
  *   array's names beside its indexes and a symbol's description among them, every value that is not an object by the
  *   text it converts to (a symbol's description, a number, a function's source, read past a `toString` of its own, and
- *   name), a `name` its class gives it and the kind a placeholder names masked too, and keeps its class. Last, the copy
- *   is rendered as a reader prints it (`Bun.inspect`, a custom inspect function included, `String`, `JSON.stringify`),
- *   and when that text still shows a secret the reader gets an `Error` that holds the text masked instead.
+ *   name), a `name` its class gives it and the kind a placeholder names masked too, and keeps its class, message,
+ *   code, cause and stack. Each object of the copy is printed once as a reader prints it (`Bun.inspect`, a custom
+ *   inspect function included, `String`, `JSON.stringify`), masked, and every later print of it gives that text: no
+ *   print function of the error or its class runs again, so one that shows a secret only on a later call never does.
+ *   A function the copy keeps as itself (its source, name and text hold no secret) prints through its own functions
+ *   when a reader prints that function alone.
  * Header names are masked as header values are, with the secret's name written as a valid header token. Every header
  * is masked whatever its name, so a secret a request sent under a name a log treats as public (the SDK's
  * `x-stainless-*` telemetry) and a server repeats is masked as well.
@@ -32,20 +35,22 @@
  * Secrets that overlap in a text (the end of one is the start of another) are masked as one run, named by both
  * (`[ONE+TWO]`): no part of either is left.
  *
- * A secret is found as it came, and in each text masked whole (`maskKeys`: a header's value, a reason phrase, a
- * response's URL, a WebSocket text frame or close reason, each string and property name an event, a message or an
- * error holds) percent-encoded or form-encoded too, in any mix of the two, any number of times over, each of its
- * characters at a depth of its own: a character is read as itself, a `+` as a space too (a form encoder's), and a `%`
- * escape as the byte it writes, its `%` and each digit read the same way, so `%2541` is an `A` encoded twice. A `%`
- * escape the secret holds itself is found as it came beside characters encoded once or more (`a%2Fb` sent, `a%2Fb%3F`
- * echoed, as a URL parser writes it). The run of the text each secret was read from is masked. The limit: a body, a
- * binary frame, a header's name and a stream's deltas (with the text each partial message shows from them) are matched
- * as they came only, so a secret percent-encoded there reaches the reader encoded; an error a provider builds from such
- * a body, and the text of the message a stream ends with, are masked whole.
+ * A secret is found as it came, and in every text masked here (each header's name and value, a reason phrase, a
+ * response's URL, a body, a WebSocket frame or close reason, each delta of a stream, and each string and property name
+ * an event, a message or an error holds) percent-encoded, form-encoded or decoded too, in any mix, any number of times
+ * over, each of its bytes at a depth of its own. Each byte of the text is read as itself, a `+` as a space too (a form
+ * encoder's), and a `%` escape as the byte it writes, its `%` and each digit read the same way, so `%2541` is an `A`
+ * encoded twice; each byte of the secret is read the same way, so a `%` escape the secret holds is found as it came
+ * (`a%2Fb` sent, `a%2Fb%3F` echoed, as a URL parser writes it) and as the byte it writes (`a/b`, as a server that
+ * decodes the secret writes it), and its `+` as a space too. The run of the text each secret was read from is masked.
+ * The limit: any other encoding (base64, a JSON `\u` escape, an HTML entity) is not read, so a secret written in one
+ * reaches the reader so written.
  *
- * A body is masked as it streams: each chunk reaches the reader when it arrives, less a tail that may begin a secret
- * the next chunk completes. The deltas of one stream are masked the same way: a delta that ends in the start of a
- * secret holds that end until the next delta of the same kind, in the same content block or a later one. Only the
+ * A body is masked as it streams: each chunk reaches the reader when it arrives, less a tail from which the next chunk
+ * may complete a secret, as it came or encoded, an escape the chunk cuts off included (`%2` at its end). The deltas of
+ * one stream are masked the same way: a delta that ends in the start of a secret holds that end until the next delta
+ * of the same kind, in the same content block or a later one, and the message a stream ends with is masked with its
+ * text blocks joined, so a secret, or an escape of it, cut across two blocks is masked too. Only the
  * secrets change; every other byte arrives as it came, settings that are not secret (a region, a project) included. A
  * response with no body (HEAD, 204, 304) keeps its headers and is not decoded. Requests still carry the secrets.
  *
@@ -134,6 +139,12 @@ function textBytes(text: string): TextBytes {
 /** One way to read a byte of a value at a place of a text: the byte, and the place its writing ends. */
 type Reading = { byte: number; end: number };
 
+/**
+ * The byte of a reading the end of a text that is still arriving cuts off: an escape whose `%` or digits are still to
+ * come may write any byte.
+ */
+const ANY_BYTE = -1;
+
 /** The value of the hexadecimal digit `byte` is, in either letter case, or -1. */
 function hexValue(byte: number): number {
 	if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
@@ -147,9 +158,11 @@ function hexValue(byte: number): number {
  * either letter case, each of the three itself read at any depth (`%25` for the `%`, `%32` for a `2`), written again
  * by the escape; a `+` an escape writes reads as a space too. So each byte of a value is read however many times it
  * was encoded, whatever depth the bytes beside it have, and a `%` the value holds itself is read as it came. Built
- * from the end of the text: a place's readings use only those of the places after it, and those of its own `%`.
+ * from the end of the text: a place's readings use only those of the places after it, and those of its own `%`. With
+ * `open`, the text is still arriving: an escape its end cuts off (its `%` or a digit still to come, at any depth) is
+ * read as `ANY_BYTE` too, ending at the end of the text.
  */
-function readingsOf(bytes: string): Reading[][] {
+function readingsOf(bytes: string, open = false): Reading[][] {
 	const readings: Reading[][] = [];
 	readings[bytes.length] = [];
 	for (let at = bytes.length - 1; at >= 0; at--) {
@@ -158,10 +171,15 @@ function readingsOf(bytes: string): Reading[][] {
 		if (byte === 0x2b) here.push({ byte: 0x20, end: at + 1 });
 		// Each place a `%` read from here ends: an escape after one that writes `%` again ends one more.
 		const percents = byte === 0x25 ? [at + 1] : [];
+		let cutOff = false;
 		for (let index = 0; index < percents.length; index++) {
+			if (percents[index] === bytes.length) cutOff = true;
 			for (const high of readings[percents[index]]) {
+				if (high.byte === ANY_BYTE) cutOff = true;
 				if (hexValue(high.byte) < 0) continue;
+				if (high.end === bytes.length) cutOff = true;
 				for (const low of readings[high.end]) {
+					if (low.byte === ANY_BYTE) cutOff = true;
 					if (hexValue(low.byte) < 0) continue;
 					const written = hexValue(high.byte) * 16 + hexValue(low.byte);
 					here.push({ byte: written, end: low.end });
@@ -170,58 +188,135 @@ function readingsOf(bytes: string): Reading[][] {
 				}
 			}
 		}
+		if (open && cutOff) here.push({ byte: ANY_BYTE, end: bytes.length });
 		readings[at] = here;
 	}
 	return readings;
 }
 
+/** Each secret's bytes read as `readingsOf` reads a text: so an escape it holds is matched decoded too. */
+const secretReadings = new Map<string, Reading[][]>();
+
+/** `secret`'s readings (`secretReadings`). */
+function readingsOfSecret(secret: string): Reading[][] {
+	let readings = secretReadings.get(secret);
+	if (!readings) secretReadings.set(secret, (readings = readingsOf(asBytes(secret))));
+	return readings;
+}
+
+/** `byte` with an ASCII capital letter as its small letter, for a text whose letter case does not count. */
+function folded(byte: number): number {
+	return byte >= 0x41 && byte <= 0x5a ? byte | 0x20 : byte;
+}
+
 /**
- * Each run of the text `readings` reads (`readingsOf`) that writes `needle`, a value's bytes, each byte of it at a
- * depth of its own: its first byte, and the end of the longest such run from there.
+ * Where the text `readings` reads (`readingsOf`) writes the bytes the value `value` reads (`readingsOf` of its bytes):
+ * each byte the text writes, at a depth of its own, matched to a byte the value writes, so a value a server decoded
+ * (its own escape as the byte it writes, its `+` as a space) is found too, and so is one encoded again; with `fold`,
+ * in any letter case. Gives each run that writes the whole value, by its first place and the end of the longest such
+ * run from there; and `heldFrom`, the first place from which a run reaches the end of the text, or a byte its end cuts
+ * off (`ANY_BYTE`), before the value ends: the rest of a text still arriving may complete the value there (the text's
+ * length when there is none).
  */
-function runsWriting(readings: readonly Reading[][], needle: string): [number, number][] {
+function runsWriting(
+	readings: readonly Reading[][],
+	value: readonly Reading[][],
+	fold = false,
+): { runs: [number, number][]; heldFrom: number } {
+	const same = fold ? (left: number, right: number) => folded(left) === folded(right) : Object.is;
+	const length = readings.length - 1;
+	const last = value.length - 1;
 	const runs: [number, number][] = [];
-	if (!needle) return runs;
-	const first = needle.charCodeAt(0);
-	for (let start = 0; start < readings.length - 1; start++) {
-		if (!readings[start].some(reading => reading.byte === first)) continue;
-		let ends = [start];
-		for (let index = 0; index < needle.length && ends.length > 0; index++) {
-			const byte = needle.charCodeAt(index);
-			const next = new Set<number>();
-			for (const at of ends) {
-				for (const reading of readings[at]) if (reading.byte === byte) next.add(reading.end);
+	let heldFrom = length;
+	if (last <= 0) return { runs, heldFrom };
+	for (let start = 0; start < length; start++) {
+		const begins = readings[start].some(
+			got => got.byte === ANY_BYTE || value[0].some(want => same(got.byte, want.byte)),
+		);
+		if (!begins) continue;
+		// By each place in the value, the places in the text a run from `start` reached it at.
+		const reached = new Map<number, Set<number>>([[0, new Set([start])]]);
+		let longest = -1;
+		let held = false;
+		for (let at = 0; at < last; at++) {
+			for (const place of reached.get(at) ?? []) {
+				if (place === length) {
+					held = true;
+					continue;
+				}
+				for (const want of value[at]) {
+					for (const got of readings[place]) {
+						if (got.byte === ANY_BYTE) held = true;
+						if (!same(got.byte, want.byte)) continue;
+						if (want.end === last) {
+							longest = Math.max(longest, got.end);
+							continue;
+						}
+						let next = reached.get(want.end);
+						if (!next) reached.set(want.end, (next = new Set()));
+						next.add(got.end);
+					}
+				}
 			}
-			ends = [...next];
 		}
-		if (ends.length > 0) runs.push([start, Math.max(...ends)]);
+		if (longest >= 0) runs.push([start, longest]);
+		if (held && heldFrom === length) heldFrom = start;
 	}
-	return runs;
+	return { runs, heldFrom };
+}
+
+/** Whether a secret given out holds a `%` or a `+`: a server may write it decoded, in a text that holds neither. */
+function secretsDecode(): boolean {
+	for (const given of givenKeys.keys()) if (given.includes("%") || given.includes("+")) return true;
+	return false;
+}
+
+/**
+ * Every place in `bytes`, a text's bytes one character per byte, a secret given out is written in any mix of percent
+ * and form encoding, any number of times over, or decoded (`runsWriting`; with `fold`, in any letter case), as places
+ * in `bytes`; with `open`, also the first place from which the rest of a text still arriving may complete one
+ * (`heldFrom`, the length when none). A text with neither a `%` nor a `+` writes each secret that holds neither only
+ * as it came, and the callers find those.
+ */
+function placesInBytes(bytes: string, open: boolean, fold = false): { places: Covered[]; heldFrom: number } {
+	const places: Covered[] = [];
+	let heldFrom = bytes.length;
+	if (!bytes.includes("%") && !bytes.includes("+") && !secretsDecode()) return { places, heldFrom };
+	const readings = readingsOf(bytes, open);
+	for (const [given, name] of givenKeys) {
+		const found = runsWriting(readings, readingsOfSecret(given), fold);
+		for (const [first, last] of found.runs) places.push({ start: first, end: last, name });
+		heldFrom = Math.min(heldFrom, found.heldFrom);
+	}
+	return { places, heldFrom };
+}
+
+/**
+ * The places in `text` a secret given out occurs encoded or decoded (`placesInBytes`), each the run of `text` its bytes
+ * were read from; with `open`, `held`: how many characters at the end of `text` the rest of a text still arriving may
+ * complete a secret from.
+ */
+function scanText(text: string, open: boolean, fold = false): { places: Covered[]; held: number } {
+	if (!text.includes("%") && !text.includes("+") && !secretsDecode()) return { places: [], held: 0 };
+	const { bytes, start, end } = textBytes(text);
+	const found = placesInBytes(bytes, open, fold);
+	return {
+		places: found.places.map(place => ({ start: start[place.start], end: end[place.end - 1], name: place.name })),
+		held: found.heldFrom >= bytes.length ? 0 : text.length - start[found.heldFrom],
+	};
 }
 
 /**
  * Every place in `text` a secret given out occurs written in any mix of percent and form encoding, any number of
- * times over: each secret's UTF-8 bytes read in the text's bytes with each byte at a depth of its own (`runsWriting`),
- * so a secret that holds a `%` escape of its own, repeated with only some of its other characters encoded (as a URL
- * parser writes it), is found too. Each place is the run of `text` the secret's bytes were read from.
+ * times over, or decoded: `scanText` of a whole text.
  */
 function encodedPlaces(text: string): Covered[] {
-	const places: Covered[] = [];
-	// A text with neither a `%` nor a `+` writes each secret only as it came, and `coveredInText` finds those.
-	if (!text.includes("%") && !text.includes("+")) return places;
-	const { bytes, start, end } = textBytes(text);
-	const readings = readingsOf(bytes);
-	for (const [given, name] of givenKeys) {
-		for (const [first, last] of runsWriting(readings, asBytes(given))) {
-			places.push({ start: start[first], end: end[last - 1], name });
-		}
-	}
-	return places;
+	return scanText(text, false).places;
 }
 
 /**
- * `text` with each run that secrets given out cover, as they came or encoded (`encodedPlaces`), replaced by their names
- * in brackets.
+ * `text` with each run that secrets given out cover, as they came, encoded or decoded (`encodedPlaces`), replaced by
+ * their names in brackets.
  */
 export function maskKeys(text: string): string {
 	let shown = "";
@@ -235,8 +330,8 @@ export function maskKeys(text: string): string {
 
 /**
  * A header name with each run that secrets given out cover replaced by their names, in any letter case (fetch and
- * `node:http` report names in lower case), written with only the characters a header name may hold:
- * `[OPENAI_API_KEY]` as `-OPENAI_API_KEY-`.
+ * `node:http` report names in lower case), as they came, encoded or decoded (`scanText`), written with only the
+ * characters a header name may hold: `[OPENAI_API_KEY]` as `-OPENAI_API_KEY-`.
  */
 function maskHeaderName(headerName: string): string {
 	const lower = headerName.toLowerCase();
@@ -245,6 +340,7 @@ function maskHeaderName(headerName: string): string {
 	for (const run of coveredRuns(
 		(secret, at) => lower.indexOf(secret.toLowerCase(), at),
 		secret => secret.length,
+		scanText(headerName, false, true).places,
 	)) {
 		// The brackets a masked value shows are not allowed in a header name.
 		shown += `${headerName.slice(from, run.start)}${`[${run.name}]`.replace(/[^0-9A-Za-z_-]/g, "-")}`;
@@ -281,15 +377,22 @@ export function maskKey(key: string, name: string): void {
 	givenKeys.set(key, name);
 }
 
-/** The runs of `bytes` that secrets given out cover (`coveredRuns`). */
-function coveredInBytes(bytes: Buffer): Covered[] {
+/**
+ * The runs of `bytes` that secrets given out cover (`coveredRuns`): as they came, and the places in `more`, by default
+ * each place a secret is written there encoded or decoded (`placesInBytes`).
+ */
+function coveredInBytes(bytes: Buffer, more?: readonly Covered[]): Covered[] {
 	return coveredRuns(
 		(secret, from) => bytes.indexOf(Buffer.from(secret), from),
 		secret => Buffer.byteLength(secret),
+		more ?? placesInBytes(bytes.toString("latin1"), false).places,
 	);
 }
 
-/** `bytes` with each run that secrets given out cover replaced by their names in brackets; `bytes` when none. */
+/**
+ * `bytes` with each run that secrets given out cover, as they came, encoded or decoded, replaced by their names in
+ * brackets; `bytes` when none.
+ */
 function maskBytes(bytes: Buffer): Buffer {
 	const runs = coveredInBytes(bytes);
 	if (runs.length === 0) return bytes;
@@ -343,15 +446,23 @@ function releasable(length: number, held: number, runs: readonly Covered[]): num
 	return cut;
 }
 
-/** Masks a body read chunk by chunk, a secret cut across two chunks, or two secrets that overlap, included. */
+/**
+ * Masks a body read chunk by chunk, a secret cut across two chunks (an escape that encodes it cut too), or two secrets
+ * that overlap, included.
+ */
 class BodyMask {
 	/** The end of the bytes so far, as it came, that the next chunk may still change the mask of. */
 	#held: Buffer = Buffer.alloc(0);
 
-	/** The masked bytes up to the end of `chunk`, less an end that may begin a secret; that end comes with the next. */
+	/**
+	 * The masked bytes up to the end of `chunk`, less an end that may begin a secret, as it came, encoded or decoded,
+	 * an escape the chunk cuts off among them; that end comes with the next.
+	 */
 	push(chunk: Uint8Array): Buffer {
 		const pending = Buffer.concat([this.#held, chunk]);
-		const cut = releasable(pending.length, secretStartAtEnd(pending), coveredInBytes(pending));
+		const encoded = placesInBytes(pending.toString("latin1"), true);
+		const held = Math.max(secretStartAtEnd(pending), pending.length - encoded.heldFrom);
+		const cut = releasable(pending.length, held, coveredInBytes(pending, encoded.places));
 		this.#held = pending.subarray(cut);
 		return maskBytes(pending.subarray(0, cut));
 	}
@@ -632,7 +743,7 @@ function maskRuns(runs: readonly Owned[]): Owned[] {
 	for (const [index, run] of runs.entries()) for (let at = 0; at < run.text.length; at++) owners.push(index);
 	const texts = runs.map(() => "");
 	let from = 0;
-	for (const covered of coveredInText(text)) {
+	for (const covered of coveredInText(text, encodedPlaces(text))) {
 		for (let at = from; at < covered.start; at++) texts[owners[at]] += text[at];
 		texts[owners[covered.end - 1]] += `[${covered.name}]`;
 		from = covered.end;
@@ -750,23 +861,91 @@ function readProperty(value: object, key: PropertyKey, own?: PropertyDescriptor)
 	}
 }
 
+/** The symbol `Bun.inspect` and `node:util`'s `inspect` find an object's own print function by. */
+const CUSTOM_INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+/** The functions a print of an object calls on it, by name: each can give another text on each call. */
+const PRINT_FUNCTIONS: readonly PropertyKey[] = [CUSTOM_INSPECT, Symbol.toPrimitive, "toString", "valueOf", "toJSON"];
+
+/** What one print of a copy gave, masked: its result, or the message of what it threw. */
+type Rendering = { value: unknown } | { thrown: string };
+
+/** Run `print` once and keep what it gave, each secret in a text masked (`Rendering`). */
+function rendering(print: () => unknown): Rendering {
+	try {
+		const value = print();
+		return { value: typeof value === "string" ? maskKeys(value) : value };
+	} catch (thrown) {
+		const message = typeof thrown === "object" && thrown !== null ? readProperty(thrown, "message") : thrown;
+		return { thrown: maskKeys(typeof message === "string" ? message : "a print of this error threw") };
+	}
+}
+
+/** What `kept` gave again: its result, or a TypeError with the message of what it threw. */
+function givenAgain(kept: Rendering): unknown {
+	if ("thrown" in kept) throw new TypeError(kept.thrown);
+	return kept.value;
+}
+
+/**
+ * Make every later print of `copy` give the text its first print gave, masked. `copy` is printed once each way a
+ * reader prints it: `Bun.inspect` at any depth (a custom inspect function the copy or its class gives runs then),
+ * `String` and `JSON.stringify`. Then each print function (`PRINT_FUNCTIONS`) gives those texts: each the copy holds
+ * as its own property, in that property, and, with `between`, the object between the copy and its class's prototype,
+ * each of the others there; so no function the copy or its class gives runs again, and a function that gives a secret
+ * only on a later call never shows it.
+ */
+function fixPrints(copy: object, between: object | undefined): void {
+	const inspected = rendering(() => Bun.inspect(copy, { depth: Number.POSITIVE_INFINITY }));
+	const text = rendering(() => String(copy));
+	const json = rendering(() => JSON.stringify(copy));
+	const prints: Record<PropertyKey, () => unknown> = {
+		[CUSTOM_INSPECT]: () => givenAgain(inspected),
+		[Symbol.toPrimitive]: () => givenAgain(text),
+		toString: () => givenAgain(text),
+		valueOf: () => givenAgain(text),
+		toJSON: () => {
+			const shown = givenAgain(json);
+			if (typeof shown !== "string") return shown;
+			try {
+				return JSON.parse(shown);
+			} catch {
+				return shown;
+			}
+		},
+	};
+	for (const key of PRINT_FUNCTIONS) {
+		const own = Object.getOwnPropertyDescriptor(copy, key);
+		if (own) {
+			if (typeof own.value === "function") Object.defineProperty(copy, key, { ...own, value: prints[key] });
+		} else if (between) {
+			Object.defineProperty(between, key, { value: prints[key], writable: true, configurable: true });
+		}
+	}
+}
+
 /**
  * `error` copied with each secret it holds masked, however deep, never the error itself, and nothing in `error` is
  * changed. A string is masked, and so is a symbol's description (`maskedSymbol`). Any other value that is not an object
  * (a number, a bigint, a boolean, a function) whose text holds a secret becomes that text masked: the text `String`
  * gives, and a function's `name` and source too, its source read past a `toString` of its own. An `Error` becomes a
- * new object with the same prototype, so it keeps its class, and every own property copied this way: its message,
- * stack, `cause` and an AggregateError's `errors`, among them, each property's name masked (`distinctMaskedNames`), a
- * symbol's too. Its name, message, stack and code are read through its prototype as well, and each that the copy would
- * not show masked through the prototype becomes the copy's own: a DOMException, which keeps them off its own
- * properties, shows them masked, and so does a class whose prototype gives a `name` that holds a secret (an ordinary
- * `Error` still reads `name` "Error" from its prototype). An array and a literal object are copied this way, their
- * property names masked too, an array's indexes and length kept. Any other object (a Response, a Map, a class instance
- * that is not an Error), and any part more than `ERROR_COPY_DEPTH` levels deep, is a placeholder that names its kind,
- * each secret in that name masked: `[Response not copied by the key mask]`. `copies` maps each object met to its copy,
- * so a shared or circular reference is copied once.
+ * new object whose prototype is a new object (`between`) whose prototype is the error's, so it keeps its class, and
+ * every own property copied this way: its message, stack, `cause` and an AggregateError's `errors`, among them, each
+ * property's name masked (`distinctMaskedNames`), a symbol's too. Its name, message, stack and code that are not its
+ * own are read once through its prototype and kept, masked, on `between`: a DOMException, which keeps them off its own
+ * properties, shows them masked, and so does a class whose prototype gives a `name` or a `message` that holds a secret,
+ * on that read or a later one. An array and a literal object are copied this way, their property names masked too, an
+ * array's indexes and length kept. Any other object (a Response, a Map, a class instance that is not an Error), and
+ * any part more than `ERROR_COPY_DEPTH` levels deep, is a placeholder that names its kind, each secret in that name
+ * masked: `[Response not copied by the key mask]`. `copies` maps each object met to its copy, so a shared or circular
+ * reference is copied once, and `betweens` each Error's copy to its `between`.
  */
-function maskedCopy(error: unknown, depth: number, copies: Map<object, unknown>): unknown {
+function maskedCopy(
+	error: unknown,
+	depth: number,
+	copies: Map<object, unknown>,
+	betweens: Map<object, object>,
+): unknown {
 	if (typeof error === "string") return maskKeys(error);
 	if (typeof error === "symbol") return maskedSymbol(error);
 	if (typeof error !== "object" || error === null) {
@@ -786,9 +965,13 @@ function maskedCopy(error: unknown, depth: number, copies: Map<object, unknown>)
 	}
 	const isError = error instanceof Error;
 	if (!isError && !isPlain(error)) return `[${kindOf(error)} not copied by the key mask]`;
-	const prototype: object | null = Object.getPrototypeOf(error);
-	const copy = (Array.isArray(error) ? [] : Object.create(prototype)) as Record<PropertyKey, unknown>;
+	const between = isError ? Object.create(Object.getPrototypeOf(error)) : undefined;
+	const copy = (Array.isArray(error) ? [] : Object.create(between ?? Object.getPrototypeOf(error))) as Record<
+		PropertyKey,
+		unknown
+	>;
 	copies.set(error, copy);
+	if (between) betweens.set(copy, between);
 	const keys = Reflect.ownKeys(error);
 	// An array keeps its indexes as they are; its other names (a symbol, a word) are masked like an object's.
 	const named = Array.isArray(error)
@@ -802,23 +985,26 @@ function maskedCopy(error: unknown, depth: number, copies: Map<object, unknown>)
 		const item = readProperty(error, key, descriptor);
 		if (item === UNREADABLE) continue;
 		Object.defineProperty(copy, nameOf.get(key) ?? key, {
-			value: maskedCopy(item, depth + 1, copies),
+			value: maskedCopy(item, depth + 1, copies, betweens),
 			enumerable: descriptor.enumerable,
 			writable: true,
 			configurable: true,
 		});
 	}
-	if (!isError) return copy;
+	if (Array.isArray(error)) {
+		// Holes at the end of an array count in its length and are no index.
+		const length = readProperty(error, "length", Object.getOwnPropertyDescriptor(error, "length"));
+		if (typeof length === "number") (copy as unknown as unknown[]).length = length;
+	}
+	if (!between) return copy;
 	for (const key of ["name", "message", "stack", "code"]) {
 		if (Object.hasOwn(error, key)) continue;
 		const item = readProperty(error, key);
 		if (item === UNREADABLE || item === undefined) continue;
-		const shown = maskedCopy(item, depth + 1, copies);
-		// The copy shows what its prototype gives it when that is the masked value. Else the masked value is its own: a
-		// DOMException's getters throw on a copy, and a prototype's `name` that holds a secret would show it.
-		if (readProperty(copy, key) === shown) continue;
-		Object.defineProperty(copy, key, {
-			value: shown,
+		// Kept on `between`: a getter of the error's class (a DOMException's, which throws on a copy, or one that
+		// gives a secret on a later read) never runs on the copy.
+		Object.defineProperty(between, key, {
+			value: maskedCopy(item, depth + 1, copies, betweens),
 			enumerable: false,
 			writable: true,
 			configurable: true,
@@ -828,29 +1014,18 @@ function maskedCopy(error: unknown, depth: number, copies: Map<object, unknown>)
 }
 
 /**
- * `error` as a reader may see it: its masked copy (`maskedCopy`), unless a reader that prints the copy would still see
- * a secret. The copy is rendered the ways a reader prints it: `Bun.inspect` at any depth, which also runs a custom
- * inspect function the copy or its class gives, `String` and `JSON.stringify`, each that throws skipped. When one of
- * those texts still holds a secret, put together from parts that each hold none or shown in a way the copy does not
- * know, the reader gets a new `Error` whose message is that text masked, in place of the copy.
+ * `error` as a reader may see it: its masked copy (`maskedCopy`), whose every object prints from now on as it printed
+ * once, masked (`fixPrints`): an inner object first, so the print of an object that holds it gives its fixed text.
+ * The copy keeps the error's message, code, cause, stack and class, and no print function of the error or its class
+ * runs when a reader prints the copy, or a part of it, later.
  */
 export function maskedError(error: unknown): unknown {
-	const copy = maskedCopy(error, 0, new Map());
-	const renderings: Array<() => unknown> = [
-		() => Bun.inspect(copy, { depth: Number.POSITIVE_INFINITY }),
-		() => String(copy),
-		() => JSON.stringify(copy),
-	];
-	for (const render of renderings) {
-		let text: unknown;
-		try {
-			text = render();
-		} catch {
-			continue;
-		}
-		if (typeof text === "string" && maskKeys(text) !== text) {
-			return new Error(`[a rendering of this error showed a secret; it is masked here] ${maskKeys(text)}`);
-		}
+	const copies = new Map<object, unknown>();
+	const betweens = new Map<object, object>();
+	const copy = maskedCopy(error, 0, copies, betweens);
+	// An object is met before each object it holds: the reverse order fixes each held object first.
+	for (const made of [...copies.values()].reverse()) {
+		if (typeof made === "object" && made !== null) fixPrints(made, betweens.get(made));
 	}
 	return copy;
 }
@@ -997,7 +1172,9 @@ function maskEventStreams(): void {
 			}
 			const runs = [...(state.tails.get(event.type) ?? []), { contentIndex: event.contentIndex, text: event.delta }];
 			const text = runs.map(run => run.text).join("");
-			let release = releasable(text.length, secretStartAtEndOfText(text), coveredInText(text));
+			const encoded = scanText(text, true);
+			const holding = Math.max(secretStartAtEndOfText(text), encoded.held);
+			let release = releasable(text.length, holding, coveredInText(text, encoded.places));
 			const released: Owned[] = [];
 			const held: Owned[] = [];
 			for (const run of runs) {

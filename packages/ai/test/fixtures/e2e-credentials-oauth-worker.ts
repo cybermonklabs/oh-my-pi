@@ -19,9 +19,16 @@
  * the auth file then holds and the names of the files beside it that hold the lockless login, and waits to be killed.
  *
  * `save-at-1177-stop` stands in for the Windows swap's recovery from `ReplaceFileW` error 1177 on any platform: when
- * the helper swaps its new file in over the auth file, the auth file is moved to the kept name the helper gave, as
- * `ReplaceFileW` moves it to its backup name before it fails, and the new file keeps its own name. It then tells the
- * parent `ready for kill` and waits to be killed, before the rename that would put the new file in.
+ * the helper swaps its new file in over the auth file, the auth file is moved to the name the helper gave for the file
+ * it replaces, as `ReplaceFileW` moves it to its backup name before it fails, and the new file keeps its own name. It
+ * then tells the parent `ready for kill` and waits to be killed, before the new file would be put in.
+ *
+ * The other kill points of a save, each told `ready for kill` and then waiting to be killed:
+ * - `after-exchange-stop`: once the token endpoint answered, before anything is saved;
+ * - `save-before-swap-stop`: once the new file is whole, when the helper asks to swap it in;
+ * - `save-after-exchange-stop`: inside the swap, once the exchange of names ran, at the rename that follows it;
+ * - `save-at-link-stop`: the swap answers `unsupported` (a filesystem that cannot swap), so the helper hard-links the
+ *   auth file aside and renames its new file over it: stopped before that rename.
  */
 import { spyOn } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
@@ -33,6 +40,12 @@ import { resolveApiKey } from "../oauth";
 
 const [origin, mode] = Bun.argv.slice(2);
 const authFile = Bun.env.OMP_TEST_AUTH_DB;
+/** Tell the parent `ready for kill` and wait to be killed: the IPC listener keeps the process alive till then. */
+const stopForKill = async (): Promise<never> => {
+	process.send?.("ready for kill");
+	process.on("message", () => {});
+	return await Promise.withResolvers<never>().promise;
+};
 if (mode === "hold-lock") {
 	const held = authFile ? tryAcquireFileLock(authFile) : null;
 	// The system frees the lock when the handle is collected: a global keeps it.
@@ -102,11 +115,45 @@ if (mode === "save-at-1177-stop") {
 	spyOn(fileSwap, "swapInto").mockImplementation(async (replacement, target, old) => {
 		if (target !== authFile) return realSwap(replacement, target, old);
 		await fs.rename(target, old);
-		process.send?.("ready for kill");
-		// The IPC listener keeps the process alive until the test kills it.
-		process.on("message", () => {});
-		return await Promise.withResolvers<never>().promise;
+		return await stopForKill();
 	});
+}
+if (mode === "save-before-swap-stop") {
+	const realSwap = fileSwap.swapInto.bind(fileSwap);
+	spyOn(fileSwap, "swapInto").mockImplementation(async (replacement, target, old) => {
+		if (target !== authFile) return realSwap(replacement, target, old);
+		return await stopForKill();
+	});
+}
+if (mode === "save-after-exchange-stop") {
+	const realRename = fs.rename.bind(fs);
+	spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		if (String(from).endsWith(".tmp") && String(to).endsWith(".old")) return await stopForKill();
+		return realRename(from, to);
+	});
+}
+if (mode === "save-at-link-stop") {
+	const realSwap = fileSwap.swapInto.bind(fileSwap);
+	const realRename = fs.rename.bind(fs);
+	spyOn(fileSwap, "swapInto").mockImplementation(async (replacement, target, old) => {
+		if (target !== authFile) return realSwap(replacement, target, old);
+		return "unsupported";
+	});
+	spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		if (String(to) === authFile && String(from).endsWith(".tmp")) return await stopForKill();
+		return realRename(from, to);
+	});
+}
+if (mode === "after-exchange-stop") {
+	const exchange = globalThis.fetch;
+	globalThis.fetch = Object.assign(
+		async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+			const answer = await exchange(input, init);
+			await answer.clone().text();
+			return await stopForKill();
+		},
+		{ preconnect: exchange.preconnect },
+	);
 }
 if (mode === "before-write" || mode === "after-truncate" || mode === "pause-in-write") {
 	const originalWrite = Bun.write;
