@@ -152,6 +152,7 @@
 - Resuming a SQL session keeps Cursor server-record blobs local-only instead of copying them into the blob table.
 - Missing snapcompact image frames are rendered again from their stored archive text and accepted only when their bytes hash to the original reference, keeping the prompt cache prefix unchanged; other frames retain the unavailable notice and log a warning.
 - Under `session.storage: sql`, a launch that ends by an exit of its own after it took its session's lease (an unknown flag, no usable model, an `@file` that does not exist, a usage error found after startup, `--api-key` without a model, a cancelled startup picker) gives the lease back before it exits, and so do RPC mode's exits after it disposes its session and shutdown through the fallback command context of a session built without an extension runner; they left the row for 30 s before. An `OMP_SESSION_EXCLUSIVE=1` stop gives back the claims its store still holds before it exits.
+- On Linux, the shared daemon keeps its `omp daemon` process name during startup, and CLI worker threads preserve their host's process title ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.9.0] - 2026-12-29
 
