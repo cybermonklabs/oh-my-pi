@@ -17,7 +17,7 @@
  * - history://<agentId> - Concise markdown transcript of that agent
  * - history://current/full - Full, caller-bound current branch history (experimental)
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -229,7 +229,7 @@ function appendTextContent(lines: string[], content: string | readonly { type: s
 	}
 }
 
-function appendRawMessage(lines: string[], message: AgentMessage): void {
+function appendRawMessage(lines: string[], message: ReadonlyAgentMessage): void {
 	switch (message.role) {
 		case "user":
 		case "developer":

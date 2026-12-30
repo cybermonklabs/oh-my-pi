@@ -1,4 +1,4 @@
-import type { FileEntry } from "./session-entries";
+import { entryRepresentation } from "./entry-ownership";
 
 /** Exact physical bytes of a stored JSONL line, including its whitespace and line ending. */
 export interface StoredSessionLine {
@@ -9,12 +9,12 @@ export interface StoredSessionLine {
 // Parsing keeps provenance off the JSON objects. Migration, patching and cold conversion keep the same object.
 const parsedLines = new WeakMap<object, StoredSessionLine>();
 
-export function rememberStoredSessionLine(entry: FileEntry, line: StoredSessionLine): void {
-	parsedLines.set(entry, line);
+export function rememberStoredSessionLine(entry: object, line: StoredSessionLine): void {
+	parsedLines.set(entryRepresentation(entry), line);
 }
 
-export function storedSessionLine(entry: FileEntry): StoredSessionLine | undefined {
-	return parsedLines.get(entry);
+export function storedSessionLine(entry: object): StoredSessionLine | undefined {
+	return parsedLines.get(entryRepresentation(entry));
 }
 
 /** Shared validation at the physical range-read boundary; never allow a rounded or wrapping byte budget. */

@@ -131,7 +131,9 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 		sessionManager: {
 			getSessionId: () => state.sessionId,
 			getCwd: () => "/tmp/collab-controller-test",
+			replicationView: 0,
 			snapshotForReplication: () => ({
+				isCurrent: () => true,
 				header: {
 					type: "session",
 					id: state.sessionId,
@@ -704,9 +706,9 @@ describe("interactive collaboration startup", () => {
 		let transport: CollabSocket | undefined;
 		const send = CollabSocket.prototype.send;
 		const capture = spyOn(CollabSocket.prototype, "send").mockImplementation(
-			function (this: CollabSocket, frame, targetPeer) {
+			function (this: CollabSocket, frame, targetPeer, onWritten) {
 				if (typeof frame !== "string" && frame.t === "hello") transport = this;
-				return send.call(this, frame, targetPeer);
+				return send.call(this, frame, targetPeer, onWritten);
 			},
 		);
 		await guest.join(remote.link);

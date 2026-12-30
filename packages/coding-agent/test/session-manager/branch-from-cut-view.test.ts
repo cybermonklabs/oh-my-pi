@@ -94,17 +94,31 @@ interface FromCutSession {
  * Counts the reads of `entry`'s `data` from now on. Only a scan that reads the entry again reads it: the requests of
  * these tests name another model key than the probe's, so no answer reads its record.
  */
-function countDataReads(entry: SessionEntry | undefined): { reads: number } {
+function countDataReads(manager: SessionManager, id: string): { reads: number } {
+	const entry = manager.getEntry(id);
 	if (entry?.type !== "custom") throw new Error("Expected the probe's custom entry");
-	const data = entry.data;
 	const counter = { reads: 0 };
-	Object.defineProperty(entry, "data", {
-		configurable: true,
-		enumerable: true,
-		get() {
-			counter.reads++;
-			return data;
+	const probe = new Proxy(entry, {
+		get(target, key, receiver) {
+			if (key === "data") counter.reads++;
+			return Reflect.get(target, key, receiver);
 		},
+	});
+	const read = manager.getBranchFromCut.bind(manager);
+	const views = new WeakMap<readonly SessionEntry[], readonly SessionEntry[]>();
+	vi.spyOn(manager, "getBranchFromCut").mockImplementation(() => {
+		const branch = read();
+		let view = views.get(branch);
+		if (!view) {
+			view = new Proxy(branch, {
+				get(target, key, receiver) {
+					const value: unknown = Reflect.get(target, key, receiver);
+					return value === entry ? probe : value;
+				},
+			});
+			views.set(branch, view);
+		}
+		return view;
 	});
 	return counter;
 }
@@ -361,7 +375,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				blocks,
 			});
 			await manager.flush();
-			const probe = countDataReads(manager.getEntry(probeId));
+			const probe = countDataReads(manager, probeId);
 			expect(promptCacheModelKey(model, undefined)).not.toBe(PROBE_MODEL_KEY);
 			const prompt = new AppendOnlySystemPrompt(manager);
 			const request = () => ({
@@ -400,7 +414,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				removed: ["gone"],
 			});
 			await manager.flush();
-			const probe = countDataReads(manager.getEntry(probeId));
+			const probe = countDataReads(manager, probeId);
 			const responses = new AppendOnlyResponses(manager, prompt, () => []);
 			const context: Context = { systemPrompt: ["system"], messages: [] };
 			const request = () => ({
@@ -426,16 +440,20 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				removed: ["gone"],
 			};
 			manager.appendMessage(user("the next request"));
-			manager.appendCustomEntry("openai-responses-prefix", record);
+			const prefixId = manager.appendCustomEntry("openai-responses-prefix", record);
 			manager.appendMessage(assistant("its answer", "openai"));
 			await manager.flush();
 			probe.reads = 0;
-			expect(request()).toEqual({
+			const observed = request();
+			expect(observed).toEqual({
 				retainsPrefix: true,
 				previous: record,
 				addition: undefined,
 				refusal: "Tool gone is not available.",
 			});
+			const held = manager.getEntry(prefixId);
+			if (held?.type !== "custom") throw new Error("Expected a Responses prefix record");
+			expect<unknown>(observed.previous).toBe(held.data);
 			expect(probe.reads).toBe(0);
 		},
 		TIMEOUT,
@@ -454,18 +472,35 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				// No archive backs it, and its summary declares no reasoning: a Claude request looks the archive up.
 				expect(compaction.preserveData).toBeUndefined();
 				const session = startSession(manager);
+				let archiveLookups = 0;
+				for (const method of ["getBranchFromCut", "getLoadedBranch"] as const) {
+					const read = manager[method].bind(manager);
+					const observed = new WeakMap<readonly SessionEntry[], readonly SessionEntry[]>();
+					vi.spyOn(manager, method).mockImplementation(() => {
+						const branch = read();
+						let view = observed.get(branch);
+						if (!view) {
+							view = new Proxy(branch, {
+								get(target, key, receiver) {
+									if (key !== "findLast") return Reflect.get(target, key, receiver);
+									return (predicate: Parameters<typeof branch.findLast>[0]) => {
+										archiveLookups++;
+										return target.findLast(predicate);
+									};
+								},
+							});
+							observed.set(branch, view);
+						}
+						return view;
+					});
+				}
 				const fromCut = manager.getBranchFromCut();
-				// The lookup searches one of the manager's views: the branch from the cut on, or the loaded branch (the
-				// branch view once the history is loaded) for a reader that keys its miss on that view instead. Both keep
-				// their identity across a turn.
-				const fromCutLookups = vi.spyOn(fromCut, "findLast");
-				const loadedLookups = vi.spyOn(manager.getLoadedBranch(), "findLast");
 				const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
 				const request = async () =>
 					JSON.stringify(await session.convertMessagesToLlm(session.messages, undefined, claude));
 				const first = await request();
 				expect(first).toContain(compaction.summary);
-				expect(fromCutLookups.mock.calls.length + loadedLookups.mock.calls.length).toBe(1);
+				expect(archiveLookups).toBe(1);
 
 				// A turn between the requests adds no archive: the second request is answered from the same miss, read on the
 				// same arrays, so a second lookup would have been counted.
@@ -473,7 +508,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				manager.appendMessage(assistant("its answer", "anthropic"));
 				expect(await request()).toBe(first);
 				expect(manager.getBranchFromCut()).toBe(fromCut);
-				expect(fromCutLookups.mock.calls.length + loadedLookups.mock.calls.length).toBe(1);
+				expect(archiveLookups).toBe(1);
 				expect(archiveScans).not.toHaveBeenCalled();
 
 				// A patch gives the summary's own compaction an archive in place: the body revision changes, so the next
@@ -566,6 +601,13 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 			expect(manager.isHistoryLoaded()).toBe(true);
 			expect(manager.getLoadedBranch()).not.toBe(loadedBefore);
 			expect(manager.getLoadedBranch().length).toBeGreaterThan(loadedBefore.length);
+			if (Bun.env.PI_TEST_SESSION_ENTRY_GUARD === "1") {
+				const first = manager.getLoadedBranch()[0]!;
+				const older = manager.getEntry(first.id)!;
+				expect(loadedBefore.some(entry => entry.id === first.id)).toBe(false);
+				expect(older.id).toBe(first.id);
+				expect(() => Reflect.set(older, "parentId", "before-cut mutation")).toThrow("outside SessionManager");
+			}
 			const after = manager.getBranchFromCut();
 			expect(after).not.toBe(before);
 			expect(after[0]?.id).toBe(generated.cut);

@@ -1,3 +1,4 @@
+import { snapshotSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
@@ -429,7 +430,7 @@ describe("issue #6879 — tool output appears twice after a superseded turn", ()
 			},
 		] as unknown as SessionEntry[];
 		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			snapshotSessionContext(buildSessionContext(entries, undefined, undefined, { transcript: true })),
 		);
 		mode.rebuildChatFromMessages();
 

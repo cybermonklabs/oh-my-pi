@@ -56,7 +56,7 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageEntry, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageEntry, SessionEntryDraft, UsageStatistics } from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -106,8 +106,8 @@ export type SessionRunState = "running" | "idle";
 
 /** Change to a mirrored session entry list. */
 export type SessionEntriesDelta =
-	| { readonly kind: "append"; readonly entries: SessionEntry[] }
-	| { readonly kind: "replace"; readonly entries: SessionEntry[] };
+	| { readonly kind: "append"; readonly entries: SessionEntryDraft[] }
+	| { readonly kind: "replace"; readonly entries: SessionEntryDraft[] };
 
 /**
  * Where a worker session's settings come from: the main instance its worker

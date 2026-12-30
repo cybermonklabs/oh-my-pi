@@ -26,6 +26,7 @@ interface TestCommand {
 	command: string[];
 	/** `bun test --parallel` width this chunk wants when it has the machine to itself. */
 	parallel?: number;
+	guardSessionEntries?: boolean;
 }
 
 type CodingAgentTestPartition = Record<CodingAgentBucket, string[]>;
@@ -328,6 +329,10 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 			cwd: "packages/coding-agent",
 			command: ["bun", "test", ...onlyFailuresArgs, ...chunk],
 			parallel: plan.parallel,
+			guardSessionEntries: chunk.some(
+				file =>
+					/^test\/session(?:-manager)?\//.test(file) || file === "test/agent-session-prune-persistence.test.ts",
+			),
 		});
 	}
 	return commands;
@@ -409,6 +414,32 @@ function isScrubbedEnvVar(key: string): boolean {
 	return /_(API_KEY|OAUTH_TOKEN)$/.test(key) || key.includes("BEARER_TOKEN");
 }
 
+const censusDirectory =
+	Bun.env.PI_TEST_SESSION_ENTRY_GUARD === "1" ? Bun.env.PI_TEST_SESSION_ENTRY_CENSUS_DIR : undefined;
+let censusVisited = 0;
+
+function chunkCensusFile(testCommand: TestCommand, attempt: number): string | undefined {
+	if (!censusDirectory || testCommand.command[1] !== "test") return undefined;
+	return path.resolve(censusDirectory, `${testCommand.label.replace(/[^a-zA-Z0-9.-]+/g, "-")}.${attempt}.jsonl`);
+}
+
+async function checkChunkCensus(file: string | undefined): Promise<string | undefined> {
+	if (!file) return undefined;
+	const ledger = await fs.readFile(file, "utf8").catch(() => "");
+	const events = ledger
+		.split("\n")
+		.filter(Boolean)
+		.map(line => {
+			const row: unknown = JSON.parse(line);
+			return row && typeof row === "object" && "event" in row ? row.event : undefined;
+		});
+	if (events.includes("violation")) return `Session publication violation recorded in ${file}`;
+	if (!events.includes("active")) return `Missing session publication guard activation in ${file}`;
+	const visited = events.filter(event => event === "visited").length;
+	censusVisited += visited;
+	console.log(`Session publication census ${file} visited=${visited}`);
+}
+
 async function runTestCommand(testCommand: TestCommand): Promise<void> {
 	const cwd = path.join(repoRoot, testCommand.cwd);
 	const renderedCommand = testCommand.command.map(shellQuote).join(" ");
@@ -420,10 +451,13 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 	}
 
 	const env = buildChildEnv();
+	if (testCommand.guardSessionEntries) env.PI_TEST_SESSION_ENTRY_GUARD = "1";
 	for (let attempt = 1; ; attempt++) {
+		const ledger = chunkCensusFile(testCommand, attempt);
+		if (ledger) await fs.writeFile(ledger, "", { flag: "wx" });
 		const proc = Bun.spawn(testCommand.command, {
 			cwd,
-			env,
+			env: ledger ? { ...env, PI_TEST_SESSION_ENTRY_LEDGER: ledger } : env,
 			stdout: "inherit",
 			stderr: "inherit",
 		});
@@ -441,6 +475,8 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 		const exitCode = await proc.exited;
 		clearTimeout(killTimer);
 		if (exitCode === 0) {
+			const failure = await checkChunkCensus(ledger);
+			if (failure) throw new Error(failure);
 			return;
 		}
 		if (!timedOut && BUN_CRASH_EXITS[exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
@@ -894,10 +930,16 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 	// can't keep the runner's event loop alive.
 	async function runAttempt(
 		testCommand: TestCommand,
+		attempt: number,
 	): Promise<{ exitCode: number; output: string; timedOut: boolean }> {
+		const ledger = chunkCensusFile(testCommand, attempt);
+		if (ledger) await fs.writeFile(ledger, "", { flag: "wx" });
+		const childEnv = { ...env };
+		if (testCommand.guardSessionEntries) childEnv.PI_TEST_SESSION_ENTRY_GUARD = "1";
+		if (ledger) childEnv.PI_TEST_SESSION_ENTRY_LEDGER = ledger;
 		const proc = Bun.spawn(testCommand.command, {
 			cwd: path.join(repoRoot, testCommand.cwd),
-			env,
+			env: childEnv,
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -925,10 +967,11 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 			stderrDrain.cancel();
 			await drains;
 		}
+		const censusError = exitCode === 0 ? await checkChunkCensus(ledger) : undefined;
 		return {
-			exitCode,
+			exitCode: censusError ? 1 : exitCode,
 			timedOut,
-			output: `${stdout.text}${stderr.text}${timedOut ? `\n${stuckTree}[watchdog] chunk exceeded ${Math.round(chunkTimeoutMs() / 1000)}s; killed with SIGKILL (OMP_TEST_CHUNK_TIMEOUT to change)\n` : ""}`,
+			output: `${stdout.text}${stderr.text}${censusError ? `\n${censusError}\n` : ""}${timedOut ? `\n${stuckTree}[watchdog] chunk exceeded ${Math.round(chunkTimeoutMs() / 1000)}s; killed with SIGKILL (OMP_TEST_CHUNK_TIMEOUT to change)\n` : ""}`,
 		};
 	}
 
@@ -941,7 +984,7 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 			const renderedCommand = testCommand.command.map(shellQuote).join(" ");
 			const startedAt = performance.now();
 			let attempt = 1;
-			let result = await runAttempt(testCommand);
+			let result = await runAttempt(testCommand, attempt);
 			// Bun-crash retry: a 128+signal exit means the runtime died (GC
 			// segfault/abort), not that tests failed — rerun in a fresh heap.
 			while (!result.timedOut && BUN_CRASH_EXITS[result.exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
@@ -949,7 +992,7 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 				process.stdout.write(
 					`${style.dim(`↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})`)}\n`,
 				);
-				result = await runAttempt(testCommand);
+				result = await runAttempt(testCommand, attempt);
 			}
 			completed += 1;
 			const outcome: ChunkOutcome = {
@@ -1031,10 +1074,14 @@ const poolWidth = pooled
 	? testConcurrency(requestedCommands.length, Bun.env.OMP_TEST_CONCURRENCY, os.availableParallelism())
 	: 1;
 const testCommands = applyChunkBudget(requestedCommands, poolWidth);
+if (censusDirectory && !isDryRun) await fs.mkdir(censusDirectory, { recursive: true });
 if (pooled && !isDryRun) {
 	await runTestCommandsInParallel(testCommands, poolWidth);
 } else {
 	for (const testCommand of testCommands) {
 		await runTestCommand(testCommand);
 	}
+}
+if (censusDirectory && !isDryRun && !censusVisited) {
+	throw new Error(`No session observer visits recorded in ${censusDirectory}`);
 }

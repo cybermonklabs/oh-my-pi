@@ -1,4 +1,6 @@
+import { shareTranscriptMessageKey } from "../session/entry-ownership";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
@@ -97,7 +99,10 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 			}
 		}
 		// A summary's copy still names the compaction it was made from, for the reader of its archive.
-		if (updated !== message) copyCompactionSummaryEntry(updated, message);
+		if (updated !== message) {
+			copyCompactionSummaryEntry(updated, message);
+			shareTranscriptMessageKey(updated, message);
+		}
 		return updated;
 	});
 	return changed ? result : messages;
@@ -111,11 +116,19 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 export function deobfuscateAssistantContent(
 	obfuscator: SecretObfuscator,
 	content: AssistantMessage["content"],
-): AssistantMessage["content"] {
+): AssistantMessage["content"];
+export function deobfuscateAssistantContent(
+	obfuscator: SecretObfuscator,
+	content: ReadonlyValue<AssistantMessage["content"]>,
+): ReadonlyValue<AssistantMessage["content"]>;
+export function deobfuscateAssistantContent(
+	obfuscator: SecretObfuscator,
+	content: ReadonlyValue<AssistantMessage["content"]>,
+): ReadonlyValue<AssistantMessage["content"]> {
 	if (!obfuscator.hasSecrets()) return content;
 	const deob = (text: string): string => obfuscator.deobfuscate(text);
 	let changed = false;
-	const result = content.map((block): AssistantMessage["content"][number] => {
+	const result = content.map((block): ReadonlyValue<AssistantMessage["content"][number]> => {
 		if (block.type === "text") {
 			const text = deob(block.text);
 			if (text === block.text) return block;

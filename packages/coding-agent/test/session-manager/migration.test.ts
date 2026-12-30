@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 
 describe("migrateSessionEntries", () => {
 	it("should add id/parentId to v1 entries", () => {
-		const entries: FileEntry[] = [
+		const entries: FileEntryDraft[] = [
 			{ type: "session", id: "sess-1", timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
 			{ type: "message", timestamp: "2025-01-01T00:00:01Z", message: { role: "user", content: "hi", timestamp: 1 } },
 			{
@@ -21,7 +21,7 @@ describe("migrateSessionEntries", () => {
 					timestamp: 2,
 				},
 			},
-		] as FileEntry[];
+		] as FileEntryDraft[];
 
 		migrateSessionEntries(entries);
 
@@ -42,7 +42,7 @@ describe("migrateSessionEntries", () => {
 	});
 
 	it("should be idempotent (skip already migrated)", () => {
-		const entries: FileEntry[] = [
+		const entries: FileEntryDraft[] = [
 			{ type: "session", id: "sess-1", version: 2, timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
 			{
 				type: "message",
@@ -67,7 +67,7 @@ describe("migrateSessionEntries", () => {
 					timestamp: 2,
 				},
 			},
-		] as FileEntry[];
+		] as FileEntryDraft[];
 
 		migrateSessionEntries(entries);
 

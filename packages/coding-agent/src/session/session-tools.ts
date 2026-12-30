@@ -143,7 +143,7 @@ import {
 	SKILLS_SECTION,
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { HeldChangeBase, LivePromptBuild, ResumeRecord, SessionEntry } from "./session-entries";
+import type { HeldChangeBase, LivePromptBuild, ReadonlyResumeRecord, SessionEntry } from "./session-entries";
 import { storedSessionLine, type StoredSessionLine } from "./session-entry-ranges";
 import {
 	decodeReducerState,
@@ -1254,10 +1254,10 @@ export async function readStoredPrompt(
 
 /** Reseal prompt provenance from the writer's actual layout, including stable full rewrites. */
 export function sealStoredPromptRanges(
-	record: ResumeRecord,
+	record: ReadonlyResumeRecord,
 	lineOf: (id: string) => StoredSessionLine | undefined,
 	complete: boolean,
-): ResumeRecord | undefined {
+): ReadonlyResumeRecord | undefined {
 	if (!Object.hasOwn(record.reducers.states, promptRecordsReducer.id)) return record;
 	let state: unknown;
 	try {
@@ -1293,7 +1293,7 @@ export function sealStoredPromptRanges(
 }
 
 /** Reject incompatible or unsealed prompt states before a partial open can adopt them. */
-export function hasStoredPromptRanges(record: ResumeRecord): boolean {
+export function hasStoredPromptRanges(record: ReadonlyResumeRecord): boolean {
 	try {
 		const state = decodeReducerState(record.reducers, promptRecordsReducer.id);
 		return (

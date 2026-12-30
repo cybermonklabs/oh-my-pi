@@ -56,12 +56,13 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
+import { guardsSessionEntries, snapshotEntryDraft } from "../session/entry-ownership";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
-import type { SessionEntry } from "../session/session-entries";
+import type { SessionEntry, SessionEntryDraft } from "../session/session-entries";
 import { serveSubagentParentInputs } from "../task/persisted-revive";
 import { sessionApprovalGrantKeys } from "../tools/approval-cache";
 import { isRpcProxy, type RpcServe } from "./rpc";
@@ -179,9 +180,10 @@ function displayEntry(entry: SessionEntry, obfuscator: SecretObfuscator): Sessio
 }
 
 /** Wire copies of `entries` in display form. */
-function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | undefined): SessionEntry[] {
-	if (!obfuscator?.hasSecrets()) return toWireData(entries);
-	return toWireData(entries.map(entry => displayEntry(entry, obfuscator)));
+function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | undefined): SessionEntryDraft[] {
+	const wire = toWireData(obfuscator?.hasSecrets() ? entries.map(entry => displayEntry(entry, obfuscator)) : entries);
+	// The wire walk may keep a clean record by identity, but the worker cannot send a proxy.
+	return guardsSessionEntries ? snapshotEntryDraft(wire) : (wire as SessionEntryDraft[]);
 }
 
 /** Publishes one worker-homed session to main; see the module doc. */

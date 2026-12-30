@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { closeSessionIndex, recordSessionTitle } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import {
 	findMostRecentNonEmptySession,
@@ -135,7 +136,7 @@ describe("legacy file slice overrides preserve loaded identity and title", () =>
 			const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
 			try {
 				expect(manager.getSessionId()).toBe(id);
-				expect(manager.getEntries()).toMatchObject(turns);
+				expect(snapshotEntryDraft(manager.getEntries())).toMatchObject(turns);
 			} finally {
 				await manager.close();
 			}

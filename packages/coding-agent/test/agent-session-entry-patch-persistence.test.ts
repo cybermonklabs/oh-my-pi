@@ -1,3 +1,5 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -20,6 +22,7 @@ import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/mem
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	RESUME_RECORD_MAX_BYTES,
@@ -135,11 +138,11 @@ function assistant(content: AssistantMessage["content"], overrides: Partial<Assi
 	};
 }
 
-function messagesOf(entries: readonly SessionEntry[]): AgentMessage[] {
+function messagesOf(entries: readonly SessionEntry[]): ReadonlyAgentMessage[] {
 	return entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
-function messageOf(manager: SessionManager, id: string): AgentMessage {
+function messageOf(manager: SessionManager, id: string): ReadonlyAgentMessage {
 	const entry = manager.getEntry(id);
 	if (entry?.type !== "message") throw new Error(`Expected message entry ${id}`);
 	return entry.message;
@@ -147,7 +150,7 @@ function messageOf(manager: SessionManager, id: string): AgentMessage {
 
 /** The retry markers in `messages`, keyed by the message they mark. */
 function retryMarks(
-	messages: readonly AgentMessage[],
+	messages: readonly ReadonlyAgentMessage[],
 ): Array<{ timestamp: number; retryRecovery: AssistantRetryRecovery }> {
 	return messages.flatMap(message =>
 		message.role === "assistant" && message.retryRecovery
@@ -659,7 +662,7 @@ describe("AgentSession entry patch persistence", () => {
 		async function resumedMessages(manager: SessionManager, dir: string, ids: readonly string[]) {
 			const resumed = await SessionManager.open(sessionFileOf(manager), dir);
 			try {
-				return ids.map(id => structuredClone(messageOf(resumed, id)));
+				return ids.map(id => snapshotEntryValue(messageOf(resumed, id)));
 			} finally {
 				await resumed.close();
 			}
@@ -699,7 +702,7 @@ describe("AgentSession entry patch persistence", () => {
 				anchor.role === "assistant" ? anchor.contextSnapshot?.historyRewriteTokensRemoved : undefined,
 			).toBeGreaterThan(0);
 			expect(await resumedMessages(long.manager, long.dir, long.elidedIds)).toEqual(
-				[toolResult, fencedReply, anchor].map(message => structuredClone(message)),
+				[toolResult, fencedReply, anchor].map(snapshotEntryValue),
 			);
 		});
 
@@ -708,11 +711,13 @@ describe("AgentSession entry patch persistence", () => {
 			const [toolResultId] = elidedIds;
 			await session.shake("elide");
 			// Elision keeps the image; the image drop then rewrites the whole file.
-			expect(messageOf(manager, toolResultId)).toMatchObject({ content: [{ type: "text" }, IMAGE] });
+			expect(snapshotEntryValue(messageOf(manager, toolResultId))).toMatchObject({
+				content: [{ type: "text" }, IMAGE],
+			});
 			expect((await session.shake("images")).imagesDropped).toBe(1);
 			await manager.flush();
 
-			const live = structuredClone(messageOf(manager, toolResultId));
+			const live = snapshotEntryValue(messageOf(manager, toolResultId));
 			expect(live).toMatchObject({ content: [{ type: "text" }] });
 			// Replaying the elide record's older content would put the dropped image
 			// back into every resumed request.
@@ -740,8 +745,8 @@ describe("AgentSession entry patch persistence", () => {
 		 * The message of entry `id` in fetched `text`, with the text's records applied as a guest applies them,
 		 * cloned as `live` is (a record that sets `content` marks the message's token estimate stale).
 		 */
-		function fetchedMessage(text: string, id: string): AgentMessage | undefined {
-			const entries = parseJsonlLenient<FileEntry>(text);
+		function fetchedMessage(text: string, id: string): ReadonlyAgentMessage | undefined {
+			const entries = parseJsonlLenient<FileEntryDraft>(text);
 			applyEntryPatches(entries);
 			const entry = entries.find(candidate => candidate.type === "message" && candidate.id === id);
 			return entry?.type === "message" ? structuredClone(entry.message) : undefined;
@@ -759,7 +764,7 @@ describe("AgentSession entry patch persistence", () => {
 				expect((await session.shake("elide")).toolResultsDropped).toBe(1);
 				await manager.flush();
 
-				const live = structuredClone(messageOf(manager, toolResultId));
+				const live = snapshotEntryValue(messageOf(manager, toolResultId));
 				const fetched = await fetchAsCollabGuest(file);
 				expect({
 					error: fetched.error,
@@ -780,7 +785,7 @@ describe("AgentSession entry patch persistence", () => {
 			expect((await session.shake("elide")).toolResultsDropped).toBe(1);
 			await manager.flush();
 
-			const live = structuredClone(messageOf(manager, toolResultId));
+			const live = snapshotEntryValue(messageOf(manager, toolResultId));
 			const record = parseJsonlLenient<FileEntry>(await Bun.file(file).text()).at(-1);
 			const fetched = await fetchAsCollabGuest(file);
 			expect({
@@ -886,7 +891,10 @@ describe("AgentSession entry patch persistence", () => {
 			timestamp: Date.now(),
 		});
 		await manager.patchEntries([{ entryId: resultId, message: { content: placeholder() } }]);
-		writeFirstTextInPlace(messageOf(manager, resultId), "written in place");
+		manager.updateEntryBody(resultId, draft => {
+			if (draft.type !== "message") throw new Error("Expected message draft");
+			writeFirstTextInPlace(draft.message, "written in place");
+		});
 		const record = manager
 			.getEntries()
 			.findLast(entry => entry.type === "custom" && entry.customType === "entry_patch");
@@ -895,7 +903,7 @@ describe("AgentSession entry patch persistence", () => {
 		});
 
 		// The same kind of record with frozen data, applied as a load applies it.
-		const loaded: FileEntry[] = [
+		const loaded: FileEntryDraft[] = [
 			{
 				type: "message",
 				id: "t1",

@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
+import { snapshotEntryValue } from "../src/session/entry-ownership";
 import { persistForeignSession } from "../src/session/foreign-session-import";
 import type { ForeignSessionInfo } from "../src/session/foreign-session-store";
 import { buildSessionContext } from "../src/session/session-context";
@@ -486,7 +487,7 @@ describe("CodexSessionStore", () => {
 			"toolResult",
 			"assistant",
 		]);
-		expect(activeContext.messages[1]).toMatchObject({
+		expect(snapshotEntryValue(activeContext.messages[1])).toMatchObject({
 			role: "user",
 			content: [{ type: "text", text: "Continue" }],
 		});
@@ -509,7 +510,7 @@ describe("CodexSessionStore", () => {
 			"toolResult",
 			"assistant",
 		]);
-		expect(transcript.messages[0]).toMatchObject({
+		expect(snapshotEntryValue(transcript.messages[0])).toMatchObject({
 			role: "user",
 			content: [{ type: "text", text: "Inspect" }],
 		});

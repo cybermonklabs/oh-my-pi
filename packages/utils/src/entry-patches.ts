@@ -327,69 +327,58 @@ const TAKE_EVERY_FIELD = (): boolean => true;
  * asked once for each field the patch sets on `entry`. Returns whether any
  * field was claimed.
  */
+export function visitPatchedFields(
+	entry: object,
+	patch: EntryPatch,
+	visit: (field: PatchField, value: unknown) => void,
+	take: (field: PatchField) => boolean = TAKE_EVERY_FIELD,
+): boolean {
+	if (!isRecord(entry)) return false;
+	let claimed = false;
+	const select = (field: PatchField, value: unknown): void => {
+		if (value === undefined || !take(field)) return;
+		visit(field, value);
+		claimed = true;
+	};
+	if (entry.type === "compaction" && patch.entry) {
+		select("entry.warning", patch.entry.warning);
+		select("entry.tokensAfter", patch.entry.tokensAfter);
+		select("entry.preserveData", patch.entry.preserveData);
+	}
+	if (entry.type === "custom_message") select("entry.content", patch.entry?.content);
+	const message = entry.message;
+	const fields = patch.message;
+	if (entry.type !== "message" || !isRecord(message) || !fields) return claimed;
+	if (message.role === "assistant") {
+		select("message.retryRecovery", fields.retryRecovery);
+		select("message.continued", fields.continued);
+		select("message.contextSnapshot", fields.contextSnapshot);
+		select("message.elidedOutputTokens", fields.elidedOutputTokens);
+	}
+	if (message.role === "toolResult") select("message.prunedAt", fields.prunedAt);
+	if ("content" in message) select("message.content", fields.content);
+	return claimed;
+}
+
 function writeFields<E extends object>(
 	entry: E,
 	patch: EntryPatch,
 	hooks: EntryPatchHooks<E> | undefined,
 	take: (field: PatchField) => boolean,
 ): boolean {
-	if (!isRecord(entry)) return false;
-	const target: Record<string, unknown> = entry;
-	let claimed = false;
-	const fields = patch.entry;
-	if (fields && target.type === "compaction") {
-		if (fields.warning !== undefined && take("entry.warning")) {
-			target.warning = fields.warning;
-			claimed = true;
-		}
-		if (fields.tokensAfter !== undefined && take("entry.tokensAfter")) {
-			target.tokensAfter = fields.tokensAfter;
-			claimed = true;
-		}
-		if (fields.preserveData !== undefined && take("entry.preserveData")) {
-			target.preserveData = ownCopy(target, "preserveData", fields.preserveData);
-			claimed = true;
-		}
-	}
-	if (fields?.content !== undefined && target.type === "custom_message" && take("entry.content")) {
-		target.content = ownCopy(target, "content", fields.content);
-		claimed = true;
-	}
-	const patched = patch.message;
-	if (!patched || target.type !== "message") return claimed;
-	const message = target.message;
-	if (!isRecord(message)) return claimed;
-	if (message.role === "assistant") {
-		if (patched.retryRecovery !== undefined && take("message.retryRecovery")) {
-			message.retryRecovery = ownCopy(message, "retryRecovery", patched.retryRecovery);
-			claimed = true;
-		}
-		if (patched.continued !== undefined && take("message.continued")) {
-			message.continued = patched.continued;
-			claimed = true;
-		}
-		if (patched.contextSnapshot !== undefined && take("message.contextSnapshot")) {
-			message.contextSnapshot = ownCopy(message, "contextSnapshot", patched.contextSnapshot);
-			claimed = true;
-		}
-		if (patched.elidedOutputTokens !== undefined && take("message.elidedOutputTokens")) {
-			message.elidedOutputTokens = patched.elidedOutputTokens;
-			claimed = true;
-		}
-	}
-	if (patched.prunedAt !== undefined && message.role === "toolResult" && take("message.prunedAt")) {
-		message.prunedAt = patched.prunedAt;
-		claimed = true;
-	}
-	if (patched.content !== undefined && "content" in message && take("message.content")) {
-		claimed = true;
-		if (Object.getOwnPropertyDescriptor(message, "content")?.value !== patched.content) {
-			message.content = cloneJsonTree(patched.content);
-			// The message keeps its identity across context rebuilds; a value cached on it is stale.
-			hooks?.onMessageContentSet?.(entry);
-		}
-	}
-	return claimed;
+	return visitPatchedFields(
+		entry,
+		patch,
+		(field, value) => {
+			const place = fieldPlace(entry, field)!;
+			if (field === "message.content" && Object.getOwnPropertyDescriptor(place.holder, place.key)?.value === value) {
+				return;
+			}
+			place.holder[place.key] = ownCopy(place.holder, place.key, value);
+			if (field === "message.content") hooks?.onMessageContentSet?.(entry);
+		},
+		take,
+	);
 }
 
 /**
@@ -429,9 +418,10 @@ export function entryPatchTargetId(entry: object): string | undefined {
  * names, or holds `content` of another shape, is skipped and reported to
  * `options.onSkip`. Returns whether any field was set.
  */
-export function applyEntryPatches<E extends object>(
+export function visitEntryPatches<E extends object>(
 	entries: readonly E[],
-	options: ApplyEntryPatchesOptions<E> = {},
+	options: ApplyEntryPatchesOptions<E>,
+	visit: (entry: E, patch: EntryPatch) => void,
 ): boolean {
 	let lookup = options.targets;
 	let changed = false;
@@ -453,11 +443,18 @@ export function applyEntryPatches<E extends object>(
 				options.onSkip?.({ reason: "misfit", recordId: recordIdOf(entry), entryId: patch.entryId });
 				continue;
 			}
-			setPatchedFields(target, patch, options);
+			visit(target, patch);
 			changed = true;
 		}
 	}
 	return changed;
+}
+
+export function applyEntryPatches<E extends object>(
+	entries: readonly E[],
+	options: ApplyEntryPatchesOptions<E> = {},
+): boolean {
+	return visitEntryPatches(entries, options, (entry, patch) => setPatchedFields(entry, patch, options));
 }
 
 /** Where a line lies in its transcript: the window it was read in, then its place in that window. */

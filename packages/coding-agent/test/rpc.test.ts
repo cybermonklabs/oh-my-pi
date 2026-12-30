@@ -4,12 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, Effort, type TextContent } from "@oh-my-pi/pi-ai";
-import {
-	type CompactionEntry,
-	type FileEntry,
-	parseSessionEntries,
-	type SessionMessageEntry,
-} from "@oh-my-pi/pi-coding-agent";
+import { type CompactionEntry, parseSessionEntries, type SessionMessageEntry } from "@oh-my-pi/pi-coding-agent";
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -22,9 +18,9 @@ const isMessageEndEvent = (event: AgentEvent): event is MessageEndEvent => event
 
 const isAssistantMessage = (message: AgentMessage): message is AssistantMessage => message.role === "assistant";
 
-const isSessionMessageEntry = (entry: FileEntry): entry is SessionMessageEntry => entry.type === "message";
+const isSessionMessageEntry = (entry: FileEntryDraft): entry is SessionMessageEntry => entry.type === "message";
 
-const isCompactionEntry = (entry: FileEntry): entry is CompactionEntry => entry.type === "compaction";
+const isCompactionEntry = (entry: FileEntryDraft): entry is CompactionEntry => entry.type === "compaction";
 
 /**
  * RPC mode tests.

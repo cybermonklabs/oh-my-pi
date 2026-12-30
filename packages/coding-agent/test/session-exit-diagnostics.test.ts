@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -130,7 +131,7 @@ describe("session exit diagnostics", () => {
 			.find(entry => entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE);
 		await reopened.close();
 		if (exitEntry?.type !== "custom") throw new Error("Expected session exit marker");
-		expect(exitEntry.data).toMatchObject({
+		expect(snapshotEntryValue(exitEntry.data)).toMatchObject({
 			reason: "dispose",
 			kind: "normal",
 			pendingToolCalls: [
@@ -205,7 +206,7 @@ describe("session exit diagnostics", () => {
 			.find(entry => entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE);
 		await reopened.close();
 		if (exitEntry?.type !== "custom") throw new Error("Expected session exit marker");
-		expect(exitEntry.data).toMatchObject({
+		expect(snapshotEntryValue(exitEntry.data)).toMatchObject({
 			reason: "sigterm",
 			kind: "signal",
 		});

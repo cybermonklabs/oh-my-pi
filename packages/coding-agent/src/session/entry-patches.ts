@@ -97,7 +97,14 @@ import {
 	setPatchedFields as setStoredPatchFields,
 } from "@oh-my-pi/pi-utils/entry-patches";
 import type { SessionStoreMask } from "../secrets/session-store-mask";
-import type { CustomEntry, CustomMessageEntry, FileEntry, SessionEntry } from "./session-entries";
+import type {
+	CustomEntry,
+	CustomMessageEntry,
+	FileEntry,
+	FileEntryDraft,
+	SessionEntry,
+	SessionEntryDraft,
+} from "./session-entries";
 import {
 	type MaskedForm,
 	maskEntryFields,
@@ -203,7 +210,7 @@ function warnSkipped(skip: EntryPatchSkip): void {
  * How a session's own readers apply records: each skipped record is logged,
  * and a message whose `content` a patch replaced drops its cached estimate.
  */
-export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
+export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntryDraft> = {
 	onSkip: warnSkipped,
 	onMessageContentSet: entry => {
 		if (entry.type === "message") invalidateMessageCache(entry.message);
@@ -211,7 +218,7 @@ export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 };
 
 /** {@link SESSION_ENTRY_PATCH_HOOKS} for a window of a transcript, where a target before the window is not missing. */
-export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
+export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntryDraft> = {
 	onSkip: skip => {
 		if (skip.reason !== "missing-target") warnSkipped(skip);
 	},
@@ -223,8 +230,8 @@ export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
  * `setPatchedFields` does, dropping the cached estimate of a message whose
  * `content` it replaced.
  */
-export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
-	setStoredPatchFields<FileEntry>(entry, patch, SESSION_ENTRY_PATCH_HOOKS);
+export function setPatchedFields(entry: SessionEntryDraft, patch: EntryPatch): void {
+	setStoredPatchFields<FileEntryDraft>(entry, patch, SESSION_ENTRY_PATCH_HOOKS);
 }
 
 /**
@@ -236,8 +243,12 @@ export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
  * names, or holds `content` of another shape, is skipped with a warning.
  * Returns whether any field was set.
  */
-export function applyEntryPatches(entries: readonly FileEntry[], targets?: EntryPatchTargets): boolean {
-	return applyPatchRecords(entries, { ...SESSION_ENTRY_PATCH_HOOKS, targets });
+export function applyEntryPatches(
+	entries: readonly FileEntryDraft[],
+	targets?: StoredEntryPatchTargets<SessionEntryDraft>,
+	hooks = SESSION_ENTRY_PATCH_HOOKS,
+): boolean {
+	return applyPatchRecords<FileEntryDraft>(entries, { ...hooks, targets });
 }
 
 /**

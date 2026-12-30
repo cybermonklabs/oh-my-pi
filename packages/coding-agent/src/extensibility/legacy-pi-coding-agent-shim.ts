@@ -64,6 +64,7 @@ import {
 	truncateTail,
 } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import type { SessionEntry } from "../session/session-entries";
+import { snapshotEntryValue } from "../session/entry-ownership";
 import type { Tool, ToolSession } from "../tools";
 import { BashTool } from "../tools/bash";
 import { GlobTool } from "../tools/glob";
@@ -1602,7 +1603,7 @@ export function findCutPoint(
  */
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
 	if (entry.type === "message") {
-		const message = entry.message;
+		const message = snapshotEntryValue(entry.message);
 		if (
 			(message.role === "user" ||
 				message.role === "assistant" ||
@@ -1618,7 +1619,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [
 			createCustomMessage(
 				entry.customType,
-				entry.content ?? [],
+				snapshotEntryValue(entry.content) ?? [],
 				entry.display,
 				entry.details,
 				entry.timestamp,

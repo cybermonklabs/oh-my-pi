@@ -14,8 +14,8 @@ import type {
 import { isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
-import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
-import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
+import type { ForeignSessionInfo, ForeignSessionStore, ForeignTranscript } from "./foreign-session-store";
+import type { ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
 interface ClaudeHistoryMetadata {
@@ -247,7 +247,7 @@ function assistantContent(
 }
 
 function claudeUsage(value: unknown): Usage {
-	if (!isRecord(value)) return EMPTY_USAGE;
+	if (!isRecord(value)) return { ...EMPTY_USAGE, cost: { ...EMPTY_USAGE.cost } };
 	const input = numberField(value, "input_tokens");
 	const output = numberField(value, "output_tokens");
 	const cacheRead = numberField(value, "cache_read_input_tokens");
@@ -409,83 +409,86 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 	/** Loads and converts a Claude transcript while preserving its source tree and timestamps. */
 	async load(info: ForeignSessionInfo): Promise<SessionManager> {
 		if (info.source !== this.source) throw new Error(`Cannot load ${info.source} session with ClaudeSessionStore`);
-		let records: ForeignJsonRecord[];
-		let stats: fsTypes.Stats;
-		try {
-			[records, stats] = await Promise.all([collectForeignJsonRecords(info.path), fs.stat(info.path)]);
-		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
-			throw new Error(`Unable to read Claude session ${info.id}: ${detail}`);
-		}
-		if (records.length === 0 && stats.size > 0)
-			throw new Error(`Claude session ${info.id} contains no readable records`);
-
-		const sourceParents = new Map<string, string | null>();
-		let sourceCwd: string | undefined;
-		let sourceTitle: string | undefined;
-		let aiTitle: string | undefined;
-		for (const { value } of records) {
-			const uuid = stringField(value, "uuid");
-			if (uuid) sourceParents.set(uuid, stringField(value, "parentUuid") ?? null);
-			if (!sourceCwd) sourceCwd = stringField(value, "cwd");
-			if (value.type === "custom-title") sourceTitle = stringField(value, "customTitle") ?? sourceTitle;
-			if (value.type === "ai-title") aiTitle = stringField(value, "aiTitle") ?? aiTitle;
-		}
-
-		const manager = SessionManager.inMemory(sourceCwd ?? info.cwd);
-		const sourceTails = new Map<string, string>();
-		const usedIds = new Set<string>();
-		const toolNames = new Map<string, string>();
-		let lastModel: string | undefined;
-		let synthetic = 0;
-		const resolveParent = (sourceId: string | undefined): string | null => {
-			const seen = new Set<string>();
-			let cursor = sourceId;
-			while (cursor && !seen.has(cursor)) {
-				seen.add(cursor);
-				const retained = sourceTails.get(cursor);
-				if (retained) return retained;
-				cursor = sourceParents.get(cursor) ?? undefined;
-			}
-			return null;
-		};
-
-		for (const { value, line } of records) {
-			const converted = convertRecord(value, stats.mtimeMs, toolNames);
-			if (converted.length === 0) continue;
-			const sourceUuid = stringField(value, "uuid") ?? `line-${line}`;
-			let parentId = resolveParent(stringField(value, "parentUuid"));
-			const timestamp = isoTimestamp(value.timestamp, stats.mtimeMs);
-			if (value.type === "assistant" && isRecord(value.message)) {
-				const model = stringField(value.message, "model");
-				if (model && model !== "<synthetic>" && model !== lastModel) {
-					const id = uniqueEntryId(`claude-${sourceUuid}-model`, usedIds);
-					const entry: ModelChangeEntry = {
-						type: "model_change",
-						id,
-						parentId,
-						timestamp,
-						model: `anthropic/${model}`,
-					};
-					manager.ingestReplicatedEntry(entry);
-					parentId = id;
-					lastModel = model;
-				}
-			}
-			for (const item of converted) {
-				synthetic += 1;
-				const id = uniqueEntryId(`claude-${sourceUuid}-${item.suffix}-${synthetic}`, usedIds);
-				const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message: item.message };
-				manager.ingestReplicatedEntry(entry);
-				parentId = id;
-			}
-			if (parentId) sourceTails.set(sourceUuid, parentId);
-		}
-
-		// The sidecar (info.title) is rewritten on every /rename, so it outranks older transcript titles.
-		const userTitle = info.title ?? sourceTitle;
-		const title = userTitle ?? aiTitle;
-		if (title) await manager.setSessionName(title, userTitle ? "user" : "auto");
-		return manager;
+		return SessionManager.loadForeignTranscript(info);
 	}
+}
+
+export async function readClaudeTranscript(info: ForeignSessionInfo): Promise<ForeignTranscript> {
+	let records: ForeignJsonRecord[];
+	let stats: fsTypes.Stats;
+	try {
+		[records, stats] = await Promise.all([collectForeignJsonRecords(info.path), fs.stat(info.path)]);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`Unable to read Claude session ${info.id}: ${detail}`);
+	}
+	if (records.length === 0 && stats.size > 0)
+		throw new Error(`Claude session ${info.id} contains no readable records`);
+
+	const sourceParents = new Map<string, string | null>();
+	let sourceCwd: string | undefined;
+	let sourceTitle: string | undefined;
+	let aiTitle: string | undefined;
+	for (const { value } of records) {
+		const uuid = stringField(value, "uuid");
+		if (uuid) sourceParents.set(uuid, stringField(value, "parentUuid") ?? null);
+		if (!sourceCwd) sourceCwd = stringField(value, "cwd");
+		if (value.type === "custom-title") sourceTitle = stringField(value, "customTitle") ?? sourceTitle;
+		if (value.type === "ai-title") aiTitle = stringField(value, "aiTitle") ?? aiTitle;
+	}
+
+	const entries: SessionEntry[] = [];
+	const sourceTails = new Map<string, string>();
+	const usedIds = new Set<string>();
+	const toolNames = new Map<string, string>();
+	let lastModel: string | undefined;
+	let synthetic = 0;
+	const resolveParent = (sourceId: string | undefined): string | null => {
+		const seen = new Set<string>();
+		let cursor = sourceId;
+		while (cursor && !seen.has(cursor)) {
+			seen.add(cursor);
+			const retained = sourceTails.get(cursor);
+			if (retained) return retained;
+			cursor = sourceParents.get(cursor) ?? undefined;
+		}
+		return null;
+	};
+
+	for (const { value, line } of records) {
+		const converted = convertRecord(value, stats.mtimeMs, toolNames);
+		if (converted.length === 0) continue;
+		const sourceUuid = stringField(value, "uuid") ?? `line-${line}`;
+		let parentId = resolveParent(stringField(value, "parentUuid"));
+		const timestamp = isoTimestamp(value.timestamp, stats.mtimeMs);
+		if (value.type === "assistant" && isRecord(value.message)) {
+			const model = stringField(value.message, "model");
+			if (model && model !== "<synthetic>" && model !== lastModel) {
+				const id = uniqueEntryId(`claude-${sourceUuid}-model`, usedIds);
+				const entry: ModelChangeEntry = {
+					type: "model_change",
+					id,
+					parentId,
+					timestamp,
+					model: `anthropic/${model}`,
+				};
+				entries.push(entry);
+				parentId = id;
+				lastModel = model;
+			}
+		}
+		for (const item of converted) {
+			synthetic += 1;
+			const id = uniqueEntryId(`claude-${sourceUuid}-${item.suffix}-${synthetic}`, usedIds);
+			const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message: item.message };
+			entries.push(entry);
+			parentId = id;
+		}
+		if (parentId) sourceTails.set(sourceUuid, parentId);
+	}
+
+	// The sidecar (info.title) is rewritten on every /rename, so it outranks older transcript titles.
+	const userTitle = info.title ?? sourceTitle;
+	const title = userTitle ?? aiTitle;
+	return { cwd: sourceCwd ?? info.cwd, entries, title, titleSource: userTitle ? "user" : "auto" };
 }

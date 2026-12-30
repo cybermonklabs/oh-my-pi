@@ -4,10 +4,11 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
-	type FileEntry,
+	type FileEntryDraft,
 	type SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
@@ -72,7 +73,7 @@ describe("session image persistence", () => {
 		expect(persistedDetails.images).toHaveLength(2);
 		expect(persistedDetails.images.every(image => isBlobRef(image.data))).toBe(true);
 
-		const loaded: FileEntry[] = [structuredClone(persisted)];
+		const loaded = [snapshotEntryValue<unknown>(persisted) as FileEntryDraft];
 		await resolveBlobRefsInEntries(loaded, blobStore);
 		const resolved = loaded[0] as ToolResultEntry;
 		const resolvedContentImage = resolved.message.content.find(
@@ -134,7 +135,7 @@ describe("session image persistence", () => {
 		expect(isBlobRef(persistedImage?.data ?? "")).toBe(true);
 		expect(isBlobRef(persistedItem.result)).toBe(true);
 
-		const loaded: FileEntry[] = [structuredClone(persisted)];
+		const loaded = [snapshotEntryValue<unknown>(persisted) as FileEntryDraft];
 		await resolveBlobRefsInEntries(loaded, blobStore);
 		const resolved = loaded[0];
 		if (resolved?.type !== "message" || resolved.message.role !== "assistant") {
@@ -171,17 +172,17 @@ describe("session image persistence", () => {
 		} as unknown as ToolResultMessage);
 		const persistedWithImage = prepareEntryForPersistence(withImage, blobStore);
 
-		const textOnly: FileEntry[] = Array.from({ length: 50 }, (_, i) => ({
+		const textOnly: FileEntryDraft[] = Array.from({ length: 50 }, (_, i) => ({
 			type: "message",
 			id: `text-${i}`,
 			parentId: i === 0 ? null : `text-${i - 1}`,
 			timestamp: new Date(0).toISOString(),
 			message: { role: "user", content: [text(`plain body ${i}`)], timestamp: 0 },
-		})) as unknown as FileEntry[];
+		}));
 
-		const loaded: FileEntry[] = [
+		const loaded: FileEntryDraft[] = [
 			...textOnly.map(entry => structuredClone(entry)),
-			structuredClone(persistedWithImage),
+			snapshotEntryValue<unknown>(persistedWithImage) as FileEntryDraft,
 		];
 		await resolveBlobRefsInEntries(loaded, blobStore);
 

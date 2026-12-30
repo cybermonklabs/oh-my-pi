@@ -116,6 +116,33 @@ describe("AdvisorTranscriptRecorder", () => {
 		});
 	});
 
+	it("records tool output before live eviction replaces it", async () => {
+		await withTempDir(async dir => {
+			const recorder = new AdvisorTranscriptRecorder(
+				() => path.join(dir, "sess.jsonl"),
+				() => dir,
+			);
+			const text = { type: "text" as const, text: "original tool output" };
+			recorder.record({
+				role: "toolResult",
+				toolCallId: "read-1",
+				toolName: "read",
+				timestamp: 1,
+				isError: false,
+				content: [text],
+			});
+			text.text = "output evicted from the live context";
+			await recorder.close();
+
+			const entries = await readMessageEntries(path.join(dir, "sess", ADVISOR_TRANSCRIPT_FILENAME));
+			expect(entries).toHaveLength(1);
+			expect(entries[0].message).toMatchObject({
+				role: "toolResult",
+				content: [{ type: "text", text: "original tool output" }],
+			});
+		});
+	});
+
 	it("marks advisor user deltas synthetic and agent-attributed", async () => {
 		await withTempDir(async dir => {
 			const sessionFile = path.join(dir, "sess.jsonl");

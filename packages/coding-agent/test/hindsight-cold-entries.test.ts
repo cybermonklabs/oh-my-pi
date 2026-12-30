@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -224,8 +223,11 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 		// A message already retained is rewritten in place (as an elide does): the next retain starts over.
 		const kept = cold.getEntry(`a${KEPT}`);
 		if (kept?.type !== "message" || kept.message.role !== "assistant") throw new Error("kept answer missing");
-		kept.message.content = [{ type: "text", text: "kept answer rewritten" }];
-		invalidateMessageCache(kept.message);
+		cold.updateEntryBody(kept.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "assistant")
+				throw new Error("Expected assistant draft");
+			draft.message.content = [{ type: "text", text: "kept answer rewritten" }];
+		});
 		cold.appendMessage({ role: "user", content: "u-last", timestamp: 6 });
 		await state.maybeRetainOnAgentEnd();
 		expect(client.transcripts.at(-1)).toContain("kept answer rewritten");

@@ -18,12 +18,12 @@
  * `CollabGuestLink` and the real web `GuestClient` apply the frames. The
  * in-memory relay (./helpers/in-memory-relay) runs the real sockets.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as os from "node:os";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { generateRoomKey, importRoomKey, open } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import {
@@ -31,6 +31,8 @@ import {
 	COLLAB_PROTO,
 	type CollabFrame,
 	formatCollabLink,
+	parseCollabLink,
+	unpackEnvelope,
 } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
@@ -43,12 +45,13 @@ import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/cont
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { refreshDirsFromEnv, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { SessionEntry as WireSessionEntry } from "@oh-my-pi/pi-wire";
 import { GuestClient } from "../../../collab-web/src/lib/client";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 const HEAVY = "heavy tool output";
 const ELIDED = "[elided]";
@@ -85,6 +88,7 @@ function makeHostContext(manager: SessionManager): InteractiveModeContext {
 interface GuestHarness {
 	guest: CollabGuestLink;
 	session: AgentSession;
+	ctx: InteractiveModeContext;
 	dispose: () => Promise<void>;
 }
 
@@ -141,6 +145,7 @@ function makeGuestHarness(): GuestHarness {
 	return {
 		guest,
 		session,
+		ctx,
 		dispose: async () => {
 			await guest.leave("test cleanup").catch(() => {});
 			await session.dispose().catch(() => {});
@@ -666,3 +671,381 @@ describe("collab host → TUI guest model context, the host's after each live en
 		expect(harness.session.messages.map(message => message.role)).toEqual(PROBE_ROLES);
 	}, 30_000);
 });
+
+it("a superseded terminal snapshot cannot admit entries ahead of the next welcome", async () => {
+	const { host, targetId } = await startHost();
+	const { guest, session, ctx, dispose } = makeGuestHarness();
+	cleanups.push(dispose);
+	const originalConnect = CollabSocket.prototype.connect;
+	let transport: CollabSocket | undefined;
+	const connect = spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+		transport = this;
+		originalConnect.call(this);
+	});
+	try {
+		await guest.join(host.link);
+	} finally {
+		connect.mockRestore();
+	}
+	if (!transport || !guest.state) throw new Error("Fixture did not join the terminal guest");
+	expect(session.sessionManager.getEntry(targetId)).toBeDefined();
+	const state = guest.state;
+	const renderStarted = Promise.withResolvers<void>();
+	const finishRender = Promise.withResolvers<void>();
+	const nextRender = Promise.withResolvers<void>();
+	let renderCount = 0;
+	const draw = spyOn(ctx, "renderInitialMessages").mockImplementation(async () => {
+		if (++renderCount === 1) {
+			renderStarted.resolve();
+			await finishRender.promise;
+		} else {
+			nextRender.resolve();
+		}
+	});
+	const send = spyOn(transport, "send").mockImplementation(() => {});
+	const manager = session.sessionManager;
+	const originalReplay = manager.replayReplicatedEntry.bind(manager);
+	const live = Promise.withResolvers<void>();
+	const replayed: string[] = [];
+	const replay = spyOn(manager, "replayReplicatedEntry").mockImplementation(entry => {
+		replayed.push(entry.id);
+		const edited = originalReplay(entry);
+		if (entry.id === "decaf012") live.resolve();
+		return edited;
+	});
+	const replicaHeader = manager.getHeader();
+	if (!replicaHeader) throw new Error("Expected the current replica header");
+	const header = { ...replicaHeader, id: "host-view", timestamp: new Date(1).toISOString(), cwd: state.cwd };
+	try {
+		transport.onOpen?.();
+		transport.onFrame?.({ t: "welcome", proto: COLLAB_PROTO, header, state, agents: [], entryCount: 0 }, 0);
+		await withTimeout(renderStarted.promise, 5_000, "the old snapshot did not start rendering");
+		transport.onClose?.("reconnecting", true);
+		transport.onOpen?.();
+		transport.onFrame?.(
+			{
+				t: "entry",
+				entry: {
+					type: "message",
+					id: "ca11abcd",
+					parentId: null,
+					timestamp: header.timestamp,
+					message: { role: "user", content: "included in the joining cut", timestamp: 1 },
+				},
+			},
+			0,
+		);
+		transport.onFrame?.({ t: "welcome", proto: COLLAB_PROTO, header, state, agents: [], entryCount: 1 }, 0);
+		transport.onFrame?.(
+			{
+				t: "snapshot-chunk",
+				final: true,
+				entries: [
+					{
+						type: "message",
+						id: "ca11abcd",
+						parentId: null,
+						timestamp: header.timestamp,
+						message: { role: "user", content: "included in the joining cut", timestamp: 1 },
+					},
+				],
+			},
+			0,
+		);
+		finishRender.resolve();
+		await withTimeout(nextRender.promise, 5_000, "the new snapshot did not start rendering");
+		transport.onFrame?.(
+			{
+				t: "entry",
+				entry: {
+					type: "message",
+					id: "decaf012",
+					parentId: "ca11abcd",
+					timestamp: header.timestamp,
+					message: { role: "user", content: "post-cut append", timestamp: 2 },
+				},
+			},
+			0,
+		);
+		await withTimeout(live.promise, 5_000, "the post-cut append did not reach the replica");
+		expect(replayed).toEqual(["decaf012"]);
+		expect(manager.getBranch().map(entry => [entry.id, entry.parentId])).toEqual([
+			["ca11abcd", null],
+			["decaf012", "ca11abcd"],
+		]);
+
+		const showError = spyOn(ctx, "showError");
+		vi.useFakeTimers();
+		try {
+			transport.onClose?.("reconnecting again", true);
+			transport.onOpen?.();
+			vi.advanceTimersByTime(29_999);
+			expect(showError).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(showError).toHaveBeenCalledWith("timed out waiting for the host's welcome");
+		} finally {
+			vi.useRealTimers();
+			showError.mockRestore();
+		}
+	} finally {
+		finishRender.resolve();
+		draw.mockRestore();
+		send.mockRestore();
+		replay.mockRestore();
+	}
+});
+
+it("a browser and terminal guest join the retained live cut while authoritative repair is paused", async () => {
+	using dir = TempDir.createSync("@omp-two-guests-live-cut-");
+	const stagedWrite = Promise.withResolvers<void>();
+	const refuseWrite = Promise.withResolvers<void>();
+	const repairWrite = Promise.withResolvers<void>();
+	const finishRepair = Promise.withResolvers<void>();
+	const refusal = new Error("refused guest-cut batch fixture");
+	let phase: "normal" | "stage" | "repair" = "normal";
+	const storage = new (class extends FileSessionStorage {
+		override async writeTextAtomic(file: string, body: string, options?: WriteTextAtomicOptions): Promise<void> {
+			if (phase === "stage") {
+				stagedWrite.resolve();
+				await refuseWrite.promise;
+				throw refusal;
+			}
+			if (phase === "repair") {
+				repairWrite.resolve();
+				await finishRepair.promise;
+			}
+			await super.writeTextAtomic(file, body, options);
+		}
+	})();
+	const manager = SessionManager.create(dir.path(), dir.path(), storage);
+	const append = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
+	const root = append("root");
+	await manager.ensureOnDisk();
+	const host = new CollabHost(makeHostContext(manager));
+	const terminal = makeGuestHarness();
+	let terminalJoin: Promise<unknown> | undefined;
+	let batch: Promise<unknown> | undefined;
+	try {
+		await host.start("ws://localhost:8788");
+		const existing = new GuestClient(host.link, "existing guest");
+		cleanups.push(async () => existing.close());
+		const existingReady = Promise.withResolvers<void>();
+		const stopExisting = existing.subscribe(() => {
+			if (existing.getSnapshot().phase === "live") existingReady.resolve();
+		});
+		existing.connect();
+		try {
+			await withTimeout(existingReady.promise, 5_000, "the first browser did not join");
+		} finally {
+			stopExisting();
+		}
+		phase = "stage";
+		let staged!: string;
+		batch = manager
+			.appendEntriesAtomically(() => {
+				staged = append("cancelled");
+			})
+			.catch(error => error);
+		await withTimeout(stagedWrite.promise, 5_000, "the host batch did not enter storage");
+		const retained = append("retained");
+		const bothHellos = Promise.withResolvers<void>();
+		let attempted = 0;
+		const originalSnapshot = manager.snapshotForReplication.bind(manager);
+		const snapshotSpy = spyOn(manager, "snapshotForReplication").mockImplementation(() => {
+			if (++attempted === 2) bothHellos.resolve();
+			return originalSnapshot();
+		});
+		const browser = new GuestClient(host.link, "joining browser");
+		cleanups.push(async () => browser.close());
+		const browserReady = Promise.withResolvers<void>();
+		const laterReceived = Promise.withResolvers<void>();
+		const earlyEntries: string[] = [];
+		const stopBrowser = browser.subscribe(() => {
+			const snapshot = browser.getSnapshot();
+			if (snapshot.phase !== "live") earlyEntries.push(...snapshot.entries.map(entry => entry.id));
+			else if (snapshot.entries.length === 2) browserReady.resolve();
+			else if (snapshot.entries.length === 3) laterReceived.resolve();
+		});
+		try {
+			browser.connect();
+			terminalJoin = terminal.guest.join(host.link).catch(error => error);
+			await withTimeout(bothHellos.promise, 5_000, "both pending guests did not read their cuts");
+			expect(host.participants).toHaveLength(2);
+			phase = "repair";
+			refuseWrite.resolve();
+			await withTimeout(repairWrite.promise, 5_000, "authoritative repair did not start");
+			expect(await withTimeout(terminalJoin, 5_000, "terminal welcome stalled")).toBeUndefined();
+			await withTimeout(browserReady.promise, 5_000, "browser welcome stalled");
+			const replica = terminal.session.sessionManager;
+			expect(replica.getEntry(staged)).toBeUndefined();
+			expect(
+				replica
+					.getEntries()
+					.filter(entry => entry.type === "message")
+					.map(entry => [entry.id, entry.parentId]),
+			).toEqual([
+				[root, null],
+				[retained, root],
+			]);
+			expect(browser.getSnapshot().entries.map(entry => entry.id)).toEqual([root, retained]);
+			expect(earlyEntries).toEqual([]);
+			const terminalLater = Promise.withResolvers<void>();
+			const replay = replica.replayGuestEntry.bind(replica);
+			const spy = spyOn(replica, "replayGuestEntry").mockImplementation(frame => {
+				const changed = replay(frame);
+				terminalLater.resolve();
+				return changed;
+			});
+			try {
+				const later = append("after cut");
+				await withTimeout(
+					Promise.all([laterReceived.promise, terminalLater.promise]),
+					5_000,
+					"live append did not reach both guests",
+				);
+				expect(
+					replica
+						.getBranch()
+						.filter(entry => entry.type === "message")
+						.map(entry => entry.id),
+				).toEqual([root, retained, later]);
+				expect(replica.getEntry(later)?.parentId).toBe(retained);
+				expect(browser.getSnapshot().entries.map(entry => entry.id)).toEqual([root, retained, later]);
+			} finally {
+				spy.mockRestore();
+			}
+		} finally {
+			stopBrowser();
+			snapshotSpy.mockRestore();
+		}
+		finishRepair.resolve();
+		expect(await batch).toBe(refusal);
+	} finally {
+		refuseWrite.resolve();
+		finishRepair.resolve();
+		await batch;
+		await host.stop("test complete");
+		await terminalJoin;
+		await terminal.dispose();
+		await manager.close();
+	}
+});
+
+it("keeps the terminal replica unchanged when its reconnect socket closes before dispatch", async () => {
+	const { host, hostManager, targetId } = await startHost();
+	const { guest, session, ctx, dispose } = makeGuestHarness();
+	cleanups.push(dispose);
+	let transport: CollabSocket | undefined;
+	const connectGuest = CollabSocket.prototype.connect;
+	const capture = spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+		transport = this;
+		connectGuest.call(this);
+	});
+	let first!: FakeWebSocket;
+	let second!: FakeWebSocket;
+	const frames: Uint8Array[] = [];
+	const originalDeliver = FakeWebSocket.prototype.deliver;
+	const probe = spyOn(FakeWebSocket.prototype, "deliver").mockImplementation(function (this: FakeWebSocket, bytes) {
+		if (this.role === "guest") {
+			if (!first) first = this;
+			if (this !== first) {
+				second = this;
+				frames.push(new Uint8Array(bytes));
+				return;
+			}
+		}
+		originalDeliver.call(this, bytes);
+	});
+	const report = spyOn(ctx, "showStatus");
+	try {
+		await guest.join(host.link);
+		capture.mockRestore();
+		if (!transport || !transport.onFrame || !transport.onGuestEntry)
+			throw new Error("Expected the live guest transport");
+		const receiveFrame = transport.onFrame;
+		const receiveEntry = transport.onGuestEntry;
+		const appliedFromTransport: string[] = [];
+		transport.onFrame = (frame, peer) => {
+			appliedFromTransport.push(frame.t);
+			receiveFrame(frame, peer);
+		};
+		transport.onGuestEntry = (frame, peer) => {
+			appliedFromTransport.push(frame.t);
+			receiveEntry(frame, peer);
+		};
+		const manager = session.sessionManager;
+		expect(manager.getEntry(targetId)).toBeDefined();
+		const queuedId = "deca0005";
+		receiveFrame(
+			{
+				t: "entry",
+				entry: {
+					type: "message",
+					id: queuedId,
+					parentId: targetId,
+					timestamp: new Date(1).toISOString(),
+					message: { role: "user", content: "queued on the closing socket", timestamp: 1 },
+				},
+			},
+			0,
+		);
+		first.readyState = FakeWebSocket.CLOSING;
+		await Bun.sleep(0);
+		expect(manager.getEntry(queuedId)).toBeUndefined();
+		const link = parseCollabLink(host.link);
+		if ("error" in link) throw new Error(link.error);
+		const key = await importRoomKey(link.key);
+		first.close();
+		await settleFrames(() => host.participants.length === 1, 1_000);
+		const duringGap = hostManager.appendMessage({
+			role: "user",
+			content: "requested reconnect snapshot row",
+			timestamp: 2,
+		});
+		await settleFrames(() => frames.length >= 2, 4_000);
+		expect(second).not.toBe(first);
+		expect(second.readyState).toBe(FakeWebSocket.OPEN);
+		const afterCut = hostManager.appendMessage({
+			role: "user",
+			content: "live row after the reconnect cut",
+			timestamp: 3,
+		});
+		const received: CollabFrame[] = [];
+		for (let next = 0; ;) {
+			await settleFrames(() => frames.length > next, 1_000);
+			const envelope = unpackEnvelope(frames[next++]!);
+			if (!envelope) throw new Error("expected host envelope");
+			const frame = await open(key, envelope.payload);
+			received.push(frame);
+			if (frame.t === "entry" && frame.entry.id === afterCut) break;
+		}
+		expect(received[0]?.t).toBe("welcome");
+		const contents = received.flatMap(frame =>
+			frame.t === "snapshot-chunk" ? frame.entries.map(entry => entry.id) : [],
+		);
+		expect(contents).toContain(duringGap);
+		expect(contents).not.toContain(afterCut);
+		for (const data of frames) second.onmessage?.({ data });
+		second.close();
+		await settleFrames(
+			() => report.mock.calls.filter(([status]) => status.includes("reconnecting")).length === 2,
+			500,
+		);
+		await Bun.sleep(300);
+		expect(appliedFromTransport).not.toContain("welcome");
+		expect(appliedFromTransport).not.toContain("snapshot-chunk");
+		expect(appliedFromTransport).not.toContain("entry");
+		expect(second.readyState).toBe(FakeWebSocket.CLOSED);
+		expect(manager.getEntry(targetId)).toBeDefined();
+		expect(manager.getEntry(duringGap)).toBeUndefined();
+		expect(manager.getEntry(afterCut)).toBeUndefined();
+		expect(report.mock.calls.some(([status]) => status.startsWith("Reconnected"))).toBe(false);
+		probe.mockRestore();
+		await settleFrames(() => manager.getEntry(afterCut) !== undefined, 4_000);
+		expect(manager.getEntry(duringGap)).toBeDefined();
+	} finally {
+		capture.mockRestore();
+		probe.mockRestore();
+		report.mockRestore();
+	}
+}, 10_000);

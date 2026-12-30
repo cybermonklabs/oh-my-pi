@@ -547,7 +547,11 @@ describe("session turns while every full rewrite fails", () => {
 			apply: async (manager: SessionManager) => {
 				const entry = firstUserEntry(manager);
 				if (entry.message.role !== "user") throw new Error("Expected a user message");
-				entry.message.content = "edited in place";
+				manager.updateEntryBody(entry.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "edited in place";
+				});
 				await manager.rewriteEntries().catch(() => undefined);
 			},
 		},
@@ -588,7 +592,11 @@ describe("session turns after an authoritative repair failed while every full re
 		storage.failRewrites = true;
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "pruned in place";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "pruned in place";
+		});
 		await manager.rewriteEntries().catch(() => undefined);
 		await expect(run(manager)).rejects.toThrow("indeterminate");
 
@@ -609,7 +617,11 @@ describe("an entry that missed the journal after an authoritative repair failed,
 		storage.failRewrites = true;
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "pruned in place";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "pruned in place";
+		});
 		await manager.rewriteEntries().catch(() => undefined);
 		await expect(manager.recoverPersistenceFromCurrentState()).rejects.toThrow("indeterminate");
 		manager.appendMessage(userTurn("t1"));
@@ -773,7 +785,11 @@ describe("a dropped session file", () => {
 			run: async (manager: SessionManager) => {
 				const entry = firstUserEntry(manager);
 				if (entry.message.role !== "user") throw new Error("Expected a user message");
-				entry.message.content = "edited in the window";
+				manager.updateEntryBody(entry.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "edited in the window";
+				});
 				await manager.rewriteEntries();
 			},
 		},
@@ -825,7 +841,11 @@ describe("a dropped session file", () => {
 		const { storage, manager, sessionFile } = await fileSession();
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited before the repair";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited before the repair";
+		});
 		const drain = storage.parkNextDrain();
 		const recovery = manager.recoverPersistenceFromCurrentState().catch(() => undefined);
 		await drain.started;
@@ -875,7 +895,11 @@ describe("a dropped session file", () => {
 		const { backend, storage, manager, sessionFile } = await indexedSession();
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited before the repair";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited before the repair";
+		});
 		const drain = storage.parkNextDrain();
 		const recovery = manager.recoverPersistenceFromCurrentState();
 		await drain.started;
@@ -901,7 +925,11 @@ describe("a dropped session file", () => {
 		const { storage, manager, sessionDir, sessionFile } = await fileSession();
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited before the repair";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited before the repair";
+		});
 		const drain = storage.parkNextDrain();
 		const recovery = manager.recoverPersistenceFromCurrentState();
 		await drain.started;
@@ -1001,7 +1029,11 @@ describe("a dropped session file", () => {
 			run: async (manager: SessionManager) => {
 				const entry = firstUserEntry(manager);
 				if (entry.message.role !== "user") throw new Error("Expected a user message");
-				entry.message.content = "edited in the window";
+				manager.updateEntryBody(entry.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "edited in the window";
+				});
 				await manager.rewriteEntries();
 			},
 		},
@@ -1058,7 +1090,11 @@ describe("a dropped session file", () => {
 		await manager.setSessionName("named after the failed delete", "user");
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited after the failed delete";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited after the failed delete";
+		});
 		await manager.rewriteEntries();
 		await expect(manager.flush()).resolves.toBeUndefined();
 
@@ -1075,7 +1111,11 @@ describe("a dropped session file", () => {
 		await drain.started;
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited before the delete";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited before the delete";
+		});
 		const parked = storage.parkNextDeleteToFail();
 		const drop = manager.dropSession(sessionFile);
 		drain.release();
@@ -1338,7 +1378,11 @@ describe("a dropped session file", () => {
 		await parked.started;
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited during the delete";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited during the delete";
+		});
 		await manager.rewriteEntries();
 		parked.fail();
 		await expect(drop).rejects.toThrow("EACCES");
@@ -1355,7 +1399,11 @@ describe("a dropped session file", () => {
 		await manager.setSessionName("named during the delete", "auto");
 		const entry = firstUserEntry(manager);
 		if (entry.message.role !== "user") throw new Error("Expected a user message");
-		entry.message.content = "edited during the delete";
+		manager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "edited during the delete";
+		});
 		await manager.rewriteEntries();
 		parked.fail();
 		await expect(drop).rejects.toThrow("EACCES");
@@ -1398,7 +1446,11 @@ describe("a dropped session file on memory and indexed storage (C8)", () => {
 			run: async (manager: SessionManager) => {
 				const entry = firstUserEntry(manager);
 				if (entry.message.role !== "user") throw new Error("Expected a user message");
-				entry.message.content = "edited in the window";
+				manager.updateEntryBody(entry.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "edited in the window";
+				});
 				await manager.rewriteEntries();
 			},
 		},
@@ -1689,10 +1741,15 @@ it("republishes the original graph when a shared entry's parent changed before a
 	managers.push(resumed);
 	const shared = first.manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
 	if (shared?.type !== "message" || shared.message.role !== "user") throw new Error("Expected the shared user turn");
-	shared.parentId = shared.id;
-	await first.manager.rewriteEntries();
 	first.manager.appendCustomEntry("previous-writer-tail", { n: 1 });
 	await first.manager.close();
+	const transcript = await fsp.readFile(first.sessionFile, "utf8");
+	const lines = transcript.split("\n").map(line => {
+		if (!line.includes(`"id":"${shared.id}"`)) return line;
+		const entry = JSON.parse(line);
+		return JSON.stringify({ ...entry, parentId: entry.id });
+	});
+	await fsp.writeFile(first.sessionFile, lines.join("\n"));
 
 	resumed.appendMessage(userTurn("recovery write fails"));
 	resumed.appendMessage(userTurn("latest turn"));

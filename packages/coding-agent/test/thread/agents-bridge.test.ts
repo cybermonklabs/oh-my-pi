@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
@@ -20,7 +21,7 @@ import type { AgentSessionHandle } from "../../src/session/agent-session-handle"
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
-import type { SessionEntry } from "../../src/session/session-entries";
+import type { SessionEntryDraft } from "../../src/session/session-entries";
 import { SessionManager } from "../../src/session/session-manager";
 import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
 import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
@@ -30,6 +31,8 @@ import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
+import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "../../src/task/types";
 import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -67,7 +70,13 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	};
 	const worker = new SubagentWorker({
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
-		services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
+		services: [
+			identityThreadService,
+			agentsThreadService,
+			asyncJobsThreadService,
+			runtimeThreadService,
+			probeService,
+		],
 		initTimeoutMs: 20_000,
 	});
 	cleanups.push(() => worker.terminate("test end"));
@@ -144,7 +153,7 @@ function note<T>(value: T): T {
 	return structuredClone(value);
 }
 
-function messageEntry(id: string, parentId: string | null, message: AgentMessage): SessionEntry {
+function messageEntry(id: string, parentId: string | null, message: AgentMessage): SessionEntryDraft {
 	return { type: "message", id, parentId, timestamp: new Date(message.timestamp).toISOString(), message };
 }
 
@@ -160,7 +169,7 @@ function toolResult(toolCallId: string, text: string, timestamp: number): ToolRe
 	};
 }
 
-function textOf(message: AgentMessage | null | undefined): string {
+function textOf(message: ReadonlyAgentMessage | null | undefined): string {
 	if (!message || !("content" in message)) return "";
 	const content: unknown = message.content;
 	if (typeof content === "string") return content;
@@ -252,6 +261,40 @@ function liveSubscriptions(roster: RpcSubagentRegistry, shutdown: AbortSignal) {
 }
 
 describe("agent bridging across subagent workers", () => {
+	it("delivers auto-compaction metadata carried forward from a guarded journal entry", async () => {
+		const { probe } = await startWorker();
+		await probe.open("TransportCompaction", {});
+		const remote = mirrorOf(liveRef("TransportCompaction").session);
+		const seen: unknown[] = [];
+		cleanups.push(
+			remote.subscribe(event => {
+				if (event.type === "auto_compaction_end") seen.push(event.result?.preserveData);
+			}),
+		);
+		const local = await probe.compactWithPreviousPreserveData("TransportCompaction");
+		expect(local).toEqual({
+			storedGuard: Bun.env.PI_TEST_SESSION_ENTRY_GUARD === "1",
+			localValue: "carried forward",
+		});
+		expect(seen).toEqual([{ audit: { nested: { content: "carried forward" } }, ["__proto__"]: { flag: true } }]);
+	}, 30_000);
+
+	it("delivers guarded compaction metadata through the subagent observability bus", async () => {
+		const { probe } = await startWorker();
+		await probe.open("TransportCompaction", {});
+		const bus = new EventBus();
+		const seen: unknown[] = [];
+		cleanups.push(
+			bus.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
+				const { event } = data as SubagentEventPayload;
+				if (event.type === "auto_compaction_end") seen.push(event.result?.preserveData);
+			}),
+		);
+		const local = await probe.compactWithPreviousPreserveData("TransportCompaction", bus);
+		expect(local.localValue).toBe("carried forward");
+		expect(seen).toEqual([{ audit: { nested: { content: "carried forward" } }, ["__proto__"]: { flag: true } }]);
+	}, 30_000);
+
 	it("mirrors a real worker-homed AgentSession on main: streaming, run state, events, messages", async () => {
 		const { worker, probe } = await startWorker();
 		const key = await probe.open("W1", { gated: true });

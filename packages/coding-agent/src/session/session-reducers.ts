@@ -10,7 +10,7 @@ import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import { validatedResumeRecord } from "./resume-record-validation";
-import type { ResumeRecord, SessionEntry } from "./session-entries";
+import type { ManagedSessionEntry, ResumeRecord, SessionEntry, SessionEntryDraft } from "./session-entries";
 import type { StoredSessionLine } from "./session-entry-ranges";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import { loadSessionReducers } from "./session-reducer-loaders";
@@ -32,7 +32,7 @@ export function positionOf(entry: SessionEntry): SessionEntry {
  * Reads entries of a session by id, in the order asked, each as the caller holds it; undefined for an id it does not
  * hold. A stored state that keeps an entry by its id alone reads the entry's body through it when a read needs it.
  */
-export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEntry | undefined)[];
+export type SessionEntryReader = (ids: readonly string[]) => readonly (ManagedSessionEntry | undefined)[];
 
 /** A memory or stored-prompt operation's immutable id/range plan, captured before its first asynchronous read. */
 export interface SessionReducerWindowPlan {
@@ -49,7 +49,7 @@ export interface SessionReducerWindowPlan {
 /** Bodies live only for one reducer-window operation; a held retry must not retain this cache. */
 export class SessionReducerWindowCache {
 	readonly entries = new Map<string, SessionEntry>();
-	fullPrefix: SessionEntry[] | undefined;
+	fullPrefix: SessionEntryDraft[] | undefined;
 	#source: object | undefined;
 	#revision = -1;
 	#digest = "";
@@ -80,7 +80,7 @@ export interface SessionReducer<State, Answer, Query = void> {
 	 */
 	readonly retains: string;
 	init(): State;
-	step(state: State, entry: SessionEntry, context: { readonly onPath: boolean }): void;
+	step(state: State, entry: ManagedSessionEntry, context: { readonly onPath: boolean }): void;
 	/**
 	 * The state a record stores, built at `builtAt` (Unix ms): only what later reads can name inside {@link retains}.
 	 * It must give its own output back unchanged. Without it the state is stored as it is. A fold from `init()` is not

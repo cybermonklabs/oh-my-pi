@@ -145,6 +145,11 @@ function encodedFrame(json: string): EncodedFrame {
 	return json as EncodedFrame;
 }
 
+/** Serialize the welcome now so it shares the snapshot's cut. */
+export function encodeWelcomeFrame(frame: Extract<CollabFrame, { t: "welcome" }>): EncodedFrame {
+	return encodedFrame(JSON.stringify(frame));
+}
+
 /** `{ t: "entry", entry }` from the entry's JSON. */
 export function encodeEntryFrame(entryJson: string): EncodedFrame {
 	return encodedFrame(`${ENTRY_FRAME_HEAD}${entryJson}}`);

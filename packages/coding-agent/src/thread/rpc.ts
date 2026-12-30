@@ -57,6 +57,7 @@
  */
 import { receiveMessageOnPort } from "node:worker_threads";
 import { logger } from "@oh-my-pi/pi-utils";
+import { entryRepresentation, guardsSessionEntries, snapshotEntryValue } from "../session/entry-ownership";
 
 /** One RPC method: argument tuple and result. */
 export interface RpcMethod<A extends unknown[], R> {
@@ -726,6 +727,9 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 			throw new RpcEncodeError(`Cannot send symbol ${String(value)} across threads`);
 		}
 		if (value === null || typeof value !== "object") return value;
+		if (guardsSessionEntries && entryRepresentation(value) !== value) {
+			return this.#encode(snapshotEntryValue(value), copies);
+		}
 		const back = readTag(value, this.#importKey);
 		if (back !== undefined) return { [TAG]: "back", id: back } satisfies Tagged;
 		for (const codec of this.#codecs) {

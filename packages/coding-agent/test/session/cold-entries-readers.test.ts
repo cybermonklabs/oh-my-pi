@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	describePendingToolCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -247,7 +248,7 @@ describe("readers of the recent turns read no older body", () => {
 			if (exit?.type !== "custom") throw new Error("Expected a session exit record");
 			const data: unknown = exit.data;
 			if (typeof data !== "object" || data === null) throw new Error("Expected session exit data");
-			return { ...data, recordedAt: undefined };
+			return { ...snapshotEntryValue(data), recordedAt: undefined };
 		};
 
 		const cold = await exitRecord(true);
@@ -344,7 +345,9 @@ describe("readers of the recent turns read no older body", () => {
 		// result the pass found itself.
 		const realPrune = pruning.pruneSupersededToolResults;
 		const prune = vi.spyOn(pruning, "pruneSupersededToolResults");
-		prune.mockImplementationOnce((entries, tokenizer, config) => realPrune([r1, ...entries], tokenizer, config));
+		prune.mockImplementationOnce((entries, tokenizer, config) =>
+			realPrune([r1, ...entries], tokenizer, config, false),
+		);
 		await finishTurnWithPrunePass(sessionManager, dir.path(), now);
 
 		expect(isColdEntry(r1)).toBe(true);

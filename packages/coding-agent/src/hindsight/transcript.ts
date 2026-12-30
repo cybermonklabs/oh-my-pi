@@ -16,6 +16,7 @@
 
 import * as path from "node:path";
 import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
@@ -180,7 +181,7 @@ function extractUserText(msg: { content: unknown }): string {
 	return parts.join("\n");
 }
 
-function extractAssistantText(msg: AssistantMessage): string {
+function extractAssistantText(msg: ReadonlyValue<AssistantMessage>): string {
 	const parts: string[] = [];
 	for (const block of msg.content) {
 		if (block.type === "text" && block.text) parts.push(block.text);
@@ -263,7 +264,7 @@ export function extractAppendRecords(
 	options: AppendExtractOptions,
 	resultsFrom: number = from,
 ): AppendEntryRecord[] {
-	const results = new Map<string, ToolResultMessage>();
+	const results = new Map<string, ReadonlyValue<ToolResultMessage>>();
 	for (let index = resultsFrom; index < entries.length; index++) {
 		const entry = entries[index];
 		if (entry.type === "message" && entry.message.role === "toolResult") {
@@ -304,8 +305,8 @@ export function extractAppendRecords(
 
 /** `<tool> <targets>` for one tool call, and the files it changed or read. */
 function describeToolCall(
-	call: ToolCall,
-	result: ToolResultMessage | undefined,
+	call: ReadonlyValue<ToolCall>,
+	result: ReadonlyValue<ToolResultMessage> | undefined,
 	options: AppendExtractOptions,
 ): { text: string; files: string[] } {
 	const args: Record<string, unknown> = isRecord(call.arguments) ? call.arguments : {};

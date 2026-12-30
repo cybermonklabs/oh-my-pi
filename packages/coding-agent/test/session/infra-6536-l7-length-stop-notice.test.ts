@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Rows saved after a turn that a recovery drops by moving the stored branch back past it
  * (`TurnRecovery.discardAssistantTurn`) stay where the live context keeps them, on each path that drops a turn that
@@ -304,7 +305,7 @@ const EMPTY_STOP_REMINDER = "<system-injection>\nStopped without actionable outp
 const CUT_OFF_CALL = "toolu_cut";
 
 /** Whether `message` is the turn {@link storeCutOffTurn} stores. */
-function isCutOffTurn(message: AgentMessage): boolean {
+function isCutOffTurn(message: ReadonlyAgentMessage): boolean {
 	return message.role === "assistant" && message.stopReason === "length" && message.usage.input === 190_000;
 }
 

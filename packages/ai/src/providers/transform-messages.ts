@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
@@ -496,7 +497,7 @@ function sanitizeMalformedToolCalls(messages: Message[], model: Model): Message[
  * Whether {@link transformMessages} drops `msg` from every replay: a turn cut
  * off by `length` / `error` / `aborted` that carries no text and no tool call.
  */
-export function shouldDropTruncatedThinkingOnlyAssistant(msg: AssistantMessage): boolean {
+export function shouldDropTruncatedThinkingOnlyAssistant(msg: ReadonlyValue<AssistantMessage>): boolean {
 	const isTruncatedStop = msg.stopReason === "length" || msg.stopReason === "error" || msg.stopReason === "aborted";
 	return isTruncatedStop && !msg.content.some(block => block.type === "toolCall" || block.type === "text");
 }
@@ -507,7 +508,7 @@ export function shouldDropTruncatedThinkingOnlyAssistant(msg: AssistantMessage):
  *  empty assistant turn that replays on reload and re-sends the rejected context;
  *  the error is surfaced live (pinned) instead. A turn that streamed partial text,
  *  reasoning, or tool calls is NOT empty and stays in history. */
-export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+export function isEmptyErrorTurn(message: Pick<ReadonlyValue<AssistantMessage>, "stopReason" | "content">): boolean {
 	if (message.stopReason !== "error") return false;
 	return !message.content.some(block => {
 		switch (block.type) {
@@ -536,7 +537,7 @@ export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | 
  * is `!shouldDropTruncatedThinkingOnlyAssistant(msg)`. Pass the target `model`
  * to apply its tool-name limits; without one, any provider-declarable name survives.
  */
-export function isSurvivingAssistant(msg: AssistantMessage, model?: Model): boolean {
+export function isSurvivingAssistant(msg: ReadonlyValue<AssistantMessage>, model?: Model): boolean {
 	const isTruncatedStop = msg.stopReason === "length" || msg.stopReason === "error" || msg.stopReason === "aborted";
 	if (msg.content.length === 0) return !isTruncatedStop;
 	const { allowedName, maxLength } = toolCallNameLimits(model);

@@ -1,4 +1,4 @@
-import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage, type ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import {
 	canReplayRemoteCompaction,
@@ -27,6 +27,8 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
+import { guardsSessionEntries, shareTranscriptMessageKey, snapshotEntryValue } from "./entry-ownership";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -51,7 +53,7 @@ import {
 } from "./context-notes";
 import {
 	branchPath,
-	type CompactionEntry,
+	type ReadonlyCompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	type ModeChangeEntry,
@@ -85,7 +87,7 @@ export const CONTINUE_REMINDER_MESSAGE_TYPE = "continue-reminder";
  * rebuilt context: the turn's tool results, and the context notes placed after
  * a retained assistant turn a native Anthropic summary folds.
  */
-function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean {
+function sitsBetweenTurnAndReminder(message: ReadonlyAgentMessage | undefined): boolean {
 	return (
 		message?.role === "toolResult" || (message?.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE)
 	);
@@ -98,7 +100,10 @@ function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean 
  * the stored text (unmasked secrets). A reply that finished goes out as stored, and the stored message itself is never
  * written to. A display transcript hands out every reply as stored: the screen finds a reply's block by that object.
  */
-function rebuiltReply(message: PersistedAssistantMessage, entryId: string): PersistedAssistantMessage {
+function rebuiltReply(
+	message: ReadonlyValue<PersistedAssistantMessage>,
+	entryId: string,
+): ReadonlyValue<PersistedAssistantMessage> {
 	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
 		return message;
 	}
@@ -118,7 +123,7 @@ function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
  * paired with its calls. The live context dropped such a turn and its results before the retry asked again, so no
  * later request carried them.
  */
-function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | undefined): LeftOutTurn[] {
+function turnsHeldBefore(turns: readonly LeftOutTurn[], next: ReadonlyAgentMessage | undefined): LeftOutTurn[] {
 	const held: LeftOutTurn[] = [];
 	for (let index = 0; index < turns.length;) {
 		const turn = turns[index];
@@ -219,8 +224,8 @@ export function snapcompactHistoryBlockOptions(
 	};
 }
 
-export interface SessionContext {
-	messages: AgentMessage[];
+export interface SessionContext<Message extends ReadonlyAgentMessage = AgentMessage> {
+	messages: Message[];
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
@@ -244,6 +249,21 @@ export interface SessionContext {
 	messageEntryIds?: string[];
 }
 
+/** Give live consumers unguarded messages while preserving production context identity. */
+export function snapshotSessionContext(context: SessionContext<ReadonlyAgentMessage>): SessionContext {
+	if (!guardsSessionEntries) return context as SessionContext;
+	return {
+		...context,
+		messages: context.messages.map(message => {
+			const copy = snapshotEntryValue(message);
+			copyCompactionSummaryEntry(copy, message);
+			shareTranscriptMessageKey(copy, message);
+			return copy;
+		}),
+		modeData: snapshotEntryValue(context.modeData),
+	};
+}
+
 /** Lists session model strings to try when restoring, in fallback order. */
 export function getRestorableSessionModels(
 	models: Readonly<Record<string, string>>,
@@ -264,10 +284,10 @@ export function getRestorableSessionModels(
 	return [roleModel, defaultModel];
 }
 
-export function getLatestCompactionEntry(entries: readonly SessionEntry[]): CompactionEntry | null {
+export function getLatestCompactionEntry(entries: readonly SessionEntry[]): ReadonlyCompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
-			return entries[i] as CompactionEntry;
+			return entries[i] as ReadonlyCompactionEntry;
 		}
 	}
 	return null;
@@ -388,7 +408,7 @@ function snapcompactHistoryBlocksForContext(
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
 export function getOpenAiRemoteCompactionPayload(
-	compaction: Pick<CompactionEntry, "preserveData"> | null | undefined,
+	compaction: Pick<ReadonlyCompactionEntry, "preserveData"> | null | undefined,
 ): OpenAIResponsesHistoryPayload | undefined {
 	const candidate = compaction?.preserveData?.openaiRemoteCompaction;
 	if (!isRecord(candidate)) return undefined;
@@ -446,7 +466,7 @@ export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 	allowOpenAiNativeCompactionReplay = true,
-): CompactionEntry | null {
+): ReadonlyCompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
 		if (entry.type !== "compaction") continue;
@@ -466,7 +486,7 @@ export function getReadableCompactionEntry(
  */
 export function compactionContextStart(
 	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
+	compaction: ReadonlyCompactionEntry,
 	compactionIndex: number,
 	providerPayload: ProviderPayload | undefined,
 ): number {
@@ -487,7 +507,7 @@ export function buildSessionContext(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
-): SessionContext {
+): SessionContext<ReadonlyAgentMessage> {
 	// Build uuid index if not available
 	if (!byId) {
 		byId = new Map<string, SessionEntry>();
@@ -534,7 +554,7 @@ export function buildSessionContext(
 	let configuredThinkingLevel: string | undefined;
 	let serviceTier: ServiceTierByFamily | undefined;
 	const models: Record<string, string> = {};
-	let compaction: CompactionEntry | null = null;
+	let compaction: ReadonlyCompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
 	// The last mode change on the path: only its data is read, since an older one's lies in the cold store.
 	let lastModeChange: ModeChangeEntry | undefined;
@@ -602,7 +622,7 @@ export function buildSessionContext(
 	// 1. Emit summary first (entry = compaction)
 	// 2. Emit kept messages (from firstKeptEntryId up to compaction)
 	// 3. Emit messages after compaction
-	const messages: AgentMessage[] = [];
+	const messages: ReadonlyAgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
 	const messageEntryIds: string[] | undefined =
 		options?.transcript && options.includeTranscriptEntryIds ? [] : undefined;
@@ -624,7 +644,7 @@ export function buildSessionContext(
 		}
 	};
 
-	const trackMessageCacheState = (msg: AgentMessage): boolean => {
+	const trackMessageCacheState = (msg: ReadonlyAgentMessage): boolean => {
 		if (msg.role !== "assistant") return false;
 		const currentModel = `${msg.provider}/${msg.model}`;
 		const modelChanged = lastAssistantModel !== undefined && lastAssistantModel !== currentModel;
@@ -634,7 +654,7 @@ export function buildSessionContext(
 		return cacheMissExplained;
 	};
 
-	const pushMessage = (msg: AgentMessage, entryId?: string) => {
+	const pushMessage = (msg: ReadonlyAgentMessage, entryId?: string) => {
 		messages.push(msg);
 		if (messageEntryIds) messageEntryIds.push(entryId ?? "");
 		if (!options?.transcript) return;
@@ -692,7 +712,7 @@ export function buildSessionContext(
 	const keepLeftOutTurns = () => {
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
-			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			const carrier: ReadonlyAgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
 			copyCompactionSummaryEntry(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
@@ -729,7 +749,7 @@ export function buildSessionContext(
 					return;
 				}
 				if (message.role === "assistant" && turnLeftOut) {
-					leftOutTurns.push(message);
+					leftOutTurns.push(snapshotEntryValue(message));
 					return;
 				}
 			} else if (
@@ -1069,7 +1089,7 @@ export function buildSessionContext(
 				// Display transcript: keep the turn (even content-less) and mark
 				// how many calls were dropped so the TUI renders a placeholder
 				// row instead of silently erasing the turn's activity.
-				(rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
+				Object.assign(rewritten, { strippedToolCalls } satisfies StrippedToolCallsMarker);
 			}
 			messages[i] = rewritten;
 		}
@@ -1118,13 +1138,13 @@ export function buildSessionContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
-			const removed: LeftOutTurn[] = [message];
+			const removed: LeftOutTurn[] = [snapshotEntryValue(message)];
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
 					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);
-						removed.splice(1, 0, candidate);
+						removed.splice(1, 0, snapshotEntryValue(candidate));
 					}
 				}
 			}
@@ -1132,7 +1152,7 @@ export function buildSessionContext(
 			// which carries the turn on, after the turns it carries already.
 			const previous = messages[i - 1];
 			if (previous) {
-				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				const carrier: ReadonlyAgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
 				copyCompactionSummaryEntry(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
@@ -1347,7 +1367,7 @@ function checkModelContextBound(
 /** {@link SessionReducer} of the model context, read with the options of {@link buildSessionContext}. */
 export type ModelContextReducer = SessionReducer<
 	ModelContextState,
-	SessionContext,
+	SessionContext<ReadonlyAgentMessage>,
 	BuildSessionContextOptions | undefined
 >;
 

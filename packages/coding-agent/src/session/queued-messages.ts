@@ -116,7 +116,7 @@ export function isHiddenUserCompanion(message: AgentMessage): boolean {
 }
 
 /** Only user and custom prompt records carry input correlation tags. */
-export function queuedInputTag(message: AgentMessage): string | undefined {
+export function queuedInputTag(message: { readonly role: string; readonly tag?: string }): string | undefined {
 	return message.role === "user" || message.role === "custom" ? message.tag : undefined;
 }
 

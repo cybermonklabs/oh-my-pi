@@ -198,10 +198,7 @@ describe("persistence scans a getter interrupts", () => {
 		});
 	});
 
-	// A getter that throws ends the scan that reads it, and the write fails with that error. On one trail shared by
-	// every scan, what the failed scan had read stayed reachable until the next scan began; the next scan must still
-	// start on an empty trail, or its entry's rebuild takes the failed scan's values for its fields.
-	it("lets go of what a scan a getter's throw ended read, and the next entry writes its own fields", async () => {
+	it("releases values read before a throwing getter rejects admission, and writes the next entry", async () => {
 		const failing = sessionWithFile(new MemorySessionStorage());
 		const failures: Error[] = [];
 		failing.onPersistenceError(error => failures.push(error));
@@ -226,12 +223,22 @@ describe("persistence scans a getter interrupts", () => {
 				throw error;
 			},
 		});
-		failing.appendCustomEntry("broken", data);
-
-		// The scan reads the getter first; the write's retry on the entry's JSON reads it again and keeps the
-		// first error, the scan's.
-		expect(failures).toHaveLength(1);
-		expect(failures[0]).toBe(thrown[0]);
+		const before = failing.getEntries().length;
+		const leaf = failing.getLeafId();
+		let rejection: unknown;
+		try {
+			failing.appendCustomEntry("broken", data);
+		} catch (error) {
+			rejection = error;
+		}
+		expect(thrown).toHaveLength(1);
+		expect(rejection).toBeInstanceOf(Error);
+		expect((rejection as Error).cause).toBe(thrown[0]);
+		expect((rejection as Error).message).toContain("data.broken");
+		expect(failures).toEqual([]);
+		expect(failing.getEntries()).toHaveLength(before);
+		expect(failing.getLeafId()).toBe(leaf);
+		expect(read).toHaveLength(8);
 		expect(await liveAfterGc(read)).toBeLessThanOrEqual(1);
 
 		const storage = new MemorySessionStorage();

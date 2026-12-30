@@ -21,7 +21,7 @@ import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { FileEntry, SessionEntry, SessionMessageEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntryDraft, SessionEntry, SessionMessageEntry, SessionTreeNode } from "../../session/session-entries";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -376,14 +376,15 @@ function pastRecords(id: string | null, recordParents: ReadonlyMap<string, strin
  * no `parentId`). Adds each record to `recordParents`, which holds the
  * records of earlier reads of the same transcript.
  */
-function entriesPastRecords<E extends FileEntry>(
+function entriesPastRecords<E extends SessionEntry | FileEntryDraft>(
 	entries: readonly E[],
 	recordParents: Map<string, string | null>,
 ): E[] {
 	const kept: E[] = [];
-	for (const entry of entries) {
+	for (const record of entries) {
+		const entry =
+			record.type === "session" ? record : { ...record, parentId: pastRecords(record.parentId, recordParents) };
 		if (entry.type !== "session") {
-			entry.parentId = pastRecords(entry.parentId, recordParents);
 			if (isEntryPatchRecord(entry)) {
 				recordParents.set(entry.id, entry.parentId ?? null);
 				continue;
@@ -423,18 +424,18 @@ function treePastRecords(
 			stack.pop();
 			continue;
 		}
-		const entry = node.entry;
-		if (level.parentId !== undefined) entry.parentId = level.parentId;
+		const entry = level.parentId === undefined ? node.entry : { ...node.entry, parentId: level.parentId };
 		if (isEntryPatchRecord(entry)) {
 			const parentId = entry.parentId ?? null;
 			recordParents.set(entry.id, parentId);
 			stack.push({ nodes: node.children, index: 0, into: level.into, parentId });
 			continue;
 		}
-		level.into.push(node);
-		const children = node.children;
-		node.children = [];
-		stack.push({ nodes: children, index: 0, into: node.children });
+		const kept = entry === node.entry ? node : { ...node, entry };
+		const children = kept.children;
+		kept.children = [];
+		level.into.push(kept);
+		stack.push({ nodes: children, index: 0, into: kept.children });
 	}
 	return { tree: roots, leafId: pastRecords(leafId, recordParents) };
 }

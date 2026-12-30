@@ -12,6 +12,7 @@
 import { isRecord, once } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { setOwnField } from "../session/cold-entries";
+import { guardsSessionEntries, snapshotEntryValue } from "../session/entry-ownership";
 import type { SessionEntry, SessionInitEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
@@ -533,7 +534,7 @@ export const recallReducer: SessionReducer<
  */
 export const recallStateReader: SessionReducer<RecallState, RecallState, { readonly scope: string | undefined }> = {
 	...recallReducer,
-	read: state => structuredClone(state),
+	read: state => (guardsSessionEntries ? snapshotEntryValue(state) : structuredClone(state)),
 };
 
 /**
@@ -560,5 +561,5 @@ export function recallBranchEntry(entry: SessionEntry): SessionEntry {
 	if (runtime !== undefined) init.runtime = runtime;
 	if (Object.hasOwn(entry, "activeLeafId")) init.activeLeafId = activeLeafId;
 	if (copyOf !== undefined) init.copyOf = copyOf;
-	return init;
+	return init as Extract<SessionEntry, { type: "session_init" }>;
 }

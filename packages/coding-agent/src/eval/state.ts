@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { escapeXmlText, prompt } from "@oh-my-pi/pi-utils";
 import evalStateContextPrompt from "../prompts/system/eval-state-context.md" with { type: "text" };
 import type { CustomMessage } from "../session/messages";
@@ -16,12 +16,16 @@ export const EVAL_STATE_CONTEXT_TYPE = "eval-state-context";
  * Whether `message` is an eval runtime snapshot: context for the next request, not
  * part of any conversation turn, so it may trail a finished or failed turn.
  */
-export function isEvalStateContext(message: AgentMessage | undefined): message is CustomMessage {
+export function isEvalStateContext(message: AgentMessage | undefined): message is CustomMessage;
+export function isEvalStateContext(
+	message: ReadonlyAgentMessage | undefined,
+): message is Extract<ReadonlyAgentMessage, { role: "custom" }>;
+export function isEvalStateContext(message: ReadonlyAgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === EVAL_STATE_CONTEXT_TYPE;
 }
 
 /** True for transcript messages that create, use, or report on eval runtime state. */
-export function isEvalActivity(message: AgentMessage): boolean {
+export function isEvalActivity(message: ReadonlyAgentMessage): boolean {
 	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
 		return true;
 	}

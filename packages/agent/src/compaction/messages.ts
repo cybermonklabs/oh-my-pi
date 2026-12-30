@@ -7,7 +7,7 @@ import type {
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { AgentMessage } from "../types";
+import type { AgentMessage, ReadonlyAgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
@@ -310,14 +310,14 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  * The context message a session entry contributes, or `undefined` for entries
  * that don't reach the LLM (compaction markers, labels, model changes, ...).
  */
-export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
+export function getMessageFromEntry(entry: SessionEntry): ReadonlyAgentMessage | undefined {
 	if (entry.type === "message") {
 		return entry.message;
 	}
 	if (entry.type === "custom_message") {
 		return createCustomMessage(
 			entry.customType,
-			entry.content,
+			typeof entry.content === "string" ? entry.content : entry.content.slice(),
 			entry.display,
 			entry.details,
 			entry.timestamp,

@@ -50,7 +50,7 @@ export async function runAnonymizeCommand(args: AnonymizeCommandArgs): Promise<v
 	applyEntryPatches(records);
 	const result = await anonymizeSessionTranscripts({
 		header,
-		entries: records.filter((record): record is SessionEntry => record.type !== "session"),
+		entries: records.filter(record => record.type !== "session") as SessionEntry[],
 		sessionFile: sourceReal,
 		malformedRecords,
 	});

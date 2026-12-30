@@ -9,7 +9,7 @@
  * the reader's view), which a summary with no blocks needs. Any other copy reads as a summary whose compaction is
  * unknown.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 
 /**
@@ -39,18 +39,23 @@ export interface CompactionSummaryLink {
 const links = new WeakMap<object, CompactionSummaryLink>();
 
 /** Records that `message` (and its blocks) was made from the compaction `link` names. */
-export function setCompactionSummaryEntry(message: CompactionSummaryMessage, link: CompactionSummaryLink): void {
+export function setCompactionSummaryEntry(
+	message: Pick<CompactionSummaryMessage, "role"> & { readonly blocks?: readonly object[] },
+	link: CompactionSummaryLink,
+): void {
 	links.set(message, link);
 	if (message.blocks) links.set(message.blocks, link);
 }
 
 /** The compaction `message` was made from ({@link setCompactionSummaryEntry}), if known. */
-export function compactionSummaryEntry(message: CompactionSummaryMessage): CompactionSummaryLink | undefined {
+export function compactionSummaryEntry(
+	message: Pick<CompactionSummaryMessage, "role"> & { readonly blocks?: readonly object[] },
+): CompactionSummaryLink | undefined {
 	return links.get(message) ?? (message.blocks === undefined ? undefined : links.get(message.blocks));
 }
 
 /** Gives `copy` the compaction `message` was made from, when it is a summary whose compaction is known. */
-export function copyCompactionSummaryEntry(copy: AgentMessage, message: AgentMessage): void {
+export function copyCompactionSummaryEntry(copy: ReadonlyAgentMessage, message: ReadonlyAgentMessage): void {
 	if (copy.role !== "compactionSummary" || message.role !== "compactionSummary") return;
 	const link = compactionSummaryEntry(message);
 	if (link !== undefined) setCompactionSummaryEntry(copy, link);

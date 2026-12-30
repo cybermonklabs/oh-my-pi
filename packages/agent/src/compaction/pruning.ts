@@ -3,9 +3,11 @@
  */
 
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { cloneJsonTree } from "@oh-my-pi/pi-utils";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
-import type { SessionEntry, SessionMessageEntry } from "./entries";
+import type { SessionEntry, SessionEntryDraft } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
@@ -123,10 +125,15 @@ const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: []
  * single shape every tool-result prune (both passes, their session replay,
  * advisor eviction) produces.
  */
-export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): void {
+export function blankToolResult(
+	message: ToolResultMessage,
+	notice: string,
+	prunedAt: number,
+	invalidate: (message: AgentMessage) => void = invalidateMessageCache,
+): void {
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
-	invalidateMessageCache(message as AgentMessage);
+	invalidate(message as AgentMessage);
 }
 
 /** Exact placeholder written over a superseded tool result. */
@@ -150,7 +157,7 @@ export type SupersedeKeyFn = (toolName: string, args: Record<string, unknown>) =
  * parent key (e.g. a selector-free read) may supersede child-key results (e.g.
  * range reads). A summary, truncated page, or notice is not complete.
  */
-export type SupersedeCompleteFn = (message: ToolResultMessage) => boolean;
+export type SupersedeCompleteFn = (message: ReadonlyValue<ToolResultMessage>) => boolean;
 
 export interface SupersedePruneConfig extends CacheLookbackConfig {
 	/** Supersede key function; a newer successful result with the same key supersedes older ones (see {@link SupersedeKeyFn}). */
@@ -249,7 +256,7 @@ function cacheLookbackFloor(
 	let floor = entries.length;
 	for (let i = entries.length - 1; i >= start; i--) {
 		const message = getMessageFromEntry(entries[i]);
-		const sent = message === undefined ? [] : convertToLlm([message]);
+		const sent = message === undefined ? [] : convertToLlm([cloneJsonTree(message) as AgentMessage]);
 		for (let m = sent.length - 1; m >= 0; m--) {
 			const llm = sent[m];
 			if (llm.role === "toolResult") {
@@ -315,8 +322,8 @@ function estimatePrunedSavings(tokens: number, notice: string): number {
 }
 
 interface SupersedeCandidate {
-	entry: SessionMessageEntry;
-	message: ToolResultMessage;
+	entry: SessionEntry;
+	message: ReadonlyValue<ToolResultMessage>;
 	/** Index of the entry within the `entries` array. */
 	index: number;
 	tokens: number;
@@ -379,7 +386,7 @@ function collectSupersededResults(
 		newerByKey.set(key, newer);
 		if (!superseded) continue;
 		candidates.push({
-			entry: entry as SessionMessageEntry,
+			entry: entry,
 			message,
 			index: i,
 			tokens: tokenizer.countMessage(message as AgentMessage),
@@ -401,7 +408,7 @@ function collectUselessResults(
 	tokenizer: Tokenizer,
 	toolCalls: SentToolCalls,
 	protectedTools: readonly ProtectedToolMatcher[],
-	exclude: ReadonlySet<ToolResultMessage>,
+	exclude: ReadonlySet<ReadonlyValue<ToolResultMessage>>,
 ): SupersedeCandidate[] {
 	const candidates: SupersedeCandidate[] = [];
 	for (let i = start; i < entries.length; i++) {
@@ -412,7 +419,7 @@ function collectUselessResults(
 		if (isProtectedToolResult(message, toolCalls.get(message.toolCallId), protectedTools)) continue;
 		const tokens = tokenizer.countMessage(message as AgentMessage);
 		if (estimatePrunedSavings(tokens, USELESS_NOTICE) <= 0) continue;
-		candidates.push({ entry: entry as SessionMessageEntry, message, index: i, tokens, notice: USELESS_NOTICE });
+		candidates.push({ entry: entry, message, index: i, tokens, notice: USELESS_NOTICE });
 	}
 	return candidates;
 }
@@ -428,9 +435,22 @@ function collectUselessResults(
  * and never walks them unless a sent result's call lives there.
  */
 export function pruneSupersededToolResults(
+	entries: readonly SessionEntryDraft[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+	apply?: boolean,
+): PruneResult;
+export function pruneSupersededToolResults(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
+	apply: false,
+): PruneResult;
+export function pruneSupersededToolResults(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+	apply = true,
 ): PruneResult {
 	if (config.retainsPrefix) return NOTHING_PRUNED;
 
@@ -511,23 +531,42 @@ export function pruneSupersededToolResults(
 
 	const prunedAt = Date.now();
 	const pruned = toPrune.map(candidate => {
-		blankToolResult(candidate.message, candidate.notice, prunedAt);
+		if (apply) blankToolResult(candidate.message as ToolResultMessage, candidate.notice, prunedAt);
 		return { entryId: candidate.entry.id, notice: candidate.notice, prunedAt };
 	});
 	return { prunedCount: pruned.length, tokensSaved, pruned };
 }
 
 export function pruneToolOutputs(
+	entries: readonly SessionEntryDraft[],
+	tokenizer: Tokenizer,
+	config?: PruneConfig,
+	apply?: boolean,
+): PruneResult;
+export function pruneToolOutputs(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: PruneConfig | undefined,
+	apply: false,
+): PruneResult;
+export function pruneToolOutputs(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
+	apply = true,
 ): PruneResult {
 	if (config.retainsPrefix) return NOTHING_PRUNED;
 
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 
-	const candidates: Array<{ entry: SessionMessageEntry; tokens: number; superseded: boolean; useless: boolean }> = [];
+	const candidates: Array<{
+		entry: { readonly id: string };
+		message: ReadonlyValue<ToolResultMessage>;
+		tokens: number;
+		superseded: boolean;
+		useless: boolean;
+	}> = [];
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
@@ -618,7 +657,7 @@ export function pruneToolOutputs(
 			continue;
 		}
 
-		candidates.push({ entry: entry as SessionMessageEntry, tokens, superseded, useless });
+		candidates.push({ entry, message, tokens, superseded, useless });
 		accumulatedTokens += tokens;
 	}
 
@@ -644,7 +683,7 @@ export function pruneToolOutputs(
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		if (apply) blankToolResult(candidate.message as ToolResultMessage, notice, prunedAt);
 		return { entryId: candidate.entry.id, notice, prunedAt };
 	});
 

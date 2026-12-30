@@ -20,6 +20,7 @@ import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -416,7 +417,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		const retried = reopened
 			.getEntries()
 			.find(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.retryRecovery);
-		expect(retried).toMatchObject({ message: { content: [{ type: "text", text: "Two." }] } });
+		expect(snapshotEntryValue(retried)).toMatchObject({ message: { content: [{ type: "text", text: "Two." }] } });
 	});
 
 	// Every other end of a run that kept a turn (here a stated wait past
@@ -429,8 +430,9 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		]);
 
 		expect(result.rebuilt).toEqual(["user"]);
-		expect(result.failedEntry).toMatchObject({ message: { content: [{ type: "text", text: FIRST_TEXT }] } });
-		expect(result.failedEntry).not.toMatchObject({ message: { continued: true } });
+		const failedEntry = snapshotEntryValue(result.failedEntry);
+		expect(failedEntry).toMatchObject({ message: { content: [{ type: "text", text: FIRST_TEXT }] } });
+		expect(failedEntry).not.toMatchObject({ message: { continued: true } });
 	});
 
 	// Regression guard: a failed tool-call turn the retry replaced (it carries

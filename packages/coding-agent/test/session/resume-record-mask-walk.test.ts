@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { buildResumeRecord, MASK_WALK_RUN } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -33,7 +34,7 @@ function build(changed: (span: readonly SessionEntry[]) => SessionEntry | undefi
 		compaction,
 		copy: (entry: SessionEntry) => {
 			events.push(`copy ${entry.id}`);
-			return structuredClone(entry);
+			return snapshotEntryDraft(entry) as SessionEntry;
 		},
 		maskChanged: entry => {
 			events.push(`ask ${entry.id}`);

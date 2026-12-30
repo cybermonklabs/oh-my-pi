@@ -15,6 +15,12 @@ import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
+import {
+	assertSessionCanDispatch,
+	type SessionDispatchSite,
+	sessionObserverErrorMessage,
+	sessionDispatchSite,
+} from "@oh-my-pi/pi-utils/session-publication";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
@@ -1397,18 +1403,37 @@ export function onSessionWriterRelease(listener: (before?: string, after?: strin
 	return () => writerClaimListeners.delete(listener);
 }
 
-function notifyWriterClaimChange(before: string | undefined, after?: string): void {
-	if (writerClaimListeners.size === 0) return;
-	const priorFile = before && path.resolve(before);
-	const nextFile = after && path.resolve(after);
-	for (const listener of writerClaimListeners) {
-		try {
-			listener(priorFile, nextFile);
-		} catch (err) {
-			// A lost report leaves another thread's roster blind to this change.
-			logger.warn("Session writer change listener failed", { error: toError(err).message });
-		}
+type WriterClaimObserverDelivery = (site: SessionDispatchSite | undefined) => void;
+let requestWriterClaimObserver: ((deliver: WriterClaimObserverDelivery) => void) | undefined;
+
+export function deferWriterClaimObservers(
+	request: (deliver: WriterClaimObserverDelivery) => void,
+	updateClaim: () => void,
+): void {
+	const previous = requestWriterClaimObserver;
+	requestWriterClaimObserver = request;
+	try {
+		updateClaim();
+	} finally {
+		requestWriterClaimObserver = previous;
 	}
+}
+
+function notifyWriterClaimChange(before: string | undefined, after?: string): void {
+	const deliver: WriterClaimObserverDelivery = site => {
+		assertSessionCanDispatch(site);
+		const priorFile = before && path.resolve(before);
+		const nextFile = after && path.resolve(after);
+		for (const listener of writerClaimListeners) {
+			try {
+				listener(priorFile, nextFile);
+			} catch (err) {
+				logger.warn("Session writer change listener failed", { error: sessionObserverErrorMessage(err) });
+			}
+		}
+	};
+	if (requestWriterClaimObserver) requestWriterClaimObserver(deliver);
+	else deliver(sessionDispatchSite("notifyWriterClaimChange"));
 }
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";

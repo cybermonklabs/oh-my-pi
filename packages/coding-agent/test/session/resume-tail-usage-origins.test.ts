@@ -513,7 +513,10 @@ describe("packed usage origins", () => {
 		const compaction = session.getEntry(session.appendCompaction("summary", undefined, kept, 100)) as CompactionEntry;
 		session.appendEntryCopies([entryOf(session, original)]);
 		expect(readResumeRecord(compaction, session.getSessionId())).toBeDefined();
-		compaction.resume!.version = 2;
+		session.updateEntryBody(compaction.id, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected a compaction");
+			draft.resume!.version = 2;
+		});
 		expect(readResumeRecord(compaction, session.getSessionId())).toBeUndefined();
 		const { tail, tailPath } = recordTail(session, compaction.id);
 		expect(() =>

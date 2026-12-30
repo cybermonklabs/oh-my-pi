@@ -1,5 +1,5 @@
 import { expect, spyOn } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ExtensionContext, WithdrawnQueuedInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { contentText as extractContentText } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-transcript";
@@ -22,7 +22,7 @@ export type Queue = WithdrawnQueuedInput["queue"];
 
 export { tagOf };
 
-export function contentText(message: AgentMessage | { content: unknown }): string {
+export function contentText(message: ReadonlyAgentMessage | { content: unknown }): string {
 	return "content" in message ? extractContentText(message.content, "") : "";
 }
 

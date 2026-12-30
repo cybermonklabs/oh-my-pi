@@ -19,7 +19,9 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
+import { snapshotEntryValue } from "../session/entry-ownership";
+import type { AgentMessage, AgentState, ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import {
 	$which,
@@ -143,7 +145,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			values.add(secretValue);
 		}
 	};
-	const addContent = (content: string | (TextContent | ImageContent)[]): void => {
+	const addContent = (content: string | readonly (TextContent | ImageContent)[]): void => {
 		if (typeof content === "string") {
 			add(content);
 			return;
@@ -152,7 +154,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			if (block.type === "text") add(block.text);
 		}
 	};
-	const addOutputMeta = (meta: OutputMeta | undefined): void => {
+	const addOutputMeta = (meta: ReadonlyValue<OutputMeta> | undefined): void => {
 		if (!meta) return;
 		add(meta.source?.value);
 		add(meta.minimized?.filter);
@@ -160,7 +162,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 		add(meta.diagnostics.summary);
 		for (const message of meta.diagnostics.messages) add(message);
 	};
-	const addMessage = (message: AgentMessage): void => {
+	const addMessage = (message: ReadonlyAgentMessage): void => {
 		switch (message.role) {
 			case "user":
 			case "developer":
@@ -322,7 +324,10 @@ function redactShareEntry(
 ): SessionEntry {
 	switch (entry.type) {
 		case "message":
-			return { ...entry, message: redactShareMessage(o, entry.message, sharedRegexSecretValues) };
+			return {
+				...entry,
+				message: redactShareMessage(o, snapshotEntryValue(entry.message), sharedRegexSecretValues),
+			};
 		case "compaction":
 			return withFields(entry, {
 				summary: o.obfuscate(entry.summary, sharedRegexSecretValues),
@@ -335,7 +340,7 @@ function redactShareEntry(
 			return withFields(entry, { summary: o.obfuscate(entry.summary, sharedRegexSecretValues), details: undefined });
 		case "custom_message":
 			return withFields(entry, {
-				content: redactShareContent(o, entry.content, sharedRegexSecretValues),
+				content: redactShareContent(o, snapshotEntryValue(entry.content), sharedRegexSecretValues),
 				details: undefined,
 			});
 		case "custom":

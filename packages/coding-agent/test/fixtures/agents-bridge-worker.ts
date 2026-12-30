@@ -19,6 +19,7 @@ import type { QueuedMessageTarget } from "../../src/session/agent-session-types"
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { TASK_SUBAGENT_EVENT_CHANNEL } from "../../src/task/types";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import { PeerAgentSession } from "../../src/thread/peer-agent-session";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
@@ -27,7 +28,10 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { WriteTool } from "../../src/tools/write";
+import { type EventBus, emitSubagentFrame } from "../../src/utils/event-bus";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -43,6 +47,11 @@ export interface PeerReport {
 /** Operations the test drives on the worker. */
 export interface AgentsProbe {
 	threadId(): Promise<string>;
+	compactWithPreviousPreserveData(
+		id: string,
+		bus?: EventBus,
+	): Promise<{ storedGuard: boolean; localValue: string | undefined }>;
+
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
 	open(id: string, options: { sessionFile?: string; gated?: boolean; parentId?: string }): Promise<string>;
 	/** Run a prompt on the local session to completion. */
@@ -194,7 +203,16 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(),
-		settings: Settings.isolated(),
+		settings:
+			id === "TransportCompaction"
+				? Settings.isolated({
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+						"compaction.autoContinue": false,
+					})
+				: Settings.isolated(),
+		sideStreamFn: mock.stream,
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
 	});
@@ -218,6 +236,43 @@ function userText(message: AgentMessage): string | undefined {
 
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
+	compactWithPreviousPreserveData: async (id, bus) => {
+		const session = local(id);
+		const manager = session.sessionManager;
+		const kept = manager.appendMessage({ role: "user", content: "before the previous compaction", timestamp: 1 });
+		const previousId = manager.appendCompaction("previous summary", undefined, kept, 10, {
+			preserveData: { audit: { nested: { content: "carried forward" } }, ["__proto__"]: { flag: true } },
+		});
+		const previous = manager.getEntry(previousId);
+		if (previous?.type !== "compaction") throw new Error("expected the previous compaction");
+		const audit = previous.preserveData?.audit as { nested: object } | undefined;
+		if (!audit) throw new Error("expected carried compaction metadata");
+		const { nested } = audit;
+		let storedGuard = false;
+		try {
+			structuredClone({ nested });
+		} catch (error) {
+			storedGuard = error instanceof DOMException && error.name === "DataCloneError";
+		}
+		for (let index = 0; index < 3; index++) {
+			manager.appendMessage({ role: "user", content: `request ${index}`, timestamp: 3 + index * 2 });
+			manager.appendMessage({ ...createAssistantMessage(`reply ${index}`), timestamp: 4 + index * 2 });
+		}
+		session.replaceMessagesFromSessionContext(manager.buildSessionContext().messages);
+		let localValue: string | undefined;
+		const stop = session.subscribe(event => {
+			if (bus) emitSubagentFrame(bus, bus, TASK_SUBAGENT_EVENT_CHANNEL, { id, event });
+			if (event.type === "auto_compaction_end")
+				localValue = (event.result?.preserveData?.audit as { nested?: { content?: string } } | undefined)?.nested
+					?.content;
+		});
+		try {
+			await session.runIdleCompaction();
+		} finally {
+			stop();
+		}
+		return { storedGuard, localValue };
+	},
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true);
 		const registry = AgentRegistry.global();
@@ -460,6 +515,7 @@ const services: readonly ThreadService[] = [
 	identityThreadService,
 	agentsThreadService,
 	asyncJobsThreadService,
+	runtimeThreadService,
 	probeService,
 ];
 

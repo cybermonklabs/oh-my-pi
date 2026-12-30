@@ -43,6 +43,7 @@
  * `scripts/test-env.ts` builds that environment.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { appendFileSync } from "node:fs";
 import { createTestChildEnv } from "./test-env";
 
 /**
@@ -115,6 +116,10 @@ for (const [name, value] of Object.entries(testEnv)) {
 	if (value === undefined || process.env[name] === value) continue;
 	setProcessEnvironment(name, value);
 	process.env[name] = value;
+}
+const publicationLedger = process.env.PI_TEST_SESSION_ENTRY_LEDGER;
+if (publicationLedger && process.env.PI_TEST_SESSION_ENTRY_GUARD === "1") {
+	appendFileSync(publicationLedger, `${JSON.stringify({ event: "active", pid: process.pid, script: Bun.main })}\n`);
 }
 // Taken before any test runs: the environment Bun started with, as this file left it.
 const defaultChildEnv: Record<string, string | undefined> = { ...process.env };

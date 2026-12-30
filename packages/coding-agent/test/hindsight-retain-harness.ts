@@ -1110,9 +1110,13 @@ export function entryIdOf(sessionManager: SessionManager, text: string): string 
 export function rewriteReply(sessionManager: SessionManager, from: string, to: string): void {
 	for (const entry of sessionManager.getEntries()) {
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		for (const block of entry.message.content) {
-			if (block.type === "text" && block.text === from) block.text = to;
-		}
+		sessionManager.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "assistant")
+				throw new Error("Expected assistant draft");
+			for (const block of draft.message.content) {
+				if (block.type === "text" && block.text === from) block.text = to;
+			}
+		});
 	}
 }
 

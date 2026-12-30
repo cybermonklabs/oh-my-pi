@@ -26,7 +26,7 @@ import {
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
 import {
-	type CompactionEntry,
+	type ReadonlyCompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
 	MODEL_CANDIDATES_ENTRY_TYPE,
 	type SessionEntry,
@@ -502,7 +502,7 @@ export interface ReadCompactions {
 	 * from, then the newest the model can replay when that is another one;
 	 * null where the path has no compaction, or none the model can replay.
 	 */
-	readonly distinct: readonly (CompactionEntry | null)[];
+	readonly distinct: readonly (ReadonlyCompactionEntry | null)[];
 }
 
 /** {@link ReadCompactions} of `path` for `model`. */
@@ -565,7 +565,7 @@ export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compaction
  */
 export function compactionRolloverRequest(
 	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
+	compaction: ReadonlyCompactionEntry,
 	compactionIndex: number,
 ): number {
 	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return -1;
@@ -602,7 +602,7 @@ export function coldCutPathIndex(path: readonly SessionEntry[], compactions: Rea
  */
 export function streamedKeptStart(
 	entries: readonly SessionEntry[],
-	compaction: CompactionEntry,
+	compaction: ReadonlyCompactionEntry,
 	from: number,
 	isLoaded: (id: string) => boolean,
 ): number {

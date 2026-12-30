@@ -12,6 +12,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { guardsSessionEntries, snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import {
 	type CompactionEntry,
@@ -411,8 +412,8 @@ const RELEASED_AFTER_RESUME = [
 ];
 
 /** The plain data an in-process caller reads. */
-function plain<T>(value: T): T {
-	return structuredClone(value);
+function plain(value: unknown): unknown {
+	return structuredClone(guardsSessionEntries ? snapshotEntryValue(value) : value);
 }
 
 /** What an RPC client receives. */

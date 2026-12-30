@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -1554,7 +1555,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		const terminalErrors = sessionManager
 			.getBranch()
 			.filter(entry => entry.type === "message")
-			.map(entry => (entry as { message?: AssistantMessage }).message)
+			.map(entry => (entry as { message?: ReadonlyValue<AssistantMessage> }).message)
 			.filter(message => message?.role === "assistant" && message.stopReason === "error");
 		expect(terminalErrors).toHaveLength(1);
 		expect(terminalErrors[0]?.errorMessage).toContain("413");
@@ -1595,7 +1596,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		const terminalErrors = sessionManager
 			.getBranch()
 			.filter(entry => entry.type === "message")
-			.map(entry => (entry as { message?: AssistantMessage }).message)
+			.map(entry => (entry as { message?: ReadonlyValue<AssistantMessage> }).message)
 			.filter(message => message?.role === "assistant" && message.stopReason === "error");
 		expect(terminalErrors).toHaveLength(1);
 		expect(terminalErrors[0]?.errorMessage).toContain("413");

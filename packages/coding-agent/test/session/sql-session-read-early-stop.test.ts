@@ -13,7 +13,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -147,7 +147,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 			let outcome: string;
 			try {
-				const entries: FileEntry[] = [];
+				const entries: FileEntryDraft[] = [];
 				await visitEntriesFromFileStream(
 					file,
 					entry => {

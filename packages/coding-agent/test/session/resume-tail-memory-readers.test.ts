@@ -1255,7 +1255,8 @@ describe("memory refusal and later delivery", () => {
 				state.items[id]!.line = { ...state.items[id]!.line!, bytes: state.items[id]!.line!.bytes - 1 };
 			if (damage === "entry-id") {
 				const replacement = "not-the-stored-entry";
-				state.journal.find(entry => entry.id === id)!.id = replacement;
+				const index = state.journal.findIndex(entry => entry.id === id);
+				state.journal[index] = { ...state.journal[index]!, id: replacement };
 				state.items[replacement] = state.items[id]!;
 				delete state.items[id];
 			}

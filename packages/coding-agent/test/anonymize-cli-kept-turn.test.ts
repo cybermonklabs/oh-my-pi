@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 /**
  * `omp anonymize` on a session whose failed turn was kept and continued from,
  * or replaced by a retry. The session writes the marks of such a turn
@@ -44,7 +45,7 @@ function contextShape(messages: readonly AgentMessage[]): string[] {
 }
 
 /** The first failed assistant message among `entries`. */
-function failedMessage(entries: readonly SessionEntry[]): AssistantMessage | undefined {
+function failedMessage(entries: readonly SessionEntry[]): ReadonlyValue<AssistantMessage> | undefined {
 	for (const entry of entries) {
 		if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error") {
 			return entry.message;

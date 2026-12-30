@@ -104,10 +104,11 @@ import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel }
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
+	snapshotSessionContext,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, SessionEntry, SessionEntryDraft } from "../session/session-entries";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SubagentParentInputs } from "../task/persisted-revive";
@@ -417,7 +418,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
 	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
 	readonly #unsettledUpdates = new Set<string>();
-	#entries: SessionEntry[] = [];
+	#entries: SessionEntryDraft[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
 	/**
 	 * Messages of {@link #messages} and of {@link #entries}' message entries that the other list has no object for
@@ -492,10 +493,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getSessionName: () => this.#view.sessionName,
-			getEntries: () => [...this.#entries],
+			getEntries: () => [...this.#entries] as SessionEntry[],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
-			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
+			getConversationTip: () =>
+				conversationTip(this.#entries as readonly SessionEntry[], this.#entryIndex.branchView()),
 			getSeanceSourceArtifactsDir: () => this.#view.seanceSourceArtifactsDir,
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
@@ -724,16 +726,23 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Display transcript built on main from the mirrored entries (already in display form) and leaf. */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
 		const keepLive = options?.keepInFlightToolCalls === true && this.#state.isStreaming;
-		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
-			transcript: true,
-			collapseCompactedHistory: options?.collapseCompactedHistory,
-			includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
-			keptCompactionDividers: options?.keptCompactionDividers,
-			liveFromEntryId: options?.liveFromEntryId,
-			transcriptFromEntryId: options?.transcriptFromEntryId,
-			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
-			resolveFrameData: data => lazyImageDataSync(blobs(), data),
-		});
+		return snapshotSessionContext(
+			buildSessionContext(
+				this.#entries as readonly SessionEntry[],
+				this.#entryIndex.leafId(),
+				this.#entryIndex.entriesById(),
+				{
+					transcript: true,
+					collapseCompactedHistory: options?.collapseCompactedHistory,
+					includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
+					keptCompactionDividers: options?.keptCompactionDividers,
+					liveFromEntryId: options?.liveFromEntryId,
+					transcriptFromEntryId: options?.transcriptFromEntryId,
+					inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
+					resolveFrameData: data => lazyImageDataSync(blobs(), data),
+				},
+			),
+		);
 	}
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
@@ -1174,23 +1183,25 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#unpairedMessages.clear();
 			for (const message of this.#messages) addUnpaired(this.#unpairedMessages, message);
 		}
-		for (const entry of delta.entries) {
+		const entries = delta.entries;
+		for (const entry of entries) {
 			if (entry.type === "message") {
 				entry.message = share(entry.message, this.#unpairedMessages, this.#unpairedEntries);
 			}
 		}
 		if (delta.kind === "append" && this.#provisional.size === 0) {
-			for (const entry of delta.entries) {
+			for (const entry of entries) {
 				this.#entries.push(entry);
-				this.#entryIndex.insert(entry);
+				this.#entryIndex.insert(entry as SessionEntry);
 			}
 			return;
 		}
 		// Provisional entries are custom entries: dropping them leaves no message unpaired.
-		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
+		const kept =
+			delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry as SessionEntry));
 		this.#provisional.clear();
-		this.#entries = [...kept, ...delta.entries];
-		this.#entryIndex.rebuild(this.#entries);
+		this.#entries = [...kept, ...entries];
+		this.#entryIndex.rebuild(this.#entries as readonly SessionEntry[]);
 		this.#entryIndex.setLeaf(this.#view.leafId);
 	}
 

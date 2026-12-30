@@ -1,3 +1,5 @@
+import type { SessionEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -6,14 +8,10 @@ import {
 	AppendOnlySystemPrompt,
 	SYSTEM_PROMPT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
-import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { hydrateColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import * as coldEntryPolicy from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import {
-	CURRENT_SESSION_VERSION,
-	type SessionEntry,
-	type SessionHeader,
-} from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -95,14 +93,17 @@ function user(text: string) {
  * load-time record pass does: after the stream, through the entries' own
  * fields.
  */
-async function openWithPass(file: string, pass: (byId: Map<string, SessionEntry>) => void): Promise<SessionManager> {
+async function openWithPass(
+	file: string,
+	pass: (byId: Map<string, SessionEntryDraft>) => void,
+): Promise<SessionManager> {
 	const coldBoundary = coldEntryPolicy.coldBoundary;
 	let passed = false;
 	vi.spyOn(coldEntryPolicy, "coldBoundary").mockImplementation((entries, branch, model) => {
 		const boundary = coldBoundary(entries, branch, model);
 		if (!passed) {
 			passed = true;
-			pass(new Map(entries.map(entry => [entry.id, entry])));
+			pass(new Map(entries.map(entry => [entry.id, entry as SessionEntryDraft])));
 		}
 		return boundary;
 	});
@@ -113,7 +114,7 @@ async function openWithPass(file: string, pass: (byId: Map<string, SessionEntry>
 	}
 }
 
-function assistantOf(manager: SessionManager, id: string): AssistantMessage {
+function assistantOf(manager: SessionManager, id: string): ReadonlyValue<AssistantMessage> {
 	const found = manager.getEntry(id);
 	if (found?.type !== "message" || found.message.role !== "assistant")
 		throw new Error(`${id} is not an assistant turn`);
@@ -143,7 +144,9 @@ describe("cold entries after load-time passes", () => {
 			const a1 = byId.get("a1");
 			if (u1?.type !== "message" || u1.message.role !== "user") throw new Error("u1 missing");
 			if (a1?.type !== "message" || a1.message.role !== "assistant") throw new Error("a1 missing");
-			// A pass on a cold target writes through the accessor, which makes the entry whole.
+			// A load-time pass makes each edited target whole before applying its changes.
+			hydrateColdEntry(u1, { resolveBlobs: false });
+			hydrateColdEntry(a1, { resolveBlobs: false });
 			u1.message.content = `patched u1 ${BODY}`;
 			a1.message.content = [{ type: "text", text: `patched a1 ${BODY}` }];
 		});
@@ -168,7 +171,7 @@ describe("cold entries after load-time passes", () => {
 			copilotTurn(`a2 ${BODY}`),
 		);
 		// The pass gives the hot a2 signed content; the cold a1 keeps the metadata it was stored with.
-		const pass = (byId: Map<string, SessionEntry>) => {
+		const pass = (byId: Map<string, SessionEntryDraft>) => {
 			const found = byId.get("a2");
 			if (found?.type !== "message" || found.message.role !== "assistant") throw new Error("a2 missing");
 			found.message.content = signed("a2");
@@ -176,10 +179,10 @@ describe("cold entries after load-time passes", () => {
 		const manager = await openWithPass(file, pass);
 
 		// The release's order: parse every entry, run the passes, then sanitize.
-		const parsed = new Map<string, SessionEntry>();
+		const parsed = new Map<string, SessionEntryDraft>();
 		for (const line of (await Bun.file(file).text()).split("\n")) {
 			if (!line) continue;
-			const value = JSON.parse(line) as SessionEntry | SessionHeader;
+			const value = JSON.parse(line) as SessionEntryDraft | SessionHeader;
 			if (value.type !== "session") parsed.set(value.id, value);
 		}
 		pass(parsed);

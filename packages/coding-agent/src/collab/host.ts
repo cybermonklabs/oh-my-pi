@@ -11,8 +11,9 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { sessionObserverErrorMessage } from "@oh-my-pi/pi-utils/session-publication";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -24,10 +25,12 @@ import type {
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import type { SessionEntryDraft } from "../session/session-entries";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { type SessionReplicationSnapshot, SessionReplicationPending } from "../session/session-manager";
 import { readSessionTextFrom } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { type CollabFrameRefusedError, generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
@@ -43,6 +46,7 @@ import {
 	encodeEntryFrame,
 	encodeEventFrame,
 	encodeSnapshotChunk,
+	encodeWelcomeFrame,
 	type EncodedFrame,
 	formatCollabLink,
 	formatCollabWebLink,
@@ -84,6 +88,8 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 const STATE_DEBOUNCE_MS = 100;
 const AGENTS_DEBOUNCE_MS = 100;
 const STREAMING_STATE_INTERVAL_MS = 2000;
+// Leave relay time for the targeted refusal before the guest's 30-second welcome deadline.
+const HELLO_TIMEOUT_MS = 25_000;
 const WELCOME_IMAGE_STRIP_THRESHOLD = 24 * 1024 * 1024;
 const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	agent_start: true,
@@ -133,6 +139,11 @@ function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEn
 	return entry.type === "custom"
 		? entry.customType === CONTEXT_NOTES_ENTRY_TYPE
 		: entry.type in WIRE_SESSION_ENTRY_TYPES;
+}
+
+interface StateSend {
+	json: string;
+	status: "welcome-pending" | "broadcast-pending" | "written";
 }
 
 /** Reads one of the host's entries by id. */
@@ -330,6 +341,7 @@ export class CollabHost {
 	 * still owed a resync error.
 	 */
 	#peers = new Map<number, { name: string; canWrite: boolean }>();
+	#pendingHellos = new Map<number, AbortController>();
 	/**
 	 * Never reset, including across a room recreation: ids must not be reissued, or
 	 * a late `ui-response` carrying an old id would settle an unrelated new request.
@@ -337,12 +349,15 @@ export class CollabHost {
 	 */
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
-	#lastStateJson = "";
+	// An older write cannot cover a later, different state that is still in the queue.
+	#latestStateSend: StateSend | undefined;
+	#queuedJoinNotice: string | undefined;
 	#stateDebounce: Timer | null = null;
 	#streamingInterval: Timer | null = null;
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#clearAppendTap?: () => void;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -532,6 +547,7 @@ export class CollabHost {
 		};
 		socket.onClose = (reason, willReconnect) => {
 			this.#relayConnected = false;
+			this.#cancelPendingHellos();
 			if (this.#stopping || this.#stopped) return;
 			if (!opened) {
 				// A close the socket would retry (unreachable relay, dropped handshake)
@@ -575,6 +591,7 @@ export class CollabHost {
 		// peer); a joining guest's welcome snapshot covers everything before that.
 		// The local registry work below is independent of this.
 		this.#unsubscribe = this.#ctx.session.subscribe(event => {
+			if (event.type === "notice" && event.source === "collab" && event.message === this.#queuedJoinNotice) return;
 			if (isWireAgentEvent(event)) this.#broadcastEvent(event);
 			this.#onEventForState(event);
 		});
@@ -593,7 +610,8 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
-		this.#ctx.sessionManager.onEntryAppended = entry => {
+		const manager = this.#ctx.sessionManager;
+		const onEntryAppended: NonNullable<typeof manager.onEntryAppended> = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(entryForGuests(entry, this.#hostEntry));
 				const shrunk = bounded.value;
@@ -611,6 +629,10 @@ export class CollabHost {
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
 			this.#scheduleStateBroadcast();
+		};
+		manager.onEntryAppended = onEntryAppended;
+		this.#clearAppendTap = () => {
+			if (manager.onEntryAppended === onEntryAppended) manager.onEntryAppended = undefined;
 		};
 		this.#updateStatusSegment();
 
@@ -698,7 +720,9 @@ export class CollabHost {
 				.close()
 				.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
 		}
-		this.#ctx.sessionManager.onEntryAppended = undefined;
+		this.#clearAppendTap?.();
+		this.#clearAppendTap = undefined;
+		this.#cancelPendingHellos();
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();
@@ -714,6 +738,7 @@ export class CollabHost {
 		for (const pending of this.#pendingUi.values()) pending.settle({ kind: "unavailable" });
 		this.#pendingUi.clear();
 		this.#peers.clear();
+		this.#latestStateSend = undefined;
 		this.#socket?.close();
 		this.#socket = null;
 		this.#ctx.statusLine.setCollabStatus(null);
@@ -870,7 +895,7 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				void this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -932,90 +957,136 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(
-		name: string,
-		proto: number,
-		writeToken: string | undefined,
-		fromPeer: number,
-		historyRead = false,
-	): void {
-		if (this.#ctx.session.isSessionTransitioning) {
-			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
-			return;
-		}
-		// The welcome's snapshot holds every entry: a session read from its newest compaction on reads the older ones
-		// first, and the join is handled again once it has them; one whose older entries a read left unread (a switch
-		// to another such session meanwhile) is refused, and the guest joins again.
-		const manager = this.#ctx.sessionManager;
-		if (manager.isHistoryLoaded?.() === false) {
-			const refuse = (reason: string) =>
-				this.#send({ t: "error", message: `Could not read the session's older entries: ${reason}` }, fromPeer);
-			if (historyRead) {
-				refuse("they are still unread; join again");
-				return;
-			}
-			manager.loadHistory().then(
-				() => this.#handleHello(name, proto, writeToken, fromPeer, true),
-				(error: unknown) => refuse(error instanceof Error ? error.message : String(error)),
-			);
-			return;
-		}
-		if (proto !== COLLAB_PROTO) {
-			this.#send(
-				{ t: "error", message: `protocol mismatch: host speaks v${COLLAB_PROTO}, guest sent v${proto}` },
-				fromPeer,
-			);
-			return;
-		}
-		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
-		const canWrite = this.#verifyWriteToken(writeToken);
-		const firstPeer = this.#peers.size === 0;
-		this.#peers.set(fromPeer, { name: cleanName, canWrite });
-
+	async #handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): Promise<void> {
 		const socket = this.#socket;
 		if (!socket) return;
-		// Serialize the snapshot synchronously: live traffic queued after this
-		// cannot overtake it, and host rewrites of an entry in place cannot leak
-		// into it later, so the live entries are read without a defensive deep
-		// copy (an entry whose links change for guests goes as a shallow copy).
-		// Chunk frames are assembled from these strings only as the transport
-		// drains.
-		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const anchors = new Map<string, string | null>();
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries.filter(isWireSessionEntry).map(entry => entryForGuests(entry, this.#hostEntry, anchors)),
-		);
-		const state = this.#buildState();
-		// State broadcasts pause while no guest is joined, so the dedupe baseline
-		// may predate this welcome; with no other peer to keep current, the welcome
-		// becomes the baseline.
-		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
-		this.#send(
-			{
-				t: "welcome",
-				proto: COLLAB_PROTO,
-				header: snapshot.header,
-				state,
-				agents: this.#snapshotAgents(),
-				entryCount: snapshotEntries.json.length,
-				readOnly: canWrite ? undefined : true,
-			},
-			fromPeer,
-		);
-		socket.sendBatch(this.#snapshotChunks(snapshotEntries.json, snapshotEntries.bytes), fromPeer);
-		if (canWrite) {
-			for (const pending of this.#pendingUi.values()) {
-				if (pending.responsePending) continue;
-				this.#send({ t: "ui-request", request: pending.request }, fromPeer);
+		this.#pendingHellos.get(fromPeer)?.abort();
+		socket.dropPeer(fromPeer);
+		const rejoining = this.#peers.delete(fromPeer);
+		const pending = new AbortController();
+		this.#pendingHellos.set(fromPeer, pending);
+		const manager = this.#ctx.sessionManager;
+		const view = manager.replicationView;
+		const deadline = Date.now() + HELLO_TIMEOUT_MS;
+		const isCurrent = () =>
+			this.#pendingHellos.get(fromPeer) === pending &&
+			this.#socket === socket &&
+			socket.isServing(fromPeer) &&
+			this.#guestTrafficAllowed() &&
+			this.#ctx.sessionManager === manager &&
+			manager.replicationView === view;
+		const wait = (promise: Promise<void>) =>
+			withTimeout(promise, deadline - Date.now(), "Session snapshot was not ready; join again", pending.signal);
+		let historyRead = false;
+		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
+		const canWrite = this.#verifyWriteToken(writeToken);
+		try {
+			if (proto !== COLLAB_PROTO) {
+				throw new Error(`protocol mismatch: host speaks v${COLLAB_PROTO}, guest sent v${proto}`);
+			}
+			while (isCurrent()) {
+				if (this.#ctx.session.isSessionTransitioning) {
+					throw new Error("Session transition in progress; join again when it completes");
+				}
+				if (Date.now() >= deadline) throw new Error("Session snapshot was not ready; join again");
+				if (manager.isHistoryLoaded?.() === false) {
+					if (historyRead) throw new Error("Could not read the session's older entries; join again");
+					historyRead = true;
+					await wait(manager.loadHistory());
+					continue;
+				}
+				let snapshot: SessionReplicationSnapshot;
+				try {
+					snapshot = manager.snapshotForReplication();
+				} catch (error) {
+					if (!(error instanceof SessionReplicationPending)) throw error;
+					await wait(error.ready);
+					continue;
+				}
+				const anchors = new Map<string, string | null>();
+				const { json, bytes } = this.#serializeSnapshotEntries(
+					snapshot.entries
+						.filter(isWireSessionEntry)
+						.map(entry => entryForGuests(entry, this.#hostEntry, anchors)),
+				);
+				const state = this.#buildState();
+				state.participants.push({ name: cleanName, role: "guest", readOnly: canWrite ? undefined : true });
+				const agents = this.#snapshotAgents();
+				const welcome = encodeWelcomeFrame({
+					t: "welcome",
+					proto: COLLAB_PROTO,
+					header: snapshot.header,
+					state,
+					agents,
+					entryCount: json.length,
+					readOnly: canWrite ? undefined : true,
+				});
+				const stateJson = JSON.stringify(state);
+				const message = `${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`;
+				const notice = { type: "notice", level: "info", message, source: "collab" } as const;
+				const broadcasts: (CollabFrame | EncodedFrame)[] = [
+					encodeEventFrame(serializeReplicatedEvent(notice).json),
+				];
+				const latest = this.#latestStateSend;
+				let stateFrame: CollabFrame | EncodedFrame | undefined;
+				if (this.#peers.size === 0) {
+					stateFrame = welcome;
+				} else if (latest?.status !== "written" || latest.json !== stateJson) {
+					stateFrame = { t: "state", state };
+					broadcasts.push(stateFrame);
+				}
+				if (!isCurrent()) return;
+				if (!snapshot.isCurrent() || this.#ctx.session.isSessionTransitioning) {
+					await Bun.sleep(0);
+					continue;
+				}
+				const chunks = this.#snapshotChunks(json, bytes);
+				const pendingUi = this.#pendingUi;
+				const requestIds = canWrite ? [...pendingUi.keys()] : [];
+				const train = (function* () {
+					yield welcome;
+					yield* chunks;
+					for (const id of requestIds) {
+						const pending = pendingUi.get(id);
+						if (pending && !pending.responsePending) yield { t: "ui-request", request: pending.request } as const;
+					}
+				})();
+				const stateSend: StateSend = { json: stateJson, status: "welcome-pending" };
+				const onWritten = (frame: CollabFrame | string) => {
+					if (frame === stateFrame) stateSend.status = "written";
+				};
+				if (!socket.sendBatch(train, fromPeer, broadcasts, onWritten)) return;
+				this.#peers.set(fromPeer, { name: cleanName, canWrite });
+				if (stateFrame !== undefined) this.#latestStateSend = stateSend;
+				// The wire notice already owns a place in the accepted train.
+				const previousNotice = this.#queuedJoinNotice;
+				this.#queuedJoinNotice = message;
+				try {
+					this.#ctx.session.emitNotice(notice.level, message, notice.source);
+				} finally {
+					this.#queuedJoinNotice = previousNotice;
+				}
+				this.#updateStatusSegment();
+				return;
+			}
+		} catch (error) {
+			const message = sessionObserverErrorMessage(error);
+			if (isCurrent() && !this.#peers.has(fromPeer)) this.#send({ t: "error", message }, fromPeer);
+			else if (isCurrent()) logger.warn("Collab post-welcome observer failed", { error: message });
+		} finally {
+			if (this.#pendingHellos.get(fromPeer) === pending) {
+				this.#pendingHellos.delete(fromPeer);
+				if (rejoining && !this.#peers.has(fromPeer) && this.#guestTrafficAllowed()) {
+					this.#updateStatusSegment();
+					this.#scheduleStateBroadcast();
+				}
 			}
 		}
-		this.#ctx.session.emitNotice(
-			"info",
-			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
-			"collab",
-		);
-		this.#updateStatusSegment();
-		this.#scheduleStateBroadcast();
+	}
+
+	#cancelPendingHellos(): void {
+		for (const pending of this.#pendingHellos.values()) pending.abort();
+		this.#pendingHellos.clear();
 	}
 
 	/**
@@ -1064,7 +1135,8 @@ export class CollabHost {
 			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
 				// The JSON round-trip is exactly what a guest would receive; an entry
 				// that does not serialize goes through the depth-bounded walk instead.
-				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
+				const copy: ReplicatedEntry & Extract<SessionEntryDraft, { type: "message" }> =
+					text === null ? (copyForReplication(entry) as typeof copy) : JSON.parse(text);
 				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
 				if (removed > 0) {
 					stripped += removed;
@@ -1247,6 +1319,8 @@ export class CollabHost {
 	 */
 	#handleRoomRecreated(): void {
 		if (this.#stopped) return;
+		this.#cancelPendingHellos();
+		this.#latestStateSend = undefined;
 		if (this.#peers.size === 0 && this.#pendingUi.size === 0) return;
 		// Identities first: settle() fans `ui-request-end` out over #peers, and those
 		// ids belong to the room that just went away.
@@ -1264,8 +1338,11 @@ export class CollabHost {
 
 	/** Identity and UI only: the socket already retired the peer and dropped its backlog. */
 	#handlePeerLeft(peer: number): void {
+		this.#pendingHellos.get(peer)?.abort();
+		this.#pendingHellos.delete(peer);
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
+		if (this.#peers.size === 0) this.#latestStateSend = undefined;
 		// Relay controls arrive outside the normal frame handler.
 		if (!this.#guestTrafficAllowed()) return;
 		if (name) this.#ctx.session.emitNotice("info", `${name} left the collab session`, "collab");
@@ -1430,11 +1507,18 @@ export class CollabHost {
 		if (this.ending || this.#stateDebounce || this.#peers.size === 0) return;
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
+			const socket = this.#socket;
+			if (!socket || !this.#broadcastAllowed()) return;
 			const state = this.#buildState();
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			this.#lastStateJson = json;
-			this.#send({ t: "state", state });
+			const latest = this.#latestStateSend;
+			// Standalone broadcasts survive peer departure. A welcome train can vanish with its guest.
+			if (latest?.json === json && latest.status !== "welcome-pending") return;
+			const stateSend: StateSend = { json, status: "broadcast-pending" };
+			this.#latestStateSend = stateSend;
+			socket.send({ t: "state", state }, 0, () => {
+				stateSend.status = "written";
+			});
 		}, STATE_DEBOUNCE_MS);
 	}
 

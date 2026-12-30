@@ -1,3 +1,4 @@
+import { snapshotSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
@@ -175,7 +176,7 @@ function createHarness(): Harness {
 		addMessageToChat: (m: AgentMessage) => helpers.addMessageToChat(m),
 		rebuildChatFromMessages: () => {
 			ctx.chatContainer.clear();
-			helpers.renderSessionContext(buildSessionContext(entries));
+			helpers.renderSessionContext(snapshotSessionContext(buildSessionContext(entries)));
 		},
 	} as unknown as InteractiveModeContext;
 	const helpers = new UiHelpers(ctx);

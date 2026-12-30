@@ -335,10 +335,14 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			{ length: 40 },
 			(_, i) => `¶user: turn ${i}\n¶think: private plan ${i}\n\nstill planning ${i}\n¶ai: reply ${i}`,
 		).join("\n");
-		stale.summary = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
-		stale.preserveData = {
-			snapcompact: { frames: makeFrames(SEEDED_FRAME_COUNT), text, totalChars: text.length, truncatedChars: 0 },
-		};
+		sessionManager.updateEntryBody(stale.id, draft => {
+			if (draft.type !== "compaction") throw new Error("expected the seeded compaction");
+			draft.summary =
+				"- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
+			draft.preserveData = {
+				snapcompact: { frames: makeFrames(SEEDED_FRAME_COUNT), text, totalChars: text.length, truncatedChars: 0 },
+			};
+		});
 		vi.spyOn(session.agent, "prompt").mockResolvedValue();
 		vi.spyOn(session.agent, "continue").mockResolvedValue();
 		vi.spyOn(session, "getContextUsage").mockImplementation(() =>

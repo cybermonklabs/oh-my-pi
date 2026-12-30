@@ -1,11 +1,15 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { AgentMessage, AgentToolCall } from "../types";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
+import type { AgentToolCall } from "../types";
 import { compactionKeptStart } from "./compaction";
 import type { SessionEntry } from "./entries";
 
+type StoredToolCall = ReadonlyValue<AgentToolCall>;
+type StoredToolResult = ReadonlyValue<ToolResultMessage>;
+
 export interface ProtectedToolContext {
-	readonly toolResult: ToolResultMessage;
-	readonly toolCall: AgentToolCall | undefined;
+	readonly toolResult: StoredToolResult;
+	readonly toolCall: StoredToolCall | undefined;
 }
 
 export type ProtectedToolMatcher = string | ((context: ProtectedToolContext) => boolean);
@@ -17,8 +21,8 @@ export function collectToolCallsById(
 	entries: readonly SessionEntry[],
 	start = 0,
 	end = entries.length,
-): Map<string, AgentToolCall> {
-	const toolCalls = new Map<string, AgentToolCall>();
+): Map<string, StoredToolCall> {
+	const toolCalls = new Map<string, StoredToolCall>();
 	for (let i = start; i < end; i++) {
 		const entry = entries[i];
 		if (entry.type !== "message") continue;
@@ -42,7 +46,7 @@ interface PrefixToolCalls {
 	readonly length: number;
 	readonly boundary: SessionEntry;
 	readonly entryById: Map<string, SessionEntry>;
-	readonly resolved: Map<string, AgentToolCall>;
+	readonly resolved: Map<string, StoredToolCall>;
 }
 
 function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, revision: number): PrefixToolCalls {
@@ -88,7 +92,7 @@ export class PrefixToolCallCache {
 	 * boundary, and after {@link clear}; otherwise it reads only the assistant
 	 * entry holding a call not resolved yet.
 	 */
-	get(entries: readonly SessionEntry[], length: number, id: string): AgentToolCall | undefined {
+	get(entries: readonly SessionEntry[], length: number, id: string): StoredToolCall | undefined {
 		const revision = this.#revision();
 		let index = this.#index;
 		if (!index || index.revision !== revision || index.length !== length || index.boundary !== entries[length]) {
@@ -100,7 +104,7 @@ export class PrefixToolCallCache {
 		const entry = index.entryById.get(id);
 		if (entry?.type !== "message" || entry.message.role !== "assistant") return undefined;
 		const call = entry.message.content.findLast(
-			(block): block is AgentToolCall => block.type === "toolCall" && block.id === id,
+			(block): block is StoredToolCall => block.type === "toolCall" && block.id === id,
 		);
 		if (call !== undefined) index.resolved.set(id, call);
 		return call;
@@ -153,7 +157,7 @@ export function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBound
 export class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
 	readonly #start: number;
-	readonly #sent: Map<string, AgentToolCall>;
+	readonly #sent: Map<string, StoredToolCall>;
 	#prefix: PrefixToolCallCache | undefined;
 
 	constructor(entries: readonly SessionEntry[], start: number, prefix?: PrefixToolCallCache) {
@@ -163,7 +167,7 @@ export class SentToolCalls {
 		this.#prefix = prefix;
 	}
 
-	get(id: string): AgentToolCall | undefined {
+	get(id: string): StoredToolCall | undefined {
 		const call = this.#sent.get(id);
 		if (call !== undefined || this.#start === 0) return call;
 		this.#prefix ??= new PrefixToolCallCache(() => 0);
@@ -172,11 +176,9 @@ export class SentToolCalls {
 }
 
 /** Return the tool-result message carried by a session entry, if any. */
-export function getToolResultMessage(entry: SessionEntry): ToolResultMessage | undefined {
-	if (entry.type !== "message") return undefined;
-	const message = entry.message as AgentMessage;
-	if (message.role !== "toolResult") return undefined;
-	return message as ToolResultMessage;
+export function getToolResultMessage(entry: SessionEntry): StoredToolResult | undefined {
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
+	return entry.message;
 }
 
 /**
@@ -205,8 +207,8 @@ export function isArtifactRecoveryToolResult(context: ProtectedToolContext): boo
 }
 
 export function isProtectedToolResult(
-	toolResult: ToolResultMessage,
-	toolCall: AgentToolCall | undefined,
+	toolResult: StoredToolResult,
+	toolCall: StoredToolCall | undefined,
 	matchers: readonly ProtectedToolMatcher[],
 ): boolean {
 	for (const matcher of matchers) {

@@ -1,3 +1,4 @@
+import type { SessionEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -86,7 +87,7 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
 /** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
-const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
+const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntryDraft) => void> = {
 	"another entry id": entry => {
 		entry.id = "bad-id00";
 	},
@@ -540,7 +541,7 @@ describe("stored prompts after a resume-record partial open", () => {
 			const original = storage.readBytesRange.bind(storage);
 			const ranges = vi.spyOn(storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
 				const raw = await original(file, start, bytes);
-				const entry = JSON.parse(new TextDecoder().decode(raw)) as SessionEntry;
+				const entry = JSON.parse(new TextDecoder().decode(raw)) as SessionEntryDraft;
 				damaged(entry);
 				const body = JSON.stringify(entry);
 				const length = Buffer.byteLength(body);
@@ -1081,7 +1082,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 					const original = storage.readBytesRange!.bind(storage);
 					const ranges = vi.spyOn(storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
 						const raw = await original(file, start, bytes);
-						const entry = JSON.parse(new TextDecoder().decode(raw)) as SessionEntry;
+						const entry = JSON.parse(new TextDecoder().decode(raw)) as SessionEntryDraft;
 						damaged(entry);
 						const body = JSON.stringify(entry);
 						const length = Buffer.byteLength(body);

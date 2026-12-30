@@ -88,3 +88,30 @@ it("replays frozen caller-owned function calls without mutating them", () => {
 	const badCall = input.find(item => item.type === "function_call" && item.call_id === "call_bad");
 	expect(JSON.parse(String(badCall?.arguments))).toMatchObject({ __rawJson: '{"a":' });
 });
+
+it("replays guarded native function calls without writing a memo onto held history", () => {
+	const raw = { type: "function_call", id: "fc", call_id: "call", name: "bash", arguments: '{"a":' };
+	const guarded = new Proxy(raw, {
+		defineProperty() {
+			throw new Error("Cannot define a property on held native history");
+		},
+	});
+	const previous = assistantWithNativeHistory([
+		guarded,
+		{ type: "function_call_output", call_id: "call", output: "durable result" },
+	]);
+	const replay = () => {
+		const { input } = buildParams(model, { messages: [previous] }, undefined, undefined).params;
+		if (!input) throw new Error("Expected a Responses input");
+		return input;
+	};
+	for (let pass = 0; pass < 2; pass++) {
+		const output = replay();
+		expect(JSON.parse(String(output.find(item => item.type === "function_call")?.arguments))).toMatchObject({
+			__rawJson: '{"a":',
+		});
+		expect(output.at(-1)).toMatchObject({ type: "function_call_output", call_id: "call", output: "durable result" });
+	}
+	raw.arguments = '{"a":1}';
+	expect(replay().find(item => item.type === "function_call")?.arguments).toBe('{"a":1}');
+});

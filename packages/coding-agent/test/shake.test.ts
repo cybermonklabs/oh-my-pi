@@ -1,9 +1,11 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import { registerMessageCacheInvalidator } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type {
 	AssistantMessage,
 	ImageContent,
@@ -123,12 +125,17 @@ describe("AgentSession shake", () => {
 			timestamp: Date.now() + 2,
 		});
 	}
+	function storedAssistant(id: string): ReadonlyValue<AssistantMessage> {
+		const entry = sessionManager.getEntry(id);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Expected assistant turn");
+		return entry.message;
+	}
 
-	function branchToolResults(): ToolResultMessage[] {
+	function branchToolResults(): ReadonlyValue<ToolResultMessage>[] {
 		return sessionManager
 			.getBranch()
 			.filter(e => e.type === "message" && (e.message as { role?: string }).role === "toolResult")
-			.map(e => (e as { message: ToolResultMessage }).message);
+			.map(e => (e as { message: ReadonlyValue<ToolResultMessage> }).message);
 	}
 
 	describe("elide", () => {
@@ -184,7 +191,15 @@ describe("AgentSession shake", () => {
 			const imageSnapshot = structuredClone(image);
 			seedHeavyToolResult(largeText);
 			const [mixedResult] = branchToolResults();
-			mixedResult.content = [{ type: "text", text: largeText }, image];
+			const entry = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message === mixedResult)!;
+			sessionManager.updateEntryBody(entry.id, draft => {
+				if (draft.type !== "message" || draft.message.role !== "toolResult")
+					throw new Error("Expected tool result draft");
+				draft.message.content = [{ type: "text", text: largeText }, image];
+			});
+			const heldImage = mixedResult.content[1];
 			const tailBefore = recentProtectedTail("newer context");
 			appendRecentProtectedTail();
 
@@ -198,8 +213,8 @@ describe("AgentSession shake", () => {
 			if (placeholder?.type !== "text") throw new Error("Expected shake placeholder text");
 			expect(placeholder.text).toContain("shaken");
 			expect(placeholder.text).toContain(`artifact://${result.artifactId}`);
-			expect(mixedResult.content[1]).toBe(image);
 			expect(mixedResult.content[1]).toEqual(imageSnapshot);
+			expect(heldImage).not.toBe(image);
 
 			const tokenizer = new Tokenizer();
 			const expectedFreed = tokenizer.countTokens(largeText) - tokenizer.countTokens(placeholder.text);
@@ -526,7 +541,7 @@ describe("AgentSession shake", () => {
 			expect(result.tokensFreed).toBeGreaterThan(0);
 			const branch = sessionManager.getBranch();
 			const custom = branch.find(e => e.type === "custom_message");
-			const parts = (custom as { content: Array<{ type: string }> }).content;
+			const parts = (custom as { content: ReadonlyArray<{ type: string }> }).content;
 			expect(parts.some(part => part.type === "image")).toBe(false);
 		});
 	});
@@ -553,8 +568,8 @@ describe("AgentSession shake", () => {
 				usage,
 				timestamp: Date.now() + 1,
 			};
-			sessionManager.appendMessage(mixed);
-			sessionManager.appendMessage(thinkingOnly);
+			const heldMixed = storedAssistant(sessionManager.appendMessage(mixed));
+			const heldThinkingOnly = storedAssistant(sessionManager.appendMessage(thinkingOnly));
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 
 			const tokenizer = new Tokenizer();
@@ -564,14 +579,14 @@ describe("AgentSession shake", () => {
 			const result = await session.shake("thinking");
 
 			expect(result.thinkingBlocksDropped).toBe(3);
-			expect(mixed.content).toEqual([{ type: "text", text: "visible answer" }]);
-			expect(thinkingOnly.content).toEqual([]);
-			expect(tokenizer.countMessage(mixed, { excludeEncryptedReasoning: true })).toBeLessThan(tokensBefore);
+			expect(heldMixed.content).toEqual([{ type: "text", text: "visible answer" }]);
+			expect(heldThinkingOnly.content).toEqual([]);
+			expect(tokenizer.countMessage(heldMixed, { excludeEncryptedReasoning: true })).toBeLessThan(tokensBefore);
 			const measuredSaving =
 				tokensBefore +
 				thinkingOnlyBefore -
-				tokenizer.countMessage(mixed, { excludeEncryptedReasoning: true }) -
-				tokenizer.countMessage(thinkingOnly, { excludeEncryptedReasoning: true });
+				tokenizer.countMessage(heldMixed, { excludeEncryptedReasoning: true }) -
+				tokenizer.countMessage(heldThinkingOnly, { excludeEncryptedReasoning: true });
 			expect(measuredSaving).toBeGreaterThan(0);
 			expect(result.tokensFreed).toBe(measuredSaving);
 			expect(formatShakeSummary(result)).toContain(`~${result.tokensFreed} tokens freed`);
@@ -610,7 +625,7 @@ describe("AgentSession shake", () => {
 				usage,
 				timestamp: Date.now(),
 			};
-			sessionManager.appendMessage(signed);
+			const heldSigned = storedAssistant(sessionManager.appendMessage(signed));
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 
 			const tokenizer = new Tokenizer();
@@ -619,8 +634,10 @@ describe("AgentSession shake", () => {
 			const result = await session.shake("thinking");
 
 			expect(result.thinkingBlocksDropped).toBe(1);
-			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(signed, { excludeEncryptedReasoning: true }));
-			expect(result.tokensFreed).toBeLessThan(rawBefore - tokenizer.countMessage(signed));
+			expect(result.tokensFreed).toBe(
+				before - tokenizer.countMessage(heldSigned, { excludeEncryptedReasoning: true }),
+			);
+			expect(result.tokensFreed).toBeLessThan(rawBefore - tokenizer.countMessage(heldSigned));
 		});
 
 		it("updates the provider-anchored context meter for earlier thinking", async () => {
@@ -635,7 +652,7 @@ describe("AgentSession shake", () => {
 				usage,
 				timestamp: Date.now() - 1,
 			};
-			sessionManager.appendMessage(prior);
+			const priorId = sessionManager.appendMessage(prior);
 			const latest: AssistantMessage = {
 				role: "assistant",
 				content: [{ type: "text", text: "latest answer" }],
@@ -644,15 +661,29 @@ describe("AgentSession shake", () => {
 				usage: { ...usage, input: 20_000, totalTokens: 20_008 },
 				timestamp: Date.now(),
 			};
-			sessionManager.appendMessage(latest);
+			const latestId = sessionManager.appendMessage(latest);
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 			// The next request carries the anchor's answer on top of its prompt.
 			const anchorOutput = session.agent.tokenizer.countMessage(latest);
 			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput);
 
-			const result = await session.shake("thinking");
+			const priorEntry = sessionManager.getEntry(priorId);
+			if (priorEntry?.type !== "message") throw new Error("Expected earlier assistant turn");
+			const revision = sessionManager.bodyRevision;
+			const observed: unknown[] = [];
+			const unsubscribe = registerMessageCacheInvalidator(message => {
+				if (message !== priorEntry.message || message.role !== "assistant") return;
+				const anchor = sessionManager.getEntry(latestId);
+				const removed =
+					anchor?.type === "message" && anchor.message.role === "assistant"
+						? anchor.message.contextSnapshot?.historyRewriteTokensRemoved
+						: undefined;
+				observed.push([message.content.map(block => block.type), removed, sessionManager.bodyRevision > revision]);
+			});
+			const result = await session.shake("thinking").finally(unsubscribe);
 
 			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(observed).toEqual([[["text"], result.tokensFreed, true]]);
 			expect(session.getContextUsage()?.tokens).toBe(20_000 + anchorOutput - result.tokensFreed);
 		});
 
@@ -879,7 +910,7 @@ describe("AgentSession shake", () => {
 					},
 				],
 			});
-			sessionManager.appendMessage(rebuilt);
+			const held = storedAssistant(sessionManager.appendMessage(rebuilt));
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 			const tokenizer = session.agent.tokenizer;
 			const before = tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true });
@@ -888,9 +919,9 @@ describe("AgentSession shake", () => {
 
 			expect(result.thinkingBlocksDropped).toBe(1);
 			expect(result.thinkingBlocksKept).toBe(0);
-			expect(rebuilt.content).toEqual([{ type: "text", text: "answer" }]);
+			expect(held.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(result.tokensFreed).toBeGreaterThan(0);
-			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true }));
+			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(held, { excludeEncryptedReasoning: true }));
 		});
 
 		it("still drops thinking a cold Responses session rebuilds from content", async () => {
@@ -906,7 +937,7 @@ describe("AgentSession shake", () => {
 					...answerItem("answer"),
 				],
 			});
-			sessionManager.appendMessage(rebuilt);
+			const held = storedAssistant(sessionManager.appendMessage(rebuilt));
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 			const tokenizer = session.agent.tokenizer;
 			const before = tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true });
@@ -915,9 +946,9 @@ describe("AgentSession shake", () => {
 
 			expect(result.thinkingBlocksDropped).toBe(1);
 			expect(result.thinkingBlocksKept).toBe(0);
-			expect(rebuilt.content).toEqual([{ type: "text", text: "answer" }]);
+			expect(held.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(result.tokensFreed).toBeGreaterThan(0);
-			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true }));
+			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(held, { excludeEncryptedReasoning: true }));
 		});
 
 		it("leaves plaintext reasoning a cold session replays in place", async () => {
@@ -976,8 +1007,8 @@ describe("AgentSession shake", () => {
 				modelId: "z-ai/glm-4.6",
 				timestamp: Date.now() - 1,
 			});
-			sessionManager.appendMessage(replayed);
-			sessionManager.appendMessage(rebuilt);
+			const heldReplayed = storedAssistant(sessionManager.appendMessage(replayed));
+			const heldRebuilt = storedAssistant(sessionManager.appendMessage(rebuilt));
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 			const tokenizer = session.agent.tokenizer;
 			const before = tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true });
@@ -987,9 +1018,11 @@ describe("AgentSession shake", () => {
 
 			expect(result.thinkingBlocksDropped).toBe(1);
 			expect(result.thinkingBlocksKept).toBe(1);
-			expect(replayed.content.map(block => block.type)).toEqual(["thinking", "text"]);
-			expect(rebuilt.content).toEqual([{ type: "text", text: "second answer" }]);
-			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(rebuilt, { excludeEncryptedReasoning: true }));
+			expect(heldReplayed.content.map(block => block.type)).toEqual(["thinking", "text"]);
+			expect(heldRebuilt.content).toEqual([{ type: "text", text: "second answer" }]);
+			expect(result.tokensFreed).toBe(
+				before - tokenizer.countMessage(heldRebuilt, { excludeEncryptedReasoning: true }),
+			);
 			expect(rewriteEntries).toHaveBeenCalledTimes(1);
 			const summary = formatShakeSummary(result);
 			expect(summary).toContain("Dropped 1 thinking block");
@@ -1130,7 +1163,14 @@ describe("AgentSession shake", () => {
 			cfgCompactionMethodOrder.set(session.settings, ["shake", "soft"]);
 			cfgContextPromotionEnabled.set(session.settings, false);
 			seedHeavyToolResult("X ".repeat(20000));
-			branchToolResults()[0].useless = true;
+			const entry = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "toolResult")!;
+			sessionManager.updateEntryBody(entry.id, draft => {
+				if (draft.type !== "message" || draft.message.role !== "toolResult")
+					throw new Error("Expected tool result draft");
+				draft.message.useless = true;
+			});
 			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 			vi.spyOn(session.agent, "continue").mockResolvedValue();
 			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 1000, contextWindow: 200000, percent: 0.5 });

@@ -6,7 +6,7 @@
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { setOwnField } from "./cold-entries";
-import type { SessionEntry, UsageStatistics } from "./session-entries";
+import type { SessionEntry, SessionEntryDraft, UsageStatistics } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
 export function emptyUsageStatistics(): UsageStatistics {
@@ -33,7 +33,7 @@ export function taskUsageFrom(details: unknown): Usage | undefined {
 }
 
 /** The usage `entry` counts toward the session's totals: a side call's, an assistant reply's, a `task` result's. */
-export function entryUsage(entry: SessionEntry): Usage | undefined {
+export function entryUsage(entry: SessionEntry | SessionEntryDraft): Usage | undefined {
 	if (entry.type === "model_usage") return entry.usage;
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;

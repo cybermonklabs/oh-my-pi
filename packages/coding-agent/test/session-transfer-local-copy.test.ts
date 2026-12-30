@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -12,13 +12,13 @@ import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-t
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
-function headerOf(entries: FileEntry[]): SessionHeader {
+function headerOf(entries: FileEntryDraft[]): SessionHeader {
 	const header = entries[0];
 	if (header?.type !== "session") throw new Error("missing session header");
 	return header;
 }
 
-function userTexts(entries: FileEntry[]): string[] {
+function userTexts(entries: FileEntryDraft[]): string[] {
 	const texts: string[] = [];
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;

@@ -10,11 +10,13 @@ import {
 	externalizeImageDataUrlSync,
 	type SessionBlobTier,
 } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { convertToColdEntry, hydrateColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
+	type SessionEntryDraft,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { maskSessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entry-mask";
@@ -189,8 +191,9 @@ function toolResultOf(found: SessionEntry) {
 }
 
 /** The content of a user or assistant message entry of the fixture. */
-function contentOf(found: SessionEntry): string | TextContent[] {
-	const message = messageOf(found);
+function contentOf(found: SessionEntry | SessionEntryDraft): string | TextContent[] {
+	if (found.type !== "message") throw new Error(`entry ${found.id} is not a message`);
+	const message = found.message;
 	if (message.role !== "user" && message.role !== "assistant") throw new Error(`entry ${found.id} has no text`);
 	return message.content as string | TextContent[];
 }
@@ -406,9 +409,7 @@ describe("cold entry store", () => {
 		expect(cold.getEntries().map(found => JSON.stringify(found))).toEqual(
 			whole.getEntries().map(found => JSON.stringify(found)),
 		);
-		expect(cold.getEntries().map(found => structuredClone(found))).toEqual(
-			whole.getEntries().map(found => structuredClone(found)),
-		);
+		expect(cold.getEntries().map(snapshotEntryValue)).toEqual(whole.getEntries().map(snapshotEntryValue));
 		expect({ ...messageOf(entry(cold, "a1")) }).toEqual({ ...messageOf(entry(whole, "a1")) });
 	});
 
@@ -636,20 +637,31 @@ describe("cold entry store", () => {
 		await manager.close();
 	});
 
-	it("makes a cold entry whole when one of its fields is assigned, and persists the write", async () => {
+	it("persists a body edit after a cold entry is made whole", async () => {
 		using dir = TempDir.createSync("@omp-cold-entries-");
 		const file = await writeSession(dir.path());
 		const manager = await open(file);
 		const a1 = entry(manager, "a1");
+		expect(hydrateColdEntry(a1)).toBe(true);
 		const message = messageOf(a1);
 		if (message.role !== "assistant") throw new Error("expected an assistant message");
 
-		message.content = [{ type: "text", text: "replaced" }];
+		manager.updateEntryBody(a1.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "assistant")
+				throw new Error("Expected assistant draft");
+			draft.message.content = [{ type: "text", text: "replaced" }];
+		});
 		const stats = manager.coldStoreStats();
 		expect(stats.coldEntries).toBe(1);
 		expect(stats.hydrations).toBeGreaterThanOrEqual(1);
 		expect(messageOf(entry(manager, "a1"))).toBe(message);
-		(message.content[0] as TextContent).text = "edited in place";
+		manager.updateEntryBody(a1.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "assistant")
+				throw new Error("Expected assistant draft");
+			const block = draft.message.content[0];
+			if (block?.type !== "text") throw new Error("Expected text block");
+			block.text = "edited in place";
+		});
 		expect(message.usage.totalTokens).toBe(2);
 
 		await manager.rewriteEntries();
@@ -664,10 +676,15 @@ describe("cold entry store", () => {
 		using dir = TempDir.createSync("@omp-cold-entries-");
 		const manager = await open(await writeSession(dir.path()));
 		manager.buildSessionContext();
-		// A write makes a1 whole; it goes back to the store when the cut is applied again, or at a recool.
-		const message = messageOf(entry(manager, "a1"));
+		const a1 = entry(manager, "a1");
+		expect(hydrateColdEntry(a1)).toBe(true);
+		const message = messageOf(a1);
 		if (message.role !== "assistant") throw new Error("expected an assistant message");
-		message.content = [{ type: "text", text: `rewritten ${BODY}` }];
+		manager.updateEntryBody("a1", draft => {
+			if (draft.type !== "message" || draft.message.role !== "assistant")
+				throw new Error("Expected assistant draft");
+			draft.message.content = [{ type: "text", text: `rewritten ${BODY}` }];
+		});
 		expect(manager.coldStoreStats().coldEntries).toBe(1);
 
 		const recorded = manager.appendModelUsage(

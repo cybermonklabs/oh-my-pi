@@ -1,5 +1,10 @@
 import { Snowflake } from "@oh-my-pi/pi-utils";
-import { type CompactionEntry, CURRENT_SESSION_VERSION, type FileEntry, type SessionHeader } from "./session-entries";
+import {
+	type CompactionEntry,
+	CURRENT_SESSION_VERSION,
+	type FileEntryDraft,
+	type SessionHeader,
+} from "./session-entries";
 
 /** Generate a unique short ID (8 hex chars, collision-checked) */
 export function generateId(byId: { has(id: string): boolean }): string {
@@ -29,7 +34,7 @@ interface V1ToV2State {
  * is when that is `null`. Mutates in place.
  */
 function migrateEntryV1ToV2(
-	entry: FileEntry,
+	entry: FileEntryDraft,
 	state: V1ToV2State,
 	keptEntryId: (compaction: V1Compaction, index: number) => string | null,
 ): void {
@@ -55,7 +60,7 @@ function migrateEntryV1ToV2(
 }
 
 /** v2 → v3 for one entry: rename the hookMessage role to custom. Mutates in place. */
-function migrateEntryV2ToV3(entry: FileEntry): void {
+function migrateEntryV2ToV3(entry: FileEntryDraft): void {
 	if (entry.type === "session") {
 		entry.version = 3;
 		return;
@@ -70,7 +75,7 @@ function migrateEntryV2ToV3(entry: FileEntry): void {
 }
 
 /** True for a non-header entry without an id: a session whose entries all look like this predates ids. */
-export function lacksEntryId(entry: FileEntry): boolean {
+export function lacksEntryId(entry: { readonly type: string; readonly id: string }): boolean {
 	return entry.type !== "session" && (typeof entry.id !== "string" || entry.id.length === 0);
 }
 
@@ -84,7 +89,7 @@ export class UnindexedCount {
 	#sawId = false;
 
 	/** Counts `entry`; true when it is a non-header entry with an id, which settles the verdict as false. */
-	add(entry: FileEntry): boolean {
+	add(entry: { readonly type: string; readonly id: string }): boolean {
 		if (entry.type === "session") return false;
 		this.#sawEntry = true;
 		if (lacksEntryId(entry)) return false;
@@ -128,7 +133,7 @@ export class SessionEntryMigration {
 	readonly needed: boolean;
 
 	/** Migrate the next entry in file order, the header first. */
-	migrate(entry: FileEntry): void {
+	migrate(entry: FileEntryDraft): void {
 		if (!this.needed) return;
 		if (this.#v1ToV2) {
 			const position = this.#seenIds.length;
@@ -163,7 +168,7 @@ export class SessionEntryMigration {
  * Run all necessary migrations to bring entries to current version.
  * Mutates entries in place. Returns true if any migration was applied.
  */
-export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
+export function migrateToCurrentVersion(entries: FileEntryDraft[]): boolean {
 	const header = entries.find(e => e.type === "session") as SessionHeader | undefined;
 	const count = new UnindexedCount();
 	for (const entry of entries) {
@@ -176,6 +181,6 @@ export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
 }
 
 /** Exported for testing */
-export function migrateSessionEntries(entries: FileEntry[]): void {
+export function migrateSessionEntries(entries: FileEntryDraft[]): void {
 	migrateToCurrentVersion(entries);
 }

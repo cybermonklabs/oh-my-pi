@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Every run applies the extensions' `before_agent_start` system prompt from its first request, whatever starts it: a
  * prompt, a message that triggers a turn (a card's aside), an IRC wake, a background job's result, a batch of agent
@@ -476,7 +477,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		await Bun.write(dir.join("sample.txt"), "alpha\n");
 		type Summary = [role: string, stopReason: string | null, errorMessage: string | null];
-		const summary = (message: AgentMessage): Summary => [
+		const summary = (message: ReadonlyAgentMessage): Summary => [
 			message.role,
 			"stopReason" in message ? (message.stopReason ?? null) : null,
 			"errorMessage" in message ? (message.errorMessage ?? null) : null,
@@ -4250,7 +4251,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			};
 		}
 
-		function refusalTurnsIn(messages: readonly AgentMessage[]): number {
+		function refusalTurnsIn(messages: readonly ReadonlyAgentMessage[]): number {
 			return messages.filter(
 				message =>
 					message.role === "assistant" &&
@@ -7024,7 +7025,11 @@ it("Row older record: a warm resume moves the legacy effort control once and the
 			}
 			const messageIndex = session.agent.state.messages.length - 1;
 			expect(messageIndex).toBe(5);
-			stored.message.requestControls = { ...stored.message.requestControls, messageIndex };
+			session.sessionManager.updateEntryBody(stored.id, draft => {
+				if (draft.type !== "message" || draft.message.role !== "assistant" || !draft.message.requestControls)
+					throw new Error("Expected assistant control draft");
+				draft.message.requestControls = { ...draft.message.requestControls, messageIndex };
+			});
 			await session.sessionManager.rewriteEntries();
 		},
 		{
@@ -7904,7 +7909,10 @@ it("N8: /context renders a restored partial-error reply with its own timestamp a
 			}
 			userTimestamp = userEntry.message.timestamp;
 			failedTimestamp = userTimestamp + 5_000;
-			failedEntry.message.timestamp = failedTimestamp;
+			session.sessionManager.updateEntryBody(failedEntry.id, draft => {
+				if (draft.type !== "message") throw new Error("Expected message draft");
+				draft.message.timestamp = failedTimestamp;
+			});
 			await session.sessionManager.rewriteEntries();
 			await session.prompt("Next turn after failure");
 		},

@@ -2315,7 +2315,12 @@ export interface ExtensionAPI {
 	 */
 	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 
-	/** Append a custom entry to the session for state persistence (not sent to LLM). */
+	/**
+	 * Append a custom entry to persist state outside the model context.
+	 * The journal detaches `data` at admission. An ordinary class without a serializer
+	 * reads back as plain data immediately. Required accessor and serializer errors
+	 * reject the append synchronously.
+	 */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
 
 	/**

@@ -1,3 +1,4 @@
+import { snapshotSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -161,7 +162,7 @@ describe("issue #6516 — tool output appears twice", () => {
 
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			snapshotSessionContext(buildSessionContext(entries, undefined, undefined, { transcript: true })),
 		);
 
 		addLiveBash();
@@ -203,7 +204,7 @@ describe("issue #6516 — tool output appears twice", () => {
 
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			snapshotSessionContext(buildSessionContext(entries, undefined, undefined, { transcript: true })),
 		);
 
 		const live = addLiveBash();
@@ -262,7 +263,7 @@ describe("issue #6516 — tool output appears twice", () => {
 
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			snapshotSessionContext(buildSessionContext(entries, undefined, undefined, { transcript: true })),
 		);
 
 		const live = new ToolExecutionComponent(
@@ -338,7 +339,7 @@ describe("issue #6516 — tool output appears twice", () => {
 
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			snapshotSessionContext(buildSessionContext(entries, undefined, undefined, { transcript: true })),
 		);
 
 		// One group component shared by both read ids, exactly as the live path

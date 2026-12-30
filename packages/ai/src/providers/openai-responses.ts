@@ -908,9 +908,9 @@ const streamOpenAIResponsesOnce = (
 					held && onPayload
 						? {
 								...requestParams,
-								tools: structuredClone(requestParams.tools),
-								reasoning: structuredClone(requestParams.reasoning),
-								text: structuredClone(requestParams.text),
+								tools: cloneJsonTree(requestParams.tools),
+								reasoning: cloneJsonTree(requestParams.reasoning),
+								text: cloneJsonTree(requestParams.text),
 							}
 						: requestParams;
 				const replacementPayload = await onPayload?.call(options, hookPayload, model);
@@ -1831,7 +1831,8 @@ function restoreResponsesCacheBreakpointsFromBaseline(
 				baselineBlock.text === message.content &&
 				baselineBlock.prompt_cache_breakpoint
 			) {
-				Object.assign(message, {
+				input[i] = {
+					...message,
 					content: [
 						{
 							type: "input_text",
@@ -1839,7 +1840,7 @@ function restoreResponsesCacheBreakpointsFromBaseline(
 							prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint,
 						},
 					],
-				});
+				};
 				restored = true;
 			}
 			continue;
@@ -1847,11 +1848,16 @@ function restoreResponsesCacheBreakpointsFromBaseline(
 
 		if (!isResponsesPromptCacheableMessage(message) || !matchesResponsesCacheBaseline(baselineMessage, message))
 			continue;
+		let content: ResponseInputContent[] | undefined;
 		for (let j = 0; j < baselineMessage.content.length; j++) {
 			const baselineBlock = baselineMessage.content[j];
 			const block = message.content[j];
 			if (!baselineBlock?.prompt_cache_breakpoint || !block) continue;
-			Object.assign(block, { prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint });
+			content ??= message.content.slice();
+			content[j] = { ...block, prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint };
+		}
+		if (content) {
+			input[i] = { ...message, content } as ResponseInput[number];
 			restored = true;
 		}
 	}
@@ -1898,7 +1904,8 @@ function markLatestStableResponsesCacheBreakpoint(
 		const message = input[i];
 		if (isStableStringResponsesInstruction(message)) {
 			const text = message.content;
-			Object.assign(message, {
+			input[i] = {
+				...message,
 				content: [
 					{
 						type: "input_text",
@@ -1906,14 +1913,17 @@ function markLatestStableResponsesCacheBreakpoint(
 						prompt_cache_breakpoint: { mode: "explicit" },
 					},
 				],
-			});
+			};
 			return true;
 		}
 		if (!isResponsesPromptCacheableMessage(message)) continue;
 		for (let j = message.content.length - 1; j >= 0; j--) {
 			const block = message.content[j];
 			if (!isResponsesPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
+			input[i] = {
+				...message,
+				content: message.content.with(j, { ...block, prompt_cache_breakpoint: { mode: "explicit" } }),
+			} as ResponseInput[number];
 			return true;
 		}
 	}
@@ -1983,7 +1993,8 @@ export function buildParams(
 	// A request the kept prefix must not describe still replays the kept effort items: see `appendOnlyPrefixStore`.
 	const appendOnlyStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
 	const prefixStore = appendOnlyPrefixStore(model, context, options);
-	const previousPrefix = prefixStore?.previous;
+	// The request borrows the held fields until the payload hook gets its own copy.
+	const previousPrefix = prefixStore?.previous as OpenAIResponsesPrefix | undefined;
 	const strictResponsesPairing = policy.tools.strictResponsesPairing;
 	const shouldReplayNativeHistory = providerSessionState?.nativeHistoryReplayWarmed ?? true;
 	// Filtering native reasoning must not be undone by reconstruction when the
@@ -2203,7 +2214,7 @@ export function buildParams(
 		}
 		const kept = appendOnlyStore.previous?.effort;
 		const state = kept
-			? structuredClone(kept)
+			? { ...kept, transitions: kept.transitions.map(transition => ({ ...transition })) }
 			: createOpenAIEffortControlState<string>(getOpenAIResponsesRoutingSessionId(options) ?? "");
 		if (!prefixStore) {
 			// It keeps the earlier items in place and sends its own effort in `reasoning`, so the next

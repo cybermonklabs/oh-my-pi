@@ -43,8 +43,8 @@ import { isRecord, readLines, stringifyDeepJson, tryParseJson } from "@oh-my-pi/
 import { isEntryPatchData, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { applyEntryPatches } from "../session/entry-patches";
 import { convertMessagesForContextView } from "../session/messages";
-import { buildSessionContext } from "../session/session-context";
-import type { FileEntry, RawFileEntry, SessionEntry } from "../session/session-entries";
+import { buildSessionContext, snapshotSessionContext } from "../session/session-context";
+import type { FileEntryDraft, RawFileEntry, SessionEntry } from "../session/session-entries";
 import { migrateToCurrentVersion } from "../session/session-migrations";
 import { type FileSessionStorage, sessionStagingPath } from "../session/session-storage";
 
@@ -182,10 +182,10 @@ function parseRecord(text: string): unknown {
 }
 
 /**
- * Parse a JSONL line into a {@link FileEntry} tagged with its physical line
+ * Parse a JSONL line into a {@link FileEntryDraft} tagged with its physical line
  * index for {@link buildSessionContext}.
  */
-function parseFileEntry(text: string, index: number): FileEntry | undefined {
+function parseFileEntry(text: string, index: number): FileEntryDraft | undefined {
 	const entry = tryParseJson<RawFileEntry>(text);
 	if (!isRecord(entry) || typeof entry.type !== "string" || entry.type === "title") return undefined;
 	if (entry.type === "message") {
@@ -211,7 +211,7 @@ function protectedTurnLines(entries: SessionEntry[]): Set<number> | undefined {
 	const context = buildSessionContext(entries, undefined, undefined, {
 		maxFrameDataBytes: 0,
 	});
-	const converted = convertMessagesForContextView(context.messages);
+	const converted = convertMessagesForContextView(snapshotSessionContext(context).messages);
 	const lastAssistant = converted.findLastIndex(
 		({ message }) => message.role === "assistant" && isSurvivingAssistant(message),
 	);
@@ -258,7 +258,7 @@ async function* transcriptLines(file: string): AsyncGenerator<{ bytes: Uint8Arra
 export async function planStrip(file: string, idleBeforeMs: number): Promise<StripPlan | undefined> {
 	const stat = await fs.lstat(file, { bigint: true });
 	if (!stat.isFile() || stat.nlink !== 1n || Number(stat.mtimeMs) > idleBeforeMs) return undefined;
-	const fileEntries: FileEntry[] = [];
+	const fileEntries: FileEntryDraft[] = [];
 	const candidates: Array<{ index: number; byteLength: number; record: Record<string, unknown> }> = [];
 	let index = -1;
 
@@ -276,8 +276,8 @@ export async function planStrip(file: string, idleBeforeMs: number): Promise<Str
 	migrateToCurrentVersion(fileEntries);
 	// The turn a resume replays: a failed turn a continuation marked stays in its context.
 	applyEntryPatches(fileEntries);
-	const entries = fileEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
-	const keep = protectedTurnLines(entries);
+	const entries = fileEntries.filter(entry => entry.type !== "session");
+	const keep = protectedTurnLines(entries as SessionEntry[]);
 	if (!keep) return undefined;
 	const protectedIds = new Set<string>();
 	for (const entry of entries) {

@@ -15,8 +15,11 @@ import { toolResultPruneTargets } from "./tool-result-prunes";
 import { storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
 import { CarryRuleError, carryKindOf, carryOf, carryRulesDigest, type EntryCarry } from "./cold-entry-policy";
 import "./core-reducers";
+import { defineOwnedEntryAccessor } from "./entry-ownership";
 import {
 	type CompactionEntry,
+	type ReadonlyCompactionEntry,
+	type ReadonlyResumeRecord,
 	RESUME_RECORD_VERSION,
 	type ResumeCarriedEntry,
 	type ResumeIdFilter,
@@ -108,7 +111,7 @@ export interface ResumeRecordSource {
 	/** Search a private decode of a base state for literals, including encoded copied text; never change the state. */
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
-	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
+	readonly baseProvenanceInvalid?: (base: ReadonlyCompactionEntry) => boolean;
 	/** Overrides {@link RESUME_RECORD_MAX_SPAN_ENTRIES}; for tests. */
 	readonly maxSpanEntries?: number;
 }
@@ -320,7 +323,9 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	};
 }
 
-export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {
+export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined;
+export function recordWithinCap(record: ReadonlyResumeRecord): ReadonlyResumeRecord | undefined;
+export function recordWithinCap(record: ReadonlyResumeRecord): ReadonlyResumeRecord | undefined {
 	const idSet = record.ids;
 	const bytes = jsonBytes(record);
 	if (bytes <= RESUME_RECORD_MAX_BYTES) return record;
@@ -407,7 +412,7 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
  * `expected.deferDeclarations` admits only the wire shape before extension binding; it never authorizes state reads.
  */
 export function readResumeRecord(
-	compaction: CompactionEntry,
+	compaction: Pick<ReadonlyCompactionEntry, "resume">,
 	sessionId?: string,
 	expected?: ResumeRecordValidation,
 ): ResumeRecord | undefined {
@@ -489,7 +494,7 @@ class IdSetWriter {
  * and for a few others (about 0.8% for each full filter). The filters are
  * decoded once, here.
  */
-export function readResumeIdSet(ids: ResumeIdSet): (id: string) => boolean {
+export function readResumeIdSet(ids: NonNullable<ReadonlyResumeRecord["ids"]>): (id: string) => boolean {
 	const filters = ids.filters.map(filter => Buffer.from(filter.bits, "base64"));
 	return id => {
 		const h1 = Bun.hash.murmur32v3(id, 0);
@@ -514,7 +519,7 @@ export function readResumeIdSet(ids: ResumeIdSet): (id: string) => boolean {
 function cutOf(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
+	compaction: ReadonlyCompactionEntry,
 	compactionIndex: number,
 ): Cut | undefined {
 	const pathIndex = compactionKeptStart(path, compaction, compactionIndex);
@@ -538,7 +543,7 @@ function previousRecord(
 	now: number,
 	expected: { readonly sessionId: string; readonly rules: string },
 	limit: number,
-): { compaction: CompactionEntry; record: ResumeRecord; cut: Cut } | number | undefined {
+): { compaction: ReadonlyCompactionEntry; record: ResumeRecord; cut: Cut } | number | undefined {
 	let past: number | undefined;
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
@@ -571,7 +576,7 @@ function leftOutForSpan(span: number, limit: number, compactionId: string): unde
  * The parts of `record` that took it past its cap, `bytes` of JSON text: the largest kinds of copies, reducer states
  * and the id set whose leaving out would bring it within the cap, each with its bytes.
  */
-function overflowedKinds(record: ResumeRecord, bytes: number): string[] {
+function overflowedKinds(record: ReadonlyResumeRecord, bytes: number): string[] {
 	const byKind = new Map<string, number>();
 	for (const carried of record.carried) {
 		const kind = carryKindOf(carried.entry);
@@ -597,11 +602,11 @@ function overflowedKinds(record: ResumeRecord, bytes: number): string[] {
  * compaction is written without its record.
  */
 export function refreshedResumeRecord(
-	record: ResumeRecord,
+	record: ReadonlyResumeRecord,
 	held: (id: string) => SessionEntry | undefined,
 	copy: (entry: SessionEntry) => SessionEntry,
 	changedBeforeCut: boolean,
-): ResumeRecord | undefined {
+): ReadonlyResumeRecord | undefined {
 	if (changedBeforeCut) return undefined;
 	return {
 		...record,
@@ -626,20 +631,20 @@ export function holdResumeRecord(compaction: CompactionEntry, record: ResumeReco
 	const held = fields as ResumeRecord;
 	let bytes = Bun.deflateSync(Buffer.from(stringifyDeepJson(carried) ?? "[]", "utf8"));
 	let parsed: WeakRef<ResumeCarriedEntry[]> | undefined;
-	Object.defineProperty(held, "carried", {
-		enumerable: true,
-		configurable: true,
-		get: () => {
+	defineOwnedEntryAccessor(
+		held,
+		"carried",
+		() => {
 			const read = parsed?.deref();
 			if (read) return read;
 			const list = JSON.parse(Buffer.from(Bun.inflateSync(bytes)).toString("utf8")) as ResumeCarriedEntry[];
 			parsed = new WeakRef(list);
 			return list;
 		},
-		set: (list: ResumeCarriedEntry[]) => {
+		(list: ResumeCarriedEntry[]) => {
 			bytes = Bun.deflateSync(Buffer.from(stringifyDeepJson(list) ?? "[]", "utf8"));
 			parsed = undefined;
 		},
-	});
+	);
 	compaction.resume = held;
 }

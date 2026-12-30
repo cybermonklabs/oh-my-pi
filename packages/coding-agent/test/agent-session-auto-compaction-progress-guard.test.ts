@@ -13,6 +13,7 @@ import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/exte
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { INCOMPLETE_RECOVERY_MAX_RETRIES } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -1055,13 +1056,17 @@ describe("AgentSession auto-compaction progress guard", () => {
 				if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
 			});
 			const truncated = lengthStop([{ type: "text", text: "half an answer" }]);
+			const admitted = structuredClone(truncated);
 
 			await endTurn(truncated);
 
 			expect(handoffSpy).not.toHaveBeenCalled();
 			expect(continueSpy).not.toHaveBeenCalled();
 			expect(warnings.some(message => /output limit/.test(message))).toBe(true);
-			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
+			expect(snapshotEntryValue(sessionManager.getBranch().at(-1))).toMatchObject({
+				type: "message",
+				message: admitted,
+			});
 			expect(session.agent.state.messages).toContain(truncated);
 		});
 
@@ -1130,12 +1135,16 @@ describe("AgentSession auto-compaction progress guard", () => {
 					.mockResolvedValue("handoff document");
 				const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 				const truncated = lengthStop([{ type: "text", text: "half an answer" }]);
+				const admitted = structuredClone(truncated);
 
 				await endTurn(truncated);
 
 				expect(handoffSpy).not.toHaveBeenCalled();
 				expect(continueSpy).not.toHaveBeenCalled();
-				expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
+				expect(snapshotEntryValue(sessionManager.getBranch().at(-1))).toMatchObject({
+					type: "message",
+					message: admitted,
+				});
 				expect(session.agent.state.messages).toContain(truncated);
 			});
 		});

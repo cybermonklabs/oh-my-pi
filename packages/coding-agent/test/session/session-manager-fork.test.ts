@@ -65,7 +65,7 @@ async function createSessionWithArtifacts(root: string): Promise<{
 /** Load a session file's transcript entries, dropping the non-entry session header. */
 async function loadHistory(file: string): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(file);
-	return entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+	return entries.filter(entry => entry.type !== "session") as SessionEntry[];
 }
 
 describe("SessionManager.forkFrom", () => {

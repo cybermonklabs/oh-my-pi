@@ -16,6 +16,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import {
+	assertSessionCanDispatch,
+	sessionObserverErrorMessage,
+	sessionDispatchSite,
+} from "@oh-my-pi/pi-utils/session-publication";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
@@ -93,7 +98,6 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	UsageReport,
-	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, runInModelCallScope, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
@@ -575,8 +579,10 @@ import {
 	type SessionAdvisorsHost,
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import { snapshotEntryValue } from "./entry-ownership";
 import {
 	buildSessionContext,
+	snapshotSessionContext,
 	getRestorableSessionModels,
 	isOrphanedSyntheticResult,
 	isTranscriptEntry,
@@ -1943,6 +1949,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: PersistedMessageKeys | undefined;
+	#liveAssistantEntryIds = new WeakMap<AssistantMessage, string>();
 	#settlingJournalCapture?: AssistantMessage;
 	#interruptedCaptureResults?: {
 		promptGeneration: number;
@@ -3773,7 +3780,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
-			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
+			persistedAssistantEntryId: message =>
+				this.#liveAssistantEntryIds.get(message) ??
+				(message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, previousModel, options) =>
@@ -6157,6 +6166,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		assertSessionCanDispatch(sessionDispatchSite("AgentSession.#emit"));
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
 		for (const l of this.#eventListeners) {
@@ -6166,29 +6176,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// attach a catch so a rejection does not become an unhandled rejection.
 				if (isPromise(result)) {
 					result.catch(err => {
-						logger.warn("AgentSession listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
+						logger.warn("AgentSession listener rejected", { error: sessionObserverErrorMessage(err) });
 					});
 				}
 			} catch (err) {
-				logger.warn("AgentSession listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+				logger.warn("AgentSession listener threw", { error: sessionObserverErrorMessage(err) });
 			}
 		}
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
+		assertSessionCanDispatch(sessionDispatchSite("AgentSession.#emitRunState"));
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
 			} catch (error) {
-				logger.warn("AgentSession run-state listener threw", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+				logger.warn("AgentSession run-state listener threw", { error: sessionObserverErrorMessage(error) });
 			}
 		}
 	}
@@ -6710,7 +6715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
-			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
+			this.#liveAssistantEntryIds.set(message, entryId);
 		}
 		const key = sessionMessagePersistenceKey(message);
 		if (wasFresh && cache && key) {
@@ -7522,14 +7527,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Backfill the checkpoint entry id now that the toolResult entry is
 					// persisted. #checkpointState was set synchronously pre-await (with a
 					// null entry id) so an immediate `rewind` still finds an active
-					// checkpoint; locate the toolResult's own entry by identity since the
+					// checkpoint; locate the tool result by its recorded key since the
 					// transient reminder entry follows it (last-entry would branch-cut the
 					// reminder instead of leaving it on the active path).
 					const entries = this.sessionManager.getEntries();
+					const key = sessionMessagePersistenceKey(event.message);
 					let checkpointEntryId: string | null = null;
 					for (let i = entries.length - 1; i >= 0; i--) {
 						const entry = entries[i];
-						if (entry.type === "message" && entry.message === event.message) {
+						if (
+							key !== undefined &&
+							entry.type === "message" &&
+							sessionMessagePersistenceKey(entry.message) === key
+						) {
 							checkpointEntryId = entry.id;
 							break;
 						}
@@ -7637,7 +7647,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A lookup that produced no key sent nothing to reject: the turn retries
 			// it, and wiping the stored credential would make that retry fail.
 			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
-				const errorId = AIError.classifyMessage(msg);
+				const errorId = AIError.classifyMessage({ ...msg });
 				const isConcurrencyCap =
 					AIError.parseRateLimitReason(msg.errorMessage ?? "", msg.errorRetryAfterMs) === "CONCURRENT_LIMIT";
 				if (
@@ -9910,11 +9920,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifySessionChangeCallbacks(): void {
+		assertSessionCanDispatch(sessionDispatchSite("AgentSession.#notifySessionChangeCallbacks"));
 		for (const callback of Array.from(this.#sessionChangeCallbacks)) {
 			try {
 				callback();
 			} catch (error) {
-				logger.warn("Session change callback failed", { error: String(error) });
+				logger.warn("Session change callback failed", { error: sessionObserverErrorMessage(error) });
 			}
 		}
 	}
@@ -15347,7 +15358,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a steer that fired before the dialog opened keeps its natural queue
 	 * position instead of riding the promotion.
 	 */
-	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
+	// The queue owns pending messages. Arrival history must release delivered bodies when compaction cuts them.
+	#steeringArrivalPendingGroups: { seq: number; group: readonly WeakRef<AgentMessage>[] }[] = [];
 	/** Monotonic count of steering arrivals fired so far; see the field above. */
 	#steeringArrivalFireCount = 0;
 	/**
@@ -15399,8 +15411,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Entries at or below the boundary are consumed-or-stale for every
 		// future reader (a later gate snapshots a count at least this
 		// high); entries above it are this window's, in admission order.
-		const inWindow = pending.filter(entry => entry.seq > boundary).map(entry => entry.group);
-		return inWindow.length > 0 ? inWindow.flat() : undefined;
+		const inWindow: AgentMessage[] = [];
+		for (const { seq, group } of pending) {
+			if (seq <= boundary) continue;
+			for (const ref of group) {
+				const message = ref.deref();
+				if (message) inWindow.push(message);
+			}
+		}
+		return inWindow.length > 0 ? inWindow : undefined;
 	}
 
 	/** Record an admitted steering group and arm the next arrival signal. */
@@ -15421,7 +15440,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > oldest);
 		}
-		this.#steeringArrivalPendingGroups.push({ seq: ++this.#steeringArrivalFireCount, group: admitted });
+		this.#steeringArrivalPendingGroups.push({
+			seq: ++this.#steeringArrivalFireCount,
+			group: admitted.map(message => new WeakRef(message)),
+		});
 		this.#steeringArrivalController = new AbortController();
 		previous.abort();
 	}
@@ -16858,9 +16880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link SteerOptions.onTaken}: a run took `message`, a queued steer, into its context. Taken, it is no
-	 * longer queued, so what only matched it in the queue goes too: its session entry keeps the message object
-	 * for the session's life, and a raw text kept for it would hold its body after the entry moved the body to
-	 * the cold store, behind a compaction.
+	 * longer queued, so its queue matching metadata can go too.
 	 */
 	#reportQueuedMessageTaken(message: AgentMessage): void {
 		this.#queuedMessageRawText.delete(message);
@@ -18490,7 +18510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				answered.add(entry.message.toolCallId);
 				continue;
 			}
-			if (entry.message.role === "assistant") batch = entry.message;
+			if (entry.message.role === "assistant") batch = snapshotEntryValue(entry.message);
 			break;
 		}
 		const pending = new Set<string>();
@@ -20731,8 +20751,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
 			this.#settleDiscardedIrcRecords(previousIrcPending);
 			if (modelFallbackWarning) {
-				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
-				else this.emitNotice("warning", modelFallbackWarning);
+				if (options?.onModelFallback) {
+					assertSessionCanDispatch(sessionDispatchSite("onModelFallback"));
+					options.onModelFallback(modelFallbackWarning);
+				} else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) this.#recordActivation();
 			return true;
@@ -21718,7 +21740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return result;
 	}
 
-	#extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
+	#extractUserMessageText(content: string | readonly { type: string; text?: string }[]): string {
 		if (typeof content === "string") return content;
 		if (Array.isArray(content)) {
 			return content
@@ -21732,7 +21754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Image parts of a stored user request, in submission order — index N-1 backs the
 	 *  `[Image #N]` marker in the message text, so restoring them alongside the text keeps
 	 *  positional markers resolvable on resubmit. */
-	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
+	#extractUserMessageImages(content: string | readonly (TextContent | ImageContent)[]): ImageContent[] {
 		if (!Array.isArray(content)) return [];
 		return content.filter((c): c is ImageContent => c.type === "image");
 	}
@@ -22535,7 +22557,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const subagentRoot = sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -6) : undefined;
 		let subagentCount = 0;
 		for (const [key, sub] of Object.entries(subSessions)) {
-			const context = deobfuscateSessionContext(buildSessionContext(sub.entries, sub.leafId), this.#obfuscator);
+			const context = deobfuscateSessionContext(
+				snapshotSessionContext(buildSessionContext(sub.entries, sub.leafId)),
+				this.#obfuscator,
+			);
 			const liveRef = subagentRoot
 				? liveByFile.get(path.resolve(path.join(subagentRoot, ...key.split("/")) + ".jsonl"))
 				: undefined;

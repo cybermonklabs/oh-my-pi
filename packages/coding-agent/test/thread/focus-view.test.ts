@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * The TUI's focused-agent view over a session homed on a subagent worker: the
  * real focus controller, composer submit path, and status line drive the main
@@ -8,7 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { type AgentMessage, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -113,7 +114,7 @@ function mirrorOf(id: string): RemoteAgentSession {
 	return session;
 }
 
-function textOf(message: AgentMessage | null | undefined): string {
+function textOf(message: ReadonlyAgentMessage | null | undefined): string {
 	if (!message || !("content" in message)) return "";
 	const content: unknown = message.content;
 	if (typeof content === "string") return content;

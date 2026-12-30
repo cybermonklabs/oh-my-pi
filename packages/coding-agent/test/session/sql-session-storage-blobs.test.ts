@@ -1,3 +1,4 @@
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 /**
  * Under SQL session storage a blob a session references and cannot draw
  * again is kept in `<table>_blobs` as well as in the local blob store, so a
@@ -793,7 +794,7 @@ describe("session blobs in the SQL session storage", () => {
 				await writeSession(db);
 				await fsp.rm(getBlobsDir(), { recursive: true, force: true });
 				const storage = await db.open();
-				const entries: FileEntry[] = [
+				const entries: FileEntryDraft[] = [
 					{
 						type: "message",
 						id: "foreign1",
@@ -804,7 +805,7 @@ describe("session blobs in the SQL session storage", () => {
 							content: [{ type: "image", data: `blob:sha256:${IMAGE_HASH}`, mimeType: "image/png" }],
 							timestamp: 1,
 						},
-					} as FileEntry,
+					} as FileEntryDraft,
 				];
 				resolveBlobRefsInEntriesSync(entries, new BlobStore(getBlobsDir(), storage.blobTier));
 				const image = () => {

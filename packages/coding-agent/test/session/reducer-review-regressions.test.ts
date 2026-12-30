@@ -242,10 +242,13 @@ it("version 1 states that already lost a live cooldown are refused rather than c
 	const session = SessionManager.inMemory();
 	session.appendCustomEntry("model-cooldown", { route: "anthropic/a", untilMs: NOW + 50 * HOUR });
 	const first = compact(session, "kept");
-	first.resume!.version = 1;
-	first.resume!.reducers.states[sessionFactsReducer.id] = Buffer.from(
-		Bun.zstdCompressSync(Buffer.from(JSON.stringify(sessionFactsReducer.init()))),
-	).toString("base64");
+	session.updateEntryBody(first.id, draft => {
+		if (draft.type !== "compaction") throw new Error("Expected a compaction");
+		draft.resume!.version = 1;
+		draft.resume!.reducers.states[sessionFactsReducer.id] = Buffer.from(
+			Bun.zstdCompressSync(Buffer.from(JSON.stringify(sessionFactsReducer.init()))),
+		).toString("base64");
+	});
 	expect(readResumeRecord(first, session.getSessionId())).toBeUndefined();
 	const { tail, tailPath } = recordTail(session, first.id);
 	expect(() =>
@@ -346,9 +349,12 @@ it("a recreated unowned host declaration consumes its valid record, while a chan
 	const session = SessionManager.inMemory();
 	for (let n = 0; n < 3; n++) session.appendCustomEntry(kind, { n });
 	const cut = compact(session, "kept");
-	cut.resume!.reducers.states[kind] = Buffer.from(
-		Bun.zstdCompressSync(Buffer.from(JSON.stringify({ count: 100 }))),
-	).toString("base64");
+	session.updateEntryBody(cut.id, draft => {
+		if (draft.type !== "compaction") throw new Error("Expected a compaction");
+		draft.resume!.reducers.states[kind] = Buffer.from(
+			Bun.zstdCompressSync(Buffer.from(JSON.stringify({ count: 100 }))),
+		).toString("base64");
+	});
 	const { tail, tailPath } = recordTail(session, cut.id);
 	const current = declaration();
 	expect(registry.readSessionReducer(current, tail, tailPath, Date.now(), undefined, session.getSessionId())).toBe(

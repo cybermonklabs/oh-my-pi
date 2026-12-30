@@ -1,3 +1,5 @@
+import { transcriptMessageKey } from "../session/entry-ownership";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
@@ -1526,7 +1528,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, ToolExecutionHandle>();
-	transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+	transcriptMessageComponents = new WeakMap<object, Component>();
 	pendingBashComponents: PresentedBlock<BashExecutionComponent>[] = [];
 	bashComponent: BashExecutionComponent | undefined = undefined;
 	pendingPythonComponents: PresentedBlock<EvalExecutionComponent>[] = [];
@@ -5181,10 +5183,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		// session entries for the whole session, so entries for compacted-away
 		// history would otherwise pin their components' rendered layout caches
 		// forever — exactly the memory a collapsed compaction used to release.
-		const retained = new WeakMap<AgentMessage, Component>();
+		const retained = new WeakMap<object, Component>();
 		for (const message of context.messages) {
-			const component = this.transcriptMessageComponents.get(message);
-			if (component) retained.set(message, component);
+			const key = transcriptMessageKey(message);
+			const component = this.transcriptMessageComponents.get(key);
+			if (component) retained.set(key, component);
 		}
 		this.transcriptMessageComponents = retained;
 		this.renderSessionContext(context, {
@@ -9070,7 +9073,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// replay building a replacement in a detached container stops first, so the
 		// clear empties the container on screen.
 		this.#uiHelpers.clearHistoricalReplay();
-		this.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+		this.transcriptMessageComponents = new WeakMap<object, Component>();
 		this.chatContainer.dispose();
 		this.chatContainer.clear();
 		this.#commandController.clearCommandReport();
@@ -9447,7 +9450,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.ui.requestRender();
 	}
 
-	truncateTranscriptFromMessage(message: AgentMessage): boolean {
+	truncateTranscriptFromMessage(message: ReadonlyAgentMessage): boolean {
 		return this.#uiHelpers.truncateTranscriptFromMessage(message);
 	}
 

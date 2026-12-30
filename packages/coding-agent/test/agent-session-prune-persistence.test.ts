@@ -1,7 +1,10 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
+import { registerMessageCacheInvalidator } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Context, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -11,6 +14,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -99,6 +103,54 @@ class InstrumentedFileSessionStorage extends FileSessionStorage {
  * same message content as the live agent state.
  */
 describe("AgentSession per-turn prune persistence", () => {
+	it("advances the body revision before post-turn prune observers run", async () => {
+		const result = sessionManager
+			.getEntries()
+			.find(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "toolResult" &&
+					entry.message.toolCallId === BIG_CALL_ID,
+			);
+		if (result?.type !== "message") throw new Error("missing seeded tool result");
+		const before = sessionManager.bodyRevision;
+		const seen: unknown[] = [];
+		const unsubscribe = registerMessageCacheInvalidator(message => {
+			if (message !== result.message || message.role !== "toolResult") return;
+			seen.push([sessionManager.bodyRevision > before, message.content, typeof message.prunedAt]);
+		});
+		try {
+			await session.prompt("Finish the turn.");
+		} finally {
+			unsubscribe();
+		}
+		expect(seen).toEqual([[true, [{ type: "text", text: USELESS_NOTICE }], "number"]]);
+		expect(liveResultText()).toBe(USELESS_NOTICE);
+	});
+
+	it("advances the body revision before image-removal observers run", async () => {
+		const id = sessionManager.appendMessage({
+			role: "user",
+			timestamp: 1,
+			content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+		});
+		const entry = sessionManager.getEntry(id);
+		if (entry?.type !== "message") throw new Error("missing image entry");
+		const before = sessionManager.bodyRevision;
+		const seen: unknown[] = [];
+		const unsubscribe = registerMessageCacheInvalidator(message => {
+			if (message !== entry.message || message.role !== "user") return;
+			const hasImage = typeof message.content !== "string" && message.content.some(block => block.type === "image");
+			seen.push([sessionManager.bodyRevision > before, hasImage]);
+		});
+		try {
+			expect((await session.dropImages()).removed).toBe(1);
+		} finally {
+			unsubscribe();
+		}
+		expect(seen).toEqual([[true, false]]);
+	});
+
 	let tempDir: TempDir;
 	let session: AgentSession;
 	let sessionManager: SessionManager;
@@ -240,7 +292,7 @@ describe("AgentSession per-turn prune persistence", () => {
 	}
 
 	/** Text content of the tool result answering `toolCallId` among `messages`. */
-	function resultTextIn(messages: readonly AgentMessage[], toolCallId: string): string | undefined {
+	function resultTextIn(messages: readonly ReadonlyAgentMessage[], toolCallId: string): string | undefined {
 		const result = messages.find(candidate => candidate.role === "toolResult" && candidate.toolCallId === toolCallId);
 		if (result?.role !== "toolResult" || !Array.isArray(result.content)) {
 			throw new Error(`Expected tool result ${toolCallId} in the rebuilt messages`);
@@ -439,6 +491,85 @@ describe("AgentSession per-turn prune persistence", () => {
 		}
 	});
 
+	it("warns and continues agent event listeners after an uncoercible throw", () => {
+		const delivered: string[] = [];
+		const first = session.subscribe(event => {
+			if (event.type === "notice" && event.message === "observer fixture") throw Object.create(null);
+		});
+		const second = session.subscribe(event => {
+			if (event.type === "notice") delivered.push(event.message);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			session.emitNotice("info", "observer fixture");
+			expect(delivered).toEqual(["observer fixture"]);
+			expect(warn.mock.calls.filter(([label]) => label === "AgentSession listener threw")).toHaveLength(1);
+		} finally {
+			first();
+			second();
+			warn.mockRestore();
+		}
+	});
+
+	it("reports an uncoercible rejection from an async agent event listener", async () => {
+		const delivered: string[] = [];
+		const first = session.subscribe(async event => {
+			if (event.type === "notice" && event.message === "async observer fixture") throw Object.create(null);
+		});
+		const second = session.subscribe(event => {
+			if (event.type === "notice") delivered.push(event.message);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			session.emitNotice("info", "async observer fixture");
+			await Promise.resolve();
+			expect(delivered).toEqual(["async observer fixture"]);
+			expect(warn.mock.calls.filter(([label]) => label === "AgentSession listener rejected")).toHaveLength(1);
+		} finally {
+			first();
+			second();
+			warn.mockRestore();
+		}
+	});
+
+	it("warns and continues agent run-state listeners after an uncoercible throw", async () => {
+		const delivered: string[] = [];
+		const first = session.subscribeRunState(state => {
+			if (state === "idle") throw Object.create(null);
+		});
+		const second = session.subscribeRunState(state => delivered.push(state));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			await endTurn();
+			expect(delivered).toEqual(["idle"]);
+			expect(warn.mock.calls.filter(([label]) => label === "AgentSession run-state listener threw")).toHaveLength(1);
+		} finally {
+			first();
+			second();
+			warn.mockRestore();
+		}
+	});
+
+	it("warns and continues agent session-change listeners after an uncoercible throw", async () => {
+		const previous = sessionManager.getSessionId();
+		const delivered: string[] = [];
+		const first = session.registerSessionChangeCallback(() => {
+			throw Object.create(null);
+		});
+		const second = session.registerSessionChangeCallback(() => delivered.push(sessionManager.getSessionId()));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect(await session.newSession()).toBe(true);
+			expect(sessionManager.getSessionId()).not.toBe(previous);
+			expect(delivered).toEqual([sessionManager.getSessionId()]);
+			expect(warn.mock.calls.filter(([label]) => label === "Session change callback failed")).toHaveLength(1);
+		} finally {
+			first();
+			second();
+			warn.mockRestore();
+		}
+	});
+
 	describe("advisor across the per-turn prune", () => {
 		const usage = {
 			input: 100,
@@ -533,7 +664,7 @@ describe("AgentSession per-turn prune persistence", () => {
 			// Context rebuilds (secret deobfuscation, display-context rebuilds) hand
 			// the advisor equal clones instead of the objects it last saw, so the
 			// comparison falls through to the fingerprint of the pruned content.
-			session.agent.replaceMessages(structuredClone(session.agent.state.messages));
+			session.agent.replaceMessages(snapshotEntryValue(session.agent.state.messages));
 
 			const resets = await withPrefixResetCount(() => reviewedTurn("turn two"));
 
@@ -837,7 +968,7 @@ describe("AgentSession per-turn prune persistence", () => {
 
 				const kept = sessionManager.getEntry(keptId);
 				const keptMsg = kept?.type === "message" ? kept.message : undefined;
-				expect(keptMsg).toMatchObject({ content: [{ type: "text", text: fileBody }] });
+				expect(snapshotEntryValue(keptMsg)).toMatchObject({ content: [{ type: "text", text: fileBody }] });
 				expect(keptMsg && "prunedAt" in keptMsg ? keptMsg.prunedAt : undefined).toBeUndefined();
 			}, 20_000);
 		});
@@ -882,7 +1013,7 @@ describe("AgentSession per-turn prune persistence", () => {
 				);
 			}
 
-			function toolResult(id: string): ToolResultMessage {
+			function toolResult(id: string): ReadonlyValue<ToolResultMessage> {
 				const entry = sessionManager.getEntry(id);
 				if (entry?.type !== "message" || entry.message.role !== "toolResult") {
 					throw new Error(`Expected tool result entry ${id}`);

@@ -4,7 +4,7 @@
  * the session manager.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { FileEntry } from "./session-entries";
+import type { FileEntry, FileEntryDraft } from "./session-entries";
 
 /** `customType` of the transcript entries that record a session moving between machines. */
 export const SESSION_TRANSFER_MESSAGE_TYPE = "session-transfer";
@@ -21,7 +21,7 @@ export type SessionTransferDetails =
 	| { kind: "forked"; source: string; to: string };
 
 /** Transfer details of `entry`, or `undefined` when it is not a session-transfer marker. */
-export function sessionTransferDetails(entry: FileEntry): SessionTransferDetails | undefined {
+export function sessionTransferDetails(entry: FileEntry | FileEntryDraft): SessionTransferDetails | undefined {
 	if (entry.type !== "custom_message" || entry.customType !== SESSION_TRANSFER_MESSAGE_TYPE) return undefined;
 	const details = entry.details;
 	if (!isRecord(details)) return undefined;
@@ -42,7 +42,9 @@ export function sessionTransferDetails(entry: FileEntry): SessionTransferDetails
 }
 
 /** The latest session-transfer marker in append order, if any. */
-export function lastSessionTransfer(entries: readonly FileEntry[]): SessionTransferDetails | undefined {
+export function lastSessionTransfer(
+	entries: readonly (FileEntry | FileEntryDraft)[],
+): SessionTransferDetails | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const details = sessionTransferDetails(entries[index]);
 		if (details) return details;

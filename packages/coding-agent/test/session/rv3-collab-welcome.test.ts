@@ -36,6 +36,9 @@ function hostContext(): InteractiveModeContext {
 		sessionManager: {
 			getSessionId: () => session.getSessionId(),
 			getCwd: () => "/tmp",
+			get replicationView() {
+				return session.replicationView;
+			},
 			snapshotForReplication: () => session.snapshotForReplication(),
 			getEntry: (id: string) => session.getEntry(id),
 			onEntryAppended: undefined,

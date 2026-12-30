@@ -4,6 +4,7 @@ import {
 	bindPreparedExtensions,
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -335,14 +336,10 @@ it("strictly rejects invalid records for partial reads and folds complete histor
 		const session = SessionManager.inMemory();
 		session.appendMessage({ role: "user", content: "before the cut", timestamp: 1 });
 		const keep = session.appendMessage({ role: "user", content: "retained tail", timestamp: 2 });
-		const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
-		const record = structuredClone(compaction.resume!);
-		corrupt(record);
-		Object.defineProperty(compaction, "resume", {
-			value: record,
-			writable: true,
-			enumerable: true,
-			configurable: true,
+		const compaction = session.appendCompaction("summary", undefined, keep, 100);
+		session.updateEntryBody(compaction, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected a compaction");
+			corrupt(draft.resume!);
 		});
 		const entries = session.getEntries();
 		const path = session.getBranch();
@@ -427,11 +424,13 @@ it("bounds snapshot validation across readers and rechecks changed bytes, valida
 	const session = SessionManager.inMemory();
 	session.appendCredentialPin("provider", "prefix-pin");
 	const keep = session.appendMessage({ role: "user", content: "tail", timestamp: 1 });
-	const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
-	const record = structuredClone(compaction.resume!);
-	compaction.resume = record;
-	const entries = session.getEntries().slice(1);
-	const path = session.getBranch().slice(1);
+	const stored = session.getEntry(session.appendCompaction("summary", undefined, keep, 100))!;
+	const compaction = snapshotEntryDraft(stored);
+	if (compaction.type !== "compaction") throw new Error("Expected a compaction");
+	const record = compaction.resume!;
+	const withFixture = (entry: SessionEntry) => (entry === stored ? compaction : entry);
+	const entries = session.getEntries().slice(1).map(withFixture);
+	const path = session.getBranch().slice(1).map(withFixture);
 	const read = () =>
 		reducerRegistry.readSessionReducer(
 			branchFactsReducer,

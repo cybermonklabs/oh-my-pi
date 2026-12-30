@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findMostRecentSession, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -294,7 +294,7 @@ describe("SessionManager legacy session migration persistence", () => {
 		};
 	}
 
-	function getHeader(entries: FileEntry[]): SessionHeader | undefined {
+	function getHeader(entries: FileEntryDraft[]): SessionHeader | undefined {
 		return entries.find((entry): entry is SessionHeader => entry.type === "session");
 	}
 

@@ -88,6 +88,46 @@ describe("GuestClient frame apply", () => {
 		expect(() => new GuestClient("not a link", "tester")).toThrow();
 	});
 
+	it("ignores transcript broadcasts before welcome and takes the joining cut from its snapshot", () => {
+		const client = new GuestClient(LINK, "joining");
+		const retained = messageEntry("retained", { role: "user", content: "retained at the cut", timestamp: 1 });
+		client.applyFrameForTest({ t: "entry", entry: retained });
+		client.applyFrameForTest({ t: "entry", entry: contentRecord("old-patch", retained.id, "before the cut") });
+		expect(client.getSnapshot().entries).toEqual([]);
+		client.applyFrameForTest(welcomeFrame(1));
+		const later = messageEntry("later", { role: "user", content: "after the cut", timestamp: 2 });
+		client.applyFrameForTest({ t: "entry", entry: later });
+		client.applyFrameForTest(snapshotChunk([retained]));
+		expect(client.getSnapshot().entries.map(entry => entry.id)).toEqual([retained.id, later.id]);
+		expect(userContent(client.getSnapshot().entries[0])).toBe("retained at the cut");
+	});
+
+	it("keeps the previous browser transcript through reconnect and ignores pre-welcome patches", () => {
+		const before = messageEntry("first", { role: "user", content: "before reconnect", timestamp: 1 });
+		const client = liveClient([before]);
+		let socket: CollabSocket | undefined;
+		const connect = vi.spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+			socket = this;
+		});
+		client.connect();
+		connect.mockRestore();
+		if (!socket) throw new Error("Expected the browser transport");
+		const send = vi.spyOn(socket, "send").mockImplementation(() => {});
+		try {
+			socket.onClose?.("fixture reconnect", true);
+			socket.onOpen?.();
+			client.applyFrameForTest({ t: "entry", entry: contentRecord("ignored-patch", before.id, "stale broadcast") });
+			expect(userContent(client.getSnapshot().entries[0])).toBe("before reconnect");
+			client.applyFrameForTest(welcomeFrame(1));
+			const current = messageEntry("first", { role: "user", content: "new snapshot", timestamp: 1 });
+			client.applyFrameForTest(snapshotChunk([current]));
+			expect(userContent(client.getSnapshot().entries[0])).toBe("new snapshot");
+		} finally {
+			send.mockRestore();
+			client.close();
+		}
+	});
+
 	it("welcome populates the snapshot and goes live", () => {
 		const userEntry = messageEntry("e1", { role: "user", content: "hi", timestamp: 1 });
 		const client = liveClient([userEntry]);

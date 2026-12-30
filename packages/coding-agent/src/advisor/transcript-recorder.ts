@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { StoreMaskingBinding } from "../secrets/session-store-mask";
+import { snapshotEntryValue } from "../session/entry-ownership";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
@@ -337,6 +338,7 @@ export class AdvisorTranscriptRecorder {
 			}
 		}
 		const cwd = this.resolveCwd();
+		const snapshot = snapshotEntryValue(persisted);
 		this.#enqueue(async () => {
 			if (file !== this.#file) {
 				await this.#closeManager();
@@ -347,7 +349,7 @@ export class AdvisorTranscriptRecorder {
 				if (this.#storeMasking) this.#manager.setStoreMasking(this.#storeMasking);
 				this.#file = file;
 			}
-			this.#manager?.appendMessage(persisted);
+			this.#manager?.appendMessage(snapshot);
 		});
 	}
 

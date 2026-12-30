@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Report whether a stored session still replays an orphaned synthetic tool
  * result — the shape that got every later turn of a session refused: a
@@ -22,9 +23,9 @@
 import { isSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { applyEntryPatches } from "../src/session/entry-patches";
 import { buildSessionContext } from "../src/session/session-context";
+import type { SessionEntry } from "../src/session/session-entries";
 import { loadEntriesFromFile } from "../src/session/session-loader";
 import { migrateToCurrentVersion } from "../src/session/session-migrations";
-import type { SessionEntry } from "../src/session/session-entries";
 import { applyToolResultPrunes } from "../src/session/tool-result-prunes";
 
 interface Report {
@@ -36,7 +37,7 @@ interface Report {
 	replayedOrphans: number;
 }
 
-function emittedToolCallIds(messages: Iterable<AgentMessage>): Set<string> {
+function emittedToolCallIds(messages: Iterable<ReadonlyAgentMessage>): Set<string> {
 	const ids = new Set<string>();
 	for (const message of messages) {
 		if (message.role !== "assistant") continue;
@@ -47,7 +48,7 @@ function emittedToolCallIds(messages: Iterable<AgentMessage>): Set<string> {
 	return ids;
 }
 
-function countOrphans(messages: AgentMessage[]): { synthetic: number; orphans: number } {
+function countOrphans(messages: readonly ReadonlyAgentMessage[]): { synthetic: number; orphans: number } {
 	const emitted = emittedToolCallIds(messages);
 	let synthetic = 0;
 	let orphans = 0;
@@ -65,7 +66,7 @@ async function inspect(file: string): Promise<Report> {
 	// The records a resume applies, in its order: blanked results, then patched fields (`continued` among them).
 	applyToolResultPrunes(entries);
 	applyEntryPatches(entries);
-	const sessionEntries = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+	const sessionEntries = entries.filter(entry => entry.type !== "session");
 
 	// Stored: every persisted message, with the records applied, and no pairing repair of any kind.
 	const stored: AgentMessage[] = [];
@@ -75,7 +76,7 @@ async function inspect(file: string): Promise<Report> {
 	const onDisk = countOrphans(stored);
 
 	// What the next request would carry: the model-context rebuild.
-	const { messages } = buildSessionContext(sessionEntries);
+	const { messages } = buildSessionContext(sessionEntries as SessionEntry[]);
 	const replayed = countOrphans(messages);
 
 	return {

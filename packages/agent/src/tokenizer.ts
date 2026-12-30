@@ -1,4 +1,5 @@
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
@@ -24,7 +25,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { wrapFileMention } from "./compaction/messages";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
-import type { AgentMessage } from "./types";
+import type { ReadonlyAgentMessage } from "./types";
 
 /**
  * Each count writes a message's tool-call arguments (and replayed server-tool blocks), which are any
@@ -371,7 +372,7 @@ export class Tokenizer {
 	 * and a property-borne cache would ride along the spread. Identity keying
 	 * gives clones a fresh count.
 	 */
-	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
+	#estimates = new WeakMap<ReadonlyAgentMessage, MessageEstimate>();
 
 	/**
 	 * Counts what `streamSimple` sends `model`. Its catalog compat decides
@@ -437,7 +438,7 @@ export class Tokenizer {
 	 * the native remote-compaction probe applies, or the text of the
 	 * {@link imagePlaceholder} the counted input carries in their place.
 	 */
-	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
+	countMessage(message: ReadonlyAgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;
 		if (!isEstimateCacheable(message)) return this.#measureMessage(message, floored, false);
 		const version = messageEstimateVersion(message);
@@ -460,7 +461,7 @@ export class Tokenizer {
 	 * cut as its transcript, with the body moved to a store, and a memo keyed by
 	 * its identity would keep its counts for the session's life.
 	 */
-	forget(message: AgentMessage): void {
+	forget(message: ReadonlyAgentMessage): void {
 		this.#estimates.delete(message);
 	}
 
@@ -473,12 +474,12 @@ export class Tokenizer {
 	 * the end of the transcript counts that turn here. Not memoized: it differs
 	 * from {@link countMessage} only for that one turn.
 	 */
-	countLatestTurn(message: AgentMessage, options?: MessageCountOptions): number {
+	countLatestTurn(message: ReadonlyAgentMessage, options?: MessageCountOptions): number {
 		return this.#measureMessage(message, options?.excludeEncryptedReasoning === true, true);
 	}
 
 	/** Sum of {@link countMessage} over `messages`. */
-	countMessages(messages: readonly AgentMessage[], options?: MessageCountOptions): number {
+	countMessages(messages: readonly ReadonlyAgentMessage[], options?: MessageCountOptions): number {
 		let total = 0;
 		for (const message of messages) total += this.countMessage(message, options);
 		return total;
@@ -505,7 +506,7 @@ export class Tokenizer {
 	 * Claude bills that reasoning when the reader can read it and drops the
 	 * block otherwise, so such a turn counts high rather than low.
 	 */
-	#replaysReasoningNatively(message: AssistantMessage): boolean {
+	#replaysReasoningNatively(message: ReadonlyValue<AssistantMessage>): boolean {
 		const reader = this.#reasoningReader;
 		return (
 			reader !== undefined &&
@@ -523,7 +524,7 @@ export class Tokenizer {
 	 * model, or a `filterReasoningHistory` target) every payload is charged,
 	 * which overcounts a filtering reader's foreign turns.
 	 */
-	#receivesReasoningPayload(message: AssistantMessage): boolean {
+	#receivesReasoningPayload(message: ReadonlyValue<AssistantMessage>): boolean {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
 		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
@@ -536,7 +537,7 @@ export class Tokenizer {
 	 * the provider that produced them, and only that wire sends them. Without a
 	 * reader model every block is charged.
 	 */
-	#receivesServerToolBlocks(message: AssistantMessage): boolean {
+	#receivesServerToolBlocks(message: ReadonlyValue<AssistantMessage>): boolean {
 		const reader = this.#model;
 		return (
 			reader === undefined ||
@@ -552,7 +553,7 @@ export class Tokenizer {
 	 * model. A replay whose backend reported no reasoning tokens counts at the
 	 * signature price `countMessage` gives it.
 	 */
-	replayedReasoningTokens(messages: readonly AgentMessage[]): number {
+	replayedReasoningTokens(messages: readonly ReadonlyAgentMessage[]): number {
 		let total = 0;
 		for (const message of messages) {
 			if (message.role !== "assistant") continue;
@@ -565,7 +566,7 @@ export class Tokenizer {
 		return total;
 	}
 
-	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+	#measureMessage(message: ReadonlyAgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		const appTokens = this.#measureAppMessage(message);
 		if (appTokens !== undefined) return appTokens;
 		const fragments: string[] = [];
@@ -759,7 +760,7 @@ export class Tokenizer {
 	 * truncation notices) and the newline joining one mentioned file to the next
 	 * add a few tokens per message that this leaves out.
 	 */
-	#measureAppMessage(message: AgentMessage): number | undefined {
+	#measureAppMessage(message: ReadonlyAgentMessage): number | undefined {
 		const role: string = message.role;
 		const execution = role === "bashExecution" || role === "pythonExecution";
 		if (!execution && role !== "fileMention") return undefined;
@@ -803,7 +804,7 @@ export class Tokenizer {
 	 * payload sanitizes to nothing, and a cold session rebuilds the turn without
 	 * its reasoning, so those send no reasoning and no signature (0).
 	 */
-	#replayedReasoningTokens(message: AssistantMessage): number | null | undefined {
+	#replayedReasoningTokens(message: ReadonlyValue<AssistantMessage>): number | null | undefined {
 		// A payload this reader does not own is not native history at all: the turn
 		// is rebuilt from its blocks, and its signatures are priced below.
 		if (!getNativeResponsesHistoryItems(message, this.#reasoningReader)) return undefined;

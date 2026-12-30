@@ -17,6 +17,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -1006,7 +1007,7 @@ describe("pi.sendUserInput", () => {
 				.filter(entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE);
 			expect(descriptionsInTranscript).toHaveLength(shared || deliversSurvivor ? 1 : 0);
 			if (shared || deliversSurvivor) {
-				expect(descriptionsInTranscript[0]).toMatchObject({
+				expect(snapshotEntryValue(descriptionsInTranscript[0])).toMatchObject({
 					content: [{ type: "text", text: `<image path="${imageUrl}">\n${ownerDescription}\n</image>` }],
 				});
 			}
@@ -1209,7 +1210,7 @@ describe("pi.sendUserInput", () => {
 						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
 					);
 				expect(notices).toHaveLength(1);
-				expect(notices[0]).toMatchObject({
+				expect(snapshotEntryValue(notices[0])).toMatchObject({
 					content: [
 						{ type: "text", text: expect.stringContaining(keptUrl) },
 						{ type: "text", text: expect.stringContaining(blockedUrl) },

@@ -3,7 +3,7 @@ import { applyEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
-import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
+import type { FileEntryDraft, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
 import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
@@ -34,7 +34,7 @@ type RpcSubagentOutput = (frame: RpcSubagentFrame) => void;
 
 const MAX_RETAINED_TRANSCRIPT_REFERENCES = 256;
 
-function isSessionMessageEntry(entry: FileEntry): entry is SessionMessageEntry {
+function isSessionMessageEntry(entry: FileEntryDraft): entry is SessionMessageEntry {
 	return entry.type === "message";
 }
 

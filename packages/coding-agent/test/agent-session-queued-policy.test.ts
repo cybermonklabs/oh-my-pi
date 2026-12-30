@@ -33,6 +33,7 @@ import {
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -652,7 +653,7 @@ describe("queued user delivery policy", () => {
 			["new base draft"],
 		]);
 		expect(preparedContexts(manager)).toEqual([`context:${task}`]);
-		expect(manager.getEntries().findLast(entry => entry.type === "session_init")).toMatchObject({
+		expect(snapshotEntryValue(manager.getEntries().findLast(entry => entry.type === "session_init"))).toMatchObject({
 			systemPrompt: ["new base draft"],
 		});
 	});

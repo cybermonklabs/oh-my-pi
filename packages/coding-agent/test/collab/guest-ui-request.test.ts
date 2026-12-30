@@ -466,7 +466,9 @@ function makeHostContext(): InteractiveModeContext {
 		sessionManager: {
 			getSessionId: () => "sess-proto",
 			getCwd: () => "/tmp",
+			replicationView: 0,
 			snapshotForReplication: () => ({
+				isCurrent: () => true,
 				header: { type: "session", id: "sess-proto", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),

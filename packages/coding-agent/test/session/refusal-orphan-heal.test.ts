@@ -118,7 +118,7 @@ function anthropicModel(): Model<"anthropic-messages"> {
 async function loadFixture(file: string): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(path.join(FIXTURES, file), undefined, { throwIfMissing: true });
 	migrateToCurrentVersion(entries);
-	return entries.filter((candidate): candidate is SessionEntry => candidate.type !== "session");
+	return entries.filter(candidate => candidate.type !== "session") as SessionEntry[];
 }
 
 describe("synthetic tool result content", () => {

@@ -22,6 +22,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
@@ -1351,6 +1352,7 @@ export interface CustomAgentMessages {
  * type safety and compatibility with the base LLM messages.
  */
 export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
+export type ReadonlyAgentMessage = ReadonlyValue<AgentMessage>;
 
 /**
  * Agent state containing all configuration and conversation data.

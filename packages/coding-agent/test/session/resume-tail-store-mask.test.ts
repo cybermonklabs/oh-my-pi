@@ -19,7 +19,7 @@ import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-
 import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry, FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { CompactionEntry, FileEntry, FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	decodeReducerState,
@@ -165,10 +165,10 @@ function omissions(): number {
 	return Object.values(SessionManager.storeMaskRecordOmissions).reduce((sum, value) => sum + value, 0);
 }
 
-function rows(text: string): FileEntry[] {
+function rows(text: string): FileEntryDraft[] {
 	return text.split("\n").flatMap(line => {
 		try {
-			const entry = JSON.parse(line) as FileEntry;
+			const entry = JSON.parse(line) as FileEntryDraft;
 			return entry.type === "session" || typeof entry.id === "string" ? [entry] : [];
 		} catch {
 			return [];
@@ -188,7 +188,7 @@ function noRaw(value: unknown, secrets: readonly string[] = [SECRET, JOINED]): v
 }
 
 /** `entry` without its compaction's resume record: what a line holds besides the record. */
-function withoutResume(entry: FileEntry | undefined): unknown {
+function withoutResume(entry: FileEntry | FileEntryDraft | undefined): unknown {
 	if (entry?.type !== "compaction") return entry;
 	const { resume: _resume, ...rest } = entry;
 	return rest;
@@ -536,12 +536,62 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				return id;
 			});
 			const stored = (await store.storage.readText(store.target))!;
+			expect(manager.getEntry(id)).toBeDefined();
+			expect(Object.hasOwn(manager.getEntry(id)!, "resume")).toBe(false);
 			expect(record(stored, id).resume).toBeUndefined();
 			expect(SessionManager.storeMaskRecordOmissions["write-epoch"]).toBe(before + 1);
 			noRaw(stored);
 			noRawRecords(stored);
 			await manager.close();
 			await fullParity(store.target, store.storage, dir, configuration, true);
+		}, 120_000);
+
+		it("drops a built checkpoint after the real tail append publishes it without a resume record", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			const prefix = (await store.storage.readText(store.target))!;
+			const before = SessionManager.storeMaskRecordOmissions["write-epoch"];
+			const revision = manager.loadRevision;
+			const built: string[] = [];
+			const appended: string[] = [];
+			const openWriter = store.storage.openWriter.bind(store.storage);
+			vi.spyOn(store.storage, "openWriter").mockImplementation((file, options) => {
+				const entry = manager.getEntries().at(-1);
+				if (entry?.type === "compaction" && entry.resume) built.push(entry.id);
+				const writer = openWriter(file, options);
+				const appendSync = writer.appendSync?.bind(writer);
+				if (!appendSync) throw new Error("Expected a synchronous append method");
+				vi.spyOn(writer, "appendSync")
+					.mockImplementation(line => {
+						appendSync(line);
+						appended.push(line);
+					})
+					.mockImplementationOnce(() => {
+						throw new Error("synthetic tail write failure before any bytes land");
+					});
+				return writer;
+			});
+
+			const id = manager.appendCompaction(`tail summary ${JOINED}`, undefined, data.kept, 100);
+			expect((manager.getEntry(id) as CompactionEntry).resume).toBeDefined();
+			await joinMask(dir);
+			await manager.flush();
+			expect(built).toEqual([id]);
+			expect(appended).toHaveLength(1);
+			const append = appended[0]!;
+			expect(rows(append).map(entry => entry.id)).toEqual([id]);
+			const stored = (await store.storage.readText(store.target))!;
+			expect(stored).toBe(prefix + append);
+			expect(record(append, id).resume).toBeUndefined();
+			const held = manager.getEntry(id);
+			if (held?.type !== "compaction") throw new Error("Expected the appended compaction");
+			expect(Object.hasOwn(held, "resume")).toBe(false);
+			expect(manager.loadRevision).toBe(revision + 1);
+			expect(SessionManager.storeMaskRecordOmissions["write-epoch"]).toBe(before + 1);
+			noRaw(append);
 		}, 120_000);
 
 		it("drops a loaded record during the real full rewrite and leaves no newly masked value in storage", async () => {
@@ -552,8 +602,14 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
 			expect(manager.isHistoryLoaded()).toBe(false);
+			const compaction = manager.getEntry(data.compaction!);
+			if (compaction?.type !== "compaction") throw new Error("Expected held compaction");
+			expect(compaction.resume).toBeDefined();
+			const revision = manager.loadRevision;
 			const before = SessionManager.storeMaskRecordOmissions["rewrite-epoch"];
 			await manager.rewriteEntries();
+			expect(compaction.resume).toBeUndefined();
+			expect(manager.loadRevision).toBeGreaterThan(revision);
 			const stored = (await store.storage.readText(store.target))!;
 			expect(record(stored, data.compaction!).resume).toBeUndefined();
 			expect(SessionManager.storeMaskRecordOmissions["rewrite-epoch"]).toBe(before + 1);

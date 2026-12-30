@@ -13,6 +13,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionReplicationPending } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 interface Fixture {
@@ -32,7 +33,9 @@ function makeFixture(): Fixture {
 	const sessionManager: { onEntryAppended?: (entry: SessionEntry) => void; [key: string]: unknown } = {
 		getSessionId: () => sessionId,
 		getCwd: () => "/tmp/collab-no-peer-test",
+		replicationView: 0,
 		snapshotForReplication: () => ({
+			isCurrent: () => true,
 			header: { type: "session", id: sessionId, timestamp: "2026-07-20T00:00:00Z", cwd: "/tmp/collab-no-peer-test" },
 			entries: [],
 		}),
@@ -125,7 +128,7 @@ describe("collab host with no joined guest", () => {
 		const fixture = makeFixture();
 		const transport = await startHost(fixture);
 		const send = spyOn(transport, "send").mockImplementation(() => {});
-		spyOn(transport, "sendBatch").mockImplementation(() => {});
+		const batch = spyOn(transport, "sendBatch").mockReturnValue(true);
 
 		fixture.emit({ type: "agent_start" });
 		fixture.append(textEntry("before-join"));
@@ -136,16 +139,52 @@ describe("collab host with no joined guest", () => {
 		fixture.append(textEntry("after-join"));
 
 		const types = send.mock.calls.map(([frame]) => frameType(frame));
-		expect(types[0]).toBe("welcome");
+		expect(Array.from(batch.mock.calls[0]![0]).map(frameType)).toEqual(["welcome", "snapshot-chunk"]);
 		expect(types).toContain("event");
 		expect(types).toContain("entry");
+	});
+
+	it("a refused welcome train sends no standalone welcome and registers no peer", async () => {
+		const fixture = makeFixture();
+		const transport = await startHost(fixture);
+		const sent = spyOn(transport, "send").mockImplementation(() => {});
+		const rejected = spyOn(transport, "sendBatch").mockReturnValue(false);
+		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "refused guest" }, 1);
+		expect(Array.from(rejected.mock.calls[0]![0]).map(frameType)).toEqual(["welcome", "snapshot-chunk"]);
+		expect(sent.mock.calls).toEqual([]);
+		expect(host?.participants.map(peer => peer.name)).not.toContain("refused guest");
+	});
+
+	it("refuses an overdue hello to its peer without cancelling another peer's welcome", async () => {
+		const fixture = makeFixture();
+		const transport = await startHost(fixture);
+		const waiting = Promise.withResolvers<void>();
+		spyOn(fixture.ctx.sessionManager, "snapshotForReplication").mockImplementationOnce(() => {
+			throw new SessionReplicationPending(waiting.promise);
+		});
+		const train = spyOn(transport, "sendBatch").mockReturnValue(true);
+		const sent = spyOn(transport, "send").mockImplementation(() => {});
+		vi.useFakeTimers();
+		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "waiting guest" }, 1);
+		expect(host?.participants).toHaveLength(1);
+		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "ready guest" }, 2);
+		expect(host?.participants.map(peer => peer.name)).toContain("ready guest");
+		vi.advanceTimersByTime(25_000);
+		await Promise.resolve();
+		expect(sent.mock.calls).toContainEqual([
+			{ t: "error", message: "Session snapshot was not ready; join again" },
+			1,
+		]);
+		waiting.resolve();
+		expect(train.mock.calls.map(([, peer]) => peer)).toEqual([2]);
+		expect(host?.participants.map(peer => peer.name)).not.toContain("waiting guest");
 	});
 
 	it("re-sends a state that matches the last one sent before the room emptied", async () => {
 		const fixture = makeFixture();
 		const transport = await startHost(fixture);
 		const send = spyOn(transport, "send").mockImplementation(() => {});
-		spyOn(transport, "sendBatch").mockImplementation(() => {});
+		spyOn(transport, "sendBatch").mockReturnValue(true);
 		vi.useFakeTimers();
 		const stateFrames = () => send.mock.calls.filter(([frame]) => frameType(frame) === "state");
 

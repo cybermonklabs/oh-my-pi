@@ -1,4 +1,5 @@
 import type { ImageContent, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { AgentMessage } from "../types";
 
 export interface SessionEntryBase {
@@ -131,7 +132,7 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
 
 export interface CustomCompactionSessionEntries {}
 
-export type SessionEntry =
+export type SessionEntryDraft =
 	| SessionMessageEntry
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
@@ -147,6 +148,8 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| ResetBoundaryEntry
 	| CustomCompactionSessionEntries[keyof CustomCompactionSessionEntries];
+
+export type SessionEntry = ReadonlyValue<SessionEntryDraft>;
 
 export interface ReadonlySessionManager {
 	getBranch(leafId?: string | null): SessionEntry[];

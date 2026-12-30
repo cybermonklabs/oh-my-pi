@@ -13,7 +13,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
-import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
+import type { ForeignSessionInfo, ForeignSessionStore, ForeignTranscript } from "./foreign-session-store";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -167,7 +167,7 @@ function assistantMessage(
 		api: "openai-codex-responses",
 		provider: "openai-codex",
 		model,
-		usage: EMPTY_USAGE,
+		usage: { ...EMPTY_USAGE, cost: { ...EMPTY_USAGE.cost } },
 		stopReason,
 		timestamp,
 	};
@@ -542,132 +542,134 @@ export class CodexSessionStore implements ForeignSessionStore {
 	/** Converts one Codex rollout into a non-persistent OMP session. */
 	async load(info: ForeignSessionInfo): Promise<SessionManager> {
 		if (info.source !== "codex") throw new Error(`Cannot load ${info.source} session with CodexSessionStore`);
-		let records: Record<string, unknown>[];
-		try {
-			records = await readJsonLines(info.path);
-		} catch (error) {
-			throw new Error(`Unable to read Codex session ${info.id} at ${info.path}`, { cause: error });
-		}
-		if (records.length === 0) throw new Error(`Codex session ${info.id} at ${info.path} is empty or malformed`);
-
-		const metadata = records.find(record => record.type === "session_meta" && isRecord(record.payload));
-		const cwd =
-			metadata && isRecord(metadata.payload) ? (stringField(metadata.payload, "cwd") ?? info.cwd) : info.cwd;
-		const manager = SessionManager.inMemory(cwd);
-		const canonical = canonicalTexts(records);
-		const converted: ConvertedRecord[] = [];
-		const toolNames = new Map<string, string>();
-		let model = "codex";
-		let fallbackTimestamp = info.created.getTime();
-		let title = info.title;
-
-		for (const record of records) {
-			const timestamp = timestampMillis(record.timestamp, fallbackTimestamp);
-			fallbackTimestamp = Math.max(fallbackTimestamp + 1, timestamp);
-			if (!isRecord(record.payload)) continue;
-			let item: ConvertedRecord | undefined;
-			if (record.type === "turn_context") {
-				const nextModel = stringField(record.payload, "model");
-				if (nextModel && nextModel !== model) {
-					model = nextModel;
-					item = { model, timestamp };
-				}
-			} else if (record.type === "response_item") {
-				item = convertedResponseItem(record.payload, timestamp, model, toolNames);
-			} else if (record.type === "event_msg") {
-				item = convertedEvent(
-					record.payload,
-					timestamp,
-					model,
-					canonical.users,
-					canonical.assistants,
-					canonical.toolCalls,
-					toolNames,
-				);
-			} else if (record.type === "compacted") {
-				const sourceSummary = stringField(record.payload, "message")?.trim();
-				const rawReplacementHistory = record.payload.replacement_history;
-				const replacementHistory =
-					Array.isArray(rawReplacementHistory) && rawReplacementHistory.every(isRecord)
-						? rawReplacementHistory
-						: undefined;
-				if (sourceSummary || replacementHistory) {
-					const compactionItem = replacementHistory?.findLast(
-						candidate =>
-							(candidate.type === "compaction" && typeof candidate.encrypted_content === "string") ||
-							candidate.type === "compaction_summary",
-					);
-					item = {
-						compaction: {
-							summary: sourceSummary || "Context compacted by Codex.",
-							replacementHistory,
-							compactionItem,
-						},
-						timestamp,
-					};
-				}
-			}
-			if (!item) continue;
-			if (item.rollbackTurns) rollback(converted, item.rollbackTurns);
-			else converted.push(item);
-			if (item.followingMessage) converted.push({ message: item.followingMessage });
-			if (item.title) title = item.title;
-		}
-
-		let parentId: string | null = null;
-		let ordinal = 0;
-		for (const item of converted) {
-			const id = `codex-${(++ordinal).toString(36)}`;
-			const timestamp = new Date(item.message?.timestamp ?? item.timestamp ?? fallbackTimestamp).toISOString();
-			let entry: SessionEntry | undefined;
-			if (item.message) {
-				const messageEntry: SessionMessageEntry = {
-					type: "message",
-					id,
-					parentId,
-					timestamp,
-					message: item.message,
-				};
-				entry = messageEntry;
-			} else if (item.model) {
-				const modelEntry: ModelChangeEntry = {
-					type: "model_change",
-					id,
-					parentId,
-					timestamp,
-					model: `openai-codex/${item.model}`,
-				};
-				entry = modelEntry;
-			} else if (item.compaction) {
-				let preserveData: Record<string, unknown> | undefined;
-				if (item.compaction.replacementHistory) {
-					const remoteCompaction: Record<string, unknown> = {
-						provider: "openai-codex",
-						replacementHistory: item.compaction.replacementHistory,
-					};
-					if (item.compaction.compactionItem) {
-						remoteCompaction.compactionItem = item.compaction.compactionItem;
-					}
-					preserveData = { openaiRemoteCompaction: remoteCompaction };
-				}
-				const compactionEntry: CompactionEntry = {
-					type: "compaction",
-					id,
-					parentId,
-					timestamp,
-					summary: item.compaction.summary,
-					shortSummary: "Imported Codex compaction",
-					firstKeptEntryId: id,
-					tokensBefore: 0,
-					preserveData,
-				};
-				entry = compactionEntry;
-			}
-			if (!entry) continue;
-			manager.ingestReplicatedEntry(entry);
-			parentId = id;
-		}
-		if (title) await manager.setSessionName(title, "auto", "codex-import");
-		return manager;
+		return SessionManager.loadForeignTranscript(info);
 	}
+}
+
+export async function readCodexTranscript(info: ForeignSessionInfo): Promise<ForeignTranscript> {
+	let records: Record<string, unknown>[];
+	try {
+		records = await readJsonLines(info.path);
+	} catch (error) {
+		throw new Error(`Unable to read Codex session ${info.id} at ${info.path}`, { cause: error });
+	}
+	if (records.length === 0) throw new Error(`Codex session ${info.id} at ${info.path} is empty or malformed`);
+
+	const metadata = records.find(record => record.type === "session_meta" && isRecord(record.payload));
+	const cwd = metadata && isRecord(metadata.payload) ? (stringField(metadata.payload, "cwd") ?? info.cwd) : info.cwd;
+	const canonical = canonicalTexts(records);
+	const converted: ConvertedRecord[] = [];
+	const toolNames = new Map<string, string>();
+	let model = "codex";
+	let fallbackTimestamp = info.created.getTime();
+	let title = info.title;
+
+	for (const record of records) {
+		const timestamp = timestampMillis(record.timestamp, fallbackTimestamp);
+		fallbackTimestamp = Math.max(fallbackTimestamp + 1, timestamp);
+		if (!isRecord(record.payload)) continue;
+		let item: ConvertedRecord | undefined;
+		if (record.type === "turn_context") {
+			const nextModel = stringField(record.payload, "model");
+			if (nextModel && nextModel !== model) {
+				model = nextModel;
+				item = { model, timestamp };
+			}
+		} else if (record.type === "response_item") {
+			item = convertedResponseItem(record.payload, timestamp, model, toolNames);
+		} else if (record.type === "event_msg") {
+			item = convertedEvent(
+				record.payload,
+				timestamp,
+				model,
+				canonical.users,
+				canonical.assistants,
+				canonical.toolCalls,
+				toolNames,
+			);
+		} else if (record.type === "compacted") {
+			const sourceSummary = stringField(record.payload, "message")?.trim();
+			const rawReplacementHistory = record.payload.replacement_history;
+			const replacementHistory =
+				Array.isArray(rawReplacementHistory) && rawReplacementHistory.every(isRecord)
+					? rawReplacementHistory
+					: undefined;
+			if (sourceSummary || replacementHistory) {
+				const compactionItem = replacementHistory?.findLast(
+					candidate =>
+						(candidate.type === "compaction" && typeof candidate.encrypted_content === "string") ||
+						candidate.type === "compaction_summary",
+				);
+				item = {
+					compaction: {
+						summary: sourceSummary || "Context compacted by Codex.",
+						replacementHistory,
+						compactionItem,
+					},
+					timestamp,
+				};
+			}
+		}
+		if (!item) continue;
+		if (item.rollbackTurns) rollback(converted, item.rollbackTurns);
+		else converted.push(item);
+		if (item.followingMessage) converted.push({ message: item.followingMessage });
+		if (item.title) title = item.title;
+	}
+
+	const entries: SessionEntry[] = [];
+	let parentId: string | null = null;
+	let ordinal = 0;
+	for (const item of converted) {
+		const id = `codex-${(++ordinal).toString(36)}`;
+		const timestamp = new Date(item.message?.timestamp ?? item.timestamp ?? fallbackTimestamp).toISOString();
+		let entry: SessionEntry | undefined;
+		if (item.message) {
+			const messageEntry: SessionMessageEntry = {
+				type: "message",
+				id,
+				parentId,
+				timestamp,
+				message: item.message,
+			};
+			entry = messageEntry;
+		} else if (item.model) {
+			const modelEntry: ModelChangeEntry = {
+				type: "model_change",
+				id,
+				parentId,
+				timestamp,
+				model: `openai-codex/${item.model}`,
+			};
+			entry = modelEntry;
+		} else if (item.compaction) {
+			let preserveData: Record<string, unknown> | undefined;
+			if (item.compaction.replacementHistory) {
+				const remoteCompaction: Record<string, unknown> = {
+					provider: "openai-codex",
+					replacementHistory: item.compaction.replacementHistory,
+				};
+				if (item.compaction.compactionItem) {
+					remoteCompaction.compactionItem = item.compaction.compactionItem;
+				}
+				preserveData = { openaiRemoteCompaction: remoteCompaction };
+			}
+			const compactionEntry: CompactionEntry = {
+				type: "compaction",
+				id,
+				parentId,
+				timestamp,
+				summary: item.compaction.summary,
+				shortSummary: "Imported Codex compaction",
+				firstKeptEntryId: id,
+				tokensBefore: 0,
+				preserveData,
+			};
+			entry = compactionEntry;
+		}
+		if (!entry) continue;
+		entries.push(entry);
+		parentId = id;
+	}
+	return { cwd, entries, title, titleSource: "auto", titleProvenance: "codex-import" };
 }

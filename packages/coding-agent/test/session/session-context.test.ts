@@ -1,3 +1,5 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -14,7 +16,7 @@ import {
 	CONTINUE_REMINDER_MESSAGE_TYPE,
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
-import type { SessionEntry } from "../../src/session/session-entries";
+import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
 
 const timestamp = "2026-07-09T00:00:00.000Z";
 
@@ -53,9 +55,9 @@ const compactedEntries = [
 	},
 ] satisfies SessionEntry[];
 
-function compactionSummary(messages: AgentMessage[]): CompactionSummaryMessage {
+function compactionSummary(messages: readonly ReadonlyAgentMessage[]): ReadonlyValue<CompactionSummaryMessage> {
 	const summary = messages.find(
-		(message): message is CompactionSummaryMessage => message.role === "compactionSummary",
+		(message): message is ReadonlyValue<CompactionSummaryMessage> => message.role === "compactionSummary",
 	);
 	if (!summary) throw new Error("Expected a compaction summary message");
 	return summary;
@@ -200,7 +202,7 @@ const danglingToolCallEntries = [
 	},
 ] satisfies SessionEntry[];
 
-function danglingCallIds(messages: AgentMessage[]): string[] {
+function danglingCallIds(messages: readonly ReadonlyAgentMessage[]): string[] {
 	const ids: string[] = [];
 	for (const message of messages) {
 		if (message.role !== "assistant") continue;
@@ -266,7 +268,7 @@ function assistantEntry(
 	stopReason: AssistantMessage["stopReason"],
 	text: string,
 	messageTimestamp: number,
-): SessionEntry {
+): SessionMessageEntry {
 	return {
 		type: "message",
 		id,
@@ -348,7 +350,7 @@ function hiddenContinuityEntry(id: string, parentId: string | null): SessionEntr
 	};
 }
 
-function expectUserTail(messages: AgentMessage[], content: string): void {
+function expectUserTail(messages: readonly ReadonlyAgentMessage[], content: string): void {
 	const tail = messages.at(-1);
 	expect(tail?.role).toBe("user");
 	if (tail?.role !== "user") {
@@ -507,7 +509,7 @@ describe("buildSessionContext failed replay tails", () => {
 
 		expect(replies.map(reply => reply[kPersistedSessionEntryId])).toEqual(["aborted", "error", "length", undefined]);
 		expect(replies.map((reply, i) => reply === stored[i])).toEqual([false, false, false, true]);
-		expect(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
+		expect<unknown>(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
 		for (const message of stored) expect(kPersistedSessionEntryId in message).toBe(false);
 	});
 });

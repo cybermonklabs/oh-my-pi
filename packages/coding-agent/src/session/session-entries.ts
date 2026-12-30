@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -212,6 +213,10 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	resume?: ResumeRecord;
 }
 
+export type ReadonlyCompactionEntry = ReadonlyValue<Omit<CompactionEntry, "resume">> & {
+	readonly resume?: ReadonlyResumeRecord;
+};
+
 /**
  * Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only.
  * Version 1 is retired: its records could have lost rollback state and multi-key expiry boundaries, so a reader
@@ -260,6 +265,10 @@ export interface ResumeRecord {
 	ids?: ResumeIdSet;
 	/** The entries of the scope the extensions' carry rules keep (`carryOf` in cold-entry-policy.ts), in file order. */
 	carried: ResumeCarriedEntry[];
+}
+
+export interface ReadonlyResumeRecord extends ReadonlyValue<Omit<ResumeRecord, "carried">> {
+	readonly carried: readonly Readonly<ResumeCarriedEntry>[];
 }
 
 /** An entry a {@link ResumeRecord} carries. */
@@ -503,8 +512,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	startedTurn?: boolean;
 }
 
-/** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
-export type SessionEntry =
+/** An entry under construction or decoded from a transcript before admission. */
+export type SessionEntryDraft =
 	| SessionMessageEntry
 	| ModelUsageEntry
 	| ThinkingLevelChangeEntry
@@ -522,13 +531,19 @@ export type SessionEntry =
 	| CredentialPinEntry
 	| ResetBoundaryEntry;
 
+export type ReadonlyEntryValue<T> = ReadonlyValue<T>;
+
+/** The deeply read-only entry shape returned by session readers. */
+export type SessionEntry = ReadonlyEntryValue<Exclude<SessionEntryDraft, CompactionEntry>> | ReadonlyCompactionEntry;
+export type ManagedSessionEntry = SessionEntry;
+
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */
-export function sessionEntryLeafId(entry: SessionEntry): string | null {
+export function sessionEntryLeafId(entry: Pick<SessionEntry, "id" | "activeLeafId">): string | null {
 	return entry.activeLeafId !== undefined ? entry.activeLeafId : entry.id;
 }
 
 /** Newest entry that selects itself on replay; skips late-usage markers. */
-export function lastSelfSelectedLeafId(entries: readonly SessionEntry[]): string | null {
+export function lastSelfSelectedLeafId(entries: readonly Pick<SessionEntry, "id" | "activeLeafId">[]): string | null {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (sessionEntryLeafId(entry) === entry.id) return entry.id;
@@ -540,7 +555,7 @@ export function lastSelfSelectedLeafId(entries: readonly SessionEntry[]): string
  * Active leaf after replaying entries in file order; an empty or cleared session has no leaf.
  * A captured leaf that no longer exists (rollback, rewrite) falls back to the newest self-selecting entry.
  */
-export function resolveSessionLeafId(entries: readonly SessionEntry[]): string | null {
+export function resolveSessionLeafId(entries: readonly Pick<SessionEntry, "id" | "activeLeafId">[]): string | null {
 	const last = entries.at(-1);
 	if (!last) return null;
 	const leafId = sessionEntryLeafId(last);
@@ -563,18 +578,18 @@ export interface PathFence {
  * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
  * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
  */
-export function branchPath(
-	leaf: SessionEntry,
-	byId: ReadonlyMap<string, SessionEntry>,
-	fence?: PathFence,
-): SessionEntry[] {
-	const path: SessionEntry[] = [];
+export function branchPath<Entry extends Pick<SessionEntry, "id" | "parentId">>(
+	leaf: Entry,
+	byId: ReadonlyMap<string, Entry>,
+	fence?: { crossed(entry: Entry): never },
+): Entry[] {
+	const path: Entry[] = [];
 	const seen = new Set<string>();
-	let current: SessionEntry | undefined = leaf;
+	let current: Entry | undefined = leaf;
 	while (current && !seen.has(current.id)) {
 		seen.add(current.id);
 		path.push(current);
-		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+		const parent: Entry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
 		if (fence && current.parentId && !parent) fence.crossed(current);
 		current = parent;
 	}
@@ -585,10 +600,10 @@ export function branchPath(
  * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
  * A caller that already resolved the leaf of these same entries passes it as `leafId`.
  */
-export function activeBranch(
-	entries: readonly SessionEntry[],
+export function activeBranch<Entry extends Pick<SessionEntry, "id" | "parentId" | "activeLeafId">>(
+	entries: readonly Entry[],
 	leafId: string | null = resolveSessionLeafId(entries),
-): SessionEntry[] {
+): Entry[] {
 	if (leafId === null) return [];
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	const leaf = byId.get(leafId);
@@ -657,9 +672,10 @@ export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readon
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */
 export type FileEntry = SessionHeader | SessionEntry;
+export type FileEntryDraft = SessionHeader | SessionEntryDraft;
 
 /** Physical JSONL entry before slot-aware loaders fold the title slot. */
-export type RawFileEntry = SessionTitleSlotEntry | FileEntry;
+export type RawFileEntry = SessionTitleSlotEntry | FileEntryDraft;
 
 /** Tree node for getTree() - defensive copy of session structure */
 export interface SessionTreeNode {

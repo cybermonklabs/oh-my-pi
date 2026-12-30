@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type {
+	CompactionEntry,
+	SessionEntry,
+	SessionEntryDraft,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { buildResumeRecord, readResumeRecord, readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { addEntryUsage, emptyUsageStatistics, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
@@ -78,9 +82,10 @@ function view(session: SessionManager, compactionId: string) {
 	const fileCut = all.indexOf(path[cut]!);
 	const r = c.resume!;
 	expect(r).toBeDefined();
-	const resumed = clone([...r.carried.map(x => x.entry), ...all.slice(fileCut)]);
-	applyToolResultPrunes(resumed);
-	applyEntryPatches(resumed);
+	const drafts = clone<unknown>([...r.carried.map(x => x.entry), ...all.slice(fileCut)]) as SessionEntryDraft[];
+	applyToolResultPrunes(drafts);
+	applyEntryPatches(drafts);
+	const resumed = drafts as SessionEntry[];
 	const onPath = new Set([...r.carried.filter(x => x.onPath).map(x => x.entry.id), ...path.slice(cut).map(x => x.id)]);
 	const partialPath = resumed.filter(x => onPath.has(x.id));
 	return { all, path, resumed, partialPath, r, fileCut, compactionId };
@@ -310,9 +315,10 @@ describe("resume-record equivalence with independent readers", () => {
 		).toBeUndefined();
 		expect(reducerResumeBase(v.all, v.path, Date.now(), s.getSessionId())).toBeUndefined();
 		// A full read applies the prune and the patch.
-		const full = clone(v.all);
-		applyToolResultPrunes(full);
-		applyEntryPatches(full);
+		const drafts: SessionEntryDraft[] = JSON.parse(JSON.stringify(v.all));
+		applyToolResultPrunes(drafts);
+		applyEntryPatches(drafts);
+		const full = drafts as SessionEntry[];
 		const pathIds = new Set(v.path.map(entry => entry.id));
 		const fullPath = full.filter(entry => pathIds.has(entry.id));
 		expect(s.readReducer(sessionFactsReducer).transfer).toEqual(
@@ -405,8 +411,11 @@ describe("resume-record equivalence with independent readers", () => {
 	it("rejects invalid derived counts instead of composing them into a new record", () => {
 		const s = SessionManager.inMemory();
 		s.appendMessage(user("older entry"));
-		const c1 = s.getEntry(compact(s)) as CompactionEntry;
-		c1.resume!.entryCount = -1;
+		const c1 = compact(s);
+		s.updateEntryBody(c1, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected a compaction");
+			draft.resume!.entryCount = -1;
+		});
 		const c2 = s.getEntry(compact(s)) as CompactionEntry;
 		const v = view(s, c2.id);
 		expect(c2.resume!.entryCount).toBe(v.fileCut);

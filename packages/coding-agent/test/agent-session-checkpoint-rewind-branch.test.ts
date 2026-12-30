@@ -15,6 +15,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -509,7 +510,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		);
 		if (!keptTask) throw new Error("Expected the first-written task result on the active branch");
 		expect(keptAssistant?.copyOf).toBe(originalId);
-		expect(keptAssistant?.type === "message" ? keptAssistant.message : undefined).toMatchObject({
+		expect(snapshotEntryValue(keptAssistant?.type === "message" ? keptAssistant.message : undefined)).toMatchObject({
 			content: [{ type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } }],
 			providerPayload: undefined,
 			usage: replyUsage,

@@ -20,7 +20,7 @@
 
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import type { MessageCountOptions, Tokenizer } from "../tokenizer";
-import type { AgentMessage } from "../types";
+import type { AgentMessage, ReadonlyAgentMessage } from "../types";
 import { calculateContextTokens, hasContextTokenUsage } from "./compaction";
 
 /** A provider usage report that accounts for a prefix of the transcript. */
@@ -40,11 +40,16 @@ export interface TranscriptUsageAnchor {
  * it so a stale-usage rule can never drift between the transcript walkers and
  * the session-entry walkers.
  */
-export function isTranscriptUsageAnchor(message: AgentMessage): message is AssistantMessage {
-	if (message.role !== "assistant") return false;
-	const assistant = message as AssistantMessage;
-	if (assistant.stopReason === "aborted" || assistant.stopReason === "error") return false;
-	return assistant.usage !== undefined && hasContextTokenUsage(assistant.usage);
+export function isTranscriptUsageAnchor<T extends ReadonlyAgentMessage>(
+	message: T,
+): message is Extract<T, { role: "assistant" }> {
+	return (
+		message.role === "assistant" &&
+		message.stopReason !== "aborted" &&
+		message.stopReason !== "error" &&
+		message.usage !== undefined &&
+		hasContextTokenUsage(message.usage)
+	);
 }
 
 /**

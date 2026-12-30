@@ -24,8 +24,7 @@
  */
 import { blankToolResult, type ToolResultPrune } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { EntryPatchTargets } from "./entry-patches";
-import type { FileEntry, SessionEntry } from "./session-entries";
+import type { FileEntry, FileEntryDraft, SessionEntryDraft, SessionHeader } from "./session-entries";
 
 export const TOOL_RESULT_PRUNE_CUSTOM_TYPE = "tool_result_prune";
 
@@ -97,29 +96,49 @@ export function toolResultPruneTargets(entry: FileEntry): string[] {
  * or not a tool result, is skipped with a warning. Returns whether any result
  * was blanked.
  */
-export function applyToolResultPrunes(entries: readonly FileEntry[], targets?: EntryPatchTargets): boolean {
+export function visitToolResultPrunes<
+	Entry extends { readonly id: string; readonly type: string; readonly message?: { readonly role: string } },
+>(
+	entries: readonly (SessionHeader | Entry)[],
+	targets: { get(id: string): Entry | undefined } | undefined,
+	visit: (entry: Entry, result: ToolResultPruneRecord) => void,
+): boolean {
 	let lookup = targets;
 	let blanked = false;
 	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE) continue;
-		if (!isToolResultPruneData(entry.data)) {
+		if (entry.type !== "custom" || !("customType" in entry) || entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+			continue;
+		const data = "data" in entry ? entry.data : undefined;
+		if (!isToolResultPruneData(data)) {
 			logger.warn("Skipping malformed tool-result prune record", { id: entry.id });
 			continue;
 		}
 		if (!lookup) {
-			const byId = new Map<string, SessionEntry>();
-			for (const candidate of entries) if (candidate.type !== "session") byId.set(candidate.id, candidate);
+			const byId = new Map<string, Entry>();
+			for (const candidate of entries) if (candidate.type !== "session") byId.set(candidate.id, candidate as Entry);
 			lookup = byId;
 		}
-		for (const result of entry.data.results) {
+		for (const result of data.results) {
 			const target = lookup.get(result.entryId);
-			if (target?.type !== "message" || target.message.role !== "toolResult") {
+			if (target?.type !== "message" || target.message?.role !== "toolResult") {
 				logger.warn("Tool-result prune record targets no tool result", { id: entry.id, target: result.entryId });
 				continue;
 			}
-			blankToolResult(target.message, result.notice, result.prunedAt);
+			visit(target, result);
 			blanked = true;
 		}
 	}
 	return blanked;
+}
+
+export function applyToolResultPrunes(
+	entries: readonly FileEntryDraft[],
+	targets?: { get(id: string): SessionEntryDraft | undefined },
+	invalidate?: Parameters<typeof blankToolResult>[3],
+): boolean {
+	return visitToolResultPrunes<SessionEntryDraft>(entries, targets, (entry, result) => {
+		if (entry.type === "message" && entry.message.role === "toolResult") {
+			blankToolResult(entry.message, result.notice, result.prunedAt, invalidate);
+		}
+	});
 }

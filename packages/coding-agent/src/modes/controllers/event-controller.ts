@@ -1,3 +1,4 @@
+import { transcriptMessageKey } from "../../session/entry-ownership";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -2239,7 +2240,7 @@ export class EventController {
 				}
 			}
 			if (displayMessage === event.message) {
-				this.ctx.transcriptMessageComponents.set(event.message, this.ctx.streamingComponent);
+				this.ctx.transcriptMessageComponents.set(transcriptMessageKey(event.message), this.ctx.streamingComponent);
 			}
 			this.ctx.streamingComponent = undefined;
 			this.ctx.streamingMessage = undefined;

@@ -45,12 +45,12 @@ import {
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
-import type { AgentMessage } from "../types";
+import type { AgentMessage, ReadonlyAgentMessage } from "../types";
 import {
 	buildAnthropicCompactionInstructions,
 	findAnthropicCompactionCut,
@@ -302,12 +302,9 @@ export function hasContextTokenUsage(usage: Usage): boolean {
  * Get usage from an assistant message if available.
  * Skips aborted and error messages as they don't have valid usage data.
  */
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
-	if (msg.role === "assistant" && "usage" in msg) {
-		const assistantMsg = msg as AssistantMessage;
-		if (assistantMsg.stopReason !== "aborted" && assistantMsg.stopReason !== "error" && assistantMsg.usage) {
-			return assistantMsg.usage;
-		}
+function getAssistantUsage(msg: ReadonlyAgentMessage): Usage | undefined {
+	if (msg.role === "assistant" && msg.stopReason !== "aborted" && msg.stopReason !== "error") {
+		return msg.usage;
 	}
 	return undefined;
 }
@@ -1551,7 +1548,7 @@ export function findReadableCompactionIndex(
  */
 export function compactionKeptStart(
 	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
+	compaction: Pick<CompactionEntry, "firstKeptEntryId" | "providerReplayThroughEntryId">,
 	compactionIndex: number,
 ): number {
 	const { firstKeptEntryId, providerReplayThroughEntryId } = compaction;
@@ -1637,7 +1634,7 @@ export function prepareCompaction(
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 		compactionEntries.push(entry);
-		compactionMessages.push(message);
+		compactionMessages.push(cloneJsonTree(message) as AgentMessage);
 	}
 
 	const postCompactionStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;

@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { recordEvalAgentJobs, recordHandovers } from "@oh-my-pi/pi-coding-agent/eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -497,7 +498,7 @@ describe("restoreSession (omp --restore)", () => {
 					() => done.reject(new Error(`restore did not end within ${RESTORE_DEADLINE_MS} ms`)),
 					RESTORE_DEADLINE_MS,
 				);
-				worker.postMessage({ mainFile, entries, leafId });
+				worker.postMessage({ mainFile, entries: snapshotEntryValue(entries), leafId });
 			} else if (event.data.error !== undefined) {
 				done.reject(new Error(event.data.error));
 			} else {

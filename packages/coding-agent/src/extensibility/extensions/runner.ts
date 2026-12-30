@@ -13,6 +13,12 @@ import {
 	isNonBlankContext,
 	joinAdditionalContext,
 } from "@oh-my-pi/pi-agent-core";
+import {
+	assertSessionCanDispatch,
+	SessionObserverBeforePublication,
+	sessionObserverErrorMessage,
+	sessionDispatchSite,
+} from "@oh-my-pi/pi-utils/session-publication";
 import type {
 	AssistantMessage,
 	CredentialDisabledEvent,
@@ -1657,6 +1663,7 @@ export class ExtensionRunner {
 	}
 
 	emitError(error: ExtensionError): void {
+		assertSessionCanDispatch(sessionDispatchSite("ExtensionRunner.emitError"));
 		for (const listener of this.#errorListeners) {
 			listener(error);
 		}
@@ -2116,6 +2123,8 @@ export class ExtensionRunner {
 		onFailure?: (kind: "timeout" | "error", message: string) => R,
 		outerSignal?: AbortSignal,
 	): Promise<R | undefined> {
+		const publicationSite = sessionDispatchSite("ExtensionRunner.#runHandlerWithTimeout");
+		assertSessionCanDispatch(publicationSite);
 		// `session_stop` carries its own signal on the event; `tool_call` receives
 		// the outer dispatch signal (loop request or wrapper execute) so an abort
 		// while a handler awaits a human dialog cancels the dialog and settles the
@@ -2139,6 +2148,7 @@ export class ExtensionRunner {
 						registrationScope.signal = handlerSignal;
 						registrationScope.registrationSignal = deadlineSignal;
 						let result: R | undefined;
+						assertSessionCanDispatch(publicationSite);
 						try {
 							const handlerContext = createHandlerContext(
 								ctx,
@@ -2149,6 +2159,7 @@ export class ExtensionRunner {
 								handler(event, handlerContext),
 							);
 						} catch (error) {
+							if (SessionObserverBeforePublication.is(error)) throw error;
 							handlerFailure = { error };
 						} finally {
 							registrationScope.closed = true;
@@ -2165,6 +2176,7 @@ export class ExtensionRunner {
 				),
 			);
 		} catch (error) {
+			if (SessionObserverBeforePublication.is(error)) throw error;
 			handlerFailure = { error };
 		} finally {
 			registrationScope.closed = true;
@@ -2185,9 +2197,14 @@ export class ExtensionRunner {
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
-			const message =
-				handlerFailure.error instanceof Error ? handlerFailure.error.message : String(handlerFailure.error);
-			const stack = handlerFailure.error instanceof Error ? handlerFailure.error.stack : undefined;
+			const { error } = handlerFailure;
+			const message = sessionObserverErrorMessage(error);
+			let stack: string | undefined;
+			try {
+				if (error instanceof Error) stack = error.stack;
+			} catch {
+				// A failed diagnostic must not interrupt the next handler.
+			}
 			this.emitError({
 				extensionPath: ext.path,
 				event: event.type,

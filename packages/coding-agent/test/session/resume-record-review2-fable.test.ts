@@ -40,7 +40,11 @@ import {
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { buildResumeRecord, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type {
+	CompactionEntry,
+	SessionEntry,
+	SessionEntryDraft,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
@@ -109,9 +113,13 @@ function view(session: SessionManager, compactionId: string) {
 	if (!record) throw new Error(`compaction ${compactionId} has no readable resume record`);
 	const pathCut = compactionKeptStart(path, compaction, index);
 	const fileCut = pathCut < path.length ? all.indexOf(path[pathCut]!) : all.length;
-	const resumed = clone([...record.carried.map(carried => carried.entry), ...all.slice(fileCut)]);
-	applyToolResultPrunes(resumed);
-	applyEntryPatches(resumed);
+	const drafts = clone<unknown>([
+		...record.carried.map(carried => carried.entry),
+		...all.slice(fileCut),
+	]) as SessionEntryDraft[];
+	applyToolResultPrunes(drafts);
+	applyEntryPatches(drafts);
+	const resumed = drafts as SessionEntry[];
 	const onPath = new Set([
 		...record.carried.filter(carried => carried.onPath).map(carried => carried.entry.id),
 		...path.slice(pathCut).map(entry => entry.id),

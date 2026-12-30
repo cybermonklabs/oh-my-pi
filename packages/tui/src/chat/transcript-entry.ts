@@ -1,5 +1,6 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
 import {
 	type CustomMessage,
@@ -16,7 +17,7 @@ export interface SessionMessageEntryLike {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
-	message: AgentMessage;
+	message: ReadonlyAgentMessage;
 }
 
 /** Persisted custom-message fields consumed by transcript rendering. */
@@ -26,7 +27,7 @@ export interface CustomMessageEntryLike {
 	parentId: string | null;
 	timestamp: string;
 	customType: string;
-	content: CustomMessageContent;
+	content: ReadonlyValue<CustomMessageContent>;
 	details?: unknown;
 	display: boolean;
 	attribution?: MessageAttribution;
@@ -56,7 +57,7 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 }
 
 /** Restore the message represented by a transcript entry. */
-export function transcriptEntryMessage(entry: TranscriptEntryLike): AgentMessage | undefined {
+export function transcriptEntryMessage(entry: TranscriptEntryLike): ReadonlyAgentMessage | undefined {
 	return entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
 }
 

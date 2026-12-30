@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 /**
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
@@ -5157,7 +5158,11 @@ interface InterruptedToolResultDetails {
  */
 export function isSyntheticToolResultMessage(
 	message: AgentMessage | undefined,
-): message is ToolResultMessage<SyntheticToolResultDetails> {
+): message is ToolResultMessage<SyntheticToolResultDetails>;
+export function isSyntheticToolResultMessage(
+	message: ReadonlyValue<AgentMessage> | undefined,
+): message is ReadonlyValue<ToolResultMessage<SyntheticToolResultDetails>>;
+export function isSyntheticToolResultMessage(message: ReadonlyValue<AgentMessage> | undefined): boolean {
 	return (
 		message?.role === "toolResult" &&
 		(message.details as SyntheticToolResultDetails | undefined)?.__synthetic === true
@@ -5205,8 +5210,8 @@ function syntheticDetailsFor(
  * Create the persisted synthetic result for a tool call that was emitted by
  * the assistant but never invoked locally.
  */
-export function createSyntheticToolResultMessage(
-	toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+export function createSyntheticToolResultMessage<Call extends { readonly id: string; readonly name: string }>(
+	toolCall: Call,
 	reason: "aborted" | "error" | "skipped" | "length",
 	text?: SyntheticToolResultText,
 ): ToolResultMessage<SyntheticToolResultDetails> {

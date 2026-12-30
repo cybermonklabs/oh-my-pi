@@ -1,6 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntry, FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
@@ -44,7 +44,7 @@ async function writeSession(dir: string, lines: readonly Record<string, unknown>
 }
 
 /** The session the whole-file load migrates: every line read, then migrated as one array. */
-async function loadWhole(file: string): Promise<FileEntry[]> {
+async function loadWhole(file: string): Promise<FileEntryDraft[]> {
 	const entries = await loadEntriesFromFile(file);
 	migrateSessionEntries(entries);
 	return entries;
@@ -63,7 +63,7 @@ async function loadStreamed(file: string, storage: FileSessionStorage): Promise<
  * The migrated structure of `entries`, with each id written as the position of
  * the entry holding it, since the migration draws new ids at random.
  */
-function shape(entries: readonly FileEntry[]): Record<string, unknown>[] {
+function shape(entries: readonly (FileEntry | FileEntryDraft)[]): Record<string, unknown>[] {
 	const positions = new Map<string, number>();
 	for (const [position, entry] of entries.entries()) if (entry.type !== "session") positions.set(entry.id, position);
 	const ref = (id: string | null | undefined) =>

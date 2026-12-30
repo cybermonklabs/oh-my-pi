@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -11583,7 +11584,7 @@ describe("AgentSession retry fallback", () => {
 		const NO_ROUTE = `No model this turn can use may serve it: ${SONNET} and the models of its chain are passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`;
 		const HARD_FAILURE = String(HARD_ERROR.throw);
 		type Summary = [role: string, stopReason: string | null, errorMessage: string | null];
-		const summary = (message: AgentMessage): Summary => [
+		const summary = (message: ReadonlyAgentMessage): Summary => [
 			message.role,
 			"stopReason" in message ? (message.stopReason ?? null) : null,
 			"errorMessage" in message ? (message.errorMessage ?? null) : null,

@@ -166,7 +166,10 @@ describe("AgentSession persistence failure context", () => {
 		const durableEntryId = sessionManager.appendCustomEntry("durable-before-rewrite");
 		const durableEntry = sessionManager.getEntry(durableEntryId);
 		if (!durableEntry || durableEntry.type !== "custom") throw new Error("Expected durable custom entry");
-		durableEntry.data = { rewritten: true };
+		sessionManager.updateEntryBody(durableEntry.id, draft => {
+			if (draft.type !== "custom") throw new Error("Expected custom entry draft");
+			draft.data = { rewritten: true };
+		});
 		storage.failNextRewrite = true;
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow("synthetic session rewrite failure");
 		expect(sessionManager.getPersistenceFailure()).toBeDefined();

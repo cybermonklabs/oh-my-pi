@@ -1,4 +1,5 @@
-import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import type { OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
@@ -1826,7 +1827,7 @@ export class SelectorController {
 	#treeRewindBoundary(
 		targetId: string,
 		leafId: string | null,
-	): { message: AgentMessage; expectedLeafId: string } | undefined {
+	): { message: ReadonlyAgentMessage; expectedLeafId: string } | undefined {
 		if (!leafId) return undefined;
 		const target = this.ctx.sessionManager.getEntry(targetId);
 		if (!target) return undefined;

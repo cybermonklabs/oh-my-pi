@@ -178,7 +178,11 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		await storage.drain();
 		const turn = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
 		if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected user turn");
-		turn.message.content = "pruned before rewrite";
+		manager.updateEntryBody(turn.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "pruned before rewrite";
+		});
 
 		// The size-checked replace opens with the session row's size lock, then rewrites the parts.
 		heldClient.holdQueryPrefix = "SELECT byte_len FROM omp_session_files WHERE path";

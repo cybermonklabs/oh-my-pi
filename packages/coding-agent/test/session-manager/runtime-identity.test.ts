@@ -79,7 +79,7 @@ describe("session runtime identity", () => {
 
 		runAs(BUILD_B);
 		const guest = SessionManager.inMemory();
-		guest.ingestReplicatedEntry(structuredClone(hostEntry));
+		guest.ingestReplicatedEntry(hostEntry);
 		guest.appendMessage({ role: "user", content: "from guest", timestamp: 2 });
 
 		expect(writers(guest.getEntries())).toEqual(["will/a", "beef"]);

@@ -57,23 +57,20 @@ describe("SessionManager branch ordering", () => {
 	it("stops a corrupt cyclic parent chain at the first repeated id", () => {
 		const manager = SessionManager.inMemory();
 		manager.appendModelChange("m/a", "default");
-		const leaf = manager.appendModelChange("m/b", "slow");
+		const leaf = "self-cycle";
+		manager.ingestReplicatedEntry({
+			type: "model_change",
+			id: leaf,
+			parentId: leaf,
+			model: "m/b",
+			role: "slow",
+			timestamp: new Date(0).toISOString(),
+		});
 		manager.appendModelChange("m/c", "smol");
-		// Corrupt the leaf into a self-cycle through the shared entry ref.
-		const branch = manager.getBranch();
-		const leafEntry = branch.find(entry => entry.id === leaf)!;
-		const savedParent = leafEntry.parentId;
-		leafEntry.parentId = leafEntry.id;
-		try {
-			const cyclic = manager.getBranch(leaf);
-			const ids = cyclic.map(entry => entry.id);
-			// Each id exactly once — no [entry, entry] duplication that
-			// would replay/account for an entry twice downstream.
-			expect(new Set(ids).size).toBe(ids.length);
-			expect(ids.filter(id => id === leaf)).toHaveLength(1);
-		} finally {
-			leafEntry.parentId = savedParent;
-		}
+		const cyclic = manager.getBranch(leaf);
+		const ids = cyclic.map(entry => entry.id);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect(ids.filter(id => id === leaf)).toHaveLength(1);
 	});
 
 	it("getLastModelChangeRole() returns the newest model_change role on the branch", () => {

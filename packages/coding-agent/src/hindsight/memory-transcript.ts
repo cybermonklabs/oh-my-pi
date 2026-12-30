@@ -13,7 +13,7 @@ import { isRecord, logger, stableStringifyJson, stringifyDeepJson } from "@oh-my
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
-import type { ResumeRecord, SessionEntry } from "../session/session-entries";
+import type { ReadonlyResumeRecord, SessionEntry } from "../session/session-entries";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
@@ -1247,10 +1247,10 @@ export const memoryTranscriptReducer: SessionReducer<
 
 /** Fill physical provenance from the writer's observed lines, and reapply admission after adding range metadata. */
 export function sealMemoryTranscriptRanges(
-	record: ResumeRecord,
+	record: ReadonlyResumeRecord,
 	lineOf: (id: string) => StoredSessionLine | undefined,
 	complete: boolean,
-): ResumeRecord | undefined {
+): ReadonlyResumeRecord | undefined {
 	if (!Object.hasOwn(record.reducers.states, memoryTranscriptReducer.id)) return record;
 	const decoded = decodeReducerState(record.reducers, memoryTranscriptReducer.id);
 	if (!memoryTranscriptReducer.validate(decoded)) return record;
@@ -1294,7 +1294,7 @@ export function sealMemoryTranscriptRanges(
 }
 
 /** A partial file open may use only records whose memory items have genuine writer/loader ranges. */
-export function hasStoredMemoryTranscriptRanges(record: ResumeRecord): boolean {
+export function hasStoredMemoryTranscriptRanges(record: ReadonlyResumeRecord): boolean {
 	try {
 		const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id);
 		return (

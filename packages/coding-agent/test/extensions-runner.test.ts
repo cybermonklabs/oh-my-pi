@@ -569,6 +569,40 @@ describe("ExtensionRunner", () => {
 			expect(errors[0].error).toContain("Handler error!");
 			expect(errors[0].event).toBe("context");
 		});
+
+		it("continues extension handlers after an uncoercible throw", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.on("context", () => {
+						throw Object.create(null);
+					});
+					pi.on("context", event => ({
+						messages: [...event.messages, { role: "user", content: "next handler ran", timestamp: 1 }]
+					}));
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "uncoercible-throw.ts"), extCode);
+			const result = await loadTestExtensions();
+			expect(result.errors).toEqual([]);
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const errors: ExtensionError[] = [];
+			const stop = runner.onError(error => errors.push(error));
+			try {
+				const messages = await runner.emitContext([]);
+				expect(messages).toHaveLength(1);
+				expect(messages[0]).toMatchObject({ role: "user", content: "next handler ran", timestamp: 1 });
+				expect(isPerCallContextMessage(messages[0]!)).toBe(true);
+				expect(errors).toEqual([expect.objectContaining({ event: "context", error: expect.any(String) })]);
+			} finally {
+				stop();
+			}
+		});
 	});
 
 	describe("message renderers", () => {

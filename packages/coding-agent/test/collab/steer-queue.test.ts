@@ -95,7 +95,9 @@ function makeStreamingHostContext(): StreamingHostHarness {
 		sessionManager: {
 			getSessionId: () => "sess-1",
 			getCwd: () => "/tmp",
+			replicationView: 0,
 			snapshotForReplication: () => ({
+				isCurrent: () => true,
 				header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),

@@ -47,7 +47,9 @@ function makeHostContext(): HostHarness {
 			getCwd: () => "/tmp",
 			// The host serves transcripts through the session's storage; these are files.
 			getStorage: () => new FileSessionStorage(),
+			replicationView: 0,
 			snapshotForReplication: () => ({
+				isCurrent: () => true,
 				header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),

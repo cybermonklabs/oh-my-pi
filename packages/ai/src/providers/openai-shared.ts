@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { openAIBaseUrlFromEnv } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -2220,9 +2221,9 @@ export function isColdReplayableResponsesTurn(items: ResponseInput): boolean {
  * api, model or provider and its payload cannot go back on the wire at all.
  */
 export function getNativeResponsesHistoryItems(
-	message: AssistantMessage,
+	message: ReadonlyValue<AssistantMessage>,
 	model: Pick<Model, "api" | "provider" | "id"> | null | undefined,
-): Array<Record<string, unknown>> | undefined {
+): readonly Record<string, unknown>[] | undefined {
 	if (!model || message.api !== model.api || message.model !== model.id) return undefined;
 	return getOpenAIResponsesHistoryItems(message.providerPayload, model.provider, message.provider);
 }
@@ -2240,7 +2241,7 @@ export function getNativeResponsesHistoryItems(
  * answer-only payload replays natively with no reasoning item in it.
  */
 export function getReplayableNativeResponsesHistoryItems(
-	message: AssistantMessage,
+	message: ReadonlyValue<AssistantMessage>,
 	model: Pick<Model, "api" | "provider" | "id"> | null | undefined,
 ): ResponseInput | undefined {
 	const items = getNativeResponsesHistoryItems(message, model);
@@ -2273,7 +2274,7 @@ export function replaysNativeResponsesTurn(replay: ResponseInput, nativeHistoryR
  * suppression) move with them.
  */
 export function replaysNativeResponsesHistory(
-	message: AssistantMessage,
+	message: ReadonlyValue<AssistantMessage>,
 	model: Pick<Model, "api" | "provider" | "id"> | null | undefined,
 	options: { nativeHistoryReplay?: boolean } = {},
 ): boolean {
@@ -2355,7 +2356,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const epoch = options.nativeHistory?.reasoningEpoch;
 		const previousPrefix =
 			epoch !== undefined && msg.role === "assistant" ? msg.responsesReasoningEpoch !== epoch : beforeBoundary;
-		const filterReasoning = <T extends { type?: string }>(items: T[]): T[] =>
+		const filterReasoning = <T extends { type?: string }>(items: readonly T[]): readonly T[] =>
 			previousPrefix || options.nativeHistory?.filterReasoning
 				? items.filter(item => item?.type !== "reasoning")
 				: items;

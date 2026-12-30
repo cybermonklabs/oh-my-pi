@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 
 /**
@@ -9,7 +10,7 @@ import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
  * Summaries, partial pages, and notices (binary file, directory, metadata) are
  * not complete.
  */
-export function isCompleteReadResult(message: ToolResultMessage): boolean {
+export function isCompleteReadResult(message: ReadonlyValue<ToolResultMessage>): boolean {
 	// Typed through the producer's details so a renamed field is a compile error.
 	const details = message.details as ReadToolDetails | undefined;
 	if (!details || details.summary || details.truncation?.truncated) return false;

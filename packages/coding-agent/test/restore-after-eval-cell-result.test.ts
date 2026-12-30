@@ -18,6 +18,7 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -396,7 +397,7 @@ describe("omp --restore after a cell killed its work pool through proc://<id>/ki
 		expect(subagents).toEqual([{ id: expect.any(String), restorableAlone: true, keyStranded: true }]);
 		expect(outcome.subagents).toEqual([]);
 		// The pool had settled: the kill result's job report holds its worker's result, and the cell recorded it.
-		expect(toolResultDetails(parentEntries, "call_kill")?.agentResults).toEqual(
+		expect(snapshotEntryValue(toolResultDetails(parentEntries, "call_kill")?.agentResults)).toEqual(
 			expect.arrayContaining([expect.objectContaining({ id: subagents[0]!.id })]),
 		);
 	}, 60_000);

@@ -515,19 +515,15 @@ function isImageBlock(block: { type: string }): block is ReadImageBlock {
 	);
 }
 
-/** Cached `image` node on its content block, so decoding and hashing happen once per block. */
-const kReadImageNode = Symbol("read.imageNode");
-
-interface TaggedReadImageBlock extends ReadImageBlock {
-	[kReadImageNode]?: NativeNode;
-}
+/** Avoid decoding and hashing an image again when its read result rerenders. */
+const readImageNodes = new WeakMap<ReadImageBlock, NativeNode>();
 
 /** Native `image` node for a read image: registered blob, alt = displayed path, source pixel size when parseable. */
-function describeReadImage(block: TaggedReadImageBlock, alt: string): NativeNode {
-	const cached = block[kReadImageNode];
+function describeReadImage(block: ReadImageBlock, alt: string): NativeNode {
+	const cached = readImageNodes.get(block);
 	if (cached) return cached;
 	const described = base64ImageNode(block.data, block.mimeType, { alt: alt || "image", role: "omp.tool.read.image" });
-	block[kReadImageNode] = described;
+	readImageNodes.set(block, described);
 	return described;
 }
 

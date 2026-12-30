@@ -7,7 +7,7 @@ import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type PersistedRecall, persistRecall, recallReducer } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
-import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
+import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionReducerWindowCache } from "../session/session-reducers";
@@ -374,7 +374,7 @@ export interface RetainedEntries {
 	 * Non-owning user/assistant entry references that only a partial manager's retains take: they keep neither entry
 	 * arrays nor omitted tool/custom payloads alive.
 	 */
-	versionEntries: readonly WeakRef<SessionMessageEntry>[];
+	versionEntries: readonly WeakRef<Extract<SessionEntry, { type: "message" }>>[];
 	/** The estimate version of each covered user or assistant message whose version is not 0, by entry id. */
 	versions: ReadonlyMap<string, number>;
 }
@@ -386,9 +386,9 @@ type RetainSource = Pick<RetainedEntries, "headerId" | "readRevision" | "bodyRev
 function weakMessageEntries(
 	entries: readonly SessionEntry[],
 	from: number,
-	into?: readonly WeakRef<SessionMessageEntry>[],
-): WeakRef<SessionMessageEntry>[] {
-	const refs: WeakRef<SessionMessageEntry>[] = into ? [...into] : [];
+	into?: readonly WeakRef<Extract<SessionEntry, { type: "message" }>>[],
+): WeakRef<Extract<SessionEntry, { type: "message" }>>[] {
+	const refs: WeakRef<Extract<SessionEntry, { type: "message" }>>[] = into ? [...into] : [];
 	for (let index = from; index < entries.length; index++) {
 		const entry = entries[index]!;
 		if (entry.type !== "message") continue;

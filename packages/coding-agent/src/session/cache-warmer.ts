@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 /**
  * Keeps one prompt cache entry alive by replaying its request shortly before
  * the entry expires.
@@ -192,7 +193,7 @@ export function promptTokensOf(usage: Usage): number {
  * fallback retags the response with the served model, so its fallback
  * marker's `from` names the model the request went to.
  */
-export function requestedModelId(message: AssistantMessage): string {
+export function requestedModelId(message: ReadonlyValue<AssistantMessage>): string {
 	const fallback = message.content.find(block => block.type === "fallback");
 	return fallback?.type === "fallback" ? fallback.from.model : message.model;
 }

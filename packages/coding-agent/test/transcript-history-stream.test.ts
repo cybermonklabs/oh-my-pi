@@ -16,6 +16,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { entryRepresentation } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
 import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
@@ -159,7 +160,7 @@ describe("full transcript history replay", () => {
 			const entry = test.sessionManager.getEntries().at(-1)!;
 			const content = "content" in entry ? entry.content : undefined;
 			bodyReads.push(0);
-			Object.defineProperty(entry, "content", {
+			Object.defineProperty(entryRepresentation(entry), "content", {
 				enumerable: true,
 				get: () => {
 					bodyReads[index]!++;
@@ -1758,8 +1759,10 @@ describe("full transcript history replay", () => {
 			"before a notice that carries an older stamp",
 			(sessionManager: SessionManager) => {
 				promptedJobTurn(sessionManager);
-				sessionManager.appendCustomMessageEntry("example.notice", "LATE-NOTICE", true);
-				sessionManager.getEntries().at(-1)!.timestamp = new Date(Date.now() - 600_000).toISOString();
+				const notice = sessionManager.appendCustomMessageEntry("example.notice", "LATE-NOTICE", true);
+				sessionManager.updateEntryBody(notice, draft => {
+					draft.timestamp = new Date(Date.now() - 600_000).toISOString();
+				});
 			},
 		],
 	] as const) {

@@ -28,8 +28,8 @@ import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
+import { snapshotEntryValue } from "../session/entry-ownership";
 import type { AgentSessionEvent } from "../session/agent-session";
-import { applyEntryPatches } from "../session/entry-patches";
 import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
@@ -41,6 +41,7 @@ import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mir
 import { setSessionTerminalTitle } from "../utils/title-generator";
 import { importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
+import { isParsedGuestEntry, type ParsedGuestEntry, snapshotGuestMessage } from "./guest-entry";
 import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
@@ -245,6 +246,7 @@ export class CollabGuestLink {
 	#applyChain: Promise<void> = Promise.resolve();
 	/** True after the initial snapshot has been written to disk and resumed. */
 	#welcomed = false;
+	#helloGeneration = 0;
 	#left = false;
 	#replicaActivated = false;
 	/** One owner spans cancellation, queued snapshot work, and local restoration. */
@@ -255,12 +257,7 @@ export class CollabGuestLink {
 	 * chunk lands (or the snapshot-progress timer fires).
 	 */
 	#pendingSnapshot: PendingSnapshot | null = null;
-	/**
-	 * Fires `firstWelcome.reject` from a stalled welcome/snapshot during the
-	 * initial join. Set in {@link join}, cleared on resolve/reject; arming a
-	 * timer after that point is a no-op so reconnect-time stalls fall through
-	 * to the normal socket close handling instead of aborting the live session.
-	 */
+	/** Reject the initial join. Reconnect refusal instead restores the local session. */
 	#joinReject: ((err: Error) => void) | null = null;
 	#welcomeTimer: Timer | null = null;
 	#snapshotProgressTimer: Timer | null = null;
@@ -366,6 +363,7 @@ export class CollabGuestLink {
 		const finishJoin = (): void => {
 			if (joined || this.#left) return;
 			joined = true;
+			this.#joinReject = null;
 			firstWelcome.resolve();
 		};
 
@@ -375,6 +373,7 @@ export class CollabGuestLink {
 			// welcome which (re)syncs the replica. Discard any partially-streamed
 			// snapshot from a prior connection: the host will resend the full
 			// chunk train.
+			this.#helloGeneration++;
 			this.#welcomed = false;
 			this.#pendingSnapshot = null;
 			this.#clearSnapshotProgressTimer();
@@ -386,25 +385,28 @@ export class CollabGuestLink {
 				writeToken: this.#writeToken,
 			});
 		};
-		socket.onFrame = frame => {
+		const receiveFrame = (frame: CollabFrame | ParsedGuestEntry) => {
+			// The relay can deliver this room's goodbye after a retryable close.
+			if (frame.t === "bye") {
+				if (!this.#left) {
+					this.#ctx.showStatus(`Collab session ended (${frame.reason})`);
+					this.#restoreAfterDisconnect();
+				}
+				return;
+			}
+			const generation = this.#helloGeneration;
 			this.#applyChain = this.#applyChain
 				.then(async () => {
-					if (this.#left) return;
+					if (!this.#isCurrentHello(generation)) return;
 					if (frame.t === "welcome") {
 						this.#clearWelcomeTimer();
 						this.#beginWelcome(frame, joined);
-						if (frame.entryCount === 0) {
-							await this.#finalizeSnapshot();
-							finishJoin();
-						}
+						if (frame.entryCount === 0 && (await this.#finalizeSnapshot(generation))) finishJoin();
 						return;
 					}
 					if (frame.t === "snapshot-chunk") {
 						const ready = this.#accumulateSnapshotChunk(frame);
-						if (ready) {
-							await this.#finalizeSnapshot();
-							finishJoin();
-						}
+						if (ready && (await this.#finalizeSnapshot(generation))) finishJoin();
 						return;
 					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
@@ -413,14 +415,14 @@ export class CollabGuestLink {
 						// Fail the join with the host's message instead of hanging
 						// until the welcome timeout.
 						this.#clearWelcomeTimer();
-						if (joined) this.#ctx.showError(`Collab host: ${frame.message}`);
-						else firstWelcome.reject(new Error(frame.message));
+						this.#refuseWelcome(new Error(joined ? `Collab host: ${frame.message}` : frame.message));
 						return;
 					}
 					if (!this.#welcomed || this.#left) return;
 					this.#applyFrame(frame);
 				})
 				.catch(err => {
+					if (!this.#isCurrentHello(generation)) return;
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
 						if (!joined) firstWelcome.reject(toError(err));
@@ -428,7 +430,12 @@ export class CollabGuestLink {
 					}
 				});
 		};
+		socket.onFrame = receiveFrame;
+		socket.onGuestEntry = receiveFrame;
 		socket.onClose = (reason, willReconnect) => {
+			this.#helloGeneration++;
+			this.#welcomed = false;
+			this.#pendingSnapshot = null;
 			this.#clearWelcomeTimer();
 			this.#clearSnapshotProgressTimer();
 			this.#flushPendingTranscripts();
@@ -459,9 +466,11 @@ export class CollabGuestLink {
 			}
 			throw err;
 		} finally {
-			this.#joinReject = null;
-			this.#clearWelcomeTimer();
-			this.#clearSnapshotProgressTimer();
+			if (!joined) {
+				this.#joinReject = null;
+				this.#clearWelcomeTimer();
+				this.#clearSnapshotProgressTimer();
+			}
 		}
 	}
 
@@ -523,11 +532,11 @@ export class CollabGuestLink {
 	}
 
 	/** Write the accumulated welcome snapshot to the replica file and (re)load it through the resume machinery. */
-	async #finalizeSnapshot(): Promise<void> {
+	async #finalizeSnapshot(generation: number): Promise<boolean> {
 		const pending = this.#pendingSnapshot;
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
-		if (!pending || this.#left) return;
+		if (!pending || !this.#isCurrentHello(generation)) return false;
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
 		// A child of the host's session, as a sibling move is.
 		const header = {
@@ -541,14 +550,15 @@ export class CollabGuestLink {
 		const held = new Set<string>();
 		for (const entry of pending.entries) held.add(entry.id);
 		let leafId: string | null = null;
-		for (const entry of pending.entries) {
-			if (entry.parentId !== null && !held.has(entry.parentId)) entry.parentId = leafId;
-			leafId = sessionEntryLeafId(entry);
-		}
+		const entries = pending.entries.map(entry => {
+			const attached = entry.parentId !== null && !held.has(entry.parentId) ? { ...entry, parentId: leafId } : entry;
+			leafId = sessionEntryLeafId(attached);
+			return attached;
+		});
 		// The replica is this guest's session store, so its own session's setting and agent dir mask it,
 		// as `createAgentSession` binds that session's manager.
 		const mask = settingsStoreMask(this.#ctx.settings, this.#ctx.sessionManager.getCwd());
-		const lines = [header, ...pending.entries].map(entry => JSON.stringify(maskSessionEntry(entry, mask))).join("\n");
+		const lines = [header, ...entries].map(entry => JSON.stringify(maskSessionEntry(entry, mask))).join("\n");
 		const storage = new FileSessionStorage();
 		this.#replicaLease ??= storage.claimSession(this.#replicaId, replicaPath) ?? undefined;
 		// Published atomically: `omp gc` reads the replica's header to find its
@@ -556,12 +566,16 @@ export class CollabGuestLink {
 		const tempPath = `${replicaPath}.${mintSessionId()}.tmp`;
 		try {
 			await Bun.write(tempPath, `${lines}\n`);
+			if (!this.#isCurrentHello(generation)) {
+				await fs.unlink(tempPath);
+				return false;
+			}
 			await fs.rename(tempPath, replicaPath);
 		} catch (err) {
 			await fs.unlink(tempPath).catch(() => {});
 			throw err;
 		}
-		if (this.#left) return;
+		if (!this.#isCurrentHello(generation)) return false;
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
@@ -570,7 +584,7 @@ export class CollabGuestLink {
 			throw new Error("Collab replica activation was cancelled");
 		}
 		this.#replicaActivated = true;
-		if (this.#left) return;
+		if (!this.#isCurrentHello(generation)) return false;
 		const orphanedLiveBlocks = [
 			...this.#ctx.pendingTools.values(),
 			...this.#ctx.eventController.takeDisplaceableComponents(),
@@ -619,24 +633,36 @@ export class CollabGuestLink {
 			}
 			throw err;
 		}
-		if (this.#left) return;
+		if (!this.#isCurrentHello(generation)) return false;
 		await this.#ctx.reloadTodos();
-		if (this.#left) return;
 		this.#updateStatusSegment();
+		if (!this.#isCurrentHello(generation)) return false;
 		this.#readOnly = pending.readOnly;
 		this.#welcomed = true;
 		const suffix = this.#readOnly ? " (read-only)" : "";
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
+		return this.#isCurrentHello(generation);
+	}
+
+	#isCurrentHello(generation: number): boolean {
+		return !this.#left && this.#socket?.isOpen === true && generation === this.#helloGeneration;
+	}
+
+	#refuseWelcome(error: Error): void {
+		if (this.#joinReject) this.#joinReject(error);
+		else {
+			this.#ctx.showError(error.message);
+			this.#restoreAfterDisconnect();
+		}
 	}
 
 	#armWelcomeTimer(): void {
-		if (this.#joinReject === null) return;
 		this.#clearWelcomeTimer();
 		this.#welcomeTimer = setTimeout(() => {
 			this.#welcomeTimer = null;
-			this.#joinReject?.(new Error("timed out waiting for the host's welcome"));
+			this.#refuseWelcome(new Error("timed out waiting for the host's welcome"));
 		}, WELCOME_TIMEOUT_MS);
 	}
 
@@ -648,11 +674,10 @@ export class CollabGuestLink {
 	}
 
 	#armSnapshotProgressTimer(): void {
-		if (this.#joinReject === null) return;
 		this.#clearSnapshotProgressTimer();
 		this.#snapshotProgressTimer = setTimeout(() => {
 			this.#snapshotProgressTimer = null;
-			this.#joinReject?.(new Error("timed out waiting for the host's session snapshot"));
+			this.#refuseWelcome(new Error("timed out waiting for the host's session snapshot"));
 		}, SNAPSHOT_PROGRESS_TIMEOUT_MS);
 	}
 
@@ -663,40 +688,43 @@ export class CollabGuestLink {
 		}
 	}
 
-	#applyFrame(frame: CollabFrame): void {
+	#applyFrame(frame: CollabFrame | ParsedGuestEntry): void {
 		switch (frame.t) {
 			case "entry": {
-				const entry = frame.entry;
 				const sessionManager = this.#ctx.sessionManager;
-				// A host of an older release sends each entry with the parent its
-				// own session gives it, and that parent can be an entry no host
-				// sends: the `tool_execution_start` record before each tool result,
-				// model usage, a mode change. (A newer host links the entry to the
-				// nearest earlier entry it sends: `nearestReplicatedId` in host.ts.)
-				// The replica's model context is built by walking parent links, so
-				// a link to an entry the replica lacks would end the walk there and
-				// drop all the history above it. The entries between the replica's
-				// leaf and this one on the host's path are ones guests never get,
-				// so it goes on from the leaf, the parent a newer host sends. The
-				// entry is the guest's own copy, parsed from the frame.
-				if (entry.parentId !== null && !sessionManager.getEntry(entry.parentId)) {
-					entry.parentId = sessionManager.getLeafId();
+				let entryType: SessionEntry["type"];
+				let patch: boolean;
+				let message: ReturnType<typeof snapshotGuestMessage>;
+				let edited: boolean;
+				// The replica can lack an older host's parent row, for example a
+				// local tool-start marker. Link to the replica leaf in that case.
+				if (isParsedGuestEntry(frame)) {
+					entryType = frame.entryType;
+					patch = frame.patch;
+					message = snapshotGuestMessage(frame);
+					edited = sessionManager.replayGuestEntry(frame);
+				} else {
+					const incoming = frame.entry;
+					const entry =
+						incoming.parentId !== null && !sessionManager.getEntry(incoming.parentId)
+							? { ...incoming, parentId: sessionManager.getLeafId() }
+							: incoming;
+					entryType = entry.type;
+					patch = isEntryPatchRecord(entry);
+					message = entry.type === "message" ? snapshotEntryValue(entry.message) : undefined;
+					edited = sessionManager.replayReplicatedEntry(entry);
 				}
-				// Entries are never rendered directly — rendering is events-only
-				// (prevents double-render). They keep the replica file, the agent's
-				// message array (/dump, context estimates), and todos current.
-				sessionManager.ingestReplicatedEntry(entry);
-				if (isEntryPatchRecord(entry)) {
+				if (patch) {
 					// An `entry_patch` record sets fields on entries the replica
 					// holds, as the host's patchEntries did (an elided `content`, a
 					// tool result's `prunedAt`), so the messages built from them
 					// change too. The record is a `custom` entry: never shown.
-					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+					if (edited) {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
-				} else if (entry.type === "message") {
-					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
-				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
+				} else if (message) {
+					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.agent.state.messages, message]);
+				} else if (entryType !== "model_change" && entryType !== "thinking_level_change") {
 					// Every other entry changes the host's model context other than
 					// by appending one message: a compaction or branch summary
 					// collapses the history behind it, a `/clear` boundary drops it,
@@ -745,11 +773,6 @@ export class CollabGuestLink {
 					this.#pendingTranscripts.delete(frame.reqId);
 					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error });
 				}
-				break;
-			}
-			case "bye": {
-				this.#ctx.showStatus(`Collab session ended (${frame.reason})`);
-				this.#restoreAfterDisconnect();
 				break;
 			}
 			case "error":

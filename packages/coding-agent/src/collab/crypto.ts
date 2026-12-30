@@ -70,14 +70,24 @@ export class CollabFrameRefusedError extends Error {
  * a `fetch-transcript` frame whose `fromByte` is not a safe integer: the host reads the transcript from that byte,
  * and session reads answer only whole offsets as they always have.
  */
-export async function open(key: CryptoKey, data: Uint8Array): Promise<CollabFrame> {
+export function open(key: CryptoKey, data: Uint8Array): Promise<CollabFrame>;
+export function open<T extends { readonly t: "entry" } | CollabFrame>(
+	key: CryptoKey,
+	data: Uint8Array,
+	decode: (plaintext: string) => T,
+): Promise<T>;
+export async function open(
+	key: CryptoKey,
+	data: Uint8Array,
+	decode: (plaintext: string) => { readonly t: "entry" } | CollabFrame = JSON.parse,
+): Promise<{ readonly t: "entry" } | CollabFrame> {
 	if (data.byteLength <= IV_LENGTH) {
 		throw new Error("Sealed frame too short");
 	}
 	const iv = asStrictBytes(data.subarray(0, IV_LENGTH));
 	const ciphertext = asStrictBytes(data.subarray(IV_LENGTH));
 	const plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: AES_ALGORITHM, iv }, key, ciphertext));
-	const frame = JSON.parse(TEXT_DECODER.decode(plaintext)) as CollabFrame;
+	const frame = decode(TEXT_DECODER.decode(plaintext));
 	if (frame.t === "fetch-transcript" && !Number.isSafeInteger(frame.fromByte)) {
 		throw new CollabFrameRefusedError(frame.reqId, FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL);
 	}

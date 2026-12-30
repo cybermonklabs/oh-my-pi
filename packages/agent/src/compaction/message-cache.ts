@@ -20,48 +20,88 @@
  *    `applyShakeRegion`, and `stripImagesFromMessage` rewrite message content in
  *    place under a stable identity. Each MUST call {@link invalidateMessageCache}
  *    on the mutated message before the next convert/estimate pass. Invalidation
- *    bumps a symbol-keyed version tag on the message itself, so every live
- *    `Tokenizer` memo drops its stale entry at once without registering
- *    anywhere; the convert cache lives in another package and subscribes via
+ *    stores the version by message identity, so every live `Tokenizer` memo
+ *    drops its stale entry without registering anywhere. The convert cache
+ *    lives in another package and subscribes via
  *    {@link registerMessageCacheInvalidator}.
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { AgentMessage } from "../types";
+import { logger } from "@oh-my-pi/pi-utils";
+import {
+	assertSessionCanDispatch,
+	type SessionDispatchSite,
+	SessionObserverBeforePublication,
+	sessionObserverErrorMessage,
+	sessionDispatchSite,
+} from "@oh-my-pi/pi-utils/session-publication";
+import type { ReadonlyAgentMessage } from "../types";
 
 /** External cache invalidators (e.g. the coding-agent `convertToLlm` memo). */
-const externalInvalidators = new Set<(message: AgentMessage) => void>();
+const externalInvalidators = new Set<(message: ReadonlyAgentMessage) => void>();
 
 /**
- * Register a cache tied to message identity so owner mutations in this package
- * (prune/shake) can invalidate it across the package boundary. Returns an
- * unregister function. The coding-agent `convertToLlm` memo registers here.
+ * Subscribe to eviction requests for cached message derivations. Check
+ * {@link messageEstimateVersion} or an equivalent generation on every read.
+ * SessionManager advances the version before delivery and logs failures at WARN
+ * while continuing delivery. Returns an unregister function.
  */
-export function registerMessageCacheInvalidator(invalidate: (message: AgentMessage) => void): () => void {
+export function registerMessageCacheInvalidator(invalidate: (message: ReadonlyAgentMessage) => void): () => void {
 	externalInvalidators.add(invalidate);
 	return () => {
 		externalInvalidators.delete(invalidate);
 	};
 }
 
-/**
- * Estimate-version tag riding on the message itself. Symbol-keyed, so JSON
- * session persistence and default iteration never see it. Object spread copies
- * the tag onto derived clones — harmless, because estimate memos key on message
- * *identity* and a fresh clone starts with no memo entries anywhere.
- */
-const kEstimateVersion = Symbol("omp.messageEstimateVersion");
-
-interface VersionedMessage {
-	[kEstimateVersion]?: number;
-}
+const estimateVersions = new WeakMap<object, number>();
+let generation = 0;
 
 /**
  * Current estimate version of `message` (0 until first invalidation). A
  * `Tokenizer` memo entry stamped with an older version is stale and must be
  * recounted.
  */
-export function messageEstimateVersion(message: AgentMessage): number {
-	return (message as VersionedMessage)[kEstimateVersion] ?? 0;
+export function messageEstimateVersion(message: object): number {
+	return estimateVersions.get(message) ?? 0;
+}
+
+export function getMessageCacheGeneration(): number {
+	return generation;
+}
+
+/** Make all reads of this message see a fresh version before notifying any invalidators. */
+export function advanceMessageCacheVersion(message: ReadonlyAgentMessage): void {
+	estimateVersions.set(message, (messageEstimateVersion(message) + 1) | 0);
+	generation++;
+}
+
+export function notifyMessageCacheInvalidators(
+	message: ReadonlyAgentMessage,
+	onError: (error: unknown) => void = error => {
+		throw error;
+	},
+	site?: SessionDispatchSite,
+): void {
+	assertSessionCanDispatch(site ?? sessionDispatchSite("notifyMessageCacheInvalidators"));
+	let firstFailure: { error: unknown } | undefined;
+	for (const invalidate of externalInvalidators) {
+		try {
+			invalidate(message);
+		} catch (error) {
+			if (SessionObserverBeforePublication.is(error)) throw error;
+			try {
+				onError(error);
+			} catch (unhandledError) {
+				if (SessionObserverBeforePublication.is(unhandledError)) throw unhandledError;
+				if (firstFailure) {
+					logger.warn("Session message cache observer failed", {
+						error: sessionObserverErrorMessage(unhandledError),
+					});
+				} else {
+					firstFailure = { error: unhandledError };
+				}
+			}
+		}
+	}
+	if (firstFailure) throw firstFailure.error;
 }
 
 /**
@@ -69,14 +109,13 @@ export function messageEstimateVersion(message: AgentMessage): number {
  * are immutable once appended; assistants are cached only once settled (see the
  * settle-gate invariant above).
  */
-export function isEstimateCacheable(message: AgentMessage): boolean {
+export function isEstimateCacheable(message: ReadonlyAgentMessage): boolean {
 	if (message.role !== "assistant") return true;
-	const assistant = message as AssistantMessage;
 	return (
-		assistant.stopReason !== "aborted" &&
-		assistant.stopReason !== "error" &&
-		assistant.usage != null &&
-		assistant.usage.totalTokens > 0
+		message.stopReason !== "aborted" &&
+		message.stopReason !== "error" &&
+		message.usage != null &&
+		message.usage.totalTokens > 0
 	);
 }
 
@@ -85,8 +124,11 @@ export function isEstimateCacheable(message: AgentMessage): boolean {
  * mutation (prune, shake, strip-images) call this at the mutation seam so the
  * next convert/estimate pass recomputes from the new content.
  */
-export function invalidateMessageCache(message: AgentMessage): void {
-	const versioned = message as VersionedMessage;
-	versioned[kEstimateVersion] = ((versioned[kEstimateVersion] ?? 0) + 1) | 0;
-	for (const invalidate of externalInvalidators) invalidate(message);
+export function invalidateMessageCache(message: ReadonlyAgentMessage): void {
+	advanceMessageCacheVersion(message);
+	notifyMessageCacheInvalidators(
+		message,
+		undefined,
+		sessionDispatchSite("notifyMessageCacheInvalidators", undefined, 1),
+	);
 }

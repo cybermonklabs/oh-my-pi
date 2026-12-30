@@ -42,7 +42,11 @@ import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-age
 import { observePromptCache, promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import { buildResumeRecord, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type {
+	CompactionEntry,
+	SessionEntry,
+	SessionEntryDraft,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	conversationTip,
 	hasConversationalHistory,
@@ -121,9 +125,13 @@ function view(session: SessionManager, compactionId: string) {
 	if (!record) throw new Error(`compaction ${compactionId} holds no record this build reads`);
 	const pathCut = compactionKeptStart(branch, compaction, index);
 	const fileCut = pathCut < branch.length ? all.indexOf(branch[pathCut]!) : all.length;
-	const resumed = clone([...record.carried.map(carried => carried.entry), ...all.slice(fileCut)]);
-	applyToolResultPrunes(resumed);
-	applyEntryPatches(resumed);
+	const drafts = clone<unknown>([
+		...record.carried.map(carried => carried.entry),
+		...all.slice(fileCut),
+	]) as SessionEntryDraft[];
+	applyToolResultPrunes(drafts);
+	applyEntryPatches(drafts);
+	const resumed = drafts as SessionEntry[];
 	const onPath = new Set([
 		...record.carried.filter(carried => carried.onPath).map(carried => carried.entry.id),
 		...branch.slice(pathCut).map(entry => entry.id),

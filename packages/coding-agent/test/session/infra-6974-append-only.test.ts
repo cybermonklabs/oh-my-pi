@@ -11,7 +11,8 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { snapshotEntryDraft, snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
+import type { SessionEntry, SessionEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -909,10 +910,11 @@ function strictFallbackRow(target: Target, restart: boolean): Row {
 inventory("strict-fallback", target => strictFallbackRow(target, false));
 inventory("strict-fallback restart", target => strictFallbackRow(target, true));
 
-function responsePrefixRecords(session: AgentSession) {
-	return session.sessionManager
+function responsePrefixRecords(session: AgentSession): SessionEntry[] {
+	const records = session.sessionManager
 		.getBranch()
 		.filter(entry => entry.type === "custom" && entry.customType === "openai-responses-prefix");
+	return snapshotEntryDraft(records) as SessionEntry[];
 }
 
 for (const { name, message, grammar } of [
@@ -1745,7 +1747,7 @@ for (const kind of ["tool-result", "text", "arguments", "reasoning-summary", "pr
 		const appendSystemPrompt =
 			kind === "prompt" ? `# Fixture credentials\nThe fixture key is ${MASK_VALUE}.` : undefined;
 		const beforeCount = kind === "prompt" ? 1 : 2;
-		let stored: SessionEntry[];
+		let stored: SessionEntryDraft[];
 		const child = { appendSystemPrompt, secret: MASK_VALUE };
 		return {
 			count: beforeCount + 2,
@@ -2391,7 +2393,11 @@ inventory(
 				}
 				const prompts = session.sessionManager
 					.getBranch()
-					.flatMap(entry => (entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : []));
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === "system-prompt"
+							? [snapshotEntryValue(entry.data)]
+							: [],
+					);
 				expect(prompts, "the recorded system prompt is the one the first request sent").toMatchObject([
 					{ blocks: leadingDeveloperTexts(first!) },
 				]);

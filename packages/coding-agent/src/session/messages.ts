@@ -1,10 +1,11 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 /**
  * Custom message types and transformers for the coding agent.
  *
  * Extends the base AgentMessage type with coding-agent specific message types,
  * and provides a transformer to convert them to LLM-compatible messages.
  */
-import { type AgentMessage, isProviderRefusalMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isProviderRefusalMessage, type ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	isUserInterruptAbort,
 	isCustomMessageContent,
@@ -47,7 +48,9 @@ export {
 	isUserTurnInitiator,
 } from "@oh-my-pi/pi-tui/chat/messages";
 import {
+	getMessageCacheGeneration,
 	invalidateMessageCache,
+	messageEstimateVersion,
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
@@ -832,7 +835,7 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 // date/cwd reminder treats an unseen user turn as new), so a fresh wrapper each
 // request would read as a never-sent turn. Owner edits evict it below; a cold
 // message (see `forgetConvertMemo`) gets none.
-const steeringWrapperCache = new WeakMap<object, UserMessage>();
+const steeringWrapperCache = new WeakMap<object, { version: number; message: UserMessage }>();
 
 export function wrapSteeringForModel(messages: AgentMessage[]): AgentMessage[] {
 	// Wrap EVERY steering message, not just a trailing run. The wire bytes of a
@@ -845,10 +848,11 @@ export function wrapSteeringForModel(messages: AgentMessage[]): AgentMessage[] {
 	for (let i = 0; i < messages.length; i++) {
 		const message = messages[i];
 		if (!isSteeringUserMessage(message)) continue;
-		let wrappedMessage = steeringWrapperCache.get(message);
-		if (wrappedMessage === undefined) {
-			wrappedMessage = wrapSteeringUserMessage(message);
-			if (!isColdMessage(message)) steeringWrapperCache.set(message, wrappedMessage);
+		const version = messageEstimateVersion(message);
+		const cached = steeringWrapperCache.get(message);
+		const wrappedMessage = cached?.version === version ? cached.message : wrapSteeringUserMessage(message);
+		if (cached?.version !== version && !isColdMessage(message)) {
+			steeringWrapperCache.set(message, { version, message: wrappedMessage });
 		}
 		if (wrappedMessage === message) continue;
 		if (wrappedMessages === undefined) {
@@ -895,17 +899,36 @@ function stripImagesFromArrayContent(content: (TextContent | ImageContent)[]): S
  * caches stay aligned with the mutated tree — `stripImagesFromMessage` is a
  * pure local mutation and intentionally does neither.
  */
-export function stripImagesFromMessage(message: AgentMessage): number {
+export function stripImagesFromMessage(message: AgentMessage, invalidate = true): number {
 	const removed = walkImageSites(message, true);
-	// The mutated message keeps its identity across context rebuilds, so drop its
-	// cached estimate/convert before the next pass counts/converts the new shape.
-	if (removed > 0) invalidateMessageCache(message);
+	if (removed > 0 && invalidate) invalidateMessageCache(message);
 	return removed;
 }
 
 /** Whether {@link stripImagesFromMessage} would remove an image from `message`, which stays unchanged. */
-export function hasStrippableImages(message: AgentMessage): boolean {
-	return walkImageSites(message, false) > 0;
+export function hasStrippableImages(message: ReadonlyAgentMessage): boolean {
+	switch (message.role) {
+		case "bashExecution":
+			return (message.images?.length ?? 0) > 0;
+		case "fileMention":
+			return message.files.some(file => file.image !== undefined);
+		case "toolResult": {
+			const details = message.details;
+			return (
+				(isRecord(details) &&
+					Array.isArray(details.images) &&
+					details.images.some(image => isRecord(image) && image.type === "image")) ||
+				message.content.some(block => block.type === "image")
+			);
+		}
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+			return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+		default:
+			return false;
+	}
 }
 
 /**
@@ -1048,7 +1071,13 @@ export function pythonExecutionToText(msg: PythonExecutionMessage): string {
 	return text;
 }
 
-export function sanitizeRehydratedOpenAIResponsesAssistantMessage(message: AssistantMessage): AssistantMessage {
+export function sanitizeRehydratedOpenAIResponsesAssistantMessage(message: AssistantMessage): AssistantMessage;
+export function sanitizeRehydratedOpenAIResponsesAssistantMessage(
+	message: ReadonlyValue<AssistantMessage>,
+): ReadonlyValue<AssistantMessage>;
+export function sanitizeRehydratedOpenAIResponsesAssistantMessage(
+	message: ReadonlyValue<AssistantMessage>,
+): ReadonlyValue<AssistantMessage> {
 	if (message.providerPayload?.type !== "openaiResponsesHistory") {
 		return message;
 	}
@@ -1131,6 +1160,7 @@ function convertImageBearingCustomMessage(message: CustomMessage | HookMessage):
  * ({@link forgetConvertMemo}): one would hold the bodies for the session's life.
  */
 interface ConvertMemoEntry {
+	version: number;
 	interruptedNext: boolean;
 	fragment: Message[];
 }
@@ -1139,10 +1169,8 @@ const convertCache = new WeakMap<object, ConvertMemoEntry>();
 // Array-level shortcuts over the per-message memo. The live agent mutates one
 // `AgentMessage[]` identity across a turn: appending new messages and swapping
 // the streaming tail (`context.messages[len-1] = partial → trailing`). Between
-// owner invalidations (prune/shake/strip bump `convertGeneration`) and for a
-// given array identity, only the last index is ever swapped and the array only
-// grows — interior prefix messages are immutable. That invariant lets two
-// shortcuts skip the O(N) re-walk:
+// owner invalidations, an array keeps its prefix identities and only swaps its
+// tail or grows. That lets two shortcuts skip the O(N) re-walk:
 //   - exact-repeat: same array, same length, same generation, same tail identity
 //     → hand back the same outer array.
 //   - slice-on-growth: same array, same generation, length grew → copy the
@@ -1164,7 +1192,6 @@ interface ConvertArrayMemo {
 	leftOutOpen: boolean;
 }
 
-let convertGeneration = 0;
 const convertArrayCache = new WeakMap<AgentMessage[], ConvertArrayMemo>();
 
 /** Drop the outer-array shortcut when an owner replaces a live history in place. */
@@ -1178,8 +1205,10 @@ export function replaceLiveMessages(live: AgentMessage[], replacement: readonly 
 	invalidateConvertToLlmArrayCache(live);
 }
 registerMessageCacheInvalidator(message => {
-	forgetConvertMemo(message);
-	convertGeneration++;
+	const version = messageEstimateVersion(message);
+	for (const cache of [convertCache, steeringWrapperCache, withoutLeftOutTurnsCache]) {
+		if (cache.get(message)?.version !== version) cache.delete(message);
+	}
 });
 
 /**
@@ -1191,7 +1220,7 @@ registerMessageCacheInvalidator(message => {
 export function forgetConvertMemo(message: object): void {
 	convertCache.delete(message);
 	steeringWrapperCache.delete(message);
-	withoutLeftOutTurnsCache.delete(message as AgentMessage);
+	withoutLeftOutTurnsCache.delete(message);
 }
 
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
@@ -1372,11 +1401,10 @@ function convertMessageAt(
 export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
 
 /**
- * The id of the session entry that stores an assistant message. A live reply gets it when it is persisted. A
- * model-context rebuild hands out a reply that failed, was stopped or was cut off as a copy that has it, and every
- * other reply as stored; a display transcript hands out every reply as stored. A later Retry, resume or drop then finds
- * the entry by id: the content a rebuild hands out can differ from the stored text (secrets are unmasked), and a
- * content match would then miss.
+ * The id of the session entry storing a rebuilt assistant reply that failed, stopped or was cut off.
+ * Live replies track that id in AgentSession. The rebuild gives it to copies so Retry, resume and drop
+ * can find the entry even when the copied text has been unmasked. Successful replies and display
+ * transcripts retain the stored message.
  */
 export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 
@@ -1384,12 +1412,12 @@ export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
-export function isExcludedFromContext(message: AgentMessage): boolean {
+export function isExcludedFromContext(message: ReadonlyAgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;
 }
 
 /** Cached carrier copies with {@link kLeftOutTurns} stripped, keeping message identity stable across requests. */
-const withoutLeftOutTurnsCache = new WeakMap<AgentMessage, AgentMessage>();
+const withoutLeftOutTurnsCache = new WeakMap<object, { version: number; message: AgentMessage }>();
 
 /**
  * `message` without any carried {@link kLeftOutTurns}, cached by identity so per-request hook projection tracking
@@ -1397,11 +1425,12 @@ const withoutLeftOutTurnsCache = new WeakMap<AgentMessage, AgentMessage>();
  */
 export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
 	if (getLeftOutTurns(message) === undefined) return message;
+	const version = messageEstimateVersion(message);
 	const cached = withoutLeftOutTurnsCache.get(message);
-	if (cached !== undefined) return cached as T;
+	if (cached?.version === version) return cached.message as T;
 	const bare: T & LeftOutTurnsCarrier = { ...message };
 	delete bare[kLeftOutTurns];
-	withoutLeftOutTurnsCache.set(message, bare);
+	withoutLeftOutTurnsCache.set(message, { version, message: bare });
 	return bare;
 }
 
@@ -1417,7 +1446,15 @@ export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
  * boundary, unless it is an assistant turn: a retry drops a failed turn before asking again, and the retry's answer
  * comes next.
  */
-export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined {
+export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined;
+export function messageAfterLeftOutTurns(
+	messages: readonly ReadonlyAgentMessage[],
+	index: number,
+): ReadonlyAgentMessage | undefined;
+export function messageAfterLeftOutTurns(
+	messages: readonly ReadonlyAgentMessage[],
+	index: number,
+): ReadonlyAgentMessage | undefined {
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
 		if (
@@ -1526,15 +1563,16 @@ export function convertMessagesForContextView(messages: AgentMessage[]): Context
 /** Cached per-message conversion. Reuses the stored fragment while identity and
  *  `interruptedNext` neighbor state hold; recomputes on a neighbor flip. */
 function convertOneCached(m: AgentMessage, interruptedNext: boolean): Message[] {
+	const version = messageEstimateVersion(m);
 	const cached = convertCache.get(m);
-	if (cached !== undefined && cached.interruptedNext === interruptedNext) return cached.fragment;
+	if (cached?.version === version && cached.interruptedNext === interruptedNext) return cached.fragment;
 	const fragment = convertOne(m, interruptedNext);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
 	// Its mark of a reply left out follows its last fragment. The turns a rebuild left out after it do not: the
 	// conversion puts them back itself ({@link leftOutTurnsAt}).
 	const last = fragment.at(-1);
 	if (last) copyReplyLeftOut(last, m);
-	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, fragment });
+	if (!isColdMessage(m)) convertCache.set(m, { version, interruptedNext, fragment });
 	return fragment;
 }
 
@@ -1564,7 +1602,7 @@ function pushLeftOutTurns(out: Message[], turns: readonly LeftOutTurn[]): void {
 }
 
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
-export function isUserAuthoredMessage(message: AgentMessage): boolean {
+export function isUserAuthoredMessage(message: ReadonlyAgentMessage): boolean {
 	return message.role === "user" || (message.role === "custom" && isUserTurnInitiator(message));
 }
 
@@ -1588,8 +1626,9 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  */
 export function convertToLlm(messages: AgentMessage[]): Message[] {
 	const len = messages.length;
+	const generation = getMessageCacheGeneration();
 	const memo = convertArrayCache.get(messages);
-	const sameGeneration = memo !== undefined && memo.generation === convertGeneration;
+	const sameGeneration = memo !== undefined && memo.generation === generation;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
 	// Exact-repeat: same array, same length, same trailing identity → reuse the
@@ -1645,7 +1684,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// Record for the next call's shortcuts. `out` is a fresh array (slice or new),
 	// so a prior caller holding the previous memo output never sees it grow.
 	convertArrayCache.set(messages, {
-		generation: convertGeneration,
+		generation,
 		length: len,
 		output: out,
 		tail,

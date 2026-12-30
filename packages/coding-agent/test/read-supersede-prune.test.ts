@@ -6,7 +6,7 @@ import { type AgentToolResult, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	pruneSupersededToolResults,
 	readToolSupersedeKey,
-	type SessionEntry,
+	type SessionEntryDraft,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -77,7 +77,7 @@ afterAll(async () => {
 	await removeWithRetries(cwd);
 });
 
-function readEntries(id: string, readPath: string, result: AgentToolResult<ReadToolDetails>): SessionEntry[] {
+function readEntries(id: string, readPath: string, result: AgentToolResult<ReadToolDetails>): SessionEntryDraft[] {
 	const timestamp = Date.now();
 	return [
 		{

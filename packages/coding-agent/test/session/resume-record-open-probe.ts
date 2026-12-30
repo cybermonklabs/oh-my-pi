@@ -22,6 +22,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { buildResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
@@ -95,23 +96,24 @@ if (process.argv[3] === "--prepare") {
 	const partial = process.argv[4]!;
 	const compactionId = process.argv[5]!;
 	// Build both files under this process's extension registrations, never a test runner's global registry.
-	const entries = structuredClone(manager.getEntries());
+	const drafts = snapshotEntryDraft(manager.getEntries());
+	const entries = drafts as SessionEntry[];
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	const builtAt = new Map(
 		entries.flatMap(entry =>
 			entry.type === "compaction" && entry.resume ? [[entry.id, entry.resume.builtAt] as const] : [],
 		),
 	);
-	for (const entry of entries) if (entry.type === "compaction") delete entry.resume;
+	for (const entry of drafts) if (entry.type === "compaction") delete entry.resume;
 	const writerIdentities = sessionReducerIdentities();
-	for (const [index, entry] of entries.entries()) {
+	for (const [index, entry] of drafts.entries()) {
 		if (entry.type !== "compaction") continue;
 		entry.resume = buildResumeRecord({
 			sessionId: manager.getSessionId(),
 			entries: entries.slice(0, index),
 			path: manager.getBranch(entry.parentId!).map(item => byId.get(item.id)!),
 			compaction: entry,
-			copy: structuredClone,
+			copy: entry => snapshotEntryDraft(entry) as SessionEntry,
 			now: builtAt.get(entry.id) ?? Date.now(),
 		});
 	}

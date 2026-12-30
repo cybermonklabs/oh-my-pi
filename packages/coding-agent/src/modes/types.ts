@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -376,7 +377,7 @@ export interface InteractiveModeContext {
 	 *  belongs to; checked when that input is flushed. */
 	compactionQueueOrigin: ConversationPosition | undefined;
 	/** Settled user/assistant components reusable across post-compaction transcript rebuilds. */
-	transcriptMessageComponents: WeakMap<AgentMessage, Component>;
+	transcriptMessageComponents: WeakMap<object, Component>;
 	pendingTools: Map<string, ToolExecutionHandle>;
 	pendingBashComponents: PresentedBlock<BashExecutionComponent>[];
 	bashComponent: BashExecutionComponent | undefined;
@@ -582,7 +583,7 @@ export interface InteractiveModeContext {
 	 * false when the caller must fall back to a destructive
 	 * `renderInitialMessages({ clearTerminalHistory: true })` replay.
 	 */
-	truncateTranscriptFromMessage(message: AgentMessage): boolean;
+	truncateTranscriptFromMessage(message: ReadonlyAgentMessage): boolean;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	extractAssistantText(message: AssistantMessage): string;
 	/** Refresh the running-subagents status badge from the active local or collab registry. */

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { storedSessionLine } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -42,19 +42,19 @@ async function writeTemp(content: string): Promise<string> {
 	return file;
 }
 
-function entryTypes(entries: FileEntry[]): string[] {
+function entryTypes(entries: FileEntryDraft[]): string[] {
 	return entries.map(entry => entry.type);
 }
 
-function entryIds(entries: FileEntry[]): string[] {
+function entryIds(entries: FileEntryDraft[]): string[] {
 	return entries.map(entry => entry.id);
 }
 
-function messageIds(entries: FileEntry[]): string[] {
+function messageIds(entries: FileEntryDraft[]): string[] {
 	return entries.filter(entry => entry.type === "message").map(entry => entry.id);
 }
 
-function messageTexts(entries: FileEntry[]): string[] {
+function messageTexts(entries: FileEntryDraft[]): string[] {
 	const texts: string[] = [];
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;
@@ -88,7 +88,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 			JSON.stringify(msg("m2", "m1", "second")),
 		].join("\n");
 		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
+		const visited: FileEntryDraft[] = [];
 		const titleSlot = await sessionLoader.visitEntriesFromFileStream(file, entry => {
 			visited.push(entry);
 		});
@@ -136,7 +136,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 			JSON.stringify(msg("m2", "m1", "second")),
 		].join("\n");
 		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
+		const visited: FileEntryDraft[] = [];
 
 		await sessionLoader.visitEntriesFromFileStream(file, entry => {
 			visited.push(entry);
@@ -154,7 +154,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 			JSON.stringify(msg("after-bad", "s1", "must not be visited")),
 		].join("\n");
 		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
+		const visited: FileEntryDraft[] = [];
 
 		await sessionLoader.visitEntriesFromFileStream(
 			file,
@@ -251,7 +251,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 	it("preserves a large multibyte record and its signature around malformed records", async () => {
 		const text = "✓🚀こんにちは".repeat(256 * 1024);
 		const signature = "signed-provider-payload";
-		const largeMessage: FileEntry = {
+		const largeMessage: FileEntryDraft = {
 			type: "message",
 			id: "large",
 			parentId: "s1",
@@ -273,7 +273,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 
 		expect(entryIds(loaded.entries)).toEqual(["s1", "large", "tail"]);
 		expect(messageTexts(loaded.entries)).toEqual([text, "after large record"]);
-		expect(loaded.entries[1]).toEqual(largeMessage);
+		expect<unknown>(loaded.entries[1]).toEqual(largeMessage);
 		expect(loaded.malformedRecords).toBe(1);
 	});
 
@@ -281,7 +281,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const prefix = `${JSON.stringify(HEADER)}\n`;
 		const content = `${prefix}${JSON.stringify(msg("large", "s1", "🚀".repeat(256 * 1024)))}\n${JSON.stringify(msg("tail", "large", "outside byte limit"))}`;
 		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
+		const visited: FileEntryDraft[] = [];
 		let malformedRecords = 0;
 		await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), {
 			maxBytes: Buffer.byteLength(prefix) + 256 * 1024 + 1,
@@ -365,7 +365,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		});
 
 		try {
-			const visited: FileEntry[] = [];
+			const visited: FileEntryDraft[] = [];
 			await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), { maxRecords: 0 });
 
 			expect(visited).toEqual([]);
@@ -479,7 +479,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		// Same record and cut as the EOF test above, but the file continues past the cap.
 		const record = JSON.stringify(msg("tail", "s1", "cut short"));
 		const file = await writeTemp(`${prefix}${record}\n${prefix}`);
-		const visited: FileEntry[] = [];
+		const visited: FileEntryDraft[] = [];
 		let malformedRecords = 0;
 		await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), {
 			maxBytes: Buffer.byteLength(prefix) + 40,
@@ -511,7 +511,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const file = await writeTemp(content);
 
 		const expectedLines: Record<string, string> = { m1: line1, m2: line2, m3: line3 };
-		const assertRanges = (entries: FileEntry[]) => {
+		const assertRanges = (entries: FileEntryDraft[]) => {
 			for (const entry of entries) {
 				if (entry.type === "session") continue;
 				const range = storedSessionLine(entry);
@@ -530,7 +530,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		for (let offset = 0; offset < raw.byteLength; offset += 11) {
 			chunked.push(raw.subarray(offset, Math.min(offset + 11, raw.byteLength)));
 		}
-		const streamed: FileEntry[] = [];
+		const streamed: FileEntryDraft[] = [];
 		await sessionLoader.visitEntriesFromFileStream(file, entry => void streamed.push(entry), {
 			chunks: (async function* () {
 				for (const chunk of chunked) yield chunk;
@@ -539,7 +539,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(streamed).toEqual(parsed.entries);
 		assertRanges(streamed);
 
-		const suffix: FileEntry[] = [];
+		const suffix: FileEntryDraft[] = [];
 		await sessionLoader.visitSessionSuffix(
 			file,
 			new FileSessionStorage(),

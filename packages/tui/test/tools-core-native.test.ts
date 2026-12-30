@@ -4,6 +4,7 @@ import { editToolRenderer } from "../src/tools/edit";
 import { grepToolRenderer } from "../src/tools/grep";
 import { readToolRenderer } from "../src/tools/read";
 import { writeToolRenderer } from "../src/tools/write";
+import { yieldToolRenderer } from "../src/tools/yield";
 import { describeCodeCell } from "../src/render/code-cell";
 import { theme } from "../src/theme/theme";
 import { getNativeBlob } from "../src/native/blobs";
@@ -67,6 +68,36 @@ describe("core tool native views", () => {
 		expect(getNativeBlob(props.blob)?.mime).toBe("image/png");
 		expect(props.alt).toContain("a.png");
 		expect([props.w, props.h]).toEqual([1, 1]);
+	});
+
+	it("renders and reuses an image node without writing a cache onto the held read result", () => {
+		const image = {
+			type: "image",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+			mimeType: "image/png",
+		};
+		const held = new Proxy(image, {
+			set() {
+				throw new Error("Cannot mutate a held read image");
+			},
+		});
+		const describe = () => readToolRenderer.describeResult({ content: [held] }, done, { path: "shots/a.png" });
+		const images = collect(describe().body, "image");
+		expect(images).toHaveLength(1);
+		expect(collect(describe().body, "image")[0]).toBe(images[0]);
+		expect(Reflect.ownKeys(image)).toEqual(["type", "data", "mimeType"]);
+	});
+
+	it("reuses a native tool view without attaching a memo to held result content", () => {
+		const held = new Proxy([{ type: "text", text: "submission received" }], {
+			defineProperty() {
+				throw new Error("Cannot define a memo on held tool result content");
+			},
+		});
+		const args = { data: { summary: "result" } };
+		const first = yieldToolRenderer.describeResult({ content: held }, done, args);
+		expect(first.body?.length).toBeGreaterThan(0);
+		expect(yieldToolRenderer.describeResult({ content: held }, done, args)).toBe(first);
 	});
 
 	it("keeps grep hit line numbers and marks match lines", () => {

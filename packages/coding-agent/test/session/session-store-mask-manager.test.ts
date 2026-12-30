@@ -3783,11 +3783,14 @@ for (const backend of backends) {
 				});
 				const text = await storedText(manager);
 				const stored = valueAt(storedRecords(text).at(-1), "message.details.report");
+				const live = valueAt(manager.getEntries().at(-1), "message.details.report");
+				if (typeof detail === "object" && detail !== null) expect(live).not.toBe(detail);
 				expect({
 					form: form.name,
 					held: text.includes(form.value),
 					storedMasked: JSON.stringify(stored) === JSON.stringify(form.masked),
-					liveKeepsIt: valueAt(manager.getEntries().at(-1), "message.details.report") === detail,
+					liveKeepsIt:
+						typeof detail === "bigint" ? live === detail : JSON.stringify(live) === JSON.stringify(detail),
 				}).toEqual({ form: form.name, held: false, storedMasked: true, liveKeepsIt: true });
 				await manager.close();
 			});

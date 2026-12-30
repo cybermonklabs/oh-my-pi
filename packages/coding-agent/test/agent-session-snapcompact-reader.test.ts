@@ -1,3 +1,5 @@
+import { entryRepresentation } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
+import type { ReadonlyCompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 /**
  * A snapcompact archive is rendered for the model that compacted, and the
  * model reading it later may differ:
@@ -98,7 +100,7 @@ function requestContent(messages: readonly Message[] | undefined): { text: strin
 	return { text: texts.join("\n"), images };
 }
 
-function latestCompaction(sessionManager: SessionManager): CompactionEntry {
+function latestCompaction(sessionManager: SessionManager): ReadonlyCompactionEntry {
 	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
 	return entry;
@@ -236,7 +238,7 @@ describe("snapcompact archive read by another model", () => {
 		return images;
 	}
 
-	function expectOriginalIntact(entry: CompactionEntry, original: snapcompact.CompactionResult): void {
+	function expectOriginalIntact(entry: ReadonlyCompactionEntry, original: snapcompact.CompactionResult): void {
 		const stored = snapcompact.getPreservedArchive(entry.preserveData)!;
 		const expected = snapcompact.getPreservedArchive(original.preserveData)!;
 		expect(entry.summary).toBe(original.summary);
@@ -372,7 +374,7 @@ describe("snapcompact archive read by another model", () => {
 
 		const resumedManager = await openFromCut(sessionManager, sessionDir);
 		const { session } = startSession(resumedManager, gpt);
-		const lookups = vi.spyOn(resumedManager.getLoadedBranch(), "findLast");
+		const lookups = vi.spyOn(entryRepresentation(resumedManager.getLoadedBranch()), "findLast");
 		const boundChecks = vi.spyOn(resumedManager, "getBranchFromCut");
 		for (let call = 0; call < 3; call++) {
 			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
@@ -561,7 +563,7 @@ describe("snapcompact archive read by another model", () => {
 		const compactionId = plain.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
 		const plainSession = startSession(plain, gpt).session;
 		const view = plain.getBranchView();
-		const branchLookups = vi.spyOn(view, "findLast");
+		const branchLookups = vi.spyOn(entryRepresentation(view), "findLast");
 		for (let call = 0; call < 3; call++) {
 			const sent = requestContent(await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude));
 			expect(sent.text).toContain(EXTENSION_FACT);
@@ -574,7 +576,7 @@ describe("snapcompact archive read by another model", () => {
 		await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude);
 		expect(branchLookups).toHaveBeenCalledTimes(1);
 		plain.branch(compactionId);
-		const movedLookups = vi.spyOn(plain.getBranchView(), "findLast");
+		const movedLookups = vi.spyOn(entryRepresentation(plain.getBranchView()), "findLast");
 		for (let call = 0; call < 2; call++) {
 			await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude);
 		}
@@ -983,8 +985,11 @@ describe("snapcompact archive read by another model", () => {
 		expect(sessionManager.getSessionId()).not.toBe(parentSessionId);
 		const forked = latestCompaction(sessionManager);
 		expect(forked.id).toBe(compactionId);
-		forked.summary = "The fork's own summary.";
-		forked.preserveData = rendered.preserveData;
+		sessionManager.updateEntryBody(forked.id, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected compaction draft");
+			draft.summary = "The fork's own summary.";
+			draft.preserveData = rendered.preserveData;
+		});
 		await sessionManager.rewriteEntries();
 		const { session } = startSession(sessionManager, gpt);
 

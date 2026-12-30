@@ -1,3 +1,4 @@
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	Agent,
@@ -2359,7 +2360,9 @@ describe("AgentSession message pipeline", () => {
 		const notes = session.sessionManager
 			.getEntries()
 			.filter(entry => entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE);
-		expect(notes).toMatchObject([{ content: notice.content, details: notice.details, display: false }]);
+		expect(snapshotEntryValue(notes)).toMatchObject([
+			{ content: notice.content, details: notice.details, display: false },
+		]);
 	});
 
 	it("preserves append-only prefixes in subagent sessions when context handlers rewrite prior turns", async () => {

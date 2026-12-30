@@ -341,6 +341,9 @@ for (const [last, history] of [
 		const snapshot = proc.session.buildDisplaySessionContext().messages.find(isEvalStateContext);
 		expect(proc.manager.coldStoreStats().materializations).toBe(before);
 		if (last === "read") expect(snapshot).toBeUndefined();
-		else expect(snapshot?.content).toContain("were not restored");
+		else {
+			if (!snapshot || !("content" in snapshot)) throw new Error("Expected eval state context");
+			expect(snapshot.content).toContain("were not restored");
+		}
 	});
 }

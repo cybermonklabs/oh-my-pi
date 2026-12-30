@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Sessions for the cases where a failed turn is kept in context and continued
  * from (a stream cut or a rate limit after visible text, a malformed call),
@@ -174,7 +175,7 @@ async function primaryResponse(
 }
 
 /** The conversation a model request is built from: what each user, assistant and tool-result message holds. */
-export function conversation(messages: readonly AgentMessage[]): string[] {
+export function conversation(messages: readonly ReadonlyAgentMessage[]): string[] {
 	const shapes: string[] = [];
 	for (const message of messages) {
 		if (message.role === "user") {

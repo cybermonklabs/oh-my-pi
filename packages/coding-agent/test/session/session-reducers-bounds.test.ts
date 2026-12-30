@@ -93,7 +93,11 @@ function expectFencedThenFull<State, Answer, Query>(
 /** `compactionId`'s record with every later compaction's left out: what a resume from it reads. */
 function onlyThisRecord(session: SessionManager, compactionId: string) {
 	for (const entry of session.getEntries()) {
-		if (entry.type === "compaction" && entry.id !== compactionId) delete (entry as Partial<CompactionEntry>).resume;
+		if (entry.type !== "compaction" || entry.id === compactionId) continue;
+		session.updateEntryBody(entry.id, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected a compaction");
+			delete draft.resume;
+		});
 	}
 }
 

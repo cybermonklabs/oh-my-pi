@@ -18,8 +18,12 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { HIGH_WATER_MARK, instrumentRelay } from "./helpers/throttled-host";
 
 // In-memory transport: shared FakeWebSocket + InMemoryRelay harness (see
 // ./helpers/in-memory-relay), mirroring the relay's forwarding contract.
@@ -61,7 +65,8 @@ function makeHostContext(snapshot: SizedSnapshot): InteractiveModeContext {
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
-			snapshotForReplication: () => snapshot,
+			replicationView: 0,
+			snapshotForReplication: () => ({ ...snapshot, isCurrent: () => true }),
 			onEntryAppended: undefined,
 		},
 		session: {
@@ -194,28 +199,26 @@ function makeCancelledSwitchGuestContext(
 	return ctx;
 }
 
-// ── Shared host/relay ───────────────────────────────────────────────────────
-
-const snapshot = makeLargeSnapshot();
-let host: CollabHost;
-
-beforeAll(async () => {
-	installInMemoryRelay();
-	host = new CollabHost(makeHostContext(snapshot));
-	await host.start("ws://localhost:8788");
-});
-
-afterAll(async () => {
-	uninstallInMemoryRelay();
-	await host.stop("test done");
-});
-
-const guestCleanups: (() => void)[] = [];
-afterEach(() => {
-	for (const cleanup of guestCleanups.splice(0).reverse()) cleanup();
-});
-
 describe("collab chunked welcome (#3144)", () => {
+	const snapshot = makeLargeSnapshot();
+	let host: CollabHost;
+	const guestCleanups: (() => void)[] = [];
+
+	beforeAll(async () => {
+		installInMemoryRelay();
+		host = new CollabHost(makeHostContext(snapshot));
+		await host.start("ws://localhost:8788");
+	});
+
+	afterAll(async () => {
+		await host.stop("test done");
+		uninstallInMemoryRelay();
+	});
+
+	afterEach(() => {
+		for (const cleanup of guestCleanups.splice(0).reverse()) cleanup();
+	});
+
 	it("releases join ownership when the transport constructor rejects", async () => {
 		const original = globalThis.WebSocket;
 		const failure = new Error("transport setup failed");
@@ -352,3 +355,155 @@ describe("collab chunked welcome (#3144)", () => {
 		}
 	});
 });
+
+for (const refuses of [false, true]) {
+	it(`welcomes a peer at the settled live cut of a ${refuses ? "refused" : "successful"} batch`, async () => {
+		using dir = TempDir.createSync("@omp-live-welcome-");
+		const writing = Promise.withResolvers<void>();
+		const finishWrite = Promise.withResolvers<void>();
+		const repairing = Promise.withResolvers<void>();
+		const finishRepair = Promise.withResolvers<void>();
+		const refusal = new Error("fixture refused the batch");
+		let phase = 0;
+		const storage = new (class extends FileSessionStorage {
+			override async writeTextAtomic(file: string, text: string, options?: WriteTextAtomicOptions): Promise<void> {
+				if (phase === 1) {
+					phase = 2;
+					writing.resolve();
+					await finishWrite.promise;
+					if (refuses) throw refusal;
+				} else if (phase === 2 && refuses) {
+					phase = 3;
+					repairing.resolve();
+					await finishRepair.promise;
+				}
+				await super.writeTextAtomic(file, text, options);
+			}
+		})();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const append = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
+		const root = append("root");
+		await manager.ensureOnDisk();
+		const header = manager.getHeader();
+		if (!header) throw new Error("Expected the persisted host header");
+		const ctx = makeHostContext({ header, entries: [] });
+		ctx.sessionManager = manager;
+		const room = new CollabHost(ctx);
+		const sockets: CollabSocket[] = [];
+		let batch: Promise<unknown> | undefined;
+		const relay = installInMemoryRelay();
+		const probe = instrumentRelay(relay, { throttle: false });
+		try {
+			await room.start("ws://localhost:8788");
+			const hostSocket = probe.hostSocket();
+			const parsed = parseCollabLink(room.link);
+			if ("error" in parsed) throw new Error(parsed.error);
+			const key = await importRoomKey(parsed.key);
+			const join = (name: string) => {
+				const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
+				const frames: CollabFrame[] = [];
+				const welcomed = Promise.withResolvers<void>();
+				const ready = Promise.withResolvers<void>();
+				const afterCut = Promise.withResolvers<string>();
+				socket.onFrame = frame => {
+					frames.push(frame);
+					if (frame.t === "welcome") welcomed.resolve();
+					if (frame.t === "snapshot-chunk" && frame.final) ready.resolve();
+					if (
+						frame.t === "entry" &&
+						frame.entry.type === "message" &&
+						frame.entry.message.role === "user" &&
+						frame.entry.message.content === "after cut"
+					)
+						afterCut.resolve(frame.entry.id);
+				};
+				socket.onOpen = () => socket.send({ t: "hello", proto: COLLAB_PROTO, name });
+				sockets.push(socket);
+				socket.connect();
+				return { frames, welcomed: welcomed.promise, ready: ready.promise, afterCut: afterCut.promise };
+			};
+			const existing = join("existing");
+			await withTimeout(existing.ready, 5000, "existing peer did not join");
+			phase = 1;
+			let staged!: string;
+			batch = manager
+				.appendEntriesAtomically(() => {
+					staged = append("staged");
+				})
+				.catch(error => error);
+			await withTimeout(writing.promise, 5000, "batch did not enter the write");
+			const retained = append("retained");
+			const attempted = Promise.withResolvers<void>();
+			const original = manager.snapshotForReplication.bind(manager);
+			const spy = spyOn(manager, "snapshotForReplication").mockImplementation(() => {
+				attempted.resolve();
+				return original();
+			});
+			try {
+				const joining = join("joining");
+				await withTimeout(attempted.promise, 5000, "hello did not attempt its cut");
+				expect(joining.frames.some(frame => frame.t === "welcome")).toBe(false);
+				expect(room.participants.map(peer => peer.name)).not.toContain("joining");
+				if (!refuses) {
+					const send = hostSocket.send.bind(hostSocket);
+					hostSocket.send = bytes => {
+						send(bytes);
+						if (probe.targets.at(-1) !== 0) {
+							hostSocket.bufferedAmount = HIGH_WATER_MARK;
+							hostSocket.send = send;
+						}
+					};
+				}
+				finishWrite.resolve();
+				if (refuses) await withTimeout(repairing.promise, 5000, "rollback repair did not start");
+				await withTimeout(joining.welcomed, 5000, "settled welcome did not arrive");
+				if (!refuses) {
+					expect(hostSocket.bufferedAmount).toBe(HIGH_WATER_MARK);
+					expect(joining.frames.some(frame => frame.t === "snapshot-chunk")).toBe(false);
+				}
+				const later = append("after cut");
+				hostSocket.bufferedAmount = 0;
+				await withTimeout(joining.ready, 5000, "settled snapshot did not arrive");
+				const welcomeIndex = joining.frames.findIndex(frame => frame.t === "welcome");
+				const entries = joining.frames.flatMap(frame => (frame.t === "snapshot-chunk" ? frame.entries : []));
+				expect(entries.map(entry => [entry.id, entry.parentId])).toEqual(
+					refuses
+						? [
+								[root, null],
+								[retained, root],
+							]
+						: [
+								[root, null],
+								[staged, root],
+								[retained, staged],
+							],
+				);
+				expect(
+					await withTimeout(
+						Promise.all([joining.afterCut, existing.afterCut]),
+						5000,
+						"post-cut live entry did not arrive",
+					),
+				).toEqual([later, later]);
+				expect(
+					joining.frames.slice(welcomeIndex + 1).flatMap(frame => (frame.t === "entry" ? [frame.entry.id] : [])),
+				).toEqual([later]);
+				expect(existing.frames.flatMap(frame => (frame.t === "entry" ? [frame.entry.id] : []))).toEqual(
+					refuses ? [retained, later] : [staged, retained, later],
+				);
+				finishRepair.resolve();
+				expect(await batch).toBe(refuses ? refusal : undefined);
+			} finally {
+				spy.mockRestore();
+			}
+		} finally {
+			finishWrite.resolve();
+			finishRepair.resolve();
+			await batch;
+			for (const socket of sockets) socket.close();
+			await room.stop("test done");
+			uninstallInMemoryRelay();
+			await manager.close();
+		}
+	});
+}

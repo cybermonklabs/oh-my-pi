@@ -6,8 +6,10 @@ import type {
 } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { isRecord, isStringList, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { declaredTools } from "../utils/tool-declarations";
 import { type AppendOnlySystemPrompt, systemPromptDigest } from "./append-only-system-prompt";
+import { guardsSessionEntries, snapshotEntryValue } from "./entry-ownership";
 import { ADDITIONAL_TOOLS_MESSAGE_TYPE, type AdditionalToolsDetails, type CustomMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -21,7 +23,7 @@ interface PrefixRecord extends OpenAIResponsesPrefix {
 	removed: string[];
 }
 
-function isPrefixRecord(value: unknown): value is PrefixRecord {
+function isPrefixRecord(value: unknown): value is ReadonlyValue<PrefixRecord> {
 	return (
 		isRecord(value) &&
 		typeof value.modelKey === "string" &&
@@ -78,7 +80,7 @@ export class AppendOnlyResponses {
 	}
 
 	/** `epoch`'s latest record for `modelKey`: the entry at its position, its `data` read once. */
-	#recordFor(modelKey: string, epoch: string): PrefixRecord | undefined {
+	#recordFor(modelKey: string, epoch: string): ReadonlyValue<PrefixRecord> | undefined {
 		const branch = this.#scanRecords(epoch);
 		const position = this.#records.get(modelKey);
 		if (position === undefined) return undefined;
@@ -147,7 +149,10 @@ export class AppendOnlyResponses {
 				}
 				const removed = [...declared].filter(name => !active.has(name));
 				const next = { ...prefix, modelKey, epoch, removed };
-				if (Bun.deepEquals(previous, next)) return;
+				const unchanged = guardsSessionEntries
+					? Bun.deepEquals(snapshotEntryValue(previous), snapshotEntryValue(next))
+					: Bun.deepEquals(previous, next);
+				if (unchanged) return;
 				this.session.appendCustomEntry(PREFIX_RECORD_TYPE, next);
 				previous = next;
 			},

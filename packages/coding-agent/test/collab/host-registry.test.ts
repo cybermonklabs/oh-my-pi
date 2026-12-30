@@ -75,7 +75,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostContextSta
 				return state.sessionId;
 			},
 			getCwd: () => "/tmp/collab-registry-test",
+			replicationView: 0,
 			snapshotForReplication: () => ({
+				isCurrent: () => true,
 				header: {
 					type: "session",
 					id: state.sessionId,
@@ -104,7 +106,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostContextSta
 				state.subscribed = cb;
 				return () => {};
 			},
-			emitNotice: () => {},
+			emitNotice: (level: string, message: string, source?: string) => {
+				state.subscribed?.({ type: "notice", level, message, source });
+			},
 			promptCustomMessage: (message: { content: unknown }) => {
 				state.prompts.push(String(message.content));
 				return Promise.resolve();
@@ -641,7 +645,7 @@ describe("collab host registry lifecycle (#6099)", () => {
 		state.sessionId = original;
 		state.subscribed({ type: "notice", level: "info", message: "restored", source: "test" });
 		await restored.promise;
-		expect(seen).toEqual(["restored"]);
+		expect(seen).toEqual(["viewer joined the collab session (read-only)", "restored"]);
 		const pending = host.requestGuestUi({ kind: "select", title: "After rollback", options: ["Yes"] });
 		expect(pending).not.toBeNull();
 		expect((await registry.listCollabHosts({ dir: tmp })).map(h => h.sessionId)).toEqual([original]);
@@ -716,19 +720,35 @@ describe("collab host registry lifecycle (#6099)", () => {
 		if ("error" in parsed) throw new Error(parsed.error);
 		const reader = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: await importRoomKey(parsed.key) });
 		guestCleanups.push(() => reader.close());
-		const replicated = Promise.withResolvers<void>();
+		const joined = Promise.withResolvers<void>();
 		const goodbye = Promise.withResolvers<void>();
 		const received: CollabFrame[] = [];
 		reader.onFrame = frame => {
-			if (frame.t === "snapshot-chunk" && frame.final) replicated.resolve();
+			if (
+				frame.t === "event" &&
+				frame.event.type === "notice" &&
+				frame.event.message === "reader joined the collab session (read-only)"
+			)
+				joined.resolve();
 			if (frame.t === "event" || frame.t === "bye") received.push(frame);
 			if (frame.t === "bye") goodbye.resolve();
 		};
 		reader.onOpen = () => reader.send({ t: "hello", proto: COLLAB_PROTO, name: "reader" });
 		reader.connect();
-		// The welcome train must be fully written before the scenario parks the
-		// transport, or its tail — not the frames under test — is what stalls.
-		await replicated.promise;
+		// The welcome train must drain before the test stalls live traffic.
+		await joined.promise;
+		expect(received).toEqual([
+			{
+				t: "event",
+				event: {
+					type: "notice",
+					level: "info",
+					message: "reader joined the collab session (read-only)",
+					source: "collab",
+				},
+			},
+		]);
+		received.length = 0;
 		const emit = (content: string) =>
 			state.subscribed?.({ type: "message_start", message: { role: "user", content } });
 		return { host, transport, hostWire, goodbye, received, emit };
@@ -919,7 +939,11 @@ describe("collab host registry lifecycle (#6099)", () => {
 		state.subscribed?.({ type: "notice", level: "info", message: "after publication", source: "test" });
 		await after.promise;
 
-		expect(seen).toEqual(["during publication", "after publication"]);
+		expect(seen).toEqual([
+			"early-guest joined the collab session (read-only)",
+			"during publication",
+			"after publication",
+		]);
 	});
 
 	it("stop() resolves only after a publication still in flight has been withdrawn", async () => {

@@ -47,6 +47,8 @@ import {
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
@@ -1506,7 +1508,11 @@ export class TurnRecovery {
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		if (dropped) {
+			await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept, {
+				errorMessage: message.errorMessage,
+			});
+		}
 	}
 
 	/**
@@ -2348,7 +2354,7 @@ export class TurnRecovery {
 	#takeOutAssistantTurn(assistantMessage: AssistantMessage): { entryId: string; kept: SessionEntry[] } | undefined {
 		const callIds = new Set(assistantMessage.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
 		// A result whose call leaves goes with it: kept alone, it would answer no call.
-		const isTurnResult = (candidate: AgentMessage): boolean =>
+		const isTurnResult = (candidate: ReadonlyAgentMessage): boolean =>
 			candidate.role === "toolResult" && callIds.has(candidate.toolCallId);
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(
@@ -2384,7 +2390,7 @@ export class TurnRecovery {
 		return branchEntry.id;
 	}
 
-	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
+	#isSameAssistantMessage(left: ReadonlyValue<AssistantMessage>, right: ReadonlyValue<AssistantMessage>): boolean {
 		return (
 			left === right ||
 			(left.timestamp === right.timestamp &&
@@ -2403,12 +2409,11 @@ export class TurnRecovery {
 	 */
 	#classifyRetryMessage(message: AssistantMessage): number {
 		const activeModel = this.#host.model();
-		if (!activeModel || message.api === activeModel.api) {
-			return AIError.classifyMessage(message);
-		}
-
-		const id = AIError.classifyMessage({
-			api: activeModel.api,
+		const sameApi = !activeModel || activeModel.api === message.api;
+		return AIError.classifyMessage({
+			api: activeModel?.api ?? message.api,
+			provider: sameApi ? message.provider : undefined,
+			model: sameApi ? message.model : undefined,
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
@@ -2416,8 +2421,6 @@ export class TurnRecovery {
 			// A held call's reply is no provider refusal, against whichever API it is classified.
 			heldByModelCallGuard: message.heldByModelCallGuard,
 		});
-		message.errorId = id;
-		return id;
 	}
 
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
@@ -2459,7 +2462,6 @@ export class TurnRecovery {
 			return false;
 		}
 
-		message.errorId = AIError.create(AIError.Flag.Abort);
 		return true;
 	}
 
@@ -2607,8 +2609,6 @@ export class TurnRecovery {
 	 * unexecuted call must be reissued.
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
-		// Only an aborted or failed turn is classified: classification writes
-		// `errorId` onto the reply, and a completed turn's reply is already stored.
 		if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
@@ -2619,7 +2619,6 @@ export class TurnRecovery {
 			!this.#host.streamingEditAbortTriggered() &&
 			((message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) || genericAbort);
 		if (!reasonlessAbort && !this.#isMidStreamTransportFailure(message, id)) return undefined;
-		if (reasonlessAbort && genericAbort) message.errorId = AIError.create(AIError.Flag.Abort);
 
 		// Idle stall and HTTP/2 RST both close the Cursor Connect stream:
 		// the lazy watchdog aborts the request signal, and cursor.ts then
@@ -3381,7 +3380,7 @@ export class TurnRecovery {
 		const isReply = (candidate: AgentMessage): boolean =>
 			candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message);
 		const callIds = new Set(message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
-		const isRefusedCallResult = (candidate: AgentMessage): boolean =>
+		const isRefusedCallResult = (candidate: ReadonlyAgentMessage): boolean =>
 			isSyntheticToolResultMessage(candidate) && callIds.has(candidate.toolCallId);
 		const written = this.#host.agent.state.messages;
 		const writtenIndex = written.findLastIndex(isReply);
@@ -4680,11 +4679,23 @@ export class TurnRecovery {
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
+				const manager = this.#host.sessionManager;
+				const storedId = this.#host.persistedAssistantEntryId(message);
 				AIError.editErrorText(
 					message,
 					text =>
 						`Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${text || "Unknown error"}`,
 				);
+				const stored = storedId === undefined ? undefined : manager.getEntry(storedId);
+				if (stored?.type === "message" && stored.message.role === "assistant") {
+					manager.updateEntryBody(stored.id, draft => {
+						if (draft.type !== "message" || draft.message.role !== "assistant") {
+							throw new Error("Expected stored assistant draft");
+						}
+						draft.message.errorMessage = message.errorMessage;
+						draft.message.errorDisplayMessage = message.errorDisplayMessage;
+					});
+				}
 				await this.#closeRetrySaga(
 					{
 						success: false,

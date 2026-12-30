@@ -13,11 +13,8 @@
  * other fields are accessors whatever their size. A cold to-do edit or tool
  * start marker keeps as data only its tree fields, `customType` and a small
  * `runtime` (`ColdKind.coreCustom`). `JSON.stringify`, spread and
- * `structuredClone` still see every field. A read returns a deep-frozen value,
- * so a place that writes into a nested value of a cold body fails with a
- * `TypeError` instead of losing the write; assigning a field
- * (`entry.message = …`, `message.content = …`) first makes the whole entry
- * whole again ({@link hydrateColdEntry}).
+ * `structuredClone` still see every field. Reading a cold field gives a
+ * frozen value. Managed edits hydrate explicitly before replacing a field.
  *
  * Accessor functions are shared per field name and find their entry's record
  * through a symbol-keyed property, so a cold entry costs no closure.
@@ -41,10 +38,10 @@ import {
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
 import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
-import type { EntryPatchTargets } from "./entry-patches";
+import { entryRepresentation } from "./entry-ownership";
 import { forgetConvertMemo } from "./messages";
 import { isRolloverRequestEntry } from "./session-context";
-import type { FileEntry, SessionEntry } from "./session-entries";
+import type { FileEntry, FileEntryDraft, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
 import { storedPromptOfEntry } from "./stored-system-prompt";
@@ -64,7 +61,14 @@ export const COLD_STRING_MAX_UNITS = 64;
 export const COLD_JSON_MAX_BYTES = 320;
 
 /** Fields that always stay data: the tree structure every walk reads. */
-const ENTRY_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set(["type", "id", "parentId", "timestamp", "activeLeafId"]);
+const ENTRY_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set([
+	"type",
+	"id",
+	"parentId",
+	"timestamp",
+	"activeLeafId",
+	"copyOf",
+]);
 /** The fields of a cold entry of a `ColdKind.coreCustom` type (cold-entry-policy.ts) that stay data. */
 const CORE_CUSTOM_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set([...ENTRY_FIELDS_IN_MEMORY, "customType"]);
 /** The fields of a cold entry of a `ColdKind.coreCustom` type (cold-entry-policy.ts) that stay data while small. */
@@ -125,51 +129,55 @@ const MESSAGE_IDENTITY_FIELDS: ReadonlySet<string> = new Set([
 	"customType",
 ]);
 
-// A record's location is kept as three hidden values on the entry (no object
-// per entry); copies of a cold entry carry the same three.
-const COLD_STORE = Symbol("omp.coldStore");
-const COLD_OFFSET = Symbol("omp.coldOffset");
-const COLD_LENGTH = Symbol("omp.coldLength");
+const coldRecords = new WeakMap<object, ColdRecord>();
 const COLD_MESSAGE = Symbol("omp.coldMessage");
 /** On an entry made whole again: the record it had, which it takes back if it goes cold unchanged. */
 const COLD_FORMER = Symbol("omp.coldFormer");
+const coldPendingBlobs = new WeakSet<object>();
+
+export function isColdEntrySlot(key: PropertyKey): boolean {
+	return key === COLD_MESSAGE || key === COLD_FORMER;
+}
 
 interface ColdEntrySlots {
-	[COLD_STORE]?: ColdEntryStore;
-	[COLD_OFFSET]?: number;
-	[COLD_LENGTH]?: number;
 	[COLD_MESSAGE]?: object;
 	[COLD_FORMER]?: ColdRecord;
 }
 
 function recordOf(entry: object): ColdRecord | undefined {
-	const slots: ColdEntrySlots = entry;
-	const store = slots[COLD_STORE];
-	if (!store) return undefined;
-	return { store, offset: slots[COLD_OFFSET] ?? 0, length: slots[COLD_LENGTH] ?? 0 };
+	return coldRecords.get(entryRepresentation(entry));
+}
+
+export function coldEntryStore(entry: object): ColdEntryStore | undefined {
+	return recordOf(entry)?.store;
 }
 
 function setHiddenSlot(target: object, key: symbol, value: unknown): void {
 	Object.defineProperty(target, key, { value, writable: true, enumerable: false, configurable: true });
 }
 
-function setRecordSlots(target: object, record: ColdRecord): void {
-	setHiddenSlot(target, COLD_STORE, record.store);
-	setHiddenSlot(target, COLD_OFFSET, record.offset);
-	setHiddenSlot(target, COLD_LENGTH, record.length);
-}
-
 /** Whether `entry` keeps values in a {@link ColdEntryStore}. */
 export function isColdEntry(entry: object): boolean {
-	const slots: ColdEntrySlots = entry;
-	return slots[COLD_STORE] !== undefined;
+	return coldRecords.has(entryRepresentation(entry));
 }
 
 /** The materialized record of cold `entry`, shared and frozen. */
 function materializedRecordOf(entry: object): Readonly<Record<string, unknown>> {
 	const record = recordOf(entry);
 	if (!record) throw new Error("A cold session entry lost its record.");
-	return record.store.materialize(record);
+	// Keep a record with an outstanding tier read whole so its live holders
+	// can be checked when the resolved values are ready to commit.
+	const owner = entryRepresentation(entry);
+	return record.store.materialize(record, {
+		owner,
+		onPending(parsed) {
+			coldPendingBlobs.add(owner);
+			hydrateParsedEntry(owner, record, parsed);
+		},
+		onSettled() {
+			coldPendingBlobs.delete(owner);
+		},
+	});
 }
 
 function ownerOf(message: object): object {
@@ -189,10 +197,6 @@ function entryFieldAccessor(key: string): PropertyDescriptor {
 			get(this: object): unknown {
 				return materializedRecordOf(this)[key];
 			},
-			set(this: object, value: unknown): void {
-				hydrateColdEntry(this);
-				Reflect.set(this, key, value);
-			},
 			enumerable: true,
 			configurable: true,
 		};
@@ -209,10 +213,6 @@ function messageFieldAccessor(key: string): PropertyDescriptor {
 				const message = materializedRecordOf(ownerOf(this)).message;
 				return typeof message === "object" && message !== null ? Reflect.get(message, key) : undefined;
 			},
-			set(this: object, value: unknown): void {
-				hydrateColdEntry(ownerOf(this));
-				Reflect.set(this, key, value);
-			},
 			enumerable: true,
 			configurable: true,
 		};
@@ -226,10 +226,6 @@ const entryMessageAccessor: PropertyDescriptor = {
 	get(this: object): unknown {
 		const slots: ColdEntrySlots = this;
 		return slots[COLD_MESSAGE];
-	},
-	set(this: object, value: unknown): void {
-		hydrateColdEntry(this);
-		Reflect.set(this, "message", value);
 	},
 	enumerable: true,
 	configurable: true,
@@ -317,9 +313,24 @@ function jsonFits(value: object, limit: number): boolean {
  * ({@link convertToColdEntry}). Returns false when `entry` is not cold.
  */
 export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boolean }): boolean {
+	entry = entryRepresentation(entry);
 	const record = recordOf(entry);
 	if (!record) return false;
-	const parsed = record.store.parse(record, options?.resolveBlobs !== false);
+	const owner = entry;
+	const parsed = record.store.parse(record, options?.resolveBlobs !== false, {
+		owner,
+		onPending() {
+			coldPendingBlobs.add(owner);
+		},
+		onSettled() {
+			coldPendingBlobs.delete(owner);
+		},
+	});
+	hydrateParsedEntry(owner, record, parsed);
+	return true;
+}
+
+function hydrateParsedEntry(entry: object, record: ColdRecord, parsed: Record<string, unknown>): void {
 	const slots: ColdEntrySlots = entry;
 	const shell = slots[COLD_MESSAGE];
 	if (shell) {
@@ -333,14 +344,11 @@ export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boole
 		delete slots[COLD_MESSAGE];
 	}
 	restoreFields(entry, parsed, entryFieldAccessors);
-	delete slots[COLD_STORE];
-	delete slots[COLD_OFFSET];
-	delete slots[COLD_LENGTH];
+	coldRecords.delete(entry);
 	const marks: ColdEntryMarkSlots = entry;
 	for (const mark of COLD_ENTRY_MARKS) delete marks[mark];
 	setHiddenSlot(entry, COLD_FORMER, record);
 	record.store.noteHydration();
-	return true;
 }
 
 function restoreFields(
@@ -369,7 +377,7 @@ export function coldEntryForPersistence(entry: FileEntry): FileEntry | undefined
 	const record = recordOf(entry);
 	if (!record) return undefined;
 	const parsed = record.store.parse(record, false);
-	repairTruncatedSnapcompactFrames(parsed as unknown as FileEntry);
+	repairTruncatedSnapcompactFrames(parsed as unknown as FileEntryDraft);
 	const view = fieldsOver(entry, parsed, entryFieldAccessors);
 	const slots: ColdEntrySlots = entry as object;
 	const shell = slots[COLD_MESSAGE];
@@ -423,6 +431,7 @@ function copyFields(
  * data. The copy shares no mutable value with `entry`.
  */
 export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<string, unknown>>): SessionEntry {
+	entry = entryRepresentation(entry);
 	const record = recordOf(entry);
 	if (!record) throw new Error("Only a cold session entry can be copied over its record.");
 	const copy: Record<string, unknown> = {};
@@ -444,7 +453,7 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 	for (const key of Object.keys(overrides ?? {})) {
 		if (!Object.hasOwn(copy, key)) setOwnField(copy, key, overrides?.[key]);
 	}
-	setRecordSlots(copy, record);
+	coldRecords.set(copy, record);
 	const marks: ColdEntryMarkSlots = entry as object;
 	for (const mark of COLD_ENTRY_MARKS) {
 		const value = marks[mark];
@@ -477,7 +486,9 @@ export function convertToColdEntry(
 	openStore: () => ColdEntryStore,
 	options?: { imagesExternalized?: boolean; paced?: boolean },
 ): boolean {
-	if (isColdEntry(entry) || !Object.isExtensible(entry)) return false;
+	const view = entry;
+	entry = entryRepresentation(entry);
+	if (isColdEntry(entry) || coldPendingBlobs.has(entry) || !Object.isExtensible(entry)) return false;
 	const holder = entry as unknown as Record<string, unknown>;
 	const message = entry.type === "message" ? holder.message : undefined;
 	const shell =
@@ -523,7 +534,7 @@ export function convertToColdEntry(
 	}
 	const customKind = customMessageKind(entry);
 	if (customKind !== undefined) setHiddenSlot(entry, COLD_CUSTOM_MESSAGE_KIND, customKind);
-	setRecordSlots(entry, record);
+	coldRecords.set(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {
 		setHiddenSlot(shell, COLD_OWNER, entry);
@@ -532,7 +543,7 @@ export function convertToColdEntry(
 		Object.defineProperty(entry, "message", entryMessageAccessor);
 		// The message keeps its identity, so its conversion for the model would
 		// keep the bodies it held in memory; none is kept while it is cold.
-		forgetConvertMemo(shell);
+		if (view.type === "message") forgetConvertMemo(view.message);
 	}
 	if (options?.paced) paceCollection(data.length);
 	return true;
@@ -561,19 +572,14 @@ export function convertColdEntries(
 	}
 }
 
-/**
- * `byId` as the targets of the prune and patch records a load or an adoption
- * of another writer's entries applies: each cold target is made whole first,
- * its images left as blob references ({@link hydrateColdEntry}), since a write
- * through one of its accessors would make it whole with every image read back
- * just before the record replaces them. Each target it makes whole is pushed
- * to `hydrated`.
- */
-export function wholeTargetsOf(byId: EntryPatchTargets, hydrated?: SessionEntry[]): EntryPatchTargets {
+/** Hydrate a draft target without reading the images that replay may replace. */
+export function wholeTargetsOf<Entry extends object>(byId: {
+	get(id: string): Entry | undefined;
+}): { get(id: string): Entry | undefined } {
 	return {
 		get(id) {
 			const target = byId.get(id);
-			if (target && hydrateColdEntry(target, { resolveBlobs: false })) hydrated?.push(target);
+			if (target) hydrateColdEntry(target, { resolveBlobs: false });
 			return target;
 		},
 	};

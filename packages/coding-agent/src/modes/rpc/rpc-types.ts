@@ -22,7 +22,7 @@ import type { AgentSessionEvent, SessionStats } from "../../session/agent-sessio
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntryDraft, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
@@ -439,7 +439,7 @@ export interface RpcSubagentMessagesResult {
 	fromByte: number;
 	nextByte: number;
 	reset: boolean;
-	entries: FileEntry[];
+	entries: FileEntryDraft[];
 	messages: AgentMessage[];
 }
 

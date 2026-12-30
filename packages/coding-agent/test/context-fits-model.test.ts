@@ -282,7 +282,8 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const liveFailed = cloneJsonTree(failed);
 		const live = sessionManager
 			.buildSessionContext({ model: active })
-			.messages.map(m => (m === failed ? liveFailed : m));
+			.messages.map(m => (m.role === "assistant" && m.timestamp === failed.timestamp ? liveFailed : m));
+		expect(live.filter(message => message === liveFailed)).toHaveLength(1);
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 
 		// The failed turn's 400,000 bytes of arguments overflow Claude's window; without it the history fits.

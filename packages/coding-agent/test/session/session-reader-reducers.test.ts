@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { autoresearchControlReducer } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -10,11 +11,13 @@ import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { fullReadSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { promptHoldWritesReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import {
 	sessionMessagePersistenceKey,
 	turnPersistenceReducer,
 } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { readFromRecord } from "./reducer-readers";
 
 const user = (content: string, timestamp: number) => ({ role: "user" as const, content, timestamp });
@@ -72,31 +75,42 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 		expect(turnPersistenceReducer.read(spliced, 0, { message: unrelated }).present).toBe(false);
 	});
 
-	it("keeps every pre-cut duplicate fenced when packed persistence states compose through JSON", () => {
-		const session = SessionManager.inMemory();
-		const older = Array.from({ length: 256 }, (_, index) => user(`older ${index}`, index + 1));
-		for (const message of older.slice(0, 128)) session.appendMessage(message);
-		const firstKept = session.appendMessage(user("first kept", 1_000));
-		const first = session.getEntry(session.appendCompaction("one", undefined, firstKept, 100)) as CompactionEntry;
-		first.resume = JSON.parse(JSON.stringify(first.resume));
-		for (const message of older.slice(128)) session.appendMessage(message);
-		const secondKept = session.appendMessage(user("second kept", 2_000));
-		const second = session.getEntry(session.appendCompaction("two", undefined, secondKept, 100)) as CompactionEntry;
-		second.resume = JSON.parse(JSON.stringify(second.resume));
-		for (const message of older) {
-			expect(() => readFromRecord(session, second.id, turnPersistenceReducer, { message })).toThrow(
-				SessionHistoryNotLoadedError,
+	it("keeps every pre-cut duplicate fenced when packed persistence states compose through JSON", async () => {
+		using dir = TempDir.createSync("@pi-packed-persistence-");
+		const storage = new FileSessionStorage();
+		let session = SessionManager.create(dir.path(), dir.path(), storage);
+		const file = session.getSessionFile()!;
+		const reopen = async () => {
+			await session.ensureOnDisk();
+			await session.close();
+			session = await SessionManager.open(file, dir.path(), storage);
+			await session.loadHistory();
+		};
+		try {
+			const older = Array.from({ length: 256 }, (_, index) => user(`older ${index}`, index + 1));
+			for (const message of older.slice(0, 128)) session.appendMessage(message);
+			const firstKept = session.appendMessage(user("first kept", 1_000));
+			session.appendCompaction("one", undefined, firstKept, 100);
+			await reopen();
+			for (const message of older.slice(128)) session.appendMessage(message);
+			const secondKept = session.appendMessage(user("second kept", 2_000));
+			const second = session.appendCompaction("two", undefined, secondKept, 100);
+			await reopen();
+			for (const message of older) {
+				expect(() => readFromRecord(session, second, turnPersistenceReducer, { message })).toThrow(
+					SessionHistoryNotLoadedError,
+				);
+				expect(() =>
+					readFromRecord(session, second, turnPersistenceReducer, { key: sessionMessagePersistenceKey(message)! }),
+				).toThrow(SessionHistoryNotLoadedError);
+			}
+			expect(readFromRecord(session, second, turnPersistenceReducer, { cutEntryId: secondKept }).beforeCut).toBe(
+				1_000,
 			);
-			expect(() =>
-				readFromRecord(session, second.id, turnPersistenceReducer, {
-					key: sessionMessagePersistenceKey(message)!,
-				}),
-			).toThrow(SessionHistoryNotLoadedError);
+			expect(session.readReducer(turnPersistenceReducer, { message: older[0]! }).present).toBe(true);
+		} finally {
+			await session.close();
 		}
-		expect(readFromRecord(session, second.id, turnPersistenceReducer, { cutEntryId: secondKept }).beforeCut).toBe(
-			1_000,
-		);
-		expect(session.readReducer(turnPersistenceReducer, { message: older[0]! }).present).toBe(true);
 	});
 
 	it("refuses a record with malformed packed persistence state and answers from complete history", () => {
@@ -105,7 +119,7 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 		session.appendMessage(older);
 		const kept = session.appendMessage(user("kept", 20));
 		const compaction = session.getEntry(session.appendCompaction("summary", undefined, kept, 100)) as CompactionEntry;
-		const record = structuredClone(compaction.resume!);
+		const record = (snapshotEntryDraft(compaction) as CompactionEntry).resume!;
 		const state = turnPersistenceReducer.init();
 		for (const fields of [
 			{ keys: "" },
@@ -113,18 +127,21 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 			{ keys: "?".repeat(state.keys.length) },
 			{ keys: Array(8192).fill(0), contents: Array(8192).fill(0) },
 		]) {
-			compaction.resume = {
-				...record,
-				reducers: {
-					...record.reducers,
-					states: {
-						...record.reducers.states,
-						[turnPersistenceReducer.id]: Buffer.from(
-							Bun.zstdCompressSync(Buffer.from(JSON.stringify({ ...state, ...fields, bounded: true }))),
-						).toString("base64"),
+			session.updateEntryBody(compaction.id, draft => {
+				if (draft.type !== "compaction") throw new Error("Expected a compaction");
+				draft.resume = {
+					...record,
+					reducers: {
+						...record.reducers,
+						states: {
+							...record.reducers.states,
+							[turnPersistenceReducer.id]: Buffer.from(
+								Bun.zstdCompressSync(Buffer.from(JSON.stringify({ ...state, ...fields, bounded: true }))),
+							).toString("base64"),
+						},
 					},
-				},
-			};
+				};
+			});
 			expect(readResumeRecord(compaction, session.getSessionId())).toBeUndefined();
 			expect(session.readReducer(turnPersistenceReducer, { message: older }).present).toBe(true);
 		}

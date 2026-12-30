@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Usage } from "@oh-my-pi/pi-ai";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import {
 	isEisdir,
 	isEnoent,
 	isEnotdir,
+	isRecord,
 	jsonContainerEnd,
 	logger,
 	type NestedWalk,
@@ -39,12 +41,14 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
+import { snapshotEntryValue } from "./entry-ownership";
 import {
 	activeBranch,
-	type CompactionEntry,
 	type FileEntry,
+	type FileEntryDraft,
 	type RawFileEntry,
 	type SessionEntry,
+	type SessionEntryDraft,
 	type SessionHeader,
 } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
@@ -88,7 +92,7 @@ export const SNAPSHOT_DIGEST_ALGORITHM = "sha256";
  * Complete optional accounting fields from persisted/imported assistant turns.
  * Complete provider usage is left untouched; missing prices never discard reported tokens.
  */
-export function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+export function normalizeAssistantUsage(message: { usage?: Usage }): boolean {
 	const usage = message.usage;
 	if (
 		usage &&
@@ -211,7 +215,7 @@ export function readsRefreshing(storage: SessionStorage): boolean {
 
 /** Parsed session entries plus corruption metadata needed by writable loaders. */
 export interface SessionLoadResult {
-	entries: FileEntry[];
+	entries: FileEntryDraft[];
 	titleSlot: SessionTitleUpdate | undefined;
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
@@ -234,11 +238,13 @@ function splitTitleSlot(content: string): { body: string; slot: SessionTitleUpda
 	return { body: content.slice(newlineIndex + 1), slot };
 }
 
-export function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHeader {
+export function isValidSessionHeader(
+	entry: { readonly type: string; readonly id: string } | undefined,
+): entry is SessionHeader {
 	return entry?.type === "session" && typeof entry.id === "string";
 }
 
-function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate | undefined): void {
+function applyTitleSlot(entry: FileEntryDraft | undefined, slot: SessionTitleUpdate | undefined): void {
 	if (!slot || !isValidSessionHeader(entry)) return;
 	if (slot.title && slot.title.length > 0) {
 		entry.title = slot.title;
@@ -287,7 +293,7 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 			rangedThrough = lineEnd;
 			byteAt += range.bytes;
 		},
-	}) as FileEntry[];
+	}) as FileEntryDraft[];
 	applyTitleSlot(entries[0], slot);
 	return {
 		entries,
@@ -487,14 +493,14 @@ function headOfLines(
 	lines: string,
 	title: SessionTitleUpdate | undefined,
 	streamed: boolean,
-): { header: FileEntry; titleSlot: SessionTitleUpdate | undefined } | undefined {
+): { header: FileEntryDraft; titleSlot: SessionTitleUpdate | undefined } | undefined {
 	if (!lines) return undefined;
 	if (!streamed) {
 		const loaded = parseSessionContent(lines, title);
 		const [header] = loaded.entries;
 		return header && loaded.malformedRecords === 0 ? { header, titleSlot: loaded.titleSlot } : undefined;
 	}
-	const read: { header?: FileEntry; skipped: number } = { skipped: 0 };
+	const read: { header?: FileEntryDraft; skipped: number } = { skipped: 0 };
 	// The parse stops at its first record: whatever it skipped came before it.
 	const titleSlot = visitEntriesFromChunksSync(
 		[new TextEncoder().encode(lines)],
@@ -539,7 +545,7 @@ export async function visitSessionSuffix(
 	filePath: string,
 	storage: SessionStorage,
 	from: number,
-	visit: (entry: FileEntry, offset: number) => void,
+	visit: (entry: FileEntryDraft, offset: number) => void,
 ): Promise<SessionSuffixVisit> {
 	if (!storage.readChunks) throw new Error("visitSessionSuffix: the storage cannot read from an offset");
 	// From the byte before `from`: a line that starts at `from` follows the newline there, and is visited.
@@ -557,7 +563,7 @@ export async function visitSessionSuffix(
 			malformedRecords++;
 			return;
 		}
-		const entry = tryParseJson<FileEntry>(decoder.decode(line));
+		const entry = tryParseJson<FileEntryDraft>(decoder.decode(line));
 		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
 			malformedRecords++;
 			return;
@@ -684,7 +690,7 @@ function firstLoadedRecord(
 	streamed: boolean,
 	storage: SessionStorage,
 	final: boolean,
-): { entry: FileEntry | typeof HEADER_INCOMPLETE; titleSlot: SessionTitleUpdate | undefined } {
+): { entry: FileEntryDraft | typeof HEADER_INCOMPLETE; titleSlot: SessionTitleUpdate | undefined } {
 	if (!streamed) {
 		const text = storage instanceof FileSessionStorage ? stripBom(head).text : head;
 		const loaded = parseSessionContent(text);
@@ -833,7 +839,7 @@ class TranscriptRecordParser {
 	 * remainder stays held for the next chunk, unless `endOfInput`, when it is
 	 * a truncated record.
 	 */
-	*drain(endOfInput = false): Generator<FileEntry> {
+	*drain(endOfInput = false): Generator<FileEntryDraft> {
 		const view = this.#sink.flush();
 		if (!view) return;
 		// Only newline-terminated bytes may reach the parser: a trailing fragment
@@ -900,7 +906,7 @@ class TranscriptRecordParser {
 						this.stopped = true;
 						break;
 					}
-					const entry = value as FileEntry;
+					const entry = value as FileEntryDraft;
 					if (!this.#sawFirstEntry) {
 						this.#sawFirstEntry = true;
 						applyTitleSlot(entry, this.titleSlot);
@@ -960,7 +966,7 @@ class TranscriptRecordParser {
 	 * A trailing record without a final newline: terminate it so the parser
 	 * can complete it (readline yielded it; parseChunk needs the delimiter).
 	 */
-	*finish(): Generator<FileEntry> {
+	*finish(): Generator<FileEntryDraft> {
 		if (this.stopped || this.#sink.isEmpty) return;
 		this.#sink.append(LF);
 		yield* this.drain(true);
@@ -978,7 +984,7 @@ class TranscriptRecordParser {
  */
 export async function visitEntriesFromFileStream(
 	filePath: string,
-	visit: (entry: FileEntry) => void | boolean,
+	visit: (entry: FileEntryDraft) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
 ): Promise<SessionTitleUpdate | undefined> {
 	let bytesSinceYield = 0;
@@ -1002,7 +1008,7 @@ export async function visitEntriesFromFileStream(
 		await Bun.sleep(0);
 	};
 
-	const visitParsed = async (entries: Iterable<FileEntry>): Promise<void> => {
+	const visitParsed = async (entries: Iterable<FileEntryDraft>): Promise<void> => {
 		for (const entry of entries) {
 			if (options.shouldContinue && !options.shouldContinue()) {
 				parser.stopped = true;
@@ -1100,7 +1106,7 @@ export async function visitEntriesFromFileStream(
  */
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
-	visit: (entry: FileEntry) => void | boolean,
+	visit: (entry: FileEntryDraft) => void | boolean,
 	options: Pick<
 		VisitEntriesFromFileStreamOptions,
 		"onMalformedRecord" | "onChunk" | "onStoredChunk" | "markedRecords"
@@ -1110,7 +1116,7 @@ export function visitEntriesFromChunksSync(
 ): SessionTitleUpdate | undefined {
 	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, options);
 	if (options.title) parser.showTitle(options.title);
-	const visitParsed = (entries: Iterable<FileEntry>): void => {
+	const visitParsed = (entries: Iterable<FileEntryDraft>): void => {
 		for (const entry of entries) {
 			if (visit(entry) === false) {
 				parser.stopped = true;
@@ -1144,7 +1150,7 @@ export async function loadEntriesFromFileStream(
 	options?: Pick<LoadSessionOptions, "throwIfMissing" | "digest" | "storage"> &
 		Pick<VisitEntriesFromFileStreamOptions, "chunks">,
 ): Promise<SessionLoadResult> {
-	const entries: FileEntry[] = [];
+	const entries: FileEntryDraft[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
 	// The stored bytes' digest, and the display bytes' once the read's start record lays a title slot over their head
@@ -1212,7 +1218,7 @@ function throwIfReadCutShort(err: unknown, filePath: string, bytesRead: number):
 	if (bytesRead > 0 && isEnoent(err)) throw new SessionReadConflictError(filePath);
 }
 /** Exported for compaction.test.ts */
-export function parseSessionEntries(content: string): FileEntry[] {
+export function parseSessionEntries(content: string): FileEntryDraft[] {
 	return parseSessionContent(content).entries;
 }
 /**
@@ -1521,7 +1527,7 @@ async function missingSessionVisit(
 /** Visit the entries of a session read whole, as {@link visitSessionFile} visits a streamed one. */
 export function visitLoadedSession(
 	loaded: SessionLoadResult,
-	visit: (entry: FileEntry) => void | boolean,
+	visit: (entry: FileEntryDraft) => void | boolean,
 ): SessionFileVisit {
 	for (const entry of loaded.invalidHeader ? [] : loaded.entries) {
 		if (visit(entry) === false) break;
@@ -1546,7 +1552,7 @@ export function visitLoadedSession(
 export async function visitSessionFile(
 	filePath: string,
 	storage: SessionStorage,
-	visit: (entry: FileEntry) => void | boolean,
+	visit: (entry: FileEntryDraft) => void | boolean,
 	options: LoadSessionOptions = {},
 ): Promise<SessionFileVisit> {
 	let size: number;
@@ -1748,7 +1754,7 @@ export async function loadEntriesFromFile(
 	filePath: string,
 	storage: SessionStorage = defaultSessionStorage(),
 	options?: { throwIfMissing?: boolean },
-): Promise<FileEntry[]> {
+): Promise<FileEntryDraft[]> {
 	return (await loadSessionFile(filePath, storage, options)).entries;
 }
 
@@ -1758,7 +1764,7 @@ export async function loadEntriesFromFile(
  */
 export async function visitEntriesFromFile(
 	filePath: string,
-	visit: (entry: FileEntry) => void | boolean,
+	visit: (entry: FileEntryDraft) => void | boolean,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<void> {
 	await visitSessionFile(filePath, storage, visit, { throwIfMissing: true });
@@ -1772,6 +1778,13 @@ interface BlobRefSite {
 	ref: string;
 	/** Provider image URLs persist the whole data URL; image payloads persist bare base64. */
 	asDataUrl: boolean;
+}
+
+export interface ResolvedEntryBlob {
+	readonly holder: object;
+	readonly key: string | number;
+	readonly ref: string;
+	readonly value: string;
 }
 
 /**
@@ -1867,7 +1880,10 @@ function containsBlobRef(value: unknown): boolean {
  * those archives from their retained source text so an already-wedged session
  * resumes as text instead of sending malformed image data to the provider.
  */
-export function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
+export function repairTruncatedSnapcompactFrames(entry: {
+	type: string;
+	preserveData?: Record<string, unknown>;
+}): void {
 	if (entry.type !== "compaction") return;
 	const archive = snapcompact.getPreservedArchive(entry.preserveData);
 	if (!archive?.frames.some(frame => isPersistenceTruncatedString(frame.data))) return;
@@ -1913,11 +1929,16 @@ export function collectBlobRefNames(entry: FileEntry, into: Map<string, string |
 	if (entry.type !== "session") addBlobRefNames([entry], into);
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+async function resolveBlobRefs(
+	values: readonly unknown[],
+	blobStore: BlobStore,
+	deferred?: { sites: BlobRefSite[]; publish: (changes: readonly ResolvedEntryBlob[]) => void },
+): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
+	const replacement: ResolvedEntryBlob[] = [];
 	await Promise.all(
-		blobRefSites(values).map(async site => {
+		(deferred?.sites ?? blobRefSites(values)).map(async site => {
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -1933,14 +1954,20 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 				})();
 				resolved.set(key, data);
 			}
-			Reflect.set(site.holder, site.key, await data);
+			const value = await data;
+			if (deferred) {
+				if (value !== site.ref) replacement.push({ ...site, value });
+			} else {
+				Reflect.set(site.holder, site.key, value);
+			}
 		}),
 	);
+	if (replacement.length > 0) deferred?.publish(replacement);
 }
 
 /** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
-function entriesForBlobResolution(entries: FileEntry[]): SessionEntry[] {
-	const sessionEntries = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+function entriesForBlobResolution(entries: FileEntryDraft[]): SessionEntryDraft[] {
+	const sessionEntries = entries.filter(entry => entry.type !== "session");
 	for (const entry of sessionEntries) repairTruncatedSnapcompactFrames(entry);
 	return sessionEntries;
 }
@@ -1953,14 +1980,17 @@ function entriesForBlobResolution(entries: FileEntry[]): SessionEntry[] {
  */
 function activeSnapcompactCompaction(
 	entries: readonly FileEntry[],
-): { entry: CompactionEntry; archive: snapcompact.Archive } | undefined {
-	const sessionEntries = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+): { entry: Extract<SessionEntry, { type: "compaction" }>; archive: snapcompact.Archive } | undefined {
+	const sessionEntries = entries.filter(entry => entry.type !== "session");
 	const compaction = activeBranch(sessionEntries).findLast(
-		(entry): entry is CompactionEntry => entry.type === "compaction",
+		(entry): entry is Extract<SessionEntry, { type: "compaction" }> => entry.type === "compaction",
 	);
 	if (!compaction) return undefined;
-	repairTruncatedSnapcompactFrames(compaction);
-	const archive = snapcompact.getPreservedArchive(compaction.preserveData);
+	const source = compaction.preserveData;
+	const saved = source?.[snapcompact.PRESERVE_KEY];
+	const preserveData = isRecord(saved) ? { ...source, [snapcompact.PRESERVE_KEY]: { ...saved } } : source;
+	repairTruncatedSnapcompactFrames({ type: "compaction", preserveData });
+	const archive = snapcompact.getPreservedArchive(preserveData);
 	return archive ? { entry: compaction, archive } : undefined;
 }
 
@@ -2128,7 +2158,7 @@ async function restoreTierBlobs(
  * is found; only `entries` are walked for references.
  */
 export async function resolveBlobRefsInEntries(
-	entries: FileEntry[],
+	entries: FileEntryDraft[],
 	blobStore: BlobStore,
 	sessionPath?: string,
 	options?: {
@@ -2139,7 +2169,7 @@ export async function resolveBlobRefsInEntries(
 	const sessionEntries = entriesForBlobResolution(entries);
 	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
 	await resolveBlobRefs(sessionEntries, blobStore);
-	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
+	await restoreSnapcompactFrames(options?.transcript ?? (sessionEntries as readonly FileEntry[]), blobStore);
 }
 
 /**
@@ -2154,13 +2184,16 @@ export async function resolveBlobRefsInEntries(
  * the caller's next parse of the entries finds it.
  */
 export function resolveBlobRefsInEntriesSync(
-	entries: FileEntry[],
+	entries: FileEntryDraft[],
 	blobStore: BlobStore,
 	onRestored?: () => void,
-): void {
+	publish?: (changes: readonly ResolvedEntryBlob[]) => void,
+	onSettled?: () => void,
+): boolean {
 	const sessionEntries = entriesForBlobResolution(entries);
 	const resolved = new Map<string, string>();
 	let unresolved = false;
+	const pending: BlobRefSite[] = [];
 	for (const site of blobRefSites(sessionEntries)) {
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
@@ -2171,20 +2204,26 @@ export function resolveBlobRefsInEntriesSync(
 			resolved.set(key, data);
 		}
 		Reflect.set(site.holder, site.key, data);
-		if (containsBlobRef(data)) unresolved = true;
+		if (containsBlobRef(data)) {
+			unresolved = true;
+			if (publish) pending.push(site);
+		}
 	}
-	if (!unresolved || !blobStore.tier) return;
+	if (!unresolved || !blobStore.tier) return false;
 	void restoreTierBlobs(sessionEntries, blobStore, false)
 		.then(restored => {
+			if (publish) return resolveBlobRefs(sessionEntries, blobStore, { sites: pending, publish });
 			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore);
 			if (restored) onRestored();
 		})
-		.then(() => restoreSnapcompactFrames(sessionEntries, blobStore))
+		.then(() => restoreSnapcompactFrames(sessionEntries as readonly FileEntry[], blobStore))
 		.catch(error => {
 			logger.warn("Restoring the missing blobs of adopted session entries failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-		});
+		})
+		.finally(onSettled);
+	return true;
 }
 
 /**
@@ -2208,7 +2247,7 @@ export async function loadSessionMessagesReadOnly(
 	applyEntryPatches(entries);
 	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
 	const blobs = new BlobStore(getBlobsDir(), storage.blobTier);
-	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	const sessionEntries = entries.filter(e => e.type !== "session") as readonly SessionEntry[];
 	// Frames resolve lazily below, so the ones this machine lacks are drawn first.
 	await restoreSnapcompactFrames(sessionEntries, blobs);
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
@@ -2222,8 +2261,8 @@ export async function loadSessionMessagesReadOnly(
 	// buried in that hidden history.
 	const displayMessages = messages.map(message =>
 		message.role === "compactionSummary" && message.providerPayload !== undefined
-			? { ...message, providerPayload: undefined }
-			: message,
+			? snapshotEntryValue({ ...message, providerPayload: undefined })
+			: snapshotEntryValue(message),
 	);
 	// Read only: a blob the tier lacks is not written back from here.
 	await restoreTierBlobs(displayMessages, blobs, false);

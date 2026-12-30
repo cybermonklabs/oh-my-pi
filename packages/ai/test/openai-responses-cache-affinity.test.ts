@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { stream as streamModel, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
@@ -374,6 +375,46 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 		expect(current.content[0]).not.toHaveProperty("prompt_cache_breakpoint");
 		expect(historicalContext.messages[0].content).toEqual([{ type: "text", text: "stable history" }]);
 	});
+
+	it.each(["select", "restore"] as const)(
+		"decorates only the request when it must %s a native history breakpoint",
+		mode => {
+			const part = { type: "input_text", text: "retained native input" };
+			const held = new Proxy(part, {
+				set() {
+					throw new Error("Cannot mutate a held Responses content block");
+				},
+			});
+			const context: Context = {
+				messages: [
+					{
+						role: "user",
+						content: "represented by native input",
+						providerPayload: createOpenAIResponsesHistoryPayload(
+							"openai",
+							[{ type: "message", role: "user", content: [held] }],
+							false,
+						),
+						timestamp: 0,
+					},
+					{ role: "user", content: "current prompt", timestamp: 1 },
+				],
+			};
+			const marked = { type: "input_text", text: part.text, prompt_cache_breakpoint: { mode: "explicit" } } as const;
+			const baseline = mode === "restore" ? [{ role: "user" as const, content: [marked] }] : undefined;
+			const { params } = buildParams(
+				openAI56ResponsesModel,
+				context,
+				{ promptCache: { mode: "explicit" } },
+				undefined,
+				undefined,
+				false,
+				baseline,
+			);
+			expect(params.input?.[0]).toMatchObject({ role: "user", content: [marked] });
+			expect(part).not.toHaveProperty("prompt_cache_breakpoint");
+		},
+	);
 
 	it("leaves boundary selection automatic in implicit mode", () => {
 		const params = buildParams(

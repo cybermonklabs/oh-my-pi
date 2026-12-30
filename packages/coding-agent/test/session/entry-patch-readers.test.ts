@@ -1,7 +1,8 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -91,12 +92,12 @@ function sessionFileOf(manager: SessionManager): string {
 	return file;
 }
 
-function messagesOf(manager: SessionManager): AgentMessage[] {
+function messagesOf(manager: SessionManager): ReadonlyAgentMessage[] {
 	return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
 /** The marker on the failed attempt and the content of the tool result among `messages`. */
-function patchedFields(messages: readonly AgentMessage[]): { retryRecovery: unknown; result: unknown } {
+function patchedFields(messages: readonly ReadonlyAgentMessage[]): { retryRecovery: unknown; result: unknown } {
 	const failed = messages.find(message => message.role === "assistant" && message.stopReason === "error");
 	const result = messages.find(message => message.role === "toolResult");
 	return {

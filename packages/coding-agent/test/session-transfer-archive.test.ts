@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntryDraft, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile, resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -16,13 +16,13 @@ import { makeAssistantMessage } from "./session-manager/helpers";
 
 const IMAGE_DATA = Buffer.alloc(4096, 7).toString("base64");
 
-function headerOf(entries: FileEntry[]): SessionHeader {
+function headerOf(entries: FileEntryDraft[]): SessionHeader {
 	const header = entries[0];
 	if (header?.type !== "session") throw new Error("missing session header");
 	return header;
 }
 
-function userImage(entries: FileEntry[]): ImageContent | undefined {
+function userImage(entries: FileEntryDraft[]): ImageContent | undefined {
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const message = entry.message;

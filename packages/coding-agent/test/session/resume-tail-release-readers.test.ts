@@ -1,3 +1,5 @@
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * The readers the published release added after the session-store members' bases, after a resume that read a session
  * from its newest compaction on: each gives what it gives after a resume that read the session whole, without a
@@ -385,7 +387,7 @@ function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRe
 }
 
 /** The stored message of the entry `id`. */
-function storedMessage(manager: SessionManager, id: string): AgentMessage {
+function storedMessage(manager: SessionManager, id: string): ReadonlyAgentMessage {
 	const entry = manager.getEntry(id);
 	if (entry?.type !== "message") throw new Error(`No message entry ${id}`);
 	return entry.message;
@@ -853,7 +855,7 @@ describe("release readers after a partial resume", () => {
 			});
 			const [partial, full] = await onBothManagers(f, async manager => {
 				const turn = storedMessage(manager, failed) as AssistantMessage;
-				await DROPS[drop]!(manager, storedMessage(manager, prompt), turn);
+				await DROPS[drop]!(manager, snapshotEntryValue(storedMessage(manager, prompt)), snapshotEntryValue(turn));
 				return JSON.stringify(storedOutcome(manager));
 			});
 			expect(partial).toBe(full);

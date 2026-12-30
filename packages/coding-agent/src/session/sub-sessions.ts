@@ -192,7 +192,7 @@ export async function loadSubSession(
 	applyToolResultPrunes(fileEntries);
 	applyEntryPatches(fileEntries);
 	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	const entries = fileEntries.filter(e => e.type !== "session") as SessionEntry[];
 	return {
 		agentId: file.agentId,
 		parent: file.parent,

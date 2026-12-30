@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, ProviderPayload, Usage } from "@oh-my-pi/pi-ai";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -41,7 +42,7 @@ function assistantEntry(
 	};
 }
 
-function persistedAssistant(entry: SessionMessageEntry, blobStore: BlobStore): AssistantMessage {
+function persistedAssistant(entry: SessionMessageEntry, blobStore: BlobStore): ReadonlyValue<AssistantMessage> {
 	const persisted = prepareEntryForPersistence(entry, blobStore);
 	if (persisted.type !== "message" || persisted.message.role !== "assistant") {
 		throw new Error("Expected persisted assistant message");

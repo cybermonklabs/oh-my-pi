@@ -6,6 +6,7 @@ import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from 
 import type { Message } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
@@ -42,7 +43,7 @@ function entries(manager: SessionManager, type: string): Record<string, unknown>
 		.filter(
 			(entry): entry is CustomEntry<Record<string, unknown>> => entry.type === "custom" && entry.customType === type,
 		)
-		.map(entry => entry.data ?? {});
+		.map(entry => snapshotEntryValue(entry.data ?? {}));
 }
 
 afterEach(async () => {

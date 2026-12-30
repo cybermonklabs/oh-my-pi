@@ -9,7 +9,7 @@ import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { Tokenizer } from "../tokenizer";
@@ -177,12 +177,12 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			if (entry.message.role === "toolResult" && entry.message.useless === true && entry.message.isError !== true) {
 				return undefined;
 			}
-			return entry.message;
+			return cloneJsonTree(entry.message) as AgentMessage;
 
 		case "custom_message":
 			return createCustomMessage(
 				entry.customType,
-				entry.content,
+				cloneJsonTree(entry.content) as Parameters<typeof createCustomMessage>[1],
 				entry.display,
 				entry.details,
 				entry.timestamp,

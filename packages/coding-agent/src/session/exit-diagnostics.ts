@@ -1,4 +1,4 @@
-import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createSyntheticToolResultMessage, type ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import type { SessionEntry } from "./session-entries";
@@ -129,8 +129,8 @@ export interface InterruptedTurnOptions {
 
 /** A turn its process left unfinished: the branch's last message and when the process ended. */
 interface UnfinishedTurn {
-	tail: AgentMessage;
-	previousAssistant: AssistantMessage | undefined;
+	tail: ReadonlyAgentMessage;
+	previousAssistant: Extract<ReadonlyAgentMessage, { role: "assistant" }> | undefined;
 	recordedAt: string;
 }
 
@@ -140,7 +140,7 @@ interface UnfinishedTurn {
  */
 export function conversationTail(
 	entries: readonly SessionEntry[],
-): { index: number; message: AgentMessage } | undefined {
+): { index: number; message: ReadonlyAgentMessage } | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type === "reset_boundary") return undefined;
@@ -186,7 +186,7 @@ function findUnfinishedTurn(
 	}
 	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
 
-	let previousAssistant: AssistantMessage | undefined;
+	let previousAssistant: Extract<ReadonlyAgentMessage, { role: "assistant" }> | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -203,7 +203,7 @@ function findUnfinishedTurn(
 }
 
 /** Whether `message` is the record exit recovery closed an unfinished turn with. */
-export function isInterruptedTurnAbort(message: AgentMessage): boolean {
+export function isInterruptedTurnAbort(message: ReadonlyAgentMessage): boolean {
 	return (
 		message.role === "assistant" &&
 		message.stopReason === "aborted" &&
@@ -217,7 +217,7 @@ export function isInterruptedTurnAbort(message: AgentMessage): boolean {
  * Nothing was sent and nobody chose to stop, so the turn stays unfinished. A
  * turn the provider refused or that failed otherwise does not carry the field.
  */
-function isCredentialUnavailableTurn(message: AgentMessage): boolean {
+function isCredentialUnavailableTurn(message: ReadonlyAgentMessage): boolean {
 	return message.role === "assistant" && message.stopReason === "error" && message.credentialUnavailable === true;
 }
 
@@ -286,7 +286,7 @@ export function createInterruptedTurnAbortMessage(
  */
 export interface RestorableTurnState {
 	tail?: {
-		role: AgentMessage["role"];
+		role: ReadonlyAgentMessage["role"];
 		hasToolCalls: boolean;
 		credentialUnavailable: boolean;
 		interrupted: boolean;
@@ -535,7 +535,7 @@ export function restoreSkippedCallReason(relaunched: readonly string[], ran: rea
  * result whose `details` carry {@link RESTORE_SKIPPED_CALL_DETAIL}. Its text
  * ({@link restoreSkippedCallReason}) is for the model and is not read.
  */
-export function isRestoreSkippedCallResult(message: AgentMessage): boolean {
+export function isRestoreSkippedCallResult(message: ReadonlyAgentMessage): boolean {
 	if (message.role !== "toolResult" || !message.isError) return false;
 	const { details } = message;
 	return (
@@ -551,8 +551,8 @@ export function createInterruptedToolResults(
 	context: "process-exit" | "fork" = "process-exit",
 	now = Date.now(),
 ): ToolResultMessage[] {
-	let tail: AgentMessage | undefined;
-	let assistant: AssistantMessage | undefined;
+	let tail: ReadonlyAgentMessage | undefined;
+	let assistant: Extract<ReadonlyAgentMessage, { role: "assistant" }> | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry?.type !== "message") continue;
@@ -570,8 +570,8 @@ export function createInterruptedToolResults(
  * are still `pending`, the newest message being of role `tailRole`, each stamped `now`.
  */
 function interruptedToolResults(
-	tailRole: AgentMessage["role"] | undefined,
-	assistant: Pick<AssistantMessage, "content" | "stopReason"> | undefined,
+	tailRole: ReadonlyAgentMessage["role"] | undefined,
+	assistant: Pick<Extract<ReadonlyAgentMessage, { role: "assistant" }>, "content" | "stopReason"> | undefined,
 	pending: readonly PendingToolCallDiagnostic[],
 	context: "process-exit" | "fork",
 	now: number,
@@ -619,7 +619,7 @@ const INTERRUPTED_TOOL_RESULT_TEXT = "Previous OMP process exited before this to
  * ({@link createInterruptedToolResults}): a record of a cut-off turn, written when a later process
  * opened the session, not a turn the session took.
  */
-export function isInterruptedToolResult(message: AgentMessage): boolean {
+export function isInterruptedToolResult(message: ReadonlyAgentMessage): boolean {
 	if (message.role !== "toolResult" || message.isError !== true || message.content.length !== 1) return false;
 	const [part] = message.content;
 	return part?.type === "text" && part.text === INTERRUPTED_TOOL_RESULT_TEXT;
@@ -676,7 +676,7 @@ function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | u
 	return result;
 }
 
-function appendAssistantToolCalls(pending: Map<string, PendingToolCallRecord>, message: AgentMessage): void {
+function appendAssistantToolCalls(pending: Map<string, PendingToolCallRecord>, message: ReadonlyAgentMessage): void {
 	if (message.role !== "assistant") return;
 	const content = Array.isArray(message.content) ? message.content : [];
 	const toolCalls: PendingToolCallRecord[] = [];
@@ -719,7 +719,7 @@ function applyToolExecutionStart(pending: Map<string, PendingToolCallRecord>, ma
 	pending.set(marker.toolCallId, record);
 }
 
-function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message: AgentMessage): void {
+function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message: ReadonlyAgentMessage): void {
 	if (message.role === "toolResult") {
 		const toolCallId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
 		if (toolCallId) pending.delete(toolCallId);
@@ -794,8 +794,8 @@ function pendingToolCallsWarning(pending: readonly PendingToolCallDiagnostic[]):
  * exit record follows the newest message.
  */
 export interface TurnTailState {
-	tailRole?: AgentMessage["role"];
-	assistant?: { stopReason: AssistantMessage["stopReason"]; content: AssistantMessage["content"] };
+	tailRole?: ReadonlyAgentMessage["role"];
+	assistant?: Pick<Extract<ReadonlyAgentMessage, { role: "assistant" }>, "content" | "stopReason">;
 	pending: PendingToolCallRecord[];
 	exit?: SessionExitData;
 	exitFollows: boolean;

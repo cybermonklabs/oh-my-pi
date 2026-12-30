@@ -258,7 +258,7 @@ describe("buildShareSnapshot", () => {
 				const persisted = await Bun.file(file).text();
 				expect(persisted).toContain(epoch);
 				expect(persisted).toContain(boundaryEpoch);
-				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				expect(JSON.parse(JSON.stringify(sm.getEntries()))).toMatchObject([entry, promptEntry]);
 				const obfuscator =
 					mode === "obfuscated"
 						? new SecretObfuscator([{ type: "plain", content: "unrelated-secret" }])
@@ -269,7 +269,7 @@ describe("buildShareSnapshot", () => {
 				expect(serialized).not.toContain("responsesReasoningEpoch");
 				expect(serialized).not.toContain(boundaryEpoch);
 				expect(serialized).not.toContain("reasoningBoundary");
-				expect(snapshot.entries).toMatchObject([
+				expect(JSON.parse(serialized).entries).toMatchObject([
 					{ id: entry.id, message: { role: "assistant", content: [{ type: "text", text: "visible answer" }] } },
 					{
 						id: promptEntry.id,
@@ -277,7 +277,7 @@ describe("buildShareSnapshot", () => {
 						...(mode === "plain" ? { data: promptData } : {}),
 					},
 				]);
-				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				expect(JSON.parse(JSON.stringify(sm.getEntries()))).toMatchObject([entry, promptEntry]);
 				expect(await Bun.file(file).text()).toBe(persisted);
 			} finally {
 				await sm.close();

@@ -1,3 +1,4 @@
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * How a worker-homed session's mirror on main (`RemoteAgentSession`) pairs the messages of its message list with
  * those of its entry list, fed the deltas its worker's publisher sends: one object for a message both lists hold,
@@ -8,7 +9,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
-import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
+import type { SessionEntryDraft, SessionMessageEntry } from "../../src/session/session-entries";
 import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../../src/thread/remote-agent-session";
 import type { RemoteObject } from "../../src/thread/rpc";
 import type { SessionHostProtocol } from "../../src/thread/session-mirror";
@@ -56,11 +57,11 @@ function toolResult(index: number, text = `output ${index}`): ToolResultMessage 
 	};
 }
 
-function messageEntry(id: string, parentId: string | null, message: AgentMessage): SessionEntry {
+function messageEntry(id: string, parentId: string | null, message: AgentMessage): SessionEntryDraft {
 	return { type: "message", id, parentId, timestamp: new Date(message.timestamp).toISOString(), message };
 }
 
-function textOf(message: AgentMessage | undefined): string {
+function textOf(message: ReadonlyAgentMessage | undefined): string {
 	if (!message || !("content" in message)) return "";
 	const content: unknown = message.content;
 	if (typeof content === "string") return content;
@@ -69,7 +70,7 @@ function textOf(message: AgentMessage | undefined): string {
 }
 
 /** The messages of the mirror's message entries, in entry order. */
-function entryMessages(remote: RemoteAgentSession): AgentMessage[] {
+function entryMessages(remote: RemoteAgentSession): ReadonlyAgentMessage[] {
 	return remote.sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
@@ -246,7 +247,7 @@ describe("worker session mirror: one object for a message both lists hold", () =
 			entryFirstShared: held[1] === messages[1],
 			equalEntriesDistinct: held[2] !== held[3],
 			equalEntriesHoldMessages: [held[2], held[3]].map(
-				message => message !== undefined && messages.includes(message),
+				message => message !== undefined && messages.some(input => input === message),
 			),
 		}).toEqual({
 			secretShared: false,

@@ -3,7 +3,7 @@ import { hasRestorableTurn, readSessionExit } from "../session/exit-diagnostics"
 import {
 	activeBranch,
 	branchPath,
-	type FileEntry,
+	type FileEntryDraft,
 	type SessionEntry,
 	resolveSessionLeafId,
 	sessionEntryLeafId,
@@ -59,7 +59,7 @@ async function finishedTail(
 		if (loaded.invalidHeader || loaded.malformedRecords !== 0) return undefined;
 		for (const entry of loaded.entries) {
 			if (!isRecord(entry) || !validBranchEntry(entry)) return undefined;
-			if (entry.type !== "session") records.push(entry);
+			if (entry.type !== "session") records.push(entry as SessionEntry);
 		}
 	} else {
 		// A settled tail cannot hide a missing or invalid header. If the bounded
@@ -69,10 +69,10 @@ async function finishedTail(
 		let objects = 0;
 		for (const line of tail.slice(firstNewline + 1).split("\n")) {
 			if (!line.trim()) continue;
-			const entry = tryParseJson<FileEntry>(line);
+			const entry = tryParseJson<FileEntryDraft>(line);
 			if (!isRecord(entry) || !validBranchEntry(entry)) return undefined;
 			objects++;
-			if (entry.type !== "session") records.push(entry);
+			if (entry.type !== "session") records.push(entry as SessionEntry);
 		}
 		// One object could be the value of an unfinished record that began outside
 		// the window. Two adjacent objects cannot both be inside it: the second
@@ -114,7 +114,7 @@ async function finishedTail(
 	return undefined;
 }
 
-function validBranchEntry(entry: FileEntry): boolean {
+function validBranchEntry(entry: FileEntryDraft): boolean {
 	return (
 		typeof entry.type === "string" &&
 		(entry.type === "session" ||

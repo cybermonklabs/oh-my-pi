@@ -14,7 +14,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { buildSessionData } from "@oh-my-pi/pi-coding-agent/export/html";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntry, FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadSessionFile, parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -43,7 +43,7 @@ const NEW_BODY = "FIRST accccccc";
 const STREAM_LOAD_BYTES = 8 * MiB;
 
 /** The first prompt among `entries` and their pads' fills: `NEW_BODY` for the new body, `first abbbbbbb` for the old one. */
-function summary(entries: readonly FileEntry[]): string {
+function summary(entries: readonly (FileEntry | FileEntryDraft)[]): string {
 	return `${firstPrompt(entries)} ${padFills(entries)}`;
 }
 

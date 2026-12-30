@@ -2,6 +2,7 @@
  * What a branch says about the prompt cache its newest cached reply left, as a fold over the branch: read at open, so
  * that a resumed session's first request knows whether the provider still holds the entry its prefix wrote.
  */
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { observedPromptCacheTtlMs } from "./cache-warmer";
@@ -11,7 +12,7 @@ import { promptDigestOfEntry, toolsDigestOfEntry } from "./session-tools";
 
 /** What a branch says about the prompt cache its newest cached reply left. */
 export interface BranchPromptCacheObservation {
-	reply: AssistantMessage;
+	reply: ReadonlyValue<AssistantMessage>;
 	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */

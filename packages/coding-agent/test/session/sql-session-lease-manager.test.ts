@@ -592,7 +592,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			manager.onPersistenceError(error => failures.push(error.message));
 			const turn = manager.getEntries().findLast(entry => entry.type === "message");
 			if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the user turn");
-			turn.message.content = "pruned before the rewrite";
+			manager.updateEntryBody(turn.id, draft => {
+				if (draft.type !== "message" || draft.message.role !== "user")
+					throw new Error("Expected a user message draft");
+				draft.message.content = "pruned before the rewrite";
+			});
 			const writes = recordFullWrites(storage, file);
 
 			gate.close();
@@ -1467,7 +1471,11 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 							if (turn?.type !== "message" || turn.message.role !== "user") {
 								throw new Error("Expected the original user turn");
 							}
-							turn.message.content = pending;
+							manager.updateEntryBody(turn.id, draft => {
+								if (draft.type !== "message" || draft.message.role !== "user")
+									throw new Error("Expected a user message draft");
+								draft.message.content = pending;
+							});
 						}
 
 						// A fork can let flush succeed even when the original write was refused.

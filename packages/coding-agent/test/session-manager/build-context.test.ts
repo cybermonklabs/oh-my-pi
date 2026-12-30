@@ -1,3 +1,5 @@
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
+import { snapshotSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { describe, expect, it, spyOn } from "bun:test";
 import { defaultConvertToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -534,7 +536,7 @@ describe("buildSessionContext", () => {
 			const summary = ctx.messages[0];
 			if (summary?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
 			expect(summary.timestamp).toBe(new Date("2025-06-01T00:00:00Z").getTime());
-			const [llmSummary] = defaultConvertToLlm([summary]);
+			const [llmSummary] = defaultConvertToLlm([snapshotEntryValue(summary)]);
 			if (llmSummary?.role !== "user") throw new Error("Expected user LLM message");
 			expect(llmSummary.historyRewriteAt).toBe(streamStart - 1);
 			expect(llmSummary.timestamp).toBe(summary.timestamp);
@@ -553,7 +555,8 @@ describe("buildSessionContext", () => {
 				},
 			};
 			const [legacySummary] = defaultConvertToLlm([
-				buildSessionContext([entries[0], retainedAssistant, persisted, tailUser]).messages[0],
+				snapshotSessionContext(buildSessionContext([entries[0], retainedAssistant, persisted, tailUser]))
+					.messages[0],
 			]);
 			if (legacySummary?.role !== "user") throw new Error("Expected user LLM message");
 			expect(legacySummary.historyRewriteAt).toBe(mayDay - 1);
@@ -1221,7 +1224,7 @@ describe("buildSessionContext", () => {
 			expect(ctx.messages).toHaveLength(2);
 			const last = ctx.messages[1];
 			expect(last.role).toBe("assistant");
-			const content = (last as { content: Array<{ type: string; thinkingSignature?: string }> }).content;
+			const content = (last as { content: ReadonlyArray<{ type: string; thinkingSignature?: string }> }).content;
 			// Dangling tool_use stripped.
 			expect(content.some(block => block.type === "toolCall")).toBe(false);
 			// redacted_thinking dropped (encrypted; cannot be downgraded, would trip immutability).
@@ -1337,8 +1340,8 @@ describe("buildSessionContext", () => {
 			];
 			const ctx = buildSessionContext(entries, "u2");
 			expect(ctx.messages).toHaveLength(5);
-			const paired = ctx.messages[1] as { content: Array<{ type: string }> };
-			const dangling = ctx.messages[3] as { content: Array<{ type: string }> };
+			const paired = ctx.messages[1] as { content: ReadonlyArray<{ type: string }> };
+			const dangling = ctx.messages[3] as { content: ReadonlyArray<{ type: string }> };
 			// paired turn keeps its tool_use (result is on-path)
 			expect(paired.content.some(block => block.type === "toolCall")).toBe(true);
 			// dangling mid-path turn has its tool_use stripped, text preserved

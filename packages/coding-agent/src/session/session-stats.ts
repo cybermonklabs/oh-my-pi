@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { Agent, AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
@@ -26,6 +27,7 @@ import {
 	type NonMessageTokenSource,
 } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
+import type { EntryPatch } from "./entry-patches";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -92,9 +94,9 @@ export interface ContextAnswer {
 }
 
 /** A provider anchor and its position in the transcript. */
-type UsageAnchor = Pick<TranscriptUsageAnchor, "index" | "message">;
+type UsageAnchor = ReadonlyValue<Pick<TranscriptUsageAnchor, "index" | "message">>;
 
-function correctedPromptTokens(assistant: AssistantMessage): number {
+function correctedPromptTokens(assistant: ReadonlyValue<AssistantMessage>): number {
 	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
 }
@@ -139,7 +141,7 @@ function holdsImage(message: AgentMessage): boolean {
  * no count that puts text in place of an image that prompt carried.
  */
 function sentImagesAsCounted(
-	assistant: AssistantMessage,
+	assistant: ReadonlyValue<AssistantMessage>,
 	messages: readonly AgentMessage[],
 	anchorIndex: number,
 	tokenizer: Tokenizer,
@@ -276,7 +278,7 @@ export class SessionStatsTracker {
 			const entry = branchEntries[entryIndex];
 			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
 			const message = entry.message;
-			let index = activeMessages.indexOf(message);
+			let index = activeMessages.findIndex(candidate => candidate === message);
 			if (index === -1) {
 				index = activeMessages.findIndex(
 					candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
@@ -594,7 +596,7 @@ export class SessionStatsTracker {
 	 * assistant snapshot keeps reloads accurate, and the next successful
 	 * assistant response naturally replaces it with a fresh provider anchor.
 	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
+	recordAnchoredHistoryRewrite(tokensRemoved: number): EntryPatch | undefined {
 		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
 
 		const branchEntries = this.#host.sessionManager.getBranchFromCut();
@@ -605,18 +607,23 @@ export class SessionStatsTracker {
 			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
 			const assistant = entry.message;
 
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
+			const snapshot = assistant.contextSnapshot ?? {
+				promptTokens: calculatePromptTokens(assistant.usage),
+				...this.#currentNonMessageSnapshot(),
+				compactionEpoch: this.#compactionEpoch,
+			};
 			this.#contextUsageRevision++;
-			return;
+			return {
+				entryId: entry.id,
+				message: {
+					contextSnapshot: {
+						...snapshot,
+						historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+					},
+				},
+			};
 		}
+		return undefined;
 	}
 
 	/** Sets or clears the in-flight context snapshot. */

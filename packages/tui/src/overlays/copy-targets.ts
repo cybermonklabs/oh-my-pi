@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import type { Token, Tokens } from "@oh-my-pi/pi-utils/marked";
 import { extractMarkdownLinks, lexDocument } from "../index";
@@ -153,7 +153,7 @@ function extractEvalCode(args: unknown): { code: string; language: string } | un
 }
 
 /** Runnable command carried by a `bash`/`eval` tool call, if any. */
-export function commandFromToolCall(tc: ToolCall): LastCommand | undefined {
+export function commandFromToolCall(tc: Pick<ToolCall, "name" | "arguments">): LastCommand | undefined {
 	if (tc.name === "bash" && typeof tc.arguments.command === "string") {
 		return { kind: "bash", code: tc.arguments.command, language: "bash" };
 	}
@@ -179,7 +179,7 @@ export function extractLastCommand(messages: readonly AgentMessage[]): LastComma
 }
 
 /** Concatenated visible text of an assistant message, verbatim; undefined when blank. */
-export function assistantText(msg: AgentMessage): string | undefined {
+export function assistantText(msg: ReadonlyAgentMessage): string | undefined {
 	if (msg.role !== "assistant") return undefined;
 	let text = "";
 	for (const content of msg.content) {

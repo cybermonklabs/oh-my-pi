@@ -41,7 +41,7 @@ import transferDepartedTemplate from "../prompts/session/transfer-departed.md" w
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { BLOB_HASH_RE, BLOB_PREFIX, BlobStore } from "./blob-store";
-import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
+import type { FileEntryDraft, SessionEntryDraft, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import {
 	isValidSessionHeader,
@@ -129,7 +129,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const ARCHIVE_SIZE_LIMIT = 2 * 1024 * 1024 * 1024;
 const TEXT_DECODER = new TextDecoder();
 
-function isBodyEntry(entry: FileEntry): entry is SessionEntry {
+function isBodyEntry(entry: FileEntryDraft): entry is SessionEntryDraft {
 	return entry.type !== "session";
 }
 
@@ -181,8 +181,8 @@ async function requireSessionId(file: string): Promise<string> {
 }
 
 /** The first record of the journal at `file` (title slot folded in), read from its first lines only. */
-async function firstJournalRecord(file: string): Promise<FileEntry | undefined> {
-	const first: { entry?: FileEntry } = {};
+async function firstJournalRecord(file: string): Promise<FileEntryDraft | undefined> {
+	const first: { entry?: FileEntryDraft } = {};
 	await visitEntriesFromFileStream(
 		file,
 		entry => {

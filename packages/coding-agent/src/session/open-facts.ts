@@ -21,7 +21,6 @@ import {
 	type ModelChangeEntry,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type SessionEntry,
-	type SessionInitEntry,
 } from "./session-entries";
 import { movesConversation } from "./session-listing";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
@@ -51,7 +50,7 @@ export const PROVIDER_FALLBACKS_ENTRY_TYPE = "provider-fallbacks";
 /** State of {@link sessionFactsReducer}. */
 export interface SessionFactsState {
 	/** The newest `session_init` entry, whose contract `extractSessionInit` gives. */
-	init?: SessionInitEntry;
+	init?: Extract<SessionEntry, { type: "session_init" }>;
 	conversationalHistory: boolean;
 	assistantWritten: boolean;
 	explicitMode: boolean;
@@ -71,7 +70,7 @@ export interface SessionFactsState {
 /** What the readers of the whole file give at open. */
 export interface SessionFactsAnswer {
 	/** The newest `session_init` entry (`extractSessionInit` projects it). */
-	sessionInit: SessionInitEntry | undefined;
+	sessionInit: Extract<SessionEntry, { type: "session_init" }> | undefined;
 	/** `hasConversationalHistory`. */
 	conversationalHistory: boolean;
 	/** Whether the file holds an assistant reply (`AgentSession.#recordSessionExit`). */

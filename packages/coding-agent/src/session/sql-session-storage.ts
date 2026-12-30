@@ -12,6 +12,11 @@ import {
 	Snowflake,
 	toError,
 } from "@oh-my-pi/pi-utils";
+import {
+	assertSessionCanDispatch,
+	type SessionDispatchSite,
+	sessionDispatchSite,
+} from "@oh-my-pi/pi-utils/session-publication";
 import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
@@ -4273,7 +4278,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.refs++;
 		if (onLost) {
 			claim.listeners.add(onLost);
-			if (claim.state === "lost") queueMicrotask(onLost);
+			if (claim.state === "lost")
+				this.#queueLeaseLoss(claim, onLost, sessionDispatchSite("SQL already-lost lease callback"));
 		}
 		return claim;
 	}
@@ -4311,7 +4317,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let waiting = false;
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
-			const claim = this.claim(sessionId, file, options.onLost, lockBound);
+			const claim = this.claim(sessionId, file, undefined, lockBound);
 			if (!claim) {
 				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
 				const left = lockDeadline - performance.now();
@@ -4319,16 +4325,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await Bun.sleep(Math.min(SQLITE_CLAIM_RETRY_MS, left));
 				continue;
 			}
+			let held: boolean;
 			try {
-				if (await this.#ensureClaimed(claim)) return claim;
+				held = await this.#ensureClaimed(claim);
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				held = true;
+			}
+			if (held && claim.state !== "lost") {
+				// Attempts that refuse and retry never become the caller's lease.
+				if (options.onLost) claim.listeners.add(options.onLost);
 				return claim;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.
 			const shared = claim.refs > 1;
-			this.release(claim, file, options.onLost, settle);
+			this.release(claim, file, undefined, settle);
 			await this.#releases.get(claim.sessionId);
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return null;
 			let holder: LeaseProbeRow | undefined;
@@ -4716,7 +4728,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.foreign ? "Session path holds another session; not claimed" : "Session claim lost to another process",
 			{ sessionId: claim.sessionId, leaseTable: this.#leaseTable },
 		);
-		for (const listener of claim.listeners) queueMicrotask(listener);
+		const site = sessionDispatchSite("SQL lease-loss broadcast");
+		for (const listener of claim.listeners) this.#queueLeaseLoss(claim, listener, site);
+	}
+
+	#queueLeaseLoss(claim: LeaseClaim, listener: () => void, site: SessionDispatchSite | undefined): void {
+		queueMicrotask(() => {
+			if (this.#leases.get(claim.sessionId) !== claim || !claim.listeners.has(listener)) return;
+			assertSessionCanDispatch(site);
+			listener();
+		});
 	}
 
 	#startHeartbeat(): void {

@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { CURRENT_SESSION_VERSION, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -207,7 +208,7 @@ function readBackEveryWay(manager: SessionManager): unknown[] {
 		readBack(byId(manager.getEntries())),
 		readBack(byId(manager.getBranch())),
 		readBack(byId([...manager.getBranchView()])),
-		readBack(byId(structuredClone(manager.getEntries()))),
+		readBack(byId(structuredClone(snapshotEntryDraft(manager.getEntries())))),
 		readBack(byId(rpc.entries)),
 	];
 }

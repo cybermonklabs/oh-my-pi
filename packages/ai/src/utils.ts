@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
@@ -289,7 +290,7 @@ function collectOpenAIResponsesComputerLinkedReasoningItems(
 const provisionalOpenAIResponsesComputerReasoningItems = new WeakSet<object>();
 
 export function sanitizeOpenAIResponsesHistoryItemsForReplay(
-	items: Array<Record<string, unknown>>,
+	items: readonly Record<string, unknown>[],
 	options: OpenAIResponsesReplaySanitizeOptions = {},
 ): ResponseInput {
 	const replayItems = dropMalformedOpenAIResponsesToolCalls(items);
@@ -411,7 +412,7 @@ export function stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(items:
  * (openai/codex#32389); this is the layer where omp can refuse to.
  */
 export function sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-	items: Array<Record<string, unknown>>,
+	items: readonly Record<string, unknown>[],
 	options: OpenAIResponsesReplaySanitizeOptions = {},
 ): ResponseInput | undefined {
 	const sanitized = sanitizeOpenAIResponsesHistoryItemsForReplay(items, options);
@@ -619,16 +620,10 @@ export function dropMalformedOpenAIResponsesToolCalls<
 }
 
 /**
- * Replay history is immutable and re-sanitized on every request, so each item
- * remembers the replay `arguments` derived from its stored value instead of
- * re-parsing every historical call (large write/edit payloads) per request.
- * Frozen/sealed caller-owned items are never mutated; they re-parse instead.
+ * Cache the replay arguments by item identity. Repeated sanitization parses
+ * historical calls once, and stored history stays read-only.
  */
-const kReplayArguments = Symbol("openaiResponses.replayArguments");
-
-interface FunctionCallReplayItem extends Record<string, unknown> {
-	[kReplayArguments]?: { raw: unknown; replay: string };
-}
+const replayArguments = new WeakMap<Record<string, unknown>, { raw: unknown; replay: string }>();
 
 /**
  * `arguments` to replay for a native `function_call`: the stored string when it
@@ -639,9 +634,9 @@ interface FunctionCallReplayItem extends Record<string, unknown> {
  * the call orphans its recorded tool result into an assistant note that can end
  * the request and 400 it again (#15568).
  */
-function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
+function replayFunctionCallArguments(item: Record<string, unknown>): string {
 	const raw = item.arguments;
-	const cached = item[kReplayArguments];
+	const cached = replayArguments.get(item);
 	if (cached && cached.raw === raw) return cached.replay;
 	let replay = "{}";
 	if (typeof raw === "string" && raw.trim().length > 0) {
@@ -652,10 +647,7 @@ function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
 			replay = JSON.stringify(invalidToolCallArguments(raw, error));
 		}
 	}
-	// Non-enumerable: the sanitizer's object rest copy must not carry the cache onto wire items.
-	if (Object.isExtensible(item)) {
-		Object.defineProperty(item, kReplayArguments, { value: { raw, replay }, writable: true });
-	}
+	replayArguments.set(item, { raw, replay });
 	return replay;
 }
 
@@ -729,10 +721,10 @@ export function createOpenAIResponsesHistoryPayload(
 }
 
 export function getOpenAIResponsesHistoryPayload(
-	providerPayload: ProviderPayload | undefined,
+	providerPayload: ReadonlyValue<ProviderPayload> | undefined,
 	currentProvider: string,
 	fallbackProvider?: string,
-): OpenAIResponsesHistoryPayload | undefined {
+): ReadonlyValue<OpenAIResponsesHistoryPayload> | undefined {
 	if (providerPayload?.type !== "openaiResponsesHistory" || !Array.isArray(providerPayload.items)) {
 		return undefined;
 	}
@@ -742,10 +734,10 @@ export function getOpenAIResponsesHistoryPayload(
 }
 
 export function getOpenAIResponsesHistoryItems(
-	providerPayload: ProviderPayload | undefined,
+	providerPayload: ReadonlyValue<ProviderPayload> | undefined,
 	currentProvider: string,
 	fallbackProvider?: string,
-): Array<Record<string, unknown>> | undefined {
+): readonly Record<string, unknown>[] | undefined {
 	return getOpenAIResponsesHistoryPayload(providerPayload, currentProvider, fallbackProvider)?.items;
 }
 

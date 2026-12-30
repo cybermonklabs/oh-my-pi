@@ -1,3 +1,4 @@
+import { snapshotSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { beforeAll, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -178,7 +179,7 @@ describe("InteractiveMode.showStatus", () => {
 		} as unknown as InteractiveModeContext;
 		const helpers = new UiHelpers(ctx);
 
-		helpers.renderSessionContext(buildSessionContext([]));
+		helpers.renderSessionContext(snapshotSessionContext(buildSessionContext([])));
 
 		// renderSessionContext must not clear the signature — the message_start
 		// handler owns this lifecycle and uses it to guard against clearing the

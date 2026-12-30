@@ -43,21 +43,19 @@ export class Memo<T = NativeNode> {
 }
 
 /**
- * One {@link Memo} per owner object, kept in a symbol slot on the owner; each
- * instance owns its own slot, so call and result views of one object don't
- * collide. Builds uncached without an owner or when the owner is frozen.
+ * Keep one {@link Memo} per owner object without writing onto the supplied
+ * arguments or result. Builds uncached without an owner or for frozen owners.
  */
 export class OwnerMemo<T> {
-	readonly #slot = Symbol("native.memo");
+	readonly #memos = new WeakMap<object, Memo<T>>();
 
 	get(owner: object | undefined, deps: readonly unknown[], build: () => T): T {
 		if (!owner) return build();
-		const tagged = owner as { [slot: symbol]: Memo<T> | undefined };
-		let memo = tagged[this.#slot];
+		let memo = this.#memos.get(owner);
 		if (!memo) {
 			if (!Object.isExtensible(owner)) return build();
 			memo = new Memo<T>();
-			Object.defineProperty(owner, this.#slot, { value: memo, configurable: true });
+			this.#memos.set(owner, memo);
 		}
 		return memo.get(deps, build);
 	}

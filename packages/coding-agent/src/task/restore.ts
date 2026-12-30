@@ -29,7 +29,7 @@
  * background a cell, leave a branch, or take a result through another tool.
  */
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, stringProperty } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
@@ -58,7 +58,7 @@ import {
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import { isReasonlessAbort, isUserInterruptAbort } from "../session/messages";
-import { buildSessionContext } from "../session/session-context";
+import { buildSessionContext, snapshotSessionContext } from "../session/session-context";
 import { activeBranch, type SessionEntry } from "../session/session-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import {
@@ -811,7 +811,7 @@ function parentWentOn(entry: SessionEntry): boolean {
  * that a dispose for anything else leaves (a quit, `/restart`, a signal). An abort that gives a
  * reason (the user's stop, a stopped retry, a caller's own reason) ended a turn that lived on.
  */
-function isProcessExitRecord(message: AgentMessage): boolean {
+function isProcessExitRecord(message: ReadonlyAgentMessage): boolean {
 	return (
 		isInterruptedTurnAbort(message) ||
 		(message.role === "assistant" && message.stopReason === "aborted" && isReasonlessAbort(message))
@@ -1195,8 +1195,8 @@ export function restoreRunsBatchAgain(branch: readonly SessionEntry[], calls: Re
 	}
 	const leafId = closed.at(-1)?.id ?? null;
 	const anchor = toolReplayAnchor(
-		buildSessionContext(closed, leafId).messages,
-		() => buildSessionContext(closed, leafId, undefined, { transcript: true }).messages,
+		snapshotSessionContext(buildSessionContext(closed, leafId)).messages,
+		() => snapshotSessionContext(buildSessionContext(closed, leafId, undefined, { transcript: true })).messages,
 	);
 	return anchor?.content.some(part => part.type === "toolCall" && calls.has(part.id)) === true;
 }

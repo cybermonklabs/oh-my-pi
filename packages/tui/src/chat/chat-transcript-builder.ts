@@ -1,3 +1,4 @@
+import { cloneJsonTree } from "@oh-my-pi/pi-utils";
 /**
  * Builds transcript components from persisted session message entries — the
  * file/remote-backed counterpart to {@link UiHelpers.addMessageToChat} (which is
@@ -197,7 +198,7 @@ export class ChatTranscriptBuilder {
 		const message = transcriptEntryMessage(entry);
 		if (!message) return;
 		const before = this.container.children.length;
-		this.#appendChatMessage(message);
+		this.#appendChatMessage(cloneJsonTree(message) as AgentMessage);
 		const components = this.container.children.slice(before);
 		if (components.length > 0) this.#entryComponents.set(entry.id, components);
 	}

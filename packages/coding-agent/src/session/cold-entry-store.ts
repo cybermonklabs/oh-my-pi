@@ -11,8 +11,16 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
-import type { SessionEntry } from "./session-entries";
-import { resolveBlobRefsInEntriesSync } from "./session-loader";
+import type { SessionEntryDraft } from "./session-entries";
+import { type ResolvedEntryBlob, resolveBlobRefsInEntriesSync } from "./session-loader";
+
+export type ColdBlobObserver = (owner: object, parsed: object, changes: readonly ResolvedEntryBlob[]) => boolean;
+
+interface ColdMaterialization {
+	readonly owner: object;
+	onPending(parsed: Record<string, unknown>): void;
+	onSettled(): void;
+}
 
 /** Materialized records kept for the next field read of the same entries. */
 const CACHE_ENTRIES = 8;
@@ -212,6 +220,7 @@ export class ColdEntryStore {
 	});
 	#materializations = 0;
 	#hydrations = 0;
+	readonly #blobObservers = new Set<WeakRef<ColdBlobObserver>>();
 
 	/**
 	 * A new store: over a file under `os.tmpdir()/omp-cold-<uid>/`, a directory
@@ -289,16 +298,44 @@ export class ColdEntryStore {
 		return this.#blobs;
 	}
 
-	/**
-	 * The record parsed fresh and unfrozen, its blob references resolved when
-	 * `resolveBlobs`. Its bytes count toward the next full collection
-	 * ({@link COLLECT_AFTER_RECORD_BYTES}). With `onRestored`, a blob the
-	 * store's tier restores later is not resolved into the parsed record:
-	 * `onRestored` runs instead ({@link resolveBlobRefsInEntriesSync}).
-	 */
-	parse(record: ColdRecord, resolveBlobs: boolean, onRestored?: () => void): Record<string, unknown> {
+	observeDeferredBlobs(observer: ColdBlobObserver): () => void {
+		if (this.#blobObservers.size === 0) this.#cache.clear();
+		const ref = new WeakRef(observer);
+		this.#blobObservers.add(ref);
+		return () => {
+			this.#blobObservers.delete(ref);
+		};
+	}
+
+	/** Parse the record unfrozen, resolving local blob references when requested. */
+	parse(
+		record: ColdRecord,
+		resolveBlobs: boolean,
+		materialization?: ColdMaterialization,
+		onRestored?: () => void,
+	): Record<string, unknown> {
 		const entry = JSON.parse(this.#read(record).toString("utf8")) as Record<string, unknown>;
-		if (resolveBlobs) resolveBlobRefsInEntriesSync([entry as unknown as SessionEntry], this.#blobs, onRestored);
+		if (resolveBlobs) {
+			const drafts = [entry as unknown as SessionEntryDraft];
+			if (materialization && this.#blobObservers.size > 0) {
+				const deferred = resolveBlobRefsInEntriesSync(
+					drafts,
+					this.#blobs,
+					undefined,
+					changes => {
+						for (const ref of this.#blobObservers) {
+							const observer = ref.deref();
+							if (!observer) this.#blobObservers.delete(ref);
+							else if (observer(materialization.owner, entry, changes)) break;
+						}
+					},
+					() => materialization.onSettled(),
+				);
+				if (deferred) materialization.onPending(entry);
+			} else {
+				resolveBlobRefsInEntriesSync(drafts, this.#blobs, onRestored ?? (() => {}));
+			}
+		}
 		paceCollection(record.length);
 		return entry;
 	}
@@ -310,13 +347,27 @@ export class ColdEntryStore {
 	 * not written into the frozen record: the record leaves the cache, and the
 	 * next read parses it again with the blob in the local store.
 	 */
-	materialize(record: ColdRecord): Readonly<Record<string, unknown>> {
+	materialize(record: ColdRecord, materialization?: ColdMaterialization): Readonly<Record<string, unknown>> {
 		const cached = this.#cache.get(record.offset);
 		if (cached) return cached.entry;
-		const entry = this.parse(record, true, () => this.#cache.delete(record.offset));
-		const bytes = Math.max(record.length, freezeAndMeasure(entry));
+		let pending = false;
+		const entry = this.parse(
+			record,
+			true,
+			materialization && {
+				...materialization,
+				onPending(parsed) {
+					pending = true;
+					materialization.onPending(parsed);
+				},
+			},
+			() => this.#cache.delete(record.offset),
+		);
 		this.#materializations++;
-		this.#cache.set(record.offset, { entry, bytes });
+		if (!pending) {
+			const bytes = Math.max(record.length, freezeAndMeasure(entry));
+			this.#cache.set(record.offset, { entry, bytes });
+		}
 		return entry;
 	}
 

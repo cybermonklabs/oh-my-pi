@@ -39,7 +39,7 @@ export type SessionTreeEntry = { id: string; parentId: string | null } & (
 	| { type: "title_change"; title: string }
 	| { type: "mode_change"; mode: string }
 	| { type: "credential_pin"; provider: string }
-	| { type: "ttsr_injection"; injectedRules: string[] }
+	| { type: "ttsr_injection"; injectedRules: readonly string[] }
 	| { type: "session_init" | "reset_boundary" }
 );
 

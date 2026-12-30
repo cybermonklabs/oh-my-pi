@@ -12,6 +12,7 @@
  */
 
 import type { TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
@@ -120,7 +121,7 @@ const OPENING_XML = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
 const CLOSING_XML = /^<\/([a-z_-]+)>$/;
 
 function toolResultText(
-	message: ToolResultMessage,
+	message: ReadonlyValue<ToolResultMessage>,
 	tokenizer: Tokenizer,
 ): { originalText: string; tokens: number } | undefined {
 	const fragments: string[] = [];
@@ -432,7 +433,12 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
  * text block they MUST be applied highest-start-first so earlier offsets stay
  * valid — use {@link applyShakeRegions}, which orders them correctly.
  */
-export function applyShakeRegion(region: ShakeRegion, replacement: string, replacementTokens: number): void {
+export function applyShakeRegion(
+	region: ShakeRegion,
+	replacement: string,
+	replacementTokens: number,
+	invalidate = true,
+): void {
 	if (region.kind === "toolResult") {
 		const message = region.entry.message as ToolResultMessage;
 		const replacementIndex = message.content.findIndex(block => block.type === "text" && block.text.length > 0);
@@ -445,7 +451,7 @@ export function applyShakeRegion(region: ShakeRegion, replacement: string, repla
 		}
 		message.content = kept;
 		message.prunedAt = Date.now();
-		invalidateMessageCache(message as AgentMessage);
+		if (invalidate) invalidateMessageCache(message as AgentMessage);
 		return;
 	}
 	const slot = getBlockTextSlot(region.entry, region.blockIndex);
@@ -463,7 +469,7 @@ export function applyShakeRegion(region: ShakeRegion, replacement: string, repla
 	if (message.role === "assistant") {
 		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
 	}
-	invalidateMessageCache(message);
+	if (invalidate) invalidateMessageCache(message);
 }
 
 /**
@@ -473,6 +479,7 @@ export function applyShakeRegion(region: ShakeRegion, replacement: string, repla
  */
 export function applyShakeRegions(
 	items: Array<{ region: ShakeRegion; replacement: string; replacementTokens: number }>,
+	invalidate = true,
 ): void {
 	const ordered = [...items].sort((a, b) => {
 		const aStart = a.region.kind === "block" ? a.region.start : -1;
@@ -480,5 +487,5 @@ export function applyShakeRegions(
 		return bStart - aStart;
 	});
 	for (const { region, replacement, replacementTokens } of ordered)
-		applyShakeRegion(region, replacement, replacementTokens);
+		applyShakeRegion(region, replacement, replacementTokens, invalidate);
 }

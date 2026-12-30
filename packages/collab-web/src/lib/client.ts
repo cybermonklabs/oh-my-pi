@@ -199,12 +199,7 @@ export class GuestClient {
 			this.#commit();
 		}
 		this.#socket.connect();
-		if (!this.#welcomed && this.#welcomeTimer === null) {
-			this.#welcomeTimer = setTimeout(() => {
-				this.#welcomeTimer = null;
-				if (!this.#welcomed) this.#end("timed out waiting for the host's welcome");
-			}, WELCOME_TIMEOUT_MS);
-		}
+		this.#armWelcomeTimer();
 	}
 
 	close(): void {
@@ -273,6 +268,8 @@ export class GuestClient {
 	}
 
 	#handleOpen(): void {
+		this.#welcomed = false;
+		this.#armWelcomeTimer();
 		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
 		this.#everConnected = true;
@@ -280,8 +277,10 @@ export class GuestClient {
 	}
 
 	#handleClose(reason: string, willReconnect: boolean): void {
+		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
 		if (this.#phase === "ended") return;
+		this.#welcomed = false;
 		if (willReconnect) {
 			this.#phase = "reconnecting";
 			// The next welcome restarts the snapshot; drop the partial one.
@@ -307,6 +306,14 @@ export class GuestClient {
 		this.#clearUiRequests();
 		this.#commit();
 		this.#socket.close();
+	}
+
+	#armWelcomeTimer(): void {
+		if (this.#welcomed || this.#welcomeTimer !== null) return;
+		this.#welcomeTimer = setTimeout(() => {
+			this.#welcomeTimer = null;
+			if (!this.#welcomed) this.#end("timed out waiting for the host's welcome");
+		}, WELCOME_TIMEOUT_MS);
 	}
 
 	#clearWelcomeTimer(): void {
@@ -410,6 +417,7 @@ export class GuestClient {
 				break;
 			}
 			case "entry": {
+				if (!this.#welcomed) return;
 				const entry = frame.entry;
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.

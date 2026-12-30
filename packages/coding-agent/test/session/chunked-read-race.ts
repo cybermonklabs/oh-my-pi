@@ -13,7 +13,7 @@
  */
 import { spyOn } from "bun:test";
 import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntry, FileEntryDraft } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
@@ -176,7 +176,7 @@ export function paddedTranscript(id: string, prompt: string, fill: string, count
 }
 
 /** The fills of `entries`' pads, in order (`"aaa"` for three pads of `a`): one letter for one body, two for a mix. */
-export function padFills(entries: readonly FileEntry[]): string {
+export function padFills(entries: readonly (FileEntry | FileEntryDraft)[]): string {
 	let fills = "";
 	for (const entry of entries) {
 		if (entry.type === "custom" && typeof entry.data === "string") fills += entry.data.charAt(0);

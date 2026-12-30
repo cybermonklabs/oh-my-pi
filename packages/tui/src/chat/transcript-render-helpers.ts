@@ -416,7 +416,10 @@ function sanitizeRecoveredRetryNote(note: string): string {
  * while the final terminal error keeps its full presentation.
  */
 export function resolveAssistantErrorPresentation(
-	message: AssistantAgentMessage,
+	message: Pick<
+		AssistantAgentMessage,
+		"stopReason" | "errorMessage" | "errorDisplayMessage" | "errorId" | "retryRecovery"
+	>,
 	retryAttempt = 0,
 ): AssistantErrorPresentation {
 	if (message.retryRecovery?.status === "superseded") return { kind: "none" };

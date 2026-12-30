@@ -1,3 +1,4 @@
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -103,8 +104,8 @@ function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
 }
 
 interface AssistantEntry {
-	entry: SessionMessageEntry;
-	message: AssistantMessage;
+	entry: ReadonlyValue<SessionMessageEntry>;
+	message: ReadonlyValue<AssistantMessage>;
 }
 
 function assistantEntries(sessionManager: SessionManager): AssistantEntry[] {

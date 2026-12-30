@@ -59,7 +59,7 @@ function chooseId<T extends { id: string }>(matches: T[], selector: string): T |
 	return candidates[0];
 }
 
-function savedModelSelectors(entries: SessionEntry[]): string[] {
+function savedModelSelectors(entries: readonly SessionEntry[]): string[] {
 	const leafId = resolveSessionLeafId(entries);
 	if (leafId === null) return [];
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
@@ -97,7 +97,7 @@ async function validateSourceFile(file: string, storage: SessionStorage): Promis
 	if (loaded.invalidHeader || !header || header.type !== "session" || !header.id) {
 		throw new Error("The selected file does not contain a valid session header.");
 	}
-	const entries = loaded.entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+	const entries = loaded.entries.filter(entry => entry.type !== "session") as readonly SessionEntry[];
 	return { file, id: header.id, modelSelectors: savedModelSelectors(entries) };
 }
 

@@ -55,7 +55,8 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
-			snapshotForReplication: () => snapshot,
+			replicationView: 0,
+			snapshotForReplication: () => ({ ...snapshot, isCurrent: () => true }),
 			onEntryAppended: undefined,
 			// The host reads a subagent's transcript through the session's storage, which holds its subagent tree.
 			getStorage: () => new FileSessionStorage(),

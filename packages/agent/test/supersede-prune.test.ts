@@ -4,7 +4,7 @@ import type {
 	BranchSummaryEntry,
 	CompactionEntry,
 	CustomMessageEntry,
-	SessionEntry,
+	SessionEntryDraft,
 	SessionMessageEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -112,12 +112,12 @@ function textEntry(text: string, timestamp: number): SessionMessageEntry {
 	return messageEntry(assistantMessage([{ type: "text", text }], timestamp), timestamp);
 }
 
-function resultText(entry: SessionEntry): string {
+function resultText(entry: SessionEntryDraft): string {
 	const message = (entry as SessionMessageEntry).message as ToolResultMessage;
 	return (message.content[0] as TextContent).text;
 }
 
-function resultMessage(entry: SessionEntry): ToolResultMessage {
+function resultMessage(entry: SessionEntryDraft): ToolResultMessage {
 	return (entry as SessionMessageEntry).message as ToolResultMessage;
 }
 
@@ -126,7 +126,7 @@ function cfg(over: Partial<SupersedePruneConfig> = {}): SupersedePruneConfig {
 }
 
 /** Supersede-only run of one path with {@link testComplete}: the per-turn stale pass, or overflow pruning with age/size pruning disabled. */
-function pruneWith(mode: "stale" | "overflow", entries: SessionEntry[], now: number): PruneResult {
+function pruneWith(mode: "stale" | "overflow", entries: SessionEntryDraft[], now: number): PruneResult {
 	return mode === "stale"
 		? pruneSupersededToolResults(entries, tokenizer, cfg({ supersedeComplete: testComplete, now }))
 		: pruneToolOutputs(entries, tokenizer, {
@@ -188,7 +188,7 @@ describe("pruneSupersededToolResults — tail case", () => {
 	test("(a) older identical-path read pruned with exact placeholder when suffix small", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 1_000 }));
 
@@ -206,7 +206,7 @@ describe("pruneSupersededToolResults — tail case", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		const big = textEntry(BIG_TEXT, T0 + 2_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2, big];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2, big];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ suffixTokenLimit: 200, now: T0 + 2_000 }));
 
@@ -223,7 +223,7 @@ describe("pruneSupersededToolResults — tail case", () => {
 		const [call3, result3] = readPair("src/foo.ts", FILE_CONTENT, T0 + 2_000);
 		const [call4, result4] = readPair("src/bar.ts", FILE_CONTENT, T0 + 3_000);
 		const big = textEntry(BIG_TEXT, T0 + 4_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2, call3, result3, call4, result4, big];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2, call3, result3, call4, result4, big];
 
 		// Suffix limit 0 would block every candidate; only the idle gap fires.
 		const result = pruneSupersededToolResults(
@@ -243,7 +243,7 @@ describe("pruneSupersededToolResults — tail case", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		const big = textEntry(BIG_TEXT, T0 + 2_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2, big];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2, big];
 
 		const result = pruneSupersededToolResults(
 			entries,
@@ -259,7 +259,7 @@ describe("pruneSupersededToolResults — tail case", () => {
 	test("resolves a sent result's tool call that sits before the compaction boundary", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		// Boundary between call1 and result1: call1 is only reachable via the prefix lookup.
 		const result = pruneSupersededToolResults(
@@ -278,7 +278,7 @@ describe("pruneSupersededToolResults — selectors", () => {
 	test("(d) different range selectors do not supersede each other; a later selector-free read supersedes them", () => {
 		const [callA, resultA] = readPair("src/foo.ts:50-200", FILE_CONTENT, T0);
 		const [callB, resultB] = readPair("src/foo.ts:10-20", FILE_CONTENT, T0 + 1_000);
-		let entries: SessionEntry[] = [callA, resultA, callB, resultB];
+		let entries: SessionEntryDraft[] = [callA, resultA, callB, resultB];
 
 		// Different selectors: no candidates.
 		let result = pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 1_000 }));
@@ -308,7 +308,7 @@ describe("pruneSupersededToolResults — selectors", () => {
 	test("a selector-carrying read does NOT supersede an earlier selector-free read", () => {
 		const [callFull, resultFull] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [callRange, resultRange] = readPair("src/foo.ts:50-200", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [callFull, resultFull, callRange, resultRange];
+		const entries: SessionEntryDraft[] = [callFull, resultFull, callRange, resultRange];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 1_000 }));
 
@@ -352,7 +352,7 @@ for (const mode of ["stale", "overflow"] as const) {
 		])("$name", ({ older, newer, partial, pruned }) => {
 			const [call1, result1] = readPair(older, FILE_CONTENT, T0);
 			const [call2, result2] = partial ? partialPair(newer, T0 + 1_000) : readPair(newer, FILE_CONTENT, T0 + 1_000);
-			const entries: SessionEntry[] = [call1, result1, call2, result2];
+			const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 			const result = pruneWith(mode, entries, T0 + 1_000);
 
@@ -365,7 +365,7 @@ for (const mode of ["stale", "overflow"] as const) {
 			const [call1, result1] = readPair("src/foo.ts:1-20", FILE_CONTENT, T0);
 			const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 			const [call3, result3] = partialPair("src/foo.ts", T0 + 2_000);
-			const entries: SessionEntry[] = [call1, result1, call2, result2, call3, result3];
+			const entries: SessionEntryDraft[] = [call1, result1, call2, result2, call3, result3];
 
 			const result = pruneWith(mode, entries, T0 + 2_000);
 
@@ -381,7 +381,7 @@ for (const mode of ["stale", "overflow"] as const) {
 			resultMessage(result2).isError = true;
 			const [call3, result3] = readPair("src/foo.ts", "Error: EACCES", T0 + 2_000);
 			resultMessage(result3).isError = true;
-			const entries: SessionEntry[] = [call1, result1, call2, result2, call3, result3];
+			const entries: SessionEntryDraft[] = [call1, result1, call2, result2, call3, result3];
 
 			const result = pruneWith(mode, entries, T0 + 2_000);
 
@@ -394,7 +394,7 @@ for (const mode of ["stale", "overflow"] as const) {
 			const [call1, result1] = readPair("src/foo.ts:50-200", "Error: ENOENT", T0);
 			resultMessage(result1).isError = true;
 			const [call2, result2] = partialPair("src/foo.ts", T0 + 1_000);
-			const entries: SessionEntry[] = [call1, result1, call2, result2];
+			const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 			const result = pruneWith(mode, entries, T0 + 1_000);
 
@@ -409,7 +409,7 @@ describe("pruneSupersededToolResults — protection & latest", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		const [call3, result3] = readPair("src/foo.ts", FILE_CONTENT, T0 + 2_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2, call3, result3];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2, call3, result3];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 2_000 + 60 * 60_000 }));
 
@@ -427,7 +427,7 @@ describe("pruneSupersededToolResults — protection & latest", () => {
 		const [fooCall1, fooResult1] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		const [planCall2, planResult2] = readPair("plan.md", FILE_CONTENT, T0 + 2_000);
 		const [fooCall2, fooResult2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 3_000);
-		const entries: SessionEntry[] = [
+		const entries: SessionEntryDraft[] = [
 			planCall1,
 			planResult1,
 			fooCall1,
@@ -455,7 +455,7 @@ describe("pruneSupersededToolResults — protection & latest", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		resultMessage(result2).prunedAt = T0 + 1_500;
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		// The only newer same-key read is itself pruned -> result1 has no live superseder.
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 2_000 }));
@@ -469,7 +469,7 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 	test("with supersedeKey, superseded results bypass the protect window and get the supersede placeholder", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneToolOutputs(entries, tokenizer, {
 			protectTokens: 1_000_000, // everything inside the protect window
@@ -485,7 +485,7 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 
 	test("(g) without supersedeKey, behavior is unchanged (regression guard)", () => {
 		const buildEntries = (): {
-			entries: SessionEntry[];
+			entries: SessionEntryDraft[];
 			oldResult: SessionMessageEntry;
 			newResult: SessionMessageEntry;
 		} => {
@@ -531,7 +531,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 	test("(a) useless result blanked to exact notice on idle flush", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
 		const big = textEntry(BIG_TEXT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, big];
+		const entries: SessionEntryDraft[] = [call1, result1, big];
 
 		// Suffix limit 0 blocks the tail rule; only the idle gap fires.
 		const result = pruneSupersededToolResults(
@@ -548,7 +548,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 
 	test("(b) blanked under the suffix rule near the tail", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ pruneUseless: true, now: T0 + 1_000 }));
 
@@ -559,7 +559,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 	test("(c) NOT blanked when suffix large and not idle", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
 		const big = textEntry(BIG_TEXT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, big];
+		const entries: SessionEntryDraft[] = [call1, result1, big];
 
 		const result = pruneSupersededToolResults(
 			entries,
@@ -574,7 +574,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 
 	test("(d) tiny useless result never blanked (notice would cost more than it saves)", () => {
 		const [call1, result1] = uselessPair("search", "No matches found", T0);
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ pruneUseless: true, now: T0 + 31 * 60_000 }));
 
@@ -584,7 +584,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 
 	test("(e) protected matcher exempts a useless result", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneSupersededToolResults(
 			entries,
@@ -598,7 +598,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 
 	test("(f) prunes useless results without a supersedeKey", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, {
 			protectedTools: [],
@@ -614,7 +614,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		(resultMessage(result1) as ToolResultMessage).useless = true;
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ pruneUseless: true, now: T0 + 1_000 }));
 
@@ -625,7 +625,7 @@ describe("pruneSupersededToolResults — useless results", () => {
 
 	test("never blanks an error result even when flagged", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0, { isError: true });
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ pruneUseless: true, now: T0 + 31 * 60_000 }));
 
@@ -638,7 +638,7 @@ describe("pruneToolOutputs — useless results", () => {
 	test("(h) useless result inside the protect window blanked; non-flagged neighbor kept", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneToolOutputs(entries, tokenizer, {
 			protectTokens: 1_000_000, // everything inside the protect window
@@ -654,7 +654,7 @@ describe("pruneToolOutputs — useless results", () => {
 
 	test("pruneUseless: false leaves flagged results to the normal window rules", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
-		const entries: SessionEntry[] = [call1, result1];
+		const entries: SessionEntryDraft[] = [call1, result1];
 
 		const result = pruneToolOutputs(entries, tokenizer, {
 			protectTokens: 1_000_000,
@@ -674,7 +674,7 @@ describe("pruneToolOutputs — small-result floor", () => {
 		// grow the context, so the floor must keep it. The large neighbor still prunes.
 		const [tinyCall, tinyResult] = readPair("src/tiny.ts", "ok", T0);
 		const [bigCall, bigResult] = readPair("src/big.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [tinyCall, tinyResult, bigCall, bigResult];
+		const entries: SessionEntryDraft[] = [tinyCall, tinyResult, bigCall, bigResult];
 
 		// Protect window empty and zero savings threshold: only size keeps the tiny one.
 		const result = pruneToolOutputs(entries, tokenizer, { protectTokens: 0, minimumSavings: 0, protectedTools: [] });
@@ -692,7 +692,11 @@ describe("cache-stable boundary — warm prefix protection", () => {
 	// protect window and is rewritten at any depth. With the cache guard armed it
 	// must be left alone when it sits in the warm, already-sent cached prefix.
 	test("(a) deep superseded result is rewritten WITHOUT the guard but kept WITH it", () => {
-		const build = (): { entries: SessionEntry[]; result1: SessionMessageEntry; result2: SessionMessageEntry } => {
+		const build = (): {
+			entries: SessionEntryDraft[];
+			result1: SessionMessageEntry;
+			result2: SessionMessageEntry;
+		} => {
 			const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 			const big = textEntry(BIG_TEXT, T0 + 500); // pushes result1 deep into the suffix
 			const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000); // tail, supersedes result1
@@ -724,7 +728,7 @@ describe("cache-stable boundary — warm prefix protection", () => {
 		const [call1, result1] = uselessPair("search", NO_MATCH_TEXT, T0);
 		const big = textEntry(BIG_TEXT, T0 + 500);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, big, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, big, call2, result2];
 
 		const result = pruneToolOutputs(entries, tokenizer, {
 			protectTokens: 1_000_000,
@@ -745,7 +749,7 @@ describe("cache-stable boundary — warm prefix protection", () => {
 	test("(b) tail-case superseded result still prunes with the guard armed", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneToolOutputs(entries, tokenizer, {
 			protectTokens: 1_000_000,
@@ -763,7 +767,7 @@ describe("cache-stable boundary — warm prefix protection", () => {
 	test("(b) supersede pass still prunes the tail case with keepBoundaryId set", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		const result = pruneSupersededToolResults(entries, tokenizer, cfg({ keepBoundaryId: call1.id, now: T0 + 1_000 }));
 
@@ -779,7 +783,7 @@ describe("cache-stable boundary — warm prefix protection", () => {
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000); // idx 2,3 — boundary at call2
 		const [call3, result3] = readPair("src/foo.ts", FILE_CONTENT, T0 + 2_000); // idx 4,5 — latest
 		const big = textEntry(BIG_TEXT, T0 + 3_000);
-		const entries: SessionEntry[] = [call1, result1, call2, result2, call3, result3, big];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2, call3, result3, big];
 
 		// Cold cache (idle > threshold) with suffixTokenLimit 0: only the idle path can fire.
 		const result = pruneSupersededToolResults(
@@ -803,7 +807,7 @@ describe("cache-stable boundary — warm prefix protection", () => {
 	test("(c) pruneToolOutputs never mutates entries before keepBoundaryId", () => {
 		const [call1, result1] = readPair("src/old.ts", FILE_CONTENT, T0); // idx 0,1 — before boundary
 		const [call2, result2] = readPair("src/new.ts", FILE_CONTENT, T0 + 1_000); // idx 2,3 — boundary at call2
-		const entries: SessionEntry[] = [call1, result1, call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, call2, result2];
 
 		// protectTokens 0 -> the age path would prune both; the window is wide so the
 		// guard does not protect either; only keepBoundaryId shields result1.
@@ -861,7 +865,7 @@ describe("tool calls before the compaction boundary", () => {
 		const boundary = textEntry("kept from here", T0 + 500);
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000);
 		const orphan = messageEntry(toolResultMessage("read", "call-missing", FILE_CONTENT, T0 + 1_500), T0 + 1_500);
-		const entries: SessionEntry[] = [call1, boundary, result1, call2, result2, orphan];
+		const entries: SessionEntryDraft[] = [call1, boundary, result1, call2, result2, orphan];
 		const prefixReads = countContentReads(call1);
 		const config = cfg({ keepBoundaryId: boundary.id, now: T0 + 2_000, prefixToolCalls: session.cache });
 
@@ -886,7 +890,7 @@ describe("tool calls before the compaction boundary", () => {
 		const { cache } = sessionPrefixCache();
 		const [call1, result1] = readPair("src/a.ts", FILE_CONTENT, T0);
 		const boundary = textEntry("kept from here", T0 + 500);
-		const entries: SessionEntry[] = [call1, boundary, result1];
+		const entries: SessionEntryDraft[] = [call1, boundary, result1];
 		const prefixReads = countContentReads(call1);
 		const config = cfg({ keepBoundaryId: boundary.id, now: T0 + 2_000, prefixToolCalls: cache });
 
@@ -904,7 +908,7 @@ describe("tool calls before the compaction boundary", () => {
 	test("a pass without a session cache pairs a kept result with its call as rewritten before an unchanged boundary", () => {
 		const [call1, result1] = readPair("src/a.ts", FILE_CONTENT, T0);
 		const boundary = textEntry("kept from here", T0 + 500);
-		const entries: SessionEntry[] = [call1, boundary, result1];
+		const entries: SessionEntryDraft[] = [call1, boundary, result1];
 		const config = cfg({ keepBoundaryId: boundary.id, now: T0 + 2_000 });
 
 		// Nothing reads src/a.ts again yet: result1 stays, paired with its call before the boundary.
@@ -925,7 +929,7 @@ describe("tool calls before the compaction boundary", () => {
 
 	test("a session's cache holds one prefix: a compaction on another root replaces it, and the first is indexed again on return", () => {
 		const { cache } = sessionPrefixCache();
-		const pass = (entries: SessionEntry[], boundary: SessionEntry): number =>
+		const pass = (entries: SessionEntryDraft[], boundary: SessionEntryDraft): number =>
 			pruneSupersededToolResults(
 				entries,
 				tokenizer,
@@ -935,7 +939,7 @@ describe("tool calls before the compaction boundary", () => {
 		// as the next append after `resetLeaf()` does.
 		const [callA, resultA] = readPair("src/a.ts", FILE_CONTENT, T0);
 		const boundaryA = textEntry("kept from here on A", T0 + 100);
-		const branchA: SessionEntry[] = [callA, boundaryA, resultA];
+		const branchA: SessionEntryDraft[] = [callA, boundaryA, resultA];
 		const [callB, resultB] = readPair("src/b.ts", FILE_CONTENT, T0 + 1_000);
 		const boundaryB = textEntry("kept from here on B", T0 + 1_100);
 		const aPrefixReads = countContentReads(callA);
@@ -974,7 +978,7 @@ describe("a compaction that kept no entry (keepBoundaryId is empty)", () => {
 		];
 		const [call3, result3] = readPair("src/foo.ts", FILE_CONTENT, T0 + 3_000);
 		const [call4, result4] = readPair("src/foo.ts", FILE_CONTENT, T0 + 4_000);
-		const entries: SessionEntry[] = [
+		const entries: SessionEntryDraft[] = [
 			...summarized,
 			keptNothingCompaction(T0 + 2_000),
 			call3,
@@ -997,7 +1001,7 @@ describe("a compaction that kept no entry (keepBoundaryId is empty)", () => {
 	test("age pruning leaves what the compaction summarized away alone", () => {
 		const [call1, result1] = readPair("src/old.ts", FILE_CONTENT, T0);
 		const [call2, result2] = readPair("src/new.ts", FILE_CONTENT, T0 + 2_000);
-		const entries: SessionEntry[] = [call1, result1, keptNothingCompaction(T0 + 1_000), call2, result2];
+		const entries: SessionEntryDraft[] = [call1, result1, keptNothingCompaction(T0 + 1_000), call2, result2];
 
 		// protectTokens 0 -> the age path would prune both; only the compaction shields result1.
 		pruneToolOutputs(entries, tokenizer, {
@@ -1017,7 +1021,7 @@ describe("a compaction that kept no entry (keepBoundaryId is empty)", () => {
 		const [call1, result1] = readPair("src/foo.ts", FILE_CONTENT, T0); // the native replay covers up to result1
 		const [call2, result2] = readPair("src/foo.ts", FILE_CONTENT, T0 + 1_000); // appended while it ran
 		const [call3, result3] = readPair("src/foo.ts", FILE_CONTENT, T0 + 3_000);
-		const entries: SessionEntry[] = [
+		const entries: SessionEntryDraft[] = [
 			call1,
 			result1,
 			call2,
@@ -1061,7 +1065,7 @@ describe("warm-cache guard — prompt-cache lookback window", () => {
 	const ANTHROPIC_LOOKBACK: CacheLookbackConfig = { cacheLookbackPositions: 20 };
 
 	/** Per-turn supersede pass and cache-guarded prune pass, each run on fresh entries. */
-	function passes(lookback: CacheLookbackConfig): Array<(entries: SessionEntry[]) => PruneResult> {
+	function passes(lookback: CacheLookbackConfig): Array<(entries: SessionEntryDraft[]) => PruneResult> {
 		return [
 			entries => pruneSupersededToolResults(entries, tokenizer, cfg({ now: T0 + 3_000, ...lookback })),
 			entries =>
@@ -1163,8 +1167,8 @@ describe("warm-cache guard — prompt-cache lookback window", () => {
 	/** Stale read issued by an assistant turn of `before` blocks, followed by `after` entries and a newer read. */
 	function staleReadAround(
 		before: AssistantMessage["content"],
-		after: SessionEntry[],
-	): { stale: SessionMessageEntry; entries: SessionEntry[] } {
+		after: SessionEntryDraft[],
+	): { stale: SessionMessageEntry; entries: SessionEntryDraft[] } {
 		const callId = `call-${idCounter++}`;
 		const call1 = messageEntry(
 			assistantMessage(
@@ -1183,7 +1187,7 @@ describe("warm-cache guard — prompt-cache lookback window", () => {
 	}
 
 	/** Lookback positions the Anthropic request converter emits for `entries`. */
-	function wirePositions(entries: SessionEntry[], nextInput?: Message): number {
+	function wirePositions(entries: SessionEntryDraft[], nextInput?: Message): number {
 		const messages = entries.map(entry => (entry as SessionMessageEntry).message as Message);
 		if (nextInput) messages.push(nextInput);
 		let positions = 0;

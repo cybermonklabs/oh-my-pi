@@ -247,7 +247,11 @@ describe("SessionManager + indexed backend durability", () => {
 			throw new Error("expected durable user entry");
 		}
 		// Maintenance mutates a turn in place before it requests a full rewrite.
-		durableEntry.message.content = "rewritten durable turn";
+		manager.updateEntryBody(durableEntry.id, draft => {
+			if (draft.type !== "message" || draft.message.role !== "user")
+				throw new Error("Expected a user message draft");
+			draft.message.content = "rewritten durable turn";
+		});
 
 		backend.failWrites = 1;
 		await expect(manager.rewriteEntries()).rejects.toThrow("transient backend write failure");
@@ -491,7 +495,11 @@ describe("SessionManager + indexed backend durability", () => {
 				if (!durable || durable.type !== "message" || durable.message.role !== "user") {
 					throw new Error("expected durable user entry");
 				}
-				durable.message.content = "pruned before rewrite";
+				manager.updateEntryBody(durable.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "pruned before rewrite";
+				});
 			}
 
 			const hold = Promise.withResolvers<void>();
@@ -591,7 +599,11 @@ describe("indexed session turns while every whole-journal publish fails", () => 
 			apply: async (manager: SessionManager) => {
 				const entry = manager.getEntries().find(e => e.type === "message" && e.message.role === "user");
 				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("expected a user entry");
-				entry.message.content = "edited in place";
+				manager.updateEntryBody(entry.id, draft => {
+					if (draft.type !== "message" || draft.message.role !== "user")
+						throw new Error("Expected a user message draft");
+					draft.message.content = "edited in place";
+				});
 				await manager.rewriteEntries().catch(() => {});
 			},
 		},

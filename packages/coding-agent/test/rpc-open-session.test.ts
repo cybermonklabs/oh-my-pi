@@ -1,3 +1,4 @@
+import { snapshotEntryValue } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -19,7 +20,9 @@ function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession;
 			return manager.getSessionId();
 		},
 		get messages(): AgentMessage[] {
-			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+			return manager
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" ? [snapshotEntryValue(entry.message)] : []));
 		},
 		model: undefined,
 		async setModel() {

@@ -7,6 +7,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { type CarryRuleSpec, carryOf, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { snapshotEntryDraft } from "@oh-my-pi/pi-coding-agent/session/entry-ownership";
 import {
 	buildResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
@@ -605,12 +606,15 @@ describe("compaction resume records", () => {
 		expect(readResumeRecord(first, session.getSessionId())).toBeDefined();
 		expect(readResumeRecord(first, "another-session")).toBeUndefined();
 		// As a fork an older build copied would hold it: another session's record, with a copy only it holds.
-		const copied = first.resume!;
+		const copied = (snapshotEntryDraft(first) as CompactionEntry).resume!;
 		copied.sessionId = "another-session";
 		const timestamp = new Date(NOW).toISOString();
 		const marker: SessionEntry = { type: "custom", customType: EXT_TYPE, id: "fork0001", parentId: null, timestamp };
 		copied.carried = [...copied.carried, { entry: marker, onPath: false }];
-		first.resume = copied;
+		session.updateEntryBody(first.id, draft => {
+			if (draft.type !== "compaction") throw new Error("Expected a compaction");
+			draft.resume = copied;
+		});
 		const second = session.getEntry(
 			session.appendCompaction("two", undefined, session.appendMessage(user("kept two", NOW + 2)), 10),
 		) as CompactionEntry;
@@ -630,7 +634,7 @@ describe("compaction resume records", () => {
 		const sessionId = session.getSessionId();
 		expect(readResumeRecord(compaction, sessionId)).toBeDefined();
 		const changed = (change: (record: ResumeRecord) => void) => {
-			const record = structuredClone(compaction.resume!);
+			const record = (snapshotEntryDraft(compaction) as CompactionEntry).resume!;
 			change(record);
 			return readResumeRecord({ ...compaction, resume: record }, sessionId);
 		};
@@ -661,7 +665,7 @@ describe("compaction resume records", () => {
 		const sessionId = session.getSessionId();
 		expect(compaction.resume!.storeMaskRules).toBe("off");
 		const read = (change: (record: ResumeRecord) => void) => {
-			const record = structuredClone(compaction.resume!);
+			const record = (snapshotEntryDraft(compaction) as CompactionEntry).resume!;
 			change(record);
 			const changed = { ...compaction, resume: record };
 			return {
@@ -694,8 +698,9 @@ describe("compaction resume records", () => {
 		const peerA2 = session.appendCustomMessageEntry(keyed, "a2", false, { peer: "a" });
 		const fresh = session.appendCustomEntry(ledger, {});
 		const stale = session.appendCustomEntry(ledger, {});
-		const staleEntry = session.getEntry(stale)!;
-		staleEntry.timestamp = new Date(NOW - 2 * HOUR).toISOString();
+		session.updateEntryBody(stale, draft => {
+			draft.timestamp = new Date(NOW - 2 * HOUR).toISOString();
+		});
 		const running = session.appendCustomEntry(bounded, { until: NOW + HOUR });
 		const ended = session.appendCustomEntry(bounded, { until: NOW - HOUR });
 		const compaction = session.getEntry(
@@ -744,7 +749,7 @@ describe("compaction resume records", () => {
 					entries: between,
 					path: session.getBranch(compaction.parentId!).filter(entry => betweenIds.has(entry.id)),
 					compaction,
-					copy: structuredClone,
+					copy: entry => JSON.parse(JSON.stringify(entry)) as SessionEntry,
 					now: compaction.resume!.builtAt,
 					holdsEveryEntry: false,
 				});

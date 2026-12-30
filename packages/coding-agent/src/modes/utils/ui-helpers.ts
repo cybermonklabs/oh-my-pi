@@ -1,3 +1,5 @@
+import { transcriptMessageKey } from "../../session/entry-ownership";
+import type { ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -503,7 +505,7 @@ export class UiHelpers {
 				if (userText) {
 					const isSynthetic = message.role === "developer" ? true : (message.synthetic ?? false);
 					const cached = options?.reuseSettledComponent
-						? this.ctx.transcriptMessageComponents.get(message)
+						? this.ctx.transcriptMessageComponents.get(transcriptMessageKey(message))
 						: undefined;
 					let userComponent: UserMessageComponent;
 					if (cached instanceof UserMessageComponent) {
@@ -519,7 +521,7 @@ export class UiHelpers {
 							liveSteered: message.role === "user" && message.liveSteered === true,
 							timestamp: message.timestamp,
 						});
-						this.ctx.transcriptMessageComponents.set(message, userComponent);
+						this.ctx.transcriptMessageComponents.set(transcriptMessageKey(message), userComponent);
 					}
 					this.ctx.chatContainer.addChild(userComponent);
 				}
@@ -527,7 +529,7 @@ export class UiHelpers {
 			}
 			case "assistant": {
 				const cached = options?.reuseSettledComponent
-					? this.ctx.transcriptMessageComponents.get(message)
+					? this.ctx.transcriptMessageComponents.get(transcriptMessageKey(message))
 					: undefined;
 				const assistantComponent =
 					cached instanceof AssistantMessageComponent
@@ -538,7 +540,7 @@ export class UiHelpers {
 								getAssistantMessageLinkTargets(this.ctx),
 							);
 				if (cached !== assistantComponent) {
-					this.ctx.transcriptMessageComponents.set(message, assistantComponent);
+					this.ctx.transcriptMessageComponents.set(transcriptMessageKey(message), assistantComponent);
 				}
 				assistantComponent.pickReactionTarget(this.ctx.chatContainer.children);
 				this.ctx.chatContainer.addChild(assistantComponent);
@@ -638,7 +640,7 @@ export class UiHelpers {
 		const fields = new Map<PropertyKey, unknown>([
 			["viewSession", historicalSession],
 			["chatContainer", container],
-			["transcriptMessageComponents", new WeakMap<AgentMessage, Component>()],
+			["transcriptMessageComponents", new WeakMap<object, Component>()],
 			["pendingTools", new Map<string, ToolExecutionHandle>()],
 			["pendingBashComponents", []],
 			["pendingPythonComponents", []],
@@ -664,10 +666,10 @@ export class UiHelpers {
 		fields.set("addMessageToChat", (message: AgentMessage, options?: AddMessageOptions) => {
 			const added = helpers.addMessageToChat(message, options);
 			if (message === badged?.message) {
-				const prompt = historyCtx.transcriptMessageComponents.get(message);
+				const prompt = historyCtx.transcriptMessageComponents.get(transcriptMessageKey(message));
 				if (isReactionTarget(prompt)) prompt.setReaction(badged.emoji);
 			}
-			historyCtx.transcriptMessageComponents.delete(message);
+			historyCtx.transcriptMessageComponents.delete(transcriptMessageKey(message));
 			return added;
 		});
 
@@ -1599,7 +1601,7 @@ export class UiHelpers {
 	 * Callers must have already rewound the session so that `message` and
 	 * everything after it are no longer part of the view session's transcript.
 	 */
-	truncateTranscriptFromMessage(message: AgentMessage): boolean {
+	truncateTranscriptFromMessage(message: ReadonlyAgentMessage): boolean {
 		if (!this.ctx.initialChatRendered || this.ctx.focusedAgentId || this.ctx.viewSession.isStreaming) return false;
 		if (this.ctx.composer?.hasPendingHistoricalReplay?.()) return false;
 		// In-flight blocks route future events into their components; a rewind
@@ -1612,7 +1614,7 @@ export class UiHelpers {
 			return false;
 		}
 		const chat = this.ctx.chatContainer;
-		const cut = this.ctx.transcriptMessageComponents.get(message);
+		const cut = this.ctx.transcriptMessageComponents.get(transcriptMessageKey(message));
 		if (!cut) return false;
 		const index = chat.children.indexOf(cut);
 		if (index < 0) return false;
@@ -1648,10 +1650,11 @@ export class UiHelpers {
 		// entries stay strongly reachable through the session tree and would
 		// otherwise pin their components' layout caches (same rationale as
 		// rebuildChatFromMessages).
-		const retained = new WeakMap<AgentMessage, Component>();
+		const retained = new WeakMap<object, Component>();
 		for (const remaining of context.messages) {
-			const component = this.ctx.transcriptMessageComponents.get(remaining);
-			if (component) retained.set(remaining, component);
+			const key = transcriptMessageKey(remaining);
+			const component = this.ctx.transcriptMessageComponents.get(key);
+			if (component) retained.set(key, component);
 		}
 		this.ctx.transcriptMessageComponents = retained;
 		// Reseed the cache-invalidation baseline from the surviving transcript
@@ -1824,7 +1827,7 @@ export class UiHelpers {
 			this.ctx.chatContainer = stagedChatContainer;
 			this.#staging = staging;
 			swapped = true;
-			this.ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+			this.ctx.transcriptMessageComponents = new WeakMap<object, Component>();
 			this.ctx.pendingTools = new Map<string, ToolExecutionHandle>();
 			// Drops deferred bash/python blocks with the old transcript, then repaints
 			// the queued-message bar from the live session queue: a mid-turn rebuild
@@ -1872,7 +1875,7 @@ export class UiHelpers {
 				);
 				if (generation !== this.#replayGeneration) return;
 				stagedChatContainer.disposeChildren();
-				this.ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+				this.ctx.transcriptMessageComponents = new WeakMap<object, Component>();
 				this.ctx.pendingTools.clear();
 				this.ctx.pendingBashComponents = [];
 				this.ctx.pendingPythonComponents = [];

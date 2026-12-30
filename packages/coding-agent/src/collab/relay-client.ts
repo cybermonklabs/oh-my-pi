@@ -12,6 +12,7 @@
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { CollabFrameRefusedError, open, sealSerialized } from "./crypto";
+import { decodeGuestFrame, isParsedGuestEntry, type ParsedGuestEntry } from "./guest-entry";
 import type { CollabFrame, EncodedFrame, RelayControlMessage } from "./protocol";
 import { packEnvelope, unpackEnvelope } from "./protocol";
 
@@ -74,16 +75,22 @@ const WS_BACKPRESSURE_THRESHOLD = 64 * 1024;
 const WS_BACKPRESSURE_DRAIN_THRESHOLD = 32 * 1024;
 const WS_BACKPRESSURE_DRAIN_RETRY_MS = 25;
 
+interface AddressedFrame {
+	frame: CollabFrame | string;
+	peer: number;
+}
+
 interface PendingSend {
-	frames: Iterator<CollabFrame | string>;
+	frames: Iterator<AddressedFrame>;
 	targetPeer: number;
 	bytes: number;
 	cancelled: boolean;
 	eager: boolean;
 	onPrepared?: () => void;
+	onWritten?: (frame: AddressedFrame["frame"]) => void;
 	preparedEnvelope?: Uint8Array;
 	/** Next batch frame, pulled right after a write so an exhausted batch leaves the head at once. */
-	head?: CollabFrame | string;
+	head?: AddressedFrame;
 	/** Supersession key from {@link CollabSocket.sendLatest}; a newer send under it cancels this one while queued. */
 	key?: string;
 }
@@ -99,6 +106,7 @@ export class CollabSocket {
 	/** Fires after every successful (re)connect. */
 	onOpen?: () => void;
 	onFrame?: (frame: CollabFrame, fromPeer: number) => void;
+	onGuestEntry?: (frame: ParsedGuestEntry, fromPeer: number) => void;
 	/** Fires for a frame that decrypted and authenticated but {@link open} refused, so its owner can answer it. */
 	onRefusedFrame?: (refused: CollabFrameRefusedError, fromPeer: number) => void;
 	onControl?: (msg: RelayControlMessage) => void;
@@ -198,9 +206,10 @@ export class CollabSocket {
 	 * Queue one frame. An {@link EncodedFrame} is sealed as-is, so a caller that
 	 * already serialized the payload (to measure or bound it) does not pay for a
 	 * second `JSON.stringify`.
+	 * `onWritten` runs after the normal drain writes the frame to the socket.
 	 */
-	send(frame: CollabFrame | EncodedFrame, targetPeer = 0): void {
-		this.#sendOne(frame, targetPeer);
+	send(frame: CollabFrame | EncodedFrame, targetPeer = 0, onWritten?: () => void): void {
+		this.#sendOne(frame, targetPeer, undefined, onWritten);
 	}
 
 	/**
@@ -222,16 +231,17 @@ export class CollabSocket {
 		this.#sendOne(frame, 0, key);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string): void {
+	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, onWritten?: () => void): void {
 		if (this.#closed) return;
 		try {
 			const serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
 			const prepared = Promise.withResolvers<void>();
 			this.#sendChain = Promise.all([this.#sendChain, prepared.promise]).then(() => {});
 			this.#enqueueSend(
-				[serialized].values(),
+				[{ frame: serialized, peer: targetPeer }].values(),
 				targetPeer,
 				Buffer.byteLength(serialized),
+				onWritten,
 				prepared.resolve,
 				true,
 				key,
@@ -244,10 +254,21 @@ export class CollabSocket {
 	/**
 	 * Keeps a snapshot contiguous with its welcome and ahead of subsequent live
 	 * traffic. {@link EncodedFrame} items are sealed as-is, as in {@link send}.
+	 * Any trailing broadcasts share this item's capacity and cancellation.
+	 * `onWritten` receives each directed or broadcast frame as the drain writes it.
 	 */
-	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer = 0): void {
-		if (this.#closed) return;
-		this.#enqueueSend(frames[Symbol.iterator](), targetPeer, 0);
+	sendBatch(
+		frames: Iterable<CollabFrame | EncodedFrame>,
+		targetPeer = 0,
+		broadcastAfter: readonly (CollabFrame | EncodedFrame)[] = [],
+		onWritten?: PendingSend["onWritten"],
+	): boolean {
+		if (this.#closed) return false;
+		const addressed = (function* () {
+			for (const frame of frames) yield { frame, peer: targetPeer };
+			for (const frame of broadcastAfter) yield { frame, peer: 0 };
+		})();
+		return this.#enqueueSend(addressed, targetPeer, 0, onWritten);
 	}
 
 	/**
@@ -307,13 +328,14 @@ export class CollabSocket {
 	}
 
 	#enqueueSend(
-		frames: Iterator<CollabFrame | string>,
+		frames: Iterator<AddressedFrame>,
 		targetPeer: number,
 		bytes: number,
+		onWritten?: PendingSend["onWritten"],
 		onPrepared?: () => void,
 		eager = false,
 		key?: string,
-	): void {
+	): boolean {
 		// The queue invariant, enforced in one place: targeted work is only ever
 		// admitted for a peer still being served. A batch queued for a peer that has
 		// left would hold the head of a queue shared with everyone else, which is
@@ -322,16 +344,17 @@ export class CollabSocket {
 		if (targetPeer !== 0 && this.#retiredPeers.has(targetPeer)) {
 			logger.debug("collab: refusing frame for a peer that has left", { targetPeer });
 			onPrepared?.();
-			return;
+			return false;
 		}
 		if (this.#overCapacity(bytes)) {
 			onPrepared?.();
 			this.#failOverload();
-			return;
+			return false;
 		}
-		this.#pendingSends.push({ frames, targetPeer, bytes, cancelled: false, eager, onPrepared, key });
+		this.#pendingSends.push({ frames, targetPeer, bytes, cancelled: false, eager, onPrepared, onWritten, key });
 		this.#pendingSendBytes += bytes;
 		this.#pumpSends();
+		return true;
 	}
 
 	#overCapacity(bytes: number): boolean {
@@ -383,7 +406,8 @@ export class CollabSocket {
 				}
 				value = next.value;
 			}
-			const serialized = typeof value === "string" ? value : JSON.stringify(value);
+			const { frame, peer } = value;
+			const serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
 			const bytes = pending.bytes === 0 ? Buffer.byteLength(serialized) : 0;
 			if (this.#pendingSendBytes + bytes > MAX_PENDING_SEND_BYTES) {
 				this.#failOverload();
@@ -394,12 +418,14 @@ export class CollabSocket {
 				const sealed = await sealSerialized(this.#opts.key, serialized);
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
-				const envelope = packEnvelope(pending.targetPeer, sealed);
+				const envelope = packEnvelope(peer, sealed);
 				pending.preparedEnvelope = envelope;
 				pending.onPrepared?.();
 				pending.onPrepared = undefined;
-				const outcome = await this.#sendEnvelope(pending, envelope, generation);
-				if (outcome === "stop") return;
+				const outcome = await this.#sendEnvelope(pending, envelope, generation, frame);
+				if (outcome === "stop" || generation !== this.#sendGeneration) return;
+				// A write callback can remove its item and expose another peer's send.
+				if (this.#pendingSends[0] !== pending) continue;
 				if (outcome === "sent") {
 					pending.preparedEnvelope = undefined;
 					if (pending.eager) {
@@ -429,6 +455,7 @@ export class CollabSocket {
 		pending: PendingSend,
 		envelope: Uint8Array,
 		generation: number,
+		frame: AddressedFrame["frame"],
 	): Promise<"sent" | "cancelled" | "stop"> {
 		while (!this.#closed && generation === this.#sendGeneration) {
 			if (pending.cancelled) return "cancelled";
@@ -437,6 +464,7 @@ export class CollabSocket {
 			if (pending.cancelled) return "cancelled";
 			if (ws !== this.#ws || !this.#isWritable(ws) || ws.bufferedAmount >= WS_BACKPRESSURE_THRESHOLD) continue;
 			ws.send(envelope);
+			pending.onWritten?.(frame);
 			return "sent";
 		}
 		return "stop";
@@ -669,20 +697,22 @@ export class CollabSocket {
 		if (!bytes) return;
 		const envelope = unpackEnvelope(bytes);
 		if (!envelope) return;
-		// A frame received on the live socket belongs to this room even if the
-		// socket closes while it is still decrypting — a host's goodbye lands just
-		// before the relay tears the room down. Only a terminal close or a room
-		// recreation makes it stale; a mere disconnect ahead of a retry does not.
+		// A same-room goodbye can finish opening during retry. Other frames
+		// still belong to the particular WebSocket that received them.
 		const generation = this.#roomGeneration;
 		const stale = (): boolean => this.#closed || generation !== this.#roomGeneration;
+		const isCurrentSocket = () => this.#ws === ws && ws.readyState === WebSocket.OPEN;
 		this.#recvChain = this.#recvChain
 			.then(async () => {
 				if (stale()) return;
-				let frame: CollabFrame;
+				const onGuestEntry = this.onGuestEntry;
+				let frame: CollabFrame | ParsedGuestEntry;
 				try {
-					frame = await open(this.#opts.key, envelope.payload);
+					frame = onGuestEntry
+						? await open(this.#opts.key, envelope.payload, decodeGuestFrame)
+						: await open(this.#opts.key, envelope.payload);
 				} catch (err) {
-					if (stale()) return;
+					if (stale() || !isCurrentSocket()) return;
 					if (err instanceof CollabFrameRefusedError) {
 						this.onRefusedFrame?.(err, envelope.peerId);
 						return;
@@ -694,12 +724,13 @@ export class CollabSocket {
 					}
 					return;
 				}
-				if (stale()) return;
-				if (this.#ws === ws) {
+				if (stale() || (!isCurrentSocket() && frame.t !== "bye")) return;
+				if (isCurrentSocket()) {
 					this.#retryMissingRoom = false;
 					this.#attempt = 0;
 				}
-				this.onFrame?.(frame, envelope.peerId);
+				if (isParsedGuestEntry(frame)) onGuestEntry?.(frame, envelope.peerId);
+				else this.onFrame?.(frame, envelope.peerId);
 			})
 			.catch((err: unknown) => {
 				logger.debug("collab: frame handler failed", { error: String(err) });

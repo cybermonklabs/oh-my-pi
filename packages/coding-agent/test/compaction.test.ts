@@ -42,7 +42,7 @@ async function loadLargeSessionEntries(): Promise<SessionEntry[]> {
 	const content = await Bun.file(sessionPath).text();
 	const entries = parseSessionEntries(content);
 	migrateSessionEntries(entries); // Add id/parentId for v1 fixtures
-	return entries.filter((e): e is SessionEntry => e.type !== "session");
+	return entries.filter(e => e.type !== "session") as SessionEntry[];
 }
 
 function createMockUsage(input: number, output: number, cacheRead = 0, cacheWrite = 0): Usage {
@@ -1371,7 +1371,8 @@ describe("findCutPoint", () => {
 		];
 		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
 		expect(preparation?.firstKeptEntryId).toBe(entries[3].id);
-		expect(preparation?.turnPrefixMessages).toContain(older);
+		expect(preparation?.turnPrefixMessages).toEqual(entries.slice(0, 3).map(entry => entry.message));
+		expect(preparation?.turnPrefixMessages[1]).not.toBe(older);
 		expect(preparation?.recentMessages).toEqual([latest, entries[4].message]);
 		expect(tokenizer.countMessages(preparation!.recentMessages)).toBeLessThanOrEqual(20_000);
 	});

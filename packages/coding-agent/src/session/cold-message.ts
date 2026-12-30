@@ -6,7 +6,7 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-tui/chat/messages";
 import { isEvalActivity } from "../eval/state";
-import type { ModeChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
+import type { ModeChangeEntry, SessionEntry } from "./session-entries";
 
 /**
  * The mark a cold session entry's message carries (`convertToColdEntry` in
@@ -168,7 +168,7 @@ export function coldEvalCallMark(entry: object): boolean | undefined {
  * {@link isEvalActivity} of the message `entry` holds: for a cold assistant turn from its mark, so no record is read.
  * Every other message tells it by its `role` and `toolName`, which a cold message keeps in memory.
  */
-export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
+export function isEvalActivityEntry(entry: Extract<SessionEntry, { type: "message" }>): boolean {
 	const mark = coldEvalCallMark(entry);
 	if (mark !== undefined) return mark;
 	return isEvalActivity(entry.message);

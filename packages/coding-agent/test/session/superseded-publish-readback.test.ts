@@ -156,7 +156,10 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 			// A rewrite that prunes an entry, and an entry recorded and flushed while its publish is in flight.
 			const pruned = manager.getEntries().find(entry => entry.type === "custom");
 			if (pruned?.type !== "custom") throw new Error("Expected a custom entry");
-			pruned.data = "pruned";
+			manager.updateEntryBody(pruned.id, draft => {
+				if (draft.type !== "custom") throw new Error("Expected custom draft");
+				draft.data = "pruned";
+			});
 			const rewrite = manager.rewriteEntries();
 			await parked.promise;
 			manager.appendCustomEntry("during_rewrite", { data: "x" });

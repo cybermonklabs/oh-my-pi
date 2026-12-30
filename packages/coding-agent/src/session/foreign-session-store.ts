@@ -1,3 +1,4 @@
+import type { SessionEntry, SessionTitleSource } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** External coding-agent session source supported by OMP imports. */
@@ -14,6 +15,14 @@ export interface ForeignSessionInfo {
 	readonly modified: Date;
 	readonly messageCount?: number;
 	readonly firstMessage?: string;
+}
+
+export interface ForeignTranscript {
+	cwd: string;
+	entries: SessionEntry[];
+	title?: string;
+	titleSource?: SessionTitleSource;
+	titleProvenance?: string;
 }
 
 /** Lists and converts sessions owned by another coding agent. */

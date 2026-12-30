@@ -17,7 +17,7 @@
  * the persistence-ordering logic is unit-testable without standing up an
  * `AgentSession`.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, ReadonlyAgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
@@ -42,7 +42,7 @@ import { pastReducerBound, type SessionReducer } from "./session-reducers";
  * path (e.g. `hookMessage`, `custom`, `bashExecution`) — those follow other
  * append paths in `SessionManager`.
  */
-export function sessionMessagePersistenceKey(message: AgentMessage): string | undefined {
+export function sessionMessagePersistenceKey(message: ReadonlyAgentMessage): string | undefined {
 	switch (message.role) {
 		case "assistant":
 			return [
@@ -79,7 +79,7 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
  * the same wall-clock millisecond, which is exactly how the in-memory test
  * harness crafts streamed responses).
  */
-export function sameMessageContent(left: AgentMessage, right: AgentMessage): boolean {
+export function sameMessageContent(left: ReadonlyAgentMessage, right: ReadonlyAgentMessage): boolean {
 	if (left === right) return true;
 	// `hookMessage` is the legacy spelling of `custom` (renamed in the v2→v3
 	// session migration): a live hook message and its persisted custom entry,
@@ -143,7 +143,7 @@ function persistenceFilter(filter: Uint8Array, value: string, write: boolean): b
 	return true;
 }
 
-function persistenceContent(message: AgentMessage): string | undefined {
+function persistenceContent(message: ReadonlyAgentMessage): string | undefined {
 	const raw = message.role === "fileMention" ? message.files : "content" in message ? message.content : undefined;
 	if (raw === undefined) return undefined;
 	const key = sessionMessagePersistenceKey(message);

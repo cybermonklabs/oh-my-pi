@@ -37,7 +37,6 @@ import {
 	effectiveReserveTokens,
 	findTranscriptUsageAnchor,
 	getAnthropicCompactionPayload,
-	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
 	prepareCompaction,
@@ -89,6 +88,7 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import type { ReadonlyValue } from "@oh-my-pi/pi-utils/readonly-value";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
 import type { ModelRegistry } from "../config/model-registry";
@@ -151,13 +151,19 @@ import {
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	modelContextReducer,
+	snapshotSessionContext,
 } from "./session-context";
-import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
+import {
+	type CompactionEntry,
+	type ReadonlyCompactionEntry,
+	entriesAfterLatestReset,
+	type SessionEntry,
+} from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
-import { TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
+import { snapshotEntryValue } from "./entry-ownership";
 import { sessionMessagePersistenceKey } from "./turn-persistence";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
@@ -654,7 +660,7 @@ export interface SessionMaintenanceHost {
 	 * turn state keep only the turns from the cut on, and the next user turn on `auto` classifies its level again.
 	 */
 	releaseBeforeCut(): void;
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
+	recordAnchoredHistoryRewrite(tokensRemoved: number): EntryPatch | undefined;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
@@ -780,14 +786,14 @@ export class SessionMaintenance {
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
-	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
+	readonly #withoutThinkingViews = new WeakMap<ReadonlyCompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers without image input, keyed by reader, model and text budget
 	 *  (`null`: the original already reads as text). */
-	readonly #withoutFramesViews = new WeakMap<CompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
+	readonly #withoutFramesViews = new WeakMap<ReadonlyCompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
 	/** The compaction entry behind each archive summary message, once found, and the link it was found by. */
 	readonly #summaryEntries = new WeakMap<
 		CompactionSummaryMessage,
-		{ link: CompactionSummaryLink; entry: CompactionEntry }
+		{ link: CompactionSummaryLink; entry: ReadonlyCompactionEntry }
 	>();
 	/** Whether each legendless archive summary message whose archive was found may replay reasoning
 	 *  ({@link #mayReplayThinking}), and the link the archive was found by. */
@@ -1102,10 +1108,7 @@ export class SessionMaintenance {
 	 * such as empty error turns. Resume and file-based forks replay the record.
 	 */
 	#commitPrune(result: PruneResult, advisorRebaseReason: string): void {
-		this.#host.sessionManager.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData(result.pruned));
-		// The pruning pass has already blanked the stored messages. Live copies
-		// (e.g. after deobfuscation) have the same persistence key, not necessarily
-		// the same object identity.
+		this.#host.sessionManager.recordToolResultPrunes(result.pruned);
 		const replacements = new Map<string, ToolResultPrune>();
 		for (const prune of result.pruned) {
 			const entry = this.#host.sessionManager.getEntry(prune.entryId);
@@ -1187,6 +1190,7 @@ export class SessionMaintenance {
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
 				convertToLlm,
 			}),
+			false,
 		);
 		if (result.prunedCount === 0) {
 			return undefined;
@@ -1232,6 +1236,7 @@ export class SessionMaintenance {
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
 				convertToLlm,
 			}),
+			false,
 		);
 		if (result.prunedCount === 0) {
 			return undefined;
@@ -1270,6 +1275,7 @@ export class SessionMaintenance {
 		let removed = 0;
 		let tokensFreed = 0;
 		let anchoredTokensRemoved = 0;
+		const drafts: SessionEntry[] = [];
 		for (const [index, entry] of branchEntries.entries()) {
 			// Only entries the anchor's provider-reported prompt already carried may
 			// be subtracted from it, and a remote compaction's replacement history
@@ -1279,13 +1285,12 @@ export class SessionMaintenance {
 				// A body read back from the cold store is frozen: only an entry that
 				// carries images is made whole and rewritten.
 				if (!hasStrippableImages(entry.message)) continue;
-				const { dropped, saved } = this.#host.sessionManager.updateEntryBody(entry.id, () => {
-					const before = this.#tokenizer.countMessage(entry.message, countOptions);
-					const strippedCount = stripImagesFromMessage(entry.message);
-					const after = this.#tokenizer.countMessage(entry.message, countOptions);
-					return { dropped: strippedCount, saved: Math.max(0, before - after) };
-				});
+				const draft = snapshotEntryValue(entry);
+				const before = this.#tokenizer.countMessage(entry.message, countOptions);
+				const dropped = stripImagesFromMessage(draft.message, false);
+				const saved = Math.max(0, before - this.#tokenizer.countMessage(draft.message, countOptions));
 				if (dropped === 0) continue;
+				drafts.push(draft);
 				removed += dropped;
 				tokensFreed += saved;
 				if (anchored) anchoredTokensRemoved += saved;
@@ -1297,7 +1302,7 @@ export class SessionMaintenance {
 			const projected = customMessageEntryMessage(entry);
 			if (!projected) continue;
 			const before = this.#tokenizer.countMessage(projected, countOptions);
-			const kept: typeof entry.content = [];
+			const kept: Array<(typeof entry.content)[number]> = [];
 			let dropped = 0;
 			for (const part of entry.content) {
 				if (part.type === "image") {
@@ -1310,9 +1315,7 @@ export class SessionMaintenance {
 			if (kept.length === 0) {
 				kept.push({ type: "text", text: "[image removed]" });
 			}
-			this.#host.sessionManager.updateEntryBody(entry.id, () => {
-				entry.content = kept;
-			});
+			drafts.push({ ...snapshotEntryValue(entry), content: kept });
 			// A spread keeps the second count off the projected message's memoized identity.
 			const saved = Math.max(
 				0,
@@ -1325,7 +1328,8 @@ export class SessionMaintenance {
 		if (removed === 0) {
 			return { removed: 0, tokensFreed: 0 };
 		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		this.#host.sessionManager.replaceEntryBodies(drafts, anchor ? [anchor] : []);
 		await this.#host.sessionManager.rewriteEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -1340,7 +1344,7 @@ export class SessionMaintenance {
 	 * same decision the tokenizer counts with, resolved from the live provider
 	 * session state exactly as the request resolves it.
 	 */
-	#replaysNativeHistory(message: AssistantMessage, nativeHistoryReplay: boolean): boolean {
+	#replaysNativeHistory(message: ReadonlyValue<AssistantMessage>, nativeHistoryReplay: boolean): boolean {
 		return replaysNativeResponsesHistory(message, this.#model, { nativeHistoryReplay });
 	}
 
@@ -1393,6 +1397,7 @@ export class SessionMaintenance {
 			let replayedBlocks = 0;
 			let tokensFreed = 0;
 			let anchoredTokensRemoved = 0;
+			const patches: EntryPatch[] = [];
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			const model = this.#host.model();
 			const nativeHistoryReplay = openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState);
@@ -1415,13 +1420,11 @@ export class SessionMaintenance {
 				// Match the stored-context floor: opaque signatures and encrypted
 				// reasoning bytes do not have a reliable provider-token equivalent.
 				const before = this.#tokenizer.countMessage(message, countOptions);
-				// A cold body is made whole for the write and goes back to the store with it.
-				const saved = this.#host.sessionManager.updateEntryBody(entry.id, () => {
-					// Provider serializers omit empty assistant turns, so don't invent model-authored text.
-					message.content = kept;
-					invalidateMessageCache(message);
-					return Math.max(0, before - this.#tokenizer.countMessage(message, countOptions));
-				});
+				patches.push({ entryId: entry.id, message: { content: snapshotEntryValue(kept) } });
+				const saved = Math.max(
+					0,
+					before - this.#tokenizer.countMessage({ ...message, content: kept }, countOptions),
+				);
 				tokensFreed += saved;
 				if (index < anchorIndex && (!hasRemoteReplacementHistory || index > compactionIndex)) {
 					anchoredTokensRemoved += saved;
@@ -1438,7 +1441,9 @@ export class SessionMaintenance {
 					tokensFreed: 0,
 				};
 			}
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+			const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+			if (anchor) patches.push(anchor);
+			this.#host.sessionManager.replaceEntryBodies([], patches);
 			await this.#host.sessionManager.rewriteEntries();
 			const sessionContext = this.#host.buildDisplaySessionContext();
 			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -1549,25 +1554,18 @@ export class SessionMaintenance {
 			return { region, replacement, replacementTokens: replacementTokenCount };
 		});
 
-		// A body read back from the cold store is frozen: each entry is made whole
-		// for its rewrite and goes back to the store with it.
-		for (const [entry, entryItems] of Map.groupBy(items, item => item.region.entry)) {
-			this.#host.sessionManager.updateEntryBody(entry.id, () => applyShakeRegions(entryItems));
-		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-		const patches = elidePatches(items);
-		if (anchoredTokensRemoved > 0) {
-			// The usage anchor now carries the removed tokens. Find it on the live
-			// branch, as `recordAnchoredHistoryRewrite` did: turns may have landed
-			// while the artifact was written.
-			const liveBranch = this.#host.sessionManager.getBranchView();
-			const liveCompaction = getLatestCompactionEntry(liveBranch);
-			const anchor =
-				liveBranch[findUsageAnchorIndex(liveBranch, liveCompaction ? liveBranch.lastIndexOf(liveCompaction) : -1)];
-			if (anchor?.type === "message" && anchor.message.role === "assistant" && anchor.message.contextSnapshot) {
-				patches.push({ entryId: anchor.id, message: { contextSnapshot: anchor.message.contextSnapshot } });
-			}
-		}
+		const prepared = [...Map.groupBy(items, item => item.region.entry)].flatMap(([entry, entryItems]) => {
+			const draft = snapshotEntryValue(entry);
+			const draftItems = entryItems.map(item => ({
+				...item,
+				region: { ...item.region, entry: draft } as ShakeRegion,
+			}));
+			applyShakeRegions(draftItems, false);
+			return draftItems;
+		});
+		const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		const patches = elidePatches(prepared);
+		if (anchor) patches.push(anchor);
 		// Persists the pass as one appended `entry_patch` record, or a rewrite when a target line holds 4 MiB or
 		// more; a failed write keeps it live and the next successful write lands it.
 		await this.#host.sessionManager.patchEntries(patches);
@@ -4753,7 +4751,7 @@ export class SessionMaintenance {
 		};
 		const projected = [...branch, pending];
 		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
+		return nonMessageTokens + this.#countProjectedMessages(snapshotSessionContext(rebuilt).messages, projected);
 	}
 
 	/**
@@ -4802,7 +4800,7 @@ export class SessionMaintenance {
 		);
 		if (branch.length === 0) return nonMessageTokens;
 		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(current.messages);
+		return nonMessageTokens + this.#countProjectedMessages(snapshotSessionContext(current).messages);
 	}
 
 	async #projectVisibleContextTokens(includeUnpersisted = false): Promise<number> {
@@ -4849,7 +4847,7 @@ export class SessionMaintenance {
 					)
 				: undefined;
 		const keptTokens = keptContext
-			? this.#countProjectedMessages(keptContext.messages)
+			? this.#countProjectedMessages(snapshotSessionContext(keptContext).messages)
 			: this.#countProjectedMessages(preparation.recentMessages);
 		const replacedBranchTokens = Math.max(0, branchBefore - nonMessageTokens - keptTokens);
 		const emptyWrapperTokens = this.#countProjectedMessages([
@@ -5417,7 +5415,7 @@ export class SessionMaintenance {
 	 * reasoning policy ({@link snapcompact.readerIncludesThinking}). Local: no model call.
 	 */
 	async #rerenderSnapcompactArchive(
-		entry: CompactionEntry,
+		entry: ReadonlyCompactionEntry,
 		archiveText: string,
 		model: Model,
 		maxFrames: number,
@@ -5588,7 +5586,7 @@ export class SessionMaintenance {
 	 * changes in place (a patch can add an archive). A session read from its newest compaction on reads the branch
 	 * from the cut first on every call, so the manager checks the model context's bound there each time.
 	 */
-	#backingArchiveEntry(message: CompactionSummaryMessage): CompactionEntry | undefined {
+	#backingArchiveEntry(message: CompactionSummaryMessage): ReadonlyCompactionEntry | undefined {
 		const manager = this.#host.sessionManager;
 		if (!manager.isHistoryLoaded()) manager.getBranchFromCut();
 		const link = this.#journalLink(message);
@@ -5705,7 +5703,7 @@ export class SessionMaintenance {
 		message: CompactionSummaryMessage,
 		entries: readonly SessionEntry[],
 		link: CompactionSummaryLink | undefined = this.#journalLink(message),
-	): CompactionEntry | undefined {
+	): ReadonlyCompactionEntry | undefined {
 		if (!link) return undefined;
 		const cached = this.#summaryEntries.get(message);
 		if (cached?.link === link) return cached.entry;
@@ -5795,7 +5793,7 @@ export class SessionMaintenance {
 	 * past {@link #archiveTextBudget} loses its middle.
 	 */
 	#viewWithoutFrames(
-		entry: CompactionEntry,
+		entry: ReadonlyCompactionEntry,
 		reader: ArchiveReader,
 		model: Model,
 	): snapcompact.ArchiveView | undefined {
@@ -5832,7 +5830,7 @@ export class SessionMaintenance {
 		return view ?? undefined;
 	}
 
-	#viewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
+	#viewWithoutThinking(entry: ReadonlyCompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
 		let view = this.#withoutThinkingViews.get(entry);
 		if (!view) {
 			view = this.#renderViewWithoutThinking(entry, model);
@@ -5848,7 +5846,7 @@ export class SessionMaintenance {
 	 * intact for readers that keep reasoning and for other branches. When the
 	 * render fails, the text-only form without frames is read instead.
 	 */
-	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
+	async #renderViewWithoutThinking(entry: ReadonlyCompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
 		const journal = this.#host.sessionManager.getJournal();
 		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
