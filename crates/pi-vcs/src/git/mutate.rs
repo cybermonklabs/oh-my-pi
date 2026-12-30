@@ -3017,7 +3017,7 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 fn make_registration_in_place(admin: &Path, locked: &str) -> io::Result<()> {
 	#[cfg(test)]
 	test_hooks::before_fallback_publish(admin);
-	let mut made = fs::create_dir(admin);
+	let mut made = fs::create_dir_all(admin);
 	if let Err(err) = &made
 		&& err.kind() == io::ErrorKind::NotFound
 		&& let Some(root) = admin.parent()
