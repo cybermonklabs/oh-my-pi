@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- `read agent://<id>` of a subagent below the caller, or in the main agent's session tree, no longer waits on the session store when the subagent has published or its session is live: its `<id>.md` is read from the directory of its transcript, and without one its progress comes from its session. Every other `agent://` read and locate, a parked subagent's progress among them, ends when the call is aborted, or after one minute with an error that says to read again later; `read` locates and then resolves, so a store that answers slowly can hold one read up to two minutes. Before, one such read on a pod whose SQL session store had no free connection waited five hours, and its session took no queued message until it ended (INFRA-9191)
 - Handoff compaction now keeps the parent conversation's session header on Anthropic gateways so it can reach the same prompt cache.
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).

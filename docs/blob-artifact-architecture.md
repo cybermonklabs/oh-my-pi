@@ -174,7 +174,7 @@ Failure behavior:
 Handled by `AgentProtocolHandler` over registered active session artifact directories and `<artifactsDir>/<id>.md`:
 
 - `agent://<id>` returns markdown text; nested subagent outputs use the dotted id (`agent://Parent.Child` reads `Parent.Child.md`)
-- resolution refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories
+- a subagent the registry holds whose transcript lies below the calling session's, or which shares the main agent's session tree with the caller, is looked up only in the directory of its transcript, where its `<id>.md` is written, and its progress comes from its live session: neither asks the session store. Only a parked subagent's progress reads its transcript from the store. Any other id refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories
 - `write agent://<id>` sends a peer message when IRC is available; `agent://all` is a write-only broadcast for the main agent (refused from subagents), not an output file
 - a slash path is always JSON extraction: `agent://<id>/<key>/<index>/…` walks object keys and array indexes (`agent://Parent.Child/reports/0/data`)
 - extraction reads the `<id>.json` sidecar when present, else parses `<id>.md`; it requires valid JSON and returns `application/json` (a string leaf is returned as `text/markdown` prose)
@@ -184,7 +184,9 @@ Failure behavior:
 
 - if no artifact directories are registered and the id is not a registered agent: throws `No session - agent outputs unavailable`,
 - if registered directories exist but none are present on disk and the id is not a registered agent: throws `No artifacts directory found`,
-- an unknown id throws `Not found: <id>` followed by at most five near ids (`Did you mean: …`, fuzzy-matched against `.md` output ids and registered agents), or a pointer to `history://` when nothing is close.
+- an unknown id throws `Not found: <id>` followed by at most five near ids (`Did you mean: …`, fuzzy-matched against `.md` output ids and registered agents), or a pointer to `history://` when nothing is close,
+- a locate or resolve that the caller's abort signal ends throws a `ToolAbortError` (`Read of agent://<id> aborted before it resolved.`),
+- a locate or resolve still waiting on the session store or the agent roster after one minute throws `agent://<id> did not resolve within 1m: …`. `read` locates and then resolves, and each has its own minute.
 
 Read tool integration:
 
