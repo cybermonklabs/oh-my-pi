@@ -5462,7 +5462,7 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
           },
           {
@@ -5622,7 +5622,7 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
           },
           {
@@ -5820,7 +5820,7 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
           },
           {
@@ -5859,7 +5859,6 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
         "additionalProperties": false,
         "properties": {
           "input": {
-            "description": "<authored prose 1>",
             "type": "string",
           },
         },
@@ -5904,6 +5903,22 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
     },
     "read": {
       "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+    "read (2)": {
+      "description": "<authored prose 2>",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -6054,7 +6069,7 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
             "type": "function",
           },
@@ -6156,7 +6171,7 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
             "type": "function",
           },
@@ -6289,7 +6304,7 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "tools": [
           {
-            "definition": "read",
+            "definition": "read (2)",
             "name": "read",
             "type": "function",
           },
@@ -6316,13 +6331,30 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
     "edit": {
       "description": "<authored prose 1>",
       "format": {
-        "definition": "sha256:b42ccb1b9a5e8d97 (450 chars)",
+        "definition": "sha256:ea6e1bcaa88c5ba1 (724 chars)",
         "syntax": "lark",
         "type": "grammar",
       },
     },
     "read": {
       "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read (2)": {
+      "description": "<authored prose 2>",
       "parameters": {
         "additionalProperties": false,
         "properties": {
