@@ -14,11 +14,11 @@ of sami-checks' clippy-baseline.txt (crate<TAB>file<TAB>code<TAB>count<TAB>messa
   PASS     no finding
   UNKNOWN  no list in the tree, a line of it that does not parse, or two lines of it that name
            one finding (named), no record or log, a record of another attempt than the head
-           build's newest, a log line not read (one that starts with `{` and is not a whole cargo
-           message, or holds `{"reason"` after other text), an exit other than 0 or 101 (the
-           time bound named), exit 101 with no finding of the crate's own, a compiler message of
-           the crate that gives no finding the reader can place, a unit of the crate that cargo did
-           not lint (each named), or the control not caught
+           build's newest, a log line not read (one that is not a whole cargo message and holds
+           a `{` or a `}`: a record cut short, behind other text, or missing its start), an exit
+           other than 0 or 101 (the time bound named), exit 101 with no finding of the crate's
+           own, a compiler message of the crate that gives no finding the reader can place, a
+           unit of the crate that cargo did not lint (each named), or the control not caught
 
 A listed finding with fewer places here is stale: it is reported with the line that replaces it
 (or "delete its line"), never a failure. A platform reads FAIL when a crate fails, else UNKNOWN
@@ -43,8 +43,9 @@ build. The control is a pass of its own so that it cannot change what the first 
   clippy.py selftest                 the controls on hand-made logs; exit 1 on a miss
 
 pc.py report calls report() for the section of its summary, pc-report/clippy.json (sami-checks
-reads it) and pc-report/clippy-lines-<platform>.txt: every finding of the run as list lines, the
-input to regenerate a list.
+reads it; it names the run and the attempt that wrote it, so a reader can refuse one an older
+attempt left) and pc-report/clippy-lines-<platform>.txt: every finding of the run as list lines,
+the input to regenerate a list.
 """
 
 import json
@@ -90,25 +91,28 @@ def read_lines(path):
 
 
 def cargo_messages(path):
-    """([message], [number of a line that is not read]); None when there is no log. A line that
-    starts with `{` must parse whole as a cargo message (a JSON object that starts with its
-    `"reason"`), so a record cut short, even to `{"reason`, is a line not read, never a line
-    skipped; so is a line that holds `{"reason"` after other text (a status line written into
-    it). The real logs hold neither: cargo's own text lines never start with `{`."""
+    """([message], [number of a line that is not read]); None when there is no log. A line is read
+    as a cargo message only when it is one whole: a JSON object that starts with its `"reason"` and
+    parses to the end of the line. Any other line that holds a `{` or a `}` is a line not read, and
+    named, never skipped: a record cut at its end keeps its first byte, `{`, and one that lost its
+    start keeps its last, `}`, whatever text stands in front of it. So a record cut short (even to
+    `{"reason`), one behind other text (a status line written into it, even cut there to `{"rea`)
+    and one that lost its first bytes (`ason":"compiler-message",...}`) each read UNKNOWN. cargo's
+    own text lines hold no brace (none of the 3,702 in the real Windows and Linux logs does)."""
     lines = read_lines(path)
     if lines is None:
         return None
     out, unread = [], []
     for n, line in enumerate(lines, 1):
-        if not line.lstrip().startswith("{") and '{"reason"' not in line:
-            continue
-        try:
-            m = json.loads(line) if line.startswith('{"reason":') else None
-        except ValueError:
-            m = None
+        m = None
+        if line.startswith('{"reason":'):
+            try:
+                m = json.loads(line)
+            except ValueError:
+                m = None
         if isinstance(m, dict) and isinstance(m.get("reason"), str):
             out.append(m)
-        else:
+        elif "{" in line or "}" in line:
             unread.append(n)
     return out, unread
 
@@ -340,8 +344,8 @@ def judge_crate(crate, c, d, known, metadata):
         stale = []
     if unread:
         held = f"; {len(stale)} list line(s) with fewer places here are not called stale, as a line not read may hold them" if stale else ""
-        return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} are not whole cargo messages (cut short, or "
-                                    f"behind other text), so their findings are unread{held}", (), within)
+        return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} are not whole cargo messages (cut short, "
+                                    f"behind other text, or missing their start), so their findings are unread{held}", (), within)
     lost = dropped(log, units(metadata, crate)[0], c["dir"], own)
     if lost:
         return r("UNKNOWN", beyond, f"{len(lost)} compiler message(s) of {crate} give no finding the reader can place, "
@@ -459,7 +463,11 @@ def report(builds_dir, out_dir, env, head_dirs=None):
     build job last ran in, and a note when it could not tell (the platform then reads no better
     than UNKNOWN). Without it the folder is pc-build-<platform>-head, whose name holds no attempt:
     its record must then be of this report's own attempt (GITHUB_RUN_ATTEMPT), since a record of
-    an older one may be the newest or may be one a newer attempt left no record beside."""
+    an older one may be the newest or may be one a newer attempt left no record beside.
+
+    clippy.json names the run and the attempt of this report (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT):
+    a re-run whose report job did not run again keeps the older attempt's file, and its reader
+    (sami-checks, sc.py platform_clippy_results) takes the file of its own attempt alone."""
     crates = [c for c in env.get("PC_CLIPPY", "").split(",") if c]
     platforms = [p for p in env.get("PC_PLATFORMS", "").split(",") if p in PLATFORM_CFG]
     head = env.get("PC_HEAD", "")
@@ -509,7 +517,8 @@ def report(builds_dir, out_dir, env, head_dirs=None):
     md.append("")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(str(out_dir), "clippy.json"), "w", encoding="utf-8") as f:
-        json.dump({"head": head, "crates": crates, "platforms": {g["platform"]: {k: v for k, v in g.items() if k != "lines"} for g in got}}, f, indent=1)
+        json.dump({"head": head, "run_id": env.get("GITHUB_RUN_ID", ""), "attempt": env.get("GITHUB_RUN_ATTEMPT", ""), "crates": crates,
+                   "platforms": {g["platform"]: {k: v for k, v in g.items() if k != "lines"} for g in got}}, f, indent=1)
     for g in got:
         with open(os.path.join(str(out_dir), f"clippy-lines-{g['platform']}.txt"), "w", encoding="utf-8") as f:
             f.write("".join(l + "\n" for l in g["lines"]))
@@ -790,10 +799,25 @@ def selftest():
         r = jc(cast + "    Checking pi-shell v0.1.0 " + hashes)
         check("a cargo message behind a status line: UNKNOWN, its line named", (r["verdict"], r["note"].startswith("log line(s) 10 ")),
               ("UNKNOWN", True))
-        # The control: cargo's own text lines (no `{` first, no `{"reason"`) are not cargo messages.
+        # Any line that is not one whole cargo message and holds a brace is not read: a record behind
+        # a status line and cut inside its reason (it keeps its `{`), and one that lost its start (it
+        # keeps its `}`). The finding the list lacks, whole, fails (above): damaged, UNKNOWN, never
+        # PASS or KNOWN.
+        for bad in ('    Checking pi-shell v0.1.0 {"reason', '    Checking pi-shell v0.1.0 {"rea', "    Checking pi-shell v0.1.0 {",
+                    hashes[10:-1], hashes[len(hashes) // 2:-1], hashes[hashes.rindex("{") + 1:-1], "}"):
+            r = jc(cast + bad + "\n")
+            check(f"a line not one whole record ({bad[:40]!r}) beside a listed finding: UNKNOWN, its line named, no stale line",
+                  (r["verdict"], r["note"].startswith("log line(s) 10 "), r["stale"]), ("UNKNOWN", True, []))
+            r = jc(bad + "\n", known_file="known-0.txt")
+            check(f"the same line ({bad[:40]!r}) alone: UNKNOWN, never PASS", (r["verdict"], r["note"].startswith("log line(s) 9 ")),
+                  ("UNKNOWN", True))
+        # The control: cargo's own text lines (no brace) are not cargo messages, and are skipped.
         r = jc(cast + "   Compiling pi-shell v0.1.0 (C:\\t\\crates\\pi-shell)\nwarning: build failed, waiting for other jobs to finish...\n"
-                      "  --> crates\\pi-shell\\src\\lib.rs:1:1 {not json}\n")
+                      "  --> crates\\pi-shell\\src\\lib.rs:1:1 (not json) \"quoted\" [1, 2]\n")
         check("cargo's text lines beside a listed finding: KNOWN", r["verdict"], "KNOWN")
+        r = jc(cast + "warning: a text line {with a brace}\n")
+        check("a text line that holds a brace is not read, and named (a record's piece holds one)",
+              (r["verdict"], r["note"].startswith("log line(s) 10 ")), ("UNKNOWN", True))
         r = jc(msg("C:\\t\\target\\debug\\build\\pi-shell-0\\out\\gen.rs", 7, "clippy::doc_markdown", "x"), known_file="known-0.txt")
         check("a message of the crate the reader cannot place (outside its directory): UNKNOWN",
               (r["verdict"], "give no finding the reader can place" in r["note"]), ("UNKNOWN", True))
@@ -860,12 +884,12 @@ def selftest():
         os.remove(os.path.join(pdir, "record.json"))
         check("no record", judge("windows", pdir, ["pi-shell"], head)["verdict"], "UNKNOWN")
         platform()
-        env = {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows,ubuntu", "PC_HEAD": head}
+        env = {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows,ubuntu", "PC_HEAD": head, "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out"), env)
         with open(os.path.join(d, "out", "clippy.json"), encoding="utf-8") as f:
             back = json.load(f)
-        check("the report: a KNOWN platform passes, and clippy.json gives its verdict", (ok, back["head"], back["platforms"]["windows"]["verdict"]),
-              (True, head, "KNOWN"))
+        check("the report: a KNOWN platform passes, and clippy.json gives its verdict, and the run and attempt that wrote it",
+              (ok, back["head"], back["platforms"]["windows"]["verdict"], back.get("run_id"), back.get("attempt")), (True, head, "KNOWN", "7", "1"))
         check("the report names the stale line", any("STALE `crates/pi-shell/src/c.rs" in l for l in md), True)
         check("the report and clippy.json name each feature no platform lints",
               ([l for l in md if "is linted on no platform" in l], back["platforms"]["windows"]["crates"][0]["features_not_linted"]),
@@ -935,7 +959,8 @@ def selftest():
         print(f"SELFTEST FAIL {m}")
     if misses:
         return 1
-    print("SELFTEST OK: clippy's reading of findings, units and the control, log lines cut short or behind other text, the "
+    print("SELFTEST OK: clippy's reading of findings, units and the control, log lines that are not one whole record (cut "
+          "short, behind other text, missing their start), the "
           "known list (listed, new, stale, missing, malformed, a finding named twice), the features no platform lints, the "
           "platform's record, its attempt and the report")
     return 0
