@@ -88,9 +88,29 @@
 		{
 			"kind": "excluded",
 			"file": "packages/coding-agent/src/async/job-manager.ts",
-			"line": 957,
-			"fingerprint": "6a0062ba8c84d1e4937a022efa6f185c5ffeb03c2f459797a519f1c4ba022fae",
-			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 959: this.acknowledgeDeliveries([job.id]) / 960: this.#evictJob(job.id)"
+			"line": 984,
+			"fingerprint": "6d4ad6eeadd954dba83676217d101da03e5c98dccd7ba72c3bb14f9e37d663ae",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 986: this.acknowledgeDeliveries([job.id]) / 987: this.#evictJob(job.id)"
+		}
+	],
+	[
+		"packages/coding-agent/src/async/job-manager.ts :: AsyncJobManager.dispose :: this.#retainedCleanupGraces",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/async/job-manager.ts",
+			"line": 1148,
+			"fingerprint": "a8f5539c4fef01b0869b61bb3a3668cc8e07d04a73a7aed801e40d8919321085",
+			"reason": "Resolves internal promise waiters. The entries are promise resolvers without externally supplied callback bodies."
+		}
+	],
+	[
+		"packages/coding-agent/src/async/job-manager.ts :: AsyncJobManager.dispose :: this.#pendingRetainedCleanups",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/async/job-manager.ts",
+			"line": 1155,
+			"fingerprint": "600eb51e253dba69ce6ec3c0fbdcdf97edec21a3cc70db24c47f65b3e8173d8d",
+			"reason": "Wires, removes, or restores callback registrations. The callback body runs at a separate dispatch site."
 		}
 	],
 	[
@@ -4793,6 +4813,16 @@
 		}
 	],
 	[
+		"packages/coding-agent/src/session/session-handoff.ts :: SessionHandoff.abortHandoff :: this.#passes",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/session/session-handoff.ts",
+			"line": 90,
+			"fingerprint": "d7559d4ef41bc271ffaad897f07b27cea703a9e3a0f0b095dadc5daf72e50bb9",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 90: pass.abort(reason)"
+		}
+	],
+	[
 		"packages/coding-agent/src/session/session-index.ts :: salvageSessionIndex :: titles",
 		{
 			"kind": "excluded",
@@ -4907,6 +4937,16 @@
 		}
 	],
 	[
+		"packages/coding-agent/src/session/session-manager.ts :: SessionManager.#drainOwnWrites :: left",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/session/session-manager.ts",
+			"line": 8931,
+			"fingerprint": "e1618ec126b257926b3808c3c6b0ab6e23713e74c99877a72bc62ce99d864516",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 8934: queued.drain()"
+		}
+	],
+	[
 		"packages/coding-agent/src/session/session-manager.ts :: SessionManager.readReducerWindow :: missing",
 		{
 			"kind": "excluded",
@@ -4914,6 +4954,16 @@
 			"line": 9847,
 			"fingerprint": "c336ff61ea8288dd2c3136fc9d09762278b1c50167a3bf855a239aa8629bd730",
 			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 9852: fallback(`range did not parse expected entry ${item.id}`) / 9856: fallback(`range mutation kind mismatch for ${item.id}`)"
+		}
+	],
+	[
+		"packages/coding-agent/src/session/session-manager.ts :: SessionManager.#resumeRecordFor.publish :: staged",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/session/session-manager.ts",
+			"line": 11167,
+			"fingerprint": "a4142490833a9b4023ac8b0e754f5dcca5eb5bdd9f44ac79babb54f43070c6fd",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 11167: effect()"
 		}
 	],
 	[
@@ -5567,9 +5617,9 @@
 		{
 			"kind": "excluded",
 			"file": "packages/coding-agent/src/task/index.ts",
-			"line": 1659,
-			"fingerprint": "99f5c5701bd5d36b5780cbc214fa1dafa07b7fa064c6e4dc2ce1403b2b478952",
-			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 1665: spawnParamsFor(params, spawn.item, defaultAgent) / 1683: spawn.run?.discard(`background job registration failed: ${message}`)"
+			"line": 1660,
+			"fingerprint": "7058014c0fe681f1d1b2d6fdda9201af04298467ef84da51272d78110297037a",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 1661: spawnParamsFor(params, spawn.item, defaultAgent) / 1696: run.discard(`background job registration failed: ${message}`)"
 		}
 	],
 	[
