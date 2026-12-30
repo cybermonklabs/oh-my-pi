@@ -112,6 +112,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tomllib
@@ -193,7 +194,7 @@ CLIPPY_CONTROL = "ScClippyControl"
 SKIP_MARKER = re.compile(
     r"^[ \t]*(?![ \t])(?:[^\n:]{0,200}:[ \t]+(?![ \t])){0,8}"
     r"(?:[A-Z][A-Z0-9_-]*[ \t]+|[^\n:]{0,200}?\b(?:is|are)[ \t]+)?"
-    r"(?:skipped\b|skipping\b|SKIP\b|not run\b|NOT-RUN\b|UNKNOWN:|not checked\b)"
+    r"(?:skipped\b|skipping\b|SKIP\b|not run\b|NOT-RUN\b|UNKNOWN:|ABSENT:|not checked\b)"
     r"|UNCOMPARED|nothing was checked|the test saw nothing|nothing to test",
     re.M,
 )
@@ -201,7 +202,7 @@ SKIP_MARKER = re.compile(
 # and skip-lines): each one must be read by SKIP_MARKER or be named in skip-forms-not-markers.txt.
 SKIP_WORD = re.compile(
     r"\bskip(?:ped|ping|s)?\b|\bnot[ -]run\b|NOT-RUN|UNCOMPARED|nothing was checked|nothing to test"
-    r"|\bnot checked\b|\bchecked nothing\b|\bnot compared\b",
+    r"|\bnot checked\b|\bchecked nothing\b|\bnot compared\b|(?-i:ABSENT:)",
     re.I,
 )
 # A NOT-RUN line a test writes past libtest's capture, to stderr (parse_libtest matches it to its test).
@@ -249,6 +250,8 @@ def case_problem(tags):
     a failure, never a pass, and its unit reads UNKNOWN naming it, whatever the element's type."""
     return OUTCOMES.case_problem(tags)
 
+# What starts a run-time probe's line where a capability its test needs is missing (absent_records).
+ABSENT_MARK = "ABSENT:"
 
 ROWS = (
     ("pi-shell set (runner)", "set-runner"),
@@ -606,7 +609,8 @@ def cmd_shard(who, n, k, meta, weights_path):
 
 
 def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=0, failures=(), tests=(),
-           note="", self_skipped=(), partial=(), skip_lines=None, retries=None, unreadable=None):
+           note="", self_skipped=(), partial=(), skip_lines=None, retries=None, unreadable=None,
+           absent_lines=None, partial_lines=None):
     return {
         "row": row,
         "unit": unit,
@@ -622,6 +626,10 @@ def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=
         # match: a test reads as a known skip only when each of its lines matches, so none is dropped.
         "skip_lines": {n: list(ls) for n, ls in (skip_lines or {}).items()},
         "partial": [list(p) for p in partial],
+        # The skip lines of each partial pass, which an `absent: ` entry's test may not print (absent_reading).
+        "partial_lines": {n: list(ls) for n, ls in (partial_lines or {}).items()},
+        # Each test's absence record (absent_records): the probe's whole line, which an `absent: ` entry names.
+        "absent_lines": {n: list(ls) for n, ls in (absent_lines or {}).items()},
         # Each failed test's retries in this job (record_retry, or nextest's own retries read from its
         # JUnit report): [{outcome, ran, of, shape, scope}].
         "retries": {n: list(rs) for n, rs in (retries or {}).items()},
@@ -647,7 +655,8 @@ def literal_pattern(lit):
 
 
 def read_partial_skips(path=PARTIAL_SKIPS):
-    """partial-skips.txt: [test, format literal, witness regex, reason] per entry."""
+    """partial-skips.txt: [test, format literal, witness regex, reason] per entry. An entry that holds
+    ABSENT_MARK is refused: only an `absent: ` entry of known-failures.txt reads an absence."""
     out = []
     if path and os.path.exists(path):
         for line in open(path, encoding="utf-8"):
@@ -655,6 +664,8 @@ def read_partial_skips(path=PARTIAL_SKIPS):
                 f = line.rstrip("\n").split("\t")
                 if len(f) != 4:
                     sys.exit(f"{path}: not four tab-separated fields: {line!r}")
+                if ABSENT_MARK in line:
+                    sys.exit(f"{path}: a partial-skip entry never reads an absence line (`{ABSENT_MARK}`): {line!r}")
                 out.append(f)
     return out
 
@@ -670,14 +681,15 @@ def partial_rules(path=PARTIAL_SKIPS):
 def skip_reading(name, out, rules):
     """How a passing test's output reads: None when no line of it holds a skip marker; else (its
     skip lines, the reason) when each skip line is printed by a literal the partial-skip list lets
-    this test skip and that entry's witness is in the output (a partial pass), else (lines, None)."""
+    this test skip and that entry's witness is in the output (a partial pass), else (lines, None). A
+    printed absence line (ABSENT_MARK) is never a partial pass, whatever an entry's literal matches."""
     lines = [l.strip() for l in out.splitlines() if SKIP_MARKER.search(l)]
     if not lines:
         return None
     live = [(p, r) for p, w, r in rules.get(name, ()) if w.search(out)]
     used = []
     for l in lines:
-        why = next((r for p, r in live if p.fullmatch(l)), None)
+        why = None if ABSENT_MARK in l else next((r for p, r in live if p.fullmatch(l)), None)
         if why is None:
             return lines, None
         if why not in used:
@@ -702,6 +714,84 @@ def skip_verdict(res):
 EVENT_START = re.compile(r'\{\s*"type"\s*:')
 
 
+def runtime(row):
+    """The runtime a row's tests run on: gVisor's rows are `gv-*`, every other row is the host's."""
+    return "gvisor" if row.startswith("gv-") else "host"
+
+
+# A test's record of a capability its run-time probe found missing (pi_shell::testkit::absent): a file in
+# SC_ABSENT_DIR named for the test (its function's name) that holds the probe's whole line. gvisor-run.sh makes
+# that directory empty for each run of a unit, retries included, and names it here (`--absent DIR`); a host row
+# names none, and its tests print the line instead, which reads as a skip (SKIP_MARKER). A record is a regular
+# file of that directory with one link, which is what the test wrote: a link, read with the name's own open,
+# would let a file of another run, another unit or another tree stand as this run's evidence. The directory
+# itself is read the same way: every component of its path, and the entry in it, is opened without following a
+# link (O_NOFOLLOW; a link at the directory brings in another unit's records whole), and each record is opened
+# without waiting for a writer (O_NONBLOCK) and read only after fstat calls it a regular file, since an open of
+# a named pipe with no writer would otherwise hold the parser until the job's deadline.
+RECORD_NAME = re.compile(r"[A-Za-z0-9_]+")
+
+
+def absent_records(absent_dir, row, names):
+    """The absence records of a unit's run on ROW: ({test: [its line]}, None), each record tied to the one test of
+    NAMES (the unit's tests that ended) whose name is the record's or ends in `::` and it; or (None, why they cannot be
+    read): a gVisor row's run names no directory, the directory cannot be listed, a record cannot be read, or its name
+    ties to no one test. A host row's run that names no directory has none."""
+    if absent_dir is None:
+        return ({}, None) if runtime(row) == "host" else (None, "the absence records were not named (no --absent DIR)")
+    dir_fd, why = open_unlinked_dir(absent_dir)
+    if dir_fd is None:
+        return None, why
+    try:
+        try:
+            files = sorted(os.listdir(dir_fd))
+        except OSError as e:
+            return None, f"the absence records {absent_dir} cannot be listed ({e.strerror})"
+        lines = {}
+        for f in files:
+            hit = [t for t in names if t == f or t.endswith("::" + f)] if RECORD_NAME.fullmatch(f) else []
+            if len(hit) != 1:
+                return None, f"the absence record {f!r} names {len(hit)} test(s) of the unit, not one"
+            try:
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError as e:
+                return None, (f"the absence record {f!r} cannot be read ({e.strerror}); a record is a regular file the test "
+                              f"wrote in {absent_dir}, never a link to one")
+            try:
+                with open(fd, "rb") as fh:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        return None, (f"the absence record {f!r} is no file of this run: a record is a regular file with one "
+                                      f"link, and this one has mode {stat.filemode(st.st_mode)} and {st.st_nlink} link(s)")
+                    lines[hit[0]] = [fh.read().decode("utf-8", errors="replace")]
+            except OSError as e:
+                return None, f"the absence record {f!r} cannot be read ({e.strerror})"
+        return lines, None
+    finally:
+        os.close(dir_fd)
+
+
+def open_unlinked_dir(path):
+    """(a file descriptor for PATH, None), or (None, why it is no directory of this run): every component is
+    opened without following a link, so a link anywhere above or at the directory is refused by name."""
+    parts = [p for p in os.path.abspath(path).split(os.sep) if p]
+    try:
+        fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        return None, f"the absence records {path} cannot be read (/ {e.strerror})"
+    for i, part in enumerate(parts):
+        try:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError as e:
+            os.close(fd)
+            here = os.sep + os.sep.join(parts[:i + 1])
+            return None, (f"the absence records {path} cannot be read ({here}: {e.strerror}); each directory of the path "
+                          f"is a directory of this run, never a link to one")
+        os.close(fd)
+        fd = nxt
+    return fd, None
+
+
 def libtest_event(line):
     """The libtest JSON event on a line, or None. A child process that writes to the binary's stdout
     can leave a line unfinished, so an event can start after its text (`test x ... { "type": ...`,
@@ -716,18 +806,24 @@ def libtest_event(line):
     return ev if isinstance(ev, dict) else None
 
 
-def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS):
+def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS, absent_dir=None):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
-    `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later."""
+    `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later.
+    The absence records of ABSENT_DIR (absent_records) are read beside them, and `printed_absent`
+    names each test whose output held an absence line instead of recording one."""
     started, ended, slow, times, failures, skipped, partial, skip_lines, oks = set(), set(), set(), {}, [], [], [], {}, set()
+    partial_lines, printed = {}, set()
     passed = failed = ignored = 0
     suite_end = None
     rules = partial_rules(partial_path)
     try:
         lines = open(log, encoding="utf-8", errors="replace").read().splitlines()
     except OSError:
-        return result(row, unit, who, "UNKNOWN", exit_code, secs, note="no log")
+        res = result(row, unit, who, "UNKNOWN", exit_code, secs, note="no log")
+        if absent_dir is not None or runtime(row) == "gvisor":
+            res["absent_unread"] = "its log cannot be read, so no absence record ties to a test"
+        return res
     for line in lines:
         ev = libtest_event(line)
         if ev is None:
@@ -743,12 +839,15 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
                 slow.add(name)
             elif e in ("ok", "failed", "ignored"):
                 ended.add(name)
+                if ABSENT_MARK in (ev.get("stdout") or ""):
+                    printed.add(name)
                 if e == "ok":
                     passed += 1
                     oks.add(name)
                     k = skip_reading(name, ev.get("stdout") or "", rules)
                     if k and k[1]:
                         partial.append((name, len(k[0]), k[1]))
+                        partial_lines[name] = k[0]
                     elif k:
                         skipped.append(name)
                         skip_lines[name] = k[0]
@@ -779,8 +878,15 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
             # The known-skip entries match a test's skip lines (known_skip).
             if m.group(0).strip() not in skip_lines.setdefault(hit[0], []):
                 skip_lines[hit[0]].append(m.group(0).strip())
+            if ABSENT_MARK in m.group(0):
+                printed.add(hit[0])
         elif nr not in unmatched:
             unmatched.append(nr)
+    # A test that recorded an absence (absent_records) did not pass: it left out what needs the capability.
+    absent_lines, absent_why = absent_records(absent_dir, row, ended)
+    for t in absent_lines or ():
+        if t in oks and t not in skipped:
+            skipped.append(t)
     # A test that printed a skip marker is no pass on any path out of here, so it leaves `passed`
     # now and not at the verdict: every consumer then reads the same count. `ran_passed` keeps
     # libtest's own count, which holds it, for the check against the suite event below.
@@ -788,8 +894,10 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
     passed -= len(skipped)
 
     def r(status, note=""):
-        return result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
-                      partial, skip_lines)
+        res = result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
+                     partial, skip_lines, absent_lines=absent_lines, partial_lines=partial_lines)
+        res.update(absent_unread=absent_why or "", printed_absent=sorted(printed))
+        return res
 
     if code not in (0, 101):
         note = f"exit {exit_code}: the binary did not finish"
@@ -807,16 +915,19 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
         return r("UNKNOWN", f"exit {exit_code} with {failed} failed")
     if unmatched and not failed:
         return r("UNKNOWN", "NOT-RUN line(s) that name no one passing test: " + ", ".join(unmatched[:10]))
+    # Records that cannot be read leave the run's absences unknown: no entry may read it, and it is no pass.
+    if absent_why and not failed:
+        return r("UNKNOWN", absent_why)
     res = r("FAIL" if failed else "PASS")
     if slow:
         res["note"] = "past 60 s: " + ", ".join(sorted(slow)[:10])
     return skip_verdict(res)
 
 
-def gv_control(log, exit_code, secs, row, unit, who):
+def gv_control(log, exit_code, secs, row, unit, who, absent_dir=None):
     """The map-limit control's result: libtest's result, UNKNOWN unless every test of
     ORPHAN_CONTROL_TESTS ran to a verdict; the ones that did not are named."""
-    res = parse_libtest(log, exit_code, secs, row, unit, who)
+    res = parse_libtest(log, exit_code, secs, row, unit, who, absent_dir=absent_dir)
     ran = {n for n, _ in res["tests"]} | set(res["failures"])
     missing = [t for t in ORPHAN_CONTROL_TESTS if t not in ran]
     if missing:
@@ -965,17 +1076,26 @@ def junit_merge(out, paths):
 
 
 def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS,
-                nextest=True):
+                nextest=True, absent_dir=None):
+    """The absence records of ABSENT_DIR (absent_records) are read beside the report, and
+    `printed_absent` names each case whose output held an absence line instead of recording one."""
     try:
         code = int(exit_code)
     except ValueError:
         code = None
+
+    def unread(note):
+        res = result(row, unit, who, "UNKNOWN", exit_code, secs, note=note)
+        if absent_dir is not None or runtime(row) == "gvisor":
+            res["absent_unread"] = "its report cannot be read, so no absence record ties to a test"
+        return res
+
     if not os.path.exists(junit):
-        return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"exit {exit_code}, and no JUnit report")
+        return unread(f"exit {exit_code}, and no JUnit report")
     try:
         cases = list(junit_cases(junit, nextest))
     except ET.ParseError as e:
-        return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"the JUnit report does not parse: {e}")
+        return unread(f"the JUnit report does not parse: {e}")
     # A test that checked nothing and said so is no pass: neither a case whose every failed attempt
     # said it, nor one that printed a skip marker and passed. `passed` holds neither of them, here
     # or on any path out of this function, so no consumer counts such a test twice.
@@ -989,8 +1109,10 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     failures = hard + [c[0] for c in cases if c[1] == "flaky"]
     ignored = sum(1 for c in cases if c[1] == "skipped")
     rules = partial_rules(partial_path)
-    skipped, partial, skip_lines = [], [], {}
+    skipped, partial, skip_lines, partial_lines, printed = [], [], {}, {}, set()
     for c in cases:
+        if ABSENT_MARK in (c[3] or ""):
+            printed.add(c[0])
         if c[1] == "unchecked":
             skipped.append(c[0])
             # Only what the case said in its panic payloads (junit_cases): a line of its own output
@@ -1001,13 +1123,19 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
         k = skip_reading(c[0], c[3], rules) if c[1] == "ok" else None
         if k and k[1]:
             partial.append((c[0], len(k[0]), k[1]))
+            partial_lines[c[0]] = k[0]
         elif k:
             skipped.append(c[0])
             skip_lines[c[0]] = k[0]
+    tests = [(c[0], c[2]) for c in cases if c[1] != "skipped"]
+    # A test that recorded an absence (absent_records) did not pass: it left out what needs the capability.
+    absent_lines, absent_why = absent_records(absent_dir, row, {c[0] for c in cases if c[1] != "skipped"})
+    for t in absent_lines or ():
+        if t not in failures and t not in skipped:
+            skipped.append(t)
     # A case the runner counted a pass but that printed a skip marker is taken out of `passed` here,
     # not at the verdict: every path out of this function reports the same count.
     passed -= len(skipped) - len(unchecked)
-    tests = [(c[0], c[2]) for c in cases if c[1] != "skipped"]
     of = len({n for n, _ in tests} | set(failures))
     retries = {}
     for c in cases:
@@ -1020,8 +1148,10 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     unreadable = {c[0]: "; ".join(c[4][4]) for c in cases if c[4][4]}
 
     def r(s, note=""):
-        return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
-                      partial, skip_lines, retries, unreadable)
+        res = result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
+                     partial, skip_lines, retries, unreadable, absent_lines=absent_lines, partial_lines=partial_lines)
+        res.update(absent_unread=absent_why or "", printed_absent=sorted(printed))
+        return res
 
     if code not in ok_exits + fail_exits:
         return r("UNKNOWN", f"exit {exit_code}: the run did not finish")
@@ -1045,6 +1175,9 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     if (code in ok_exits) != (not counted):
         said_unchecked = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
         return r("UNKNOWN", f"exit {exit_code} with {counted} failed{said_unchecked}" + (f"; {said}" if unnamed else ""))
+    # Records that cannot be read leave the run's absences unknown: no entry may read it, and it is no pass.
+    if absent_why and not failures:
+        return r("UNKNOWN", absent_why)
     return skip_verdict(r("FAIL" if failures else "PASS", said if unnamed else ""))
 
 
@@ -1774,18 +1907,41 @@ def fmt_secs(s):
 ANY_UNIT_ROWS = ("ts-ca", "workspace") + RUST_ROW_KEYS
 
 
+# An `absent: ` entry's line holds ABSENT_LINE, and its reason cites the runtime's source for the
+# absence: a Go file and line, at a release of it.
+ABSENT_LINE = "ABSENT: "
+ABSENT_SOURCE = re.compile(r"[\w./-]+\.go:\d+")
+ABSENT_RELEASE = re.compile(r"\brelease-\d{8}\.\d+\b")
+
+
 def known_rows(path):
-    """known-failures.txt's entries as lists of fields: five, or six for a `skips: ` entry."""
+    """known-failures.txt's entries as lists of fields: five, or six for a `skips: ` or `absent: `
+    entry. An `absent: ` entry is refused unless its row is a gVisor row, its reason cites a source
+    file and line and a release, its line holds ABSENT_LINE, and its unit is not `*`."""
     rows = []
     if path and os.path.exists(path):
         for line in open(path, encoding="utf-8"):
             if not line.strip() or line.startswith("#"):
                 continue
             f = line.rstrip("\n").split("\t")
-            if len(f) != (6 if len(f) > 4 and f[4].startswith("skips: ") else 5):
-                sys.exit(f"known-failures.txt: not five tab-separated fields (six for `skips: `): {line!r}")
+            if len(f) != (6 if len(f) > 4 and f[4].startswith(("skips: ", "absent: ")) else 5):
+                sys.exit(f"known-failures.txt: not five tab-separated fields (six for `skips: ` and `absent: `): {line!r}")
             if f[2] == "*" and f[0] not in ANY_UNIT_ROWS:
                 sys.exit(f"known-failures.txt: unit `*` only on the rows {', '.join(ANY_UNIT_ROWS)}: {line!r}")
+            if f[4].startswith("absent: "):
+                if runtime(f[0]) != "gvisor":
+                    sys.exit(f"known-failures.txt: an `absent: ` entry names a gVisor row (gv-*), never a host row: {line!r}")
+                if not (ABSENT_SOURCE.search(f[4]) and ABSENT_RELEASE.search(f[4])):
+                    sys.exit("known-failures.txt: an `absent: ` reason cites the runtime's source for the absence, a file "
+                             f"and line at a release (`<path>.go:<line> at release-<date>.<n>`): {line!r}")
+                if ABSENT_LINE not in f[5]:
+                    sys.exit(f"known-failures.txt: an `absent: ` entry's line is the probe's whole line, which holds "
+                             f"{ABSENT_LINE!r}: {line!r}")
+                if f[2] == "*":
+                    sys.exit(f"known-failures.txt: an `absent: ` entry names its unit, never `*`: {line!r}")
+            elif f[4].startswith("skips: ") and ABSENT_MARK in f[5]:
+                sys.exit(f"known-failures.txt: a `skips: ` entry never reads an absence line ({ABSENT_MARK!r}); only an "
+                         f"`absent: ` entry does: {line!r}")
             rows.append(f)
     return rows
 
@@ -1796,12 +1952,33 @@ def read_known(path):
     return {tuple(f[:4]): f[4] for f in known_rows(path) if len(f) == 5}
 
 
+def read_known_absent(path):
+    """known-failures.txt's proven absences: (row, user, unit, test) -> [(the probe's whole line, the
+    reason)]. A test with an `absent: ` entry is read by those entries alone, so one that also has a
+    `skips: `, known-failure or `flaky: ` entry (its unit or `*`) is refused."""
+    absent = {}
+    for f in known_rows(path):
+        if len(f) == 6 and f[4].startswith("absent: "):
+            absent.setdefault(tuple(f[:4]), []).append((f[5], f[4][len("absent: "):]))
+    skips, known = read_known_skips(path), read_known(path)
+    both = sorted(k for k in absent if any(e in skips or e in known for e in (k, (k[0], k[1], "*", k[3]))))
+    if both:
+        sys.exit("known-failures.txt: a test with an `absent: ` entry has a `skips: `, known-failure or `flaky: ` entry too: "
+                 + ", ".join("\t".join(k) for k in both))
+    return absent
+
+
+def quoted_line(line):
+    """A line of a record or of a test's output, as the summary shows it: quoted, and cut where it is long."""
+    return repr(line if len(line) <= 300 else line[:300] + "...")
+
+
 def read_known_skips(path):
     """known-failures.txt's known self-skips: (row, user, unit, test) -> [(the skip line's start as
     a pattern, each `{...}` any text; the reason; the start as written)]."""
     skips = {}
     for f in known_rows(path):
-        if len(f) == 6:
+        if len(f) == 6 and f[4].startswith("skips: "):
             skips.setdefault(tuple(f[:4]), []).append((literal_pattern(f[5]), f[4][len("skips: "):], f[5]))
     return skips
 
@@ -1817,9 +1994,11 @@ def known_reason(known, row, who, unit, test):
 def known_skip(skips, row, who, unit, test, lines):
     """The reason the known-failure list gives for a test that skipped itself: each of its skip lines
     starts as one of the test's `skips: ` entries for this row and user (unit or `*`) says. None when
-    a line matches none, or no skip line was kept."""
+    a line matches none, no skip line was kept, or a line is an absence line: an absence is read by an
+    `absent: ` entry and its run-time record alone (absent_reading), so a `skips: ` pattern that
+    matched one (`{...}` reads any text) would pass a test that recorded nothing."""
     entries = skips.get((row, who, unit, test), []) + skips.get((row, who, "*", test), [])
-    if not entries or not lines:
+    if not entries or not lines or any(ABSENT_MARK in line for line in lines):
         return None
     used = []
     for line in lines:
@@ -1829,6 +2008,32 @@ def known_skip(skips, row, who, unit, test, lines):
         if why not in used:
             used.append(why)
     return "; ".join(used)
+
+
+def absent_reading(entries, test, r):
+    """How test reads in result r against its `absent: ` entries: (None, the reasons) when its absence
+    record (absent_lines) holds each entry's line and no other, it printed no skip line (skip_lines, and
+    partial_lines: one a partial-skip entry approves too), and it did not fail; else (why it fails, None).
+    A test that failed fails by its entries too, so no other entry can read it as known."""
+    if test in r["failures"]:
+        return "it failed, and no entry reads a failure of a test with an `absent:` entry as known", None
+    if test not in {n for n, _ in r["tests"]}:
+        return "it is no longer in its unit; remove the entry", None
+    recorded = r.get("absent_lines", {}).get(test, [])
+    if not recorded:
+        return ("it recorded no absence, so the capability is here or the test no longer probes for it; "
+                "remove the entry if it is here"), None
+    want = {line: why for line, why in entries}
+    other = [line for line in recorded if line not in want]
+    if other:
+        return f"its record holds a line its `absent:` entry does not name: {quoted_line(other[0])}", None
+    printed = r.get("skip_lines", {}).get(test, []) + r.get("partial_lines", {}).get(test, [])
+    if printed:
+        return f"it printed a line its `absent:` entry does not name: {quoted_line(printed[0])}", None
+    missing = [line for line in want if line not in recorded]
+    if missing:
+        return f"its record does not hold the line its `absent:` entry names: {quoted_line(missing[0])}", None
+    return None, "; ".join(dict.fromkeys(want[line] for line in recorded))
 
 
 def rust_literals(text):
@@ -2024,13 +2229,15 @@ def flaky_failed(result_path, known_path):
             if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
 
 
-def record_retry(result_path, test, report, shape, scope="whole-unit", runner="nextest"):
+def record_retry(result_path, test, report, shape, scope="whole-unit", runner="nextest", absent_dir=None):
     """Reads one retry and adds to the result's `retries` for `test`: the outcome, how many of the
     unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. REPORT is a
     libtest log or a JUnit report (nextest, bun). The outcome is `pass`, `partial`, `skip` (it passed
-    after a skip marker, or was skipped), `fail` (it failed, did not end, or is not in the report),
-    or `unknown` (its outcome names a type no row of the shared table names, so what the retry did
-    is not known: the record carries the type and the result reads UNKNOWN naming it).
+    after a skip marker, recorded an absence, or was skipped), `fail` (it failed, did not end, is
+    not in the report, or its absence records cannot be read: ABSENT_DIR, the retry's own directory,
+    which gvisor-run.sh makes new for each retry), or `unknown` (its outcome names a type no row of
+    the shared table names, so what the retry did is not known: the record carries the type and the
+    result reads UNKNOWN naming it).
     With scope `whole-unit`, the retry is the unit's command again (the same binary or filter,
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
@@ -2079,7 +2286,15 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", runner="n
     n = len(ran & unit)
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
+    # The retry's own absence records: a test that recorded one in it left out what needs the
+    # capability, so it is no pass; records that cannot be read leave the retry unread, so it is none either.
+    lines, why = absent_records(absent_dir, r["row"], ran)
     record = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
+    if why:
+        record["outcome"] = outcome = "fail"
+        record["absent_unread"] = why
+    elif test in (lines or {}) and outcome in ("pass", "partial"):
+        record["outcome"] = outcome = "skip"
     if unnamed:
         # The closed table on the retry path: the reader has no row for what this retry did, so the
         # record keeps the type. Nothing here can turn into a pass: an unknown retry takes no
@@ -2581,6 +2796,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         sys.exit(f"::error::the known-failure list {known_path} is not a file, so no failure could be read as known")
     known = read_known(known_path)
     skips = read_known_skips(known_path)
+    absent = read_known_absent(known_path)
 
     def unread_reading(r, row, f):
         """The reading of failure f of result r when an attempt of its test carried a shape no row of
@@ -2659,13 +2875,21 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         got[k] = r
     # The tests each (unit, user) passed without a skip marker: a test that skipped itself as one
     # user is covered when the same test passed as the other, on the same runtime (a gVisor row's
-    # self-skip only by a gVisor row's pass).
-    def runtime(row):
-        return "gvisor" if row.startswith("gv-") else "host"
-
+    # self-skip only by a gVisor row's pass). Only a reading of the test covers a peer: a test that
+    # printed an absence line (printed_absent, which leaves its own unit UNKNOWN) or recorded one
+    # (absent_lines) did not check what its name says, so its apparent pass lends nothing, and a
+    # result whose own absence records could not be read lends nothing at all.
     passed_as = {}
     for r in results:
-        bad = set(r["failures"]) | set(r.get("self_skipped", []))
+        if (r["row"], r["unit"], r["who"]) in dup:
+            # A unit two jobs reported is rejected below, so neither of its records lends a pass to
+            # a peer: with a duplicate uid1000 pass beside a self-skip, the pass covered root's own
+            # self-skip and root read PASS while uid1000 read UNKNOWN.
+            continue
+        if r.get("absent_unread"):
+            continue
+        bad = (set(r["failures"]) | set(r.get("self_skipped", [])) | set(r.get("printed_absent", []))
+               | set(r.get("absent_lines", {})))
         passed_as.setdefault((runtime(r["row"]), r["unit"], r["who"]), set()).update(n for n, _ in r["tests"] if n not in bad)
     exp, notes = expected_units(build_dir)
     exp = [e for e in exp if e[0] in run_rows]
@@ -2696,7 +2920,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "row is then UNKNOWN too, unless another of its units failed: a failure outranks a unit that could not "
                  "be read. A test whose only skip lines are sub-cases the partial-skip list names for "
                  "it, with that entry's witness line in its output, passes and is listed as partial. A self-skip the "
-                 "known-failure list names (`skips: `, for that row and user) reads KNOWN; a failure with a `flaky: ` "
+                 "known-failure list names (`skips: `, for that row and user) reads KNOWN; a test whose absence record "
+                 "is exactly the line an `absent: ` entry names for that row, user and unit reads ABSENT (counted apart, "
+                 "under \"Absent here\"), and any other reading of such a test, or a record no entry names, fails its "
+                 "unit; a failure with a `flaky: ` "
                  "entry reads KNOWN only when a retry of the test in the same job passed. The summary exits 0 when "
                  "every row that ran passed, 1 when it found a fault (a row failed, a known-failure entry is to be "
                  "removed, or the run is planted), and 2 when a row is UNKNOWN and it found no fault: 2 says that "
@@ -2708,6 +2935,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # The failures of the units in rows that read UNKNOWN: the summary's first line does not say that
     # it found no fault while such a unit lists one.
     held = []
+    absent_listed = []
     verdicts = {}
     row_verdicts = {}
     for title, key in ROWS:
@@ -2725,6 +2953,27 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             elif e in dup:
                 r = dict(r, status="UNKNOWN", note="two jobs reported this unit")
             else:
+                # A test with `absent: ` entries for this row, user and unit is read by them alone, once the unit was
+                # read (its runner ended normally, so its list of tests is whole): a record that is exactly their line
+                # reads ABSENT, and any other reading (no record, another line, another skip line, a failure, no such
+                # test) fails the unit (absent_reading). A record no entry of this row, user and unit names fails it
+                # too: no other user's pass and no other entry reads it. A run whose records could not be read is
+                # judged by none of them: the unit is UNKNOWN unless it fails, and never KNOWN.
+                judged = r["status"] in ("PASS", "FAIL") or bool(r.get("skip_only"))
+                here = {k[3]: v for k, v in absent.items() if k[:3] == (key, r["who"], r["unit"])} if judged else {}
+                gone, absent_bad, unread = {}, {}, []
+                if judged and r.get("absent_unread"):
+                    unread.append(f"its run: {r['absent_unread']}")
+                for test, entries in here.items() if not unread else ():
+                    bad, why = absent_reading(entries, test, r)
+                    if bad is not None:
+                        absent_bad[test] = f"{test} (absent: {bad})"
+                    else:
+                        gone[test] = (list(r["absent_lines"][test]), why)
+                for test, lines_ in r.get("absent_lines", {}).items() if judged else ():
+                    if test not in here:
+                        absent_bad[test] = (f"{test} (absent: it recorded an absence no `absent:` entry names for this "
+                                            f"row, user and unit: {quoted_line(lines_[0])})")
                 # A self-skip is covered when the same test passed as the other user on the same runtime, and known when
                 # each of its skip lines is a `skips: ` entry of this row and user.
                 others = [w for w in (GV_WHO if runtime(key) == "gvisor" else SET_WHO) if w != r["who"]]
@@ -2734,15 +2983,40 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     why = known_skip(skips, key, r["who"], r["unit"], s, r.get("skip_lines", {}).get(s))
                     if why is not None:
                         listed[s] = why
-                unlisted = [s for s in open_ if s not in listed]
-                r = dict(r, known_skips=listed)
-                if r.get("skip_only") and r["status"] == "UNKNOWN":
+                # A test an `absent: ` entry rules, or that recorded an absence no entry names, is read above. A printed
+                # absence line (nothing recorded it: a host row, or SC_ABSENT_DIR did not reach the test) is never
+                # covered by the other user's pass: only an `absent: ` entry reads an absence, and none names a host row.
+                unlisted = [s for s in r.get("self_skipped", []) if s not in listed and s not in here and s not in absent_bad
+                            and (s in open_ or any(ABSENT_MARK in line for line in r.get("skip_lines", {}).get(s, [])))]
+                # `printed_absent` (both parsers write it) names each test whose output held an absence line.
+                # One that recorded nothing is no pass: the line is the test's own word that it left out what
+                # needs the capability, and only a record of this run reads an absence. A line a skip reading
+                # selected is in self_skipped, and `unlisted` above holds it; this names the shapes that
+                # reading does not select (SKIP_MARKER misses a line with text before the marker), which
+                # otherwise count as a plain pass and are read nowhere.
+                printed_open = [t for t in r.get("printed_absent", []) if t not in r.get("absent_lines", {})
+                                and t not in here and t not in absent_bad and t not in listed and t not in unlisted]
+                r = dict(r, known_skips=listed, absent=gone, absent_ruled=sorted(set(here) | set(absent_bad)),
+                         absent_records_unread=unread, printed_absent_open=printed_open)
+                said_absent = f"; {len(gone)} test(s) recorded the absence their `absent:` entry names" if gone else ""
+                if absent_bad:
+                    # A test that failed is counted once: its failure stays, and its absence reading is named beside it.
+                    r.update(status="FAIL", failures=r["failures"] + list(absent_bad.values()),
+                             failed=r["failed"] + sum(1 for t in absent_bad if t not in r["failures"]),
+                             note=f"{len(absent_bad)} absence reading(s) did not read ABSENT as an `absent:` entry of this "
+                                  "row, user and unit says")
+                elif unread and r["status"] != "FAIL":
+                    r.update(status="UNKNOWN", note="the absence records cannot be read: " + "; ".join(unread))
+                elif r.get("skip_only") and r["status"] == "UNKNOWN":
                     if unlisted:
                         r["note"] = f"{len(unlisted)} test(s) skipped themselves here and passed as no other user: " + ", ".join(unlisted[:12])
                     elif listed:
-                        r.update(status="KNOWN", note=f"{len(listed)} test(s) skipped themselves as the known-failure list says")
+                        r.update(status="KNOWN", note=f"{len(listed)} test(s) skipped themselves as the known-failure list says" + said_absent)
+                    elif gone and len(gone) == len(r["self_skipped"]):
+                        r.update(status="PASS", note=said_absent[2:])
                     else:
-                        r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
+                        r.update(status="PASS", note=f"{len(r['self_skipped']) - len(gone)} test(s) skipped themselves as {r['who']} "
+                                                     f"and passed as {', '.join(others)}" + said_absent)
             # A unit that failed beside a test this reader could not read (a shape no row of the
             # table names) fails for a failure that reads NEW: a failure it can read outranks the
             # tests it cannot. A known failure is no fault, so with no failure NEW the unit reads
@@ -2761,6 +3035,17 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                                        "were not linted, each named below")
                 else:
                     r = dict(r, status="KNOWN")
+            # Absence records that could not be read leave a unit whose failures are all known UNKNOWN, never KNOWN.
+            if r["status"] == "KNOWN" and r.get("absent_records_unread"):
+                r = dict(r, status="UNKNOWN", note="every failure is known, but the absence records cannot be read: "
+                                                   + "; ".join(r["absent_records_unread"]))
+            # A test that printed an absence line and recorded none is read by nothing else: its unit is
+            # never PASS or KNOWN on it, whatever shape the line had.
+            if r["status"] in ("PASS", "KNOWN") and r.get("printed_absent_open"):
+                open_absent = r["printed_absent_open"]
+                r = dict(r, status="UNKNOWN",
+                         note=f"{len(open_absent)} test(s) printed an absence line and recorded none, so nothing reads "
+                              f"the absence: " + ", ".join(open_absent[:12]))
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -2773,9 +3058,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         tf = sum(r["failed"] for r in rs)
         ti = sum(r["ignored"] for r in rs)
         ts = sum(len(r.get("self_skipped", [])) for r in rs)
+        # A test that read ABSENT is among those that skipped themselves, and the verdict says how many.
+        ab = sum(len(r.get("absent", {})) for r in rs)
         longest = max(rs, key=lambda r: r["seconds"], default=None)
         lu = f"{longest['unit']} ({longest['who']}), {fmt_secs(longest['seconds'])}" if longest else "-"
-        lines.append(f"| {title} | **{verdict}** | {counts} | {tp} / {tf} / {ti} / {ts} | {lu} |")
+        lines.append(f"| {title} | **{verdict}**{f' ({ab} absent)' if ab else ''} | {counts} | {tp} / {tf} / {ti} / {ts} | {lu} |")
         verdicts[key] = (verdict, rs)
         row_verdicts[key] = verdict
         if verdict == "UNKNOWN":
@@ -2828,8 +3115,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNSORTED `{f}`")
             more("UNSORTED", r.get("unsorted_places", []))
             for f in r.get("self_skipped", []):
+                # A test an `absent: ` entry rules, or with a record no entry names, is under "Absent here" or failed by
+                # name above.
+                if f in r.get("absent_ruled", ()):
+                    continue
                 why = r.get("known_skips", {}).get(f)
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): SKIPPED ITSELF `{f}`" + (f": KNOWN ({why})" if why else ""))
+            for f, (recorded, why) in r.get("absent", {}).items():
+                absent_listed.append(f"- **{title}** `{r['unit']}` ({r['who']}): ABSENT `{f}`: "
+                                     + "; ".join(f"`{line}`" for line in recorded) + f": {why}")
             for f, n, why in r.get("partial", []):
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): `{f}`: partial: {n} sub-cases skipped ({why})")
     # SC_RUST_TESTS is "rust_test=<result> rust_test_macos=<result>". success passes and failure fails;
@@ -3009,6 +3303,18 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         lines.append("")
         lines.extend(stale)
         lines.append("")
+    # Each test that read ABSENT: its run-time probe recorded the line an `absent: ` entry names for its row,
+    # user and unit, and it printed nothing that skips. It is counted apart, never as a pass.
+    if absent_listed:
+        lines.append(f"### Absent here: {len(absent_listed)} test(s) whose run-time probe found what they need missing")
+        lines.append("")
+        lines.append("Each line is the probe's own record, which its `absent:` entry names whole, with the runtime's source for "
+                     "the absence. The cases of such a test that need what its probe found missing (the line names it) did "
+                     "not run here; the test is neither passed nor failed, and a unit whose only open self-skips are such "
+                     "tests reads PASS.")
+        lines.append("")
+        lines.extend(absent_listed)
+        lines.append("")
     if details:
         lines.append("### Each failing test, each UNKNOWN and each partial pass")
         lines.append("")
@@ -3088,7 +3394,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
               # First seen at this cut: the list of entries, or the string UNKNOWN (never an empty list)
               # when the previous cut's report could not be read, first_seen_why saying why.
               "first_seen": seen_record, "first_seen_against": prev_from, "first_seen_why": prev_why,
-              "first_seen_not_compared": blind, "plant_first_seen": plant_seen}
+              "first_seen_not_compared": blind, "plant_first_seen": plant_seen,
+              # The tests that read ABSENT (the section "Absent here" names each): neither passed nor failed.
+              "absent": len(absent_listed)}
     line = json.dumps(record, separators=(",", ":"))
     title_of = {k: t for t, k in ROWS + RUST_JOBS}
 
@@ -3129,6 +3437,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     else:
         said = f"every row that ran passed, but {unwritten}, so no reader can see this pass. 2 is not the failure code."
     top[:0] = [f"**Exit {code} ({verdict})**: {said}", ""]
+    if absent_listed:
+        top += [f"**Absent**: {len(absent_listed)} test(s) read ABSENT: each one's run-time probe recorded the line its "
+                "`absent:` entry names, so its cases that need what the probe found missing did not run here; each is "
+                "named under \"Absent here\".", ""]
     if not_run:
         top += [f"**A subset of the rows**: {len(run_rows)} of {len(ROW_KEYS)} rows ran ({', '.join(record['rows_run'])}); "
                 f"the other {len(not_run)} read NOT RUN. The verdict covers only the rows that ran: this run is no pass "
@@ -3245,6 +3557,34 @@ def selftest():
     check("libtest no log", parse_libtest(os.path.join(d, "absent"), "0", 1, "r", "u", "w")["status"], "UNKNOWN")
     r = lt([s0, a_s, a_skip, end_ok], 0)
     check("libtest self-skip", (r["status"], r["passed"], r["self_skipped"]), ("UNKNOWN", 0, ["a"]))
+    # `printed_absent` names each test whose output held an absence line, in whatever shape. A line the
+    # skip reading selects makes the test a self-skip as well; one with text before the marker does not,
+    # and the field is then the only reading of it (the summary makes such a unit UNKNOWN).
+    ab_out = "ABSENT: core dumps: it left no core"
+    r = lt([s0, a_s, dict(a_ok, stdout=ab_out), end_ok], 0)
+    check("a printed absence line is in printed_absent, and is a self-skip too",
+          (r["printed_absent"], r["self_skipped"]), (["a"], ["a"]))
+    # A NOT-RUN line (the test's own line on stderr, past libtest's capture) that holds the absence
+    # mark puts its test in printed_absent too: the test said it left something out, and nothing
+    # recorded it. The control: a NOT-RUN line without the mark leaves printed_absent empty and
+    # reads as it does today, a self-skip and UNKNOWN.
+    nr_ab_t = "sys::spawn::unix::tests::a_probe_finds_no_core_dumps"
+    nr_ab_events = [{"type": "suite", "event": "started", "test_count": 1},
+                    {"type": "test", "event": "started", "name": nr_ab_t},
+                    {"type": "test", "event": "ok", "name": nr_ab_t, "exec_time": 0.1},
+                    {"type": "suite", "event": "ok", "passed": 1, "failed": 0}]
+    nr_ab_got = {}
+    for nr_ab_label, nr_ab_line in (
+            ("with the mark", "NOT-RUN a_probe_finds_no_core_dumps: ABSENT: core dumps: the control left no core\n"),
+            ("without it (the control)", "NOT-RUN a_probe_finds_no_core_dumps: this kernel writes no core here\n")):
+        r = lt(nr_ab_events, 0, nr_ab_line)
+        nr_ab_got[nr_ab_label] = (r["status"], r["self_skipped"], r["printed_absent"])
+    check("a NOT-RUN line that holds the absence mark puts its test in printed_absent; one without it does not",
+          nr_ab_got, {"with the mark": ("UNKNOWN", [nr_ab_t], [nr_ab_t]),
+                      "without it (the control)": ("UNKNOWN", [nr_ab_t], [])})
+    r = lt([s0, a_s, dict(a_ok, stdout="the probe said " + ab_out), end_ok], 0)
+    check("a printed absence line with text before it is in printed_absent, and is no self-skip",
+          (r["printed_absent"], r["self_skipped"], r["status"]), (["a"], [], "PASS"))
     busy_t = "sys::spawn::unix::tests::a_busy_program_runs_once_its_holder_lets_go"
     nr_s = {"type": "test", "event": "started", "name": busy_t}
     nr_ok = {"type": "test", "event": "ok", "name": busy_t, "exec_time": 0.1}
@@ -3498,6 +3838,38 @@ def selftest():
     r = parse_libtest(lt_pass, "0", 1, "b", "u", "r")
     check("  the control: a log of plain passes alone counts them all", (r["status"], r["passed"], r["self_skipped"]),
           ("PASS", 2, []))
+    # The order of the two readings inside each parser, which the blocks of this step join: a test's
+    # absence record is read BEFORE the skip count leaves `passed`, so a recorded test is counted once
+    # and not as a pass as well; and a case's printed absence line is read BEFORE a case that checked
+    # nothing leaves the loop, so a case that panicked and printed the line is in printed_absent too.
+    ab_order = os.path.join(d, "order-absent")
+    os.makedirs(ab_order, exist_ok=True)
+    with open(os.path.join(ab_order, "t1"), "w") as f:
+        f.write("ABSENT: the capability this test needs is not on this row\n")
+    r = parse_junit(nx("absent-pass.xml"), "0", 1, "b", "u", "r", (0,), (100,), absent_dir=ab_order)
+    check("nextest a passing case with an absence record is counted once, not as a pass as well",
+          (r["passed"], r["self_skipped"]), (0, ["p::t1"]))
+    r = parse_junit(nx("absent-pass-control.xml"), "0", 1, "b", "u", "r", (0,), (100,))
+    check("  the control: the same case with no record of its own is a pass", (r["passed"], r["self_skipped"]),
+          (1, []))
+    r = parse_junit(nx("absent-unchecked.xml", fe(mark),
+                       "<system-err>ABSENT: nothing of the kind is here</system-err>"),
+                    "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a case that checked nothing and printed an absence line is in printed_absent",
+          (r["printed_absent"], r["self_skipped"]), (["p::t1"], ["p::t1"]))
+    r = parse_junit(nx("printed-control.xml", fe(mark)), "100", 1, "b", "u", "r", (0,), (100,))
+    check("  the control: the same case printing nothing is in none of it", r["printed_absent"], [])
+    lt_absent = os.path.join(d, "order-absent.log")
+    with open(lt_absent, "w") as f:
+        f.write('{"type":"test","event":"started","name":"t1"}\n'
+                '{"type":"test","event":"ok","name":"t1"}\n'
+                '{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}\n')
+    r = parse_libtest(lt_absent, "0", 1, "b", "u", "r", absent_dir=ab_order)
+    check("libtest a passing test with an absence record is counted once, not as a pass as well",
+          (r["passed"], r["self_skipped"]), (0, ["t1"]))
+    r = parse_libtest(lt_absent, "0", 1, "b", "u", "r")
+    check("  the control: the same log with no records named is a pass", (r["passed"], r["self_skipped"]),
+          (1, []))
     jn = os.path.join(d, "n.xml")
     with open(jn, "w") as f:
         f.write('<testsuites><testsuite name="file.test.ts"><testsuite name="outer"><testcase classname="outer" '
@@ -6054,9 +6426,386 @@ def selftest():
     check("a gVisor self-skip is covered by the other user's gVisor pass",
           "| pi-builtins, nextest default profile, gVisor (uid 1000) | **PASS** |" in out, True)
 
+    # A proven absence on the gVisor rows (known-failures.txt `absent: `, recorded at run time by the
+    # test's probe): the record is read, not a printed line, and only an `absent: ` entry reads it.
+    ab_line = "ABSENT: core dumps: /bin/sh killed by SIGQUIT with its core size limit raised left no core (it died of Some(3))"
+    ab_why = ("absent: gVisor dumps no core and never sets WCOREDUMP (pkg/sentry/kernel/thread_group.go:321 at "
+              "release-20261116.0)")
+    ab_entries = "".join(f"gv-builtins-{w}\t{w}\tpi-builtins\tro\t{ab_why}\t{ab_line}\n" for w in GV_WHO)
+
+    def gabs(who, recorded=None, skipped=("ro",), skip_lines=None, failures=(), passed=("a",)):
+        """One gVisor pi-builtins result whose test `ro` recorded an absence (RECORDED, its line)."""
+        r = result(f"gv-builtins-{who}", "pi-builtins", who, "FAIL" if failures else "UNKNOWN", 0, 1, passed=len(passed),
+                   failed=len(failures), failures=list(failures), tests=[(n, 1.0) for n in list(passed) + ["ro"]],
+                   self_skipped=list(skipped), skip_lines=skip_lines or {},
+                   absent_lines={"ro": [recorded]} if recorded else {})
+        r["skip_only"] = bool(skipped) and not failures
+        return r
+
+    def put_absent(**kw):
+        for f in os.listdir(res):
+            if json.load(open(os.path.join(res, f)))["row"].startswith(("gv-builtins", "builtins")):
+                os.remove(os.path.join(res, f))
+        for w in GV_WHO:
+            json.dump(gabs(w, **kw), open(os.path.join(res, f"ab-{w}.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+
+    open(known_file, "w").write(ab_entries)
+    put_absent(recorded=ab_line)
+    rc, out = summary()
+    check("a record that is exactly its `absent:` entry's line reads ABSENT and its unit PASSES",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **PASS** (1 absent) |" in out,
+           "### Absent here: 2 test(s) whose run-time probe found what they need missing" in out,
+           "2 test(s) read ABSENT" in out, '"absent":2' in out, "SKIPPED ITSELF `ro`" in out),
+          (True, True, True, True, False))
+    # Each way of reading it that is not that one fails the unit, and each is a control of the rule above.
+    put_absent(recorded=ab_line + " and one more word")
+    check("a record holding another line fails its unit",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **FAIL** |" in summary()[1],
+           "its record holds a line its `absent:` entry does not name" in summary()[1]), (True, True))
+    put_absent(recorded=None)
+    check("a test with an `absent:` entry and no record fails its unit (the capability is here)",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **FAIL** |" in summary()[1],
+           "it recorded no absence" in summary()[1]), (True, True))
+    put_absent(recorded=ab_line, skip_lines={"ro": ["skipped: and it printed this too"]})
+    check("a skip line beside the record fails its unit",
+          "it printed a line its `absent:` entry does not name" in summary()[1], True)
+    put_absent(recorded=ab_line, failures=["ro"], skipped=())
+    check("a failed test with an `absent:` entry fails its unit",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **FAIL** |" in summary()[1],
+           "no entry reads a failure of a test with an `absent:` entry as known" in summary()[1]), (True, True))
+    open(known_file, "w").write("# none\n")
+    put_absent(recorded=ab_line)
+    check("a record no `absent:` entry names fails its unit",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **FAIL** |" in summary()[1],
+           "it recorded an absence no `absent:` entry names" in summary()[1]), (True, True))
+    # Records that could not be read: the unit is UNKNOWN, never KNOWN and never a pass.
+    open(known_file, "w").write(ab_entries)
+    put_absent(recorded=ab_line)
+    for w in GV_WHO:
+        r = json.load(open(os.path.join(res, f"ab-{w}.json")))
+        r["absent_unread"] = "the absence records /sc/res/absent/x cannot be listed (No such file or directory)"
+        json.dump(r, open(os.path.join(res, f"ab-{w}.json"), "w"))
+    check("a run whose absence records cannot be read is UNKNOWN",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **UNKNOWN** |" in summary()[1],
+           "the absence records cannot be read" in summary()[1]), (True, True))
+    # A printed absence line (nothing recorded it) is a self-skip the other user's pass never covers.
+    open(known_file, "w").write("# none\n")
+    put_absent(recorded=None, skip_lines={"ro": [ab_line]})
+    for f in os.listdir(res):
+        r = json.load(open(os.path.join(res, f)))
+        if r["row"] == "gv-builtins-root":
+            json.dump(dict(result("gv-builtins-root", "pi-builtins", "root", "PASS", 0, 1, passed=2,
+                                  tests=[("a", 1.0), ("ro", 1.0)])), open(os.path.join(res, f), "w"))
+    check("a printed absence line is not covered by the other user's pass",
+          "| pi-builtins, nextest default profile, gVisor (uid 1000) | **UNKNOWN** |" in summary()[1], True)
+    # Coverage comes only from a reading of the test: a peer whose output held an absence line and
+    # recorded nothing checked less than its name says, so its apparent pass covers no one (its own
+    # unit is UNKNOWN for the same reason). With a peer that really passed, the skip is covered.
+    for printed, want in ((["ro"], "**UNKNOWN**"), ([], "**PASS**")):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                os.remove(path)
+        peer = result("gv-builtins-root", "pi-builtins", "root", "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)])
+        peer["printed_absent"] = list(printed)
+        json.dump(peer, open(os.path.join(res, "ab-root.json"), "w"))
+        json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+        check(f"a self-skip is covered only by a peer that read the test (peer printed {printed})",
+              f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in summary()[1], True)
+    # READER PROBE (CFO-6r5, Anthropic): the two other parts of the pass index, each with its control.
+    for label, field, value, want in (("recorded an absence", "absent_lines", {"ro": [ab_line]}, "**UNKNOWN**"),
+                                      ("records unread", "absent_unread", "the absence records x cannot be listed", "**UNKNOWN**"),
+                                      ("control: neither", None, None, "**PASS**")):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                os.remove(path)
+        peer = result("gv-builtins-root", "pi-builtins", "root", "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)])
+        if field:
+            peer[field] = value
+        json.dump(peer, open(os.path.join(res, "ab-root.json"), "w"))
+        json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+        out = summary()[1]
+        got = [l for l in out.splitlines() if "| pi-builtins, nextest default profile, gVisor (uid 1000) |" in l]
+        print("READER PROBE", label, "->", (got[0][:160] if got else "NO ROW"))
+        check(f"READER PROBE a self-skip is not covered by a peer that {label}",
+              f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in out, True)
+    # A retry's own absence records decide its outcome (record_retry): a retry whose records hold
+    # the test checked less than its name, so its pass is a skip; records that cannot be read leave
+    # the retry unread, so it is a failure with the reason; with no record it is a pass (the control).
+    rt = tempfile.mkdtemp(prefix="sc-retry-")
+    rlog = os.path.join(rt, "retry.log")
+    open(rlog, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        {"type": "suite", "event": "started", "test_count": 1},
+        {"type": "test", "event": "started", "name": "ro"},
+        {"type": "test", "event": "ok", "name": "ro", "exec_time": 1.0},
+        {"type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0})))
+    held = os.path.join(rt, "held")
+    os.mkdir(held)
+    open(os.path.join(held, "ro"), "w").write("ABSENT: a retry fixture\n")
+    empty_records = os.path.join(rt, "empty")
+    os.mkdir(empty_records)
+    retry_got = {}
+    for label, where in (("records hold the test", held), ("records cannot be read", os.path.join(rt, "missing")),
+                         ("no record (the control)", empty_records)):
+        rpath = os.path.join(rt, label.replace(" ", "-") + ".json")
+        json.dump(result("gv-set-root", "pi-shell::x", "root", "FAIL", 101, 1, failed=1,
+                         tests=[("ro", 1.0)], failures=["ro"]), open(rpath, "w"))
+        out = record_retry(rpath, "ro", rlog, "the binary again, as root", absent_dir=where)
+        rec = json.load(open(rpath))["retries"]["ro"][-1]
+        retry_got[label] = (out, bool(rec.get("absent_unread")))
+    check("a retry's own absence records decide its outcome", retry_got,
+          {"records hold the test": ("skip", False), "records cannot be read": ("fail", True),
+           "no record (the control)": ("pass", False)})
+    # A gVisor unit whose log cannot be read has no readable absence records either, so it says so
+    # (absent_unread) and lends nothing; a host row's unread log does not (the control).
+    no_log = os.path.join(rt, "no-such.log")
+    gv_nolog = parse_libtest(no_log, "101", 1, "gv-set-root", "pi-shell::x", "root")
+    host_nolog = parse_libtest(no_log, "101", 1, "set-root", "pi-shell::x", "root")
+    check("a gVisor unit whose log cannot be read says its absence records are unread",
+          (gv_nolog["status"], bool(gv_nolog.get("absent_unread")), host_nolog["status"], bool(host_nolog.get("absent_unread"))),
+          ("UNKNOWN", True, "UNKNOWN", False))
+    # The command lines gvisor-run.sh calls pass --absent on: `sc.py libtest`, `gv-control`,
+    # `nextest` and `retried`, each run as the runner runs it. The rows above call the parsers
+    # themselves, so an arm that dropped the directory still passed them. On a gVisor row a run
+    # that names no records is unread, so each arm reads PASS (or `pass`) only when it hands the
+    # directory on: with --absent and no record, PASS; with records that hold the test, its pass
+    # is a skip; without --absent, UNKNOWN (or `fail`), the control that the flag decides it.
+    sc_self = os.path.abspath(__file__)
+
+    def arm(*args):
+        """What one command line printed: a unit's status, self-skips and absent_unread, or a retry's outcome."""
+        proc = subprocess.run([sys.executable, sc_self, *args], capture_output=True, text=True)
+        if proc.returncode:
+            return ("exit", proc.returncode, proc.stderr.strip()[-200:])
+        if not proc.stdout.startswith("{"):
+            return proc.stdout.strip()
+        r = json.loads(proc.stdout)
+        return (r["status"], r["self_skipped"], bool(r.get("absent_unread")))
+
+    def own(r):
+        return (r["status"], r["self_skipped"], bool(r.get("absent_unread")))
+
+    olog = os.path.join(rt, "orphan.log")
+    open(olog, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        [{"type": "suite", "event": "started", "test_count": len(ORPHAN_CONTROL_TESTS)}]
+        + [e for t in ORPHAN_CONTROL_TESTS for e in ({"type": "test", "event": "started", "name": t},
+                                                    {"type": "test", "event": "ok", "name": t, "exec_time": 0.1})]
+        + [{"type": "suite", "event": "ok", "passed": len(ORPHAN_CONTROL_TESTS), "failed": 0, "ignored": 0,
+            "measured": 0, "filtered_out": 0}])))
+    junit_ro = os.path.join(rt, "ro.junit.xml")
+    open(junit_ro, "w").write('<testsuites><testsuite name="pi-builtins" tests="1">'
+                              '<testcase classname="pi-builtins" name="x::ro" time="1.0"/></testsuite></testsuites>')
+    lib = [rlog, "0", "1", "gv-set-root", "pi-shell::x", "root"]
+    ctl = [olog, "0", "1", "gv-orphan-root", "testkit::suites::orphan_jobs", "root"]
+    nxa = [junit_ro, "0", "1", "gv-builtins-root", "pi-builtins", "root"]
+    arms_got, arms_want = {}, {}
+    for where, flag in (("no record", ["--absent", empty_records]), ("records hold the test", ["--absent", held]),
+                        ("no --absent (the control)", [])):
+        kw = {"absent_dir": flag[1]} if flag else {}
+        arms_got[f"libtest, {where}"] = arm("libtest", *lib, *flag)
+        arms_want[f"libtest, {where}"] = own(parse_libtest(*lib, **kw))
+        arms_got[f"gv-control, {where}"] = arm("gv-control", *ctl, *flag)
+        arms_want[f"gv-control, {where}"] = own(gv_control(*ctl, **kw))
+        arms_got[f"nextest, {where}"] = arm("nextest", *nxa, *flag)
+        arms_want[f"nextest, {where}"] = own(parse_junit(*nxa, (0,), (100,), **kw))
+        for how, rpath in (("arm", os.path.join(rt, "arm-retry.json")), ("own", os.path.join(rt, "own-retry.json"))):
+            json.dump(result("gv-set-root", "pi-shell::x", "root", "FAIL", 101, 1, failed=1,
+                             tests=[("ro", 1.0)], failures=["ro"]), open(rpath, "w"))
+        arms_got[f"retried, {where}"] = arm("retried", os.path.join(rt, "arm-retry.json"), "ro", rlog,
+                                            "the binary again, as root", *flag)
+        arms_want[f"retried, {where}"] = record_retry(os.path.join(rt, "own-retry.json"), "ro", rlog,
+                                                      "the binary again, as root", **kw)
+    check("the libtest, gv-control, nextest and retried command lines pass --absent on", arms_got, arms_want)
+    check("  the control: the flag decides it (no record PASS and pass, records skip, no flag UNKNOWN and fail)",
+          {k: (v[0] if isinstance(v, tuple) else v) for k, v in arms_want.items() if k.startswith(("libtest", "retried"))},
+          {"libtest, no record": "PASS", "retried, no record": "pass", "libtest, records hold the test": "UNKNOWN",
+           "retried, records hold the test": "skip", "libtest, no --absent (the control)": "UNKNOWN",
+           "retried, no --absent (the control)": "fail"})
+    shutil.rmtree(rt, ignore_errors=True)
+    # A unit two jobs reported is rejected, and neither of its records lends a pass: with a
+    # uid 1000 pass beside a uid 1000 self-skip of the same test, the pass used to cover root's
+    # own self-skip, so root read PASS while uid 1000 read UNKNOWN (the reader's duplicate case).
+    for f in os.listdir(res):
+        path = os.path.join(res, f)
+        if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+            os.remove(path)
+    json.dump(gnx("root", ["ro"], ["a"]), open(os.path.join(res, "ab-root.json"), "w"))
+    json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+    json.dump(result("gv-builtins-uid1000", "pi-builtins", "uid1000", "PASS", 0, 1, passed=2,
+                     tests=[("a", 1.0), ("ro", 1.0)]), open(os.path.join(res, "ab-uid1000-dup.json"), "w"))
+    json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+    out = summary()[1]
+    check("a unit two jobs reported covers no peer's self-skip",
+          (all(f"| pi-builtins, nextest default profile, gVisor ({u}) | **UNKNOWN** |" in out for u in ("root", "uid 1000")),
+           "two jobs reported this unit" in out), (True, True))
+    for f in os.listdir(res):
+        path = os.path.join(res, f)
+        if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+            os.remove(path)
+    # `printed_absent` (both parsers write it) names each test whose output held an absence line. A line
+    # SKIP_MARKER does not select (text before the marker) makes the test a plain pass to every other
+    # rule, so its unit would read PASS on a test that says itself it checked less than its name. It
+    # reads UNKNOWN: an absence is read from a record of this run, and nothing recorded this one.
+    def put_printed(printed, recorded=None):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if not json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                continue
+            os.remove(path)
+        for w in GV_WHO:
+            r = result(f"gv-builtins-{w}", "pi-builtins", w, "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)],
+                       absent_lines={"ro": [recorded]} if recorded else {})
+            r["printed_absent"] = list(printed)
+            json.dump(r, open(os.path.join(res, f"ab-{w}.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+
+    open(known_file, "w").write("# none\n")
+    put_printed(["ro"])
+    check("a test that printed an absence line and recorded none leaves its unit UNKNOWN",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **UNKNOWN** |" in summary()[1],
+           "printed an absence line and recorded none" in summary()[1]), (True, True))
+    put_printed([])
+    check("  the same unit with nothing printed passes (the control)",
+          "| pi-builtins, nextest default profile, gVisor (root) | **PASS** |" in summary()[1], True)
+    open(known_file, "w").write(ab_entries)
+    put_printed(["ro"], recorded=ab_line)
+    check("  a test that printed the line and recorded it is read by its `absent:` entry, not by this rule",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **PASS** (1 absent) |" in summary()[1],
+           "printed an absence line and recorded none" in summary()[1]), (True, False))
+    open(known_file, "w").write("# none\n")
+    for f in os.listdir(res):
+        if json.load(open(os.path.join(res, f)))["row"].startswith(("gv-builtins", "builtins")):
+            os.remove(os.path.join(res, f))
+
+    # known-failures.txt refuses an `absent: ` entry that is not a proof: another row, no source, no
+    # `ABSENT: ` in its line, `*` for its unit, and a `skips: ` entry that reads an absence line.
+    def kf(text):
+        path = os.path.join(d, "kf-absent.txt")
+        open(path, "w").write(text)
+        try:
+            known_rows(path)
+            read_known_absent(path)
+            return "taken"
+        except SystemExit as e:
+            return str(e.code)
+
+    good = f"gv-set-root\troot\tpi-shell::process_signals\tt\t{ab_why}\t{ab_line}\n"
+    check("a sound `absent:` entry is taken", kf(good), "taken")
+    for name, text, want in (
+        ("a host row", good.replace("gv-set-root\troot", "set-root\troot"), "names a gVisor row"),
+        ("no source", good.replace(ab_why, "absent: gVisor dumps no core"), "cites the runtime's source"),
+        ("no release", good.replace(" at release-20261116.0", ""), "cites the runtime's source"),
+        ("no ABSENT: in the line", good.replace(ab_line, "core dumps: none here"), "is the probe's whole line"),
+        ("a `skips:` entry reading an absence", f"gv-set-root\troot\tpi-shell::process_signals\tt\tskips: x\t{ab_line}\n",
+         "never reads an absence line"),
+        ("a test with an `absent:` and a `skips:` entry",
+         good + "gv-set-root\troot\tpi-shell::process_signals\tt\tskips: x\tskipped: x\n", "has a `skips: `"),
+        ("a test with an `absent:` and a known-failure entry",
+         good + "gv-set-root\troot\tpi-shell::process_signals\tt\tflaky: x\n", "has a `skips: `"),
+    ):
+        check(f"known-failures.txt refuses an `absent:` entry: {name}", want in kf(text), True)
+    pf = os.path.join(d, "pf-absent.txt")
+    open(pf, "w").write(f"c::t\t{{case}}: {ab_line}\tw\tr\n")
+    try:
+        read_partial_skips(pf)
+        got = "taken"
+    except SystemExit as e:
+        got = str(e.code)
+    check("a partial-skip entry never reads an absence line", "never reads an absence line" in got, True)
+    for line in (ab_line, "ABSENT: FICLONE: Operation not supported (os error 95)"):
+        check(f"an absence line is a skip marker and a skip word: {line[:30]!r}",
+              (bool(SKIP_MARKER.search(line + "\n")), bool(SKIP_WORD.search(line))), (True, True))
+
+    # absent_records: a record ties to the one test whose name it is, and every way it cannot be read.
+    adir = os.path.join(d, "absent-dir")
+    os.makedirs(adir, exist_ok=True)
+    open(os.path.join(adir, "ro"), "w").write(ab_line)
+    check("a record ties to the one test of the unit whose name it is",
+          absent_records(adir, "gv-set-root", {"m::ro", "m::a"}), ({"m::ro": [ab_line]}, None))
+    check("a record whose name ties to no test cannot be read",
+          absent_records(adir, "gv-set-root", {"m::a"})[1], "the absence record 'ro' names 0 test(s) of the unit, not one")
+    check("a record whose name ties to two tests cannot be read",
+          absent_records(adir, "gv-set-root", {"m::ro", "n::ro"})[1],
+          "the absence record 'ro' names 2 test(s) of the unit, not one")
+    nodir = os.path.join(d, "no-absent-dir")
+    why = absent_records(nodir, "gv-set-root", set())[1]
+    check("a directory of records that cannot be read is named, with the component that failed",
+          (nodir in why, "No such file or directory" in why), (True, True))
+    check("a gVisor row's run that names no directory of records cannot be read",
+          absent_records(None, "gv-set-root", set()), (None, "the absence records were not named (no --absent DIR)"))
+    check("a host row's run names none and has none", absent_records(None, "set-root", set()), ({}, None))
+    # A record is the regular file the test wrote in the directory, never a link to one: a link to a
+    # file with the same line (another run's, another tree's) is no evidence that this run recorded it.
+    ldir = os.path.join(d, "absent-links")
+    os.makedirs(ldir, exist_ok=True)
+    outside = os.path.join(d, "outside-record")
+    open(outside, "w").write(ab_line)
+    os.symlink(outside, os.path.join(ldir, "ro"))
+    got = absent_records(ldir, "gv-set-root", {"m::ro"})
+    check("a record that is a link to a file outside the directory cannot be read, and is named",
+          (got[0], "never a link" in (got[1] or "")), (None, True))
+    os.remove(os.path.join(ldir, "ro"))
+    os.symlink(os.path.join(d, "no-such-record"), os.path.join(ldir, "ro"))
+    check("a dangling link cannot be read", absent_records(ldir, "gv-set-root", {"m::ro"})[0], None)
+    os.remove(os.path.join(ldir, "ro"))
+    os.link(outside, os.path.join(ldir, "ro"))
+    got = absent_records(ldir, "gv-set-root", {"m::ro"})
+    check("a record that is a second name of another file (two links) cannot be read",
+          (got[0], "2 link(s)" in (got[1] or "")), (None, True))
+    os.remove(os.path.join(ldir, "ro"))
+    os.mkdir(os.path.join(ldir, "ro"))
+    check("a record that is a directory cannot be read", absent_records(ldir, "gv-set-root", {"m::ro"})[0], None)
+    # The directory is read as the records are: a link at it, or above it, brings in another unit's
+    # records whole, and is refused by the path it stands at.
+    os.rmdir(os.path.join(ldir, "ro"))
+    real = os.path.join(d, "absent-real")
+    os.makedirs(real, exist_ok=True)
+    open(os.path.join(real, "ro"), "w").write(ab_line)
+    check("a real directory of records is read", absent_records(real, "gv-set-root", {"m::ro"}),
+          ({"m::ro": [ab_line]}, None))
+    dlink = os.path.join(d, "absent-dir-link")
+    if not os.path.lexists(dlink):
+        os.symlink(real, dlink)
+    got = absent_records(dlink, "gv-set-root", {"m::ro"})
+    check("a directory of records that is a link cannot be read, and the link is named",
+          (got[0], dlink in (got[1] or ""), "never a link" in (got[1] or "")), (None, True, True))
+    above = os.path.join(d, "absent-above-link")
+    if not os.path.lexists(above):
+        os.symlink(os.path.dirname(real), above)
+    check("a link above the directory cannot be read either",
+          absent_records(os.path.join(above, "absent-real"), "gv-set-root", {"m::ro"})[0], None)
+    # A record that is a named pipe with no writer would hold an ordinary open until the job's
+    # deadline: the open does not wait, and fstat refuses the pipe before anything is read.
+    fdir = os.path.join(d, "absent-fifo")
+    os.makedirs(fdir, exist_ok=True)
+    if not os.path.lexists(os.path.join(fdir, "ro")):
+        os.mkfifo(os.path.join(fdir, "ro"))
+    t0 = os.times().elapsed
+    got = absent_records(fdir, "gv-set-root", {"m::ro"})
+    took = os.times().elapsed - t0
+    check("a record that is a named pipe cannot be read, and the reader does not wait for a writer",
+          (got[0], "is no file of this run" in (got[1] or ""), took < 2), (None, True, True))
+    # A `skips: ` entry never reads an absence line, whatever its pattern matches: `{...}` reads any
+    # text, so an entry for an ordinary skip of the same test would pass a printed absence with no
+    # record. The entry still reads that ordinary skip (the control).
+    any_skip = {("set-root", "root", "u", "t"): [(literal_pattern("{message}"), "prior host exception", "{message}")]}
+    check("a `skips:` pattern that matches an absence line does not read it",
+          known_skip(any_skip, "set-root", "root", "u", "t", [ab_line]), None)
+    check("  the same entry reads an ordinary skip line of the test",
+          known_skip(any_skip, "set-root", "root", "u", "t", ["skipped: ordinary capability missing"]), "prior host exception")
+    check("  nor does it read an absence line beside an ordinary one",
+          known_skip(any_skip, "set-root", "root", "u", "t", ["skipped: ordinary capability missing", ab_line]), None)
+
     # The map-limit control needs each of its tests by name: a filter that selects nothing (the module
     # renamed or moved) exits 0 having run nothing, and must read UNKNOWN, not PASS.
-    def ctl(names):
+    ctl_absent = os.path.join(d, "ctl-absent")
+    os.makedirs(ctl_absent, exist_ok=True)
+
+    def ctl(names, absent_dir=ctl_absent):
         p = os.path.join(d, "ctl.log")
         ev = [{"type": "suite", "event": "started", "test_count": len(names)}]
         for n in names:
@@ -6064,7 +6813,7 @@ def selftest():
         ev.append({"type": "suite", "event": "ok", "passed": len(names), "failed": 0})
         with open(p, "w") as f:
             f.write("".join(json.dumps(e) + "\n" for e in ev))
-        return gv_control(p, "0", 1, "gv-orphan-root", "testkit::suites::orphan_jobs", "root")
+        return gv_control(p, "0", 1, "gv-orphan-root", "testkit::suites::orphan_jobs", "root", absent_dir=absent_dir)
     check("the map-limit control with each of its tests passes", ctl(list(ORPHAN_CONTROL_TESTS))["status"], "PASS")
     r = ctl([])
     check("a control whose filter selects nothing (the module renamed) is UNKNOWN",
@@ -8787,6 +9536,18 @@ def cmd_plant(what, tree):
     print(f"PLANT {what}: {path}:{at + len(new)}: {text}")
 
 
+def take_absent(args):
+    """ARGS without its `--absent DIR`, and DIR: the directory of absence records of the run the
+    command reads (gvisor-run.sh names one for every run of a unit on a gVisor row). None where the
+    command was given none, which is a host row's run."""
+    if "--absent" not in args:
+        return args, None
+    i = args.index("--absent")
+    if i + 1 >= len(args):
+        sys.exit("--absent takes the directory of the run's absence records")
+    return args[:i] + args[i + 2:], args[i + 1]
+
+
 def main(argv):
     if not argv:
         sys.exit(__doc__)
@@ -8800,12 +9561,15 @@ def main(argv):
     elif c == "windows-ts":
         cmd_windows_ts()
     elif c == "libtest":
-        print(json.dumps(parse_libtest(*a)))
+        a, absent_dir = take_absent(a)
+        print(json.dumps(parse_libtest(*a, absent_dir=absent_dir)))
     elif c == "nextest":
+        a, absent_dir = take_absent(a)
         junit, ex, secs, row, unit, who = a
-        print(json.dumps(parse_junit(junit, ex, secs, row, unit, who, (0,), (100,))))
+        print(json.dumps(parse_junit(junit, ex, secs, row, unit, who, (0,), (100,), absent_dir=absent_dir)))
     elif c == "gv-control":
-        print(json.dumps(gv_control(*a)))
+        a, absent_dir = take_absent(a)
+        print(json.dumps(gv_control(*a, absent_dir=absent_dir)))
     elif c == "bun":
         print(json.dumps(parse_bun(*a)))
     elif c == "bun-only-here":
@@ -8832,7 +9596,8 @@ def main(argv):
         for f in flaky_failed(*a):
             print(f)
     elif c == "retried":
-        print(record_retry(*a))
+        a, absent_dir = take_absent(a)
+        print(record_retry(*a, absent_dir=absent_dir))
     elif c == "junit-merge":
         print(f"{junit_merge(a[0], a[1:])} test cases in {a[0]}")
     elif c == "docs":
