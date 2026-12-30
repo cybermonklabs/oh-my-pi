@@ -783,7 +783,13 @@ import {
 	sessionMessagePersistenceKey,
 	TurnPersistenceIndex,
 } from "./turn-persistence";
-import { type ReplyEnd, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	FAILED_CALL_CONTINUE_SOURCES,
+	type ReplyEnd,
+	type TextOutputSink,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -4824,7 +4830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
 		this.agent.setRouteHook({
-			choose: signal => this.#chooseRunRoute(signal),
+			choose: (signal, pending) => this.#chooseRunRoute(signal, pending),
 			leaves: signal => this.#leavesRunRoute(signal),
 		});
 		this.addDisposer(() => this.agent.setRouteHook(undefined));
@@ -7845,6 +7851,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
 					if (msg.stopReason === "error") await this.#recovery.recordTurnIfDropped(msg);
+					// The error tail it skips also ends the hold of a fallback that failed for good (`retry.fallbackReturn`).
+					this.#recovery.endHoldOnSettledFailure(msg, compactionResult);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
@@ -19919,9 +19927,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The agent's route hook: which route serves the run about to start. The requested model as the only route is
-	 * answered at once, so such a run takes no asynchronous step for it.
+	 * answered at once, so such a run takes no asynchronous step for it. `pending` is the run's input no entry records
+	 * yet, which the early return of a session held on its fallback counts (`retry.fallbackReturn`).
 	 */
-	#chooseRunRoute(signal: AbortSignal): AgentRouteChoice | Promise<AgentRouteChoice> {
+	#chooseRunRoute(
+		signal: AbortSignal,
+		pending?: readonly AgentMessage[],
+	): AgentRouteChoice | Promise<AgentRouteChoice> {
 		this.#adoptHostModel();
 		const serving = this.model;
 		const requested = this.#requestedModel;
@@ -19935,10 +19947,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return { model: serving };
 		}
-		return this.#chooseFallibleRunRoute(signal);
+		return this.#chooseFallibleRunRoute(signal, pending);
 	}
 
-	async #chooseFallibleRunRoute(signal: AbortSignal): Promise<AgentRouteChoice> {
+	async #chooseFallibleRunRoute(signal: AbortSignal, pending?: readonly AgentMessage[]): Promise<AgentRouteChoice> {
 		if (
 			cfgRetryUsageAwareFallback.get(this.settings) &&
 			!this.#recovery.usageFallback &&
@@ -19951,11 +19963,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("Usage check before the route choice failed", { error: String(error) });
 			}
 		}
+		// A run that continues a failed call is routed as without the hold (`retry.fallbackReturn`), so the setting does
+		// not change where the call is retried.
+		const retriesFailedCall = [...(this.#activeAgentContinue?.coalescedSources ?? [])].some(source =>
+			FAILED_CALL_CONTINUE_SOURCES.has(source),
+		);
 		for (;;) {
 			this.#adoptHostModel();
 			const requested = this.#requestedModel;
 			if (!requested || signal.aborted) return { model: this.model! };
-			const request = this.#recovery.routeRequest(requested);
+			// The run's input counts toward the early return of a session held on its fallback (`retry.fallbackReturn`).
+			const request = this.#recovery.routeRequest(requested, undefined, {
+				pending,
+				hold: retriesFailedCall ? false : undefined,
+			});
 			const sole = this.#recovery.takeUsageFallback() ?? this.#router.soleServing(request);
 			const answer: RouteAnswer<RouteCandidate> = sole
 				? { kind: "model", candidate: sole, apiKey: undefined }
