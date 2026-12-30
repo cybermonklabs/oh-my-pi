@@ -27,6 +27,8 @@ import type {
 	SendUserInputResult,
 	WithdrawQueuedResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -166,6 +168,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			transformProviderContext?: AgentOptions["transformProviderContext"];
 			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
+			onAgentStart?: (prompt: string) => void;
 			advisorStreamFn?: StreamFn;
 			tools?: AgentTool[];
 			nativeJudge?: boolean;
@@ -196,13 +199,20 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 		let extensionRunner: ExtensionRunner | undefined;
 		const beforeCompact = options?.beforeCompact;
-		if (onInput || beforeCompact) {
+		const onAgentStart = options?.onAgentStart;
+		if (onInput || beforeCompact || onAgentStart) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
 					if (onInput) {
 						pi.on("input", async event => {
 							await onInput(event.text);
+							return undefined;
+						});
+					}
+					if (onAgentStart) {
+						pi.on("before_agent_start", event => {
+							onAgentStart(event.prompt);
 							return undefined;
 						});
 					}
@@ -2214,6 +2224,10 @@ describe("AgentSession tagged queue withdrawal", () => {
 		return { withdrawn: [{ tag: TAG, queue, state: "queued", message, companions: [] }], taken: [] };
 	}
 
+	function admittingCard(queue: Queue): WithdrawQueuedResult {
+		return { withdrawn: [{ tag: TAG, queue, state: "admitting", companions: [] }], taken: [] };
+	}
+
 	it("C4: a Stop that withdraws a person's returned card still delivers the other waiting cards, each once", async () => {
 		const { session, manager, mock, streamStarted } = await createParkedSession();
 		const running = session.prompt("first task");
@@ -2330,10 +2344,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				await session.waitForIdle();
 				expect(cardRows(manager)).toEqual([]);
 				expect(mock.calls).toHaveLength(busy ? 1 : 0);
-				expect(result).toEqual({
-					withdrawn: [{ tag: TAG, queue, state: "admitting", companions: [] }],
-					taken: [],
-				});
+				expect(result).toEqual(admittingCard(queue));
 			} finally {
 				release.resolve();
 				normalize.mockRestore();
@@ -2467,10 +2478,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await session.waitForIdle();
 			expect(cardRows(manager)).toEqual([]);
 			expect(mock.calls).toHaveLength(0);
-			expect(result).toEqual({
-				withdrawn: [{ tag: TAG, queue: "aside", state: "admitting", companions: [] }],
-				taken: [],
-			});
+			expect(result).toEqual(admittingCard("aside"));
 		} finally {
 			compacted.resolve();
 			compaction.mockRestore();
@@ -2479,13 +2487,15 @@ describe("AgentSession tagged queue withdrawal", () => {
 	});
 
 	function holdTurnSetup() {
-		const reached = Promise.withResolvers<void>();
+		const reached = Promise.withResolvers<AbortSignal>();
 		const release = Promise.withResolvers<void>();
-		const check = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
-			reached.resolve();
-			await release.promise;
-			return false;
-		});
+		const check = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(
+			async signal => {
+				reached.resolve(signal);
+				await release.promise;
+				return false;
+			},
+		);
 		return { reached: reached.promise, release: () => release.resolve(), restore: () => check.mockRestore() };
 	}
 
@@ -2518,10 +2528,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				await session.waitForIdle();
 				expect(cardRows(manager)).toEqual([]);
 				expect(mock.calls).toHaveLength(otherRun ? 1 : 0);
-				expect(result).toEqual({
-					withdrawn: [{ tag: TAG, queue, state: "admitting", companions: [] }],
-					taken: [],
-				});
+				expect(result).toEqual(admittingCard(queue));
 			} finally {
 				setup.release();
 				setup.restore();
@@ -2557,10 +2564,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await session.waitForIdle();
 			expect(cardRows(manager)).toEqual([]);
 			expect(mock.calls).toHaveLength(0);
-			expect(result).toEqual({
-				withdrawn: [{ tag: TAG, queue: "aside", state: "admitting", companions: [] }],
-				taken: [],
-			});
+			expect(result).toEqual(admittingCard("aside"));
 		} finally {
 			setup.release();
 			releaseSwitch.resolve();
@@ -2618,6 +2622,196 @@ describe("AgentSession tagged queue withdrawal", () => {
 				expect(result).toEqual(withdrawnCard("nextTurn"));
 			} finally {
 				release.resolve();
+				await running;
+			}
+		},
+	);
+
+	it.each(["not sent yet", "in flight", "failing"] as const)(
+		"C18: a withdrawal ends the preparation of a person's card whose memory recall is %s",
+		async recall => {
+			const agentStarts: string[] = [];
+			const { session, manager, mock } = await createSession([], undefined, false, {
+				onAgentStart: prompt => agentStarts.push(prompt),
+			});
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const recalls: { text: string; signal: AbortSignal | undefined }[] = [];
+			const backend: MemoryBackend = {
+				id: "mnemopi",
+				async start() {},
+				async buildDeveloperInstructions() {
+					return undefined;
+				},
+				async clear() {},
+				async enqueue() {},
+				async beforeAgentStartPrompt(_session, text, signal) {
+					recalls.push({ text, signal });
+					reached.resolve();
+					await release.promise;
+					return undefined;
+				},
+			};
+			const resolveBackend = spyOn(memoryBackend, "resolveMemoryBackend").mockImplementation(async () => {
+				if (recall === "in flight") return backend;
+				reached.resolve();
+				await release.promise;
+				if (recall === "failing") throw new Error("the memory backend did not load");
+				return backend;
+			});
+			const sending = session.sendCustomMessage(
+				{ customType: "bridge-card", content: TARGET, display: true, attribution: "user", tag: TAG },
+				{ triggerTurn: true },
+			);
+			try {
+				await reached.promise;
+				const result = withdraw(session, [TAG]);
+				release.resolve();
+				await expect(sending).resolves.toBe(false);
+				await session.waitForIdle();
+				expect(recalls.map(({ text, signal }) => [text, signal?.aborted])).toEqual(
+					recall === "in flight" ? [[TARGET, true]] : [],
+				);
+				expect(agentStarts).toEqual([]);
+				expect(cardRows(manager)).toEqual([]);
+				expect(mock.calls).toHaveLength(0);
+				expect(result).toEqual(admittingCard("steering"));
+			} finally {
+				release.resolve();
+				await sending.catch(() => {});
+				resolveBackend.mockRestore();
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "aside", busy: false },
+		{ deliverAs: "nextTurn", busy: true },
+	] as const)(
+		"C19: a withdrawal ends the usage check made for a card's turn ($deliverAs, sent during a run: $busy)",
+		async ({ deliverAs, busy }) => {
+			const streaming = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession([
+				async () => {
+					streaming.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+			]);
+			const running = busy ? session.prompt("first task") : undefined;
+			if (busy) await streaming.promise;
+			const setup = holdTurnSetup();
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			try {
+				release.resolve();
+				const signal = await setup.reached;
+				signal.addEventListener("abort", setup.release);
+				const result = withdraw(session, [TAG]);
+				expect(signal.aborted).toBe(true);
+				expect(await sending).toBe(false);
+				await running;
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual([]);
+				expect(mock.calls).toHaveLength(busy ? 1 : 0);
+				expect(result).toEqual(busy ? withdrawnCard("nextTurn") : admittingCard("aside"));
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending;
+				await running;
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "steer", queue: "steering" },
+		{ deliverAs: "aside", queue: "aside" },
+	] as const)(
+		"C20: a card that its turn's observer withdraws starts no turn ($deliverAs)",
+		async ({ deliverAs, queue }) => {
+			const { session, manager, mock } = await createSession([]);
+			const observed = Promise.withResolvers<void>();
+			let result: WithdrawQueuedResult | undefined;
+			session.setIrcWakeTurnObserver(() => {
+				result = withdraw(session, [TAG]);
+				return () => observed.resolve();
+			});
+			const claimed = await sendCard(session, deliverAs, TARGET, TAG);
+			session.setIrcWakeTurnObserver(undefined);
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
+			expect(claimed).toBe(false);
+			expect(result).toEqual(admittingCard(queue));
+			await observed.promise;
+		},
+	);
+
+	it("C21: a withdrawal takes back both copies of a card that wait in different queues", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			await sendCard(session, "steer", TARGET, TAG);
+			await sendCard(session, "nextTurn", TARGET, TAG);
+			const result = withdraw(session, [TAG]);
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+			await session.prompt("one more prompt");
+			expect(cardRows(manager)).toEqual([]);
+			expect(cardCounts(mock, -1)).toEqual([0, 0, 0]);
+			expect(result).toEqual({
+				withdrawn: [...withdrawnCard("steering").withdrawn, ...withdrawnCard("nextTurn").withdrawn],
+				taken: [],
+			});
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("C22: a card the model never sees keeps its tag in the session file and is not withdrawn", async () => {
+		const { session, manager, mock } = await createSession([]);
+		const sending = session.sendCustomMessage(
+			{ customType: "bridge-card", content: TARGET, display: true, excludeFromContext: true, tag: TAG },
+			{ triggerTurn: true },
+		);
+		expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+		await sending;
+		await session.prompt("one more prompt");
+		expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(cardCounts(mock, 0)).toEqual([0, 0, 0]);
+	});
+
+	it.each([{ own: false }, { own: true }])(
+		"C23: a withdrawal while a run waits out a rate limit (the card started that run: $own)",
+		async ({ own }) => {
+			const { session, manager, mock } = await createSession([
+				{ throw: "429 rate limit exceeded retry-after-ms=60000" },
+			]);
+			session.setAutoRetryEnabled(true);
+			const waiting = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "auto_retry_start") waiting.resolve();
+			});
+			const running = own ? sendCard(session, "aside", TARGET, TAG) : session.prompt("first task");
+			try {
+				await withTimeout(waiting.promise, 10_000, "the run did not wait for the rate limit");
+				if (!own) await sendCard(session, "aside", TARGET, TAG);
+				expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual(
+					own ? { withdrawn: [], taken: [] } : withdrawnCard("aside"),
+				);
+				await session.abort(interrupt);
+				await running;
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual(own ? [{ text: TARGET, tag: TAG }] : []);
+				expect(mock.calls).toHaveLength(1);
+			} finally {
+				unsubscribe();
+				if (session.isStreaming) await session.abort(interrupt);
 				await running;
 			}
 		},

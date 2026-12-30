@@ -11771,9 +11771,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The usage check of a run that starts at once: a prompt's, a triggered message's, or an automatic prompt's
 	 * ({@link #runUsageAwarePreflight}).
 	 */
-	async #runUsageAwarePreflightForNextModelCall(refusalEndsRun: boolean): Promise<boolean> {
+	async #runUsageAwarePreflightForNextModelCall(signal: AbortSignal, refusalEndsRun: boolean): Promise<boolean> {
 		if (this.#requestedRoutePending && !this.agent.state.isStreaming) await this.#serveRequestedModel();
-		const allowed = await this.#runUsageAwarePreflight(undefined, refusalEndsRun);
+		const allowed = await this.#runUsageAwarePreflight(signal, refusalEndsRun);
 		this.#usagePreflightReadyForNextModelCall = allowed;
 		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
 		return allowed;
@@ -15682,7 +15682,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (capRefuses) {
 				if (
 					!(await logger.time("prompt:usagePreflight", () =>
-						this.#runUsageAwarePreflightForNextModelCall(refusalEndsRun),
+						this.#runUsageAwarePreflightForNextModelCall(setupAbort.signal, refusalEndsRun),
 					))
 				)
 					return false;
@@ -15773,7 +15773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (keptModel && !checkedFirst) {
 				if (
 					!(await logger.time("prompt:usagePreflight", () =>
-						this.#runUsageAwarePreflightForNextModelCall(refusalEndsRun),
+						this.#runUsageAwarePreflightForNextModelCall(setupAbort.signal, refusalEndsRun),
 					))
 				)
 					return false;
@@ -17420,8 +17420,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = this.#beginTurnSetup();
+		// A withdrawal ends the message's own preparation, and no other work of the session.
+		options.inputAdmission?.signal.addEventListener("abort", () => setupAbort.abort(), { once: true });
 		let releaseOpener: (() => void) | undefined;
-		let runStartedMeanwhile = false;
+		let prepared = false;
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
@@ -17493,7 +17495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				let allowed: boolean;
 				try {
-					allowed = await this.#runUsageAwarePreflightForNextModelCall(true);
+					allowed = await this.#runUsageAwarePreflightForNextModelCall(setupAbort.signal, true);
 				} catch (error) {
 					return await keepAfterError(error);
 				}
@@ -17522,7 +17524,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// its own system prompt: the message goes to it as an aside, as an IRC wake's records do, and has a turn of
 			// its own if that run ends before taking it.
 			if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
-				runStartedMeanwhile = true;
 				if (!options?.callerKeepsMessage && !options.inputAdmission?.withdrawn) {
 					options.inputAdmission?.finish();
 					this.#turnRequestingAsides.add(message);
@@ -17536,9 +17537,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await keepWithoutTurn();
 				return false;
 			}
+			prepared = true;
+			const preparedRun = this.#preparedRun;
 			const messages = preparedMessages.length > 0 ? [message, ...preparedMessages] : [message];
 			// Kept-alive subagents have no task executor watching this turn; pooled turns own their yield contract.
 			observation = this.#workPoolYieldItems.length === 0 ? this.#startTurnObservation(messages) : undefined;
+			// The observer is an outside callback and can withdraw the message: no run has claimed it yet.
+			if (options.inputAdmission?.withdrawn) {
+				if (this.#preparedRun === preparedRun) this.#preparedRun = undefined;
+				return false;
+			}
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
@@ -17559,13 +17567,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.routeStop = this.#routeStopOfRunsFrom(firstRun);
 			return true;
 		} catch (error) {
+			if (options.inputAdmission?.withdrawn) return false;
 			turnError = error;
 			throw error;
 		} finally {
 			dispatched();
 			releaseOpener?.();
 			// The per-turn before_agent_start override lives only for this turn; a run that started meanwhile owns it.
-			if (!runStartedMeanwhile) this.#tools.clearTurnSystemPromptOverride();
+			if (prepared) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
 			this.#usageRefusal = undefined;

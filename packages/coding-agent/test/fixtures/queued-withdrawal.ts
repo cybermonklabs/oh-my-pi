@@ -74,8 +74,8 @@ export async function sendCard(
 	delivery: Delivery | "nextTurn",
 	text: string,
 	tag?: string,
-): Promise<void> {
-	await session.sendCustomMessage(
+): Promise<boolean> {
+	return session.sendCustomMessage(
 		{ customType: "bridge-card", content: text, display: true, tag },
 		{ deliverAs: delivery, triggerTurn: true },
 	);
