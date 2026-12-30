@@ -1,88 +1,121 @@
 import { performance } from "node:perf_hooks";
-import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils";
-
-export interface LoopWatchdogOptions {
-	/** How far ahead each probe tick is scheduled, in ms. Default 250. */
-	intervalMs?: number;
-	/** A tick later than this past its deadline counts as a block. Default 250. */
-	thresholdMs?: number;
-	/** Overshoot beyond this is suppressed only when the process burned negligible CPU. Default 60_000. */
-	sleepMs?: number;
-	/** Monotonic clock source; injectable for tests. Default `performance.now`. */
-	now?: () => number;
-	/** Process CPU time in ms; injectable for tests. Default `process.cpuUsage`. */
-	cpuNow?: () => number;
-	/** Timer source; injectable for tests. Default `setTimeout`. */
-	schedule?: (cb: () => void, ms: number) => LoopWatchdogTimer;
-}
+import { type LoopPhaseAttribution, logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils";
+import {
+	type PauseVerdict,
+	type PauseWitnessFactory,
+	type PauseWitnessLease,
+	productionPauseWitness,
+} from "./loop-pause-witness";
 
 /**
- * Timer handle the watchdog arms. `cancel`, when present, is invoked on stop()
- * so a stopped watchdog leaves no armed timer to wake the loop even once.
+ * The clock returns finite monotonic readings. The clock and scheduler return normally, and the
+ * scheduler delivers callbacks on a later turn. Timer, CPU and lease hooks run synchronously without
+ * logging, exiting, re-entering the watchdog lifecycle or changing the process-wide phase
+ * helper. The witness factory may re-enter the lifecycle.
  */
+export interface LoopWatchdogOptions {
+	/** How far ahead each probe is due, in ms. Default 50. */
+	intervalMs?: number;
+	/** Strict deadline overshoot required for admission, in ms. Default 200. Infinity disables admission. */
+	thresholdMs?: number;
+	/** Monotonic clock source. Default `performance.now`. */
+	now?: () => number;
+	/** Process CPU time in ms. Default `process.cpuUsage` converted to ms. */
+	cpuNow?: () => number;
+	/** One-shot timer source. Default `setTimeout`. */
+	schedule?: (cb: () => void, ms: number) => LoopWatchdogTimer;
+	/** Optional heartbeat evidence. An injected clock requires an explicit compatible factory. */
+	pauseWitness?: PauseWitnessFactory | null;
+}
+
 interface LoopWatchdogTimer {
 	unref?(): void;
 	cancel?(): void;
 }
 
-/**
- * Fraction of a missed interval that may be process CPU time while the gap is
- * still treated as system sleep. Keep this near zero: cgroup throttling and
- * scheduler contention can make a CPU-bound loop consume far less CPU than wall
- * time. One percent allows a little measurement/background jitter while erring
- * toward reporting a severe stall instead of hiding it.
- */
-const CPU_BUSY_RATIO = 0.01;
+interface TickTimer {
+	deadline: number;
+	handle?: LoopWatchdogTimer;
+}
 
-/** A late tick logged even inside a run of late ticks: a block long enough that a person notices it. */
-const LONG_BLOCK_MS = 1_000;
+interface WatchdogRun {
+	timer: TickTimer;
+	stallEndedAt?: number;
+	phaseDeadline?: number;
+	cpuAt: number;
+	cpuBaseline?: number;
+	lease?: PauseWitnessLease;
+}
+
+const CPU_WINDOW_MS = 1_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+const live = new Set<LoopWatchdog>();
+let finiteRuns = 0;
+let phaseOwner: LoopWatchdog | undefined;
+let exitListenerInstalled = false;
+let exiting = false;
+
+function guard<T>(operation: string, fn: () => T): T | undefined {
+	try {
+		return fn();
+	} catch (error) {
+		// A synchronous log sink can re-enter the lifecycle or terminate the process.
+		if (!exiting)
+			queueMicrotask(() => {
+				if (!exiting) logger.debug("ui.loop-watchdog-hook-failed", { operation, error });
+			});
+		return undefined;
+	}
+}
+
+function releaseLease(run: WatchdogRun): void {
+	const lease = run.lease;
+	run.lease = undefined;
+	if (lease) guard("witness.release", () => lease.release());
+}
+
+function cancelTimer(timer: TickTimer): void {
+	guard("timer.cancel", () => timer.handle?.cancel?.());
+}
 
 /**
- * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
- * with that target recorded as its deadline; a tick that fires `thresholdMs`
- * past its deadline means the loop was blocked that long. A run of late ticks
- * is logged once, on its rising edge (deduped via `#wasBlocked`), except that a
- * tick late by {@link LONG_BLOCK_MS} or more is always logged: back-to-back
- * blocks a person notices are separate blocks, and the first must not hide the
- * next. Attribution via
- * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
- * deadline. A phase is named, with `phaseMs`, only when its total outweighs all
- * unlabeled time in that late window; otherwise the block remains "unknown".
+ * By default, the watchdog schedules a probe 50 ms ahead on the runtime’s monotonic clock. It
+ * emits one `ui.loop-blocked` warning for each observed timer gap whose overshoot exceeds the
+ * threshold, 200 ms by default. This includes gaps observed in `stop()` and at orderly exit.
+ * `blockedMs` is the full overshoot rounded to milliseconds. One gap can include several blocks.
+ * `cpuMs` describes process CPU consumption and can cover other threads and time outside the gap.
  *
- * The handle is `unref`'d so the probe never keeps the process alive, and stop()
- * cancels the armed timer when the handle exposes `cancel` (the default
- * `setTimeout` handle does, via `clearTimeout`). The `#generation` guard remains
- * as a fallback for injected handles that cannot cancel.
+ * `pause: "possible"` means a recorded worker heartbeat gap longer than the threshold overlapped
+ * the measured timer gap. `possiblePauseMs` is a lower bound on that overlap, rounded down.
+ * Worker scheduling delays can also produce this marker. `pause: "unknown"` means evidence was
+ * insufficient. With `pause` omitted, the record covered both ends and ruled out overlap with its
+ * recorded stretches. A short stop inside a longer gap can leave no recorded stretch. Pause
+ * evidence never deducts time from `blockedMs`.
  *
- * A long overshoot is classified by CPU time rather than by duration. System
- * sleep and a CPU-bound wedge both produce an arbitrarily large gap, so duration
- * alone cannot tell them apart, and suppressing on duration discards exactly the
- * worst stalls. Only a gap the process spent negligible CPU on is treated as
- * sleep. CPU accounting is process-wide, so worker activity errs toward logging.
+ * On Linux, the clock excludes host suspend. The watchdog measures a post-resume wait on that
+ * same clock. A verified clock that advances during suspend uses the ordinary evidence rules.
+ * Exit delivery depends on an enabled, working transport and an exit handler that runs to completion.
  */
 export class LoopWatchdog {
-	#intervalMs: number;
-	#thresholdMs: number;
-	#sleepMs: number;
-	#now: () => number;
-	#cpuNow: () => number;
-	#schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
-	#expected = 0;
-	#expectedCpu = 0;
-	#wasBlocked = false;
-	// When the most recent late tick ran — the moment a detected block ended.
-	#stallEndedAt = Number.NEGATIVE_INFINITY;
-	#running = false;
-	// Bumped by stop(); each scheduled tick captures the generation it was armed
-	// under and no-ops if it no longer matches, so a start()→stop()→start() cycle
-	// cannot leave the pre-stop timer chain rescheduling itself in parallel.
-	#generation = 0;
-	#handle: LoopWatchdogTimer | undefined;
+	readonly #intervalMs: number;
+	readonly #thresholdMs: number;
+	readonly #graceMs: number;
+	readonly #now: () => number;
+	readonly #cpuNow: () => number;
+	readonly #schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
+	readonly #witnessFactory: PauseWitnessFactory | null;
+	#run: WatchdogRun | undefined;
 
 	constructor(options: LoopWatchdogOptions = {}) {
-		this.#intervalMs = options.intervalMs ?? 250;
-		this.#thresholdMs = options.thresholdMs ?? 250;
-		this.#sleepMs = options.sleepMs ?? 60_000;
+		const { intervalMs = 50, thresholdMs = 200 } = options;
+		this.#intervalMs = intervalMs;
+		this.#thresholdMs = thresholdMs;
+		this.#graceMs = options.thresholdMs ?? 250;
+		if (!Number.isFinite(this.#intervalMs) || this.#intervalMs <= 0) {
+			throw new RangeError("intervalMs must be finite and positive");
+		}
+		if (typeof thresholdMs !== "number" || !(thresholdMs > 0)) throw new RangeError("thresholdMs must be positive");
 		this.#now = options.now ?? (() => performance.now());
 		this.#cpuNow =
 			options.cpuNow ??
@@ -94,86 +127,228 @@ export class LoopWatchdog {
 			options.schedule ??
 			((cb, ms) => {
 				const timer = setTimeout(cb, ms);
-				return { unref: () => timer.unref?.(), cancel: () => clearTimeout(timer) };
+				return { unref: () => timer.unref(), cancel: () => clearTimeout(timer) };
 			});
+		this.#witnessFactory =
+			options.pauseWitness !== undefined ? options.pauseWitness : options.now ? null : productionPauseWitness;
 	}
 
 	start(): void {
-		if (this.#running) return;
-		this.#running = true;
-		this.#wasBlocked = false;
-		this.#stallEndedAt = Number.NEGATIVE_INFINITY;
-		this.#armTick();
+		if (this.#run || exiting) return;
+		const now = this.#now();
+		const timer = { deadline: now + this.#intervalMs };
+		const run: WatchdogRun = { timer, cpuAt: now };
+		this.#run = run;
+		live.add(this);
+		if (this.#thresholdMs === Infinity) {
+			this.#scheduleTick(run, timer);
+			return;
+		}
+		finiteRuns++;
+		const priorOwner = phaseOwner;
+		if (!exitListenerInstalled) {
+			exitListenerInstalled = true;
+			const registered = guard("exit.listen", () => {
+				process.on("exit", LoopWatchdog.#onExit);
+				return true;
+			});
+			// Let a later start register again rather than leave orderly-exit capture off.
+			if (!registered) exitListenerInstalled = false;
+			// A `newListener` observer runs inside registration and can stop or replace this run or start a newer one.
+			if (this.#run !== run) return;
+		}
+		// A newer run started during registration keeps the phase window.
+		if (phaseOwner === priorOwner) {
+			phaseOwner = this;
+			this.#armPhase(run);
+		}
+		run.cpuBaseline = this.#readCpu();
+		this.#scheduleTick(run, timer);
+
+		const factory = this.#witnessFactory;
+		if (!factory) return;
+		const lease = guard("witness.create", () =>
+			factory({ intervalMs: this.#intervalMs, thresholdMs: this.#thresholdMs, now: this.#now }),
+		);
+		if (this.#run === run) run.lease = lease;
+		else if (lease) guard("witness.release", () => lease.release());
 	}
 
 	stop(): void {
-		// Attribution state is process-global: a watchdog that is not running must not disarm another's window.
-		if (!this.#running) return;
-		this.#running = false;
-		this.#wasBlocked = false;
-		this.#stallEndedAt = Number.NEGATIVE_INFINITY;
-		this.#generation++;
-		this.#handle?.cancel?.();
-		this.#handle = undefined;
-		resetLoopPhaseWindow();
+		const run = this.#run;
+		if (!run) return;
+		const finite = this.#thresholdMs !== Infinity;
+		const observed = finite ? this.#now() : undefined;
+		const ownsPhase = phaseOwner === this;
+		this.#detach(run);
+		live.delete(this);
+		if (finite && --finiteRuns === 0) queueMicrotask(LoopWatchdog.#removeExitListener);
+
+		const fields = this.#captureTerminal(run, observed, ownsPhase);
+		cancelTimer(run.timer);
+		releaseLease(run);
+		if (ownsPhase) LoopWatchdog.#promotePhase();
+		if (fields) logger.warn("ui.loop-blocked", fields);
 	}
 
-	/**
-	 * Whether the loop is blocked right now — the armed tick is already more
-	 * than `thresholdMs` overdue — or a detected block ended within the last
-	 * `thresholdMs`. Input read at such a moment may be keystrokes the block
-	 * batched into one read. Resolves both orders in which a resumed loop can
-	 * run the late tick and the queued stdin read. A suspended-process gap is
-	 * not a stall, and a stopped watchdog never reports one.
-	 */
+	/** Whether the probe is overdue or a recent admitted tick may have batched keystrokes. */
 	isStalled(): boolean {
-		if (!this.#running) return false;
+		const run = this.#run;
+		if (!run || this.#thresholdMs === Infinity) return false;
 		const now = this.#now();
-		if (now - this.#stallEndedAt <= this.#thresholdMs) return true;
-		const overdueMs = now - this.#expected;
-		return overdueMs > this.#thresholdMs && !this.#isSuspension(overdueMs, this.#cpuNow() - this.#expectedCpu);
+		return (
+			this.#admits(run.timer.deadline, now) ||
+			(run.stallEndedAt !== undefined && now - run.stallEndedAt <= this.#graceMs)
+		);
 	}
 
-	/** A long gap the process spent negligible CPU on: it was suspended, not blocked. */
-	#isSuspension(blockedMs: number, cpuMs: number): boolean {
-		return blockedMs > this.#sleepMs && cpuMs < blockedMs * CPU_BUSY_RATIO;
+	#admits(deadline: number, observed: number): boolean {
+		return observed - deadline > this.#thresholdMs;
 	}
 
-	#armTick(): void {
-		const generation = this.#generation;
-		this.#expected = this.#now() + this.#intervalMs;
-		resetLoopPhaseWindow(this.#expected, this.#now);
-		this.#expectedCpu = this.#cpuNow();
-		this.#handle = this.#schedule(() => this.#tick(generation), this.#intervalMs);
-		this.#handle.unref?.();
+	#scheduleTick(run: WatchdogRun, timer: TickTimer): void {
+		const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, timer.deadline - this.#now()));
+		const handle = this.#schedule(() => this.#tick(run, timer), delay);
+		timer.handle = handle;
+		guard("timer.unref", () => handle.unref?.());
 	}
 
-	#tick(generation: number): void {
-		if (!this.#running || generation !== this.#generation) return;
-		const now = this.#now();
-		const blockedMs = now - this.#expected;
-		const cpuMs = this.#cpuNow() - this.#expectedCpu;
-		// Consume every valid tick, even without a warning, so no phase carries
-		// forward into a later, phase-less block.
-		const phase = takeLoopPhaseAttribution(now);
-		if (blockedMs > this.#thresholdMs) {
-			if (this.#isSuspension(blockedMs, cpuMs)) {
-				this.#wasBlocked = false;
-			} else {
-				this.#stallEndedAt = now;
-				if (!this.#wasBlocked || blockedMs >= LONG_BLOCK_MS) {
-					this.#wasBlocked = true;
-					logger.warn("ui.loop-blocked", {
-						blockedMs: Math.round(blockedMs),
-						cpuMs: Math.round(cpuMs),
-						phase: phase?.label ?? "unknown",
-						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
-					});
-				}
+	#tick(run: WatchdogRun, timer: TickTimer): void {
+		if (this.#run !== run || run.timer !== timer) return;
+		const observed = this.#now();
+		const { deadline } = timer;
+		const early = observed < deadline;
+		const nextDeadline = early ? deadline : observed + this.#intervalMs;
+		const successor = { deadline: nextDeadline };
+		run.timer = successor;
+		this.#scheduleTick(run, successor);
+		if (this.#thresholdMs === Infinity) return;
+		if (early) return;
+
+		const admitted = this.#admits(deadline, observed);
+		if (admitted) run.stallEndedAt = observed;
+		const phase = this.#takePhase(run, deadline, observed, phaseOwner === this);
+		if (phaseOwner === this) this.#armPhase(run);
+		if (!admitted) {
+			if (observed - run.cpuAt >= CPU_WINDOW_MS) {
+				run.cpuBaseline = this.#readCpu();
+				run.cpuAt = observed;
 			}
-		} else {
-			this.#wasBlocked = false;
+			return;
 		}
-		this.#armTick();
+		const fields = this.#capture(run, deadline, observed, phase, nextDeadline);
+		logger.warn("ui.loop-blocked", fields);
+	}
+
+	#captureTerminal(
+		run: WatchdogRun,
+		observed: number | undefined,
+		ownsPhase: boolean,
+	): Record<string, unknown> | undefined {
+		const { deadline } = run.timer;
+		if (observed === undefined || !this.#admits(deadline, observed)) return undefined;
+		const phase = this.#takePhase(run, deadline, observed, ownsPhase);
+		return this.#capture(run, deadline, observed, phase);
+	}
+
+	#capture(
+		run: WatchdogRun,
+		deadline: number,
+		observed: number,
+		phase: LoopPhaseAttribution | undefined,
+		nextDeadline?: number,
+	): Record<string, unknown> {
+		const blockedMs = observed - deadline;
+		const cpuSample = this.#readCpu();
+		const cpuMs = cpuSample !== undefined && run.cpuBaseline !== undefined ? cpuSample - run.cpuBaseline : undefined;
+		if (nextDeadline !== undefined) {
+			run.cpuBaseline = cpuSample;
+			run.cpuAt = observed;
+		}
+		const lease = run.lease;
+		let verdict: PauseVerdict = { pause: "unknown" };
+		if (lease) {
+			verdict =
+				guard("witness.classify", () =>
+					nextDeadline === undefined
+						? lease.classifySnapshot(deadline, observed)
+						: lease.classifyTick(deadline, observed, nextDeadline),
+				) ?? verdict;
+		}
+		return {
+			blockedMs: Math.round(blockedMs),
+			...(cpuMs !== undefined && Number.isFinite(cpuMs) && cpuMs >= 0 ? { cpuMs: Math.round(cpuMs) } : {}),
+			phase: phase?.label ?? "unknown",
+			...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
+			...(verdict.pause === undefined ? {} : verdict),
+		};
+	}
+
+	#readCpu(): number | undefined {
+		const ms = guard("cpuNow", this.#cpuNow);
+		return ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+	}
+
+	#armPhase(run: WatchdogRun): void {
+		const { deadline } = run.timer;
+		const handover = this.#now();
+		run.phaseDeadline = guard("phase.reset", () => {
+			resetLoopPhaseWindow(Math.max(deadline, handover), this.#now);
+			return handover <= deadline ? deadline : undefined;
+		});
+	}
+
+	#takePhase(
+		run: WatchdogRun,
+		deadline: number,
+		observed: number,
+		ownsPhase: boolean,
+	): LoopPhaseAttribution | undefined {
+		if (ownsPhase && run.phaseDeadline === deadline) {
+			return guard("phase.take", () => takeLoopPhaseAttribution(observed));
+		}
+	}
+
+	#detach(run: WatchdogRun): void {
+		this.#run = undefined;
+		run.stallEndedAt = undefined;
+	}
+
+	static #promotePhase(): void {
+		phaseOwner = undefined;
+		for (const watchdog of live) if (watchdog.#thresholdMs !== Infinity) phaseOwner = watchdog;
+		if (phaseOwner) phaseOwner.#armPhase(phaseOwner.#run!);
+		else guard("phase.disarm", () => resetLoopPhaseWindow());
+	}
+
+	static #removeExitListener(): void {
+		if (finiteRuns === 0 && exitListenerInstalled) {
+			process.removeListener("exit", LoopWatchdog.#onExit);
+			exitListenerInstalled = false;
+		}
+	}
+
+	static #onExit(): void {
+		if (exiting) return;
+		exiting = true;
+		const owner = phaseOwner;
+		const snapshots = Array.from(live)
+			.reverse()
+			.map(watchdog => ({
+				watchdog,
+				run: watchdog.#run!,
+				observed: watchdog.#thresholdMs !== Infinity ? watchdog.#now() : undefined,
+			}));
+		for (const { watchdog, run } of snapshots) watchdog.#detach(run);
+		live.clear();
+		finiteRuns = 0;
+		const records = snapshots.map(({ watchdog, run, observed }) =>
+			watchdog.#captureTerminal(run, observed, watchdog === owner),
+		);
+		for (const { run } of snapshots) cancelTimer(run.timer);
+		phaseOwner = undefined;
+		if (owner) guard("phase.disarm", () => resetLoopPhaseWindow());
+		for (const { run } of snapshots) releaseLease(run);
+		for (const fields of records) if (fields) logger.warn("ui.loop-blocked", fields);
 	}
 }
