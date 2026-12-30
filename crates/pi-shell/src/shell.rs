@@ -663,7 +663,7 @@ async fn await_run<T>(
 		task.abort();
 		let _ = (&mut *task).await;
 	}
-	let result = stopped_result(reason, deadline.output_dropped(), ended.is_none());
+	let result = stopped_result(reason, false, ended.is_none());
 	Err(Box::new(Stopped { result, ended }))
 }
 
