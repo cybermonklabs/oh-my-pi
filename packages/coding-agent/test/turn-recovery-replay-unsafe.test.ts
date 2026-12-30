@@ -12,6 +12,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
@@ -76,13 +77,15 @@ function createHost(
 	const agentState = { messages: options.messages ?? [] };
 	// The session's router: the record site asks it which route the next run takes and records the failed one.
 	const router = new ModelRouter({ registry: modelRegistry, settings });
+	const agent = {
+		state: agentState,
+		replaceMessages(messages: AgentMessage[]) {
+			agentState.messages = messages;
+		},
+	} as never;
 	return {
-		agent: {
-			state: agentState,
-			replaceMessages(messages: AgentMessage[]) {
-				agentState.messages = messages;
-			},
-		} as never,
+		agent,
+		conversation: new ConversationEdits(agent, () => {}),
 		sessionManager: {
 			getLastModelChangeRole: () => options.lastModelChangeRole,
 			getBranch: () => [],

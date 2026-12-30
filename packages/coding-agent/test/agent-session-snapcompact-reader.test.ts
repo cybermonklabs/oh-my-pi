@@ -36,6 +36,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1020,6 +1021,7 @@ describe("snapcompact archive read by another model", () => {
 		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			model: () => gpt,
 			messages: () => agent.state.messages,

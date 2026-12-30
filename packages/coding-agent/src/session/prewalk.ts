@@ -28,8 +28,8 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
-import type { CommittedRoute } from "./selection";
-import type { SessionManager } from "./session-manager";
+import type { CommittedRoute, ConversationEdits } from "./selection";
+import type { ServedSessionManager } from "./session-manager";
 import { cfgPrewalkAuto } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
 const PREWALK_CHECKLIST_MESSAGE_TYPE = "prewalk-checklist";
@@ -75,8 +75,15 @@ function isPrewalkImplementationAction(result: ToolResultMessage): boolean {
 
 /** Capabilities the prewalk coordinator borrows from its owning session. */
 export interface PrewalkCoordinatorHost {
+	/** Read the conversation here; edit it through {@link conversation}. */
 	agent: Agent;
-	sessionManager: SessionManager;
+	/**
+	 * The one path for an edit of the agent's conversation that keeps the session's selection (INFRA-3570 plan section
+	 * 4): each replace moves the commit point's conversation generation.
+	 */
+	conversation: ConversationEdits;
+	/** The session's manager: its selection records are its commit point's, so the record methods are not on it. */
+	sessionManager: ServedSessionManager;
 	settings: Settings;
 	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
@@ -783,7 +790,7 @@ export class PrewalkCoordinator {
 		}
 		const stateMessages = this.#host.agent.state.messages;
 		const filtered = stateMessages.filter(message => !isPrewalkPlanNudge(message));
-		if (filtered.length !== stateMessages.length) this.#host.agent.replaceMessages(filtered);
+		if (filtered.length !== stateMessages.length) this.#host.conversation.replace(filtered, "plan-nudge");
 		// Delivered continuations are persisted history; only pending ones can be canceled.
 		const isPendingNudge = (message: AgentMessage): boolean =>
 			isPrewalkPlanNudge(message) ||

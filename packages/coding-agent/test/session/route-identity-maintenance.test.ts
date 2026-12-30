@@ -22,6 +22,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import type { SelectionOutcome, Ticket } from "@oh-my-pi/pi-coding-agent/session/selection/types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -168,6 +169,7 @@ describe("session maintenance compares models by serving route, API included", (
 		};
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager,
 			settings,
 			modelRegistry,

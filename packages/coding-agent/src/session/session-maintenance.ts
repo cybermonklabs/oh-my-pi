@@ -173,7 +173,7 @@ import {
 	getReadableCompactionEntry,
 	modelContextReducer,
 } from "./session-context";
-import type { SelectionIntent, SelectionOutcome, Ticket } from "./selection";
+import type { ConversationEdits, SelectionIntent, SelectionOutcome, Ticket } from "./selection";
 import {
 	type CompactionEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
@@ -181,7 +181,7 @@ import {
 	type SessionEntry,
 } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { ServedSessionManager, SessionContextBuildOptions } from "./session-manager";
 import type { SessionRequestPath, SessionRequestTicket } from "./session-request-census";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
@@ -670,8 +670,16 @@ export interface RouteFitRequest {
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
+	/** Read the conversation here; edit it through {@link conversation}. */
 	agent: Agent;
-	sessionManager: SessionManager;
+	/**
+	 * The one path for an edit of the agent's conversation that keeps the session's selection (INFRA-3570 plan section
+	 * 4): each replace moves the commit point's conversation generation, so a selection prepared before it prepares
+	 * again.
+	 */
+	conversation: ConversationEdits;
+	/** The session's manager: its selection records are its commit point's, so the record methods are not on it. */
+	sessionManager: ServedSessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
@@ -5010,7 +5018,7 @@ export class SessionMaintenance {
 					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
 					markReplyLeftOut(marked);
 					copyCompactionSummaryEntry(marked, message);
-					this.#host.agent.replaceMessages(messages.with(index, marked));
+					this.#host.conversation.replace(messages.with(index, marked), "checkCompaction");
 				}
 			}
 			return COMPACTION_CHECK_NONE;
@@ -6619,7 +6627,10 @@ export class SessionMaintenance {
 			// Re-read after the awaits: the agent may have appended messages meanwhile.
 			const agentMessages = this.#host.agent.state.messages;
 			if (agentMessages.some(message => replacements.has(message))) {
-				this.#host.agent.replaceMessages(agentMessages.map(message => replacements.get(message) ?? message));
+				this.#host.conversation.replace(
+					agentMessages.map(message => replacements.get(message) ?? message),
+					"renderArchiveForModel",
+				);
 			}
 			if (activeMessages) {
 				let changed = false;
@@ -6925,7 +6936,8 @@ export class SessionMaintenance {
 		if (journal.copiedFrom) {
 			const messages = agent.state.messages;
 			const moved = messages.map(message => this.#copiedSummary(message, journal) ?? message);
-			if (moved.some((message, index) => message !== messages[index])) agent.replaceMessages(moved);
+			if (moved.some((message, index) => message !== messages[index]))
+				this.#host.conversation.replace(moved, "followJournalCopy");
 		}
 		this.#followedMessages = new WeakRef(agent.state.messages);
 	}
@@ -8691,7 +8703,7 @@ export class SessionMaintenance {
 					lastAssistant.stopReason === "error" ||
 					(reason === "incomplete" && lastAssistant.stopReason === "length");
 				if (shouldDrop) {
-					this.#host.agent.replaceMessages(messages.slice(0, -1));
+					this.#host.conversation.replace(messages.slice(0, -1), "commitAutoCompactionResult");
 					this.#host.rebaseAfterCompaction();
 				}
 			}
@@ -8907,7 +8919,7 @@ export class SessionMaintenance {
 					const shouldDrop =
 						lastAssistant.stopReason === "error" ||
 						(reason === "incomplete" && lastAssistant.stopReason === "length");
-					if (shouldDrop) this.#host.agent.replaceMessages(messages.slice(0, -1));
+					if (shouldDrop) this.#host.conversation.replace(messages.slice(0, -1), "runAutoShake");
 				}
 				this.#host.scheduleAgentContinue({
 					source: "shake-retry",

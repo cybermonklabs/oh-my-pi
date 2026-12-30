@@ -31,7 +31,8 @@ import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type:
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import type { ConversationEdits } from "./selection/conversation";
+import type { ServedSessionManager } from "./session-manager";
 import { TtsrToolInspector, toolArgumentsText } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
@@ -82,8 +83,15 @@ interface TtsrInterruption {
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
+	/** Read the conversation here; edit it through {@link conversation}. */
 	agent: Agent;
-	sessionManager: SessionManager;
+	/**
+	 * The one path for an edit of the agent's conversation that keeps the session's selection (INFRA-3570 plan section
+	 * 4): each replace moves the commit point's conversation generation.
+	 */
+	conversation: ConversationEdits;
+	/** The session's manager: its selection records are its commit point's, so the record methods are not on it. */
+	sessionManager: ServedSessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	/** Schedules a post-prompt task; the session's returns the task's promise. */
@@ -806,7 +814,7 @@ export class TtsrCoordinator {
 						}
 						let followsDroppedResult = false;
 						const droppedTurns: AgentMessage[] = [];
-						this.#host.agent.replaceMessages(
+						this.#host.conversation.replace(
 							messages.filter((message, index) => {
 								if (index === targetAssistantIndex) {
 									droppedTurns.push(message);
@@ -828,6 +836,7 @@ export class TtsrCoordinator {
 								if (emptyAborted) droppedTurns.push(message);
 								return !emptyAborted;
 							}),
+							"handleMatches",
 						);
 						// No later live request holds a dropped turn and no retry answers it, whatever row the session
 						// stores after it: record the drop, so a rebuild drops the turn too.

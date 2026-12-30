@@ -779,12 +779,13 @@ export class ModelControls {
 	}
 
 	/**
-	 * Set the thinking level, committed in this step through the session's commit point: `auto` enables per-turn
-	 * classification ({@link effortChange}). A `selection: "explicit"` choice (a person's or an extension's) ends a
-	 * prewalk hand-off in its commit; an automatic one (a recovery, a keyword) does not. Only a change is recorded,
-	 * announced and, with `persist`, saved as the global default. Returns whether the choice committed.
+	 * Select the thinking level: an effort-only intent the session's commit point commits in this step (the controls
+	 * hold no writer, design section 5; `auto` enables per-turn classification, {@link effortChange}). A
+	 * `selection: "explicit"` choice (a person's or an extension's) ends a prewalk hand-off in its commit; an automatic
+	 * one (a recovery, a keyword) does not. Only a change is recorded, announced and, with `persist`, saved as the
+	 * global default. Returns whether the choice committed.
 	 */
-	setThinkingLevel(
+	selectThinkingLevel(
 		level: ConfiguredThinkingLevel | undefined,
 		persist: boolean = false,
 		selection: "explicit" | "automatic" = "explicit",
@@ -833,7 +834,7 @@ export class ModelControls {
 		const nextLevel = levels[nextIndex];
 		if (!nextLevel) return undefined;
 
-		return this.setThinkingLevel(nextLevel) ? nextLevel : undefined;
+		return this.selectThinkingLevel(nextLevel) ? nextLevel : undefined;
 	}
 
 	/** Timeout (ms) for per-turn auto-thinking classification before falling back. */
@@ -985,7 +986,7 @@ export class ModelControls {
 		}
 		if (!this.#shouldLowerPinnedEffort(level)) return false;
 		// An automatic choice: a keyword or an input's effort keeps a prewalk hand-off.
-		this.setThinkingLevel(level, false, "automatic");
+		this.selectThinkingLevel(level, false, "automatic");
 		return true;
 	}
 
@@ -1022,7 +1023,7 @@ export class ModelControls {
 
 	/**
 	 * The thinking state captured by {@link snapshotThinkingState}, fitted to the current model and the effort
-	 * ceiling as {@link setThinkingLevel} fits a level: a rollback that kept a model the user picked meanwhile lands
+	 * ceiling as {@link selectThinkingLevel} fits a level: a rollback that kept a model the user picked meanwhile lands
 	 * the snapshot on a model it was not taken on. Returned with whether it changes the session's state and what a
 	 * change records and announces; nothing is written.
 	 */

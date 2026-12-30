@@ -683,7 +683,8 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 		expect(session.providerSessionState.size).toBe(0);
-		expect(session.sessionManager).toBe(currentSessionManager);
+		// The session serves the manager it holds; the identity is compared as the plain manager it was seeded with.
+		expect<SessionManager>(session.sessionManager).toBe(currentSessionManager);
 		expect(session.sessionFile).toBe(sessionFile);
 		expectAssistantReplayMetadataSanitized(findRuntimeAssistant(session, "Unreadable assistant snapshot"));
 	});

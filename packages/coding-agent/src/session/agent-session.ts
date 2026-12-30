@@ -1870,7 +1870,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#instanceId;
 	}
 	readonly agent: Agent;
-	readonly sessionManager: SessionManager;
+	/**
+	 * The manager this session serves. Its selection records are its commit point's (`claimSelectionRecords`), so its
+	 * record methods are not on this type: a selection goes through {@link select}. Seed records before the session
+	 * serves the manager (`SessionManager` itself keeps them).
+	 */
+	readonly sessionManager: ServedSessionManager;
 	/** The session manager's rollbacks when this session was built (see `dispose`'s `onFinalUsage`). */
 	readonly #rollbacksAtStart: number;
 	readonly settings: Settings;
@@ -4342,7 +4347,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(previous, next) =>
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
-		this.sessionManager = config.sessionManager;
+		// The manager this session serves: from the claim below its selection records are written only through the commit
+		// point, so its record methods are not on the type the session and its hosts hold (plan section 2).
+		this.sessionManager = config.sessionManager as ServedSessionManager;
 		this.#rollbacksAtStart = config.sessionManager.rollbackCount();
 		// Only a recorded approval may turn a draft file into an execution reference, and a reference the loaded branch
 		// carries goes out no second time.
@@ -4430,6 +4437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
 			agent: this.agent,
+			conversation: this.#commitPoint.conversation,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.#requestedModel ?? this.#model,
@@ -4513,7 +4521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			sessionManager: this.sessionManager as ServedSessionManager,
+			sessionManager: this.sessionManager,
 			providerSessionState: this.#providerSessionState,
 			// A person's model and effort controls act on the requested model: a route's effort is fitted per run.
 			model: () => this.#requestedModel ?? this.#model,
@@ -4573,6 +4581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
+			conversation: this.#commitPoint.conversation,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
@@ -4586,7 +4595,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel,
 			configuredThinkingLevel: () => this.#models.configuredThinkingLevel(),
 			// A recovery's level is an automatic choice: it keeps a prewalk hand-off.
-			setThinkingLevel: level => this.#models.setThinkingLevel(level, false, "automatic"),
+			setThinkingLevel: level => this.#models.selectThinkingLevel(level, false, "automatic"),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			hasUsageFallbackConfirmer: () => this.#usageFallbackConfirmer !== undefined,
@@ -5070,6 +5079,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		const ttsrHost: TtsrCoordinatorHost = {
 			agent: this.agent,
+			conversation: this.#commitPoint.conversation,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
@@ -5366,6 +5376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
+			conversation: this.#commitPoint.conversation,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
@@ -11618,7 +11629,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const owner = this.#ownerOf(message);
 				return (!owner || this.#isOriginJournal(owner.origin)) && !this.agent.state.messages.includes(message);
 			});
-			if (missing.length > 0) this.agent.replaceMessages([...this.agent.state.messages, ...missing]);
+			if (missing.length > 0)
+				this.#commitPoint.conversation.replace([...this.agent.state.messages, ...missing], "release-kept");
 			this.#reconnectToAgent();
 			// The journal and the conversation are the ones this transition found, so neither the binding nor the
 			// paused subscription tells a reader of a mirror that the kept events were processed: this does. The
@@ -11641,7 +11653,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (messages.length > 0) {
 			const leaving = new Set<AgentMessage>(messages);
-			this.agent.replaceMessages(this.agent.state.messages.filter(message => !leaving.has(message)));
+			this.#commitPoint.conversation.replace(
+				this.agent.state.messages.filter(message => !leaving.has(message)),
+				"release-kept",
+			);
 		}
 		this.#reconnectToAgent();
 		await Promise.all(ownedWrites);
@@ -11791,7 +11806,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (!this.agent.state.messages.includes(owner.reply)) {
-			this.agent.replaceMessages(this.agent.state.messages.filter(current => current !== message));
+			this.#commitPoint.conversation.replace(
+				this.agent.state.messages.filter(current => current !== message),
+				"owned-result",
+			);
 		}
 		if (this.#isOriginJournal(owner.origin) && !this.#isDisposed) {
 			if (owner.state === "written") {
@@ -14699,7 +14717,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#replaceJournalMessages(messages: AgentMessage[]): void {
-		this.agent.replaceMessages(messages);
+		// The journal's own context: the conversation follows the journal, so it moves no conversation generation.
+		this.#commitPoint.conversation.follow(messages, "journal");
 		this.#contextStale = undefined;
 	}
 
@@ -15202,7 +15221,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const messages = this.agent.state.messages;
 		const filtered = messages.filter(message => !isVibeContext(message));
 		const historyChanged = filtered.length !== messages.length;
-		if (historyChanged) this.agent.replaceMessages(filtered);
+		if (historyChanged) this.#commitPoint.conversation.replace(filtered, "vibe");
 
 		const steering = this.agent.peekSteeringQueue();
 		const followUp = this.agent.peekFollowUpQueue();
@@ -22572,7 +22591,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
 		// A person's choice: its commit ends a prewalk hand-off.
-		this.#models.setThinkingLevel(level, persist);
+		this.#models.selectThinkingLevel(level, persist);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
@@ -24749,7 +24768,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				contextModel = builtFor;
 			}
-			this.agent.replaceMessages(withAwaitingJournal(sessionContext.messages));
+			this.#commitPoint.conversation.replace(withAwaitingJournal(sessionContext.messages), "switch-target-context");
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
 			this.#syncPlanReferenceToBranch();
@@ -24807,7 +24826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionContext = (await this.#contextForRoute(route, builtFor)) ?? sessionContext;
 				builtFor = route;
 			}
-			this.agent.replaceMessages(withAwaitingJournal(sessionContext.messages));
+			this.#commitPoint.conversation.replace(withAwaitingJournal(sessionContext.messages), "switch-adopted-context");
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
 			this.#syncPlanReferenceToBranch();
@@ -24841,8 +24860,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// context in place of the one built for the target model, and the abort must not put the other back.
 					sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(model));
 					this.#throwIfDisposedDuringTransition();
-					this.agent.replaceMessages(
+					this.#commitPoint.conversation.replace(
 						withAwaitingJournal(this.#withInterruptedTurnAbort(sessionContext.messages, interruptedTurnAbort)),
+						"switch-interrupted-turn",
 					);
 				}
 			}

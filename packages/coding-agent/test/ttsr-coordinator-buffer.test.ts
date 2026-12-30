@@ -6,7 +6,8 @@ import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { ServedSessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 const CONDITION = "FORBIDDEN";
@@ -55,16 +56,18 @@ function makeHost(): CoordinatorHostBundle {
 	const schedulePostPromptTask = vi.fn(
 		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
 	);
+	const agent = {
+		state,
+		abort: vi.fn(),
+		followUp,
+		hasQueuedMessages,
+		appendMessage,
+		replaceMessages,
+	} as unknown as Agent;
 	const host = {
-		agent: {
-			state,
-			abort: vi.fn(),
-			followUp,
-			hasQueuedMessages,
-			appendMessage,
-			replaceMessages,
-		} as unknown as Agent,
-		sessionManager: { getCwd: () => "/tmp", appendTtsrInjection: vi.fn() } as unknown as SessionManager,
+		agent,
+		conversation: new ConversationEdits(agent, () => {}),
+		sessionManager: { getCwd: () => "/tmp", appendTtsrInjection: vi.fn() } as unknown as ServedSessionManager,
 		settings: {} as Settings,
 		emitSessionEvent,
 		schedulePostPromptTask,

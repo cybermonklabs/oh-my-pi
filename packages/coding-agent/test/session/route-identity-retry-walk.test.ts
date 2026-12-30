@@ -26,6 +26,7 @@ import {
 	type RouteAnswer,
 	type RouteCandidate,
 } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -178,14 +179,16 @@ describe("the retry walk compares a route with the API", () => {
 		const resolver = options.resolver ?? ((model: Model) => model);
 		const events: { type: string; to?: string }[] = [];
 		const route = { serving: options.serving };
+		const agent = {
+			state: agentState,
+			replaceMessages(next: AgentMessage[]) {
+				agentState.messages = next;
+			},
+			resolveModel: resolver,
+		} as never;
 		const host: TurnRecoveryHost = {
-			agent: {
-				state: agentState,
-				replaceMessages(next: AgentMessage[]) {
-					agentState.messages = next;
-				},
-				resolveModel: resolver,
-			} as never,
+			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager: {
 				getLastModelChangeRole: () => undefined,
 				getBranch: () => [],

@@ -122,7 +122,8 @@ import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import type { SessionManager } from "./session-manager";
+import type { ConversationEdits } from "./selection/conversation";
+import type { ServedSessionManager, SessionManager } from "./session-manager";
 import type { SessionSend } from "./provider-send";
 import { type SessionRequestPath, StaleRequestError } from "./session-request-census";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -539,8 +540,16 @@ export type RequestBodyReadTimeoutRecovery =
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
+	/** Read the conversation here; edit it through {@link conversation}. */
 	agent: Agent;
-	sessionManager: SessionManager;
+	/**
+	 * The one path for an edit of the agent's conversation that keeps the session's selection (INFRA-3570 plan section
+	 * 4): each replace moves the commit point's conversation generation, so a selection prepared before it prepares
+	 * again.
+	 */
+	conversation: ConversationEdits;
+	/** The session's manager: its selection records are its commit point's, so the record methods are not on it. */
+	sessionManager: ServedSessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	configWarnings: string[];
@@ -3037,7 +3046,7 @@ export class TurnRecovery {
 		const lastMessage = messages[messages.length - 1];
 		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.slice(0, -1));
+			this.#host.conversation.replace(messages.slice(0, -1), "removeAssistantMessageFromActiveContext");
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -3132,7 +3141,10 @@ export class TurnRecovery {
 
 		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
 		if (prunePrompt && this.#host.agent.state.messages.at(-1)?.role === "custom") {
-			this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, -1));
+			this.#host.conversation.replace(
+				this.#host.agent.state.messages.slice(0, -1),
+				"discardAcceptedTerminalEmptyStop",
+			);
 		}
 
 		if (!branchEntry) return;
@@ -3183,8 +3195,9 @@ export class TurnRecovery {
 			candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, assistantMessage),
 		);
 		if (index >= 0) {
-			this.#host.agent.replaceMessages(
+			this.#host.conversation.replace(
 				messages.filter((candidate, at) => at < index || (at > index && !isTurnResult(candidate))),
+				"takeOutAssistantTurn",
 			);
 		}
 		const branch = this.#host.sessionManager.getBranch();
@@ -4297,8 +4310,9 @@ export class TurnRecovery {
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);
 		if (index >= 0) {
-			this.#host.agent.replaceMessages(
+			this.#host.conversation.replace(
 				messages.filter((candidate, at) => at < index || (at > index && !isRefusedCallResult(candidate))),
+				"dropRefusedTurn",
 			);
 		}
 		const branch = [...this.#host.sessionManager.getBranchView()];
@@ -6109,7 +6123,7 @@ export class TurnRecovery {
 			stopReason: tail.stopReason,
 			timestamp: tail.timestamp,
 		});
-		this.#host.agent.replaceMessages(messages.slice(0, -1));
+		this.#host.conversation.replace(messages.slice(0, -1), "stripFailedAssistantTail");
 	}
 
 	/**
@@ -6374,14 +6388,14 @@ export class TurnRecovery {
 			// Remove the failed/aborted assistant message plus its synthetic tool
 			// results (same as auto-retry does before re-attempting), keeping the
 			// trailing context deliveries the continuation is sent with.
-			this.#host.agent.replaceMessages([
-				...messages.slice(0, decision.turnEnd - 1),
-				...messages.slice(conversationEnd(messages)),
-			]);
+			this.#host.conversation.replace(
+				[...messages.slice(0, decision.turnEnd - 1), ...messages.slice(conversationEnd(messages))],
+				"retry",
+			);
 		} else if (decision.selected) {
 			this.#appendRetryReplacedEntry(decision.selected);
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
-			if (stripped) this.#host.agent.replaceMessages(stripped);
+			if (stripped) this.#host.conversation.replace(stripped, "retry");
 		} else if (decision.stored) {
 			// The live context holds nothing of the stored turn: only the mark goes.
 			this.#appendRetryReplacedEntry(decision.stored);
@@ -6401,7 +6415,7 @@ export class TurnRecovery {
 
 		// Re-attempt the turn
 		// Named generation: this continuation carries on the work `retry()` has already rewritten
-		// (`replaceMessages`, `#appendRetryReplacedEntry` above), so a skip decided against whatever
+		// (`conversation.replace`, `#appendRetryReplacedEntry` above), so a skip decided against whatever
 		// run happens to be live leaves the failed turn stripped from context with no re-attempt
 		// while `retry()` still returns true.
 		this.#host.scheduleAgentContinue({
@@ -6436,7 +6450,7 @@ export class TurnRecovery {
 					const dropped = messages[i];
 					if (dropped?.role === "assistant") this.#appendRetryReplacedEntry(dropped);
 				}
-				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
+				this.#host.conversation.replace([...messages.slice(0, tail), ...messages.slice(end)], "prepareResume");
 			}
 			return prompt;
 		}
@@ -6462,7 +6476,7 @@ export class TurnRecovery {
 					changed = true;
 				}
 			}
-			if (changed) this.#host.agent.replaceMessages([...current]);
+			if (changed) this.#host.conversation.replace([...current], "prepareResume");
 		}
 		return prompt;
 	}
@@ -6606,7 +6620,7 @@ export class TurnRecovery {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
-		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
+		this.#host.conversation.replace(messages.slice(0, replayStart), "stripForToolReplay");
 	}
 
 	/** Waits for the persistence of the failed batch's boundary, the assistant turn at the context's end. */

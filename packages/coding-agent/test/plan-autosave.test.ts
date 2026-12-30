@@ -11,7 +11,8 @@ import { autosaveApprovedPlan, resolvePlanAutosaveDir } from "@oh-my-pi/pi-codin
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { PlanYolo } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { PrewalkCoordinator, type PrewalkCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/prewalk";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { ServedSessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgPlanAutosave, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -153,7 +154,8 @@ describe("plan-yolo approval autosave", () => {
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" };
 		const host: PrewalkCoordinatorHost = {
 			agent: { steer: () => {} } as unknown as PrewalkCoordinatorHost["agent"],
-			sessionManager: { getCwd: () => cwd } as unknown as SessionManager,
+			conversation: new ConversationEdits({} as PrewalkCoordinatorHost["agent"], () => {}),
+			sessionManager: { getCwd: () => cwd } as unknown as ServedSessionManager,
 			settings,
 			model: () => undefined,
 			servingModel: () => undefined,

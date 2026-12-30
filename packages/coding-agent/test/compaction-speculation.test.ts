@@ -12,6 +12,7 @@ import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-co
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MaintenanceBusyError, type ManualPass } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
@@ -112,6 +113,7 @@ describe("async speculative compaction", () => {
 		maintenanceSettings = settings;
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager,
 			settings,
 			modelRegistry,

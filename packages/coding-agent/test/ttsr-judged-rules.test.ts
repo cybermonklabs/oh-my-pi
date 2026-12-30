@@ -4,7 +4,8 @@ import type { AssistantMessage, Judge, JudgmentRequest, NoulAnswer } from "@oh-m
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { JUDGED_CONTENT_MAX_TOKENS, TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { ServedSessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
@@ -59,9 +60,11 @@ function setup(rules: Rule[], judge: Judge) {
 	let generation = 0;
 	const abort = vi.fn();
 	const warnings: { content: string; rules: string[] }[] = [];
+	const agent = { state: { messages: [], tools: [] }, abort } as unknown as Agent;
 	const host = {
-		agent: { state: { messages: [], tools: [] }, abort } as unknown as Agent,
-		sessionManager: { getCwd: () => "/work", appendTtsrInjection: vi.fn() } as unknown as SessionManager,
+		agent,
+		conversation: new ConversationEdits(agent, () => {}),
+		sessionManager: { getCwd: () => "/work", appendTtsrInjection: vi.fn() } as unknown as ServedSessionManager,
 		settings: {} as Settings,
 		emitSessionEvent: async () => {},
 		schedulePostPromptTask: vi.fn(),

@@ -21,6 +21,7 @@ import {
 	SessionMaintenance,
 	type SessionMaintenanceHost,
 } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionlessTicket } from "../helpers/send-ticket";
 
@@ -85,6 +86,7 @@ describe("the fit of a run's route", () => {
 		});
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager,
 			settings,
 			modelRegistry,
