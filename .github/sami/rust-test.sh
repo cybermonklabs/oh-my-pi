@@ -193,17 +193,19 @@ doctest_forms="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rust-test-doctest-f
 # shellcheck source=.github/sami/rust-test-targets.sh
 . "$(dirname "${BASH_SOURCE[0]}")/rust-test-targets.sh"
 
-# entries <list> <fields> <tsv>: list_entries of .github/sami/<list>.
+# entries <list> <fields> <tsv>: list_entries of .github/sami/<list>. A list
+# that is not there, one reached through a link and one with a malformed line
+# each stop the step, and the line above the stop says which of the three it
+# is: the lists are the tested commit's, so a list the dispatch branch alone
+# has is missing here, not malformed.
 entries() {
-	list_entries "$sami/$1" "$2" >"$tmp/$3" || stop "$sami/$1 has a malformed line (above)"
+	list_entries "$sami/$1" "$2" >"$tmp/$3" || stop "$sami/$1 could not be read (above)"
 }
 # marked <list> <marker>: `<first>\t<second>` of each line of .github/sami/<list>
-# whose why starts with <marker> (`flaky: `, `opt: `), sorted.
+# whose why starts with <marker> (`flaky: `, `opt: `), sorted. list_marked is
+# the one reader of such a line, shared with rust-test-results-compare.sh.
 marked() {
-	awk -v m="$2" '/^[[:space:]]*(#|$)/ { next }
-		{ i = index($0, " "); first = substr($0, 1, i - 1); rest = substr($0, i + 1)
-		  j = index(rest, "  "); why = substr(rest, j); sub(/^ +/, "", why)
-		  if (index(why, m) == 1) print first "\t" substr(rest, 1, j - 1) }' "$sami/$1" | LC_ALL=C sort -u
+	list_marked "$sami/$1" "$2" | LC_ALL=C sort -u
 }
 entries rust-test-known-failures.txt 2 known-failures.tsv
 # Flaky entries: a known-failure line whose reason starts with `flaky: `.
