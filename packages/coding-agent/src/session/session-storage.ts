@@ -289,17 +289,25 @@ export function setReadBackDeadline(error: unknown, deadline: number): void {
  * (see {@link setReadBackDeadline}). At that deadline the caller stops waiting, and the write's outcome is unknown:
  * {@link SessionWriteOutcomeUnknownError}, with `error` as its cause, is thrown. The clock when the read's answer
  * arrives decides, not which of the answer and the timer runs first: an answer that arrives at or past the deadline
- * is as late. A write with no deadline reads as before.
+ * is as late, and a read that REJECTS at or past the deadline is as late as a value that arrives then. Past the
+ * deadline the read-back says nothing about the write: a refusal of the read is not a refusal of the write, so it
+ * cannot make a committed batch a definite loss, and no repair runs on it. A write with no deadline reads as before.
  */
 export async function withinReadBackDeadline<T>(path: string, error: unknown, read: () => Promise<T>): Promise<T> {
 	const deadline = typeof error === "object" && error !== null ? readBackDeadlines.get(error) : undefined;
 	if (deadline === undefined) return read();
 	const left = deadline - performance.now();
 	if (left <= 0) throw new SessionWriteOutcomeUnknownError(path, error);
-	const work = read().then(value => {
-		if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
-		return value;
-	});
+	const work = read().then(
+		value => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			return value;
+		},
+		(err: unknown) => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			throw err;
+		},
+	);
 	work.catch(() => undefined);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const late = new Promise<never>((_, reject) => {
@@ -596,6 +604,12 @@ export interface SessionAcquireOptions extends SessionClaimOptions {
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Ends this caller's wait for a store that is still opening (a SQL store opened on its first use waits for its
+	 * start-up statements, which nothing bounds): the claim rejects with `SqlSessionOpenWaitAbortedError`. The open
+	 * goes on, and a later use gets its result.
+	 */
+	signal?: AbortSignal;
 }
 
 /**
@@ -1129,17 +1143,18 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
-	 * Wait for every backing write scheduled by this storage to become durably
-	 * visible. Sync backends (file, memory) return immediately because their
-	 * writes complete in-body; async backends (Redis/SQL via
-	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
-	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire. Rejects with a failure of
-	 * such a publish not reported before: one to `path`, or one to another
-	 * path while no write has landed on the store since it (it may be the
-	 * store refusing every write); with `path` omitted, the first to any path.
-	 * Once a later write lands, another session's failed write is never
-	 * reported to `path`'s drain.
+	 * Wait for the backing writes scheduled by this storage to become durably
+	 * visible: those of `path` (two spellings the backend reads as one key are
+	 * one path), or of every path where it names none. Sync backends (file,
+	 * memory) return immediately because their writes complete in-body; async
+	 * backends (Redis/SQL via {@link IndexedSessionStorage}) await their
+	 * per-path queues so a caller driving a graceful shutdown does not exit
+	 * while a fire-and-forget `writeTextSync` publish is still on the wire.
+	 * Rejects with a failure of such a publish not reported before: one to
+	 * `path`, or one to another path while no write has landed on the store
+	 * since it (it may be the store refusing every write); with `path`
+	 * omitted, the first to any path. Once a later write lands, another
+	 * session's failed write is never reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
 	/**

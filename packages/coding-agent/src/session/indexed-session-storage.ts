@@ -934,6 +934,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #bodies: FullBodies;
 	readonly #index = new PathIndex();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
+	/**
+	 * The queued backend operations of each path: the last one as a promise that never rejects, and as the
+	 * one the caller awaits. Keyed by {@link queueKey}, as are {@link #asyncWriteTail} and {@link #drainErrors}.
+	 */
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
@@ -1189,13 +1193,35 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued or in flight. */
 	#pathBusy(file: string): boolean {
 		for (const writer of this.#writers) if (writer.path === file) return true;
+		const key = this.queueKey(file);
 		return (
 			this.#pendingFrames.has(file) ||
 			this.#gathering.has(file) ||
-			this.#pathTails.has(file) ||
-			this.#pathPending.has(file) ||
-			this.#asyncWriteTail.has(file)
+			this.#pathTails.has(key) ||
+			this.#pathPending.has(key) ||
+			this.#asyncWriteTail.has(key)
 		);
+	}
+
+	/**
+	 * The key the write queues of `path` go by: two spellings with one key are one row to the backend, so
+	 * their writes run in one order and a drain of either waits for both. The path itself here; a backend
+	 * whose keys compare more loosely (MySQL's PAD SPACE, see `SqlSessionStorage`) folds them.
+	 */
+	protected queueKey(path: string): string {
+		return path;
+	}
+
+	/**
+	 * Whether a backend operation on `path` (on any path, where it names none) is queued or running, or an
+	 * asynchronous write on it is waiting for its turn: what a {@link drain} of it would wait for now.
+	 */
+	protected hasQueued(path?: string): boolean {
+		if (path === undefined) {
+			return this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0;
+		}
+		const key = this.queueKey(path);
+		return this.#pathPending.has(key) || this.#asyncWriteTail.has(key);
 	}
 
 	/**
@@ -1401,11 +1427,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Quiesce every pending backend op, then report a failure of a drain-tracked op not reported before.
-	 * With `path`: the first failure on `path`, else a failure on another path while no write has landed
-	 * on the store since it (it may be the store refusing every write), once per path. Without `path`: the
-	 * first failure on any path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain.
+	 * Quiesce the pending backend ops `path` names (every one of them without `path`), then report a failure
+	 * of a drain-tracked op not reported before. With `path`: the first failure on `path`, else a failure on
+	 * another path while no write has landed on the store since it (it may be the store refusing every
+	 * write), once per path. Without `path`: the first failure on any path. A failure on another path after a
+	 * write landed is never reported to `path`'s drain.
+	 *
+	 * A drain of one path waits for that path's work alone. An operation on several paths (a rename) is
+	 * queued on each of them, so it is that path's work too. Another session's write is not: it may be
+	 * waiting for that session's own claim (a SQL lease reply the store's bound has not given up on yet), and
+	 * a session's close that waited for it would wait as long, for a lease that is none of its business.
 	 */
 	async drain(path?: string): Promise<void> {
 		// Quiesce EVERY pending backend operation, not just the drain-tracked
@@ -1415,29 +1446,39 @@ export class IndexedSessionStorage implements SessionStorage {
 		// must not return while it can still publish under a reopened path.
 		// An asynchronous write still waiting for its turn, or preparing its
 		// body, has queued nothing yet, so its place in the write order counts too.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-			await Promise.allSettled([
-				...this.#drainPending,
-				...this.#pathPending.values(),
-				...this.#asyncWriteTail.values(),
-			]);
-		}
+		// The operations on one path run one after another, so the newest queued
+		// on `path` settles after every earlier one there.
 		if (path === undefined) {
+			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+				await Promise.allSettled([
+					...this.#drainPending,
+					...this.#pathPending.values(),
+					...this.#asyncWriteTail.values(),
+				]);
+			}
 			const first = this.#drainErrors.values().next().value;
 			this.#drainErrors.clear();
 			this.#unconfirmedFailure = undefined;
 			if (first) throw first;
 			return;
 		}
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
+		const key = this.queueKey(path);
+		for (;;) {
+			const pending = [this.#pathPending.get(key), this.#asyncWriteTail.get(key)].filter(
+				(op): op is Promise<void> => op !== undefined,
+			);
+			if (pending.length === 0) break;
+			await Promise.allSettled(pending);
+		}
+		const own = this.#drainErrors.get(key);
+		this.#drainErrors.delete(key);
 		const unconfirmed = this.#unconfirmedFailure;
 		if (own) {
-			unconfirmed?.reportedTo.add(path);
+			unconfirmed?.reportedTo.add(key);
 			throw own;
 		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
+		if (unconfirmed && !unconfirmed.reportedTo.has(key)) {
+			unconfirmed.reportedTo.add(key);
 			throw unconfirmed.error;
 		}
 	}
@@ -2665,6 +2706,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const keys = uniquePaths(unique.map(path => this.queueKey(path)));
 		// A line queued after this operation must not join a batch ahead of it.
 		for (const path of unique) this.#gathering.delete(path);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
@@ -2673,9 +2715,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		// backend never accepted. Absolute publishes carry their own backend
 		// validation and chain on the caught tail, so a superseding publish
 		// still runs to converge (e.g. a newer title update over a failed one).
-		const previous = unique.map(
-			path =>
-				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
+		const previous = keys.map(
+			key => (options.abortOnPredecessorFailure ? this.#pathPending.get(key) : this.#pathTails.get(key)) ?? RESOLVED,
 		);
 		const { onAbort } = options;
 		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
@@ -2700,28 +2741,24 @@ export class IndexedSessionStorage implements SessionStorage {
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+				for (const key of keys) if (!this.#drainErrors.has(key)) this.#drainErrors.set(key, error);
 				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
 			}
 			throw error;
 		});
 		const tail = tracked.catch(() => {});
-		for (const path of unique) {
-			this.#pathTails.set(path, tail);
-			this.#pathPending.set(path, tracked);
+		for (const key of keys) {
+			this.#pathTails.set(key, tail);
+			this.#pathPending.set(key, tracked);
 		}
 		tail.finally(() => {
-			for (const path of unique) {
-				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
-				this._evictReleasedPath(path);
-			}
+			for (const key of keys) if (this.#pathTails.get(key) === tail) this.#pathTails.delete(key);
+			for (const path of unique) this._evictReleasedPath(path);
 		});
 		tracked
 			.finally(() => {
-				for (const path of unique) {
-					if (this.#pathPending.get(path) === tracked) this.#pathPending.delete(path);
-					this._evictReleasedPath(path);
-				}
+				for (const key of keys) if (this.#pathPending.get(key) === tracked) this.#pathPending.delete(key);
+				for (const path of unique) this._evictReleasedPath(path);
 			})
 			.catch(() => {});
 		tracked.catch(() => {});
@@ -2739,7 +2776,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#awaitPath(path: string): Promise<void> {
 		// The caller waits for what is queued now: a line queued after this goes in a batch of its own.
 		this.#gathering.delete(path);
-		return this.#pathPending.get(path) ?? RESOLVED;
+		return this.#pathPending.get(this.queueKey(path)) ?? RESOLVED;
 	}
 
 	/**
@@ -2756,19 +2793,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
 		const unique = uniquePaths(paths);
+		const keys = uniquePaths(unique.map(path => this.queueKey(path)));
 		const ahead: Promise<void>[] = [];
-		for (const path of unique) {
-			const tail = this.#asyncWriteTail.get(path);
+		for (const key of keys) {
+			const tail = this.#asyncWriteTail.get(key);
 			if (tail) ahead.push(tail);
 		}
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
-		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		for (const key of keys) this.#asyncWriteTail.set(key, tail);
 		void tail.then(() => {
-			for (const path of unique) {
-				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
-				this._evictReleasedPath(path);
-			}
+			for (const key of keys) if (this.#asyncWriteTail.get(key) === tail) this.#asyncWriteTail.delete(key);
+			for (const path of unique) this._evictReleasedPath(path);
 		});
 		const queued = (): Promise<void> =>
 			unique.length === 1

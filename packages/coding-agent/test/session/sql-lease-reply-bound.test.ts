@@ -202,11 +202,12 @@ function phaseHold(db: LeaseDb, phase: Phase, blocked: boolean, file: () => stri
 		case "claim header read":
 			return new Hold(db, blocked, (query, values) => isHeaderRead(query) && (values ?? []).includes(file()));
 		case "claim COMMIT":
-			// PostgreSQL's COMMIT is the store's own statement; a MySQL-family claim's is the driver's, inside transaction().
+			// The claim's COMMIT is the store's own statement on both: on PostgreSQL in its transaction, on MySQL and
+			// MariaDB on the claim's reserved connection.
 			return new Hold(
 				db,
 				blocked,
-				(query, _values, before) => db.adapter === "postgres" && query === "COMMIT" && before.some(insert),
+				(query, _values, before) => query === "COMMIT" && before.some(insert),
 				sent => db.adapter === "mysql" && sent.some(insert),
 			);
 		case "fence":
@@ -419,34 +420,47 @@ it.skipIf(!mysqlUrl)(
 				options: client.options,
 				unsafe: (query, params) => client.unsafe(query, params),
 				end: () => client.end?.() ?? Promise.resolve(),
-				reserve: client.reserve?.bind(client),
-				transaction: async work => {
+				async reserve() {
+					const reservation = await client.reserve?.();
+					if (!reservation) throw new Error("UNKNOWN: no reserved MySQL connection");
 					let stalled = false;
-					try {
-						return await client.transaction(transaction =>
-							work({
-								unsafe: async (query, params) => {
-									if (armed && query.includes(db.leaseTable) && /\bINSERT INTO\s|^UPDATE\s/i.test(query)) {
-										claimWrites++;
-										if (stalled) fromGivenUp++;
-									}
-									if (trapped && !replied && query.includes(db.leaseTable) && /FOR UPDATE/i.test(query))
-										lockedBehind++;
-									const result = await transaction.unsafe(query, params);
-									if (armed && !trapped && query.includes(db.leaseTable) && /FOR UPDATE/i.test(query)) {
-										trapped = true;
-										stalled = true;
-										locked.resolve();
-										await reply.promise;
-									}
-									return result;
-								},
-							}),
-						);
-					} finally {
-						if (stalled) ended.resolve();
-					}
+					const endedIfStalled = () => {
+						if (stalled && replied) ended.resolve();
+					};
+					return {
+						async unsafe(query, params) {
+							if (armed && query.includes(db.leaseTable) && /\bINSERT INTO\s|^UPDATE\s/i.test(query)) {
+								claimWrites++;
+								if (stalled) fromGivenUp++;
+							}
+							if (trapped && !replied && query.includes(db.leaseTable) && /FOR UPDATE/i.test(query))
+								lockedBehind++;
+							const result = await reservation.unsafe(query, params);
+							if (armed && !trapped && query.includes(db.leaseTable) && /FOR UPDATE/i.test(query)) {
+								trapped = true;
+								stalled = true;
+								locked.resolve();
+								await reply.promise;
+							}
+							return result;
+						},
+						async release() {
+							try {
+								await reservation.release();
+							} finally {
+								endedIfStalled();
+							}
+						},
+						async close() {
+							try {
+								await reservation.close();
+							} finally {
+								endedIfStalled();
+							}
+						},
+					};
 				},
+				transaction: work => client.transaction(work),
 			}),
 		});
 		let release = store.claimSession?.(sessionId, file);

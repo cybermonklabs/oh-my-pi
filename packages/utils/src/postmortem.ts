@@ -39,6 +39,8 @@ interface CleanupRegistration {
 	waitMessage: string | undefined;
 	/** Started only once every other callback of the pass has settled; see {@link CleanupRegistrationOptions.afterOthers}. */
 	afterOthers: boolean;
+	/** Called when a pass ends before this `afterOthers` callback started; see {@link CleanupRegistrationOptions.onNotStarted}. */
+	onNotStarted: ((reason: Reason) => void) | undefined;
 	cancelled: boolean;
 	lastPass: number;
 }
@@ -105,6 +107,14 @@ interface ActiveCleanupPass {
 	watchdog: CleanupWatchdog;
 	diagnostics: CleanupDiagnostic[];
 	arm(): void;
+	/** The `afterOthers` callbacks registered while this pass runs that have not started yet. */
+	lateLast: Set<CleanupRegistration>;
+	/**
+	 * Tell each `afterOthers` callback of this pass that has not started, and that the pass would have run,
+	 * that it never will (its `onNotStarted`), once each: at the pass's deadline, and where the process exits
+	 * before the pass ends (a forced fatal exit, or an `exit` event, past which nothing asynchronous runs).
+	 */
+	reportNotStarted(): void;
 }
 let activePass: ActiveCleanupPass | undefined;
 const CLEANUP_DEADLINE_MS = 10_000;
@@ -520,6 +530,8 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 		if (watchdogArmed) armWatchdogForPass(watchdog);
 	};
 	const diagnostics = inherited?.diagnostics ?? [];
+	const lateLast = new Set<CleanupRegistration>();
+	const told = new Set<CleanupRegistration>();
 	const passState: ActiveCleanupPass = {
 		watchdog,
 		diagnostics,
@@ -527,6 +539,21 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 			if (watchdogArmed) return;
 			watchdogArmed = true;
 			armWatchdogForPass(watchdog);
+		},
+		lateLast,
+		reportNotStarted(): void {
+			// What such a callback would have given back (a lease row) is then named rather than left behind in silence.
+			for (const registration of [...lastOnes, ...lateLast]) {
+				if (lastStarted.has(registration) || told.has(registration) || !willInvoke(registration, keepAlive, pass)) {
+					continue;
+				}
+				told.add(registration);
+				try {
+					registration.onNotStarted?.(reason);
+				} catch {
+					// A report that fails cannot replace the pass's outcome.
+				}
+			}
 		},
 	};
 	activePass = passState;
@@ -574,6 +601,8 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 	const expireIfDue = (): void => {
 		if (passDone || !baseDeadlineElapsed || openHolds.size > 0) return;
 		passDone = true;
+		// An `afterOthers` callback the deadline kept from starting is told so, before the exit goes on.
+		passState.reportNotStarted();
 		diagnostics.push({ kind: "timeout", reason });
 		settle();
 		deadline.resolve();
@@ -655,6 +684,7 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 	};
 	const others = snapshot.filter(registration => !registration.afterOthers);
 	const lastOnes = snapshot.filter(registration => registration.afterOthers);
+	const lastStarted = new Set<CleanupRegistration>();
 	// `afterOthers` callbacks start once every other callback of this pass has
 	// settled, late ones included, and not at all once the pass has ended. The
 	// promise is published before the others run, so an `afterOthers` callback
@@ -668,7 +698,11 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 		nonLast.resolve();
 	})();
 	const lastPromises = lastOnes.map(registration =>
-		nonLast.promise.then(() => (passDone ? undefined : invoke(registration))),
+		nonLast.promise.then(() => {
+			if (passDone) return undefined;
+			lastStarted.add(registration);
+			return invoke(registration);
+		}),
 	);
 	const promises = [...otherPromises, ...lastPromises];
 	// A hold's wait line is printed once every other callback without a `deadlineMs` of its own has settled.
@@ -1105,6 +1139,8 @@ async function exitAfterFatal(output: string, logMessage: string, err: Error, re
 			forcedExit = setTimeout(forceExit, CLEANUP_DEADLINE_MS);
 			return;
 		}
+		// The pass has not ended: an `afterOthers` callback it has not started never will, and is told so here.
+		activePass?.reportNotStarted();
 		writeRecoveryHints(hintProviders);
 		exitProcess(1);
 	};
@@ -1150,6 +1186,8 @@ export async function fatal(error: unknown): Promise<never> {
 // handlers change the process lifecycle, so only {@link installProcessHandlers} adds them.
 process.on("exit", () => {
 	void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
+	// Nothing asynchronous runs past this handler: an `afterOthers` callback that has not started never will.
+	activePass?.reportNotStarted();
 });
 
 let processHandlersInstalled = false;
@@ -1305,6 +1343,14 @@ export interface CleanupRegistrationOptions {
 	 * the others settle. `afterOthers` callbacks start together.
 	 */
 	afterOthers?: boolean;
+	/**
+	 * With `afterOthers`: called, synchronously and once, when a pass that would have run this callback, or
+	 * that it joined by registering while the pass ran, ends before the callback started: at the pass's
+	 * deadline, at a fatal error's forced exit, or in the `exit` event of a bare `process.exit`. What it would
+	 * have given back is then still held, and this is where its owner says so (a lease row it leaves, named).
+	 * At the deadline it runs before the pass reports its deadline; an error it throws is dropped.
+	 */
+	onNotStarted?: (reason: Reason) => void;
 }
 
 /**
@@ -1338,6 +1384,7 @@ export function register(
 		deadlineMs: options.deadlineMs,
 		waitMessage: options.waitMessage,
 		afterOthers: options.afterOthers ?? false,
+		onNotStarted: options.onNotStarted,
 		cancelled: false,
 		lastPass: 0,
 	};
@@ -1368,10 +1415,17 @@ export function register(
 				}
 			};
 			// An `afterOthers` callback registered while a pass runs waits for that pass's others too,
-			// and does not start once the pass has ended.
+			// and does not start once the pass has ended. Until it starts, that pass names it where it ends
+			// or the process exits first (see ActiveCleanupPass.reportNotStarted).
 			const othersSettled = registration.afterOthers ? activeOthersSettled : undefined;
+			const waitingIn = othersSettled ? activePass : undefined;
+			waitingIn?.lateLast.add(registration);
 			const pending = othersSettled
-				? othersSettled.then(() => (cleanupPass === pass && cleanupStage === "running" ? run() : undefined))
+				? othersSettled.then(() => {
+						if (cleanupPass !== pass || cleanupStage !== "running") return undefined;
+						waitingIn?.lateLast.delete(registration);
+						return run();
+					})
 				: run();
 			if (!pending) return;
 			const tracked = pending.catch(recordFailure);
