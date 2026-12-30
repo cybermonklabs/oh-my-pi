@@ -19,12 +19,18 @@ import { BLOB_PREFIX } from "./blob-store";
 import { IndexedSessionStorage, SessionAppendBatchRolledBackError } from "./indexed-session-storage";
 import {
 	canonicalSessionIdPrefixEnd,
+	driverText,
 	isCanonicalSessionIdPrefix,
+	isSessionStoreOutage,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	readClientArray,
+	SessionCaptureReservedError,
+	SessionClaimRefusedError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	SessionWriteConflictError,
+	SqlDriverError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -86,6 +92,15 @@ export class Store {
 		return new AggregateError([err, again], message, { cause: new StoreError(message) });
 	}
 
+	/** The listed helpers that return a StoreError, thrown with a plain call. */
+	#alterRefusal(columns: readonly string[], cause: unknown): StoreError {
+		return new StoreError(`the store's login may not add the columns ${columns.join(", ")}`, undefined, { cause });
+	}
+
+	#grantsRefusal(lacking: string): StoreError {
+		return new StoreError(`the store's login lacks ${lacking}`);
+	}
+
 	async thrown(kind: number, path: string, work: Promise<void>): Promise<void> {
 		switch (kind) {
 			case 0:
@@ -128,6 +143,20 @@ export class Store {
 				});
 			case 15:
 				return work.then(undefined, err => Promise.reject(err));
+			case 16:
+				throw new SessionCaptureReservedError(path);
+			case 17: {
+				// A refusal named once, by a `const` of this function, and thrown where each of its paths reaches.
+				const refusal = new SessionClaimRefusedError(path, work, undefined);
+				if (isSessionStoreOutage(work)) throw refusal;
+				throw refusal;
+			}
+			case 18:
+				throw SqlDriverError.of(work);
+			case 19:
+				throw this.#alterRefusal([path], work);
+			case 20:
+				throw this.#grantsRefusal(path);
 			default: {
 				const { promise, resolve, reject } = Promise.withResolvers<void>();
 				work.then(resolve, err => reject(err));
@@ -150,12 +179,98 @@ export class Store {
 			new Uint32Array(1),
 			new Bun.CryptoHasher("sha256"),
 			new Bun.SHA256(),
+			new DataView(new Uint8Array(1).buffer),
 			new ConcatSink(),
 			new Tier("blobs"),
 			new Storage(),
 		];
 	}
 }
+
+/**
+ * A held error: the last failure of each queued blob, a StoreError, set by the passes that tried it and thrown again by
+ * `land` alone (HELD_ERRORS), the map's other uses through `get`, `set`, `has`, `delete` and `clear`.
+ */
+class SqlBlobTier {
+	readonly #failed = new Map<string, StoreError>();
+
+	async land(hashes: readonly string[]): Promise<void> {
+		for (const hash of hashes) {
+			if (!this.#failed.has(hash)) continue;
+			throw this.#failed.get(hash) ?? new StoreError(`session image ${hash} is still queued`);
+		}
+	}
+
+	async landQueued(hashes: readonly string[], err: unknown): Promise<void> {
+		const failure = (hash: string, cause: unknown, why = "") =>
+			new StoreError(`session image ${hash} did not land${why}`, undefined, { cause });
+		for (const hash of hashes) {
+			this.#failed.set(hash, failure(hash, err));
+			const failed = failure(hash, err, ", again");
+			this.#failed.set(hash, failed);
+			this.#failed.set(hash, new StoreError("a write was refused"));
+			this.#failed.set(hash, blobRefusal(hash));
+		}
+		this.#failed.delete(hashes[0] ?? "");
+		this.#failed.clear();
+	}
+}
+
+/** A function of the file each of whose returns is a StoreError, so a value it returns may be held. */
+function blobRefusal(hash: string): StoreError {
+	if (hash === "") return new StoreError("a blob of no hash was refused");
+	return new StoreError(`blob ${hash} was refused`);
+}
+
+/**
+ * The client boundary (CLIENT_BOUNDARY), each declaration reading only what its entry allows: the engine's own
+ * `Reflect` members taken at load, `Float16Array` read off the global object, engine assertions that throw a plain
+ * Error, a byte view copied in a kind looked up, and the one place a client's error enters the store, held.
+ */
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
+const float16Kind: unknown = Reflect.get(globalThis, "Float16Array");
+
+function slotReader(prototype: object, key: PropertyKey): (view: unknown) => unknown {
+	const read = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+	if (read === undefined) throw new Error(`this engine has no ${String(key)} getter for a byte view`);
+	return (view: unknown) => reflectApply(read, view, []);
+}
+
+function slotProbe(prototype: object, key: PropertyKey): (...args: unknown[]) => unknown {
+	const probe: unknown = Object.getOwnPropertyDescriptor(prototype, key)?.value;
+	if (typeof probe !== "function") throw new Error(`this engine has no ${String(key)} for a byte view`);
+	return probe as (...args: unknown[]) => unknown;
+}
+
+function byteViewCopy(view: Uint8Array, kinds: Map<string, Uint8ArrayConstructor>): ArrayBufferView {
+	if (view.byteLength === 0) throw new Error("a client's byte view is out of bounds");
+	const kind = kinds.get(String(slotReader(view, Symbol.toStringTag)(view)));
+	if (kind !== undefined) return new kind(view.buffer, 0, view.byteLength);
+	return new DataView(view.buffer, 0, view.byteLength);
+}
+
+function columnRefused(what: string, column: string): never {
+	const refusal = `${what}: ${column}`;
+	throw new StoreError(refusal, undefined, { cause: SqlDriverError.of(new Error(refusal)) });
+}
+
+function heldErrorsClient(client: { options: object; then: unknown }): Promise<unknown> {
+	const held = (err: unknown) => SqlDriverError.of(err);
+	const options = new Proxy({}, { get: (_target, key) => reflectGet(client.options, key) });
+	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+	if (reflectOwnKeys(options).length > MAX_SESSION_HEADER_NESTING) throw new Error("a client's value nests too deep");
+	try {
+		// The client's `then` is handed the promise's own `reject`, as the engine would hand it.
+		reflectApply(reflectGet(client, "then") as never, client, [resolve, reject]);
+	} catch (err) {
+		reject(held(err));
+	}
+	return promise;
+}
+
+export const boundary = [float16Kind, slotProbe, byteViewCopy, columnRefused, heldErrorsClient, SqlBlobTier];
 
 /**
  * Each listed name read (through a namespace import by a dot or a static key, a type read of the namespace too), the
@@ -209,6 +324,9 @@ export async function listedForms(
 		PG_CONDITIONAL_PARAMETERS,
 		PG_REPAIR_RETRIES,
 		pgOpening,
+		driverText,
+		isSessionStoreOutage,
+		readClientArray,
 		process.pid,
 		update,
 		row,

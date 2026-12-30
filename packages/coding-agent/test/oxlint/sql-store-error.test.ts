@@ -4,10 +4,15 @@
  * list is a finding, and the store's message prefix is spelled only in StoreError's constructor, its one factory.
  * Real oxlint over scripts/oxlint/fixtures/sql-store-error: each planted row of `bad` is found at its line with the
  * kind of finding its form gives; `good`, which holds each listed form at least once and imports every listed name of
- * every listed module, is clean; and a store module whose StoreError writes no prefix, with no listed helper, is found.
+ * every listed module, is clean; a store module whose StoreError writes no prefix, with no listed helper and no class
+ * a HELD_ERRORS entry names, is found; and the held-errors entry takes its throw only where the class declares the map
+ * `readonly #failed = new Map<K, StoreError>()` and has the method the entry names (`held-type`, written each way).
  */
 import { describe, expect, it } from "bun:test";
-import { type OxlintFinding, lintFixture } from "./oxlint";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { FIXTURES, type OxlintFinding, lintFixture, runOxlint } from "./oxlint";
 
 const STORE = "packages/coding-agent/src/session/sql-session-storage.ts";
 const OTHER = "packages/coding-agent/src/session/other-store-error.ts";
@@ -31,6 +36,9 @@ const KINDS: ReadonlyArray<readonly [string, RegExp]> = [
 	["loader", /other than through a member the rule lists/],
 	["abortThrow", /throws an abort signal's reason/],
 	["unresolvedKey", /reads a computed key the rule cannot resolve/],
+	["heldDeclaration", /is listed in HELD_ERRORS/],
+	["heldWrite", /whose values `[^`]+` throws again: set only/],
+	["heldUse", /other than through `get`, `set`, `has`, `delete` or `clear`/],
 ];
 
 /** `<file>:<line> <kind>` of each finding, sorted by file, line and kind. */
@@ -290,14 +298,64 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:328 dynamicImport`,
 			// Round 9: CommonJS `module.require`.
 			`${STORE}:330 loader`,
+			// Round 19: the client boundary's reads outside the declarations it lists (another function, a function of a
+			// listed name nested in another, a class and a `let` of listed names), and listed declarations reading what
+			// their entries do not allow: `new Proxy` beside the engine's `Reflect.apply`, a plain Error in `float16Kind`,
+			// a `reject` handed on in `columnRefused`, `new Proxy` and `new Function` named in `byteViewCopy`.
+			`${STORE}:340 builder`,
+			`${STORE}:340 construction`,
+			`${STORE}:340 construction`,
+			`${STORE}:340 globalObject`,
+			`${STORE}:345 builder`,
+			`${STORE}:352 construction`,
+			`${STORE}:356 construction`,
+			`${STORE}:358 construction`,
+			`${STORE}:361 construction`,
+			`${STORE}:361 throwOperand`,
+			`${STORE}:366 rejectName`,
+			`${STORE}:370 construction`,
+			`${STORE}:370 construction`,
+			// Round 19, throws of the round's forms where the rule does not take them: an unlisted static member, a `new`
+			// of the static factory's class, a `let` written again, a `const` of an outer function thrown from a callback,
+			// and a `let` never written again.
+			`${STORE}:383 throwOperand`,
+			`${STORE}:385 construction`,
+			`${STORE}:385 throwOperand`,
+			`${STORE}:387 throwOperand`,
+			`${STORE}:390 throwOperand`,
+			`${STORE}:395 throwOperand`,
+			// Round 19, the held error thrown other than as its entry reads it: a fallback the rule does not list, `||`, a
+			// get of two keys, another tier's map, a function inside `land`, a rejection, a method no entry names, and a
+			// private method that is no listed helper; set with a plain Error, a string, a promise, a spread, a third
+			// argument; the map held, iterated, and read with `?.`.
+			`${STORE}:410 construction`,
+			`${STORE}:410 throwOperand`,
+			`${STORE}:411 throwOperand`,
+			`${STORE}:412 throwOperand`,
+			`${STORE}:413 heldUse`,
+			`${STORE}:413 throwOperand`,
+			`${STORE}:417 throwOperand`,
+			`${STORE}:421 throwOperand`,
+			`${STORE}:425 throwOperand`,
+			`${STORE}:429 throwOperand`,
+			`${STORE}:439 construction`,
+			`${STORE}:439 heldWrite`,
+			`${STORE}:440 heldWrite`,
+			`${STORE}:441 heldWrite`,
+			`${STORE}:442 heldWrite`,
+			`${STORE}:443 heldWrite`,
+			`${STORE}:444 heldUse`,
+			`${STORE}:445 heldUse`,
+			`${STORE}:446 heldUse`,
 			// The prefix spelled in a file that imports the store's StoreError.
 			`${USER}:5 prefix`,
 		]);
 	});
 
-	it("finds a store module whose StoreError writes no prefix and that declares no listed helper", async () => {
+	it("finds a store module whose StoreError writes no prefix and that declares no listed helper or held map", async () => {
 		expect(rows(await lintFixture("sql-store-error", "no-factory"))).toEqual([
 			`${STORE}:2 builder`,
+			`${STORE}:2 heldDeclaration`,
 			`${STORE}:2 helper`,
 			`${STORE}:2 noFactory`,
 			`${STORE}:5 construction`,
@@ -306,5 +364,51 @@ describe("omp/sql-store-error", () => {
 
 	it("passes each listed throw, construction, builder read and import name, and the factory's prefix", async () => {
 		expect(await lintFixture("sql-store-error", "good")).toEqual([]);
+	});
+
+	/** What the held-type tree's map declaration refuses: the entry, and so its throw, read as any other. */
+	const REFUSED = [`${STORE}:3 heldDeclaration`, `${STORE}:29 throwOperand`];
+	const DECLARED = "readonly #failed = new Map<string, Error>();";
+	const HELD = "readonly #failed = new Map<string, StoreError>();";
+
+	/** The held-type tree's store with each `[from, to]` written, linted as a tree of its own. */
+	async function heldVariant(edits: ReadonlyArray<readonly [string, string]>): Promise<string[]> {
+		let store = await Bun.file(path.join(FIXTURES, "sql-store-error", "held-type", STORE)).text();
+		for (const [from, to] of edits) {
+			expect(store.split(from)).toHaveLength(2);
+			store = store.replace(from, to);
+		}
+		using dir = TempDir.createSync("@omp-sql-store-error-held-");
+		fs.mkdirSync(path.dirname(dir.join(STORE)), { recursive: true });
+		await Bun.write(dir.join(STORE), store);
+		return rows(await runOxlint({ root: dir.path(), rules: { "omp/sql-store-error": ["error"] } }));
+	}
+
+	it("refuses the held-errors entry where the map is declared to hold an Error", async () => {
+		expect(rows(await lintFixture("sql-store-error", "held-type"))).toEqual(REFUSED);
+	});
+
+	it("takes the held throw where the map is declared `readonly #failed = new Map<K, StoreError>()`", async () => {
+		expect(await heldVariant([[DECLARED, HELD]])).toEqual([]);
+	});
+
+	it.each([
+		["a union with Error", "readonly #failed = new Map<string, StoreError | Error>();"],
+		["no type arguments", "readonly #failed = new Map();"],
+		["no readonly", "#failed = new Map<string, StoreError>();"],
+		["static", "static readonly #failed = new Map<string, StoreError>();"],
+		["an annotation", "readonly #failed: Map<string, Error> = new Map<string, StoreError>();"],
+		["initial entries", "readonly #failed = new Map<string, StoreError>(Object.entries({}));"],
+	])("refuses the held-errors entry where the map's declaration has %s", async (_form, declaration) => {
+		expect(await heldVariant([[DECLARED, declaration]])).toEqual(REFUSED);
+	});
+
+	it("refuses the held-errors entry where the class has no method of the entry's name", async () => {
+		expect(
+			await heldVariant([
+				[DECLARED, HELD],
+				["\tland(hash: string): void {", "\tlanded(hash: string): void {"],
+			]),
+		).toEqual(REFUSED);
 	});
 });

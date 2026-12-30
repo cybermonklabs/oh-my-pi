@@ -330,3 +330,119 @@ export async function round8(row: unknown): Promise<unknown[]> {
 	module.require("node:assert").ok(row, "loaded through module");
 	return [postmortem, wait, piUtils, whole, getBuiltinModule, load];
 }
+
+// Round 19: the client boundary (CLIENT_BOUNDARY) read outside the declarations it lists: a function of another name,
+// a function of a listed name nested in another, a class and a `let` of listed names; and listed declarations reading
+// what their entries do not allow (`new Proxy` and `new Function` are named, not a kind looked up).
+import { SessionClaimRefusedError, SqlDriverError } from "./session-storage";
+
+export function outsideBoundary(): unknown[] {
+	return [Reflect.get(work, "then"), globalThis, new Proxy({}, {}), new Error("an Error outside the boundary")];
+}
+
+export function nestedName(): unknown {
+	function reflectGet(): unknown {
+		return Reflect.get;
+	}
+	return reflectGet;
+}
+
+export class slotProbe {
+	build(): Error {
+		return new Error("a class of a listed name");
+	}
+}
+
+export let slotReader = (): Error => new Error("a `let` of a listed name");
+
+const reflectApply = new Proxy(Reflect.apply, {});
+
+function float16Kind(): never {
+	throw new Error("this engine has no Float16Array");
+}
+
+function columnRefused(answer: Promise<void>): Promise<void> {
+	const { reject } = Promise.withResolvers<void>();
+	return answer.then(undefined, reject);
+}
+
+function byteViewCopy(view: Uint8Array): unknown[] {
+	return [new Proxy(view, {}), new Function("return 1")];
+}
+
+export const boundary = [reflectApply, float16Kind, columnRefused, byteViewCopy];
+
+// Round 19: throws of the forms the round adds, written where the rule does not take them: an unlisted static member
+// of a static factory's class, a `new` of it, a `let` name written again, a `const` of an outer function thrown from a
+// callback, and a `let` never written again (only a `const` is read).
+export function round19(err: unknown, kind: number): void {
+	let changing = new SessionClaimRefusedError("a session", err, undefined);
+	const refusal = new SessionClaimRefusedError("a session", err, undefined);
+	switch (kind) {
+		case 0:
+			throw SqlDriverError.other(err);
+		case 1:
+			throw new SqlDriverError(err);
+		case 2:
+			throw changing;
+		case 3:
+			void work.then(() => {
+				throw refusal;
+			});
+			return;
+		case 4: {
+			let once = new SessionClaimRefusedError("a session", err, undefined);
+			throw once;
+		}
+		default:
+			changing = refusal;
+	}
+}
+
+// Round 19: a held error (HELD_ERRORS) thrown other than as its entry reads it (by a fallback the rule does not list,
+// by `||`, by a get of two keys, through another tier's map, in a function inside `land`, as a rejection, in a method
+// no entry names); set with what the store may not throw, or with other than a key and a value; and its map used other
+// than through `get`, `set`, `has`, `delete` and `clear`.
+export class SqlBlobTier {
+	readonly #failed = new Map<string, StoreError>();
+
+	land(hash: string, other: SqlBlobTier): unknown[] {
+		if (hash === "0") throw this.#failed.get(hash) ?? new Error("a fallback the rule does not list");
+		if (hash === "1") throw this.#failed.get(hash) || new StoreError("a fallback by `||`");
+		if (hash === "2") throw this.#failed.get(hash, hash) ?? new StoreError("a get of two keys");
+		if (hash === "3") throw other.#failed.get(hash) ?? new StoreError("another tier's map");
+		if (hash === "4") {
+			return [
+				() => {
+					throw this.#failed.get(hash) ?? new StoreError("a function inside land");
+				},
+			];
+		}
+		return [Promise.reject(this.#failed.get(hash) ?? new StoreError("a rejection"))];
+	}
+
+	reland(hash: string): never {
+		throw this.#failed.get(hash) ?? new StoreError("a method no entry names");
+	}
+
+	refuse(): never {
+		throw this.#notListed();
+	}
+
+	#notListed(): StoreError {
+		return new StoreError("a private method that is no listed helper");
+	}
+
+	hold(hash: string): unknown[] {
+		const plain = (why: string) => why;
+		const later = async (why: string) => new StoreError(why);
+		this.#failed.set(hash, new Error("a plain Error"));
+		this.#failed.set(hash, plain("a string"));
+		this.#failed.set(hash, later("an async function's promise"));
+		this.#failed.set(...([hash, new StoreError("spread")] as const));
+		this.#failed.set(hash, new StoreError("a third argument"), hash);
+		const alias = this.#failed;
+		this.#failed.forEach(each => each);
+		return [alias, this.#failed?.get(hash)];
+	}
+}
