@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentSession.explicitlyStopped`: whether a person or a parent agent stopped the session's work (an interrupt-reason `abort()`, or `abortRetry()` while a retry is pending) and no run started since.
+
+### Fixed
+
+- A subagent without a `yield` tool that goes idle with no final message is asked for it up to two times per prompt it was given (its task, then each step), with its tools, and returns the answer it then gives. Before, it ended at once with "Subagent ended without a final message" or "Subagent ended after a tool result without answering or yielding"; it still ends with that warning when both reminders go unanswered. A rate-limited turn that the session's retry removed left this end, and the parent re-dispatched work one message would have resumed. No reminder goes out when the last turn failed or was stopped, when a Stop or a retry cancel came during the retry's backoff, when the session's retry gave up on the last turn (the empty-stop retry cap), or when the shared cost cap refused the next request; in those cases a pending budget stop's wrap-up does not go out either. A reminder that a Stop or a budget stop drops before it is sent is not sent again; after a budget stop the wrap-up goes out at once.
+- A step of a stepped subagent without a `yield` tool counts as delivered only with a final message of its own. Before, a step that ended on an empty reply, or whose replies the session's retry dropped, passed as delivered: the next step went out, and the run could return an earlier step's report as its result. Now such a step is asked for its own final message, and the chain ends with "Subagent ended without a final message" if it still gives none.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
