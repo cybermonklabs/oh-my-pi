@@ -4,12 +4,16 @@
  * ends by the next time the call is due to be said, with or without a death word, and so does each slice of the
  * liveness probe after a missed deadline, during which the call still waits.
  *
- * No other end answers these calls: each waits out its deadline, which is what makes it long.
+ * No other end answers these calls: each waits out its deadline, which is what makes it long. The interval reader's
+ * rows use a link whose other end lives (`../fixtures/rpc-sync-interval-probe.ts`); those whose old code blocked the
+ * calling thread for good run it in a process of their own, which the row bounds.
  */
 import { describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { MessageChannel } from "node:worker_threads";
 import { type RpcEndpoint, RpcLink, type RpcMethod, type RpcSyncWaits } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { logger } from "@oh-my-pi/pi-utils";
+import { type HeldThenAnswered, heldThenAnswered } from "../fixtures/rpc-sync-interval-probe";
 
 type FarApi = { slow: RpcMethod<[], void>; ping: RpcMethod<[nonce: number], number> };
 
@@ -164,62 +168,6 @@ describe("a synchronous call that waits long", () => {
 	});
 });
 
-type LookupApi = { lookup: RpcMethod<[string], string>; ping: RpcMethod<[number], number> };
-
-/**
- * A held lookup that misses its deadline on a link whose other end lives (it answers the liveness probe and every
- * other lookup), then a second lookup: what each call ended with, the probes sent, the death word, what the sayer
- * saw, and each warning that the interval could not be read.
- */
-function heldThenAnswered(everyMs: () => number) {
-	const channel = new MessageChannel();
-	const counter = new Int32Array(new SharedArrayBuffer(4));
-	const death = new Int32Array(new SharedArrayBuffer(4));
-	const seen = { begins: [] as unknown[], says: 0, ends: 0, probes: 0 };
-	const endpoint: RpcEndpoint = {
-		listen: () => () => {},
-		send: frame => {
-			if (frame.t !== "sync" || frame.a[0] === "held") return;
-			if (frame.m === "ping") seen.probes++;
-			const value = frame.m === "ping" ? frame.a[0] : `answer:${String(frame.a[0])}`;
-			channel.port2.postMessage({ id: frame.id, ok: true, raw: true, v: value });
-			Atomics.add(counter, 0, 1);
-			Atomics.notify(counter, 0);
-		},
-	};
-	const link = new RpcLink<Record<string, never>, LookupApi>(endpoint, {
-		name: "near",
-		sync: { port: channel.port1, counter },
-		death,
-		syncTimeoutMs: 220,
-		syncProbe: { method: "ping", boundMs: 300 },
-		syncWaits: {
-			everyMs,
-			begin: (_method, args) => {
-				seen.begins.push(args[0]);
-				return { say: () => void seen.says++, end: () => void seen.ends++ };
-			},
-		},
-	});
-	const warn = vi.spyOn(logger, "warn");
-	try {
-		const held = thrownBy(() => link.callSync("lookup", "held"));
-		let next: string;
-		try {
-			next = link.callSync("lookup", "control");
-		} catch (error) {
-			next = `threw: ${error instanceof Error ? error.message : String(error)}`;
-		}
-		const unread = warn.mock.calls.filter(([message]) => message === "RPC sync wait could not read its interval");
-		return { held, next, probes: seen.probes, death: Atomics.load(death, 0), seen, unread: unread.length };
-	} finally {
-		warn.mockRestore();
-		link.close();
-		channel.port1.close();
-		channel.port2.close();
-	}
-}
-
 describe("the interval reader of a synchronous call's wait", () => {
 	// The control: with a reader that answers, the held call misses its deadline, the probe finds the other end
 	// alive, the call alone fails, and the next call gets its answer; the held call is said from its wait loop.
@@ -254,4 +202,83 @@ describe("the interval reader of a synchronous call's wait", () => {
 		// deadline, so it is never said.
 		expect({ unread: result.unread >= 2, begins: result.seen.begins }).toEqual({ unread: true, begins: [] });
 	});
+});
+
+const INTERVAL_PROBE = path.join(import.meta.dir, "../fixtures/rpc-sync-interval-probe.ts");
+/** Each process's bound: well under this file's timeout, and many times the ~0.6 s its two calls take. */
+const PROBE_BOUND_MS = 10_000;
+
+/**
+ * {@link heldThenAnswered} in a process of its own, with the interval `interval` (as `Number` reads it): its outcome,
+ * or, when the process gave none within {@link PROBE_BOUND_MS} and was killed, the text that says so.
+ */
+async function heldThenAnsweredInProcess(interval: string): Promise<HeldThenAnswered | string> {
+	const child = Bun.spawn([process.execPath, INTERVAL_PROBE, interval], {
+		cwd: path.join(import.meta.dir, "../../../.."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	let killed = false;
+	const bound = setTimeout(() => {
+		killed = true;
+		child.kill("SIGKILL");
+	}, PROBE_BOUND_MS);
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	clearTimeout(bound);
+	if (killed) return `no outcome within ${PROBE_BOUND_MS} ms: the calling thread never returned, and was killed`;
+	const line = stdout
+		.split("\n")
+		.filter(row => row.startsWith("{"))
+		.at(-1);
+	if (!line) throw new Error(`UNKNOWN: the probe printed no outcome (exit ${code}): ${stderr.slice(-2_000)}`);
+	return JSON.parse(line) as HeldThenAnswered;
+}
+
+/** The fields these rows compare: each call's outcome, the probes, the death word, and what was said. */
+function outcomeOf(result: HeldThenAnswered | string) {
+	if (typeof result === "string") return result;
+	const { held, next, probes, death, seen, unread } = result;
+	return { held, next, probes, death, begins: seen.begins, said: seen.says >= 2, ends: seen.ends, unread };
+}
+
+describe("an interval reader that answers no positive finite time", () => {
+	// The control, in the same kind of process: a reader that answers. The process returns inside its bound, the held
+	// call is said from its wait loop, each call keeps its own outcome, and nothing warns.
+	it("control: in a process of its own, a reader that answers leaves each call its outcome, and nothing warns", async () => {
+		expect(outcomeOf(await heldThenAnsweredInProcess("40"))).toEqual({
+			held: "RpcTimeoutError",
+			next: "answer:control",
+			probes: 1,
+			death: 0,
+			begins: ["held"],
+			said: true,
+			ends: 1,
+			unread: 0,
+		});
+	}, 30_000);
+
+	// Before the fix the wait used the interval as read. NaN made every slice of the wait unbounded: the held call
+	// never reached its deadline, and its thread never returned (the bound kills the process). Infinity was used
+	// without a word. Zero or less made each slice 1 ms long and said the call at every one of them.
+	it.each(["NaN", "Infinity", "0", "-5"])(
+		"an interval of %s is read as the fallback, and the failed reading is said; each call keeps its outcome",
+		async interval => {
+			expect(outcomeOf(await heldThenAnsweredInProcess(interval))).toEqual({
+				held: "RpcTimeoutError",
+				next: "answer:control",
+				probes: 1,
+				death: 0,
+				// Each call read its interval once as it began, and was due at the fallback (5 s), past its deadline.
+				begins: [],
+				said: false,
+				ends: 0,
+				unread: 2,
+			});
+		},
+		30_000,
+	);
 });
