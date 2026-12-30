@@ -1,5 +1,6 @@
 /** Context maintenance for an active coding-agent session. */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
 import {
 	type Agent,
@@ -902,6 +903,11 @@ type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
+	/**
+	 * The turn setup whose pre-prompt maintenance is running ({@link #inTurnSetup}). `open` ends with that call, so
+	 * work it leaves running answers to the setup no longer.
+	 */
+	readonly #turnSetup = new AsyncLocalStorage<{ signal: AbortSignal; open: boolean }>();
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
 	/** {@link #manualCompactionCleanup} while that pass owes the turn it cut a resume. */
@@ -4136,9 +4142,16 @@ export class SessionMaintenance {
 	/**
 	 * Context maintenance before a new turn goes out: the cold-resume or model-switch pass a user turn owes, then
 	 * the threshold pass sized with the turn's pending `messages`. The caller sends the turn itself, so no pass
-	 * here schedules a continuation.
+	 * here schedules a continuation. `signal` is the turn setup's ({@link #inTurnSetup}).
 	 */
-	async runPrePromptCompactionIfNeeded(
+	runPrePromptCompactionIfNeeded(
+		messages: AgentMessage[],
+		options?: { followupQuery?: string; isUserTurn?: boolean; signal?: AbortSignal },
+	): Promise<void> {
+		return this.#inTurnSetup(options?.signal, () => this.#runPrePromptCompaction(messages, options));
+	}
+
+	async #runPrePromptCompaction(
 		messages: AgentMessage[],
 		options?: { followupQuery?: string; isUserTurn?: boolean },
 	): Promise<void> {
@@ -4502,15 +4515,46 @@ export class SessionMaintenance {
 	 * @param assistantMessage The assistant message to check
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
 	 * @param autoContinue Whether maintenance may schedule the agent-authored continuation prompt.
+	 * @param signal The turn setup's signal, for a pre-prompt check ({@link #inTurnSetup}).
 	 * @returns whether compaction/recovery scheduled a retry, auto-continue, or
 	 *   queued-message drain that already owns the next turn. Callers MUST skip
 	 *   `session_stop` and other agent continuations when `continuationScheduled`
 	 *   is true.
 	 */
-	async checkCompaction(
+	checkCompaction(
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck = true,
 		autoContinue = true,
+		signal?: AbortSignal,
+	): Promise<CompactionCheckResult> {
+		return this.#inTurnSetup(signal, () => this.#checkCompaction(assistantMessage, skipAbortedCheck, autoContinue));
+	}
+
+	/**
+	 * Runs `run` as part of the turn setup that `signal` cancels. Once it is aborted (an abort, or the dispose's abort
+	 * point), no compaction ({@link runAutoCompaction}) or context promotion ({@link #promoteContextModel}) starts in
+	 * `run`, whichever await it resumes from.
+	 */
+	async #inTurnSetup<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+		if (!signal) return run();
+		const setup = { signal, open: true };
+		try {
+			return await this.#turnSetup.run(setup, run);
+		} finally {
+			setup.open = false;
+		}
+	}
+
+	/** Whether this runs in the pre-prompt maintenance of a turn setup that was cancelled ({@link #inTurnSetup}). */
+	#turnSetupCancelled(): boolean {
+		const setup = this.#turnSetup.getStore();
+		return setup?.open === true && setup.signal.aborted;
+	}
+
+	async #checkCompaction(
+		assistantMessage: AssistantMessage,
+		skipAbortedCheck: boolean,
+		autoContinue: boolean,
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
@@ -5158,6 +5202,8 @@ export class SessionMaintenance {
 		if (contextWindow <= 0) return false;
 		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow);
 		if (!targetModel) return false;
+		// The target's credential lookup above waits: a cancelled turn setup switches to no model after it.
+		if (this.#turnSetupCancelled()) return false;
 
 		try {
 			await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true });
@@ -7272,6 +7318,9 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		// Each method below installs its abort controller, which an abort or the dispose's abort point aborts, with no
+		// await after this check: none starts for a turn setup cancelled before, whichever await it resumes from.
+		if (this.#turnSetupCancelled()) return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
