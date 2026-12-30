@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, StopReason } from "@oh-my-pi/pi-ai/types";
 import { withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
@@ -116,10 +116,11 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 	// The body is read as the provider's envelope, not as one text: a JSON message stands between quotation
 	// marks, and a reader of the whole text takes the refusal for a phrase the body quotes and sends it again.
 	// The control beside it is the same 503 whose error names `server_error`, which the transport does resend.
-	it.each([
+	const gatewayRows: [string, { type?: string; code?: string }, number, StopReason][] = [
 		["sends a refusal a gateway relays with its words alone once", { type: "invalid_request_error" }, 1, "error"],
 		["still resends an ordinary 503, as before (control)", { code: "server_error" }, 2, "stop"],
-	])("%s", async (_label, failure, calls, stopReason) => {
+	];
+	it.each(gatewayRows)("%s", async (_label, failure, calls, stopReason) => {
 		const message = failure.code === "server_error" ? "upstream unavailable" : SENTENCE;
 		const { requests, fetch } = codexFetch(
 			() =>
