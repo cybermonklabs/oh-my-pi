@@ -23,6 +23,11 @@ export PI_VFS_TEST_KERNEL=$kernel
 	echo "tree=$PC_TREE"
 	echo "who=$PC_WHO"
 	echo "leg=$PC_LEG"
+	# The run and attempt this leg ran in: the report reads a leg from another run or attempt (a leg
+	# "re-run failed jobs" did not run again) or one that names none as UNKNOWN, never as this
+	# attempt's result.
+	echo "run_id=${GITHUB_RUN_ID:-}"
+	echo "attempt=${GITHUB_RUN_ATTEMPT:-}"
 	echo "offset=$PC_OFFSET"
 	echo "count=$PC_COUNT"
 	echo "partition=${PC_PARTITION:-1}/${PC_PARTITIONS:-1}"

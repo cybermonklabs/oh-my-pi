@@ -211,22 +211,23 @@ mod imp {
 		/// `/proc/self/fd/N`, which makes a new open file description of the
 		/// same pipe. `None` where it cannot be (no `/proc` mounted), and on
 		/// other systems, where `/dev/fd/N` shares the description.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		pub fn of(read: &fs::File) -> Option<Self> {
-			#[cfg(any(target_os = "linux", target_os = "android"))]
-			{
-				use std::os::unix::fs::OpenOptionsExt;
-				fs::OpenOptions::new()
-					.read(true)
-					.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-					.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
-					.ok()
-					.map(|file| Self { watch: Mutex::new(None), file })
-			}
-			#[cfg(not(any(target_os = "linux", target_os = "android")))]
-			{
-				let _ = read;
-				None
-			}
+			use std::os::unix::fs::OpenOptionsExt;
+			fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+				.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+				.ok()
+				.map(|file| Self { watch: Mutex::new(None), file })
+		}
+
+		/// `None`: on this system `/dev/fd/N` shares the open file
+		/// description, so no private one can be made.
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
+		pub const fn of(read: &fs::File) -> Option<Self> {
+			let _ = read;
+			None
 		}
 
 		/// Read what the pipe holds; `Pending` while it holds nothing and a

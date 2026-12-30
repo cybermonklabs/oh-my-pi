@@ -468,7 +468,7 @@ fn wait(wake: RawFd, watched: &[Watched], timeout: Option<Duration>) -> (bool, V
 	});
 	let timeout = tv
 		.as_mut()
-		.map_or(std::ptr::null_mut(), |tv| std::ptr::from_mut(tv));
+		.map_or(std::ptr::null_mut(), std::ptr::from_mut);
 	// SAFETY: both sets are valid; the timeout is valid or null (wait).
 	let n = unsafe { libc::select(nfds, &raw mut rd, &raw mut wr, std::ptr::null_mut(), timeout) };
 	if n < 0 {

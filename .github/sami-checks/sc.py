@@ -1205,7 +1205,8 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
     A baseline key with fewer places here is listed (baseline_fell) with the line that replaces it,
     never a failure. KNOWN and PASS also need the control run to read the unused import clippy.sh
     planted in the crate's library root, a finding the baseline lacks. Anything else is UNKNOWN: no
-    log, a log line that looks like a cargo message but does not parse (its finding is unread), an
+    log, a log line that looks like a cargo message but does not parse (its finding is unread, and
+    no baseline line is listed as fallen: the line may hold its places), an
     exit other than 0 or 101 (clippy did not finish), exit 101 with no finding of its own, a
     compiler message of the crate that gives no finding it reads (clippy_dropped). Every lint is a
     warning (clippy.sh: --cap-lints warn), so a finding comes with exit 0 as with 101."""
@@ -1260,8 +1261,12 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
         gap += f"; {len(fell)} baseline line(s) with fewer places here are not listed for removal, as a unit not linted may hold them"
         fell = []
     if unread:
+        # A line not read may hold the places a baseline line counts, so no line is listed as fallen
+        # (as clippy.py reads the platforms' lists).
+        held = (f"; {len(fell)} baseline line(s) with fewer places here are not listed for removal, as a line not read "
+                "may hold them") if fell else ""
         return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} look like cargo messages and do not parse, "
-                                    "so their findings are unread", fell)
+                                    f"so their findings are unread{held}", ())
     dropped = clippy_dropped(log, clippy_units(metadata, crate)[0], crate_dir, own)
     if dropped:
         return r("UNKNOWN", beyond, f"{len(dropped)} compiler message(s) of {crate} give no finding the reader can place, "
@@ -1295,12 +1300,17 @@ def read_tsv(path):
     return [dict(zip(rows[0], r)) for r in rows[1:]] if rows else None
 
 
-def platform_results(pc_dir, commit):
+def platform_results(pc_dir, commit, run):
     """One result per platform in PLATFORMS from the platform checks' own report (pc-report:
     summary.md, verdicts.tsv, tests.tsv) and each leg's meta.env and JUnit report, all found
     under pc_dir. The verdict is the report's own, for the head tree and the runner's user: PASS
     reads PASS; FAIL, TIMEOUT and FLAKY read FAIL with each test that did not pass named; any
     other verdict, a report of another commit, or a platform it gives no verdict for reads UNKNOWN.
+    RUN: this run's (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT). A report whose verdicts do not each name
+    this run and this attempt (a re-run whose report job did not run again keeps the older
+    attempt's report: it is stale), or a run whose own id or attempt is not known, reads UNKNOWN
+    with both attempts named; a leg's meta.env and JUnit report are read only from a leg that names
+    this run and attempt.
     An UNKNOWN names the head build's failure on that platform, when its build record
     (pc-build-<platform>-head) shows one, with the first compiler error."""
     where = {}
@@ -1323,10 +1333,19 @@ def platform_results(pc_dir, commit):
     m = re.search(r"^\| head \| `([0-9a-f]{40})` \|$", summary, re.M)
     if not m or m.group(1) != commit:
         return unknown(f"the platform checks' report is of head {m.group(1) if m else '(none named)'}, not {commit}")
+    run_id, attempt = (str(x or "") for x in run)
+    if not run_id or not attempt:
+        return unknown("this run's id or attempt (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT) is not known, so no platform report can be "
+                       "shown to be this attempt's")
+    named = sorted({(v.get("run_id") or "(none named)", v.get("attempt") or "(none named)") for v in verdicts})
+    if named != [(run_id, attempt)]:
+        return unknown("the platform checks' report is of " + (", ".join(f"run {r} attempt {a}" for r, a in named) or "no run named")
+                       + f", not of this run's attempt {attempt} (run {run_id}): a report an older attempt left, that this "
+                       "attempt's report job did not write again, is stale")
     legs = {}
     for path in where.get("meta.env", ()):
         kv = read_kv(path)
-        if (kv.get("tree"), kv.get("who")) == ("head", "user"):
+        if (kv.get("tree"), kv.get("who"), kv.get("run_id"), kv.get("attempt")) == ("head", "user", run_id, attempt):
             legs.setdefault(kv.get("platform"), []).append((kv, os.path.dirname(path)))
 
     def build_failure(p):
@@ -1401,7 +1420,8 @@ def platform_results(pc_dir, commit):
 
 def cmd_platforms(pc_dir, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", "")):
+    run = (os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+    for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", ""), run):
         json.dump(r, open(os.path.join(out_dir, f"{r['row']}.json"), "w", encoding="utf-8"))
         print(f"PLATFORM {r['row']} {r['status']}: {r['passed']} passed, {r['failed']} not passed {r['note']}")
     write_platform_clippy(pc_dir, out_dir)
@@ -3434,16 +3454,23 @@ def selftest():
     check("clippy: a warning with no code is no finding", clippy_diagnostics(write("w.log", warned)), ({}, []))
     # A line that looks like a cargo message and does not parse hides its finding: UNKNOWN, named.
     cut = noise + own_a + broken[:60] + "\n"
+    held = "; 1 baseline line(s) with fewer places here are not listed for removal, as a line not read may hold them"
     r = cl(cut, 101)
     check("clippy: a cargo message line that does not parse", (r["status"], r["note"]),
-          ("UNKNOWN", "log line(s) 13 look like cargo messages and do not parse, so their findings are unread"))
+          ("UNKNOWN", "log line(s) 13 look like cargo messages and do not parse, so their findings are unread" + held))
+    # The line not read may hold a baseline line's places, so the UNKNOWN lists no baseline line for
+    # removal (as clippy.py reads the platforms' lists); the same log whole lists the fallen line.
+    check("clippy: a line not read: UNKNOWN, and no baseline line listed as fallen", (r["status"], r["baseline_fell"]), ("UNKNOWN", []))
+    check("  control: the same log with no line cut lists the fallen baseline line",
+          [x.split(" (")[0] for x in cl(noise + own_a, 101)["baseline_fell"]],
+          ["crates/pi-vfs/src/c.rs: clippy::doc_markdown: item in documentation is missing backticks"])
     # Any line that is not one whole cargo message and holds a brace is not read: a finding the
     # baseline lacks behind a status line and cut inside its reason, or one that lost its start, reads
     # UNKNOWN beside a finding within the baseline, never KNOWN (the same finding whole fails, above).
     for bad in ('    Checking pi-vfs v0.1.0 {"reason', '    Checking pi-vfs v0.1.0 {"rea', cast[10:-1], cast[cast.rindex("{") + 1:-1]):
         r = cl(own_a + bad + "\n", 101)
         check(f"clippy: a line not one whole record ({bad[:30]!r}) beside a finding within the baseline: UNKNOWN, named",
-              (r["status"], r["note"]), ("UNKNOWN", "log line(s) 10 look like cargo messages and do not parse, so their findings are unread"))
+              (r["status"], r["note"]), ("UNKNOWN", "log line(s) 10 look like cargo messages and do not parse, so their findings are unread" + held))
     # A fallen count names the line that replaces it.
     r = cl(own_a, 101, base=write("baseline-3.txt", f"pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::needless_raw_string_hashes\t3\t{hashes}\n"))
     check("clippy: a fallen count names its replacement line", (r["status"], r["baseline_fell"]),
@@ -3593,23 +3620,26 @@ def selftest():
                 manifest="/t/crates/pi-shell/Cargo.toml"), 0)
     check("clippy: another crate's warning, by its manifest, is not the crate's: PASS with its control caught", r["status"], "PASS")
 
-    # The platform rows: the platform checks' own report, read per platform.
+    # The platform rows: the platform checks' own report, read per platform. The rows' run is run 7,
+    # attempt 2, as the report and the leg name it.
     commit = "c" * 40
+    run = ("7", "2")
     pc = os.path.join(d, "pc")
     rep = os.path.join(pc, "pc-report")
     leg = os.path.join(pc, "pc-results-macos-head-user-1")
     os.makedirs(rep)
     os.makedirs(leg)
 
-    def pc_report(head, verdicts):
+    def pc_report(head, verdicts, ident="\t7\t2"):
         write("pc/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{head}` |\n| base | `-` |\n")
-        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\n" + "".join(f"{p}\thead\tuser\t{v}\n" for p, v in verdicts))
+        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict" + ("\trun_id\tattempt" if ident else "") + "\n"
+              + "".join(f"{p}\thead\tuser\t{v}{ident}\n" for p, v in verdicts))
 
     write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
           "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
-    write("pc/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=2220\n")
+    write("pc/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_id=7\nattempt=2\nrun_exit=100\nrun_seconds=2220\n")
     pc_report(commit, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
-    got = {r["row"]: r for r in platform_results(pc, commit)}
+    got = {r["row"]: r for r in platform_results(pc, commit, run)}
     check("platform timeout reads FAIL with its test named",
           (got["macos"]["status"], got["macos"]["failures"], got["macos"]["passed"], got["macos"]["ignored"], got["macos"]["seconds"]),
           ("FAIL", ["pi-shell::a::y (TIMEOUT)"], 1, 1, 2220.0))
@@ -3619,15 +3649,37 @@ def selftest():
     write("pc/pc-build-windows-head/build.env", "sha=x\nexit=101\nseconds=898\n")
     write("pc/pc-build-windows-head/build-head.log", "   Compiling pi-shell v1.0.0\r\nerror[E0063]: missing field `on_busy`\r\n"
           "   --> crates\\pi-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11\r\nerror: could not compile `pi-shell`\r\n")
-    note = {r["row"]: r for r in platform_results(pc, commit)}["windows"]["note"]
+    note = {r["row"]: r for r in platform_results(pc, commit, run)}["windows"]["note"]
     check("platform build failure named", "failed (exit 101): error[E0063]: missing field `on_busy` at crates\\pi-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11" in note, True)
     pc_report(commit, [("macos", "UNKNOWN (no test list: no archive) run=? ignored=?")])
-    check("platform UNKNOWN verdict", platform_results(pc, commit)[0]["status"], "UNKNOWN")
+    check("platform UNKNOWN verdict", platform_results(pc, commit, run)[0]["status"], "UNKNOWN")
     pc_report(commit, [("macos", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
-    check("platform PASS beside a test that did not pass", platform_results(pc, commit)[0]["status"], "UNKNOWN")
+    check("platform PASS beside a test that did not pass", platform_results(pc, commit, run)[0]["status"], "UNKNOWN")
     pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
-    check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
-    check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
+    check("platform report of another commit", {r["status"] for r in platform_results(pc, commit, run)}, {"UNKNOWN"})
+    check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit, run)}, {"UNKNOWN"})
+    # The run and attempt: a report the attempt before left (a re-run whose report job did not run
+    # again), one that names none, or a run whose own attempt is not known, reads UNKNOWN whatever
+    # its verdict, with both attempts named; a leg of another attempt is not read.
+    timeout = [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")]
+    pc_report(commit, timeout, "\t7\t1")
+    got = {r["row"]: r for r in platform_results(pc, commit, run)}["macos"]
+    check("platform report of the attempt before reads UNKNOWN, both attempts named",
+          (got["status"], "of run 7 attempt 1, not of this run's attempt 2 (run 7)" in got["note"]), ("UNKNOWN", True))
+    pc_report(commit, timeout, "\t6\t2")
+    check("platform report of another run reads UNKNOWN", platform_results(pc, commit, run)[0]["status"], "UNKNOWN")
+    pc_report(commit, timeout, "")
+    got = platform_results(pc, commit, run)[0]
+    check("platform report that names no run or attempt reads UNKNOWN",
+          (got["status"], "of run (none named) attempt (none named)" in got["note"]), ("UNKNOWN", True))
+    pc_report(commit, timeout)
+    check("platform report of this attempt, when the run's own attempt is not known, reads UNKNOWN",
+          platform_results(pc, commit, ("7", ""))[0]["status"], "UNKNOWN")
+    check("  control: the same report, of this attempt, reads FAIL", platform_results(pc, commit, run)[0]["status"], "FAIL")
+    write("pc/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_id=7\nattempt=1\nrun_exit=100\nrun_seconds=2220\n")
+    got = platform_results(pc, commit, run)[0]
+    check("platform leg of the attempt before is not read (its time, its exit)", (got["status"], got["seconds"], got["exit"]),
+          ("FAIL", 0.0, "-"))
     selftest_platform_clippy(check, d)
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
@@ -5206,17 +5258,17 @@ def selftest():
         leg = os.path.join(d, name, "pc-results-macos-head-user-1")
         os.makedirs(leg)
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
-        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
+        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\trun_id\tattempt\nmacos\thead\tuser\t{line}\t7\t2\n")
         write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
               f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0\n"
               "macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\tPASS\t2/2\t0\t0\t0\t0\n")
-        write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
+        write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_id=7\nattempt=2\nrun_exit=100\nrun_seconds=60\n")
         suites = "".join(f'<testsuite name="pi-shell::zle_widgets_pty@stress-{i}">'
                          f'<testcase classname="pi-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
                          '<testcase classname="pi-shell::zle_widgets_pty" name="other" time="1"/></testsuite>'
                          for i, c in enumerate(cases))
         write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
-        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
+        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit, ("7", "2"))}["macos"]
         json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
 

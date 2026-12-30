@@ -27,6 +27,10 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
   UNKNOWN  the leg was cut short by its deadline (leg.sh stops nextest in time for it to write
            its report before the job limit) with no failure in the repeats it finished; the
            repeat it stopped is never counted
+  UNKNOWN  a leg of another run or attempt, or one that names none (an older attempt's upload, a
+           leg "re-run failed jobs" did not run again): its results are not counted, so its
+           repeats have no report, and the line names both attempts; a failure that this
+           attempt's own legs show still stands
   UNKNOWN  the filter selected no test that runs here (none, or only #[ignore] ones), no test
            list, a repeat with no JUnit report (build failed, crash, job ended), a selected
            test missing from a report or unable to start, a reported test the list did not
@@ -310,6 +314,25 @@ def read_kv(path):
     return out
 
 
+def stale_leg(meta, env=os.environ):
+    """Why a leg's results (META, its meta.env) are not this report's attempt's, else "": the leg
+    names no run or attempt, or another run's or attempt's than the report's own (GITHUB_RUN_ID,
+    GITHUB_RUN_ATTEMPT), or the report's own are not known. A re-run keeps the older attempt's
+    uploads of the legs it did not run again, and the report downloads them with its own."""
+    run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
+    if not run_id or not attempt:
+        return "this report's run id or attempt (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT) is not known, so no leg can be shown to be its attempt's"
+    got = (meta.get("run_id", ""), meta.get("attempt", ""))
+    if got == (run_id, attempt):
+        return ""
+    if not all(got):
+        return (f"stale: its results name no run or attempt (run {got[0] or '(none named)'} attempt "
+                f"{got[1] or '(none named)'}), so they cannot be shown to be this report's attempt {attempt} "
+                f"(run {run_id}): not counted")
+    return (f"stale: its results name run {got[0]} attempt {got[1]}, not this report's attempt {attempt} "
+            f"(run {run_id}): another attempt's results, not counted")
+
+
 def leg_results(d, offset, count):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
     runnable is None when the leg left no usable test list."""
@@ -371,6 +394,11 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
             meta = read_kv(d / "meta.env")
             if meta.get("image"):
                 images[platform].add(meta["image"])
+            # A leg of another run or attempt is skipped: its repeats have no report here.
+            stale = stale_leg(meta) if d.is_dir() else ""
+            if stale:
+                notes.append(f"leg {leg['leg']}: {stale}")
+                continue
             if d.is_dir() and [meta.get(k) for k in ("platform", "tree", "who", "leg")] != [platform, tree, who, str(leg["leg"])]:
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
@@ -387,6 +415,9 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
             elif (r, ig) != (pr, pi):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its test list differs from another leg's")
+        if pr is None:
+            # No leg of the partition gave a test list (each failed, or was another attempt's).
+            listed = False
         if pr is not None:
             if runnable & pr or ignored & pi:
                 listed = False
@@ -563,10 +594,12 @@ def report(results_dir, builds_dir, out_dir):
     md.append("Run conclusion: " + ("PASS: head" + (" and base" if env.get("PC_BASE") else "") + " passed everywhere"
                                     + (", and every plant was caught." if caught else ".")
                                     if ok else "not PASS (see the verdicts and comparisons above)."))
+    # Each verdict names the run and the attempt of this report: a later attempt that does not run
+    # the report again keeps this one, and its reader (sc.py) reads it as stale.
     with open(out_dir / "verdicts.tsv", "w", encoding="utf-8") as f:
-        f.write("platform\ttree\tuser\tverdict\n")
+        f.write("platform\ttree\tuser\tverdict\trun_id\tattempt\n")
         for r in verdict_rows:
-            f.write("\t".join(r) + "\n")
+            f.write("\t".join(r + (env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", ""))) + "\n")
     with open(out_dir / "tests.tsv", "w", encoding="utf-8") as f:
         f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n")
         for r in test_rows:
@@ -838,18 +871,19 @@ def classifier_selftest():
 
 def partition_selftest():
     """Two partitions of one group: disjoint lists read as one; a shared test, or a partition
-    with no report, is UNKNOWN."""
+    with no report, is UNKNOWN. A leg of another attempt, or one that names none, is not counted:
+    UNKNOWN, unless this attempt's own legs show a failure. The rows' report is run 7 attempt 2."""
     rows = []
     with tempfile.TemporaryDirectory() as d:
-        def leg(n, part, tests, kinds=None):
+        def leg(n, part, tests, kinds=None, ident="run_id=7\nattempt=2\n", offset=0):
             f = Path(d) / f"pc-results-macos-head-user-{n}"
             f.mkdir(exist_ok=True)
-            (f / "meta.env").write_text(f"platform=macos\ntree=head\nwho=user\nleg={n}\nlist_exit=0\n", encoding="utf-8")
+            (f / "meta.env").write_text(f"platform=macos\ntree=head\nwho=user\nleg={n}\n{ident}list_exit=0\n", encoding="utf-8")
             (f / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
                 t: {"ignored": False, "filter-match": {"status": "matches"}} for t in tests}}}}), encoding="utf-8")
             if kinds is not None:
                 (f / "junit.xml").write_bytes(_junit([[("pi-shell", t, k) for t, k in zip(tests, kinds)]]))
-            return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": 0, "count": 1,
+            return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": offset, "count": 1,
                     "partition": part, "partitions": 2}
 
         def verdict(members):
@@ -865,6 +899,37 @@ def partition_selftest():
         b = leg(2, 2, ["b::z"])
         (Path(d) / "pc-results-macos-head-user-2" / "junit.xml").unlink()
         rows.append(("a partition with no report", "UNKNOWN (no JUnit report for repeat 1)", verdict([a, b])))
+        # A re-run: leg 1 is attempt 1's upload, which "re-run failed jobs" did not run again.
+        a = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"], "run_id=7\nattempt=1\n")
+        b = leg(2, 2, ["b::z"], ["pass"])
+        got = verdict([a, b])
+        rows.append(("a partition whose only leg is an older attempt's", "UNKNOWN (no test list", got))
+        rows.append(("  its line names both attempts", "named",
+                     "named" if "run 7 attempt 1, not this report's attempt 2 (run 7)" in got else got))
+        a = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"], "")
+        rows.append(("a leg that names no run or attempt", "UNKNOWN (no test list", verdict([a, b])))
+        rows.append(("  named as such", "named", "named" if "(none named) attempt (none named)" in verdict([a, b]) else verdict([a, b])))
+        a = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"])
+        rows.append(("  control: the same legs, both of this attempt", "PASS (3 passed in 1 of 1 repeats) run=3", verdict([a, b])))
+        attempt = os.environ.pop("GITHUB_RUN_ATTEMPT")
+        rows.append(("the report's own attempt not known", "UNKNOWN (no test list", verdict([a, b])))
+        os.environ["GITHUB_RUN_ATTEMPT"] = attempt
+
+        # Two repeats of one partition, a leg each: this attempt's failure stands beside an older
+        # attempt's pass; beside this attempt's pass, the older repeat has no report.
+        def two(members):
+            r, ig, reps, listed, cut, notes = group_results(d, "macos", "head", "user", members, 2, defaultdict(set))
+            return classify(r, ig, reps, 2, listed, cut)[0]
+
+        a = leg(1, 1, ["a::x", "a::y"], ["pass", "fail"])
+        b = leg(2, 1, ["a::x", "a::y"], ["pass", "pass"], "run_id=7\nattempt=1\n", offset=1)
+        rows.append(("this attempt's failure beside an older attempt's pass", "FAIL (1 failed: pi-shell a::y) run=2", two([a, b])))
+        a = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"])
+        rows.append(("this attempt's pass beside an older attempt's pass", "UNKNOWN (no JUnit report for repeat 2)", two([a, b])))
+        b = leg(2, 1, ["a::x", "a::y"], ["pass", "pass"], "run_id=6\nattempt=2\n", offset=1)
+        rows.append(("  a leg of another run", "UNKNOWN (no JUnit report for repeat 2)", two([a, b])))
+        b = leg(2, 1, ["a::x", "a::y"], ["pass", "pass"], offset=1)
+        rows.append(("  control: both repeats of this attempt", "PASS (2 passed in 2 of 2 repeats) run=2", two([a, b])))
     bad = 0
     for name, want, got in rows:
         print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} partitions: {name}: {got}")
@@ -896,6 +961,9 @@ def scope_selftest():
 
 
 def selftest():
+    # The rows' report is run 7 attempt 2 (stale_leg reads the report's from the environment),
+    # whatever run this selftest itself runs in.
+    os.environ.update(GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2")
     bad = classifier_selftest() | scope_selftest() | partition_selftest()
     problems = scan_selftest()
     for p in problems:

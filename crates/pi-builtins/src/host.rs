@@ -4797,8 +4797,9 @@ mod testing {
 	#[cfg(all(unix, feature = "util.cp"))]
 	static FAULTS: Mutex<Vec<(PathBuf, i32)>> = Mutex::new(Vec::new());
 
-	/// Makes the next [`fault`] for `path` fail with the OS error `errno`.
-	#[cfg(all(unix, feature = "util.cp"))]
+	/// Makes the next [`fault`] for `path` fail with the OS error `errno`. Linux
+	/// alone, where its one test is.
+	#[cfg(all(target_os = "linux", feature = "util.cp"))]
 	pub(crate) fn fault_at(path: PathBuf, errno: i32) {
 		FAULTS.lock().push((path, errno));
 	}
@@ -6321,7 +6322,9 @@ pub(crate) use testing::run_hook;
 #[cfg(all(test, unix, feature = "util.rm"))]
 pub(crate) use testing::hook_at;
 #[cfg(all(test, unix, feature = "util.cp"))]
-pub(crate) use testing::{fault, fault_at};
+pub(crate) use testing::fault;
+#[cfg(all(test, target_os = "linux", feature = "util.cp"))]
+pub(crate) use testing::fault_at;
 #[cfg(all(test, unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
 pub(crate) use testing::SwapTree;
 #[cfg(test)]

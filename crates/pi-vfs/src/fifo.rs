@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
 use std::{
 	ffi::{CStr, CString, OsStr},
 	fs, io,
@@ -15,7 +17,7 @@ use std::{
 	},
 	panic::{AssertUnwindSafe, catch_unwind},
 	path::{Path, PathBuf},
-	sync::{Arc, Weak, mpsc},
+	sync::{Arc, Weak},
 	task::{Context, Poll, Waker},
 	thread,
 	time::{Duration, Instant},
@@ -1541,7 +1543,9 @@ impl<T> FifoOpen<T> {
 /// descriptor: `Node::peer_needs_no_descriptor`), the end is opened and
 /// held on the dropping thread, open to such a fork.
 enum Peer {
-	/// Held on its own thread; dropping it closes it there and waits.
+	/// Held on its own thread; dropping it closes it there and waits. Linux
+	/// alone: off it the end is always [`Peer::Shared`].
+	#[cfg(target_os = "linux")]
 	Private { release: Option<mpsc::Sender<()>>, thread: Option<thread::JoinHandle<()>> },
 	/// Held in the process's descriptor table.
 	Shared { _end: fs::File },
@@ -1614,6 +1618,7 @@ impl Peer {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Peer {
 	/// Closes the end; a private one is closed by its thread, which this
 	/// waits for, so the end is closed once the drop returns.

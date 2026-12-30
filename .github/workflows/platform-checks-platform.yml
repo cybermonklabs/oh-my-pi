@@ -265,6 +265,8 @@ jobs:
                 echo "tree=$PC_TREE"
                 echo "who=$PC_WHO"
                 echo "leg=$PC_LEG"
+                echo "run_id=$GITHUB_RUN_ID"
+                echo "attempt=$GITHUB_RUN_ATTEMPT"
                 echo "note=no bash 5 on this macOS leg: $why"
               } > "$PC/results/meta.env"
               echo "::error::no bash 5 on this macOS leg: $why"
