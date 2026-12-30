@@ -2009,7 +2009,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
 			const gate = Promise.withResolvers<void>();
-			let outer: Promise<void> | undefined;
 			let first: Promise<unknown> | undefined;
 			let second: Promise<unknown> | undefined;
 			let hookRuns = 0;
@@ -2042,7 +2041,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			});
 			const client = session.prompt("assignment task");
 			await setup.reached;
-			outer = session.reload();
+			const outer: Promise<void> = session.reload();
 			setup.open();
 			await outer;
 			expect(await first).toBe("committed");
@@ -2061,7 +2060,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		try {
 			const gate1 = Promise.withResolvers<void>();
 			const gate2 = Promise.withResolvers<void>();
-			let outer: Promise<void> | undefined;
 			let second: Promise<unknown> | undefined;
 			let third: Promise<unknown> | undefined;
 			let armed = false;
@@ -2109,7 +2107,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			await session.waitForIdle();
 			const from = mock.calls.length;
 			armed = true;
-			outer = session.reload();
+			const outer: Promise<void> = session.reload();
 			await outer;
 			expect(await second).toBe("committed");
 			expect(await third).toBe("committed");
@@ -2128,7 +2126,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
 			const nestedInHook = Promise.withResolvers<void>();
-			let outer: Promise<void> | undefined;
 			let nested: Promise<void> | undefined;
 			let hookRuns = 0;
 			const { session, sessionManager, mock, dropped } = await createSession({
@@ -2156,7 +2153,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			});
 			const client = session.prompt("assignment task");
 			await setup.reached;
-			outer = session.reload();
+			const outer: Promise<void> = session.reload();
 			setup.open();
 			await outer;
 			await nested;

@@ -1881,7 +1881,7 @@ describe("input that a transition, a second compaction or the end of the session
 	it.each(["/new", "a session switch"] as const)(
 		"keeps a taken follow-up in the session that %s leaves while the disk refuses its write and the repair",
 		async by => {
-			let watched: string | undefined;
+			let watched: string | undefined = undefined;
 			const disk = installFullDisk(file => file === watched, false);
 			disk.dirs = false;
 			await using rig = await Rig.open("succeeds");

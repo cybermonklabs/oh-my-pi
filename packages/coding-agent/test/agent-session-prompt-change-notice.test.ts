@@ -568,7 +568,7 @@ describe("notices of a changed system prompt", () => {
 				{ customType: "extension-message", content: "second", display: true, attribution: "agent" },
 				{ triggerTurn: true },
 			);
-			await expect(woken).rejects.toThrow(AgentBusyError);
+			await expect(woken).resolves.toBe(false);
 			await session.waitForIdle();
 			await session.prompt("third");
 		});
