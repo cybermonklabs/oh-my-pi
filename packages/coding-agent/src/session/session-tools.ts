@@ -717,10 +717,13 @@ export class SessionTools {
 		| { modelKey: string; headHash: string; notice: CustomMessage<SystemPromptChangeDetails> | undefined }
 		| undefined;
 	/**
-	 * The newest notice a turn start or step took ({@link takePromptChangeNotice}). Until its message is in the
-	 * context, a preparation counts it as told; {@link returnPromptChangeNotice} gives it back.
+	 * The newest notice a turn start or step took ({@link takePromptChangeNotice}), and what says whether the input
+	 * that holds it can still reach the context. Until its message is in the context, a preparation counts it as told
+	 * while that input can; {@link returnPromptChangeNotice} gives it back.
 	 */
-	#takenPromptChangeNotice: CustomMessage<SystemPromptChangeDetails> | undefined;
+	#takenPromptChangeNotice:
+		| { notice: CustomMessage<SystemPromptChangeDetails>; onItsWay: (() => boolean) | undefined }
+		| undefined;
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
 	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
@@ -2454,6 +2457,10 @@ export class SessionTools {
 	restartHeads(restored: PersistedHead | undefined): void {
 		this.#heads.clear();
 		this.#headDrift = true;
+		// A notice prepared or taken over the old transcript tells the new one nothing, and the new one's preparation
+		// does not count it as told.
+		this.#promptChangeNotice = undefined;
+		this.#takenPromptChangeNotice = undefined;
 		this.#restartSeq = this.#host.forcedSeq();
 		const model = this.#host.model();
 		if (!restored || !model || restored.modelKey !== wireModelKey(model)) {
@@ -2943,41 +2950,45 @@ export class SessionTools {
 
 	/**
 	 * What a new notice is told over: the context, and the newest taken notice while its message is not in it yet
-	 * (a turn that starts takes its input into the context only as its first request goes out).
+	 * (a turn that starts takes its input into the context only as its first request goes out) and its input can
+	 * still reach it.
 	 */
 	#promptChangeContext(): readonly AgentMessage[] {
 		const messages = this.#host.agent.state.messages;
 		const taken = this.#takenPromptChangeNotice;
 		if (!taken) return messages;
-		if (messages.includes(taken)) {
+		if (messages.includes(taken.notice) || taken.onItsWay?.() === false) {
 			this.#takenPromptChangeNotice = undefined;
 			return messages;
 		}
-		return [...messages, taken];
+		return [...messages, taken.notice];
 	}
 
 	/**
 	 * The hidden notice holding the whole prompt the live instructions render, when the head holds a change of it
 	 * that its model was not told (see `prompt-change-notice.ts`). None where the next model call folds the change.
+	 * `onItsWay` says whether the input that holds the notice can still reach the context, where the caller cannot
+	 * give the notice back when it does not: a queued batch's, which the core drops when its run stops first.
 	 */
-	takePromptChangeNotice(): CustomMessage<SystemPromptChangeDetails> | undefined {
+	takePromptChangeNotice(onItsWay?: () => boolean): CustomMessage<SystemPromptChangeDetails> | undefined {
 		const prepared = this.#promptChangeNotice;
 		this.#promptChangeNotice = undefined;
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!prepared || prepared.modelKey !== head?.modelKey || prepared.headHash !== head.promptHash) return undefined;
 		// Held drift the next model call folds is told by that fold.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
-		if (prepared.notice) this.#takenPromptChangeNotice = prepared.notice;
+		if (prepared.notice) this.#takenPromptChangeNotice = { notice: prepared.notice, onItsWay };
 		return prepared.notice;
 	}
 
 	/**
 	 * Gives back the notice {@link takePromptChangeNotice} returned, where it is one of `unsent`, the input of a turn
 	 * that did not start: the next turn start or step takes it. Nothing changes where its message reached the context,
-	 * or where a later preparation holds a notice of its own, which holds the whole newer prompt.
+	 * where a later preparation holds a notice of its own, which holds the whole newer prompt, or where the transcript
+	 * changed since the take ({@link restartHeads} forgets the taken notice).
 	 */
 	returnPromptChangeNotice(unsent: readonly AgentMessage[]): void {
-		const notice = this.#takenPromptChangeNotice;
+		const notice = this.#takenPromptChangeNotice?.notice;
 		if (!notice || !unsent.includes(notice)) return;
 		this.#takenPromptChangeNotice = undefined;
 		if (this.#host.agent.state.messages.includes(notice)) return;

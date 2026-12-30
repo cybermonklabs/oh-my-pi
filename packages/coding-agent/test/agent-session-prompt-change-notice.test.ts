@@ -581,4 +581,46 @@ describe("notices of a changed system prompt", () => {
 		});
 		expectToldOnce(stored, resumed, 1);
 	}, 60_000);
+
+	/**
+	 * Two transcripts sent with the same prompt; a third process resumes the first with new rules, runs `steps` on it,
+	 * then switches to the second and prompts. Returns the second transcript's stored request, and what the third
+	 * process sent before and after the switch.
+	 */
+	async function switchToSameHead(
+		steps: (session: AgentSession) => Promise<void>,
+	): Promise<{ stored: MessagesRequest; before: MessagesRequest[]; after: MessagesRequest[] }> {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const original = { agentsMd: "Build with make.", appendSystemPrompt: ROLE };
+		const source = await runProcess(dir, original, undefined, send("first source"));
+		const target = await runProcess(dir, original, undefined, send("first target"));
+		const resumed = await runProcess(
+			dir,
+			{ ...original, agentsMd: "Build with ninja." },
+			source.sessionFile,
+			async session => {
+				await steps(session);
+				expect(await session.switchSession(target.sessionFile)).toBe(true);
+				// Precondition: the second transcript holds the change too, so its next request tells it.
+				expect(session.headChangeHeld).toBe(true);
+				await session.prompt("second target");
+			},
+		);
+		const [stored] = target.requests;
+		if (!stored) throw new Error("Expected the second transcript's request");
+		// The second transcript's requests are those that continue its stored one.
+		const after = resumed.requests.filter(request => continuesCachedPrompt(stored, request));
+		const before = resumed.requests.filter(request => !after.includes(request));
+		return { stored, before, after };
+	}
+
+	it("tells another transcript with the same prompt its notice after this one told its own", async () => {
+		const { stored, before, after } = await switchToSameHead(async session => {
+			await session.prompt("second source");
+		});
+		// Precondition: the first transcript told the change in its own request.
+		expect(before.map(request => promptChangeNotices(request).length)).toEqual([1]);
+		expectToldOnce(stored, after, 1);
+	}, 60_000);
 });
