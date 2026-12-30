@@ -132,8 +132,8 @@ Important edge behavior from runtime:
 ### Prompting
 
 - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
-- `{ id?, type: "steer", message: string, images?: ImageContent[] }`
-- `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
+- `{ id?, type: "steer", message: string, images?: ImageContent[] }`: fails, and nothing is queued, when an extension is replacing or reloading the session at that moment; send it again.
+- `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`: fails in the same case as `steer`.
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
 - `{ id?, type: "abort" }`

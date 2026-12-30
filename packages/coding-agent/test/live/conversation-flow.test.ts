@@ -8,6 +8,7 @@ import { cfgLiveIdleStopMinutes } from "@oh-my-pi/pi-coding-agent/live/settings"
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 
@@ -72,6 +73,8 @@ async function startCall(
 	const sent: SentMessage[] = [];
 	const delegated: AgentMessage[] = [];
 	const controlCalls: string[] = [];
+	const dropLast: (() => void)[] = [];
+	let refusing = false;
 	let busy = false;
 	let runActive = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
@@ -126,7 +129,11 @@ async function startCall(
 			emit = listener;
 			return () => {};
 		},
-		sendCustomMessage: async (message: { customType: string; content: string; details?: unknown }) => {
+		sendCustomMessage: async (
+			message: { customType: string; content: string; details?: unknown },
+			sendOptions?: { onDropped?: () => void },
+		) => {
+			dropLast.push(() => sendOptions?.onDropped?.());
 			delegated.push({
 				role: "custom",
 				customType: message.customType,
@@ -141,11 +148,13 @@ async function startCall(
 			controlCalls.push("abort");
 			busy = false;
 		},
-		steer: async (text: string) => {
-			controlCalls.push(`steer:${text}`);
+		steer: async (text: string, _images?: unknown, options?: { throwOnDrop?: boolean }) => {
+			if (!refusing) controlCalls.push(`steer:${text}`);
+			else if (options?.throwOnDrop) throw new PromptDroppedError();
 		},
-		followUp: async (text: string) => {
-			controlCalls.push(`follow_up:${text}`);
+		followUp: async (text: string, _images?: unknown, options?: { throwOnDrop?: boolean }) => {
+			if (!refusing) controlCalls.push(`follow_up:${text}`);
+			else if (options?.throwOnDrop) throw new PromptDroppedError();
 		},
 	} as unknown as LiveSessionControllerOptions["session"];
 	const controller = new LiveSessionController({
@@ -182,6 +191,12 @@ async function startCall(
 		emit: (event: AgentSessionEvent) => emit!(event),
 		/** Options the call opened its transport with. */
 		transportOptions: () => transportOptions,
+		/** The session is being replaced: it refuses steers and follow-ups. */
+		refuseInput: () => {
+			refusing = true;
+		},
+		/** The session gives up the newest delegated request, as it does when it is left before the request's turn. */
+		dropDelegation: () => dropLast.at(-1)?.(),
 		/** Whether the coding agent is mid-run when the next request arrives. */
 		setBusy: (value: boolean) => {
 			busy = value;
@@ -417,6 +432,39 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		const results = call.sent.filter(m => m.type === "control.result");
 		expect(results.map(r => r.call_id).sort()).toEqual(["c_abort", "c_follow", "c_status", "c_steer"]);
 		expect(results.find(r => r.call_id === "c_abort")?.output).toContain("Aborted");
+	});
+
+	test("tells the voice that a steer or follow-up the session refused was not sent", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.refuseInput();
+		call.server({ type: "control.requested", call_id: "c_steer", control: { action: "steer", text: "skip lint" } });
+		call.server({
+			type: "control.requested",
+			call_id: "c_follow",
+			control: { action: "follow_up", text: "check git status" },
+		});
+		await call.sends(3);
+		await call.controller.stop();
+
+		const results = call.sent.filter(m => m.type === "control.result").map(m => m.output);
+		expect(results).toHaveLength(2);
+		for (const output of results) expect(output).toStartWith("Control action failed:");
+	});
+
+	test("answers a request that the session gave up, and waits for it no longer", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.delegate("d1", "Run the tests");
+		call.dropDelegation();
+		call.server({ type: "control.requested", call_id: "c_status", control: { action: "status" } });
+		await call.sends(3);
+		await call.controller.stop();
+
+		expect(call.sent.find(m => m.type === "response.speak")).toEqual({
+			type: "response.speak",
+			text: "That request was not carried out, because the session was being replaced. Please say it again.",
+			delegation_item_id: "d1",
+		});
+		expect(call.sent.find(m => m.type === "control.result")?.output).not.toContain("pending_requests");
 	});
 
 	test("records exact heard text on barge-in for subsequent delegation context", async () => {

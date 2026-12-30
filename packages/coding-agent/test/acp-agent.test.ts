@@ -45,7 +45,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -193,7 +193,13 @@ class FakeAgentSession {
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
 	customMessageOptions: Array<
-		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string } | undefined
+		| {
+				streamingBehavior?: "steer" | "followUp";
+				queueChipText?: string;
+				origin?: string;
+				throwOnDrop?: boolean;
+		  }
+		| undefined
 	> = [];
 	promptOptions: Array<{ origin?: string } | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
@@ -268,7 +274,7 @@ class FakeAgentSession {
 		return () => this.#listeners.delete(listener);
 	}
 
-	async prompt(text: string, options?: { origin?: string }): Promise<boolean> {
+	async prompt(text: string, options?: { origin?: string; throwOnDrop?: boolean }): Promise<boolean> {
 		this.promptCalls.push(text);
 		this.promptOptions.push(options);
 		this.isStreaming = true;
@@ -280,7 +286,12 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string },
+		options?: {
+			streamingBehavior?: "steer" | "followUp";
+			queueChipText?: string;
+			origin?: string;
+			throwOnDrop?: boolean;
+		},
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -2417,8 +2428,31 @@ describe("ACP agent", () => {
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
 		// The client's command is input from outside the session.
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+		expect(session.customMessageOptions[0]).toEqual({
+			streamingBehavior: "steer",
+			origin: "outside",
+			throwOnDrop: true,
+		});
 	});
+
+	it("fails a skill command's session/prompt request when the session drops its message", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		// Under `throwOnDrop` a dropped message rejects; without it, the call resolves and no `agent_end` follows.
+		session.promptCustomMessage = async (message, options) => {
+			session.customMessages.push(message);
+			session.customMessageOptions.push(options);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+
+		// A request still waiting for the turn never settles: the test then fails on its timeout.
+		await expect(
+			harness.agent.prompt({
+				sessionId,
+				prompt: [{ type: "text", text: "/skill:sample extra context" }],
+			}),
+		).rejects.toThrow("Prompt dropped before provider dispatch.");
+	}, 30_000);
 
 	it("marks a client prompt as input from outside the session", async () => {
 		const { harness, sessionId, session } = await openSession();
@@ -3743,6 +3777,17 @@ describe("ACP agent", () => {
 		expect(session.forcedToolChoice).toBe("read");
 		expect(session.promptCalls).toEqual(["inspect package.json"]);
 	});
+
+	it("fails the request when the session drops the prompt that a force command leaves", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.prompt = async (_text, options) => {
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		await expect(promptText(harness, sessionId, "/force read inspect package.json")).rejects.toThrow(
+			"Prompt dropped before provider dispatch.",
+		);
+	}, 30_000);
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {
 		const { harness, sessionId, session } = await openSession();

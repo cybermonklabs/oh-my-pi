@@ -4,9 +4,12 @@ import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import {
 	assistantMessage,
 	inlineExtensionRunner,
@@ -146,6 +149,136 @@ describe("input and messages sent while the session is being left", () => {
 		},
 		30_000,
 	);
+
+	const refusal = (sent: Promise<unknown>): Promise<string> =>
+		sent.then(
+			() => "sent",
+			(error: Error) => error.name,
+		);
+
+	it.each(["new", "switch", "failed switch", "reload"] as const)(
+		"rejects a steer and a follow-up whose sender asks for it, once their text went back: %s",
+		async action => {
+			const { manager, session, dropped, target } = await answeredSession(`rejected ${action}`);
+			const { reached, release } = stallFlush(manager);
+			const left = leave(session, target, action);
+			await reached;
+			const order: string[] = [];
+			session.setPromptDropped(prompt => {
+				dropped.push(prompt.text);
+				order.push(`back ${prompt.text}`);
+			});
+			const sends = [
+				["steer", session.steer("steer", undefined, { throwOnDrop: true })],
+				["follow-up", session.followUp("follow-up", undefined, { throwOnDrop: true })],
+				// A mode's hidden kickoff belongs to nobody's editor.
+				["kickoff", session.followUp("kickoff", undefined, { synthetic: true, throwOnDrop: true })],
+			] as const;
+			const answers = await Promise.all(
+				sends.map(async ([name, sent]) => {
+					const answer = await refusal(sent);
+					order.push(`rejected ${name}`);
+					return answer;
+				}),
+			);
+			release();
+			await left;
+			await session.waitForIdle();
+			expect(answers).toEqual(["PromptDroppedError", "PromptDroppedError", "PromptDroppedError"]);
+			expect(dropped).toEqual(["steer", "follow-up"]);
+			for (const name of ["steer", "follow-up"]) {
+				expect(order.indexOf(`back ${name}`)).toBeLessThan(order.indexOf(`rejected ${name}`));
+			}
+			expect(liveTexts(session).join()).not.toContain("kickoff");
+			expect(session.queuedMessageCount).toBe(0);
+		},
+	);
+
+	/** An ACP client of `session` that only listens; `ask` resolves to the stop reason, the error or "no answer". */
+	async function acpClient(session: AgentSession) {
+		const connection = {
+			sessionUpdate: async () => {},
+			extNotification: async () => {},
+			signal: new AbortController().signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const acp = new AcpAgent(connection, async () => session);
+		const { sessionId } = await acp.newSession({ cwd: harness.cwd, mcpServers: [] });
+		const ask = (text: string): Promise<string> =>
+			Promise.race([
+				acp.prompt({ sessionId, prompt: [{ type: "text", text }] }).then(
+					answer => String(answer.stopReason),
+					(error: Error) => error.message,
+				),
+				Bun.sleep(3_000).then(() => "no answer"),
+			]);
+		return { ask, [Symbol.asyncDispose]: () => acp.dispose() };
+	}
+
+	it("fails each ACP prompt once the session is being closed", async () => {
+		const { session } = await answeredSession("acp closing");
+		await using client = await acpClient(session);
+		session.beginDispose();
+		expect(await client.ask("refused")).toBe("Prompt dropped before provider dispatch.");
+		expect(await client.ask("next")).toBe("Prompt dropped before provider dispatch.");
+	});
+
+	// If this regresses, the editor waits for an answer that never comes, and every later prompt waits behind it.
+	it.each(["new", "switch", "failed switch", "reload"] as const)(
+		"fails an ACP prompt and answers the next one: %s",
+		async action => {
+			const { manager, session, target } = await answeredSession(`acp ${action}`);
+			await using client = await acpClient(session);
+			const { reached, release } = stallFlush(manager);
+			const left = leave(session, target, action);
+			await reached;
+			// Refused at once, not at the end of the change.
+			expect(await client.ask("refused")).toBe("Prompt dropped before provider dispatch.");
+			release();
+			await left;
+			expect(await client.ask("next")).toBe("end_turn");
+			expect(userTexts(manager).filter(text => text === "refused" || text === "next")).toEqual(["next"]);
+		},
+	);
+
+	// If this regresses, a bridge that relays a person's text reads `prompt` and tells them that it was sent.
+	it.each(["new", "switch", "failed switch", "reload"] as const)(
+		"rejects text that an extension relays as typed input: %s",
+		async action => {
+			const { manager, session, target } = await answeredSession(`relayed ${action}`);
+			const { reached, release } = stallFlush(manager);
+			const left = leave(session, target, action);
+			await reached;
+			const answer = await sendSessionUserInput(session, "relayed", { origin: "outside" }).catch(
+				(error: Error) => error.message,
+			);
+			release();
+			await left;
+			expect(answer).toBe("The session changed while processing extension input.");
+			expect(userTexts(manager)).not.toContain("relayed");
+		},
+	);
+
+	it.each([
+		["new", 1],
+		["switch", 1],
+		["failed switch", 0],
+		["reload", 0],
+	] as const)("tells the sender of a message that asks for a turn when it is dropped: %s", async (action, drops) => {
+		const { manager, session, mock, target, calls } = await answeredSession(`told ${action}`);
+		const { reached, release } = stallFlush(manager);
+		const left = leave(session, target, action);
+		await reached;
+		const onDropped = vi.fn();
+		const message = { customType: "note", content: "ASKS", display: true, attribution: "agent" } as const;
+		await session.sendCustomMessage(message, { triggerTurn: true, onDropped });
+		expect(onDropped).not.toHaveBeenCalled();
+		release();
+		await left;
+		await session.waitForIdle();
+		expect(onDropped).toHaveBeenCalledTimes(drops);
+		expect(asked(mock, calls, "ASKS")).toEqual(drops ? [] : [1]);
+	});
 
 	// If this regresses, a `/schedule` prompt that comes due while the session is left runs in the session that is
 	// opened and again later in its own, or runs twice in a session that is reloaded.

@@ -120,6 +120,7 @@ import {
 	type AgentSession,
 	type AgentSessionEvent,
 	type DroppedPrompt,
+	PromptDroppedError,
 	type PromptFollowUp,
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
@@ -1299,7 +1300,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const text = `Your last run failed${why ? `: ${why}` : ""}. Run your assignment again from the start.`;
 		AgentLifecycleManager.global()
 			.ensureLive(id)
-			.then(handle => handle.prompt(text))
+			.then(handle => handle.prompt(text, { throwOnDrop: true }))
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
@@ -1674,6 +1675,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		live
 			.prompt(text, {
 				streamingBehavior: "steer",
+				throwOnDrop: true,
 				...(images?.length ? { images: [...images] } : {}),
 				...(richText ? { richText } : {}),
 			})
@@ -5758,16 +5760,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
 		this.#hidePlanReview(options.reviewOwner);
-		// A turn queued during compaction may already run: queue the directive behind it as a follow-up.
-		if (this.session.isStreaming) {
-			await this.session.followUp(planModePrompt, undefined, { synthetic: true });
-		} else {
-			try {
-				await this.session.prompt(planModePrompt, { synthetic: true });
-			} catch (error) {
-				if (!(error instanceof AgentBusyError)) throw error;
-				await this.session.followUp(planModePrompt, undefined, { synthetic: true });
+		const directive = { synthetic: true, throwOnDrop: true };
+		try {
+			// A turn queued during compaction may already run: queue the directive behind it as a follow-up.
+			if (this.session.isStreaming) {
+				await this.session.followUp(planModePrompt, undefined, directive);
+			} else {
+				try {
+					await this.session.prompt(planModePrompt, directive);
+				} catch (error) {
+					if (!(error instanceof AgentBusyError)) throw error;
+					await this.session.followUp(planModePrompt, undefined, directive);
+				}
 			}
+		} catch (error) {
+			if (!(error instanceof PromptDroppedError)) throw error;
+			this.session.markPlanReferenceUnsent();
+			this.showWarning("Plan approved, but its execution prompt was not sent. Submit a turn to continue.");
+			return false;
 		}
 		return true;
 	}
@@ -6148,7 +6158,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
+			const options = { synthetic: true, throwOnDrop: true, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {

@@ -86,6 +86,21 @@ describe("AgentSession approved-plan reference re-injection after compaction (is
 		expect(continuation.some(text => text.includes(`<plan path="${url}">`))).toBe(true);
 	});
 
+	// If this regresses, the turn that a dropped execution prompt asks for runs without the plan.
+	it("sends the approved plan with the next prompt when the one that announced it was dropped", async () => {
+		const url = "local://dropped-plan.md";
+		const { session, sessionManager, mock } = harness.create({
+			agent: { convertToLlm },
+			mock: { handler: () => ({ content: ["done"] }) },
+		});
+		writeLocalUrl(sessionManager, url, "# Plan\n\nDROPPED-PLAN-MARKER\n");
+		session.setPlanReferencePath(url);
+		session.markPlanReferenceSent();
+		session.markPlanReferenceUnsent();
+		await session.prompt("go on");
+		expect(messageTexts(mock.calls[0]!.context.messages).join()).toContain("DROPPED-PLAN-MARKER");
+	});
+
 	// Clearing the sent flag on compaction must not inject the default `local://PLAN.md` when no file exists.
 	it("does not inject a plan reference after compaction when no plan file exists", async () => {
 		const { continuation } = await promptThenCompact("soft");

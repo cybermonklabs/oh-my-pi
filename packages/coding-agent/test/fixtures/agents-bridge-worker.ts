@@ -95,6 +95,8 @@ export interface AgentsProbe {
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
 	holdDispose(id: string): Promise<void>;
+	/** Start `/new` on the local session of `id`; resolves while that is held, until {@link releaseTeardown}. */
+	holdLeaving(id: string): Promise<void>;
 	/** Let held disposes and release hooks finish. */
 	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
@@ -216,6 +218,19 @@ const probe: AgentsProbe = {
 			});
 		}
 		return session.instanceKey;
+	},
+	holdLeaving: async id => {
+		const session = local(id);
+		const { sessionManager } = session;
+		const save = sessionManager.saveBeforeNewSession.bind(sessionManager);
+		const reached = Promise.withResolvers<void>();
+		sessionManager.saveBeforeNewSession = async () => {
+			reached.resolve();
+			await teardownGate.promise;
+			return save();
+		};
+		void session.newSession();
+		await reached.promise;
 	},
 	localSpend: async id => ({
 		aiu: local(id).getSessionStats().aiu,

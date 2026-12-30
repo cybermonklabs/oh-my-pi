@@ -2625,7 +2625,8 @@ export interface ExtensionAPI {
 	 * `tag` is recorded on the message the input submits, so a bridge can match it on
 	 * `message_start`/`message_end`. See {@link SendUserInputResult}.
 	 * A prompt or skill that an abort drops before admission still answers `prompt` or `skill`. Rejects, running
-	 * nothing, when `/new` or a session switch replaces the session while an `input` handler still holds the text.
+	 * nothing, when `/new` or a session switch replaces the session while an `input` handler still holds the text, and
+	 * when the text arrives while the session is being replaced, reloaded or closed.
 	 */
 	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 

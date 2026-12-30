@@ -13,7 +13,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -303,6 +303,23 @@ describe.each(["view", "full"] as const)("a guest on a %s link", kind => {
 		await until(() => guest.busIds().includes("Mine"), "the guest never got its own subagent's progress");
 		expect(guest.busIds()).toEqual(["MineStarting", "Mine"]);
 	});
+});
+
+it("a writing guest is told when an agent's session refuses its message", async () => {
+	await registerSub("Mine", SHARED, {
+		session: {
+			...liveSession("Mine", "own-session-of-Mine"),
+			prompt: async (_text: string, options?: { throwOnDrop?: boolean }) => {
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			},
+		} as unknown as AgentSession,
+	});
+	const guest = await join((await shareSession()).link);
+
+	const answer = await Promise.race([guest.command("chat", "Mine"), Bun.sleep(2_000).then(() => "no answer")]);
+	expect(answer).toContain("agent Mine: ");
+	expect(answer).toContain("Prompt dropped");
 });
 
 it("a writing guest reaches no agent of the other session, and cannot tell it from an unknown id", async () => {

@@ -774,16 +774,18 @@ export class RpcClient {
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
+	 * Rejects when the session did not take the message.
 	 */
 	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "steer", message, images });
+		this.#getData(await this.#send({ type: "steer", message, images }));
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
+	 * Rejects when the session did not take the message.
 	 */
 	async followUp(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "follow_up", message, images });
+		this.#getData(await this.#send({ type: "follow_up", message, images }));
 	}
 
 	/**

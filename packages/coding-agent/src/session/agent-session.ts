@@ -1025,7 +1025,8 @@ class PromptPreflightError extends Error {}
  *
  * `refusal` is the cost-gate refusal of the prompt's own dispatch, when the gate refused it, and
  * `message` then names it; resubmitting after the refusal is cleared is safe. Callers of
- * {@link AgentSession.prompt} and {@link AgentSession.promptCustomMessage} opt in with `throwOnDrop`.
+ * {@link AgentSession.prompt}, {@link AgentSession.promptCustomMessage}, {@link AgentSession.steer} and
+ * {@link AgentSession.followUp} opt in with `throwOnDrop`.
  */
 export class PromptDroppedError extends Error {
 	readonly refusal: CostCapRefusal | undefined;
@@ -9997,7 +9998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#holdSendForReset(
 		message: CustomMessage,
-		options: { acceptTerminalEmptyStop?: boolean } | undefined,
+		options: { acceptTerminalEmptyStop?: boolean; onDropped?: () => void } | undefined,
 		sessionGeneration: number,
 		outcome?: PromptDispatchOutcome,
 	): boolean {
@@ -10007,6 +10008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			generation: fromOpened ? sessionGeneration : Math.min(sessionGeneration, this.#resetWindowOpenGeneration),
 			kind: message.customType,
 			send: () => this.#sendHeldMessage(message, options),
+			drop: options?.onDropped,
 		});
 		if (outcome) outcome.heldForReset = true;
 		return true;
@@ -10018,7 +10020,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#resetHeldSends.some(owed) || this.#resetIrcRecords.some(owed);
 	}
 
-	#sendHeldMessage(message: CustomMessage, options: { acceptTerminalEmptyStop?: boolean } | undefined): void {
+	#sendHeldMessage(
+		message: CustomMessage,
+		options: { acceptTerminalEmptyStop?: boolean; onDropped?: () => void } | undefined,
+	): void {
 		if (this.#clientBridge?.deferAgentInitiatedTurns) {
 			this.#queueHiddenNextTurnMessage(message, false);
 			return;
@@ -10055,6 +10060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					triggerTurn?: boolean;
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					acceptTerminalEmptyStop?: boolean;
+					onDropped?: () => void;
 			  }
 			| undefined,
 		sessionGeneration: number,
@@ -12696,6 +12702,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendCustomEntry(PLAN_REFERENCE_PROMPT_ENTRY_TYPE);
 		this.#planReferenceSent = true;
 		this.#planReferenceOwner = undefined;
+	}
+
+	/** The prompt that {@link markPlanReferenceSent} announced was dropped: the next prompt carries the reference. */
+	markPlanReferenceUnsent(): void {
+		this.#planReferenceSent = false;
 	}
 
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
@@ -15382,7 +15393,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.#preparingSteers.add(tracked);
 		try {
-			if (!(await preparing)) this.#reportDroppedQueuedInput(text, images, options);
+			if (!(await preparing)) {
+				this.#reportDroppedQueuedInput(text, images, options);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+			}
 		} finally {
 			this.#preparingSteers.delete(tracked);
 		}
@@ -15455,14 +15469,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 			});
-			if (!queued) this.#reportDroppedQueuedInput(text, images, options);
+			if (!queued) {
+				this.#reportDroppedQueuedInput(text, images, options);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+			}
 			return;
 		}
 		// Synthetic branch: agent-initiated hidden developer message. Bypass
 		// #queueUserMessage (which clears advisor auto-resume suppression and
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
+		const sessionGeneration = this.#sessionGeneration;
 		const normalizedImages = await this.#normalizeImagesForModel(images);
+		// As for user input (#queueUserMessage): the queue goes with the conversation that is being left.
+		if (
+			this.#sessionGeneration !== sessionGeneration ||
+			(this.#resetWindowDepth > 0 && !this.#isCallerInOpenedSession())
+		) {
+			if (options.throwOnDrop) throw new PromptDroppedError();
+			return;
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -16317,7 +16343,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean; turnRequested?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; turnRequested?: boolean; onDropped?: () => void },
 		outcome?: PromptDispatchOutcome,
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -16577,6 +16603,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Where this message came from; see {@link InputOrigin}. Default: inside. */
 			origin?: InputOrigin;
+			/** Called when the session is left before the turn that the message asks for: no session has the message. */
+			onDropped?: () => void;
 		},
 	): Promise<boolean> {
 		// A dispose under way rejects new work at once ({@link beginDispose}). A send that could start a turn is new
@@ -16624,6 +16652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			onDropped?: () => void;
 		},
 		admission?: TurnRequestingAsideAdmission,
 	): Promise<boolean> {
@@ -16651,6 +16680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					onDropped?: () => void;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -16772,6 +16802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+					onDropped: options.onDropped,
 				});
 				return outcome.sessionClaimed;
 			}
@@ -16832,7 +16863,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(
 				normalizedAppMessage,
-				{ acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true, turnRequested },
+				{
+					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+					turnRequested,
+					onDropped: options.onDropped,
+				},
 				outcome,
 			);
 			if (!outcome.sessionClaimed && !outcome.heldForReset) {
@@ -16846,7 +16881,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				onDropped: options.onDropped,
+			});
 			return outcome.sessionClaimed;
 		}
 

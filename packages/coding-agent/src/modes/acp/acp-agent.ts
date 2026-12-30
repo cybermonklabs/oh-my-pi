@@ -1644,9 +1644,12 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
+				// A dropped prompt starts no turn and so ends with no `agent_end`: `throwOnDrop` makes it reject, which
+				// fails this `session/prompt` request (the caller's catch) instead of leaving it waiting.
 				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
 					images,
 					origin: "outside",
+					throwOnDrop: true,
 				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
@@ -1669,7 +1672,8 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images, origin: "outside" });
+		// A dropped prompt rejects, as above.
+		const agentInvoked = await record.session.prompt(text, { images, origin: "outside", throwOnDrop: true });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1700,9 +1704,11 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		// A dropped skill message starts no turn: it rejects, as a dropped prompt does.
 		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
 			streamingBehavior: "steer",
 			origin: "outside",
+			throwOnDrop: true,
 		});
 		return true;
 	}

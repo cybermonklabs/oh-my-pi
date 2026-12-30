@@ -53,7 +53,12 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	PromptDroppedError,
+	SessionBusyError,
+} from "../../session/agent-session";
 import { computeSessionContextCategories } from "../../session/context-view";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
@@ -2409,11 +2414,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!(await isCurrent())) return "cancelled";
 				if (!text.trim() && !images?.length) return "local";
 				if (command.type === "steer") {
-					await session.steer(text, images, { origin: "outside" });
+					await session.steer(text, images, { origin: "outside", throwOnDrop: true });
 					return "admitted";
 				}
 				if (command.type === "follow_up") {
-					await session.followUp(text, images, { origin: "outside" });
+					await session.followUp(text, images, { origin: "outside", throwOnDrop: true });
 					return "admitted";
 				}
 				if (command.type === "prompt") {
@@ -2583,7 +2588,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "steer":
 			case "follow_up": {
-				await dispatchOrderedUserInput(command, undefined);
+				try {
+					await dispatchOrderedUserInput(command, undefined);
+				} catch (cause) {
+					if (!(cause instanceof PromptDroppedError)) throw cause;
+					return error(
+						id,
+						command.type,
+						"The message was not sent: the session was being replaced or reloaded. Send it again.",
+					);
+				}
 				return success(id, command.type);
 			}
 

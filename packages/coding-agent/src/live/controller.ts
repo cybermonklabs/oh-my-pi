@@ -61,6 +61,9 @@ import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
 const DELEGATION_CONTEXT_MAX_TURNS = 12;
 const DELEGATION_CONTEXT_MAX_CHARS = 2000;
+/** Spoken as is on a custom endpoint. */
+const DROPPED_REQUEST_REPLY =
+	"That request was not carried out, because the session was being replaced. Please say it again.";
 /** Earlier session conversation the voice model starts with (`initial_items`), well within Codex's limits. */
 const HISTORY_MAX_TURNS = 10;
 const HISTORY_TURN_MAX_CHARS = 600;
@@ -881,12 +884,12 @@ export class LiveSessionController {
 						break;
 					}
 					case "steer": {
-						await this.#session.steer(control.text);
+						await this.#session.steer(control.text, undefined, { throwOnDrop: true });
 						output = `Steered the running task: ${control.text}`;
 						break;
 					}
 					case "follow_up": {
-						await this.#session.followUp(control.text);
+						await this.#session.followUp(control.text, undefined, { throwOnDrop: true });
 						output = `Queued follow-up after current task: ${control.text}`;
 						break;
 					}
@@ -974,7 +977,14 @@ export class LiveSessionController {
 					attribution: "agent",
 					details,
 				},
-				{ triggerTurn: true },
+				{
+					triggerTurn: true,
+					onDropped: () =>
+						this.#guardEvent(() => {
+							const key = `dropped:${delegationId}`;
+							this.#deliverFinal(delegationId, DROPPED_REQUEST_REPLY, key, "early");
+						}),
+				},
 			)
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}

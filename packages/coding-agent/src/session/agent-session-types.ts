@@ -741,6 +741,11 @@ export interface FollowUpOptions {
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
+	/**
+	 * Reject with `PromptDroppedError` when the session refuses the message because it is being replaced or reloaded.
+	 * Its text went to the host's drop handler before (default: false).
+	 */
+	throwOnDrop?: boolean;
 }
 
 /** Options for AgentSession.steer(). */
@@ -755,6 +760,11 @@ export interface SteerOptions {
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
+	/**
+	 * Reject with `PromptDroppedError` when the session refuses the message because it is being replaced or reloaded.
+	 * Its text went to the host's drop handler before (default: false).
+	 */
+	throwOnDrop?: boolean;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

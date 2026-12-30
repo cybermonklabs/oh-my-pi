@@ -11,7 +11,7 @@ import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
-import { AgentSession } from "../../src/session/agent-session";
+import { AgentSession, PromptDroppedError } from "../../src/session/agent-session";
 import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
@@ -112,6 +112,20 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
+	});
+
+	it("rejects on main the input that a worker session refuses while it is being left", async () => {
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		await probe.holdLeaving("W1");
+		try {
+			const refused = { throwOnDrop: true };
+			await expect(remote.steer("turn left", undefined, refused)).rejects.toBeInstanceOf(PromptDroppedError);
+			await expect(remote.prompt("go on", refused)).rejects.toBeInstanceOf(PromptDroppedError);
+		} finally {
+			await probe.releaseTeardown();
+		}
 	});
 
 	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {

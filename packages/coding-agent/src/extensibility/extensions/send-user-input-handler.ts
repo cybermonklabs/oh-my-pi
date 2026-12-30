@@ -21,7 +21,7 @@
  * a person's text can report a refusal instead of guessing.
  */
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
-import type { AgentSession } from "../../session/agent-session";
+import { type AgentSession, PromptDroppedError } from "../../session/agent-session";
 import type { PromptOptions } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -145,6 +145,20 @@ export async function sendSessionUserInput(
 	}
 }
 
+/**
+ * Waits for a prompt or skill to be sent. One that an abort drops counts as sent, as typed input that loses its turn
+ * does; one that the session refuses because it is being replaced, reloaded or closed rejects.
+ */
+async function sentToSession(session: AgentSession, sending: Promise<boolean>): Promise<boolean> {
+	try {
+		return await sending;
+	} catch (error) {
+		if (!(error instanceof PromptDroppedError)) throw error;
+		if (session.isSessionTransitioning || session.isDisposed) throw new Error(SESSION_CHANGED_ERROR);
+		return true;
+	}
+}
+
 async function submitUserInput(
 	session: AgentSession,
 	text: string,
@@ -177,7 +191,7 @@ async function submitUserInput(
 	const skill = resolveRpcSkillInvocation(session, text);
 	if (skill) {
 		trackLiveQueue(session, route);
-		await runRpcSkillCommand(session, skill, { ...route, throwOnDrop: false });
+		await sentToSession(session, runRpcSkillCommand(session, skill, route));
 		return { handled: "skill" };
 	}
 
@@ -221,7 +235,7 @@ async function submitUserInput(
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
 			// An abort that drops the prompt still answers `prompt`, as a typed prompt that loses its turn does.
-			await session.prompt(result.prompt, { ...route, typedText: text });
+			await sentToSession(session, session.prompt(result.prompt, { ...route, typedText: text, throwOnDrop: true }));
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -230,7 +244,7 @@ async function submitUserInput(
 	}
 
 	trackLiveQueue(session, route);
-	const submitted = await session.prompt(text, route);
+	const submitted = await sentToSession(session, session.prompt(text, { ...route, throwOnDrop: true }));
 	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }
