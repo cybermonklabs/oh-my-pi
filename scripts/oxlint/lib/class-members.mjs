@@ -28,11 +28,79 @@ export function keyName(key, computed) {
 	return undefined;
 }
 
+/**
+ * The name a class element declares: `#name` for a private member, written `#name` or TypeScript's `private name`
+ * alike, so a table that lists `#name` finds the member under either spelling; else as {@link keyName} reads it.
+ */
+export function elementKey(element) {
+	if (!element.computed && element.key?.type === "Identifier" && element.accessibility === "private") {
+		return `#${element.key.name}`;
+	}
+	return keyName(element.key, element.computed);
+}
+
+/** Per class body: the names it declares TypeScript-`private` under a plain key. */
+const tsPrivateNames = new WeakMap();
+
+function tsPrivateNamesOf(body) {
+	let names = tsPrivateNames.get(body);
+	if (!names) {
+		names = new Set();
+		for (const element of body.body ?? []) {
+			if (!element.computed && element.key?.type === "Identifier" && element.accessibility === "private") {
+				names.add(element.key.name);
+			}
+		}
+		tsPrivateNames.set(body, names);
+	}
+	return names;
+}
+
+/**
+ * Whether `member` reads a TypeScript-`private` member of the class it is written in: `this.name` in a member of a
+ * class that declares `private name` (a function other than a method's own binds a `this` of its own, so a read in
+ * one is not the class's; an arrow function keeps the method's), or `Class.name` in class `Class` that declares
+ * `private static name`. The same member read off another instance (`other.name`) carries no mark of it, so it is
+ * read as a public member's.
+ */
+function readsTsPrivate(member) {
+	if (member.computed || member.property?.type !== "Identifier") return false;
+	const object = unwrap(member.object);
+	if (object?.type === "Identifier") {
+		for (let node = member.parent; node; node = node.parent) {
+			if (node.type === "ClassBody" && node.parent?.id?.name === object.name) {
+				return tsPrivateNamesOf(node).has(member.property.name);
+			}
+		}
+		return false;
+	}
+	if (object?.type !== "ThisExpression") return false;
+	for (let node = member.parent; node; node = node.parent) {
+		if (node.type === "ClassBody") return tsPrivateNamesOf(node).has(member.property.name);
+		if (
+			(node.type === "FunctionDeclaration" || node.type === "FunctionExpression") &&
+			node.parent?.type !== "MethodDefinition"
+		) {
+			return false;
+		}
+	}
+	return false;
+}
+
+/**
+ * The name a member expression reads: `#name` for `x.#name`, and for a TypeScript-`private` member of the class it
+ * is written in (`this.name`, `Class.name`: the same member under TypeScript's spelling, as {@link elementKey} names
+ * it); else its key's name.
+ */
+export function memberName(member) {
+	if (member?.type !== "MemberExpression") return undefined;
+	if (readsTsPrivate(member)) return `#${member.property.name}`;
+	return keyName(member.property, member.computed);
+}
+
 /** The member a call's callee names, `x.name(`, `x?.name(`, `x.#name(` or `x["name"](`; undefined otherwise. */
 export function calledName(callee) {
-	const member = unwrap(callee);
-	if (member?.type !== "MemberExpression") return undefined;
-	return keyName(member.property, member.computed);
+	return memberName(unwrap(callee));
 }
 
 /**
@@ -45,7 +113,7 @@ export function receiverName(callee) {
 	const object = unwrap(member.object);
 	if (object?.type === "ThisExpression") return "this";
 	if (object?.type === "Identifier") return object.name;
-	if (object?.type === "MemberExpression") return keyName(object.property, object.computed);
+	if (object?.type === "MemberExpression") return memberName(object);
 	return undefined;
 }
 
@@ -56,18 +124,17 @@ export function calleePath(callee) {
 	if (node?.type === "Identifier") return node.name;
 	if (node?.type !== "MemberExpression") return undefined;
 	const object = calleePath(node.object);
-	const name = keyName(node.property, node.computed);
+	const name = memberName(node);
 	return object === undefined || name === undefined ? undefined : `${object}.${name}`;
 }
 
-/** Whether `call` is `this.#name(...)` (or `this?.#name(...)`). */
+/** Whether `call` is `this.#name(...)` (or `this?.#name(...)`, or `this.name(...)` for a `private name`). */
 export function callsOwnPrivate(call, name) {
 	const callee = unwrap(call.callee);
 	return (
 		callee?.type === "MemberExpression" &&
 		unwrap(callee.object)?.type === "ThisExpression" &&
-		callee.property.type === "PrivateIdentifier" &&
-		callee.property.name === name
+		memberName(callee) === `#${name}`
 	);
 }
 
@@ -108,11 +175,7 @@ export function classMemberTracker(classNames) {
 		const declared = frame.name !== undefined ? classes.get(frame.name) : undefined;
 		if (!declared) return;
 		const name =
-			node.type === "StaticBlock"
-				? "static {}"
-				: node.kind === "constructor"
-					? "constructor"
-					: keyName(node.key, node.computed);
+			node.type === "StaticBlock" ? "static {}" : node.kind === "constructor" ? "constructor" : elementKey(node);
 		if (name === undefined) return;
 		const key = node.static && node.type !== "StaticBlock" ? `static ${name}` : name;
 		let record = declared.records.get(key);

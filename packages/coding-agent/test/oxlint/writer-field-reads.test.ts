@@ -8,7 +8,7 @@
  * another file), is clean.
  */
 import { describe, expect, it } from "bun:test";
-import { lintFixture } from "./oxlint";
+import { lintFixture, lintFixtureAsTsPrivate } from "./oxlint";
 
 const SESSION = "packages/coding-agent/src/session/agent-session.ts";
 const RECOVERY = "packages/coding-agent/src/session/turn-recovery.ts";
@@ -66,5 +66,16 @@ describe("omp/writer-field-reads", () => {
 
 	it("passes a tree whose writer fields are read only in the listed members and forms", async () => {
 		expect(await lintFixture("writer-field-reads", "good")).toEqual([]);
+	});
+
+	it("finds the same in each tree when its classes write their private members TypeScript's `private name`", async () => {
+		for (const tree of ["bad", "good"]) {
+			const { findings, rewritten } = await lintFixtureAsTsPrivate("writer-field-reads", tree);
+			expect({ tree, rewritten: rewritten > 0, findings }).toEqual({
+				tree,
+				rewritten: true,
+				findings: await lintFixture("writer-field-reads", tree),
+			});
+		}
 	});
 });

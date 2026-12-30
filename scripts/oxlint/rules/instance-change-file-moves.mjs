@@ -43,6 +43,7 @@ import {
 	callsOwnPrivate,
 	classMemberTracker,
 	keyName,
+	memberName,
 	mergeVisitors,
 	receiverName,
 	unwrap,
@@ -145,8 +146,9 @@ const SHARED_ENTRIES = new Set(["fork", "newSession"]);
 const RULE_FILE = "scripts/oxlint/rules/instance-change-file-moves.mjs";
 
 /**
- * `this.#sessionFile = …` or `manager.#sessionFile = …`: the session's own file, or that of the manager a static
- * member makes. A clone's (`clone.#sessionFile = …`) is another manager's file.
+ * `this.#sessionFile = …` (or `this.sessionFile = …` for a TypeScript `private sessionFile`) or
+ * `manager.#sessionFile = …`: the session's own file, or that of the manager a static member makes. A clone's
+ * (`clone.#sessionFile = …`) is another manager's file.
  */
 function sessionFileAssigned(node) {
 	const left = unwrap(node.left);
@@ -154,8 +156,7 @@ function sessionFileAssigned(node) {
 	const object = unwrap(left.object);
 	return (
 		(object?.type === "ThisExpression" || (object?.type === "Identifier" && object.name === "manager")) &&
-		left.property.type === "PrivateIdentifier" &&
-		left.property.name === "sessionFile"
+		memberName(left) === "#sessionFile"
 	);
 }
 

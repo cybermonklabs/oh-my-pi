@@ -6,7 +6,7 @@
 // (session/session-manager.ts), `AsyncJobManagerView` of `AsyncJobManagerApi` (async/job-manager.ts) and
 // `IrcBusReads` of `IrcBusApi` (irc/bus.ts). `check:types` stops a writer call through a view. The rules read no
 // type: they read syntax and names, and keep the full type where a table lists it.
-import { unwrap } from "./class-members.mjs";
+import { elementKey, memberName, unwrap } from "./class-members.mjs";
 import * as path from "node:path";
 
 export const SCOPE = "packages/coding-agent/src/";
@@ -185,11 +185,11 @@ export function valueParent(node) {
 	return { parent, child };
 }
 
-/** `<object>.#name` read: the `#name`, else undefined. */
+/** `<object>.#name` read (or `this.name` for a TypeScript `private name`): the `#name`, else undefined. */
 export function privateName(member) {
-	return member?.type === "MemberExpression" && member.property?.type === "PrivateIdentifier"
-		? `#${member.property.name}`
-		: undefined;
+	if (member?.type !== "MemberExpression" || member.computed) return undefined;
+	const name = memberName(member);
+	return name?.startsWith("#") ? name : undefined;
 }
 
 /** `this.#field` (through `!` and parentheses) for one of `fields`: the field's `#name`, else undefined. */
@@ -199,14 +199,12 @@ export function ownField(node, fields) {
 	return name !== undefined && fields.has(name) && bare(member.object)?.type === "ThisExpression" ? name : undefined;
 }
 
-/** A member expression's key: `x.name`, `x.#name` (`#name`), `x["name"]`; undefined for a computed key. */
+/**
+ * A member expression's key: `x.name`, `x.#name` (`#name`, as is `this.name` for a TypeScript `private name`),
+ * `x["name"]`; undefined for a computed key.
+ */
 export function memberKey(member) {
-	if (member?.type !== "MemberExpression") return undefined;
-	const key = member.property;
-	if (key.type === "PrivateIdentifier") return `#${key.name}`;
-	if (!member.computed && key.type === "Identifier") return key.name;
-	if (key.type === "Literal" && typeof key.value === "string") return key.value;
-	return undefined;
+	return memberName(member);
 }
 
 /** An object pattern property's key, or undefined for a rest element or a computed key. */
@@ -300,16 +298,15 @@ export function identifierUse(node) {
 /** The first line of a file, where a report about the file as a whole goes. */
 export const FIRST_LINE = { line: 1, column: 0 };
 
-/** The name a class element is keyed by in a member's name: `name`, `#name`, `static name`, `constructor`. */
+/**
+ * The name a class element is keyed by in a member's name: `name`, `#name` (for TypeScript's `private name` too),
+ * `static name`, `constructor`.
+ */
 function elementName(element) {
 	if (element.type === "StaticBlock") return "static {}";
 	if (element.kind === "constructor") return "constructor";
-	const key = element.key;
-	let name;
-	if (key?.type === "PrivateIdentifier") name = `#${key.name}`;
-	else if (!element.computed && key?.type === "Identifier") name = key.name;
-	else if (key?.type === "Literal") name = String(key.value);
-	else name = "[computed]";
+	let name = elementKey(element);
+	if (name === undefined) name = element.key?.type === "Literal" ? String(element.key.value) : "[computed]";
 	return element.static ? `static ${name}` : name;
 }
 

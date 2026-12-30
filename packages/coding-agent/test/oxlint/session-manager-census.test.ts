@@ -10,7 +10,7 @@
  * holder, the forms that keep a session manager's name or annotate the view, and the listed re-export, is clean.
  */
 import { describe, expect, it } from "bun:test";
-import { lintFixture } from "./oxlint";
+import { lintFixture, lintFixtureAsTsPrivate } from "./oxlint";
 
 const PLANTED = "packages/coding-agent/src/modes/controllers/planted.ts";
 const ALIASES = "packages/coding-agent/src/modes/controllers/probe-alias.ts";
@@ -78,5 +78,10 @@ describe("omp/session-manager-census", () => {
 
 	it("passes the listed members at their counts, holders of the view and the listed re-export", async () => {
 		expect(await lintFixture("session-manager-census", "good")).toEqual([]);
+	});
+
+	it("keys AgentSession's listed members alike written `#name` or TypeScript's `private name`", async () => {
+		const { findings, rewritten } = await lintFixtureAsTsPrivate("session-manager-census", "good");
+		expect({ rewritten, findings }).toEqual({ rewritten: 2, findings: [] });
 	});
 });

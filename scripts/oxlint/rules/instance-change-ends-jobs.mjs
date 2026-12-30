@@ -30,7 +30,14 @@
 // that a listed handoff gives the full manager (`cancelOwnedAsyncJob`, which cancels one job the user named); and a
 // full manager that reaches the file through another key or another file's function (omp/session-manager-census
 // counts the session manager's holders).
-import { callsOwnPrivate, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
+import {
+	callsOwnPrivate,
+	classMemberTracker,
+	keyName,
+	memberName,
+	mergeVisitors,
+	unwrap,
+} from "../lib/class-members.mjs";
 import {
 	enclosingMember,
 	FIRST_LINE,
@@ -90,15 +97,12 @@ const PROCESS_MANAGER_MEMBERS = {
  */
 const OFF_THIS_READS = {};
 
-/** `this.#<name>`, any of `names`. */
+/** `this.#<name>` (or `this.<name>` for a TypeScript `private <name>`), any of `names`. */
 function ownPrivate(node, names) {
 	const member = unwrap(node);
-	return (
-		member?.type === "MemberExpression" &&
-		unwrap(member.object)?.type === "ThisExpression" &&
-		member.property.type === "PrivateIdentifier" &&
-		Object.hasOwn(names, `#${member.property.name}`)
-	);
+	if (member?.type !== "MemberExpression" || unwrap(member.object)?.type !== "ThisExpression") return false;
+	const name = memberName(member);
+	return name?.startsWith("#") === true && Object.hasOwn(names, name);
 }
 
 /** Whether `node` (a key read off `object`) is the constructor's form: the whole right side of a field's assignment. */

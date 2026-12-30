@@ -8,7 +8,7 @@
  * a shell's `branch`, a helper that reads `getLeafId` off a `Pick`), is clean.
  */
 import { describe, expect, it } from "bun:test";
-import { lintFixture } from "./oxlint";
+import { lintFixture, lintFixtureAsTsPrivate } from "./oxlint";
 
 const SESSION = "packages/coding-agent/src/session/agent-session.ts";
 const PLANTED = "packages/coding-agent/src/modes/controllers/planted.ts";
@@ -80,5 +80,16 @@ describe("omp/leaf-move-census", () => {
 
 	it("passes a tree that holds exactly the census's movers", async () => {
 		expect(await lintFixture("leaf-move-census", "good")).toEqual([]);
+	});
+
+	it("finds the same in each tree when its classes write their private members TypeScript's `private name`", async () => {
+		for (const tree of ["bad", "good"]) {
+			const { findings, rewritten } = await lintFixtureAsTsPrivate("leaf-move-census", tree);
+			expect({ tree, rewritten: rewritten > 0, findings }).toEqual({
+				tree,
+				rewritten: true,
+				findings: await lintFixture("leaf-move-census", tree),
+			});
+		}
 	});
 });
