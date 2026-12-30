@@ -23,6 +23,10 @@ chrome_env=()
 # `services:` container) and OMP_TEST_SQL_POSTGRES_REQUIRED=1, under which its file fails rather
 # than skips when that URL is empty.
 unit_env=()
+# A directory where names fold (fold.sh, before the coding-agent shards): casefold.test.ts runs its
+# case-alias rows there and skips itself without it.
+fold_env=()
+[ -n "${OMP_TEST_CASEFOLD_DIR:-}" ] && fold_env=(OMP_TEST_CASEFOLD_DIR="$OMP_TEST_CASEFOLD_DIR")
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -74,7 +78,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" OMP_TEST_TEMP_GUARD=1 OMP_TEST_RELOCATION_DIR_ROWS=1 ${chrome_env[@]+"${chrome_env[@]}"} ${unit_env[@]+"${unit_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" OMP_TEST_TEMP_GUARD=1 OMP_TEST_RELOCATION_DIR_ROWS=1 ${chrome_env[@]+"${chrome_env[@]}"} ${fold_env[@]+"${fold_env[@]}"} ${unit_env[@]+"${unit_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"

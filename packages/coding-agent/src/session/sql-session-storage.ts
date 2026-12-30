@@ -43,6 +43,7 @@ import {
 	SessionReadConflictError,
 	SqlDriverError,
 	type SessionStorage,
+	SessionCaptureReservedError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
@@ -159,6 +160,104 @@ export interface SqlSessionStorageResult extends Array<unknown> {
 	 * `COMMIT`, which answers `ROLLBACK` when the transaction rolled back.
 	 */
 	command?: string;
+}
+
+/** The journal-ns tree ledger's tables of one session table `<t>`, as the store's statements spell them. */
+export interface SqlTreeTables {
+	/** `<t>_trees`: one tree record per root key, with its revision. */
+	readonly trees: string;
+	/** `<t>_rtn` and `<t>_rtnp`: sealed retained objects and their text. */
+	readonly retained: string;
+	readonly retainedParts: string;
+	/** `<t>_rtnr`: the holders of each retained object. */
+	readonly retainedRefs: string;
+	/** `<t>_rcpt`: per key, the pending and settled mutation receipts and the child slot's L1 capability state. */
+	readonly receipts: string;
+	/**
+	 * `<t>_capt`: the capture reservations of each path (C1.1), by token, each live until its expiry on the database
+	 * clock, which the store that made it renews each heartbeat.
+	 */
+	readonly captures: string;
+}
+
+/**
+ * What {@link SqlSessionStorageBackend.journalNs} hands the tree ledger's SQL adapter (`journal-ns/tree/sql-store.ts`):
+ * the dialect, the store's namespace and tree tables, and the store's own reads and transactions (`BEGIN IMMEDIATE` on
+ * SQLite; on PostgreSQL and MySQL a transaction that a deadlock aborts runs again).
+ */
+export interface SqlTreeBackend {
+	readonly kind: "sql";
+	readonly adapter: SqlSessionStorageAdapter;
+	readonly namespace: {
+		readonly kind: SqlSessionStorageAdapter;
+		readonly database: string;
+		readonly schema?: string;
+		readonly table: string;
+	};
+	readonly tables: SqlTreeTables;
+	/** Run reads outside a transaction (on SQLite in the store's call queue); the tables exist first. */
+	read<T>(work: (executor: SqlSessionStorageTransaction) => Promise<T>): Promise<T>;
+	/** Run `work` in one transaction of the store; a throw rolls all of it back. The tables exist first. */
+	write(work: (executor: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
+	/**
+	 * C1.1: record a capture reservation of `path`, in one transaction that locks its session row first, live for the
+	 * store's lease expiry on the database clock and renewed each heartbeat until `releaseCapture`. A renewal needs
+	 * an unexpired row, so an expired reservation is never revived. Every delete, rename, rewrite and title edit of
+	 * the path reads its live reservations last in its own transaction, under its row locks, and refuses with
+	 * {@link SessionCaptureReservedError}. A store that stopped (its process killed, its connection gone) renews
+	 * nothing, so its reservations expire.
+	 */
+	reserveCapture(path: string): Promise<string>;
+	releaseCapture(token: string): Promise<void>;
+	/** C1.1: false once a renewal found `token`'s reservation expired; true while the store still holds it. */
+	captureHeld(token: string): boolean;
+	/**
+	 * C1.1: inside `executor`'s transaction, whether the reservation `token` of `path` is still live on the database
+	 * clock and whether `path` still holds a row. It locks the session row first, as `reserveCapture` does, so a
+	 * delete or rewrite that holds it commits before this reads either. A retention written in the same transaction
+	 * depends on both answers: the in-process {@link captureHeld} only speaks after a renewal observed the loss.
+	 */
+	captureStillHolds(
+		executor: SqlSessionStorageTransaction,
+		path: string,
+		token: string,
+	): Promise<{ readonly reservation: boolean; readonly source: boolean }>;
+}
+
+/** Milliseconds since the epoch on the database clock, read when the statement runs. */
+function databaseNowMs(adapter: SqlSessionStorageAdapter): string {
+	if (adapter === "mysql") return "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)";
+	if (adapter === "postgres") return "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+	return "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+}
+
+/**
+ * `CREATE TABLE IF NOT EXISTS` of each tree table. Keys are MySQL `VARCHAR(512)` in `utf8mb4_bin` (a PAD SPACE
+ * collation: the adapter refuses a key with a trailing space) and PostgreSQL `TEXT COLLATE "C"`. `<t>_rcpt.capability`
+ * holds a managed child slot's L1 capability state, which file storage keeps in the slot's decision record.
+ */
+function treeTableStatements(adapter: SqlSessionStorageAdapter, tables: SqlTreeTables): string[] {
+	const mysql = adapter === "mysql";
+	const key = mysql ? "VARCHAR(512) NOT NULL" : adapter === "postgres" ? 'TEXT COLLATE "C" NOT NULL' : "TEXT NOT NULL";
+	const id = mysql ? "VARCHAR(64) NOT NULL" : "TEXT NOT NULL";
+	const text = mysql ? "LONGTEXT" : "TEXT";
+	const integer = adapter === "sqlite" ? "INTEGER" : "BIGINT";
+	const end = mysql ? ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : ")";
+	return [
+		`CREATE TABLE IF NOT EXISTS ${tables.trees} (root_key ${key} PRIMARY KEY, tree_id ${id}, ` +
+			`revision ${integer} NOT NULL, record ${text} NOT NULL, mtime_ms ${integer} NOT NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retained} (object_id ${id} PRIMARY KEY, origin_key ${key}, ` +
+			`incarnation ${id}, record_boundary ${integer} NOT NULL, byte_len ${integer} NOT NULL, ` +
+			`proof ${text} NOT NULL, created_ms ${integer} NOT NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retainedParts} (object_id ${id}, start_offset ${integer} NOT NULL, ` +
+			`content ${text} NOT NULL, PRIMARY KEY (object_id, start_offset)${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retainedRefs} (object_id ${id}, holder ${key}, ` +
+			`PRIMARY KEY (object_id, holder)${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.receipts} (path ${key} PRIMARY KEY, pending ${text} NULL, ` +
+			`settled ${text} NULL, capability ${text} NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.captures} (path ${key}, token ${id}, expires_ms ${integer} NOT NULL, ` +
+			`PRIMARY KEY (path, token)${end}`,
+	];
 }
 
 export interface SqlSessionStorageOptions {
@@ -2530,7 +2629,9 @@ type PgOperation =
 	| "blob.repair"
 	| "blob.reference"
 	| "blob.sweep"
-	| "blob.mark";
+	| "blob.mark"
+	| "tree.read"
+	| "tree.write";
 /**
  * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
  * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
@@ -6208,6 +6309,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#openAttempt: () => SessionOpenAttempt | undefined = () => undefined;
 	/** The SQLite database file a `lock` claim is keyed by. */
 	readonly #sqliteFile: string | undefined;
+	/** {@link journalNs}'s answer, made on first use. */
+	#tree: SqlTreeBackend | undefined;
+	/** The tree tables' creation, once per store; a failed one runs again on the next use. */
+	#treeTables: Promise<void> | undefined;
+	/**
+	 * Each capture reservation this store made, by token: its path, its renewal timer (see `reserveCapture`) and the
+	 * local clock at its last successful renewal, which is when it was recorded until one succeeds. A reservation
+	 * lives `expiryMs` past each renewal on the database clock, so once that long has passed here with no renewal
+	 * through, this store no longer holds it, whatever the renewal reported or failed to report.
+	 */
+	readonly #captureBeats = new Map<
+		string,
+		{ path: string; timer: ReturnType<typeof setInterval>; lastRenewMs: number }
+	>();
+	/** The tokens a renewal found expired (see `#beatCapture`): their captures end with a refusal. */
+	readonly #captureLost = new Set<string>();
+	/** Whether `<t>_capt` was found: a table once made stays, so later checks skip the look (see #refuseCaptured). */
+	#capturesSeen = false;
 	readonly #expiryMs: number;
 	readonly #heartbeatMs: number;
 	/**
@@ -9466,6 +9585,116 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * {@link SessionStorageBackend.journalNs}: the tree ledger over this store's database. The namespace is the
+	 * database (a SQLite file by its resolved path; a private SQLite database is its own) and the session table. The
+	 * tree tables are made on first use when the store makes its tables.
+	 */
+	journalNs(): SqlTreeBackend {
+		if (this.#tree) return this.#tree;
+		const relation = (suffix: string) => this.#relation(`${this.#table}_${suffix}`);
+		const tables: SqlTreeTables = {
+			trees: relation("trees"),
+			// Short suffixes: a table name of IDENT_RE's 57 characters plus its longest suffix ("_trees") stays within
+			// PostgreSQL's 63-character identifier, which it would otherwise cut silently (two tables then collide).
+			retained: relation("rtn"),
+			retainedParts: relation("rtnp"),
+			retainedRefs: relation("rtnr"),
+			receipts: relation("rcpt"),
+			captures: relation("capt"),
+		};
+		const ready = () => {
+			this.#treeTables ??= this.#createTreeTables(tables).catch((error: unknown) => {
+				this.#treeTables = undefined;
+				throw error;
+			});
+			return this.#treeTables;
+		};
+		const options = this.#client.options;
+		const database =
+			this.#adapter === "sqlite"
+				? (this.#sqliteFile ?? `private:${randomBytes(16).toString("hex")}`)
+				: `${String(options.hostname ?? options.host ?? "")}:${String(options.port ?? "")}/${String(options.database ?? "")}`;
+		this.#tree = {
+			kind: "sql",
+			adapter: this.#adapter,
+			namespace: {
+				kind: this.#adapter,
+				database,
+				...(this.#schema === undefined ? {} : { schema: this.#schema }),
+				table: this.#table,
+			},
+			tables,
+			read: async work => {
+				await ready();
+				return this.#exclusive(() => this.#read("tree.read", work));
+			},
+			write: async work => {
+				await ready();
+				await this.#transaction("tree.write", work);
+			},
+			reserveCapture: async path => {
+				await ready();
+				const token = randomBytes(16).toString("hex");
+				const insert = statement(
+					this.#adapter,
+					`INSERT INTO ${tables.captures} (path, token, expires_ms) VALUES (@path, @token, ` +
+						`${databaseNowMs(this.#adapter)} + ${Math.trunc(this.#expiryMs)})`,
+				);
+				await this.#transaction("tree.write", async transaction => {
+					// The session row first: a delete, rename or rewrite that holds it commits before this
+					// reservation, and its change then fails the source check that follows.
+					await this.#lockSize(transaction, path);
+					await run(transaction, insert, { path, token });
+				});
+				this.#beatCapture(tables.captures, path, token);
+				return token;
+			},
+			releaseCapture: async token => {
+				const held = this.#captureBeats.get(token);
+				if (!held) return;
+				clearInterval(held.timer);
+				this.#captureBeats.delete(token);
+				this.#captureLost.delete(token);
+				const remove = statement(
+					this.#adapter,
+					`DELETE FROM ${tables.captures} WHERE path = @path AND token = @token`,
+				);
+				await this.#transaction("tree.write", async transaction => {
+					await run(transaction, remove, { path: held.path, token });
+				});
+			},
+			captureHeld: token => {
+				if (this.#captureLost.has(token)) return false;
+				const beat = this.#captureBeats.get(token);
+				// A renewal that failed, and one that never ran, both leave the row to expire: this store holds the
+				// reservation only while a renewal has succeeded within its expiry.
+				return beat === undefined || Date.now() - beat.lastRenewMs < this.#expiryMs;
+			},
+			captureStillHolds: async (executor, path, token) => {
+				// The session row first, as a reservation does: a delete or rewrite holding it commits before these
+				// reads, so a retention written in this transaction never passes on a source that is already gone.
+				const size = await this.#lockSize(executor, path);
+				const live = statement(
+					this.#adapter,
+					`SELECT token FROM ${tables.captures} WHERE path = @path AND token = @token ` +
+						`AND expires_ms > ${databaseNowMs(this.#adapter)}`,
+				);
+				const rows = await run(executor, live, { path, token });
+				return { reservation: rows.length > 0, source: size !== null };
+			},
+		};
+		return this.#tree;
+	}
+
+	/** Make the tree tables, unless the store makes no tables (then they are the operator's to provision). */
+	async #createTreeTables(tables: SqlTreeTables): Promise<void> {
+		if (!this.#createTable) return;
+		await this.#exclusive(async () => {
+			for (const query of treeTableStatements(this.#adapter, tables)) await this.#setup(query);
+		});
+	}
+
+	/**
 	 * Run a read: on PostgreSQL in a `READ ONLY` transaction of its own (see
 	 * {@link #postgres}), as every other statement there; elsewhere straight
 	 * on the client. Either way on the read client, never behind a write.
@@ -11029,6 +11258,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#setSpendRow(transaction, path, mtimeMs, spend);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
+				await this.#refuseCaptured(transaction, [path]);
 			}),
 		);
 	}
@@ -11118,6 +11348,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+					await this.#refuseCaptured(transaction, [path]);
 				}),
 			);
 		} catch (err) {
@@ -11165,6 +11396,80 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		await run(transaction, this.#q.upsertRow, row);
+	}
+
+	/**
+	 * C1.1: refuse the change this transaction made to `paths` while one of them has a live capture reservation (its
+	 * expiry ahead of the database clock), with {@link SessionCaptureReservedError}; the throw rolls it all back. It
+	 * runs last, under the change's row locks: a reservation committed before them is read here (on MySQL by a locking
+	 * read, which reads the latest committed rows), and one made after waits on them (`reserveCapture` locks the row
+	 * first), then finds the source changed. Until `<t>_capt` is found, it looks for the table first: a store that
+	 * never used the tree ledger has none, and then no reservation exists.
+	 */
+	async #refuseCaptured(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<void> {
+		const unique = [...new Set(paths)].sort();
+		if (unique.length === 0) return;
+		const name = `${this.#table}_capt`;
+		if (!this.#capturesSeen) {
+			const look =
+				this.#adapter === "sqlite"
+					? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = @name"
+					: this.#adapter === "postgres"
+						? "SELECT 1 AS present WHERE pg_catalog.to_regclass(@name) IS NOT NULL"
+						: "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = @name";
+			const relation = this.#adapter === "postgres" ? this.#relation(name) : name;
+			if ((await run(transaction, statement(this.#adapter, look), { name: relation })).length === 0) return;
+			this.#capturesSeen = true;
+		}
+		const lock = this.#adapter === "mysql" ? " LOCK IN SHARE MODE" : "";
+		for (const batch of batches(unique, BLOB_READ_BATCH)) {
+			const list = batch.map((_path, index) => `@p${index}`).join(", ");
+			const live = statement(
+				this.#adapter,
+				`SELECT path FROM ${this.#relation(name)} WHERE path IN (${list}) ` +
+					`AND expires_ms > ${databaseNowMs(this.#adapter)}${lock}`,
+			);
+			const [row] = (await run(transaction, live, listValues("p", batch))) as Array<{ path: string }>;
+			if (row) throw new SessionCaptureReservedError(String(row.path));
+		}
+	}
+
+	/**
+	 * Renew the capture reservation `token` of `path` each heartbeat, until it is released. The renewal needs a row
+	 * that has not expired on the database clock, so a renewal that arrives late never revives one (C1.1); the read
+	 * that follows it, in the same transaction, finds the reservation gone and ends the capture. A renewal that
+	 * fails, or never runs, records nothing: the reservation then lapses `expiryMs` after the last one that did, and
+	 * {@link SqlTreeBackend.captureHeld} answers for that.
+	 */
+	#beatCapture(captures: string, path: string, token: string): void {
+		const renew = statement(
+			this.#adapter,
+			`UPDATE ${captures} SET expires_ms = ${databaseNowMs(this.#adapter)} + ${Math.trunc(this.#expiryMs)} ` +
+				`WHERE path = @path AND token = @token AND expires_ms > ${databaseNowMs(this.#adapter)}`,
+		);
+		const live = statement(
+			this.#adapter,
+			`SELECT token FROM ${captures} WHERE path = @path AND token = @token ` +
+				`AND expires_ms > ${databaseNowMs(this.#adapter)}`,
+		);
+		const timer = setInterval(() => {
+			let held = true;
+			this.#transaction("tree.write", async transaction => {
+				await run(transaction, renew, { path, token });
+				held = (await run(transaction, live, { path, token })).length === 1;
+			})
+				.then(() => {
+					if (held) {
+						const beat = this.#captureBeats.get(token);
+						if (beat) beat.lastRenewMs = Date.now();
+					} else this.#captureLost.add(token);
+				})
+				.catch(() => {
+					// A renewal that fails records no renewal, so the reservation lapses with its expiry.
+				});
+		}, this.#heartbeatMs);
+		timer.unref?.();
+		this.#captureBeats.set(token, { path, timer, lastRenewMs: Date.now() });
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -11272,6 +11577,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!stored) throw enoent(path);
 			}
 			if (state) await this.#carrySpend(transaction, path, unchanged ? state : undefined, mtimeMs);
+			await this.#refuseCaptured(transaction, [path]);
 		});
 	}
 
@@ -12382,6 +12688,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// blobs they name locked exclusive first (see #takeRefs). Those blobs are kept, never deleted here: this
 			// transaction can read the index, not the transcripts a hash may still be named in (see #keepOrphans).
 			taken = await this.#takeRefs(transaction, [...owned, ...lockedUnder]);
+			await this.#refuseCaptured(transaction, [...owned, ...lockedUnder]);
 		});
 		await this.#keepAfter("remove", taken);
 	}
@@ -12606,6 +12913,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
+			await this.#refuseCaptured(transaction, [src, dst]);
 		});
 		// A rename over a destination takes that session's references, and the blobs they named are kept and
 		// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).

@@ -214,6 +214,14 @@ function mysqlFake(): {
 			) {
 				return mysqlResult(0);
 			}
+			// Whether the capture table is there, which every write looks for before it refuses a captured path: no
+			// store here ever made one, so the look finds nothing and the write goes on.
+			if (
+				sql ===
+				"SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?"
+			) {
+				return mysqlResult(0);
+			}
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
 		async transaction(callback) {

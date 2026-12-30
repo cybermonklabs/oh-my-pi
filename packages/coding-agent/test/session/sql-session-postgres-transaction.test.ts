@@ -34,6 +34,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	beginTreeOperation,
+	isRefusal,
+	resolveTreeBinding,
+	treeStoreFor,
+} from "@oh-my-pi/pi-coding-agent/session/journal-ns/index";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { heldClientError, heldDriverText } from "../helpers/driver-text";
@@ -125,6 +131,8 @@ const NO_RESERVE =
 const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
+/** Whether the capture table is there, which a write looks for before it refuses a captured path. */
+const CAPTURES_LOOK = /^SELECT 1 AS present WHERE pg_catalog\.to_regclass\(\$1\) IS NOT NULL$/;
 /** The index load: each session's path, size and time, and no title. */
 const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
 /** A whole read: the session row's content, with its title columns, then its parts. */
@@ -1025,7 +1033,13 @@ const HEARTBEAT_OPENING = pgOpening("write", PRESENT, postgresWriteIdleCapMs(FAS
 const READ_OPENING = pgOpening("read", PRESENT);
 const PROBE_OPENING = pgOpening("read", new Set());
 /** A title update's transaction. */
-const TITLE_TRANSACTION = [WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE), "COMMIT"];
+const TITLE_TRANSACTION = [
+	WRITE_OPENING,
+	READ_ONLY_SETTINGS,
+	expect.stringMatching(TITLE_UPDATE),
+	expect.stringMatching(CAPTURES_LOOK),
+	"COMMIT",
+];
 
 /** Stores the tests opened; each test's end gives back their claims. */
 const opened: SqlSessionStorage[] = [];
@@ -1601,6 +1615,7 @@ describe("the lease", () => {
 			expect.stringMatching(HELD),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
+			expect.stringMatching(CAPTURES_LOOK),
 			"COMMIT",
 		]);
 		// A session this store holds no claim on: its shared lock, then the other holders' leases.
@@ -1614,6 +1629,7 @@ describe("the lease", () => {
 			expect.stringMatching(FOREIGN),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
+			expect.stringMatching(CAPTURES_LOOK),
 			"COMMIT",
 		]);
 		release?.();
@@ -2531,6 +2547,27 @@ const OPERATIONS = {
 		sites: [
 			[/^INSERT INTO "public"\.omp_session_leases .* - 3600000 OR /, "write"],
 			[/^DELETE FROM "public"\.omp_session_leases WHERE session_id IN \(SELECT /, "write"],
+		],
+	},
+	journalNs: {
+		async drive(fake) {
+			// The tree ledger's handle sends nothing; its reads and commits do, after the tree tables are made.
+			const store = treeStoreFor(await claiming(fake));
+			if (isRefusal(store)) throw new Error("the SQL store has no tree ledger");
+			expect(await resolveTreeBinding(store, FILE)).toEqual({ kind: "no-record" });
+			await beginTreeOperation(store, {
+				rootKey: FILE,
+				rootIncarnation: "unbound",
+				operationId: "op-1",
+				kind: "copy",
+				scopes: [],
+			});
+		},
+		sites: [
+			[/^CREATE TABLE IF NOT EXISTS "public"\.omp_session_files_trees /, "write"],
+			[/^SELECT revision, record FROM "public"\.omp_session_files_trees WHERE root_key = \$1$/, "read"],
+			[/^SELECT revision, record FROM "public"\.omp_session_files_trees WHERE root_key = \$1 FOR UPDATE$/, "write"],
+			[/^INSERT INTO "public"\.omp_session_files_trees /, "write"],
 		],
 	},
 } satisfies Record<Operation, Driver>;

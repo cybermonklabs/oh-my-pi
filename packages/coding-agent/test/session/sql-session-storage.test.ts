@@ -2128,6 +2128,9 @@ function inOneTransaction(queries: CapturedQuery[]): string[] {
 	return queries.map(query => query.sql);
 }
 
+/** A change that ends a session's bytes first looks for the capture table (C1.1), until the store has seen it. */
+const CAPTURE_TABLE_LOOK = "SELECT 1 AS present WHERE pg_catalog.to_regclass($1) IS NOT NULL";
+
 describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	it("PostgreSQL binds numbered placeholders and appends a part in one statement", async () => {
 		const { client, queries } = capturingClient("postgres");
@@ -2190,13 +2193,15 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(append?.sql).not.toContain("||");
 		expect(append?.values).toEqual(["/s/p.jsonl", null, expect.any(Number), 6, 0, "chunk\n", []]);
 
-		// A title update is one statement, alone in a transaction behind the write opening.
+		// A title update is one statement, alone in a transaction behind the write opening, then the look for a live
+		// capture reservation of the path (C1.1): the stub has no capture table, so the look finds none.
 		await storage.writeText("/s/titled.jsonl", "titled\n");
 		const titleStart = queries.length;
 		await storage.updateSessionTitle("/s/titled.jsonl", { title: "New", source: "user", updatedAt: "t2" });
 		expect(inOneTransaction(queries.slice(titleStart))).toEqual([
 			...WRITE_OPENING,
 			expect.stringMatching(/^UPDATE "public"\.omp_session_files SET title = /),
+			CAPTURE_TABLE_LOOK,
 			"COMMIT",
 		]);
 
@@ -2266,6 +2271,8 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 				// A full write replaces the session's references too: it reads them first, to lock their blobs'
 				// rows before it deletes them; it names no blob and the stub has none, so it locks, deletes and adds none.
 				expect.stringMatching(/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /),
+				// Last, the look for a live capture reservation of the path (C1.1); the stub has no capture table.
+				CAPTURE_TABLE_LOOK,
 				"COMMIT",
 			]);
 
