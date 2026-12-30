@@ -14,15 +14,19 @@
 # listings (artifact rust-test-listings) as soon as rust_test ends
 # (.github/sami/rust-test-listings-drift.sh), and any difference fails rust_test's row.
 #
-# The tree under test is inputs.commit, checked out at tree/. The gate's scripts and lists
-# (.github/sami) and the actions these jobs use (.github/actions) come from the commit this run
-# was started from, checked out at tool/. The gate's are copied over the tree's .github/sami,
-# since its scripts read their lists at .github/sami in the directory they run in. On a push of
-# release-candidate both are the same commit; a dispatch of an older commit (one from before this
-# gate, for example) is judged by the lists at the dispatched ref. tool/ also holds
-# .github/workflows and .github/sami-checks, which the gate's regression tests read (cache_lint,
-# and the candidate branch every one of those files names), and .config, whose nextest.toml gives
-# libtest-bound.py its bounds in those tests.
+# The tree under test is inputs.commit, checked out at tree/. The gate's scripts (.github/sami)
+# and the actions these jobs use (.github/actions) come from the commit this run was started
+# from, checked out at tool/; the gate's lists (.github/sami/*.txt) are the tested commit's. Its
+# scripts read their lists at .github/sami in the directory they run in, so the step "The gate's
+# scripts and the tested commit's lists" (.github/sami/rust-test-tree-lists.sh) puts the dispatch
+# branch's scripts at the tree's .github/sami beside the tested commit's own lists, each read only
+# as the regular file the commit holds: a run judges a commit by the entries that commit carries,
+# the same rust-test-known-failures.txt sami-checks.yml's rust-test-compare reads. A commit with
+# no list (one from before this gate, for example) cannot be judged, and the step fails. On a push
+# of release-candidate both are the same commit. tool/ also holds .github/workflows and
+# .github/sami-checks, which the gate's regression tests read (cache_lint, and the candidate
+# branch every one of those files names), and .config, whose nextest.toml gives libtest-bound.py
+# its bounds in those tests.
 #
 # Caches: cache-mode is none here and on the calling job. Test code runs here with the runner's
 # passwordless sudo and can read the job's token; with cache-mode none that token can neither
@@ -170,13 +174,9 @@ jobs:
           path: tree
           ref: ${{ inputs.commit }}
           persist-credentials: false
-      # See the header: the scripts read their lists at .github/sami.
-      - name: The gate's scripts and lists in the tree
-        run: |
-          rm -rf .github/sami
-          cp -R ../tool/.github/sami .github/sami
-          echo "the tree's .github/sami against the gate's ($(git -C ../tool rev-parse HEAD)):"
-          git status --short -- .github/sami
+      # See the header: the dispatch branch's scripts, the tested commit's lists.
+      - name: The gate's scripts and the tested commit's lists
+        run: bash ../tool/.github/sami/rust-test-tree-lists.sh
       # The omp-rpc smoke tests' server loads packages/natives/native's
       # pi_natives.linux-x64-modern.node: the one sami-checks.yml's natives job
       # built from this commit in this run, a cargo build for its host
@@ -747,13 +747,9 @@ jobs:
           path: tree
           ref: ${{ inputs.commit }}
           persist-credentials: false
-      # See the header: the scripts read their lists at .github/sami.
-      - name: The gate's scripts and lists in the tree
-        run: |
-          rm -rf .github/sami
-          cp -R ../tool/.github/sami .github/sami
-          echo "the tree's .github/sami against the gate's ($(git -C ../tool rev-parse HEAD)):"
-          git status --short -- .github/sami
+      # See the header: the dispatch branch's scripts, the tested commit's lists.
+      - name: The gate's scripts and the tested commit's lists
+        run: bash ../tool/.github/sami/rust-test-tree-lists.sh
       # The test step and its harness need bash 4 or later (associative
       # arrays), and macOS's /bin/bash is 3.2 (run 44875114140). bash 5.2.21
       # is built from the GNU tarball whose sha256 rust_test pins for its
