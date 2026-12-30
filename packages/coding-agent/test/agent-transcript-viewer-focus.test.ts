@@ -99,7 +99,7 @@ it("types into the draft of an agent that takes messages; Esc clears the draft b
 });
 
 it("names each reply's edit target in the mode its model selects", async () => {
-	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline" });
+	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline", "gpt-5": "sloppy" });
 	const editReply = (id: string, provider: string, model: string, input: string) => ({
 		type: "message",
 		id,

@@ -15,7 +15,9 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgEditMode } from "../edit/settings";
+import { cfgCompactionIdleEnabled, cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgProvidersAnthropicCacheKeepalive } from "../session/settings";
 import { cfgSteeringTarget } from "./settings";
 
 /**
@@ -87,8 +89,15 @@ function changed<T>(
 	};
 }
 
+const KEPT_BY_FORK: UnannouncedChange = {
+	unannounced: "The fork's users already have this default; only upstream's releases set another one.",
+};
+
 /** Every change, oldest first for each setting. */
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
+	changed(cfgEditMode, "sloppy", KEPT_BY_FORK),
+	changed(cfgProvidersAnthropicCacheKeepalive, true, KEPT_BY_FORK),
+	changed(cfgCompactionIdleEnabled, true, KEPT_BY_FORK),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",
 		before: "omp answers on the side with an extra request and keeps working. Only instructions reach the task.",

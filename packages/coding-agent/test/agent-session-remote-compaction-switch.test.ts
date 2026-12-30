@@ -125,7 +125,7 @@ describe("switch after an OpenAI remote compaction", () => {
 		// for a shake to pay off.
 		const { session, sessionManager, compactSpy } = startSession(
 			160,
-			{ "compaction.methodOrder": ["remote", "soft"] },
+			{ "compaction.methodOrder": ["remote", "soft"], "compaction.idleEnabled": true },
 			8,
 		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");

@@ -6,6 +6,10 @@
 
 - A release build can name itself: `OMP_BUILD_VERSION` (a leading `v` dropped) is compiled into the binary, and `omp --version` prints it, e.g. `omp/18.18.6-sami.20261215-204018`. Without it, `--version` prints the package version as before; the running environment cannot change a compiled binary's value.
 
+### Changed
+
+- omp edits files with `hashline` patches by default (`edit.mode`), and Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) and idle compaction (`compaction.idleEnabled`) stay off until you turn them on.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
