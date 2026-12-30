@@ -655,11 +655,9 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
-	// The hook reads only what cannot lag: when the spawn is about to give the
-	// program the tool's nice value, the program still has the host's own. It
-	// does not wait for the program's image, because that would delay the
-	// lowering. A report that comes before the exec is over does not fail this
-	// test: the image is read below, after the spawn, and may arrive late.
+	// The hook reads both before the spawn gives the program the tool's nice
+	// value, and does not wait: a wait would delay the lowering, and hide a
+	// report that came before the exec was over.
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
@@ -668,7 +666,8 @@ fn check_tool_nice(
 			let program = if measured { child_of(pid).pid } else { pid };
 			// SAFETY: no pointers.
 			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
-			at_exec.set(Some((program, nice)));
+			let image = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			at_exec.set(Some((program, nice, image)));
 		}
 	});
 	let mut p = if measured {
@@ -679,27 +678,32 @@ fn check_tool_nice(
 	.unwrap();
 	let at_exec = at_exec.take();
 	assert_eq!(
-		at_exec.map(|(_, nice)| nice),
+		at_exec.as_ref().map(|&(_, nice, _)| nice),
 		waited.then_some(before),
 		"the value the program has where its spawn is about to set the tool's"
 	);
-	// The second claim, apart from the first: the process the spawn lowered is
-	// the program this test started. `/proc/<pid>/exe` is written while the
-	// exec runs, and until then a vforked child still names omp's own image,
-	// a measured child the helper's sealed memfd, so read it after the spawn,
-	// bounded, and fail with what it says. The program waits at its `read`
-	// until `hold.release()` below, so it cannot be gone.
-	if let Some((program, _)) = at_exec {
+	// The process the spawn lowered is the program this test started, which
+	// waits at its `read` until `hold.release()` below.
+	if let Some((program, _, image)) = at_exec {
 		let sh = std::fs::canonicalize("/bin/sh").unwrap();
+		let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+		// The helper reports once the exec closed its pipe, which the kernel
+		// does after the process has the new program: no lag is allowed here.
+		assert!(
+			!measured || image == sh,
+			"the helper reported the exec of {program} while that ran {image:?}, not {sh:?}; now it \
+			 runs {:?}: {:?}",
+			runs(),
+			proc::info(program)
+		);
+		// A vfork returns within the exec, before `/proc/<pid>/exe` names the
+		// program: until then the child still names omp's own image.
 		let deadline = Instant::now() + Duration::from_secs(10);
-		loop {
-			let runs = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
-			if runs == sh {
-				break;
-			}
+		while runs() != sh {
 			assert!(
 				Instant::now() < deadline,
-				"after 10 s the program of {program} is {runs:?}, not {sh:?}"
+				"after 10 s the program of {program} is {:?}, not {sh:?}",
+				runs()
 			);
 			thread::sleep(Duration::from_millis(5));
 		}
