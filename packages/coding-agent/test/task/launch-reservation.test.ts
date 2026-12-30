@@ -14,7 +14,7 @@ const OWNER = "SameIdOwner";
 /** Well past 60,000 ms: a reservation bounded by a clock instead of its launch's cleanup is gone by then. */
 const PAST_EXPIRY_MS = 120_000;
 /** Teardown steps added as a test acquires what they release; run newest first, each even if one before threw. */
-let cleanups: Array<() => unknown> = [];
+const cleanups: Array<() => unknown> = [];
 let scratch: string;
 let artifactsDir: string;
 
