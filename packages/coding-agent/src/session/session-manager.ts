@@ -171,6 +171,7 @@ import {
 	type RecentSessionSelection,
 	type SessionContinuation,
 	type SessionInfo,
+	type SessionListingOptions,
 } from "./session-listing";
 import {
 	canReadSessionTail,
@@ -14608,20 +14609,28 @@ export class SessionManager {
 	/**
 	 * List sessions for a project directory.
 	 * @param sessionDir Optional dir; defaults to the cwd-derived dir.
+	 * @param options `throwOnError`: a store that cannot be listed throws, not an empty list.
 	 */
 	static async list(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
+		options: SessionListingOptions = {},
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const sessions = await listSessions(dir, storage);
+		const sessions = await listSessions(dir, storage, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 
-	/** List all sessions across all project directories, pinned sessions first. */
-	static async listAll(storage: SessionStorage = defaultSessionStorage()): Promise<SessionInfo[]> {
-		const sessions = await listAllSessions(storage);
+	/**
+	 * List all sessions across all project directories, pinned sessions first.
+	 * @param options `throwOnError`: a store that cannot be listed throws, not an empty list.
+	 */
+	static async listAll(
+		storage: SessionStorage = defaultSessionStorage(),
+		options: SessionListingOptions = {},
+	): Promise<SessionInfo[]> {
+		const sessions = await listAllSessions(storage, undefined, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 

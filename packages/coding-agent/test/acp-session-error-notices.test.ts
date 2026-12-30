@@ -4,13 +4,17 @@
  * an RPC client hear it), and a queued Bash result an explicit `session/close` could not store (the session's error
  * notice, sent before the close answers). A `session/close` or `session/cancel` of a session whose close (a first
  * `session/close`, or the ACP agent's dispose) is still writing answers only when that close has ended, as it does: a
- * client may drop the connection on the first answer; the agent's dispose settles only after every close in flight,
- * also two closes of one session id; a `session/load` or `session/resume` of a closing session answers only once that
- * close has ended. A close, a `_session/steering` of a session the agent no longer holds, and a load, resume or fork
- * of an id never stored are a named not-found error (-32002), not an empty answer. A notice the client can no longer
- * get (its connection dropped, its transport refused the send, or the dispose ended while the notice waited for the
- * bootstrap guard) goes to standard error. The ACP agent, the session, its Bash queue and its journal are real; only
- * the storage's failed or held write is injected, and the client is a recorder (or the product's own transport).
+ * client may drop the connection on the first answer; the agent's dispose settles only after every close in flight;
+ * a `session/load`, `session/resume` or `session/fork` of a closing session answers only once that close has ended,
+ * also when two loads of the session ran at once (they open one session) and when the closing session is a handle an
+ * extension moved to the same journal. A load sent during the dispose, or still opening when it settled, is refused,
+ * so no session outlives it. A close, a `_session/steering` of a session the agent no longer holds, and a load, resume
+ * or fork of an id never stored are a named not-found error (-32002), not an empty answer; a store that could not be
+ * listed is named as such. A notice the client can no longer get (its connection dropped, its transport refused the
+ * send, during a prompt turn or outside one, or the dispose ended while the notice waited for the bootstrap guard)
+ * goes to standard error, and so does, at the process's teardown, a Bash result a close still holds unstored. The ACP
+ * agent, the session, its Bash queue and its journal are real; only the storage's failed or held write (or an
+ * unreadable session directory) is injected, and the client is a recorder (or the product's own transport).
  */
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -226,6 +230,11 @@ interface HeldWriteEnding {
 	 * with EPIPE), while the connection's signal stays open.
 	 */
 	refuseNotice?: boolean;
+	/**
+	 * When the agent's report at the process's teardown runs (`reportUnstoredResults`, which `runAcpMode` calls
+	 * shortly before the exit deadline): while the write is held, or once every end answered.
+	 */
+	report?: "held" | "after";
 }
 
 /** What {@link endWhileTheWriteIsHeld} read. */
@@ -356,6 +365,7 @@ async function endWhileTheWriteIsHeld(failing: boolean, ending: HeldWriteEnding)
 		if (ending.second) sent.push(send("second", ending.second));
 		if (ending.disconnect) connection.abort();
 		await settle();
+		if (ending.report === "held") acp.reportUnstoredResults();
 		const beforeTheWriteEnded = [...traffic];
 		held.resolve();
 		await Promise.race([delivering.promise, Promise.all(sent)]);
@@ -363,6 +373,7 @@ async function endWhileTheWriteIsHeld(failing: boolean, ending: HeldWriteEnding)
 		const beforeTheNoticeWasDelivered = [...traffic];
 		delivery.resolve();
 		const answers = await Promise.all(sent);
+		if (ending.report === "after") acp.reportUnstoredResults();
 		expect(writes, "UNKNOWN: the storage was not asked to write the Bash result").toBeGreaterThan(0);
 		const journal = backend.sessions.get(file) ?? "";
 		expect(journal, "UNKNOWN: the journal read holds no seeded entry").toContain("seed answer");
@@ -457,6 +468,21 @@ it("names on standard error a result an ACP close could not store after the clie
 	expect(row.stderr[0]).toContain(WRITE_ERROR);
 	expect(row.traffic).toEqual(["first close answered"]);
 });
+
+it("control: once an ACP close stored the queued Bash result, the agent's report at the process's teardown names nothing on standard error", async () => {
+	const row = await endWhileTheWriteIsHeld(false, { first: "close", report: "after" });
+	expect(row, JSON.stringify(row)).toMatchObject({ saved: true, answers: [{}], notices: [], stderr: [] });
+});
+
+for (const first of ["close", "dispose"] as const) {
+	it(`names on standard error, at the process's teardown, a Bash result whose journal write the ${first === "close" ? "ACP close" : "agent's dispose"} still holds`, async () => {
+		const row = await endWhileTheWriteIsHeld(false, { first, report: "held" });
+		expect(row.saved, `UNKNOWN: the released write did not store the result ${JSON.stringify(row)}`).toBe(true);
+		expect(row.notices, JSON.stringify(row)).toEqual([]);
+		expect(row.stderr, JSON.stringify(row)).toHaveLength(1);
+		expect(row.stderr[0]).toContain("is not saved to session");
+	});
+}
 
 it("names as not found an ACP close of a session the agent no longer holds: after its close, and after the agent's dispose", async () => {
 	const dir = TempDir.createSync("@pi-acp-gone-session-");
@@ -736,25 +762,27 @@ const REOPEN_WINDOW_MS = 2000;
 
 /** What {@link reopenWhileACloseIsInFlight} read. */
 interface ReopenRow {
-	/** How the session/load or session/resume answered: `answered`, `failed: <error>`, or `not sent`. */
+	/** How the session/load, session/resume or session/fork answered: `answered`, `failed: <error>`, or `not sent`. */
 	reopened: string;
 	beforeTheCloseEnded: string[];
 	traffic: string[];
 	/** Whether the journal held the result when `second` settled. */
 	storedWhenSecondSettled: boolean | undefined;
 	saved: boolean;
+	/** For a fork: whether the forked session's transcript holds the result. */
+	forkHolds: boolean | undefined;
 }
 
 /**
  * Queues a Bash result on a file-backed ACP session, sends session/close and holds that close inside the session's
  * disposal, before it writes the result (the file store writes it synchronously, so the hold sits one step before the
- * write: the close is in flight and the result not stored). While it is held, sends `reopen` (a session/load or
- * session/resume of the same id) and gives it {@link REOPEN_WINDOW_MS} to answer, then sends `second`: the agent's
- * dispose, or another session/close. Reads what settled before the hold was let go, the whole traffic, and whether
- * the journal held the result when `second` settled and at the end.
+ * write: the close is in flight and the result not stored). While it is held, sends `reopen` (a session/load,
+ * session/resume or session/fork of the same id) and gives it {@link REOPEN_WINDOW_MS} to answer, then sends `second`:
+ * the agent's dispose, or another session/close. Reads what settled before the hold was let go, the whole traffic,
+ * whether the journal held the result when `second` settled and at the end, and whether a fork's transcript holds it.
  */
 async function reopenWhileACloseIsInFlight(
-	reopen: "load" | "resume" | undefined,
+	reopen: "load" | "resume" | "fork" | undefined,
 	second: "dispose" | "close" | undefined,
 ): Promise<ReopenRow> {
 	const held = Promise.withResolvers<void>();
@@ -779,7 +807,12 @@ async function reopenWhileACloseIsInFlight(
 				let reopening: Promise<unknown> = Promise.resolve();
 				if (reopen) {
 					const params = { sessionId, cwd, mcpServers: [] };
-					const sent = reopen === "load" ? acp.loadSession(params) : acp.resumeSession(params);
+					const sent: Promise<unknown> =
+						reopen === "load"
+							? acp.loadSession(params)
+							: reopen === "resume"
+								? acp.resumeSession(params)
+								: acp.unstable_forkSession(params);
 					reopening = sent.then(
 						() => {
 							reopened = "answered";
@@ -811,7 +844,10 @@ async function reopenWhileACloseIsInFlight(
 				const beforeTheCloseEnded = [...traffic];
 				held.resolve();
 				await Promise.all([closing, reopening, secondSettled]);
-				return { reopened, beforeTheCloseEnded, traffic, storedWhenSecondSettled, saved: stored() };
+				// The fork's session is the one made after the first: its own entries, whatever its storage wrote yet.
+				const forked = reopen === "fork" ? sessions[1] : undefined;
+				const forkHolds = forked ? JSON.stringify(forked.sessionManager.getEntries()).includes(COMMAND) : undefined;
+				return { reopened, beforeTheCloseEnded, traffic, storedWhenSecondSettled, saved: stored(), forkHolds };
 			} finally {
 				held.resolve();
 				await acp.dispose();
@@ -875,14 +911,30 @@ it("answers a second session/close only after the session/close in flight has st
 	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
 });
 
+it("answers a session/fork of a session whose close is in flight only once that close has stored the result, and the fork holds it", async () => {
+	const row = await reopenWhileACloseIsInFlight("fork", undefined);
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.traffic, JSON.stringify(row)).toEqual(["first close answered", "fork answered"]);
+	expect(row.forkHolds, JSON.stringify(row)).toBe(true);
+});
+
+/** A request {@link twoLoadsThenAThirdRequest} sends while the first close is held. */
+type ThirdRequest = "load" | "resume" | "fork" | "close" | "dispose";
+
 /**
- * Two session/loads of a stored session that run at once. One of them registers a record; a Bash result is queued on
- * its session and the client sends session/close, which is held inside that session's disposal before it writes the
- * result. Only then does the other load, held until now while its session was created, register a record of the same
- * id. Then sends `second`: the agent's dispose, or another session/close. Reads what settled before the first close's
- * hold was let go, and whether the journal held the result when `second` settled and at the end.
+ * Two session/loads of one stored session run at once (a session made for the second waits until the close below is
+ * held). A Bash result is queued on the first load's session, and session/close of it is held inside that session's
+ * disposal before it writes the result. Then, with `closeSecond`, the client closes the session again, and sends
+ * `third` with {@link REOPEN_WINDOW_MS} to answer (with `thirdAfterRelease`, only once the first close ended). Reads
+ * how many sessions the loads made, the traffic before the first close's hold was let go and after, and whether the
+ * journal held the result when each answer came.
  */
-async function twoLoadsThenACloseInFlight(second: "dispose" | "close") {
+async function twoLoadsThenAThirdRequest(options: {
+	closeSecond: boolean;
+	third?: ThirdRequest;
+	thirdAfterRelease?: boolean;
+}) {
 	const held = Promise.withResolvers<void>();
 	const holding = Promise.withResolvers<void>();
 	const opening = Promise.withResolvers<void>();
@@ -897,6 +949,16 @@ async function twoLoadsThenACloseInFlight(second: "dispose" | "close") {
 			const stored = () => fs.readFileSync(file, "utf8").includes(COMMAND);
 			const acp = new AcpAgent(client(), factory);
 			const traffic: string[] = [];
+			const track = (name: string, request: Promise<unknown>) =>
+				request.then(
+					() => {
+						traffic.push(`${name} answered (stored=${stored()})`);
+					},
+					(error: unknown) => {
+						const code = typeof error === "object" && error !== null && "code" in error ? error.code : "-";
+						traffic.push(`${name} failed ${code} (stored=${stored()})`);
+					},
+				);
 			try {
 				const params = { sessionId, cwd, mcpServers: [] };
 				const loads = [acp.loadSession(params), acp.loadSession(params)].map(load =>
@@ -908,34 +970,42 @@ async function twoLoadsThenACloseInFlight(second: "dispose" | "close") {
 				const firstLoad = await Promise.race(loads);
 				if (firstLoad !== "loaded") throw new Error(`UNKNOWN: the first load did not succeed: ${firstLoad}`);
 				queueBashResult(sessions[1]!);
-				const closing = acp.closeSession({ sessionId }).then(
-					() => traffic.push("first close answered"),
-					(error: unknown) => traffic.push(`first close failed: ${String(error)}`),
-				);
+				const closing = track("first close", acp.closeSession({ sessionId }));
 				const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
 				if (!reached) throw new Error("UNKNOWN: the close never reached the session's disposal");
 				opening.resolve();
 				const loaded = await Promise.all(loads);
 				if (loaded.some(load => load !== "loaded")) throw new Error(`UNKNOWN: a load did not succeed: ${loaded}`);
-				if (sessions.length !== 3)
-					throw new Error(`UNKNOWN: the loads made ${sessions.length - 1} sessions, not 2`);
-				let storedWhenSecondSettled: boolean | undefined;
-				const sent: Promise<unknown> = second === "dispose" ? acp.dispose() : acp.closeSession({ sessionId });
-				const secondSettled = sent.then(
-					() => {
-						storedWhenSecondSettled = stored();
-						traffic.push(`second ${second} settled`);
-					},
-					(error: unknown) => {
-						storedWhenSecondSettled = stored();
-						traffic.push(`second ${second} failed: ${String(error)}`);
-					},
-				);
+				const sessionsTheLoadsMade = sessions.length - 1;
+				let second: Promise<unknown> = Promise.resolve();
+				if (options.closeSecond) {
+					second = track("second close", acp.closeSession({ sessionId }));
+					await settle();
+				}
+				const send = (third: ThirdRequest): Promise<unknown> =>
+					track(
+						`third ${third}`,
+						third === "load"
+							? acp.loadSession(params)
+							: third === "resume"
+								? acp.resumeSession(params)
+								: third === "fork"
+									? acp.unstable_forkSession(params)
+									: third === "close"
+										? acp.closeSession({ sessionId })
+										: acp.dispose(),
+					);
+				let thirdRequest: Promise<unknown> = Promise.resolve();
+				if (options.third && !options.thirdAfterRelease) {
+					thirdRequest = send(options.third);
+					await Promise.race([thirdRequest, Bun.sleep(REOPEN_WINDOW_MS)]);
+				}
 				await settle();
-				const beforeTheCloseEnded = [...traffic];
+				const beforeTheFirstCloseEnded = [...traffic];
 				held.resolve();
-				await Promise.all([closing, secondSettled]);
-				return { beforeTheCloseEnded, traffic, storedWhenSecondSettled, saved: stored() };
+				await Promise.all([closing, second, thirdRequest]);
+				if (options.third && options.thirdAfterRelease) await send(options.third);
+				return { sessionsTheLoadsMade, beforeTheFirstCloseEnded, traffic, saved: stored() };
 			} finally {
 				held.resolve();
 				opening.resolve();
@@ -943,25 +1013,316 @@ async function twoLoadsThenACloseInFlight(second: "dispose" | "close") {
 			}
 		},
 		async (session, index) => {
-			// Session 0 is the stored one's own; 1 is the first load's; 2, the other load's, waits to be let go.
+			// Session 0 is the stored one's own; 1 is the first load's; a session made for the other load waits.
 			if (index === 1) holdTheDisposal(session, held.promise, holding);
 			if (index === 2) await opening.promise;
 		},
 	);
 }
 
-it("answers a second session/close only after an earlier close of the session has stored the result, also when a load already opening registered a new record during that close", async () => {
-	const row = await twoLoadsThenACloseInFlight("close");
-	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
-	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
-	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+it("control: two session/loads of a session at once, then a session/close held while it writes: the close stores the result, and nothing else answers before it ends", async () => {
+	const row = await twoLoadsThenAThirdRequest({ closeSecond: false });
+	expect(row.saved, `UNKNOWN: the close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheFirstCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.traffic, JSON.stringify(row)).toEqual(["first close answered (stored=true)"]);
 });
 
-it("settles the agent's dispose only after every close in flight has stored its result, also two closes of one session id", async () => {
-	const row = await twoLoadsThenACloseInFlight("dispose");
-	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
-	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
-	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+it("control: once the close of a session two loads opened at once has ended, a session/load of it answers and reads the stored result", async () => {
+	const row = await twoLoadsThenAThirdRequest({ closeSecond: true, third: "load", thirdAfterRelease: true });
+	expect(row.saved, `UNKNOWN: the close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(
+		row.traffic.filter(line => line.startsWith("third load")),
+		JSON.stringify(row),
+	).toEqual(["third load answered (stored=true)"]);
+});
+
+for (const third of ["load", "resume", "fork", "close"] as const) {
+	it(`answers a session/${third} of a session two loads opened at once only after its close in flight has stored the result, also after a second session/close of it`, async () => {
+		const row = await twoLoadsThenAThirdRequest({ closeSecond: true, third });
+		expect(row.saved, `UNKNOWN: the close did not store the result ${JSON.stringify(row)}`).toBe(true);
+		expect(row.beforeTheFirstCloseEnded, JSON.stringify(row)).toEqual([]);
+		expect(
+			row.traffic.filter(line => line.startsWith("third")),
+			JSON.stringify(row),
+		).toEqual([`third ${third} answered (stored=true)`]);
+	});
+}
+
+it("settles the agent's dispose only after the close in flight of a session two loads opened at once has stored the result, also after a second session/close of it", async () => {
+	const row = await twoLoadsThenAThirdRequest({ closeSecond: true, third: "dispose" });
+	expect(row.saved, `UNKNOWN: the close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheFirstCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(
+		row.traffic.filter(line => line.startsWith("third")),
+		JSON.stringify(row),
+	).toEqual(["third dispose answered (stored=true)"]);
+});
+
+/**
+ * `loads` session/loads of one stored session at once (with two, a session made for the second waits until the first
+ * load answered and a Bash result is queued on its session), then the agent's dispose. Reads how many sessions the
+ * loads made, how many of them the dispose left undisposed, and whether the journal held the result after it.
+ */
+async function loadsThenTheDispose(loads: 1 | 2) {
+	const opening = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			const storing = new AcpAgent(client(), factory);
+			const { sessionId } = await storing.newSession({ cwd, mcpServers: [] });
+			const file = await storeJournal(sessions[0]!);
+			await storing.closeSession({ sessionId });
+			await storing.dispose();
+			const stored = () => fs.readFileSync(file, "utf8").includes(COMMAND);
+			const acp = new AcpAgent(client(), factory);
+			try {
+				const params = { sessionId, cwd, mcpServers: [] };
+				const sent = Array.from({ length: loads }, () =>
+					acp.loadSession(params).then(
+						() => "loaded",
+						(error: unknown) => `refused: ${String(error)}`,
+					),
+				);
+				const firstLoad = await Promise.race(sent);
+				if (firstLoad !== "loaded") throw new Error(`UNKNOWN: the first load did not succeed: ${firstLoad}`);
+				queueBashResult(sessions[1]!);
+				opening.resolve();
+				const loaded = await Promise.all(sent);
+				if (loaded.some(load => load !== "loaded")) throw new Error(`UNKNOWN: a load did not succeed: ${loaded}`);
+				await acp.dispose();
+				const opened = sessions.slice(1);
+				return {
+					sessionsTheLoadsMade: opened.length,
+					undisposed: opened.filter(session => !session.isDisposed).length,
+					storedAfterDispose: stored(),
+				};
+			} finally {
+				opening.resolve();
+				await acp.dispose();
+			}
+		},
+		async (_session, index) => {
+			if (index === 2) await opening.promise;
+		},
+	);
+}
+
+it("control: the agent's dispose closes a session one session/load opened and stores the Bash result queued on it", async () => {
+	const row = await loadsThenTheDispose(1);
+	expect(row, JSON.stringify(row)).toEqual({ sessionsTheLoadsMade: 1, undisposed: 0, storedAfterDispose: true });
+});
+
+it("leaves no session of two session/loads of one id at once undisposed by the agent's dispose, which stores the Bash result queued on the first", async () => {
+	const row = await loadsThenTheDispose(2);
+	expect(row, JSON.stringify(row)).toMatchObject({ undisposed: 0, storedAfterDispose: true });
+});
+
+/**
+ * A stored session, and a handle an extension moved to it (`acp-session-handles.json`, as the agent writes it). The
+ * client loads the handle, a Bash result is queued on its session, and session/close of the handle is held inside the
+ * session's disposal before it writes the result to the stored session's journal. Then sends `reopen` of the stored
+ * session's own id with {@link REOPEN_WINDOW_MS} to answer. Reads the traffic before the hold was let go and after,
+ * and whether the journal held the result when the reopen answered.
+ */
+async function reopenTheJournalOfAHandleWhoseCloseIsInFlight(reopen: "load" | "fork" | undefined) {
+	const held = Promise.withResolvers<void>();
+	const holding = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			const storing = new AcpAgent(client(), factory);
+			const { sessionId } = await storing.newSession({ cwd, mcpServers: [] });
+			const file = await storeJournal(sessions[0]!);
+			await storing.closeSession({ sessionId });
+			await storing.dispose();
+			const handle = "acp-handle-an-extension-moved";
+			await Bun.write(path.join(getAgentDir(), "acp-session-handles.json"), JSON.stringify({ [handle]: sessionId }));
+			const stored = () => fs.readFileSync(file, "utf8").includes(COMMAND);
+			const acp = new AcpAgent(client(), factory);
+			const traffic: string[] = [];
+			try {
+				await acp.loadSession({ sessionId: handle, cwd, mcpServers: [] });
+				const journal = sessions[1]?.sessionManager.getSessionFile();
+				if (!journal || path.resolve(journal) !== path.resolve(file))
+					throw new Error(`UNKNOWN: the handle did not load the stored session's journal: ${journal}`);
+				queueBashResult(sessions[1]!);
+				const closing = acp.closeSession({ sessionId: handle }).then(
+					() => traffic.push("close of the handle answered"),
+					(error: unknown) => traffic.push(`close of the handle failed: ${String(error)}`),
+				);
+				const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+				if (!reached) throw new Error("UNKNOWN: the close never reached the session's disposal");
+				let reopening: Promise<unknown> = Promise.resolve();
+				if (reopen) {
+					const params = { sessionId, cwd, mcpServers: [] };
+					const sent: Promise<unknown> =
+						reopen === "load" ? acp.loadSession(params) : acp.unstable_forkSession(params);
+					reopening = sent.then(
+						() => traffic.push(`${reopen} answered (stored=${stored()})`),
+						(error: unknown) => traffic.push(`${reopen} failed: ${String(error)}`),
+					);
+					await Promise.race([reopening, Bun.sleep(REOPEN_WINDOW_MS)]);
+				}
+				await settle();
+				const beforeTheCloseEnded = [...traffic];
+				held.resolve();
+				await Promise.all([closing, reopening]);
+				return { beforeTheCloseEnded, traffic, saved: stored() };
+			} finally {
+				held.resolve();
+				await acp.dispose();
+			}
+		},
+		(session, index) => {
+			// Session 0 is the stored one's own; 1 is the handle's.
+			if (index === 1) holdTheDisposal(session, held.promise, holding);
+		},
+	);
+}
+
+it("control: a session/close of a handle an extension moved to a stored session stores the Bash result queued on it in that session's journal", async () => {
+	const row = await reopenTheJournalOfAHandleWhoseCloseIsInFlight(undefined);
+	expect(row, JSON.stringify(row)).toEqual({
+		beforeTheCloseEnded: [],
+		traffic: ["close of the handle answered"],
+		saved: true,
+	});
+});
+
+for (const reopen of ["load", "fork"] as const) {
+	it(`answers a session/${reopen} of a stored session only once a close in flight of a handle moved to it has stored the result in its journal`, async () => {
+		const row = await reopenTheJournalOfAHandleWhoseCloseIsInFlight(reopen);
+		expect(row.saved, `UNKNOWN: the close did not store the result ${JSON.stringify(row)}`).toBe(true);
+		expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+		expect(row.traffic, JSON.stringify(row)).toEqual([
+			"close of the handle answered",
+			`${reopen} answered (stored=true)`,
+		]);
+	});
+}
+
+/**
+ * A stored, file-backed session the agent holds, whose first disposal is held. The client sends a session/load of it
+ * `before` the agent's dispose, or `during` it (once the dispose's close of the session is held). Reads how the load
+ * and the dispose settled, and how many of the sessions the agent made it left undisposed.
+ */
+async function loadAroundTheDispose(when: "before" | "during") {
+	const held = Promise.withResolvers<void>();
+	const holding = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			const acp = new AcpAgent(client(), factory);
+			const traffic: string[] = [];
+			try {
+				const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+				await storeJournal(sessions[0]!);
+				const load = () =>
+					acp.loadSession({ sessionId, cwd, mcpServers: [] }).then(
+						() => traffic.push("load answered"),
+						(error: unknown) => traffic.push(`load failed: ${String(error)}`),
+					);
+				let loading: Promise<unknown> = Promise.resolve();
+				if (when === "before") await load();
+				const disposing = acp.dispose().then(() => traffic.push("dispose settled"));
+				const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+				if (!reached) throw new Error("UNKNOWN: the dispose never reached the session's disposal");
+				if (when === "during") loading = load();
+				await settle();
+				held.resolve();
+				await disposing;
+				await Promise.race([loading, Bun.sleep(5000)]);
+				return {
+					traffic: traffic.toSorted(),
+					sessions: sessions.length,
+					undisposed: sessions.filter(session => !session.isDisposed).length,
+				};
+			} finally {
+				held.resolve();
+				await acp.dispose();
+			}
+		},
+		(session, index) => {
+			if (index === 0) holdTheDisposal(session, held.promise, holding);
+		},
+	);
+}
+
+it("control: a session/load sent before the agent's dispose answers, and the dispose closes the session", async () => {
+	const row = await loadAroundTheDispose("before");
+	expect(row, JSON.stringify(row)).toEqual({
+		traffic: ["dispose settled", "load answered"],
+		sessions: 1,
+		undisposed: 0,
+	});
+});
+
+it("refuses a session/load sent during the agent's dispose, and leaves no session it opened undisposed", async () => {
+	const row = await loadAroundTheDispose("during");
+	expect(row.traffic, JSON.stringify(row)).toEqual([
+		"dispose settled",
+		expect.stringMatching(/^load failed: .*ACP agent is shutting down/),
+	]);
+	expect(row.undisposed, JSON.stringify(row)).toBe(0);
+});
+
+/**
+ * A stored session, closed, then a session/load of it whose session the factory holds once it made it. With
+ * `disposeFirst`, the agent's dispose runs and settles while the load is still opening; then the load goes on. A Bash
+ * result is queued on the session if the load answered, and the agent is disposed (again). Reads how the load answered,
+ * whether the journal holds the result, whether it is still queued, and how many of the sessions the agent made it
+ * left undisposed.
+ */
+async function loadOpeningAtTheDispose(disposeFirst: boolean) {
+	const entering = Promise.withResolvers<void>();
+	const letOpen = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			const acp = new AcpAgent(client(), factory);
+			try {
+				const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+				const file = await storeJournal(sessions[0]!);
+				await acp.closeSession({ sessionId });
+				const loading = acp.loadSession({ sessionId, cwd, mcpServers: [] }).then(
+					() => "answered",
+					(error: unknown) => `failed: ${String(error)}`,
+				);
+				const entered = await Promise.race([entering.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+				if (!entered) throw new Error("UNKNOWN: the load never made its session");
+				if (disposeFirst) await acp.dispose();
+				letOpen.resolve();
+				const load = await loading;
+				if (load === "answered") queueBashResult(sessions[1]!);
+				await acp.dispose();
+				return {
+					load,
+					stored: fs.readFileSync(file, "utf8").includes(COMMAND),
+					pending: sessions[1]!.hasPendingBashMessages,
+					undisposed: sessions.filter(session => !session.isDisposed).length,
+				};
+			} finally {
+				letOpen.resolve();
+				await acp.dispose();
+			}
+		},
+		async (_session, index) => {
+			if (index !== 1) return;
+			entering.resolve();
+			await letOpen.promise;
+		},
+	);
+}
+
+it("control: a session/load that opened before the agent's dispose answers, and the dispose stores the Bash result queued on it", async () => {
+	const row = await loadOpeningAtTheDispose(false);
+	expect(row, JSON.stringify(row)).toEqual({ load: "answered", stored: true, pending: false, undisposed: 0 });
+});
+
+it("refuses a session/load still opening when the agent's dispose settled, and leaves no session it opened undisposed", async () => {
+	const row = await loadOpeningAtTheDispose(true);
+	expect(row, JSON.stringify(row)).toEqual({
+		load: expect.stringMatching(/^failed: .*ACP agent is shutting down/),
+		stored: false,
+		pending: false,
+		undisposed: 0,
+	});
 });
 
 it("names as not found (-32002) a _session/steering of a session the agent does not hold, and a session/load, session/resume or session/fork of an id never stored", async () => {
@@ -1033,3 +1394,183 @@ it("tells the ACP client of a warning the session reported outside a prompt turn
 		}
 	});
 });
+
+const TURN_NOTICE = "error notice the session reported around a prompt turn";
+
+/**
+ * Holds a prompt turn inside the extension command `/hold-turn`; the session reports an error notice while the turn is
+ * held (`inTurn`), or once the turn ended. With `refuse`, the client's transport refuses every send that carries the
+ * notice (EPIPE) while its signal stays open, as the stdio transport does while it drains its input after the client
+ * process went away. Reads the texts the client took, the sends it refused, and what standard error got of the notice.
+ */
+async function noticeAroundATurn(inTurn: boolean, refuse: boolean) {
+	const dir = TempDir.createSync("@pi-acp-turn-notice-");
+	const auth = await AuthStorage.create(":memory:");
+	const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+	const runtime = new ExtensionRuntime();
+	const registry = new ModelRegistry(auth);
+	const holding = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const extension = await loadExtensionFromFactory(
+		pi => {
+			pi.registerCommand("hold-turn", {
+				description: "Hold the turn until the test lets it go",
+				handler: async () => {
+					holding.resolve();
+					await release.promise;
+				},
+			});
+		},
+		dir.path(),
+		new EventBus(),
+		runtime,
+		"holds",
+	);
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("UNKNOWN: no fixture model");
+	const session = new AgentSession({
+		agent: new Agent({
+			initialState: { model, systemPrompt: ["No model call"], tools: [], messages: [] },
+			streamFn: () => {
+				throw new Error("UNKNOWN: the test made a model call");
+			},
+		}),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: registry,
+		extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, registry),
+	});
+	const taken: string[] = [];
+	const refused: string[] = [];
+	const stderr: string[] = [];
+	const recorder = {
+		signal: new AbortController().signal,
+		closed: Promise.withResolvers<void>().promise,
+		extNotification: async () => undefined,
+		sessionUpdate: async ({ update }: { update: { content?: { text?: string } } }) => {
+			const text = update.content?.text ?? "";
+			if (!text.includes(TURN_NOTICE)) return;
+			if (refuse) {
+				refused.push(text);
+				throw Object.assign(new Error("write EPIPE (the client process went away)"), { code: "EPIPE" });
+			}
+			taken.push(text);
+		},
+	} as unknown as AgentSideConnection;
+	const acp = new AcpAgent(recorder, async () => session);
+	try {
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			if (String(chunk).includes(TURN_NOTICE)) stderr.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		const { sessionId } = await acp.newSession({ cwd: dir.path(), mcpServers: [] });
+		const prompting = acp.prompt({ sessionId, prompt: [{ type: "text", text: "/hold-turn" }] });
+		const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+		if (!reached) throw new Error("UNKNOWN: the prompt never reached the extension command");
+		if (inTurn) session.emitNotice("error", TURN_NOTICE, "bash");
+		release.resolve();
+		const answer = await prompting;
+		// After the turn: the client named the session (its prompt), so delivery outside a turn is open.
+		if (!inTurn) session.emitNotice("error", TURN_NOTICE, "bash");
+		// Lets the refused send settle: neither path waits for it.
+		await Bun.sleep(50);
+		return { answer, taken, refused, stderr };
+	} finally {
+		release.resolve();
+		vi.restoreAllMocks();
+		await acp.dispose();
+		await session.dispose().catch(() => {});
+		auth.close();
+		dir.removeSync();
+	}
+}
+
+it("control: an error notice reported during a prompt turn reaches a client that takes it, and standard error gets none", async () => {
+	const row = await noticeAroundATurn(true, false);
+	expect(row.taken, JSON.stringify(row)).toEqual([`Error: ${TURN_NOTICE}`]);
+	expect(row.stderr, JSON.stringify(row)).toEqual([]);
+});
+
+it("control: an error notice reported outside a prompt turn whose send the client's transport refused goes to standard error", async () => {
+	const row = await noticeAroundATurn(false, true);
+	expect(row.refused, `UNKNOWN: no send of the notice was refused ${JSON.stringify(row)}`).toHaveLength(1);
+	expect(row.stderr, JSON.stringify(row)).toEqual([`Error: ${TURN_NOTICE}\n`]);
+});
+
+it("names on standard error an error notice reported during a prompt turn whose send the client's transport refused", async () => {
+	const row = await noticeAroundATurn(true, true);
+	expect(row.refused, `UNKNOWN: no send of the notice was refused ${JSON.stringify(row)}`).toHaveLength(1);
+	expect(row.stderr, JSON.stringify(row)).toEqual([`Error: ${TURN_NOTICE}\n`]);
+});
+
+/**
+ * A stored session, closed. Before the client sends `method` for it, a session directory is made unreadable (the
+ * listing's directory read fails, as on a store that failed for a moment): with `unreadable` "own", the session's
+ * own; with "other", another project's beside it. Reads how the request answered.
+ */
+async function reopenWithADirUnreadable(unreadable: "none" | "own" | "other", method: "load" | "resume" | "fork") {
+	return inAnAgentDir(async ({ cwd, factory, sessions }) => {
+		const acp = new AcpAgent(client(), factory);
+		let bucket: string | undefined;
+		try {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const file = await storeJournal(sessions[0]!);
+			await acp.closeSession({ sessionId });
+			if (unreadable !== "none") {
+				bucket = unreadable === "own" ? path.dirname(file) : path.join(path.dirname(path.dirname(file)), "-other-");
+				if (unreadable === "other") {
+					fs.mkdirSync(bucket);
+					fs.copyFileSync(file, path.join(bucket, path.basename(file).replace(sessionId, "other")));
+				}
+				fs.chmodSync(bucket, 0o000);
+				let readable = true;
+				try {
+					fs.readdirSync(bucket);
+				} catch {
+					readable = false;
+				}
+				if (readable) throw new Error("UNKNOWN: the session directory is still readable (the test runs as root?)");
+			}
+			const params = { sessionId, cwd, mcpServers: [] };
+			const request: Promise<unknown> =
+				method === "load"
+					? acp.loadSession(params)
+					: method === "resume"
+						? acp.resumeSession(params)
+						: acp.unstable_forkSession(params);
+			const answer: { answered?: true; code?: unknown; message?: string } = await request.then(
+				() => ({ answered: true as const }),
+				(error: unknown) => ({
+					code: typeof error === "object" && error !== null && "code" in error ? error.code : undefined,
+					message: String(error),
+				}),
+			);
+			if (bucket) fs.chmodSync(bucket, 0o755);
+			return { answer, fileStillThere: fs.existsSync(file) };
+		} finally {
+			if (bucket) fs.chmodSync(bucket, 0o755);
+			await acp.dispose();
+		}
+	});
+}
+
+for (const method of ["load", "resume", "fork"] as const) {
+	it(`control: a session/${method} of a stored session the store can list answers`, async () => {
+		const row = await reopenWithADirUnreadable("none", method);
+		expect(row, JSON.stringify(row)).toEqual({ answer: { answered: true }, fileStillThere: true });
+	});
+
+	it(`control: a session/${method} of a stored session answers while another project's session directory is unreadable`, async () => {
+		const row = await reopenWithADirUnreadable("other", method);
+		expect(row, JSON.stringify(row)).toEqual({ answer: { answered: true }, fileStillThere: true });
+	});
+
+	it(`names the failure, not a session never stored (-32002), when a session/${method} finds a store it could not list`, async () => {
+		const row = await reopenWithADirUnreadable("own", method);
+		expect(row.fileStillThere, `UNKNOWN: the session file is gone ${JSON.stringify(row)}`).toBe(true);
+		const answeredAnyway = `UNKNOWN: the ${method} answered although the store was unreadable ${JSON.stringify(row)}`;
+		expect(row.answer.answered, answeredAnyway).toBeUndefined();
+		expect(row.answer.code, JSON.stringify(row)).not.toBe(-32002);
+		expect(row.answer.message, JSON.stringify(row)).toContain("could not list the stored sessions");
+	});
+}

@@ -72,6 +72,13 @@ function formatConsoleArgs(args: unknown[]): string {
 		.join(" ");
 }
 
+/**
+ * How long the ACP teardown at exit runs before it names on standard error each Bash result its sessions have not
+ * stored yet. Postmortem's cleanup deadline (10 s, `CLEANUP_DEADLINE_MS` in pi-utils' postmortem) ends the wait and
+ * the process with it, and drops what is not stored: the names come out before that, while the process still runs.
+ */
+const UNSTORED_RESULTS_REPORT_MS = 8_000;
+
 /** Serves ACP over stdio until the peer disconnects, then awaits session teardown before exit. */
 export async function runAcpMode(
 	createSession: AcpSessionFactory,
@@ -90,7 +97,12 @@ export async function runAcpMode(
 		);
 	}
 	let agent: AcpAgent | undefined;
-	postmortem.register("acp-session-teardown", reason => agent?.dispose(reason));
+	postmortem.register("acp-session-teardown", reason => {
+		const owner = agent;
+		if (!owner) return;
+		const report = setTimeout(() => owner.reportUnstoredResults(), UNSTORED_RESULTS_REPORT_MS);
+		return owner.dispose(reason).finally(() => clearTimeout(report));
+	});
 	postmortem.registerStdioDisconnectHandling();
 	// stdout is the transport: the storage provider's warnings go to stderr until the process ends.
 	attachStorageUserWarnings(writeStorageWarningToStderr);

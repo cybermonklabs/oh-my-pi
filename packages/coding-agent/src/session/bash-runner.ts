@@ -264,6 +264,11 @@ export class BashRunner {
 		return this.#pendingMessages.length > 0;
 	}
 
+	/** The commands of the bash results waiting for a safe persistence boundary, in queue order. */
+	get pendingCommands(): string[] {
+		return this.#pendingMessages.map(queued => queued.message.command);
+	}
+
 	/**
 	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
 	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since. An append
@@ -499,13 +504,14 @@ export class BashRunner {
 	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
 		const sessionFile = detached.getSessionFile();
 		if (!sessionFile) return;
-		const live = this.#host.sessionManager;
 		let reported = 0;
 		const report = (cause: Error) => {
 			const unstored = (target.detachedEntries ?? []).filter(entry => !detached.isEntryStored(entry.entryId)).length;
 			if (unstored <= reported) return;
 			reported = unstored;
-			live.reportPersistenceError(new LeftTranscriptWriteError(sessionFile, unstored, cause, "retried"));
+			this.#host.sessionManager.reportPersistenceError(
+				new LeftTranscriptWriteError(sessionFile, unstored, cause, "retried"),
+			);
 		};
 		// What the live session was told the transcript lacks is stored now: it stops telling the model so.
 		const stored = () => {

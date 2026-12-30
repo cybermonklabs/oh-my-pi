@@ -1052,16 +1052,33 @@ async function listLoadedSessionDirFiles(
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
 
+/** How {@link listSessions} and {@link listAllSessions} answer for a store they cannot list. */
+export interface SessionListingOptions {
+	/**
+	 * Throw what the listing failed with (a directory read, or a shared store's refresh or list). Without it the
+	 * listing has no sessions, which a caller that looks one session up cannot tell from a session never stored.
+	 */
+	throwOnError?: boolean;
+	/**
+	 * Hears each project directory {@link listAllSessions} skipped because it could not read it (the listing goes on
+	 * without it, so one unreadable directory hides no other): a caller that looks one session up and does not find
+	 * it can tell a session never stored from one the listing could not see.
+	 */
+	onUnreadableDir?: (dir: string, error: unknown) => void;
+}
+
 async function scanSessionDir(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	fresh = false,
+	throwOnError = false,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
 		return await collectSessionsFromFiles(files, storage, { withStatus, fresh });
-	} catch {
+	} catch (error) {
+		if (throwOnError) throw error;
 		return [];
 	}
 }
@@ -1084,8 +1101,12 @@ async function scanSessionDirReadOnly(
  * List sessions in a resolved session directory (newest first), reading each
  * file's lifecycle {@link SessionStatus}.
  */
-export function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return scanSessionDir(sessionDir, storage, true);
+export function listSessions(
+	sessionDir: string,
+	storage: SessionStorage,
+	options: SessionListingOptions = {},
+): Promise<SessionInfo[]> {
+	return scanSessionDir(sessionDir, storage, true, false, options.throwOnError);
 }
 
 /**
@@ -1100,10 +1121,14 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
  * shared store (`session.storage: sql`) holds: one read of the store's paths, sizes and times, no
  * content. File storage lists bucket by bucket and keeps one name per physical file.
  */
-async function projectSessionFiles(storage: SessionStorage, sessionsRoot: string): Promise<string[]> {
+async function projectSessionFiles(
+	storage: SessionStorage,
+	sessionsRoot: string,
+	onUnreadableDir?: (dir: string, error: unknown) => void,
+): Promise<string[]> {
 	await storage.refresh?.();
 	return storage instanceof FileSessionStorage
-		? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"))
+		? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl", onUnreadableDir))
 		: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
 }
 
@@ -1111,18 +1136,24 @@ async function projectSessionFiles(storage: SessionStorage, sessionsRoot: string
 export function listAllSessions(
 	storage: SessionStorage = defaultSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
+	options: SessionListingOptions = {},
 ): Promise<SessionInfo[]> {
-	return scanAllSessions(storage, sessionsRoot, false);
+	return scanAllSessions(storage, sessionsRoot, false, options.throwOnError, options.onUnreadableDir);
 }
 
 /** {@link listAllSessions}; `fresh` reads stored headers and caches nothing (see {@link scanSessionFileOnce}). */
-async function scanAllSessions(storage: SessionStorage, sessionsRoot: string, fresh: boolean): Promise<SessionInfo[]> {
+async function scanAllSessions(
+	storage: SessionStorage,
+	sessionsRoot: string,
+	fresh: boolean,
+	throwOnError = false,
+	onUnreadableDir?: (dir: string, error: unknown) => void,
+): Promise<SessionInfo[]> {
 	try {
-		return await collectSessionsFromFiles(await projectSessionFiles(storage, sessionsRoot), storage, {
-			withStatus: true,
-			fresh,
-		});
-	} catch {
+		const files = await projectSessionFiles(storage, sessionsRoot, onUnreadableDir);
+		return await collectSessionsFromFiles(files, storage, { withStatus: true, fresh });
+	} catch (error) {
+		if (throwOnError) throw error;
 		return [];
 	}
 }
@@ -2205,10 +2236,15 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  * bucket does follow symlinks, which is what #15878 asks for: a transcript
  * staged in as a symlink is a transcript.
  *
- * Unavailable buckets are skipped individually. Unexpected enumeration errors
- * propagate so callers can distinguish a failed scan from an empty result.
+ * Unavailable buckets are skipped individually; `onUnreadableDir` hears each one skipped because it could not be read
+ * (not one gone). Unexpected enumeration errors propagate so callers can distinguish a failed scan from an empty
+ * result.
  */
-async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
+async function scanBucketFiles(
+	root: string,
+	pattern: string,
+	onUnreadableDir?: (dir: string, error: unknown) => void,
+): Promise<string[]> {
 	let entries: fs.Dirent[];
 	try {
 		entries = await fs.promises.readdir(root, { withFileTypes: true });
@@ -2228,6 +2264,7 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		} catch (err) {
 			if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) {
 				out.length = bucketStart;
+				if (isEacces(err) || hasFsCode(err, "EPERM")) onUnreadableDir?.(dir, err);
 				continue;
 			}
 			throw err;

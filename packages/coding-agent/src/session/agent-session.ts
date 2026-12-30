@@ -2330,6 +2330,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#toolChoiceQueue = new ToolChoiceQueue();
 
 	readonly #bash: BashRunner;
+	/**
+	 * The Bash results the dispose's flush appended to this session's journal, from that flush until the journal's
+	 * close settles: what its storage still lacks of them is not stored yet (see {@link unstoredBashCommands}).
+	 */
+	#bashResultsAwaitingClose: readonly WrittenBashResult[] = [];
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
@@ -12612,6 +12617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) });
 				return [];
 			});
+		this.#bashResultsAwaitingClose = writtenBashResults;
 		// Past the bounded drain no run's exit can settle an attempt any longer: the cancellation closes whatever is open.
 		this.#recovery.abortRetry({ cutOff: !stop, final: true });
 		// The agent has stopped, or is past the drain deadline, and forwarding detaches below: no
@@ -12697,6 +12703,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			closeError = { error };
 		}
+		this.#bashResultsAwaitingClose = [];
 		if (closeError) {
 			nameUnstoredBashResults(writtenBashResults, closeError.error, lost =>
 				this.#tellLostBashResult(listenersAtClose, lost),
@@ -22665,6 +22672,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether there are pending bash messages waiting to be flushed */
 	get hasPendingBashMessages(): boolean {
 		return this.#bash.hasPendingMessages;
+	}
+
+	/**
+	 * The commands of the Bash results this session has not stored yet: the ones still queued, and during the dispose
+	 * the ones its flush appended to the journal that the journal's storage still lacks until the close settles. A
+	 * process that has to exit before the dispose ends names these, or the exit drops them unnamed (the ACP mode does:
+	 * see `runAcpMode`).
+	 */
+	get unstoredBashCommands(): string[] {
+		const unstored = this.#bashResultsAwaitingClose.filter(result => !result.manager.isEntryStored(result.entryId));
+		return [...this.#bash.pendingCommands, ...unstored.map(result => result.command)];
 	}
 
 	// =========================================================================

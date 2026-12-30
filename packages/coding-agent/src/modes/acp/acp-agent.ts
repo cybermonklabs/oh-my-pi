@@ -111,7 +111,7 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
-import { formatPersistenceFailure } from "../persistence-failure";
+import { formatPersistenceFailure, formatPersistenceNotice } from "../persistence-failure";
 import { createExtensionAgentActions } from "../runtime-init";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -172,6 +172,12 @@ const ACP_SESSION_DROP_DISPOSE: AgentSessionDisposeOptions = { ownedJobsEnd: "st
  */
 function storedSessionNotFound(sessionId: string): RequestError {
 	return new RequestError(-32002, `ACP session not found: ${sessionId}`, { uri: sessionId });
+}
+
+/** The error of a request that could not tell whether a stored session exists: the store's listing failed. */
+function storedSessionsUnlisted(cause: unknown): Error {
+	const reason = cause instanceof Error ? cause.message : String(cause);
+	return new Error(`ACP could not list the stored sessions: ${reason}`, { cause });
 }
 
 /**
@@ -440,6 +446,8 @@ type ManagedSessionRecord = {
 	noticeDeliveries: Set<Promise<void>>;
 	/** Forwards the session journal's write failures to the client; ends once the session's disposal settles. */
 	persistenceErrorUnsubscribe: (() => void) | undefined;
+	/** Forwards the store's notices (the session moved to another journal and saves there); ends with the disposal. */
+	persistenceNoticeUnsubscribe: (() => void) | undefined;
 	/** The session is being disposed: of its lifetime events, only its error and warning notices still go to the client. */
 	disposing: boolean;
 	closedError: RequestError | undefined;
@@ -1071,14 +1079,17 @@ export class AcpAgent implements Agent {
 	/**
 	 * The close in flight for each session id, which has left {@link #sessions}: a session/close, a cancel whose
 	 * cleanup timed out, or this agent's dispose. A later close or cancel of that session waits for it and answers as
-	 * it does (see {@link #closeManagedSession}), and a session/load or session/resume of that id waits for it first.
+	 * it does (see {@link #closeManagedSession}), and a session/load, session/resume or session/fork of that id waits
+	 * for it first. The agent holds at most one record of an id (see {@link #openingSessions}), so one entry per id
+	 * holds every close of it.
 	 */
 	readonly #closingSessions = new Map<string, { record: ManagedSessionRecord; close: Promise<void> }>();
 	/**
-	 * Every close in flight, also two of one session id (a session loaded again while an earlier close of it still
-	 * ran): this agent's dispose waits for each of them, not only the latest of each id.
+	 * The session/load or session/resume opening each session id. Another load or resume of that id joins it and
+	 * answers with the record it opens, so the agent never holds two records of one id: a record the agent no longer
+	 * held would be closed by nobody, and a close of one record would not be waited for by a request of the other.
 	 */
-	readonly #closesInFlight = new Set<Promise<void>>();
+	readonly #openingSessions = new Map<string, Promise<ManagedSessionRecord>>();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1181,7 +1192,7 @@ export class AcpAgent implements Agent {
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		this.#assertPersistedSessions("session/load");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
+		const record = await this.#openManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
 		const response: LoadSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1216,7 +1227,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertPersistedSessions("session/resume");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		const record = await this.#openManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -1242,22 +1253,13 @@ export class AcpAgent implements Agent {
 		// A close already under way (a session/close that came first, a cancel whose cleanup timed out, or this agent's
 		// dispose) answers this one too: the client may drop the connection on the first answer, so none comes before
 		// the close has ended.
-		const earlier = this.#closingSessions.get(params.sessionId);
-		const record = this.#sessions.get(params.sessionId) ?? earlier?.record;
+		const record = this.#sessions.get(params.sessionId) ?? this.#closingSessions.get(params.sessionId)?.record;
 		// A session this agent does not hold (never, or no longer: a close or the dispose ended it) has no close left to
 		// wait for. It is named as not found: an empty answer would say a close of it ended here.
 		if (!record) throw RequestError.resourceNotFound(params.sessionId);
 		// The client named the session, so it knows it: what its teardown reports needs no bootstrap guard.
 		this.#activateLifetimeUpdates(record);
-		const close = this.#closeManagedSession(params.sessionId, record);
-		// An earlier record of this session id is still closing (a load of the id that was already opening when that
-		// close began registered a new record): this closes the record the agent holds now, and answers only once the
-		// earlier close has ended too, so no close of the session answers while a write of it is still held.
-		if (earlier && earlier.record !== record) {
-			this.#activateLifetimeUpdates(earlier.record);
-			await earlier.close.catch(() => undefined);
-		}
-		await close;
+		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
 
@@ -1977,30 +1979,35 @@ export class AcpAgent implements Agent {
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
 	}
 
-	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		await this.#waitForClose(sessionId);
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+	/**
+	 * The record a session/load or session/resume of `sessionId` answers with. A load or resume of an id that is
+	 * already opening joins that open (see {@link #openingSessions}): the agent holds at most one record of an id.
+	 */
+	async #openManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		const opening = this.#openingSessions.get(sessionId);
+		if (opening) {
+			const record = await opening;
+			this.#assertMatchingCwd(record.session, cwd);
+			await this.#configureMcpServers(record, mcpServers);
+			return record;
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
-	}
-
-	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		await this.#waitForClose(sessionId);
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+		const open = (async () => {
+			await this.#waitForClose(sessionId);
+			const existing = this.#sessions.get(sessionId);
+			if (existing) {
+				this.#assertMatchingCwd(existing.session, cwd);
+				await this.#configureMcpServers(existing, mcpServers);
+				return existing;
+			}
+			const storedSession = await this.#findHandleSession(sessionId, cwd);
+			return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		})();
+		this.#openingSessions.set(sessionId, open);
+		try {
+			return await open;
+		} finally {
+			if (this.#openingSessions.get(sessionId) === open) this.#openingSessions.delete(sessionId);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
 	}
 
 	/**
@@ -2016,6 +2023,23 @@ export class AcpAgent implements Agent {
 		) {
 			await closing.close.catch(() => undefined);
 		}
+	}
+
+	/**
+	 * Waits until no close in flight still writes the journal at `sessionPath`. One journal can stand behind two
+	 * session ids (a handle an extension moved, {@link readAcpSessionHandles}, and the session's own id), so a request
+	 * of one id also waits for a close of the other before it reads the journal.
+	 */
+	async #waitForJournalClose(sessionPath: string): Promise<void> {
+		const journal = path.resolve(sessionPath);
+		const writing = (): Promise<void> | undefined => {
+			for (const { record, close } of this.#closingSessions.values()) {
+				const file = record.session.sessionManager.getSessionFile();
+				if (file && path.resolve(file) === journal) return close;
+			}
+			return undefined;
+		};
+		for (let close = writing(); close; close = writing()) await close.catch(() => undefined);
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
@@ -2073,6 +2097,8 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
+		// The journal is read once no close of another id behind it still writes it.
+		await this.#waitForJournalClose(sessionPath);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
@@ -2119,8 +2145,15 @@ export class AcpAgent implements Agent {
 			record.persistenceErrorUnsubscribe = session.sessionManager.onPersistenceError(error => {
 				this.#deliverSessionNotice(record, formatPersistenceFailure(error));
 			});
+			// And the store's notices: the session moved off a journal another writer holds, and saves in another.
+			record.persistenceNoticeUnsubscribe = session.sessionManager.onPersistenceNotice(notice => {
+				this.#deliverSessionNotice(record, `Warning: ${formatPersistenceNotice(notice)}`);
+			});
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
+			// The dispose closes only the sessions it found: one registered after it began would be closed by nobody.
+			// The request is refused instead, and the catch below disposes the session it opened.
+			if (this.#disposePromise) throw new Error("ACP agent is shutting down");
 			this.#sessions.set(record.protocolSessionId, record);
 			return record;
 		} catch (error) {
@@ -2159,6 +2192,7 @@ export class AcpAgent implements Agent {
 			pendingSessionNotices: undefined,
 			noticeDeliveries: new Set(),
 			persistenceErrorUnsubscribe: undefined,
+			persistenceNoticeUnsubscribe: undefined,
 			disposing: false,
 		};
 	}
@@ -2320,6 +2354,7 @@ export class AcpAgent implements Agent {
 
 		const storedSession = await this.#findStoredSessionById(sessionId);
 		if (!storedSession) throw storedSessionNotFound(sessionId);
+		await this.#waitForJournalClose(storedSession.path);
 		return storedSession.path;
 	}
 
@@ -2343,6 +2378,9 @@ export class AcpAgent implements Agent {
 			imageDataCache.set(key, resolved);
 			return resolved;
 		};
+		// A notice the transport refuses reached nobody: standard error gets its text, as outside a turn
+		// ({@link #deliverSessionNotice}), and the failure still ends this event's handling.
+		const noticeText = event.type === "notice" ? noticeMessageText(event) : undefined;
 		const streamedAssistantError =
 			event.type === "message_update" &&
 			event.message.role === "assistant" &&
@@ -2365,7 +2403,10 @@ export class AcpAgent implements Agent {
 				const prior = promptTurn.errorTextDelivery;
 				promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
 			}
-			await delivery;
+			await delivery.catch(error => {
+				if (noticeText !== undefined) this.#writeUndeliverableNotice(noticeText);
+				throw error;
+			});
 		}
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
@@ -3173,8 +3214,23 @@ export class AcpAgent implements Agent {
 		return usage;
 	}
 
-	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+	/**
+	 * The stored sessions, newest first. A store that cannot be listed fails the request with what it failed with:
+	 * an empty listing would answer a session that exists as never stored (-32002). The listing of every project
+	 * goes on past a project directory it cannot read, and `onUnreadableDir` hears it.
+	 */
+	async #listStoredSessions(
+		cwd?: string,
+		onUnreadableDir?: (dir: string, error: unknown) => void,
+	): Promise<StoredSessionInfo[]> {
+		let sessions: StoredSessionInfo[];
+		try {
+			sessions = cwd
+				? await SessionManager.list(cwd, undefined, undefined, { throwOnError: true })
+				: await SessionManager.listAll(undefined, { throwOnError: true, onUnreadableDir });
+		} catch (error) {
+			throw storedSessionsUnlisted(error);
+		}
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
@@ -3192,9 +3248,18 @@ export class AcpAgent implements Agent {
 		return this.#findStoredSessionById(sessionId);
 	}
 
+	/**
+	 * The stored session `sessionId`, from the listing of every project. When it is not there and the listing skipped
+	 * a project directory it could not read, the request fails with that directory's error: the session may be in it.
+	 */
 	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
-		return sessions.find(session => session.id === sessionId);
+		let unreadable: unknown;
+		const sessions = await this.#listStoredSessions(undefined, (_dir, error) => {
+			unreadable ??= error;
+		});
+		const found = sessions.find(session => session.id === sessionId);
+		if (!found && unreadable !== undefined) throw storedSessionsUnlisted(unreadable);
+		return found;
 	}
 
 	/**
@@ -3794,10 +3859,8 @@ export class AcpAgent implements Agent {
 			await this.#disposeSessionRecord(record, options);
 		})();
 		this.#closingSessions.set(sessionId, { record, close });
-		this.#closesInFlight.add(close);
 		const settled = () => {
 			if (this.#closingSessions.get(sessionId)?.close === close) this.#closingSessions.delete(sessionId);
-			this.#closesInFlight.delete(close);
 		};
 		void close.then(settled, settled);
 		return close;
@@ -3838,6 +3901,7 @@ export class AcpAgent implements Agent {
 		} finally {
 			record.lifetimeUnsubscribe?.();
 			record.persistenceErrorUnsubscribe?.();
+			record.persistenceNoticeUnsubscribe?.();
 			// What is still held was never sent: delivery to the client never opened, and nothing opens it now.
 			for (const text of record.pendingSessionNotices?.splice(0) ?? []) this.#writeUndeliverableNotice(text);
 			await Promise.all(record.noticeDeliveries);
@@ -3869,10 +3933,11 @@ export class AcpAgent implements Agent {
 				}),
 			);
 			this.#sessions.clear();
-			// Every close already in flight is part of this teardown too, two of one session id as well (see
-			// #closesInFlight), and so is one that starts while it waits.
-			while (this.#closesInFlight.size > 0) {
-				await Promise.all(Array.from(this.#closesInFlight, close => close.catch(() => undefined)));
+			// Every close already in flight is part of this teardown too (one per session id: see #closingSessions),
+			// and so is one that starts while it waits. A session a request opens from now on is refused (see
+			// #registerPreparedSession).
+			while (this.#closingSessions.size > 0) {
+				await Promise.all(Array.from(this.#closingSessions.values(), ({ close }) => close.catch(() => undefined)));
 			}
 			await Promise.all(closes);
 
@@ -3884,5 +3949,24 @@ export class AcpAgent implements Agent {
 		})();
 
 		await this.#disposePromise;
+	}
+
+	/**
+	 * Names on standard error each Bash result a session of this agent has not stored yet (see
+	 * `AgentSession.unstoredBashCommands`): the sessions still open, and the ones a close or the dispose is ending. For
+	 * the process's teardown (see `runAcpMode`), shortly before its deadline ends the dispose: an exit drops what is
+	 * not stored, and the client can no longer be told.
+	 */
+	reportUnstoredResults(): void {
+		const sessions = new Map<AgentSession, string>();
+		for (const [sessionId, record] of this.#sessions) sessions.set(record.session, sessionId);
+		for (const [sessionId, { record }] of this.#closingSessions) sessions.set(record.session, sessionId);
+		for (const [session, sessionId] of sessions) {
+			for (const command of session.unstoredBashCommands) {
+				this.#writeUndeliverableNotice(
+					`Warning: ACP is shutting down, and the Bash result of \`${command}\` is not saved to session ${sessionId} yet: an exit before the close saves it loses it.`,
+				);
+			}
+		}
 	}
 }
