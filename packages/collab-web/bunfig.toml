@@ -1,3 +1,7 @@
 [test]
 # `bun test` run from this directory reads this file, not the root bunfig.toml.
 preload = ["../coding-agent/test/preload.ts"]
+
+# The app's shared JSON helpers need the same browser shims as the export viewer.
+[serve.static]
+plugins = ["@oh-my-pi/omp-stats/client-bundle"]
