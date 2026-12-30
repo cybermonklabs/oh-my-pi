@@ -168,8 +168,10 @@ export async function rawMoveAcrossDevices(file: string, to: string, check: () =
  * what {@link treePlacements} selects. A key-indexed storage passes `*` so
  * the session's draft row goes too. A file already at the destination wins
  * unless it is an empty journal that the copy can fill with a guarded write
- * ({@link copyTranscriptIfSize}). Returns the files it copied. `check` runs before each copy: when it throws, nothing
- * more is copied.
+ * ({@link copyTranscriptIfSize}). A transcript that cannot be copied does not stop the others: each one is tried, so
+ * a failure loses that transcript alone, whatever order the storage lists the tree in, and the failures are thrown
+ * once all were tried. Returns the files it copied. `check` runs before each copy: when it throws, nothing more is
+ * copied.
  */
 export async function rawCopyTranscriptTree(
 	storage: SessionStorage,
@@ -183,12 +185,31 @@ export async function rawCopyTranscriptTree(
 	// loaded its view; a tree copy that missed them would drop children. It
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
+	const failures: unknown[] = [];
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		const taken = await storage.exists(to);
+		let taken: boolean;
+		try {
+			taken = await storage.exists(to);
+		} catch (err) {
+			failures.push(err);
+			continue;
+		}
 		if (taken && !to.endsWith(".jsonl")) continue;
+		// Outside the catch: a lease that is no longer current stops the whole copy, where a placement that
+		// fails loses that transcript alone.
 		check();
-		if (!(await copyTranscriptIfSize(storage, from, to, taken ? 0 : null))) continue;
-		copied.push({ from, to });
+		try {
+			if (await copyTranscriptIfSize(storage, from, to, taken ? 0 : null)) copied.push({ from, to });
+		} catch (err) {
+			failures.push(err);
+		}
+	}
+	if (failures.length === 1) throw failures[0];
+	if (failures.length > 1) {
+		throw new AggregateError(
+			failures,
+			`${failures.length} transcripts were not copied: ${failures.map(err => toError(err).message).join("; ")}`,
+		);
 	}
 	return copied;
 }

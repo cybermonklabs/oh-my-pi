@@ -340,6 +340,8 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/workspace-sources.d.ts",
 		"native/sqlite-locks.js",
 		"native/sqlite-locks.d.ts",
+		"native/log-file.js",
+		"native/log-file.d.ts",
 		"native/vcs.js",
 		"native/vcs.d.ts",
 		"native/embedded-addon.js",
