@@ -215,8 +215,10 @@ pub struct Listener {
 }
 
 impl Listener {
-	/// Next connected client; immediately re-arms a pending instance.
-	pub async fn accept(&mut self) -> io::Result<Stream> {
+	/// Next connected client; immediately re-arms a pending instance. The
+	/// pipe's DACL and its remote-client flag keep other peers out before an
+	/// accept, so none is refused here (Unix tells its `refused` why).
+	pub async fn accept(&mut self, _refused: impl Fn(String)) -> io::Result<Stream> {
 		let pending = match self.pending.take() {
 			Some(pending) => pending,
 			None => self.security.create_instance(&self.name, false)?,

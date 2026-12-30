@@ -214,7 +214,7 @@ describe.skipIf(process.platform === "win32")("daemon broker shutdown during sta
 		}
 	}, 10_000);
 
-	it("retires the record it is recovering when shutdown lands, adopts no more, and binds nothing", async () => {
+	it("retires the record it is recovering when shutdown lands, adopts no more, and closes the endpoint it bound", async () => {
 		using tempDir = TempDir.createSync("@omp-launch-shutdown-recovery-");
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
@@ -280,7 +280,9 @@ describe.skipIf(process.platform === "win32")("daemon broker shutdown during sta
 
 				expect(await broker).toBe("resolved");
 				expect(await stateWhenShutdownSettled).toBe("exited");
-				expect(binds).toHaveLength(0);
+				// The bind comes before recovery, so no broker of an older build can lose its children to
+				// a broker that then fails to bind; the shutdown closes it.
+				expect(binds).toHaveLength(1);
 				expect(await acceptsConnection(endpoint)).toBe(false);
 				// The record in flight was reaped and its reaped state written before the lease
 				// went; the one not yet read is left as the previous broker wrote it.

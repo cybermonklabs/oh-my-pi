@@ -360,9 +360,12 @@ export declare class IpcServer {
    * `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
    * clients rejected, DACL granting only the current user.
    * `onConnection` receives each accepted, peer-verified connection (not yet
-   * started).
+   * started). Unix: a peer whose credentials cannot be read, or that runs as
+   * another uid, is closed, and `onRefused` (when given) receives why, as
+   * `"<CODE>: <message>"` (`ENOTCONN: read peer credentials: …`, `EACCES:
+   * peer runs as uid …`). Windows refuses no peer here.
    */
-  static listen(endpoint: string, options: IpcListenOptions, onConnection: (connection: IpcConnection) => void): Promise<IpcServer>
+  static listen(endpoint: string, options: IpcListenOptions, onConnection: (connection: IpcConnection) => void, onRefused?: (reason: string) => void): Promise<IpcServer>
   /** The endpoint this server listens on. */
   get endpoint(): string
   /**

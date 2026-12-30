@@ -9,16 +9,18 @@
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	getDaemonRuntimeRoot,
 	getGlobalDaemonRuntimeDir,
 	getGlobalDaemonRuntimeRoot,
 	getProjectDir,
+	hasFsCode,
 	isEnoent,
 } from "@oh-my-pi/pi-utils";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../launch/client";
 import { canonicalProjectDir, daemonRuntimeDir, readDaemonScopeMeta, readStoredDaemonRecord } from "../launch/paths";
-import { readLiveDaemonBrokerPid } from "../launch/presence";
+import { daemonBrokerLeaseUnknown, readDaemonBrokerLease } from "../launch/presence";
 import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import {
 	formatCommand,
@@ -38,6 +40,18 @@ export const KILL_GRACE_MS = 100;
 // Scope discovery
 // ---------------------------------------------------------------------------
 
+/**
+ * One scope's broker as its lease shows it: the pid of a live broker, or the
+ * reason the lease leaves that unknown (it cannot be read or decoded, or it
+ * names a process of another PID namespace or boot). An unreadable lease is
+ * never a broker that is gone.
+ */
+async function scopeBroker(runtimeDir: string): Promise<{ brokerPid?: number; brokerUnknown?: string }> {
+	const lease = await readDaemonBrokerLease(runtimeDir);
+	if (lease.state === "live") return { brokerPid: lease.pid };
+	return { brokerUnknown: daemonBrokerLeaseUnknown(lease) };
+}
+
 /** The single scope named by `target` (defaults to the current project). */
 export async function targetScope(target: PsTarget): Promise<PsScope> {
 	if (target.global) {
@@ -46,12 +60,12 @@ export async function targetScope(target: PsTarget): Promise<PsScope> {
 			kind: "global",
 			runtimeDir,
 			service: target.global,
-			brokerPid: await readLiveDaemonBrokerPid(runtimeDir),
+			...(await scopeBroker(runtimeDir)),
 		};
 	}
 	const projectDir = await canonicalProjectDir(target.dir ?? getProjectDir());
 	const runtimeDir = daemonRuntimeDir(projectDir);
-	return { kind: "project", runtimeDir, projectDir, brokerPid: await readLiveDaemonBrokerPid(runtimeDir) };
+	return { kind: "project", runtimeDir, projectDir, ...(await scopeBroker(runtimeDir)) };
 }
 
 async function canonicalRuntimeDir(dir: string): Promise<string> {
@@ -72,7 +86,7 @@ export async function discoverScopes(): Promise<PsScope[]> {
 			kind: "project",
 			runtimeDir,
 			projectDir: await resolveScopeProjectDir(runtimeDir),
-			brokerPid: await readLiveDaemonBrokerPid(runtimeDir),
+			...(await scopeBroker(runtimeDir)),
 		});
 	}
 	for (const entry of await readdirQuiet(getGlobalDaemonRuntimeRoot())) {
@@ -82,7 +96,7 @@ export async function discoverScopes(): Promise<PsScope[]> {
 			kind: "global",
 			runtimeDir,
 			service: entry.name,
-			brokerPid: await readLiveDaemonBrokerPid(runtimeDir),
+			...(await scopeBroker(runtimeDir)),
 		});
 	}
 	return scopes;
@@ -159,60 +173,116 @@ async function readPersistedDaemons(
 	return persisted;
 }
 
-function processAlive(pid: number | undefined): boolean {
-	if (pid === undefined) return false;
+/** A recorded process as this one reads it now; `why` says what kept the reading from showing it either way. */
+type RecordedProcess = { state: "live" | "dead" } | { state: "unknown"; why: string };
+
+/**
+ * The process a persisted record names, read through its pid and the native
+ * handle: `dead` where no process holds the pid (ESRCH), where the process
+ * pinned there has exited, or where its start mark is not the recorded one (a
+ * process that reused the pid); `live` where it runs with the recorded mark
+ * (by the pid alone for a record an older broker wrote without one).
+ * Anything else proves nothing either way.
+ */
+function readRecordedProcess(snapshot: DaemonSnapshot): RecordedProcess {
+	const { pid } = snapshot;
+	if (pid === undefined) return { state: "unknown", why: "no pid is recorded for it" };
 	try {
 		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		if (hasFsCode(error, "ESRCH")) return { state: "dead" };
+		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : String(error);
+		return { state: "unknown", why: `pid ${pid} cannot be signalled (${code})` };
 	}
+	const handle = Process.fromPid(pid);
+	if (!handle) return { state: "unknown", why: `pid ${pid} cannot be opened` };
+	if (handle.status() !== ProcessStatus.Running) return { state: "dead" };
+	if (snapshot.processStart === undefined) return { state: "live" };
+	const mark = handle.startMark;
+	if (mark === null) return { state: "unknown", why: `the start mark of pid ${pid} cannot be read` };
+	return { state: mark === snapshot.processStart ? "live" : "dead" };
 }
 
 /**
- * Collect daemons for one scope. Live brokers are authoritative; dead scopes
- * fall back to persisted snapshots, downgrading non-detached "running" records
- * to exited (their broker took them down with it) and flagging detached
- * survivors as unsupervised.
+ * Collect daemons for one scope. A broker that answers is authoritative, and
+ * it is asked (never started) whenever its lease does not show it gone: an
+ * unreadable lease is not an absent broker. When none answers, the persisted
+ * snapshots stand in, unsupervised, and each record that is not terminal is
+ * read through its own process: exited where that process is shown gone, its
+ * recorded state where it runs, and otherwise its recorded state with the
+ * reason it is not known — never exited on a reading that says nothing. A
+ * broker that is gone may have left one running: one whose stop it could not
+ * confirm, as a process of another user whose signals the kernel refused.
+ * Either way, a daemon that ended while a member of its process group ran on
+ * ({@link DaemonSnapshot.groupRuns}) keeps its state with that note as the
+ * reason it is not known: never a plain end.
  */
 export async function collectScope(scope: PsScope): Promise<PsScopeReport> {
 	const persisted = await readPersistedDaemons(scope.runtimeDir);
-	if (scope.brokerPid !== undefined) {
+	if (scope.brokerPid === undefined && scope.brokerUnknown === undefined) return offlineReport(scope, persisted);
+	try {
+		const client = await scopeClient(scope);
 		try {
-			const client = await scopeClient(scope);
-			try {
-				if (scope.projectDir === undefined) {
-					const ping = await client.request({ op: "ping" });
-					if (ping.op === "ping") scope.projectDir = ping.projectDir;
+			if (scope.projectDir === undefined || scope.brokerPid === undefined) {
+				const ping = await client.request({ op: "ping" }, undefined, { startBroker: false });
+				if (ping.op === "ping") {
+					scope.projectDir ??= ping.projectDir;
+					// A broker that answers names its own pid, whatever its lease shows.
+					if (scope.brokerPid === undefined && ping.pid !== undefined) {
+						scope.brokerPid = ping.pid;
+						scope.brokerUnknown = undefined;
+					}
 				}
-				const result = await client.request({ op: "list" });
-				if (result.op !== "list") throw new Error(`Unexpected broker response ${result.op}`);
-				return {
-					scope,
-					daemons: result.daemons.map(snapshot => ({
-						snapshot,
-						command: formatCommand(persisted.get(snapshot.name)?.spec),
-						cwd: persisted.get(snapshot.name)?.spec.cwd,
-						supervised: true,
-					})),
-				};
-			} finally {
-				client.close();
 			}
-		} catch {
-			// Broker died or refused mid-query; fall through to the offline view.
+			const result = await client.request({ op: "list" }, undefined, { startBroker: false });
+			if (result.op !== "list") throw new Error(`Unexpected broker response ${result.op}`);
+			return {
+				scope,
+				daemons: result.daemons.map(snapshot => ({
+					snapshot,
+					command: formatCommand(persisted.get(snapshot.name)?.spec),
+					cwd: persisted.get(snapshot.name)?.spec.cwd,
+					supervised: true,
+					stateUnknown: snapshot.groupRuns,
+				})),
+			};
+		} finally {
+			client.close();
 		}
+	} catch {
+		// No broker answered: the lease says whether one is gone.
 	}
+	const lease = await readDaemonBrokerLease(scope.runtimeDir);
+	scope.brokerPid = undefined;
+	scope.brokerUnknown =
+		lease.state === "live" ? `broker pid ${lease.pid} did not answer` : daemonBrokerLeaseUnknown(lease);
+	// A broker of another PID namespace or boot recorded its children's pids there; here they name nothing.
+	return offlineReport(scope, persisted, lease.state === "foreign");
+}
+
+/** The persisted snapshots of a scope no broker answered for (see {@link collectScope}). */
+function offlineReport(
+	scope: PsScope,
+	persisted: Map<string, { snapshot: DaemonSnapshot; spec: DaemonSpec }>,
+	foreignPids = false,
+): PsScopeReport {
 	const daemons: PsDaemonRow[] = [];
 	for (const { snapshot, spec } of persisted.values()) {
 		const row: PsDaemonRow = { snapshot, command: formatCommand(spec), cwd: spec.cwd, supervised: false };
 		if (!TERMINAL_STATES[snapshot.state]) {
-			const survivor = spec.detached && snapshot.state !== "stopping" && processAlive(snapshot.pid);
-			if (!survivor) {
-				// The broker died and took its non-detached children with it.
-				row.snapshot = { ...snapshot, state: "exited", exitReason: snapshot.exitReason ?? "broker exited" };
+			const recorded: RecordedProcess = foreignPids
+				? { state: "unknown", why: "its pid names a process of that namespace, not one here" }
+				: readRecordedProcess(snapshot);
+			if (recorded.state === "dead") {
+				const exitReason =
+					snapshot.exitReason ?? (scope.brokerUnknown === undefined ? "broker exited" : "process exited");
+				row.snapshot = { ...snapshot, state: "exited", exitReason };
+			} else if (recorded.state === "unknown") {
+				row.stateUnknown = `${scope.brokerUnknown ?? "its broker is not running"}; ${recorded.why}`;
 			}
 		}
+		// A daemon that ended while a member of its process group ran on is never read as a plain end.
+		if (snapshot.groupRuns !== undefined) row.stateUnknown ??= snapshot.groupRuns;
 		daemons.push(row);
 	}
 	daemons.sort(compareRows);
@@ -240,7 +310,12 @@ export async function collectReports(all: boolean, target: PsTarget): Promise<Ps
 	}
 	if (all) {
 		const reports = await Promise.all((await discoverScopes()).map(collectScope));
-		return reports.filter(report => report.daemons.length > 0 || report.scope.brokerPid !== undefined);
+		return reports.filter(
+			report =>
+				report.daemons.length > 0 ||
+				report.scope.brokerPid !== undefined ||
+				report.scope.brokerUnknown !== undefined,
+		);
 	}
 	const globals = (await discoverScopes()).filter(scope => scope.kind === "global");
 	const [current, globalReports] = await Promise.all([

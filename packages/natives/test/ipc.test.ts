@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -189,6 +190,30 @@ describe("native IPC", () => {
 				() => {},
 			),
 		).toThrow();
+	});
+
+	// The accept reads the peer's uid as the kernel recorded it at connect, which outlives the peer (macOS:
+	// LOCAL_PEERCRED). On macOS tokio's peer_cred asks LOCAL_PEEREPID first, refused with ENOTCONN once the peer
+	// has closed, so such a peer was closed unread and nobody was told.
+	test.skipIf(isWindows)("accepts a peer that wrote a line and closed, and refuses no peer of this user", async () => {
+		const endpoint = await endpointIn();
+		const accepted = Promise.withResolvers<IpcConnection>();
+		const refused: string[] = [];
+		const server = await IpcServer.listen(
+			endpoint,
+			{ framing: "lines" },
+			connection => accepted.resolve(connection),
+			reason => refused.push(reason),
+		);
+		cleanups.push(() => server.close());
+		const peer = net.createConnection(endpoint);
+		peer.on("error", () => {});
+		peer.write("gone\n", () => peer.destroy());
+		const connection = await Promise.race([accepted.promise, Bun.sleep(3_000).then(() => undefined)]);
+		if (connection) cleanups.push(() => connection.destroy());
+		const seen = connection && record(connection);
+		await seen?.closed;
+		expect({ events: seen?.events, refused }).toEqual({ events: ["gone", "<close>"], refused: [] });
 	});
 
 	test("listen on a live endpoint rejects EADDRINUSE", async () => {

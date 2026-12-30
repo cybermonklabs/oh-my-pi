@@ -96,21 +96,76 @@ pub struct Listener(UnixListener);
 
 impl Listener {
 	/// Next connection whose peer runs as our effective uid.
+	///
+	/// Any other peer is closed and `refused` is told why: one whose uid is
+	/// another (the 0600 socket already keeps them out on any filesystem
+	/// honoring permissions), or one whose credentials cannot be read.
 	#[allow(
 		clippy::needless_pass_by_ref_mut,
 		reason = "shared shape: Windows swaps in its next pending pipe instance"
 	)]
-	pub async fn accept(&mut self) -> io::Result<Stream> {
+	pub async fn accept(&mut self, refused: impl Fn(String)) -> io::Result<Stream> {
 		let euid = euid();
 		loop {
 			let (stream, _) = self.0.accept().await?;
-			// Foreign peers are dropped silently; the 0600 socket already keeps
-			// them out on any filesystem honoring permissions.
-			if stream.peer_cred().is_ok_and(|cred| cred.uid() == euid) {
-				return Ok(Stream(stream));
+			match admit(peer_uid(&stream), euid) {
+				Ok(()) => return Ok(Stream(stream)),
+				Err(reason) => refused(reason),
 			}
 		}
 	}
+}
+
+/// Whether a peer whose uid read as `uid` may connect to a server running as
+/// `euid`; why not, as an `onRefused` reason (`"<CODE>: <message>"`).
+fn admit(uid: io::Result<u32>, euid: u32) -> Result<(), String> {
+	match uid {
+		Ok(uid) if uid == euid => Ok(()),
+		Ok(uid) => Err(format!("EACCES: peer runs as uid {uid}, not {euid}")),
+		Err(error) => Err(IpcError::io(&error, "read peer credentials").reason()),
+	}
+}
+
+/// Effective uid of `stream`'s peer, as the kernel recorded it at connect.
+///
+/// macOS and iOS: `LOCAL_PEERCRED`, the `xucred` captured at connect, which
+/// stays readable after the peer has closed. tokio's `peer_cred` first asks
+/// `LOCAL_PEEREPID` for the peer's pid, which XNU refuses with ENOTCONN once
+/// the peer is gone, so a peer that wrote and closed before its accept would
+/// be refused. The pid is not needed here.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+	// SAFETY: xucred is plain old data; all-zero is a valid value.
+	let mut cred: libc::xucred = unsafe { mem::zeroed() };
+	let mut len = mem::size_of::<libc::xucred>() as libc::socklen_t;
+	// SAFETY: `cred` is a writable xucred and `len` holds its exact size, as
+	// getsockopt(2) reads and writes them; the descriptor is live for the call.
+	let status = unsafe {
+		libc::getsockopt(
+			stream.as_raw_fd(),
+			libc::SOL_LOCAL,
+			libc::LOCAL_PEERCRED,
+			(&raw mut cred).cast::<libc::c_void>(),
+			&raw mut len,
+		)
+	};
+	if status != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	if len as usize != mem::size_of::<libc::xucred>() || cred.cr_version != libc::XUCRED_VERSION {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"unexpected xucred from LOCAL_PEERCRED",
+		));
+	}
+	Ok(cred.cr_uid)
+}
+
+/// Effective uid of `stream`'s peer, as the kernel recorded it at connect
+/// (Linux: `SO_PEERCRED`, readable after the peer has closed).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+	stream.peer_cred().map(|cred| cred.uid())
 }
 
 /// Bind `endpoint` (see `IpcServer.listen`).
@@ -302,14 +357,12 @@ pub async fn connect(endpoint: &str, _timeout: Duration) -> Result<Stream, IpcEr
 	let stream = UnixStream::connect(endpoint)
 		.await
 		.map_err(|error| IpcError::io(&error, &format!("connect {endpoint}")))?;
-	let cred = stream
-		.peer_cred()
-		.map_err(|error| IpcError::io(&error, "read peer credentials"))?;
+	let uid = peer_uid(&stream).map_err(|error| IpcError::io(&error, "read peer credentials"))?;
 	let euid = euid();
-	if cred.uid() != euid {
+	if uid != euid {
 		return Err(IpcError::new(
 			"EACCES",
-			format!("{endpoint} is served by uid {}, expected {euid}", cred.uid()),
+			format!("{endpoint} is served by uid {uid}, expected {euid}"),
 		));
 	}
 	Ok(Stream(stream))
@@ -352,5 +405,45 @@ impl Stream {
 			return Err(io::Error::last_os_error());
 		}
 		Ok(WriteFinish::HalfClosed)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{io::Write as _, os::unix::net::UnixListener as StdUnixListener};
+
+	use super::*;
+
+	#[test]
+	fn names_why_it_refuses_a_peer() {
+		let euid = euid();
+		let other = euid.wrapping_add(1);
+		assert_eq!(admit(Ok(euid), euid), Ok(()));
+		assert_eq!(
+			admit(Ok(other), euid),
+			Err(format!("EACCES: peer runs as uid {other}, not {euid}"))
+		);
+		let unreadable = admit(Err(io::Error::from_raw_os_error(libc::ENOTCONN)), euid)
+			.expect_err("a peer whose credentials cannot be read is refused");
+		assert!(unreadable.starts_with("ENOTCONN: read peer credentials: "), "{unreadable}");
+	}
+
+	/// A peer that wrote and closed before its accept. On macOS tokio's
+	/// `peer_cred` fails here (`LOCAL_PEEREPID`: ENOTCONN); `LOCAL_PEERCRED`
+	/// still gives the uid the kernel recorded at connect.
+	#[tokio::test]
+	async fn reads_the_uid_of_a_peer_that_wrote_and_closed_before_its_accept() {
+		let path =
+			std::env::temp_dir().join(format!("pi-ipc-closed-peer-{}.sock", std::process::id()));
+		let _ = fs::remove_file(&path);
+		let listener = StdUnixListener::bind(&path).expect("bind");
+		let mut peer = StdUnixStream::connect(&path).expect("connect");
+		peer.write_all(b"line\n").expect("write");
+		drop(peer);
+		let (accepted, _) = listener.accept().expect("accept");
+		let _ = fs::remove_file(&path);
+		accepted.set_nonblocking(true).expect("nonblocking");
+		let stream = UnixStream::from_std(accepted).expect("register with tokio");
+		assert_eq!(peer_uid(&stream).expect("the peer's uid"), euid());
 	}
 }

@@ -48,6 +48,12 @@ export interface DaemonSnapshot {
 	exitedAt?: number;
 	exitCode?: number;
 	exitReason?: string;
+	/**
+	 * Set where the daemon ended but its process group did not: a member of it ran on that the broker could not end
+	 * (one the kernel refused its signals for). Says which group, so that an end is never read as a plain one.
+	 * Cleared when the daemon is launched again.
+	 */
+	groupRuns?: string;
 	restartCount: number;
 	outputBytes: number;
 	owner?: string;

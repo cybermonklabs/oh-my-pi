@@ -161,9 +161,11 @@ pub fn ipc_endpoint(dir: String, name: String) -> String {
 
 type ConnectionCallback =
 	ThreadsafeFunction<IpcConnection, UnknownReturnValue, IpcConnection, napi::Status, false>;
+type RefusalCallback = ThreadsafeFunction<String, UnknownReturnValue, String, napi::Status, false>;
 
 struct ServerState {
 	on_connection: Option<ConnectionCallback>,
+	on_refused:    Option<RefusalCallback>,
 	refed:         bool,
 	accept_task:   Option<JoinHandle<()>>,
 	cancel:        CancellationToken,
@@ -187,10 +189,13 @@ impl IpcServer {
 	/// `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
 	/// clients rejected, DACL granting only the current user.
 	/// `onConnection` receives each accepted, peer-verified connection (not yet
-	/// started).
+	/// started). Unix: a peer whose credentials cannot be read, or that runs as
+	/// another uid, is closed, and `onRefused` (when given) receives why, as
+	/// `"<CODE>: <message>"` (`ENOTCONN: read peer credentials: …`, `EACCES:
+	/// peer runs as uid …`). Windows refuses no peer here.
 	#[napi(
 		ts_args_type = "endpoint: string, options: IpcListenOptions, onConnection: (connection: \
-		                IpcConnection) => void",
+		                IpcConnection) => void, onRefused?: (reason: string) => void",
 		ts_return_type = "Promise<IpcServer>"
 	)]
 	pub fn listen<'env>(
@@ -198,12 +203,18 @@ impl IpcServer {
 		endpoint: String,
 		options: IpcListenOptions,
 		on_connection: Function<'_, IpcConnection, UnknownReturnValue>,
+		on_refused: Option<Function<'_, String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, Self>> {
 		let framing = parse_framing(env, &options.framing)?;
 		let max_frame_bytes = options.max_frame_bytes.unwrap_or(DEFAULT_MAX_FRAME_BYTES) as usize;
 		let callback: ConnectionCallback = on_connection.build_threadsafe_function().build()?;
+		let refusals: Option<RefusalCallback> = match on_refused {
+			Some(on_refused) => Some(on_refused.build_threadsafe_function().build()?),
+			None => None,
+		};
 		let state = Arc::new(Mutex::new(ServerState {
 			on_connection: Some(callback),
+			on_refused:    refusals,
 			refed:         true,
 			accept_task:   None,
 			cancel:        CancellationToken::new(),
@@ -245,7 +256,7 @@ impl IpcServer {
 	/// this server bound. Accepted connections are untouched. Idempotent.
 	#[napi(ts_return_type = "Promise<void>")]
 	pub fn close<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
-		let (task, callback) = {
+		let (task, callbacks) = {
 			let mut state = self.state.lock();
 			// Unlink while the listener is still open: no other process can
 			// have replaced the file, because its liveness probe still succeeds.
@@ -253,9 +264,9 @@ impl IpcServer {
 				platform::release(bound);
 			}
 			state.cancel.cancel();
-			(state.accept_task.take(), state.on_connection.take())
+			(state.accept_task.take(), (state.on_connection.take(), state.on_refused.take()))
 		};
-		drop(callback);
+		drop(callbacks);
 		env.spawn_future(async move {
 			if let Some(task) = task {
 				let _ = task.await;
@@ -292,6 +303,13 @@ impl IpcServer {
 				callback.unref(env)?;
 			}
 		}
+		if let Some(callback) = state.on_refused.as_mut() {
+			if refed {
+				callback.refer(env)?;
+			} else {
+				callback.unref(env)?;
+			}
+		}
 		Ok(())
 	}
 }
@@ -303,10 +321,18 @@ async fn accept_loop(
 	framing: Framing,
 	max_frame_bytes: usize,
 ) {
+	// Tells JS why a peer was refused; a server closed meanwhile has no one to
+	// tell.
+	let refused = |reason: String| {
+		let state = state.lock();
+		if let Some(callback) = &state.on_refused {
+			callback.call(reason, ThreadsafeFunctionCallMode::NonBlocking);
+		}
+	};
 	loop {
 		let accepted = tokio::select! {
 			() = cancel.cancelled() => return,
-			accepted = listener.accept() => accepted,
+			accepted = listener.accept(&refused) => accepted,
 		};
 		match accepted {
 			Ok(stream) => {

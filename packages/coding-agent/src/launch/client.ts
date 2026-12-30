@@ -53,6 +53,15 @@ export interface DaemonCompletionUnregisterOptions {
 	preservePending?: boolean;
 }
 
+/** How one request reaches its broker. */
+export interface DaemonRequestOptions {
+	/**
+	 * `false`: use the open connection, or connect to a broker that listens now, but never start one; with
+	 * neither, the request fails with {@link DaemonBrokerUnavailableError}. Default `true`.
+	 */
+	startBroker?: boolean;
+}
+
 /** Persistent per-process connection to one project or global daemon broker. */
 export interface DaemonBrokerClient {
 	onCompletion(
@@ -61,7 +70,7 @@ export interface DaemonBrokerClient {
 	): (options?: DaemonCompletionUnregisterOptions) => void;
 	/** Canonical project directory or synthetic directory identifying a global scope. */
 	readonly projectDir: string;
-	request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult>;
+	request(operation: DaemonOperation, signal?: AbortSignal, options?: DaemonRequestOptions): Promise<DaemonRpcResult>;
 	/** Called after a dropped connection reconnects so holders can retake connection-owned leases. */
 	onReconnect(sink: () => void): () => void;
 	close(): void;
@@ -69,6 +78,28 @@ export interface DaemonBrokerClient {
 
 /** A request reached the broker and the broker rejected the operation. */
 export class DaemonBrokerRejectedError extends Error {}
+
+/** A request that may not start a broker found no open connection and no broker accepting one. */
+export class DaemonBrokerUnavailableError extends Error {}
+
+/**
+ * The connections this process holds to each broker endpoint, whichever client made them. One still open is one
+ * its broker has not closed: it shows a broker is there where a new connection is refused and `broker.pid`
+ * cannot be read.
+ */
+const openConnections = new Map<string, Set<IpcConnection>>();
+
+/** How many connections this process holds open now to the broker of the scope at `runtimeDir`. */
+export function openDaemonBrokerConnections(runtimeDir: string): number {
+	let open = 0;
+	for (const socket of openConnections.get(daemonBrokerEndpoint(runtimeDir)) ?? []) if (!socket.closed) open++;
+	return open;
+}
+
+function forgetConnection(endpoint: string, socket: IpcConnection): void {
+	const sockets = openConnections.get(endpoint);
+	if (sockets?.delete(socket) && sockets.size === 0) openConnections.delete(endpoint);
+}
 
 async function readOrCreateToken(runtimeDir: string): Promise<string> {
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
@@ -150,10 +181,14 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#idleGraceMs = options.idleGraceMs;
 	}
 
-	async request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult> {
+	async request(
+		operation: DaemonOperation,
+		signal?: AbortSignal,
+		options: DaemonRequestOptions = {},
+	): Promise<DaemonRpcResult> {
 		if (this.#closed) throw new Error("Daemon broker client is closed");
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
-		await this.#connect();
+		await this.#connect(options.startBroker ?? true);
 		const socket = this.#socket;
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		if (!socket || socket.closed) throw new Error("Daemon broker socket is unavailable");
@@ -162,6 +197,9 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		const completionReplays = [...this.#completionReplays];
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<DaemonRpcResult>();
+		const timeoutMs = requestTimeoutMs(operation);
+		// The broker answers with an error a request it reads after this, so a frame read late launches nothing.
+		const deadline = Date.now() + timeoutMs;
 		const timer = setTimeout(() => {
 			const pending = this.#pending.get(id);
 			if (!pending) return;
@@ -169,7 +207,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			if (operation.op === "open") this.#abandonedOpens.set(id, operation);
 			pending.removeAbort?.();
 			reject(new Error(`Daemon ${operation.op} request timed out`));
-		}, requestTimeoutMs(operation));
+		}, timeoutMs);
 		const pending: PendingRequest = { operation, resolve, reject, timer };
 		if (signal) {
 			const abort = (): void => {
@@ -204,6 +242,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				completionUnsubscribes,
 				completionReplays,
 				completionSubscriptionId: this.#completionSubscriptionId,
+				timeoutMs,
+				deadline,
 				operation,
 			}),
 		);
@@ -227,6 +267,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#retryCompletionOwners.clear();
 		this.#reconnectSinks.clear();
 		this.#abandonedOpens.clear();
+		if (this.#socket) forgetConnection(this.#endpoint, this.#socket);
 		this.#socket?.destroy();
 		this.#completionSinks.clear();
 		this.#preservedCompletionOwners.clear();
@@ -310,18 +351,28 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#completionReplayTimer.unref();
 	}
 
-	async #connect(): Promise<void> {
+	async #connect(startBroker: boolean): Promise<void> {
 		if (this.#socket && !this.#socket.closed) return;
-		if (this.#connectPromise) return this.#connectPromise;
-		this.#connectPromise = this.#connectOnce();
+		const pending = this.#connectPromise;
+		if (pending) {
+			try {
+				return await pending;
+			} catch (error) {
+				// A connect that might not start a broker found none listening; this caller may start one.
+				if (!startBroker || !(error instanceof DaemonBrokerUnavailableError)) throw error;
+				return this.#connect(startBroker);
+			}
+		}
+		const attempt = this.#connectOnce(startBroker);
+		this.#connectPromise = attempt;
 		try {
-			await this.#connectPromise;
+			await attempt;
 		} finally {
-			this.#connectPromise = undefined;
+			if (this.#connectPromise === attempt) this.#connectPromise = undefined;
 		}
 	}
 
-	async #connectOnce(): Promise<void> {
+	async #connectOnce(startBroker: boolean): Promise<void> {
 		// The broker authenticates against the token file it read at startup. A
 		// replacement broker may have started from a different file, or a deleted
 		// runtime dir may need a fresh one before any broker can start.
@@ -329,7 +380,12 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		try {
 			this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
 			return;
-		} catch {
+		} catch (error) {
+			if (!startBroker) {
+				throw new DaemonBrokerUnavailableError(
+					`No daemon broker accepted a connection at ${this.#endpoint}: ${toError(error).message}`,
+				);
+			}
 			// No live broker. Multiple clients may race to spawn; the broker's
 			// process-owned lease selects one winner before any candidate touches
 			// the socket.
@@ -375,9 +431,13 @@ class SocketDaemonClient implements DaemonBrokerClient {
 
 	#bindSocket(socket: IpcConnection): void {
 		this.#socket = socket;
+		const sockets = openConnections.get(this.#endpoint) ?? new Set<IpcConnection>();
+		sockets.add(socket);
+		openConnections.set(this.#endpoint, sockets);
 		socket.start(
 			line => this.#onLine(line),
 			() => {
+				forgetConnection(this.#endpoint, socket);
 				if (this.#socket !== socket) return;
 				this.#socket = undefined;
 				this.#abandonedOpens.clear();
@@ -525,13 +585,17 @@ const sharedClients = new Map<string, Promise<DaemonBrokerClient>>();
 let cancelExitCleanup: (() => void) | undefined;
 
 function sharedDaemonClient(key: string, create: () => Promise<DaemonBrokerClient>): Promise<DaemonBrokerClient> {
-	let pending = sharedClients.get(key);
-	if (!pending) {
-		pending = create();
-		sharedClients.set(key, pending);
-		if (!cancelExitCleanup) {
-			cancelExitCleanup = postmortem.register("daemon-broker-clients", () => closeDaemonClients());
-		}
+	const shared = sharedClients.get(key);
+	if (shared) return shared;
+	const pending = create();
+	sharedClients.set(key, pending);
+	// A failed setup is not kept: every later caller in the process would get the same failure, though
+	// its cause (a runtime dir that could not be made) may have cleared since.
+	pending.catch(() => {
+		if (sharedClients.get(key) === pending) sharedClients.delete(key);
+	});
+	if (!cancelExitCleanup) {
+		cancelExitCleanup = postmortem.register("daemon-broker-clients", () => closeDaemonClients());
 	}
 	return pending;
 }
@@ -553,6 +617,19 @@ export async function daemonClientForProject(projectDir: string): Promise<Daemon
 	return sharedDaemonClient(`project:${canonical}`, () => createDaemonBrokerClient(canonical));
 }
 
+/**
+ * Take this process's shared connection to one project's broker out of the shared set, for the caller to
+ * use and close; `undefined` when the process holds none. Every other shared connection stays open, so one
+ * owner can end its own use of a broker without closing connections other callers in the process hold.
+ */
+export async function takeProjectDaemonClient(projectDir: string): Promise<DaemonBrokerClient | undefined> {
+	const key = `project:${await canonicalProjectDir(projectDir)}`;
+	const pending = sharedClients.get(key);
+	if (!pending) return undefined;
+	sharedClients.delete(key);
+	return pending.catch(() => undefined);
+}
+
 /** Get the process-shared client that leases one profile-independent, machine-global daemon broker. */
 export async function daemonClientForGlobal(service: string): Promise<DaemonBrokerClient> {
 	const runtimeDir = getGlobalDaemonRuntimeDir(service);
@@ -571,7 +648,10 @@ export async function daemonClientForGlobal(service: string): Promise<DaemonBrok
 export async function closeDaemonClients(): Promise<void> {
 	const pending = [...sharedClients.values()];
 	sharedClients.clear();
-	for (const client of await Promise.all(pending)) client.close();
+	// A connection whose setup failed has nothing to close, and its failure must not leave the others open.
+	for (const settled of await Promise.allSettled(pending)) {
+		if (settled.status === "fulfilled") settled.value.close();
+	}
 	cancelExitCleanup?.();
 	cancelExitCleanup = undefined;
 }
