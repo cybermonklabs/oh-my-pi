@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -22,10 +25,11 @@ interface ModelOptions {
 	requestModelId?: string;
 	reasoningMode?: "pro";
 	compat?: { supportsNamedToolChoice: boolean };
+	baseUrl?: string;
 }
 
-/** Search params over a selected OpenAI Responses model whose fetch answers `body` and records requests. */
-function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}) {
+/** Search params over a selected OpenAI Responses model, sent through the provider's own fetch. */
+function selectedModelParams(modelOptions: ModelOptions = {}): SearchParams {
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime(modelOptions.provider ?? "openai", API_KEY);
@@ -44,6 +48,17 @@ function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}
 		maxTokens: 16_384,
 		...modelOptions,
 	});
+	return {
+		query: "Bun latest release",
+		systemPrompt: "Use hosted web search and cite sources.",
+		authStorage,
+		modelRegistry,
+		model,
+	};
+}
+
+/** Search params over a selected OpenAI Responses model whose fetch answers `body` and records requests. */
+function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}) {
 	const seen: { url?: string; headers?: Headers; body?: Record<string, unknown> } = {};
 	const fetch: FetchImpl = async (input, init) => {
 		seen.url = String(input);
@@ -51,14 +66,7 @@ function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}
 		seen.body = JSON.parse(String(init?.body));
 		return typeof body === "function" ? (body as () => Response)() : Response.json(body);
 	};
-	const params: SearchParams = {
-		query: "Bun latest release",
-		systemPrompt: "Use hosted web search and cite sources.",
-		authStorage,
-		modelRegistry,
-		model,
-		fetch,
-	};
+	const params: SearchParams = { ...selectedModelParams(modelOptions), fetch };
 	return { params, seen };
 }
 
@@ -246,4 +254,98 @@ describe("OpenAI API-billed Responses web search", () => {
 			expect(String((error as Error).message)).not.toContain(API_KEY);
 		},
 	);
+});
+
+/** A private CA that no trust store holds (valid 2020 to 2120). */
+const PRIVATE_CA = `-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUJgHWJXy947/xfNg2reXm4Kz5b2YwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaV2ViIFNlYXJjaCBUZXN0IFByaXZhdGUgQ0EwIBcNMjAwMTAx
+MDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMCUxIzAhBgNVBAMMGldlYiBTZWFyY2gg
+VGVzdCBQcml2YXRlIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqI6tOPKr
+bXW5i07Yongt6teqVBZkwtvEPkYxJFWyojxEKnioYVJC07k6utVrTkFQ29srEAqu
+JjFJCqpJODyz0aNFMEMwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMC
+AQYwHQYDVR0OBBYEFMIh/1THPAGBxy06BQmQvgeNNPwBMAoGCCqGSM49BAMCA0gA
+MEUCIQCbQzE2mP5QW7ABCSqAQlep62dQKn4+Az1+rtkmW1YuaAIgdI1ICkaJjXni
+pINKXy6iwK7i9cER/Oj92cJVc7YRh5w=
+-----END CERTIFICATE-----
+`;
+/** A certificate for 127.0.0.1 that {@link PRIVATE_CA} signs, and its key. */
+const GATEWAY_CERT = `-----BEGIN CERTIFICATE-----
+MIIBrzCCAVWgAwIBAgIUAUK1X7aVAwYZkccjDnhUAS1UXeowCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaV2ViIFNlYXJjaCBUZXN0IFByaXZhdGUgQ0EwIBcNMjAwMTAx
+MDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTBZ
+MBMGByqGSM49AgEGCCqGSM49AwEHA0IABBcqFZ63JRiixrjs7UOZAXxQ6NXJyiaR
+CbFOyf9Vd/fzYnCWOlB3JWZv+sjjPTQUnDGB55wi+hnJi2OBYIUzASqjcjBwMAwG
+A1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMB
+MBoGA1UdEQQTMBGHBH8AAAGCCWxvY2FsaG9zdDAfBgNVHSMEGDAWgBTCIf9UxzwB
+gcctOgUJkL4HjTT8ATAKBggqhkjOPQQDAgNIADBFAiAgfULAHcvQ5TJHs+2bxMW1
+JoqHffwEXbt1bFijms4EiQIhAMSIlHMR7ukcNKzeT6uSUAYtAUZmvO7BG7SMZxn6
+ZR4s
+-----END CERTIFICATE-----`;
+const GATEWAY_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgh6sXziTcfMjhfFpt
+upGDOH1T2IOuh2LNn58Z4sk+4xihRANCAAQXKhWetyUYosa47O1DmQF8UOjVycom
+kQmxTsn/VXf382JwljpQdyVmb/rI4z00FJwxgeecIvoZyYtjgWCFMwEq
+-----END PRIVATE KEY-----`;
+
+describe("OpenAI web search through a gateway whose certificate a private CA signs", () => {
+	const originalCa = Bun.env.NODE_EXTRA_CA_CERTS;
+	const servers: Bun.Server<undefined>[] = [];
+	const dirs: string[] = [];
+
+	afterEach(async () => {
+		// Restore first, so a cleanup failure below cannot leak this test's CA into later tests.
+		if (originalCa === undefined) delete Bun.env.NODE_EXTRA_CA_CERTS;
+		else Bun.env.NODE_EXTRA_CA_CERTS = originalCa;
+		for (const server of servers.splice(0)) await server.stop(true);
+		for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+	});
+
+	/** Search params aimed at a fresh HTTPS gateway; `received` lists the requests it answered. */
+	function gatewaySearch() {
+		const received: string[] = [];
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			tls: { cert: GATEWAY_CERT, key: GATEWAY_KEY },
+			fetch(request) {
+				received.push(`${request.method} ${new URL(request.url).pathname}`);
+				return Response.json({
+					output: [searchCall({ type: "search", query: "lookup" }), answer("Answered over private TLS.")],
+				});
+			},
+		});
+		servers.push(server);
+		return { params: selectedModelParams({ baseUrl: `https://127.0.0.1:${server.port}/v1` }), received };
+	}
+
+	it("rejects the gateway's certificate when no extra CA is configured", async () => {
+		delete Bun.env.NODE_EXTRA_CA_CERTS;
+		const { params, received } = gatewaySearch();
+		await expect(searchOpenAIResponses(params)).rejects.toMatchObject({ code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" });
+		expect(received).toEqual([]);
+	});
+
+	it.each([
+		{ form: "an inline PEM", value: async () => PRIVATE_CA },
+		{
+			// The agent `.env` loader sets the value after startup, when Bun's fetch no longer reads it.
+			form: "a file path set after startup",
+			value: async () => {
+				const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-search-ca-"));
+				dirs.push(dir);
+				const file = path.join(dir, "ca.pem");
+				await Bun.write(file, PRIVATE_CA);
+				return file;
+			},
+		},
+	])("trusts NODE_EXTRA_CA_CERTS given as $form", async ({ value }) => {
+		Bun.env.NODE_EXTRA_CA_CERTS = await value();
+		const { params, received } = gatewaySearch();
+		expect(await searchOpenAIResponses(params)).toMatchObject({
+			provider: "openai",
+			answer: "Answered over private TLS.",
+		});
+		expect(received).toEqual(["POST /v1/responses"]);
+	});
 });

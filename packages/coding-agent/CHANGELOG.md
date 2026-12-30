@@ -292,6 +292,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Fixed
+
+- OpenAI API web search trusts the extra CA in `NODE_EXTRA_CA_CERTS` when the value is an inline PEM or comes from the agent `.env`, as chat requests and Gemini web search already do.
 
 ## [19.9.0] - 2026-12-29
 

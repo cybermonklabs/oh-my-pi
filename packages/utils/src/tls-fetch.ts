@@ -1,13 +1,15 @@
 /**
  * `NODE_EXTRA_CA_CERTS` shim for Bun's `fetch`.
  *
- * Node's TLS layer honours `NODE_EXTRA_CA_CERTS` natively, but Bun's
- * `fetch` does not, and both the provider streams (`openai-responses`,
- * `openai-completions`, `openai-codex-responses`, `ollama-chat`, ...) and
- * catalog model discovery (`/models` probes) route every request through
- * Bun's runtime. Without this wrapper, corporate relays and private
- * gateways behind a custom CA bundle fail with
- * `unknown certificate verification error` even when the env var is set.
+ * Bun's own `fetch` already trusts a CA file path that `NODE_EXTRA_CA_CERTS`
+ * names in the launch environment. It does not read an inline PEM, or a value
+ * the agent `.env` sets after startup, and both the provider streams
+ * (`openai-responses`, `openai-completions`, `openai-codex-responses`,
+ * `ollama-chat`, ...) and catalog model discovery (`/models` probes) route
+ * every request through Bun's runtime. The wrapper is there for those two
+ * forms: without it, corporate relays and private gateways behind a custom CA
+ * bundle given that way fail with `unable to verify the first certificate`
+ * even when the env var is set.
  *
  * The wrapper merges the resolved CA bundle into Bun's `RequestInit.tls.ca`.
  * Bun's `tls.ca` REPLACES the default trust store when set, so the wrapper
