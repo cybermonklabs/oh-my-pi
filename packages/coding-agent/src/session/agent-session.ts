@@ -2017,6 +2017,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
+	/** Set once the dispose {@link beginDispose} began has ended; see {@link #disposeInProgress}. */
+	#disposeEnded = false;
 	#modelDiscoveryAbortController = new AbortController();
 	/** Process-wide by default (double-spend safety across sessions); injectable for tests. */
 	#resetCoordinator: CodexAutoRedeemCoordinator;
@@ -9507,8 +9509,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
-		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
+		if (!this.#disposeCall) {
+			this.#disposeCall = this.#doDispose(options).finally(() => {
+				this.#disposeEnded = true;
+			});
+		}
 		return this.#disposeCall;
+	}
+
+	/**
+	 * Whether a dispose is under way: from {@link beginDispose} until the dispose it began has ended. New work that
+	 * could start a turn is refused meanwhile. A session that a host keeps using after its dispose ended (print mode
+	 * runs one session again) takes new work as before.
+	 */
+	#disposeInProgress(): boolean {
+		return this.#isDisposed && !this.#disposeEnded;
 	}
 
 	async #disposeOwnedAsyncJobs(): Promise<void> {
@@ -12119,6 +12134,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		// A dispose under way rejects new work at once ({@link beginDispose}): a prompt made during it is dropped here,
+		// before any admission, as any dropped prompt is. A prompt admitted before the dispose began is not refused here.
+		// Input its caller already took back is not reported dropped as well.
+		if (this.#disposeInProgress() && !options?.inputAdmission?.withdrawn) {
+			this.#reportDroppedPrompt(text, options, this.#createPromptFollowUps(options?.followUps));
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		const mayRunLocalCommand =
 			options?.expandPromptTemplates !== false && options?.runCommands !== false && text.startsWith("/");
@@ -12842,6 +12865,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
+		// A dispose under way rejects new work at once ({@link beginDispose}): a custom prompt made during it is dropped
+		// here, as prompt() drops one. One admitted before the dispose began is not refused here.
+		if (this.#disposeInProgress()) {
+			this.#reportDroppedCustomPrompt(message, options, this.#createPromptFollowUps(options?.followUps));
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return false;
+		}
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		if (!options?.queueOnly && !this.isStreaming) this.#trackRunSetup(outcome, options?.inputAdmission);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, outcome), outcome);
@@ -15079,6 +15109,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
+		// A dispose under way rejects new work at once ({@link beginDispose}). A send that could start a turn is new
+		// work: refuse it here, before any admission. A send admitted before the dispose began is not refused here.
+		if (this.#disposeInProgress() && (options?.triggerTurn === true || options?.deliverAs === "aside")) return false;
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
 	}
 

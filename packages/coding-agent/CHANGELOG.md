@@ -194,6 +194,10 @@
 ### Fixed
 
 - A tool that an extension registers from a `tool_call` or `context` handler is no longer lost for the rest of the session when the call or turn is aborted while the tool is being activated. Only the handler's timeout can cancel the activation.
+### Fixed
+
+- A prompt, a custom prompt, or a send with `triggerTurn` or `deliverAs: "aside"` made while the session's dispose is under way is dropped with no turn, and a session used again after its dispose ended takes new work as before.
+- Print mode no longer prints an earlier answer as the result of an input the session dropped: the run fails with the drop's error, unless a signal's teardown owns its exit.
 
 ## [19.9.0] - 2026-12-29
 
