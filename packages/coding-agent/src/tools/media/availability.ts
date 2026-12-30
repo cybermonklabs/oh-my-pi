@@ -1,5 +1,5 @@
 /** Session capabilities shared by the media kernels, help topics and host dispatch. */
-import type { Model } from "@oh-my-pi/pi-ai";
+import { inOneDecision, type Model } from "@oh-my-pi/pi-ai";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -18,11 +18,12 @@ export function mediaAvailability(
 	model: Model | undefined,
 	kinds: readonly MediaKind[],
 ): MediaAvailability {
-	return {
+	// One decision (which media tools the session offers): every role pool reads the same credentials.
+	return inOneDecision(() => ({
 		image: imageAvailability(settings, registry, model),
 		speechTts: speechAvailability(settings, registry, model),
 		speechStt: sttAvailability(settings, registry, model),
 		openrouterVideo: openrouterVideoAvailable(settings, registry, model),
 		kinds: cfgOffline.get(settings) && model?.provider !== STENCIL_PROVIDER ? [] : kinds,
-	};
+	}));
 }

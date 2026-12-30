@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { $env, $flag } from "@oh-my-pi/pi-utils";
 import { awsSharedFilePaths, hasConfiguredAwsProfile } from "../utils/aws-profile";
+import { readOncePerDecision } from "./decision";
 import { AUTHENTICATED_SENTINEL } from "./types";
 
 export interface AwsBedrockProviderOptions extends Readonly<Record<string, unknown>> {
@@ -48,16 +49,18 @@ let awsProfileProbe: { key: string; value: boolean } | undefined;
 /**
  * Change stamp of one shared INI file. A file that cannot be stat'ed (absent,
  * `~/.aws` is a regular file, unsearchable parent) shares one stamp:
- * `readAwsIniSync` reads every such file as absent too.
+ * `readAwsIniSync` reads every such file as absent too. Stat'ed once per decision ({@link readOncePerDecision}).
  */
 function awsFileStamp(filePath: string): string {
-	try {
-		const stat = fs.statSync(filePath, { throwIfNoEntry: false });
-		return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
-	} catch {
-		// `throwIfNoEntry` covers ENOENT only; ENOTDIR, EACCES and ELOOP still throw.
-		return "-";
-	}
+	return readOncePerDecision(awsFileStamp, filePath, () => {
+		try {
+			const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+			return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
+		} catch {
+			// `throwIfNoEntry` covers ENOENT only; ENOTDIR, EACCES and ELOOP still throw.
+			return "-";
+		}
+	});
 }
 
 /**

@@ -1,3 +1,4 @@
+export * from "./decision";
 export * from "./derived";
 export * from "./oauth";
 export * from "./registry";
