@@ -349,4 +349,31 @@ describe("print mode extension startup with a real session", () => {
 		expect(session.sessionName).toBeUndefined();
 		expect(mock.calls).toHaveLength(0);
 	}, 60_000);
+
+	test("P6: a startup send held past --max-time stays stopped when the clock later reads earlier", async () => {
+		const held = heldInput();
+		let sent: Promise<unknown> | undefined;
+		const { session, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("input", held.hold);
+				pi.on("session_start", () => {
+					sent = pi.sendUserInput("/rename renamed at startup").catch((error: unknown) => error);
+				});
+			},
+		);
+		const now = Date.now;
+		const dispose = session.dispose.bind(session);
+		vi.spyOn(session, "dispose").mockImplementation(async (...args) => {
+			// The run has reported the timeout: turn the clock back before the held send goes on.
+			vi.spyOn(Date, "now").mockImplementation(() => now() - 10_000);
+			held.release();
+			await sent;
+			return dispose(...args);
+		});
+		expect(await run({ messages: ["first prompt"], deadline: Date.now() + 300 })).toBe(1);
+		expect(stderr.join("")).toContain("--max-time reached before the extension sends made at startup ended");
+		expect(((await sent) as Error).message).toBe(STOPPED);
+		expect(session.sessionName).toBeUndefined();
+	}, 60_000);
 });

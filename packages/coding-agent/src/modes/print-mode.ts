@@ -529,12 +529,16 @@ async function runPrintModeCore(
 	// that prompt, which then fails as busy. `--max-time` bounds extension startup and that wait: past it the run
 	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
 	// The clock decides, not only the timer: a handler that holds the event loop past the deadline goes on
-	// before the timer can fire.
+	// before the timer can fire. Once seen, the stop holds, whatever the clock reads later.
 	const startupDeadline = untilDeadline(options.deadline);
-	const pastDeadline = (): boolean => options.deadline !== undefined && Date.now() >= options.deadline;
 	const startupStopped = new Error("--max-time reached before the extension input was sent.");
+	let startupStop: Error | undefined;
 	// Closed once startup ends in time: input a command-line turn sends later is not startup input.
 	let startupOpen = true;
+	const stopStartupInput = (): Error | undefined => {
+		if (startupOpen && options.deadline !== undefined && Date.now() >= options.deadline) startupStop = startupStopped;
+		return startupStop;
+	};
 	let startupSends: Promise<unknown>[] | undefined = [];
 	// Set up extensions for print mode (no UI, no command context)
 	const initialized = initializeExtensions(session, {
@@ -551,23 +555,27 @@ async function runPrintModeCore(
 		trackExtensionSend: task => {
 			startupSends?.push(task.catch(() => {}));
 		},
-		sendUserInputStop: () => (startupOpen && pastDeadline() ? startupStopped : undefined),
+		sendUserInputStop: stopStartupInput,
 	}).then(() => false);
 	// Past the deadline, initialization goes on unobserved until teardown disposes the session.
 	initialized.catch(() => {});
 	let startupExpired = false;
 	try {
-		startupExpired = (await Promise.race([initialized, startupDeadline.reached])) || pastDeadline();
+		startupExpired = (await Promise.race([initialized, startupDeadline.reached])) || stopStartupInput() !== undefined;
 		while (startupSends.length > 0 && !startupExpired) {
 			const sends = Promise.all(startupSends.splice(0)).then(() => false);
-			startupExpired = (await Promise.race([sends, startupDeadline.reached])) || pastDeadline();
+			startupExpired = (await Promise.race([sends, startupDeadline.reached])) || stopStartupInput() !== undefined;
 		}
 	} finally {
 		startupDeadline.cancel();
 	}
 	startupSends = undefined;
-	if (startupExpired) writeStderrLine("Error: --max-time reached before the extension sends made at startup ended.");
-	else startupOpen = false;
+	if (startupExpired) {
+		startupStop = startupStopped;
+		writeStderrLine("Error: --max-time reached before the extension sends made at startup ended.");
+	} else {
+		startupOpen = false;
+	}
 	// A yield loop a startup turn ran into stopped that turn only: the command-line inputs still run, each owing
 	// its own result.
 	invalidYieldLoop = undefined;

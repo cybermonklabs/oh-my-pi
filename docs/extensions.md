@@ -452,7 +452,7 @@ from another agent.
 
 A prompt that an abort drops before admission still answers `{ handled: "prompt" }` (or `{ handled: "skill" }`), as typed input that loses its turn does; the session hands the text back to its drop handler as usual.
 
-The input belongs to the session it was sent to. When `/new` or a switch to another session replaces that session while the input waits (an `input` handler still holds it, its skill file is still being read, or it waits for a plugin reload or a project move), the call rejects with `The session changed while processing extension input.`: no later `input` handler sees the input, it runs in neither session, and the session that replaced its own is left unchanged. This holds also when the session it was sent to is opened again before the input goes on, or when a switch that started rolls back.
+The input belongs to the session it was sent to. When `/new` or a switch to another session replaces that session while the input waits (an `input` handler still holds it, its skill file is still being read, or it waits for a plugin reload or a project move), the call rejects with `The session changed while processing extension input.`: no later `input` handler sees the input, and it runs in neither session. This holds also when the session it was sent to is opened again before the input goes on, or when a switch that started rolls back.
 
 Print mode's `--max-time` also covers extension startup. When it passes before startup and the sends made during it end, the run fails, and a `pi.sendUserInput` call made during startup that has not run yet rejects instead of running, even when a handler kept the process busy past the deadline.
 
