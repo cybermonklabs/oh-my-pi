@@ -11,20 +11,34 @@
 //! the queue into the callback that [`set_native_log_sink`] registered (omp's
 //! logger, see `packages/utils/src/native-log.ts`). Records logged before that
 //! callback exists wait in the same queue. A record that finds the queue full
-//! is dropped and counted, and the next record delivered carries the count in
-//! [`NativeLogRecord::dropped`]: a reader of the log sees how many are missing.
-//! omp's logger takes what is still queued when it flushes
-//! ([`take_native_log_records`]). Its last flush closes the log
-//! ([`close_native_log`]): a record logged after it goes to stderr.
+//! is dropped and counted, and a count record of its own
+//! ([`NativeLogRecord::dropped`]) takes the dropped records' place in the
+//! stream: before the next record queued, or after the last one. A reader of
+//! the log sees how many are missing, and where. omp's logger takes what is
+//! still queued when it flushes ([`take_native_log_records`]). Its last flush
+//! closes the log ([`close_native_log`]): a record logged after it goes to
+//! stderr.
+//!
+//! A process that exits with no logger registered writes the queued records
+//! to stderr: the addon's JS loader calls [`native_log_at_exit`] on the `exit`
+//! event, and on Unix the process's own exit runs the same take once more.
+//! The stderr path ([`stderr`]) never blocks the thread that logs.
+//!
+//! Limits: a process killed by a signal it does not handle (SIGKILL), or that
+//! aborts, runs no exit code, and the records still queued then are lost: at
+//! most [`QUEUE_CAPACITY`] records and a count. Lines the stderr path still
+//! holds when the process exits get [`EXIT_WAIT`] to reach a stderr whose
+//! reader does not read, and are lost after it.
+
+mod stderr;
 
 use std::{
 	fmt::{self, Write as _},
-	io::{self, Write as _},
 	sync::{
 		LazyLock,
 		atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 	},
-	time::{SystemTime, UNIX_EPOCH},
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use napi::{
@@ -53,16 +67,19 @@ pub struct NativeLogRecord {
 	pub message:      String,
 	/// When the record was logged, in milliseconds since the Unix epoch.
 	pub timestamp_ms: f64,
-	/// Records dropped because the queue was full since the previous record
-	/// that carried a count. Zero on most records.
+	/// Zero on every record but a count: how many records were logged at this
+	/// point and dropped because the queue was full. A count record says so in
+	/// its message.
 	pub dropped:      i64,
 }
 
 struct Pending {
-	level:        log::Level,
-	target:       String,
-	message:      String,
-	timestamp_ms: f64,
+	level:          log::Level,
+	target:         String,
+	message:        String,
+	timestamp_ms:   f64,
+	/// Records dropped after the record queued before this one was queued.
+	dropped_before: u64,
 }
 
 impl From<Pending> for NativeLogRecord {
@@ -82,8 +99,8 @@ impl From<Pending> for NativeLogRecord {
 /// on the JavaScript thread.
 type Sink = ThreadsafeFunction<(), UnknownReturnValue, Vec<NativeLogRecord>, Status, false, true>;
 
-/// A bounded queue of records, and how many it dropped since a delivered
-/// record last carried the count.
+/// A bounded queue of records, and how many it dropped since the last record
+/// it queued.
 struct LogQueue {
 	sender:   flume::Sender<Pending>,
 	receiver: flume::Receiver<Pending>,
@@ -97,38 +114,50 @@ impl LogQueue {
 		Self { sender, receiver, capacity, dropped: AtomicU64::new(0) }
 	}
 
-	/// Queue `pending`, or count it as dropped when the queue is full.
-	fn push(&self, pending: Pending) {
-		if self.sender.try_send(pending).is_err() {
-			self.dropped.fetch_add(1, Ordering::AcqRel);
+	/// Queue `pending`, or count it as dropped when the queue is full. A
+	/// queued record takes the drops counted before it along, so the count is
+	/// reported where they were logged.
+	fn push(&self, mut pending: Pending) {
+		pending.dropped_before = self.dropped.swap(0, Ordering::AcqRel);
+		if let Err(error) = self.sender.try_send(pending) {
+			let carried = error.into_inner().dropped_before;
+			self.dropped.fetch_add(carried + 1, Ordering::AcqRel);
 		}
 	}
 
-	/// Take what the queue holds now. The drop count taken with it rides on
-	/// the first record, the next one delivered; with no record to carry it,
-	/// a record of its own says how many were dropped.
+	/// Take what the queue holds now, in the order it was logged. A record
+	/// that carries drops is preceded by a count record of its own. Drops
+	/// after the last record queued get a count record at the end, once the
+	/// queue is empty: a record still queued was logged before them.
 	fn take_batch(&self) -> Vec<NativeLogRecord> {
-		let dropped = self.dropped.swap(0, Ordering::AcqRel);
-		let mut records: Vec<NativeLogRecord> = self
-			.receiver
-			.try_iter()
-			.take(self.capacity)
-			.map(NativeLogRecord::from)
-			.collect();
-		if dropped > 0 {
-			let dropped = i64::try_from(dropped).unwrap_or(i64::MAX);
-			match records.first_mut() {
-				Some(first) => first.dropped = dropped,
-				None => records.push(NativeLogRecord {
-					level: level_name(log::Level::Warn).to_owned(),
-					target: module_path!().to_owned(),
-					message: format!("{dropped} native log record(s) dropped: the queue was full"),
-					timestamp_ms: now_ms(),
-					dropped,
-				}),
+		let mut records = Vec::new();
+		for pending in self.receiver.try_iter().take(self.capacity) {
+			if pending.dropped_before > 0 {
+				records.push(count_record(pending.dropped_before, pending.timestamp_ms));
+			}
+			records.push(pending.into());
+		}
+		if self.receiver.is_empty() {
+			let dropped = self.dropped.swap(0, Ordering::AcqRel);
+			if dropped > 0 {
+				records.push(count_record(dropped, now_ms()));
 			}
 		}
 		records
+	}
+}
+
+/// The record that reports `dropped` records logged at its place in the
+/// stream, stamped `timestamp_ms`.
+fn count_record(dropped: u64, timestamp_ms: f64) -> NativeLogRecord {
+	NativeLogRecord {
+		level: level_name(log::Level::Warn).to_owned(),
+		target: module_path!().to_owned(),
+		message: format!(
+			"{dropped} native log record(s) logged here were dropped: the queue was full"
+		),
+		timestamp_ms,
+		dropped: i64::try_from(dropped).unwrap_or(i64::MAX),
 	}
 }
 
@@ -297,49 +326,60 @@ fn now_ms() -> f64 {
 /// Once the log is closed ([`close_native_log`]) no drain runs again, and the
 /// record goes to stderr instead.
 fn push(level: log::Level, target: &str, message: String) {
-	let pending = Pending { level, target: target.to_owned(), message, timestamp_ms: now_ms() };
+	let pending = Pending {
+		level,
+		target: target.to_owned(),
+		message,
+		timestamp_ms: now_ms(),
+		dropped_before: 0,
+	};
 	if CLOSED.load(Ordering::SeqCst) {
-		write_after_close(&[pending.into()]);
+		write_records(&[pending.into()], Unlogged::AfterClose);
 		return;
 	}
 	QUEUE.push(pending);
 	if CLOSED.load(Ordering::SeqCst) {
 		// The log closed while this record was being queued, perhaps after the
 		// closing take: take it back, with anything else still queued.
-		write_after_close(&QUEUE.take_batch());
+		write_records(&QUEUE.take_batch(), Unlogged::AfterClose);
 		return;
 	}
 	wake();
 }
 
-/// The stderr line for a record logged after the log closed.
-fn line_after_close(record: &NativeLogRecord) -> String {
-	let mut line = format!(
-		"omp: native log record logged after the log closed: {} {}: {}",
-		record.level, record.target, record.message
-	);
-	if record.dropped > 0 {
-		let _ = write!(
-			line,
-			" ({} earlier native log record(s) dropped: the queue was full)",
-			record.dropped
-		);
-	}
-	line
+/// Why a record goes to stderr rather than to a logger.
+#[derive(Clone, Copy)]
+enum Unlogged {
+	/// Logged after omp's logger closed the native log.
+	AfterClose,
+	/// Still queued when the process, or the thread that loaded the addon,
+	/// exited with no logger registered.
+	NoLogger,
 }
 
-/// Write records no drain will deliver to stderr: after the process's last
-/// flush, the one place left that a person reads.
-fn write_after_close(records: &[NativeLogRecord]) {
-	if records.is_empty() {
-		return;
-	}
-	let mut stderr = io::stderr().lock();
+/// The stderr line for a record no logger takes. A count record says what it
+/// counts in its own message.
+fn unlogged_line(record: &NativeLogRecord, why: Unlogged) -> String {
+	let reason = match why {
+		Unlogged::AfterClose => "logged after the log closed",
+		Unlogged::NoLogger => "that no logger took before exit",
+	};
+	format!(
+		"omp: native log record {reason}: {} {}: {}",
+		record.level, record.target, record.message
+	)
+}
+
+/// Write records no drain will deliver to stderr. Never waits for stderr
+/// ([`stderr::write_line`]).
+fn write_records(records: &[NativeLogRecord], why: Unlogged) {
 	for record in records {
-		// Nothing is left to report a failed write to.
-		let _ = writeln!(stderr, "{}", line_after_close(record));
+		stderr::write_line(&unlogged_line(record, why));
 	}
 }
+
+/// How long an exiting process waits for stderr to take the lines it holds.
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 /// Queue one drain on the JavaScript thread unless one is queued already.
 /// Without a sink (none registered yet, or its environment is closing) the
@@ -360,14 +400,116 @@ fn wake() {
 	}
 }
 
-/// Install the forwarder for both facades. Called once from the addon's
-/// `#[module_init]`: it allocates and starts no thread. A logger another
-/// library installed first stays, and keeps those records.
+/// Install the forwarder for both facades.
+///
+/// Called once from the addon's `#[module_init]`: it allocates and starts no
+/// thread. A logger another library installed first stays, and keeps those
+/// records. On Unix it also asks the process's exit to write the records still
+/// queued then ([`at_process_exit`]).
 pub fn install() {
 	if log::set_logger(&LOG_BRIDGE).is_ok() {
 		log::set_max_level(max_level());
 	}
 	let _ = tracing::subscriber::set_global_default(TracingBridge);
+	#[cfg(unix)]
+	register_exit_hooks();
+}
+
+/// Ask the process's exit to run [`at_process_exit`]. `exit` (Node, and Bun on
+/// macOS) runs `atexit` handlers; `quick_exit` (Bun on Linux) runs only
+/// `at_quick_exit` handlers.
+///
+/// On Linux both are looked up at run time. glibc exports `__cxa_atexit` and,
+/// from 2.18, `__cxa_at_quick_exit`, but not `atexit` or `at_quick_exit`,
+/// which are static stubs the glibc 2.17 link floor may lack; musl exports
+/// `at_quick_exit`. The handlers name no shared object, so they would outlive
+/// an unloaded addon: the addon is never unloaded.
+#[cfg(target_os = "linux")]
+fn register_exit_hooks() {
+	use std::ptr;
+
+	type CxaAtexit = unsafe extern "C" fn(
+		extern "C" fn(*mut libc::c_void),
+		*mut libc::c_void,
+		*mut libc::c_void,
+	) -> libc::c_int;
+	type CxaAtQuickExit =
+		unsafe extern "C" fn(extern "C" fn(*mut libc::c_void), *mut libc::c_void) -> libc::c_int;
+	type AtQuickExit = unsafe extern "C" fn(extern "C" fn()) -> libc::c_int;
+
+	let lookup = |name: &std::ffi::CStr| {
+		// SAFETY: a process-wide symbol lookup with a NUL-terminated name.
+		let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+		(!symbol.is_null()).then_some(symbol)
+	};
+	if let Some(symbol) = lookup(c"__cxa_atexit") {
+		// SAFETY: glibc and musl define `__cxa_atexit` with this signature.
+		let cxa_atexit = unsafe { std::mem::transmute::<*mut libc::c_void, CxaAtexit>(symbol) };
+		// SAFETY: the handler is a plain function that lives as long as the
+		// process, and takes the null argument it is given.
+		unsafe { cxa_atexit(exit_handler, ptr::null_mut(), ptr::null_mut()) };
+	}
+	if let Some(symbol) = lookup(c"__cxa_at_quick_exit") {
+		// SAFETY: glibc defines `__cxa_at_quick_exit` with this signature.
+		let cxa_at_quick_exit =
+			unsafe { std::mem::transmute::<*mut libc::c_void, CxaAtQuickExit>(symbol) };
+		// SAFETY: as for `__cxa_atexit` above.
+		unsafe { cxa_at_quick_exit(exit_handler, ptr::null_mut()) };
+	} else if let Some(symbol) = lookup(c"at_quick_exit") {
+		// SAFETY: musl defines `at_quick_exit` with this signature.
+		let at_quick_exit = unsafe { std::mem::transmute::<*mut libc::c_void, AtQuickExit>(symbol) };
+		// SAFETY: the handler is a plain function that lives as long as the
+		// process.
+		unsafe { at_quick_exit(plain_exit_handler) };
+	}
+}
+
+/// Elsewhere on Unix the C library exports `atexit` itself.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn register_exit_hooks() {
+	// SAFETY: the handler is a plain function that lives as long as the process.
+	unsafe { libc::atexit(plain_exit_handler) };
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn exit_handler(_: *mut libc::c_void) {
+	at_process_exit();
+}
+
+#[cfg(unix)]
+extern "C" fn plain_exit_handler() {
+	at_process_exit();
+}
+
+/// The process exits: no drain will run again. Write what is still queued to
+/// stderr, and give stderr a bounded time to take the lines it holds.
+#[cfg(unix)]
+fn at_process_exit() {
+	CLOSED.store(true, Ordering::SeqCst);
+	write_records(&QUEUE.take_batch(), Unlogged::NoLogger);
+	stderr::wait_until_written(EXIT_WAIT);
+}
+
+/// Write the records still queued to stderr when no logger is registered to
+/// take them: the process, or the worker thread that loaded the addon, exits.
+///
+/// The addon's JS loader calls this on the `exit` event. With a logger
+/// registered it does nothing: the logger's own exit flush takes the queue.
+/// When `main_thread` is set the process exits, so no drain runs again:
+/// records logged from then on go to stderr at once, and stderr gets a bounded
+/// time to take the lines it holds.
+#[napi(js_name = "__ompNativeLogAtExit")]
+pub fn native_log_at_exit(main_thread: bool) {
+	if SINK.read().is_some() {
+		return;
+	}
+	if main_thread {
+		CLOSED.store(true, Ordering::SeqCst);
+	}
+	write_records(&QUEUE.take_batch(), Unlogged::NoLogger);
+	if main_thread {
+		stderr::wait_until_written(EXIT_WAIT);
+	}
 }
 
 /// Deliver the `log` and `tracing` records of every crate in the addon to
@@ -451,52 +593,68 @@ mod tests {
 			target: "test_target".to_owned(),
 			message,
 			timestamp_ms: 0.0,
+			dropped_before: 0,
 		}
 	}
 
+	fn summary(batch: &[NativeLogRecord]) -> Vec<(String, i64)> {
+		batch
+			.iter()
+			.map(|record| (record.message.clone(), record.dropped))
+			.collect()
+	}
+
+	const COUNT_TEXT: &str = "native log record(s) logged here were dropped: the queue was full";
+
 	#[test]
-	fn a_full_queue_drops_and_the_next_record_carries_the_count() {
+	fn a_drop_count_follows_the_records_logged_before_the_drops() {
 		let queue = LogQueue::new(4);
 		for index in 0..9 {
 			queue.push(pending(format!("record {index}")));
 		}
-		let batch = queue.take_batch();
-		let messages: Vec<&str> = batch.iter().map(|record| record.message.as_str()).collect();
-		assert_eq!(messages, ["record 0", "record 1", "record 2", "record 3"]);
-		assert_eq!(
-			batch
-				.iter()
-				.map(|record| record.dropped)
-				.collect::<Vec<_>>(),
-			[5, 0, 0, 0]
-		);
+		// Records 4 to 8 were logged after record 3 and dropped: the count
+		// comes after record 3, at the end of the batch.
+		assert_eq!(summary(&queue.take_batch()), [
+			("record 0".to_owned(), 0),
+			("record 1".to_owned(), 0),
+			("record 2".to_owned(), 0),
+			("record 3".to_owned(), 0),
+			(format!("5 {COUNT_TEXT}"), 5),
+		]);
 		assert!(queue.take_batch().is_empty());
 	}
 
 	#[test]
-	fn a_drop_count_with_no_record_to_carry_it_gets_its_own_record() {
-		let queue = LogQueue::new(1);
-		queue.push(pending("kept".to_owned()));
-		queue.push(pending("dropped".to_owned()));
-		// The kept record was taken by an earlier batch that read no count yet.
-		assert_eq!(
-			queue
-				.receiver
-				.try_recv()
-				.map(|record| record.message)
-				.ok()
-				.as_deref(),
-			Some("kept")
-		);
-		let batch = queue.take_batch();
-		assert_eq!(batch.len(), 1);
-		assert_eq!(batch[0].dropped, 1);
-		assert_eq!(batch[0].level, "warn");
-		assert!(
-			batch[0]
-				.message
-				.starts_with("1 native log record(s) dropped")
-		);
+	fn a_drop_count_precedes_the_first_record_queued_after_the_drops() {
+		let queue = LogQueue::new(2);
+		queue.push(pending("record 0".to_owned()));
+		queue.push(pending("record 1".to_owned()));
+		queue.push(pending("dropped 2".to_owned()));
+		queue.push(pending("dropped 3".to_owned()));
+		// A drain takes record 0 alone; record 4 then fits.
+		let _ = queue.receiver.try_recv();
+		queue.push(pending("record 4".to_owned()));
+		assert_eq!(summary(&queue.take_batch()), [
+			("record 1".to_owned(), 0),
+			(format!("2 {COUNT_TEXT}"), 2),
+			("record 4".to_owned(), 0),
+		]);
+		assert!(queue.take_batch().is_empty());
+	}
+
+	#[test]
+	fn drops_after_records_still_queued_wait_for_them() {
+		// The channel holds two records, and a batch takes one.
+		let (sender, receiver) = flume::bounded(2);
+		let queue = LogQueue { sender, receiver, capacity: 1, dropped: AtomicU64::new(0) };
+		queue.push(pending("record 0".to_owned()));
+		queue.push(pending("record 1".to_owned()));
+		queue.push(pending("dropped 2".to_owned()));
+		assert_eq!(summary(&queue.take_batch()), [("record 0".to_owned(), 0)]);
+		assert_eq!(summary(&queue.take_batch()), [
+			("record 1".to_owned(), 0),
+			(format!("1 {COUNT_TEXT}"), 1),
+		]);
 	}
 
 	#[test]
@@ -509,17 +667,15 @@ mod tests {
 	}
 
 	#[test]
-	fn a_record_after_close_names_itself_and_carries_its_drop_count() {
-		let mut record = NativeLogRecord::from(pending("watch failed".to_owned()));
+	fn a_record_no_logger_takes_names_why() {
+		let record = NativeLogRecord::from(pending("watch failed".to_owned()));
 		assert_eq!(
-			line_after_close(&record),
+			unlogged_line(&record, Unlogged::AfterClose),
 			"omp: native log record logged after the log closed: warn test_target: watch failed"
 		);
-		record.dropped = 3;
 		assert_eq!(
-			line_after_close(&record),
-			"omp: native log record logged after the log closed: warn test_target: watch failed (3 \
-			 earlier native log record(s) dropped: the queue was full)"
+			unlogged_line(&record, Unlogged::NoLogger),
+			"omp: native log record that no logger took before exit: warn test_target: watch failed"
 		);
 	}
 }

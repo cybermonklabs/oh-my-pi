@@ -1033,6 +1033,18 @@ export declare function __ompCloseNativeLog(): Array<NativeLogRecord>
 export declare function __ompInstallTokioRuntime(): void
 
 /**
+ * Write the records still queued to stderr when no logger is registered to
+ * take them: the process, or the worker thread that loaded the addon, exits.
+ *
+ * The addon's JS loader calls this on the `exit` event. With a logger
+ * registered it does nothing: the logger's own exit flush takes the queue.
+ * When `main_thread` is set the process exits, so no drain runs again:
+ * records logged from then on go to stderr at once, and stderr gets a bounded
+ * time to take the lines it holds.
+ */
+export declare function __ompNativeLogAtExit(mainThread: boolean): void
+
+/**
  * Points the addon at the directory holding downloaded wasm grammars
  * (`<dir>/<file>`). The loader (`native/loader-state.js`) calls this once
  * with `<natives dir>/grammars`; grammars then load lazily from it.
@@ -3149,8 +3161,9 @@ export interface NativeLogRecord {
   /** When the record was logged, in milliseconds since the Unix epoch. */
   timestampMs: number
   /**
-   * Records dropped because the queue was full since the previous record
-   * that carried a count. Zero on most records.
+   * Zero on every record but a count: how many records were logged at this
+   * point and dropped because the queue was full. A count record says so in
+   * its message.
    */
   dropped: number
 }

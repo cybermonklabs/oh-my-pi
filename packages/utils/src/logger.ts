@@ -28,7 +28,7 @@ import {
 	RotatingFileSink,
 } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
-import { setStderrRedirectTarget } from "./stderr-guard";
+import { isTerminalStderrSuppressed, setStderrRedirectTarget } from "./stderr-guard";
 import { drainModuleLoadEvents } from "./timing-buffer";
 import { isRecord } from "./type-guards";
 /** Severity names accepted by the centralized logger. */
@@ -545,7 +545,8 @@ let drainingFlushSources = false;
  * `native-log.ts`). Every {@link flush} first asks each source to log what it holds, so those
  * records are written with the rest. `final` is true on the process's last flush
  * ({@link flushForExit}): nothing drains after it, so the source must stop holding records. A
- * source that throws is reported on stderr. Returns a disposer.
+ * source that throws is reported in the log file, or on stderr when the file refuses the report
+ * and the TUI's stderr guard does not hold fd 2. Returns a disposer.
  */
 export function registerFlushSource(source: (final: boolean) => void): () => void {
 	flushSources.add(source);
@@ -562,11 +563,17 @@ function drainFlushSources(final: boolean): void {
 			try {
 				source(final);
 			} catch (error) {
-				// Its records are in no file; stderr is the one place left that a person reads.
-				try {
-					fs.writeSync(2, `omp: a log source could not hand over its records: ${String(error)}${os.EOL}`);
-				} catch {
-					// Nothing is left to report to.
+				// Its records are in no file. Under the stderr guard fd 2 is the log file itself or
+				// /dev/null, so stderr is tried only when the guard is off. The limit: a log file that
+				// refuses this report while the guard holds fd 2 loses it.
+				const message = `a log source could not hand over its records: ${String(error)}`;
+				const file = emitForeign({ level: "error", message, context: undefined, timestamp: new Date() });
+				if (file === "failed" && !isTerminalStderrSuppressed()) {
+					try {
+						fs.writeSync(2, `omp: ${message}${os.EOL}`);
+					} catch {
+						// Nothing is left to report to.
+					}
 				}
 			}
 		}

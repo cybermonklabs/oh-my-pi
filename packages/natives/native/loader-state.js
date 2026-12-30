@@ -1039,6 +1039,33 @@ function configureGrammarDir(bindings, nativesDir) {
 	if (typeof setGrammarDir === "function") setGrammarDir(path.join(nativesDir, "grammars"));
 }
 
+/** Whether {@link installNativeLogExitFallback} registered its listener in this thread. */
+let nativeLogExitFallbackInstalled = false;
+
+/**
+ * On `exit`, have the addon write the native log records still queued to
+ * stderr when no logger took them. The addon queues every Rust `log` and
+ * `tracing` record for a logger to take (pi-utils' `native-log.ts`); a process,
+ * or a worker thread, that loads the addon without one would lose them. With
+ * a logger registered the addon does nothing here: the logger's own exit flush
+ * takes the queue. Thread identity is asked only at exit, which keeps
+ * `node:worker_threads` out of startup ({@link onMainThread}). Latched, because
+ * the lazy entrypoints call `loadNative()` on every use. Older addons predating
+ * the export have no queue.
+ */
+function installNativeLogExitFallback(bindings) {
+	const atExit = bindings.__ompNativeLogAtExit;
+	if (nativeLogExitFallbackInstalled || typeof atExit !== "function") return;
+	nativeLogExitFallbackInstalled = true;
+	process.on("exit", () => {
+		try {
+			atExit(onMainThread());
+		} catch {
+			// The addon writes to stderr itself; nothing is left to report to.
+		}
+	});
+}
+
 
 function buildHelpMessage(ctx) {
 	if (ctx.isCompiledBinary) {
@@ -1234,6 +1261,7 @@ export function loadNative() {
 		validateLoadedBindings(ctx, bindings, candidate);
 		installNativeTokioRuntime(bindings);
 		configureGrammarDir(bindings, ctx.nativesDir);
+		installNativeLogExitFallback(bindings);
 		// The lazy entrypoints call `loadNative()` on every use, and the resident addon does
 		// not change while the process runs, so it is described (its sources judged) once.
 		if (loadedAddon?.path !== candidate) loadedAddon = describeLoadedAddon(bindings, candidate, ctx);

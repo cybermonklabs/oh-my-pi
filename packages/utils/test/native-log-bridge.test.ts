@@ -201,13 +201,14 @@ describe.skipIf(process.platform !== "linux")("native log records in omp's log f
 		}).toEqual({ exitCode: 0, started: true, control: true, inLogFile: 0, onStderr: 3 });
 	});
 
-	test("records the full queue cannot take are counted, and the next record delivered carries the count", async () => {
+	test("records the full queue cannot take are counted, in a record of their own where they were logged", async () => {
 		const waits = 3 * NATIVE_QUEUE_CAPACITY;
 		const run = await runChild("oauth-flood", String(waits));
 		const native = run.lines.filter(line => line.source === "native");
 		const delivered = native.filter(isWatchFallback).length;
 		const counters = native.filter(line => (line.nativeLogDropped ?? 0) > 0);
 		const dropped = counters.reduce((sum, line) => sum + (line.nativeLogDropped ?? 0), 0);
+		const firstCount = counters[0] ? native.indexOf(counters[0]) : -1;
 		expect({
 			exitCode: run.exitCode,
 			started: run.report.started,
@@ -216,11 +217,16 @@ describe.skipIf(process.platform !== "linux")("native log records in omp's log f
 			// Every wait logged once: each record is either in the file or in a count.
 			accountedFor: delivered + dropped,
 			overflowed: dropped > 0 && delivered > 0,
-			countsRideOnDeliveredRecords: counters.every(
+			// A count is a record of its own whose message gives the count it carries.
+			countsSayWhatTheyCount: counters.every(
 				line =>
-					isWatchFallback(line) &&
-					line.message?.includes(`(${line.nativeLogDropped} earlier native log record(s) dropped`),
+					line.target === "pi_natives::native_log" &&
+					line.message ===
+						`${line.nativeLogDropped} native log record(s) logged here were dropped: the queue was full`,
 			),
+			// Records are dropped only once the queue holds a full queue's worth logged before them,
+			// so the first count follows at least that many records: it stands where the drops were.
+			firstCountFollowsAFullQueue: firstCount >= NATIVE_QUEUE_CAPACITY,
 		}).toEqual({
 			exitCode: 0,
 			started: true,
@@ -228,7 +234,8 @@ describe.skipIf(process.platform !== "linux")("native log records in omp's log f
 			control: true,
 			accountedFor: waits,
 			overflowed: true,
-			countsRideOnDeliveredRecords: true,
+			countsSayWhatTheyCount: true,
+			firstCountFollowsAFullQueue: true,
 		});
 	});
 });
