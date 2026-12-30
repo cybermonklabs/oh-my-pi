@@ -99,6 +99,8 @@ const result: OlderBodiesProbeResult = {
 	streamed: backend.streamedBytes.length,
 	opened,
 	warnings,
-	underTmp: (await fs.promises.readdir(tmp)).sort(),
+	// Under `bun test` the logger writes to `<tmpdir>/omp-test-logs-<uid>` (getLogsDir), and a drain that waits logs
+	// that it waits: that directory is the logger's own, not a place a body was written to.
+	underTmp: (await fs.promises.readdir(tmp)).filter(name => !name.startsWith("omp-test-logs-")).sort(),
 };
 process.stdout.write(JSON.stringify(result));

@@ -34,12 +34,14 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	type QueuedWrites,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
+	type SessionStorageDrainOptions,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
@@ -3521,18 +3523,55 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * then the claim releases in flight that cover `path` (every one, for a
+	 * drain of the whole store), so a closed session's lease is gone. The land
+	 * is one pass over the blobs queued so far, any session's: blobs land in
+	 * the order they were queued (see {@link SqlBlobTier}).
 	 */
-	override async drain(path?: string): Promise<void> {
+	override async drain(path?: string, options?: SessionStorageDrainOptions): Promise<void> {
 		try {
-			await super.drain(path);
+			await super.drain(path, options);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
 			await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
-			await this.#backend.releasesSettled();
+			// Another session's release waits for that session's queued writes (see release()), so a drain of
+			// one path waits only for the release that covers it. Either wait says so while it lasts.
+			if (path === undefined || options?.wholeStore)
+				await this.waitSaying(path, "every lease release of the store", () => this.#backend.releasesInFlight());
+			else
+				await this.waitSaying(path, "the lease release that covers this path", () =>
+					this.#backend.releasesCovering(path),
+				);
 		}
+	}
+
+	/**
+	 * {@link IndexedSessionStorage.writesQueued}, then the claim releases that cover `path`: the one in flight
+	 * now, and, `underClaim`, the release of the claim that holds `path` now, once it starts (a switch gives the
+	 * claim of the session it leaves up only after it set the new file). A release of a claim another holder
+	 * takes on `path` later is not waited for: it waits for that holder's writes.
+	 */
+	override writesQueued(path: string, options?: { underClaim?: boolean }): QueuedWrites | undefined {
+		const writes = super.writesQueued(path);
+		const releasing = this.#backend.releasesCovering(path);
+		const claim = options?.underClaim ? this.#backend.claimHolding(path) : undefined;
+		if (!writes && releasing.length === 0 && !claim) return undefined;
+		return {
+			drain: async () => {
+				try {
+					await writes?.drain();
+				} finally {
+					let pending = claim ? [...releasing, ...this.#backend.releaseOf(claim)] : releasing;
+					await this.waitSaying(path, "the lease release its session left this path under", () => {
+						const now = pending;
+						pending = [];
+						return now;
+					});
+				}
+			},
+		};
 	}
 }
 
@@ -3990,6 +4029,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
+	/** The claim release in flight that covers each file, by the key the claim names it by (see {@link releasesCovering}). */
+	readonly #releasing = new Map<string, Promise<void>>();
+	/** The release in flight of each claim whose last reference went ({@link releaseOf}). */
+	readonly #claimReleases = new WeakMap<object, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -4437,8 +4480,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			});
 		this.#releases.set(sessionId, released);
+		this.#claimReleases.set(claim, released);
+		const covered = [...new Set([file, ...claim.paths.keys()])];
+		for (const coveredFile of covered) this.#releasing.set(coveredFile, released);
 		void released.finally(() => {
+			for (const coveredFile of covered)
+				if (this.#releasing.get(coveredFile) === released) this.#releasing.delete(coveredFile);
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
+			if (this.#claimReleases.get(claim) === released) this.#claimReleases.delete(claim);
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
 				this.#cancelExitRelease = undefined;
@@ -4546,6 +4595,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Resolve once every claim release in flight has finished. */
 	async releasesSettled(): Promise<void> {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	}
+
+	/** The claim releases in flight; a drain of the whole store waits until none is left. A release never rejects. */
+	releasesInFlight(): Promise<void>[] {
+		return [...this.#releases.values()];
+	}
+
+	/**
+	 * The claim release in flight that covers `file`: the release of the claim that held it when its last reference
+	 * went. A drain of `file` waits until none is left. A release never rejects.
+	 */
+	releasesCovering(file: string): Promise<void>[] {
+		const release = this.#releasing.get(file);
+		return release ? [release] : [];
+	}
+
+	/** The claim of this store that holds `file` now, by its key as the claim names it, as a token for {@link releaseOf}. */
+	claimHolding(file: string): object | undefined {
+		return this.#leasedPaths.get(file);
+	}
+
+	/** The release in flight of `claim` ({@link claimHolding}), once its last reference went. A release never rejects. */
+	releaseOf(claim: object): Promise<void>[] {
+		const release = this.#claimReleases.get(claim);
+		return release ? [release] : [];
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
