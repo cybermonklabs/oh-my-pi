@@ -69,6 +69,7 @@ import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
 import { type OverlayLayers, Settings } from "../config/settings";
+import { reapsBackground } from "../exec/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
@@ -6864,10 +6865,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (jobManager) {
 				// A failed turn can bypass the finish/yield barrier. Keep an isolated
 				// checkout under its finite writers until their native deadlines/exit;
-				// disconnect is not a request to kill them.
+				// disconnect is not a request to kill them, and the reap below only kills
+				// them where the host reaps background work.
 				if (
 					worktree !== undefined &&
-					options.backgroundLifecycle !== "interactive" &&
+					!reapsBackground(options.backgroundLifecycle, settings) &&
 					monitor.abortKind() !== "shutdown"
 				) {
 					const filter = { ownerId: id };

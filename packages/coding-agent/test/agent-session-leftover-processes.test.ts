@@ -383,7 +383,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			if (fate === "kills") {
 				expect(text).toContain("Killed at session end unless registered.");
 			} else {
-				expect(text).toContain("Keeps running after the session ends.");
+				expect(text).toContain("Keeps running after the session ends, unless only shell builtins are running.");
 				expect(text).not.toContain("Killed at session end");
 			}
 		},

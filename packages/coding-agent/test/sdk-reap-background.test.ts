@@ -7,6 +7,7 @@ import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-man
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -64,8 +65,25 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		removeSyncWithRetries(tempDir);
 	});
 
-	/** Starts `command` with the real bash tool as agent `ownerId` on `jobs`; returns the child's pid. */
-	async function startChild(jobs: AsyncJobManagerApi, ownerId: string, command: string): Promise<number> {
+	/** An interactive root session with `bash.reapBackground` at `reapBackground` (unset when undefined). */
+	async function createSession(reapBackground: boolean | undefined): Promise<AgentSession> {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-reap-background-${Snowflake.next()}-`));
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+		({ session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd: tempDir,
+			agentDir: path.join(tempDir, "agent"),
+			modelRegistry,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			sessionManager: SessionManager.inMemory(tempDir),
+			settings: Settings.isolated(reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground }),
+			backgroundLifecycle: "interactive",
+		}));
+		return session;
+	}
+
+	/** Starts `command &` with the real bash tool as agent `ownerId` on `jobs`; returns the job id. */
+	async function startJob(jobs: AsyncJobManagerApi, ownerId: string, command: string): Promise<string> {
 		const tool = new BashTool({
 			cwd: tempDir,
 			settings: session!.settings,
@@ -81,9 +99,15 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		const [job] = result.details?.backgroundJobs ?? [];
 		if (!job) throw new Error(`${command} was not published as a job`);
 		expect(jobs.getJob(job.id)?.origin).toBe("shellChild");
+		return job.id;
+	}
+
+	/** Starts the external `command &` as agent `ownerId`; returns the child's pid. */
+	async function startChild(jobs: AsyncJobManagerApi, ownerId: string, command: string): Promise<number> {
+		const id = await startJob(jobs, ownerId, command);
 		let pid = 0;
 		await waitFor(() => {
-			const pids = [...(jobs.getJob(job.id)?.process?.pids() ?? [])];
+			const pids = [...(jobs.getJob(id)?.process?.pids() ?? [])];
 			pid = natives.processInfo(pids).find(proc => proc.command.includes(command))?.pid ?? 0;
 			return pid > 0;
 		}, `${command}'s pid`);
@@ -106,19 +130,8 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 	] as const)(
 		"with bash.reapBackground %p, the session's job manager %s a subagent's `&` children",
 		async (reapBackground, fate) => {
-			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-reap-background-${Snowflake.next()}-`));
-			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
-			({ session } = await createAgentSession({
-				...bareSessionOptions(),
-				cwd: tempDir,
-				agentDir: path.join(tempDir, "agent"),
-				modelRegistry,
-				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
-				sessionManager: SessionManager.inMemory(tempDir),
-				settings: Settings.isolated(reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground }),
-				backgroundLifecycle: "interactive",
-			}));
-			const jobs = session.asyncJobManager!;
+			const root = await createSession(reapBackground);
+			const jobs = root.asyncJobManager!;
 			// A subagent's jobs end when it finishes (the task executor's reap) or with the manager.
 			const reaped = await startChild(jobs, "Sub", "/bin/sleep 311");
 			const leftToDispose = await startChild(jobs, "Other", "/bin/sleep 312");
@@ -127,10 +140,39 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			if (fate === "kills") await waitFor(() => !alive(reaped), "the reaped subagent's child to die");
 			else await expectAlive(reaped);
 
-			await session.dispose();
-			session = undefined;
+			await root.dispose();
 			if (fate === "kills") await waitFor(() => !alive(leftToDispose), "the child left to dispose to die");
 			else await expectAlive(leftToDispose);
 		},
+		30_000,
+	);
+
+	it.each([
+		[false, "keeps"],
+		[true, "ends"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s `&` work inside omp's shell",
+		async (reapBackground, fate) => {
+			const root = await createSession(reapBackground);
+			const jobs = root.asyncJobManager!;
+			const marks = path.join(tempDir, "marks");
+			const count = () => (fs.existsSync(marks) ? fs.readFileSync(marks, "utf8").length : 0);
+			// A bare `sh -c` runs inside omp's embedded shell. The loop ends by itself after about 10 s.
+			const steps = Array.from({ length: 50 }, (_, i) => i).join(" ");
+			await startJob(jobs, MAIN_AGENT_ID, `sh -c 'for i in ${steps}; do echo x >> marks; /bin/sleep 0.2; done'`);
+			await waitFor(() => count() > 0, "the loop's first mark");
+
+			await root.dispose();
+			// Collection drops a Shell that nothing retains, and the drop ends the work inside it.
+			// The loop marks every 0.2 s of real time, so its progress is sampled over real time.
+			Bun.gc(true);
+			await Bun.sleep(1_500);
+			Bun.gc(true);
+			const settled = count();
+			await Bun.sleep(1_000);
+			if (fate === "keeps") expect(count()).toBeGreaterThan(settled);
+			else expect(count()).toBe(settled);
+		},
+		30_000,
 	);
 });

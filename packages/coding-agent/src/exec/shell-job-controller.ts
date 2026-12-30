@@ -133,10 +133,19 @@ interface Transport {
 	readonly pending: Map<number, ShellJobEvent>;
 }
 const kTransport = Symbol("shell.jobTransport");
-type ObservedShell = Shell & { [kTransport]?: Transport };
+const kKeepsJobs = Symbol("shell.keepsJobs");
+type ObservedShell = Shell & { [kTransport]?: Transport; [kKeepsJobs]?: true };
 /** A session shell may serve both observed tool calls and unobserved user commands. */
 export function hasShellJobTransport(shell: ObservedShell): boolean {
 	return shell[kTransport] !== undefined;
+}
+
+/**
+ * Whether the host leaves this shell's jobs running when their session ends (`bash.reapBackground`
+ * off on an interactive host). Their rows then retire without a kill and stop pinning the shell.
+ */
+export function keepsShellJobs(shell: ObservedShell): boolean {
+	return shell[kKeepsJobs] === true;
 }
 
 function transport(shell: ObservedShell): Transport {
@@ -244,8 +253,9 @@ export class ShellJobController {
 					break;
 				}
 				// Closing an external manager can race an unwrapped inline run's boundary.
-				// A registration failure is not authorization to kill the external host's processes.
-				this.#release(shell, jobs.slice(index), launch.lifecycle === "interactive");
+				// A registration failure is not authorization to kill processes the host keeps: an
+				// external host's, or any with `bash.reapBackground` off.
+				this.#release(shell, jobs.slice(index), launch.reapsBackground ?? launch.lifecycle === "interactive");
 				throw error;
 			}
 		}
@@ -262,6 +272,8 @@ export class ShellJobController {
 		const { token } = info;
 		const wasListening = !!shell[kTransport];
 		const state = transport(shell);
+		// At session end this job's row retires without a kill; the shell's retention keeps its work.
+		if (launch.lifecycle === "interactive" && launch.reapsBackground === false) shell[kKeepsJobs] = true;
 		const command = sanitizeText(launch.sanitize?.(info.command) ?? info.command);
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
