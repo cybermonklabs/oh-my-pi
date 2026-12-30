@@ -1385,6 +1385,7 @@ type CustomPromptOptions = Pick<
 	| "toolChoice"
 	| "onPromptAdmitted"
 	| "onPromptQueued"
+	| "onRunClaim"
 	| "followUps"
 	| "throwOnDrop"
 	| "origin"
@@ -14786,7 +14787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onRunClaim"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** See {@link CustomPromptOptions}. */
@@ -15236,6 +15237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							messages.push(...notices);
 							return false;
 						},
+						options?.onRunClaim,
 					);
 					if (started) break;
 					if (refused()) return false;

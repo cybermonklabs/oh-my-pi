@@ -50,6 +50,8 @@ export interface RpcSkillCommandOptions {
 	prebuilt?: BuiltSkillPromptMessage;
 	/** Called once the session admits the prompt. */
 	onPromptAdmitted?: () => void;
+	/** Called before each claim of the skill prompt's own run (see `PromptOptions.onRunClaim`). */
+	onRunClaim?: () => void;
 	/** Called with the messages admitted to a pending queue. */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/** Images sent after the skill prompt text. */
@@ -84,6 +86,7 @@ export async function runRpcSkillCommand(
 		streamingBehavior = "steer",
 		prebuilt,
 		onPromptAdmitted,
+		onRunClaim,
 		onPromptQueued,
 		images,
 		tag,
@@ -111,6 +114,7 @@ export async function runRpcSkillCommand(
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
+		onRunClaim,
 		onPromptQueued,
 		throwOnDrop,
 		origin,

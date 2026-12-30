@@ -4731,7 +4731,7 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub code: Option<PromptErrorCode>,
 	/// For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for.
@@ -6708,6 +6708,10 @@ impl LogoutAccountType {
 pub enum PromptErrorCode {
 	#[serde(rename = "cost_cap")]
 	CostCap,
+	#[serde(rename = "session_busy")]
+	SessionBusy,
+	#[serde(rename = "cyber_policy")]
+	CyberPolicy,
 	#[serde(rename = "model_cooldown")]
 	ModelCooldown,
 	#[serde(rename = "no_route")]
@@ -6719,6 +6723,8 @@ impl PromptErrorCode {
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::CostCap => "cost_cap",
+			Self::SessionBusy => "session_busy",
+			Self::CyberPolicy => "cyber_policy",
 			Self::ModelCooldown => "model_cooldown",
 			Self::NoRoute => "no_route",
 		}

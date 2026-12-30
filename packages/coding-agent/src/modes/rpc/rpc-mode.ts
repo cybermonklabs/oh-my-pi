@@ -101,6 +101,7 @@ import { initializeExtensions } from "../runtime-init";
 import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
+import { rpcBusyCode } from "./rpc-busy-code";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
@@ -365,7 +366,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted => {
+		startPrompt: (onPromptAdmitted, onRunClaim) => {
 			// A skill prompt always goes to the model, so it reaches the agent when it is admitted.
 			const start = (onReachedAgent?: () => void, giveBack?: () => void) =>
 				runRpcSkillCommand(input.session, invocation, {
@@ -375,6 +376,7 @@ export async function dispatchRpcSkillPrompt(input: {
 						onReachedAgent?.();
 						onPromptAdmitted();
 					},
+					onRunClaim,
 					images: input.images,
 					onPromptQueued: queued => input.results.queued(input.ticket, queued, giveBack),
 					origin: "outside",
@@ -2169,7 +2171,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
 	};
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
-		output(error(id, command, promptError.message));
+		output(error(id, command, promptError.message, rpcBusyCode(promptError)));
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Until the
 	// command loop below exists, a dialog answer and the ask-dialog opt-in are handled at once and every
@@ -2518,7 +2520,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					ticket,
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
-					startPrompt: onPromptAdmitted =>
+					startPrompt: (onPromptAdmitted, onRunClaim) =>
 						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
 							session.prompt(text, {
 								images,
@@ -2526,6 +2528,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,
+								onRunClaim,
 								// A queued prompt the host takes back is no longer the loop prompt.
 								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
 								throwOnDrop: true,
@@ -2688,7 +2691,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						// Already acknowledged: owe the late same-id error and a failed prompt_result.
 						const promptError = cause instanceof Error ? cause : new Error(String(cause));
 						onPromptError(id, "abort_and_prompt")(promptError);
-						promptResults.fail(ticket, promptError.message);
+						promptResults.fail(ticket, promptError.message, rpcBusyCode(promptError));
 					},
 				);
 				return success(id, "abort_and_prompt");

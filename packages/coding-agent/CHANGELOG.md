@@ -237,6 +237,10 @@
 - When you pick a model of another provider while a request runs and that request then meets a usage limit, omp no longer spends a saved reset on the account you left and does not wait for it.
 - When omp itself cuts off a retried reply, for example after a failed edit preview, that retry ends. The next prompt no longer starts with its attempts spent.
 - An RPC prompt that you stop while omp waits to retry a failed request is reported as `aborted`, not as an error that a host may repeat.
+- An RPC prompt that OpenAI refuses with `cyber_policy` ends with `error.code: "cyber_policy"` and `retryable: false` on its `prompt_result`, also when a gateway relays the refusal as a 5xx, so a host does not send the refused content again.
+- An RPC `prompt`, `abort_and_prompt` or `resume` that fails because the agent is busy carries `code: "session_busy"` on its error response, and `error.code: "session_busy"` on the `prompt_result` of a prompt.
+- An RPC prompt that is dropped before the session takes it (an `abort` while it waits for an input hook, its images or a run the agent started) reports `agentInvoked: false` on its `prompt_result`, so a host knows that no turn ran and can send it again.
+- An RPC prompt reports the status and error of its own run. When the agent started another run first (an agent message, a background result or a continuation), the prompt no longer reports that run's outcome.
 - When an account reaches its usage limit and the only other account may not serve the model, omp no longer asks the spent account again up to ten times without a wait. It goes on to the fallback model after one retry.
 - A rate limit without a stated wait no longer ends the turn when `retry.maxDelayMs` is shorter than the wait that omp guesses. The guess is cut to `retry.maxDelayMs`.
 - A prompt no longer hangs when the cost cap stops an automatic retry before its request, or `--max-time` passes while omp waits to retry. The retry ends as failed, with the provider's error.
