@@ -16434,7 +16434,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return;
 		// The preparation of a user-authored message may have recorded it already.
 		if (this.agent.state.messages.includes(message)) return;
-		if (this.#unsubscribeAgent === undefined) {
+		if (this.#unsubscribeAgent === undefined && !this.#isDisposed) {
 			this.#parkAsideForSessionTransition(message, { triggerTurn, sessionGeneration });
 		} else if (this.agent.state.isStreaming) {
 			if (triggerTurn) this.#turnRequestingAsides.add(message);
