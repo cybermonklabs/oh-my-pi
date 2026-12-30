@@ -19,6 +19,7 @@ import {
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
+import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "../session/refusal-retries";
 import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
@@ -341,6 +342,8 @@ export class AdvisorRuntime {
 	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
 	 */
 	readonly #refusalModelsTried = new Set<string>();
+	/** Unchanged resends each model got in this refusal cascade. Cleared with `#refusalModelsTried`. */
+	readonly #refusalRetries = new Map<string, number>();
 	readonly #configuredIncludeThinking: boolean;
 	/** Whether primary reasoning is included in advisor deltas for the current model. */
 	#includeThinking: boolean;
@@ -797,6 +800,7 @@ export class AdvisorRuntime {
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
 		this.#refusalModelsTried.clear();
+		this.#refusalRetries.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
 	}
@@ -1539,6 +1543,7 @@ export class AdvisorRuntime {
 					this.#droppedBacklogs = 0;
 					this.#consecutiveQuarantines = 0;
 					this.#refusalModelsTried.clear();
+					this.#refusalRetries.clear();
 					if (this.host.onTurnSuccess) {
 						try {
 							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
@@ -1592,6 +1597,28 @@ export class AdvisorRuntime {
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
+						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
+						// Unchanged resends precede the persistent reasoning strip and the model walk.
+						const refusalRetries = this.#refusalRetries.get(refusalModel) ?? 0;
+						if (
+							!this.#refusalModelsTried.has(refusalModel) &&
+							refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES
+						) {
+							this.#refusalRetries.set(refusalModel, refusalRetries + 1);
+							this.#pending.unshift({
+								text: batch(),
+								rawMessages,
+								renderRevision: this.#renderRevision,
+								turns: finalTurns,
+								wip,
+								overflowRecovery: recoveringOverflow || undefined,
+							});
+							logger.debug("advisor refusal resent to the same model", {
+								model: refusalModel,
+								retry: refusalRetries + 1,
+							});
+							continue;
+						}
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
 						// refused again, so it goes straight to the model fallback.
@@ -1623,7 +1650,6 @@ export class AdvisorRuntime {
 						// exhaustion (the host returns false once candidates run out); the
 						// tried-set only stops a cyclic chain from revisiting a model. The
 						// primary turn-recovery path already allows fallback on refusals.
-						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
 						let refusalRecovered = false;
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
@@ -1661,6 +1687,7 @@ export class AdvisorRuntime {
 						// The batch is terminal, so the next primary update is a new
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
+						this.#refusalRetries.clear();
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();

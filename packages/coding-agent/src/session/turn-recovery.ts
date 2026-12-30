@@ -32,11 +32,6 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import {
-	getSupportedEfforts,
-	mapEffortToAnthropicAdaptiveEffort,
-	minimumSupportedEffort,
-} from "@oh-my-pi/pi-catalog/model-thinking";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import {
 	isRecord,
@@ -136,6 +131,7 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
+import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import type { CappedRoute, ModelRouter, RouteAnswer, RouteCandidate, RouteFailure, RouteRequest } from "./model-router";
 import {
 	type CustomMessageEntry,
@@ -683,6 +679,8 @@ export class TurnRecovery {
 	 * saga (`#takeRetrySaga()`), so no turn inherits another turn's walk and no ending saga clears a newer one's.
 	 */
 	readonly #refusalWalkTried = new Set<string>();
+	/** Unchanged resends each model got after its refusals in the current retry saga. Cleared when a saga starts. */
+	readonly #refusalRetries = new Map<string, number>();
 	/**
 	 * Routes the saga's walk left or held back ({@link #routeAfterFailure}): each route it walked away from, the
 	 * requested model included, and each route it held for a signer retry or a refusal credit. Every run of the saga
@@ -811,10 +809,6 @@ export class TurnRecovery {
 	 * resending the reasoning and paying for the same refusal again.
 	 */
 	#demotedReasoningRestoredFor: string | undefined;
-	/**
-	 * Model that already retried a reasoning-extraction refusal in this saga.
-	 */
-	#reasoningRefusalRetriedModel?: Model;
 	/** Memoized bootstrap answer, for the window before anything has served. */
 	#bootstrapCache:
 		| { model: Model; level: ThinkingLevel | undefined; routed: boolean; value: ServingModel }
@@ -1511,7 +1505,6 @@ export class TurnRecovery {
 		this.#refusalWalkTried.clear();
 		this.#heldRoutes.clear();
 		this.#walkStartedOver = false;
-		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		this.#usageLimitFailedCredentialIds.clear();
 		if (this.#retryResolve) {
@@ -2895,9 +2888,10 @@ export class TurnRecovery {
 	 * all. Each waits a random part of its backoff window: a gateway that restarts cuts every session at once, and
 	 * they must not come back at once.
 	 *
-	 * Not held: a capacity limit, which the same request meets again; a refusal and an account-policy denial, which
-	 * repeat; and a timeout, where each try costs a whole first-event window. With the budget spent
-	 * (`retry.maxRetries: 0`) the chain is the only recovery.
+	 * Not held: a capacity limit, which the same request meets again; a refusal, which has its own resends
+	 * ({@link CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES}); an account-policy denial, which repeats; and a timeout, where
+	 * each try costs a whole first-event window. With the budget spent (`retry.maxRetries: 0`) the chain is the only
+	 * recovery.
 	 */
 	#holdsChainForConnectionRetry(message: AssistantMessage, id: number, retryBudgetExhausted: boolean): boolean {
 		if (retryBudgetExhausted || this.#retryAttempt > CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS) return false;
@@ -3998,6 +3992,7 @@ export class TurnRecovery {
 		}
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
+			this.#refusalRetries.clear();
 			this.#retryCancelRequested = false;
 			this.#retryContinuation++;
 		}
@@ -4408,75 +4403,38 @@ export class TurnRecovery {
 			});
 		}
 
-		// Retry an interrupted sample once before consulting the operator's fallback chain.
-		const previouslyRetried = this.#reasoningRefusalRetriedModel;
-		const resampleMidStreamRefusal =
+		// A refusal before any output and one mid-stream share this per-model allowance. The demoted-reasoning
+		// repair above changes the request, so it consumes no unchanged resend.
+		const refusalWalkKey = currentSelector === undefined ? undefined : this.#refusalWalkKey(currentSelector);
+		const refusalRetries = refusalWalkKey === undefined ? 0 : (this.#refusalRetries.get(refusalWalkKey) ?? 0);
+		const sameModelRefusalRetry =
 			classifierRefusal &&
-			!retryBudgetExhausted &&
 			!stripDemotedReasoning &&
-			!previouslyRetried &&
-			message.stopDetails?.category === "reasoning_extraction" &&
-			message.content.some(
-				block =>
-					block.type === "toolCall" ||
-					(block.type === "thinking" && hasNonWhitespace(block.thinking)) ||
-					(block.type === "text" && hasNonWhitespace(block.text)),
-			);
-		if (resampleMidStreamRefusal) {
+			!retryBudgetExhausted &&
+			refusalWalkKey !== undefined &&
+			!this.#refusalWalkTried.has(refusalWalkKey) &&
+			refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES;
+		if (sameModelRefusalRetry) {
+			this.#refusalRetries.set(refusalWalkKey, refusalRetries + 1);
 			delayMs = 0;
-			logger.info("Classifier refused a turn mid-stream; resampling it on the same model", {
-				model: currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined,
+			logger.info("Classifier refusal; resending the request unchanged to the same model", {
+				model: refusalWalkKey,
+				resend: refusalRetries + 1,
 			});
-		}
-
-		if (stripDemotedReasoning || resampleMidStreamRefusal) this.#reasoningRefusalRetriedModel = currentModel;
-
-		// The provider stopped during reasoning, not before generation. If the configured chain
-		// cannot take over, give this request one smaller reasoning budget without rewriting history.
-		let lowerEffort: Effort | undefined;
-		if (
-			classifierRefusal &&
-			message.stopDetails?.category === "reasoning_extraction" &&
-			this.#retryAttempt === 2 &&
-			!retryBudgetExhausted &&
-			!switchedCredential &&
-			!stripDemotedReasoning &&
-			currentModel &&
-			previouslyRetried &&
-			routedModelsAreEqual(currentModel, previouslyRetried) &&
-			message.content.length > 0 &&
-			message.content.every(b => b.type === "thinking" || b.type === "redactedThinking")
-		) {
-			const current = this.#host.agent.state.thinkingLevel;
-			const floor = minimumSupportedEffort(currentModel);
-			if (
-				current &&
-				floor &&
-				current !== floor &&
-				!this.#host.agent.state.disableReasoning &&
-				!currentModel.thinking?.unverified &&
-				getSupportedEfforts(currentModel).includes(current) &&
-				(currentModel.thinking?.mode !== "anthropic-adaptive" ||
-					mapEffortToAnthropicAdaptiveEffort(currentModel, current) !==
-						mapEffortToAnthropicAdaptiveEffort(currentModel, floor))
-			) {
-				lowerEffort = floor;
-			}
 		}
 
 		if (
 			!staleOpenAIResponsesReplayError &&
 			!switchedCredential &&
 			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal &&
-			currentSelector &&
+			!sameModelRefusalRetry &&
+			refusalWalkKey !== undefined &&
 			currentModel
 		) {
-			// The retry budget bounds same-model retries against a failing provider. A
-			// classifier refusal is not that: retrying the same model reproduces a refusal
-			// of the request itself (the mid-stream kind is resampled above), and
-			// the next model in the chain is one request away and often answers. Stopping
-			// the walk at the budget ends the turn with models left untried.
+			// The retry budget bounds same-model retries against a failing provider. It does
+			// not bound a classifier refusal's walk: once the refused model's own retries above
+			// are spent, the next model in the chain is one request away and often answers, and
+			// stopping the walk at the budget would end the turn with models left untried.
 			//
 			// The budget was also what terminated the walk: chains that name each other
 			// alternate rather than loop in place, and every hop used
@@ -4485,7 +4443,6 @@ export class TurnRecovery {
 			// chains say. Outside refusals `#heldRoutes` bounds the same walk, so an
 			// expired cooldown cannot route back to a model the saga left
 			// once its switch has reset the retry budget.
-			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			// Whether the code below makes another attempt on this model that can
 			// succeed. Each term is a branch below that, with no switch, ends the turn
@@ -4521,6 +4478,7 @@ export class TurnRecovery {
 					!connectionHold) ||
 					options?.fireworksFastFallback === true);
 			if (walks) {
+				if (classifierRefusal) this.#refusalWalkTried.add(refusalWalkKey);
 				if (longUsageLimitFallback) {
 					this.#spentQuotaProvider = currentModel.provider;
 					this.#heldRoutes.clear();
@@ -4536,8 +4494,8 @@ export class TurnRecovery {
 					// Under `retry.rateLimitWalksChain` a rate limit counts as no attempt:
 					// the retry re-hits the same cap, while a chain entry may sit under a
 					// different one.
-					sameModelRetry: (sameModelRetryAvailable && !sourceRateLimited) || lowerEffort !== undefined,
-					retriesFailedRoute: sameModelRetryAvailable || lowerEffort !== undefined,
+					sameModelRetry: sameModelRetryAvailable && !sourceRateLimited,
+					retriesFailedRoute: sameModelRetryAvailable,
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
 						: {
@@ -4549,7 +4507,6 @@ export class TurnRecovery {
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 				});
-				if (classifierRefusal && routeAfterFailure !== "same") this.#refusalWalkTried.add(refusalWalkKey);
 				if (routeAfterFailure === "cancelled") return this.#endCancelledRetry();
 				switchedModel = routeAfterFailure === "switch" || routeAfterFailure === "await";
 			}
@@ -4559,16 +4516,6 @@ export class TurnRecovery {
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}
-		}
-
-		let firstRequestEffort: AgentContinueOptions["firstRequestEffort"];
-		if (lowerEffort && currentModel && !switchedModel) {
-			firstRequestEffort = { model: currentModel, effort: lowerEffort };
-			delayMs = 0;
-			logger.info("Reasoning-only refusal repeated; using lower effort on one request", {
-				model: currentModel.id,
-				effort: lowerEffort,
-			});
 		}
 
 		const terminalCause = poolUnavailableReason ? `${errorMessage}\n\n${poolUnavailableReason}` : errorMessage;
@@ -4617,12 +4564,9 @@ export class TurnRecovery {
 			}
 		}
 		if (
-			(classifierRefusal || accountPolicyDenial) &&
+			(accountPolicyDenial || (classifierRefusal && !sameModelRefusalRetry && !stripDemotedReasoning)) &&
 			!switchedCredential &&
-			!switchedModel &&
-			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal &&
-			!firstRequestEffort
+			!switchedModel
 		) {
 			const failureText = poolUnavailableReason || reasoningRefusal ? terminalError : undefined;
 			// A prior attempt in this saga already announced `auto_retry_start`
@@ -4763,7 +4707,6 @@ export class TurnRecovery {
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
-			firstRequestEffort,
 			delayMs: 1,
 			generation,
 			shouldContinue: () =>

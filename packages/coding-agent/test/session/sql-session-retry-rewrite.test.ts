@@ -373,10 +373,10 @@ async function retriedTurnAndNext(
 
 /**
  * The first retry (a 429 on model A, which walks to B) closes while its outcome write is held; meanwhile the reply
- * after the tool is a classifier refusal on B, which starts a second retry. That retry walks to C. The held write goes
- * on when the second retry first asks C, so the first close ends inside the second retry, after that retry's walk has
- * left B. C refuses too. Its chain names only B, which the walk has left, so the retry ends with C's refusal. A first
- * close that cleared the walk puts B back, and the retry asks it again.
+ * after the tool is a classifier refusal on B, which starts a second retry. That retry asks B once more, then walks
+ * to C. The held write goes on when the second retry first asks C, so the first close ends inside the second retry,
+ * after that retry's walk has left B. C refuses too. Its chain names only B, which the walk has left, so the retry
+ * ends with C's refusal. A first close that cleared the walk puts B back, and the retry asks it again.
  */
 async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	observed: Record<string, unknown>;
@@ -598,7 +598,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				heldWrite: { retriesEndedBefore: 0, askedCBefore: false },
 				askedCBeforeFirstEnd: true,
 				retryingAfterFirstEnded: true,
-				route: ["A", "B", "B", "C"],
+				route: ["A", "B", "B", "B", "C"],
 				finalError: "Refusal (cyber): Declined by C.",
 				retried: [true, false],
 			});

@@ -807,6 +807,43 @@ describe("the record of cooling models", () => {
 		expect(second.requested).toEqual([MINI]);
 	});
 
+	it("a model that refused cools for five minutes after its last refusal, and not while it is asked again", async () => {
+		const advance = frozenClock();
+		const other = h.fallback({ chains: [MINI] });
+		let othersDuringRepeats = 0;
+		const refusal: MockResponse = {
+			content: [],
+			stopReason: "error",
+			stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
+			errorMessage: "Refusal (cyber): Declined.",
+		};
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			respond: model => {
+				if (sel(model) !== SONNET) return { content: ["answered"] };
+				advance(60_000);
+				return refusal;
+			},
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start" && requested.at(-1) === SONNET && requested.length < 3) {
+				othersDuringRepeats++;
+				expect(h.registry.selectorSuppression(SONNET)).toBeUndefined();
+			}
+		});
+		const first = Date.now();
+		await turn(session);
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(othersDuringRepeats).toBe(2);
+		expect(events("auto_retry_start").map(event => event.delayMs)).toEqual([0, 0, 0]);
+		expect(h.registry.selectorSuppression(SONNET)?.untilMs).toBe(first + 3 * 60_000 + 5 * 60_000);
+		await turn(other.session);
+		advance(5 * 60_000);
+		await turn(other.session);
+		expect(other.requested).toEqual([MINI, SONNET]);
+	});
+
 	const OUTAGE = "502 Bad Gateway";
 	const SPENT = "429 quota exceeded for this account";
 

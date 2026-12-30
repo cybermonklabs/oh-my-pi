@@ -1033,7 +1033,8 @@ describe("AgentSession retry delay cap", () => {
 			],
 			settings: {
 				"retry.maxDelayMs": 300_000,
-				"retry.maxRetries": 3,
+				// The 503 spends the one retry, so a refusal walks at once.
+				"retry.maxRetries": 1,
 				"retry.modelFallback": true,
 				"retry.fallbackChains": { default: [GO_PRO, GPT55, GO_FLASH] },
 			},
