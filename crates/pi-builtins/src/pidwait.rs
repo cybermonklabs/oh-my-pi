@@ -142,11 +142,18 @@ mod tests {
 			let deadline = std::time::Instant::now() + Duration::from_secs(30);
 			while std::fs::read_to_string(format!("/proc/{}/stat", gone.0.id()))
 				.ok()
-				.and_then(|stat| crate::proc_snapshot::sys::stat_fields(&stat)?.next().map(str::to_owned))
+				.and_then(|stat| {
+					crate::proc_snapshot::sys::stat_fields(&stat)?
+						.next()
+						.map(str::to_owned)
+				})
 				.as_deref()
 				!= Some("Z")
 			{
-				assert!(std::time::Instant::now() < deadline, "the helper's leader did not exit in 30 s");
+				assert!(
+					std::time::Instant::now() < deadline,
+					"the helper's leader did not exit in 30 s"
+				);
 				std::thread::sleep(Duration::from_millis(1));
 			}
 			let status = std::fs::read_to_string(format!("/proc/{}/status", gone.0.id())).unwrap();
@@ -215,7 +222,10 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_process_with_only_its_exited_leader_left_has_exited() {
-		let mut child = ProcessCommand::new("/bin/sleep").arg("0.2").spawn().unwrap();
+		let mut child = ProcessCommand::new("/bin/sleep")
+			.arg("0.2")
+			.spawn()
+			.unwrap();
 		let process = crate::proc_snapshot::ProcInfo::all()
 			.into_iter()
 			.find(|process| process.pid() == child.id() as i32)
@@ -223,7 +233,11 @@ mod tests {
 		let deadline = std::time::Instant::now() + Duration::from_secs(30);
 		while std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
 			.ok()
-			.and_then(|stat| crate::proc_snapshot::sys::stat_fields(&stat)?.next().map(str::to_owned))
+			.and_then(|stat| {
+				crate::proc_snapshot::sys::stat_fields(&stat)?
+					.next()
+					.map(str::to_owned)
+			})
 			.as_deref()
 			!= Some("Z")
 		{
@@ -314,7 +328,8 @@ mod tests {
 			let probes = async {
 				for probe in 0..16 {
 					let ran =
-						tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {})).await;
+						tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {}))
+							.await;
 					if !matches!(ran, Ok(Ok(()))) {
 						return Some(probe);
 					}

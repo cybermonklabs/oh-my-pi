@@ -727,8 +727,8 @@ pub(crate) fn can_give_files_away(test: &str) -> bool {
 		// One line, whole: the lock keeps other threads' writes out of it.
 		let _ = writeln!(
 			io::stderr().lock(),
-			"{test}: not run: this process cannot give a file to uid {ANOTHER_USER} (not root, or root in a user \
-			 namespace that maps no other uid)"
+			"{test}: not run: this process cannot give a file to uid {ANOTHER_USER} (not root, or \
+			 root in a user namespace that maps no other uid)"
 		);
 	}
 	can
@@ -1305,13 +1305,13 @@ mod tests {
 		owner_walk_open(path.as_os_str().as_bytes(), flags, 0o600, &walk)
 	}
 
-	/// A trust rule that refuses whoever owns `link`, the test's own symlink.
-	/// A rule that trusts only root would trust that symlink when the tests
-	/// run as root, so the rule names the owner the symlink really has.
-	fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
-		let owner = std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(link).unwrap());
-		move |uid| uid != owner
-	}
+		/// A trust rule that refuses whoever owns `link`, the test's own symlink.
+		/// A rule that trusts only root would trust that symlink when the tests
+		/// run as root, so the rule names the owner the symlink really has.
+		fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
+			let owner = std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(link).unwrap());
+			move |uid| uid != owner
+		}
 
 	#[test]
 	fn operator_walk_follows_own_symlinks_and_refuses_untrusted_ones() {
@@ -1326,33 +1326,33 @@ mod tests {
 		let text = std::io::read_to_string(std::fs::File::from(fd)).unwrap();
 		assert_eq!(text, "- *.o\n");
 
-		// A walk that does not trust our symlinks' owner rejects them: parent
-		// component…
-		let strict = distrusting_the_owner_of(&base.join("link"));
-		let err = walk_bytes(&base.join("link/rules"), &strict, libc::O_RDONLY).unwrap_err();
-		assert!(is_untrusted_symlink(&err));
-		assert_eq!(os_errno(&err), Some(libc::ELOOP));
-		// …and leaf.
-		let err = walk_bytes(&base.join("real/leaf"), &strict, libc::O_RDONLY).unwrap_err();
-		assert!(is_untrusted_symlink(&err));
-		// Real directories still work under the strict rule.
-		assert!(walk_bytes(&base.join("real/rules"), &strict, libc::O_RDONLY).is_ok());
-	}
+			// A walk that does not trust our symlinks' owner rejects them: parent
+			// component…
+			let strict = distrusting_the_owner_of(&base.join("link"));
+			let err = walk_bytes(&base.join("link/rules"), &strict, libc::O_RDONLY).unwrap_err();
+			assert!(is_untrusted_symlink(&err));
+			assert_eq!(os_errno(&err), Some(libc::ELOOP));
+			// …and leaf.
+			let err = walk_bytes(&base.join("real/leaf"), &strict, libc::O_RDONLY).unwrap_err();
+			assert!(is_untrusted_symlink(&err));
+			// Real directories still work under the strict rule.
+			assert!(walk_bytes(&base.join("real/rules"), &strict, libc::O_RDONLY).is_ok());
+		}
 
-	#[test]
-	fn operator_walk_creates_and_refuses_untrusted_parent_for_writes() {
-		let (_guard, base) = canonical_tempdir();
-		fs::create_dir(base.join("logs")).unwrap();
-		fs::create_dir(base.join("victim")).unwrap();
-		symlink("victim", base.join("planted")).unwrap();
-		let strict = distrusting_the_owner_of(&base.join("planted"));
-		let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND;
-		walk_bytes(&base.join("logs/new.log"), &strict, flags).unwrap();
-		assert!(base.join("logs/new.log").exists());
-		let err = walk_bytes(&base.join("planted/evil.log"), &strict, flags).unwrap_err();
-		assert!(is_untrusted_symlink(&err));
-		assert!(!base.join("victim/evil.log").exists());
-	}
+		#[test]
+		fn operator_walk_creates_and_refuses_untrusted_parent_for_writes() {
+			let (_guard, base) = canonical_tempdir();
+			fs::create_dir(base.join("logs")).unwrap();
+			fs::create_dir(base.join("victim")).unwrap();
+			symlink("victim", base.join("planted")).unwrap();
+			let strict = distrusting_the_owner_of(&base.join("planted"));
+			let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND;
+			walk_bytes(&base.join("logs/new.log"), &strict, flags).unwrap();
+			assert!(base.join("logs/new.log").exists());
+			let err = walk_bytes(&base.join("planted/evil.log"), &strict, flags).unwrap_err();
+			assert!(is_untrusted_symlink(&err));
+			assert!(!base.join("victim/evil.log").exists());
+		}
 
 	#[test]
 	fn operator_walk_errors() {

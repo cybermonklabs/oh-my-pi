@@ -122,7 +122,7 @@ pub(crate) struct LogConfig {
 	pub eight_bit_output: bool,
 	/// What the locale lets a printed message contain (upstream `ic_chck`);
 	/// bytes it cannot represent are octal-escaped.
-	pub charset: MsgCharset,
+	pub charset:                MsgCharset,
 	/// [`STDERR_ERRORS`], [`STDERR_ALL`], or [`STDERR_CLIENT`].
 	pub stderr_mode: u8,
 	pub am_server: bool,
@@ -1063,8 +1063,9 @@ mod tests {
 
 	#[test]
 	fn names_are_escaped_like_the_reference() {
-		// Captured in a UTF-8 locale: `\001` and invalid UTF-8 escape, valid UTF-8, tab,
-		// and DEL pass, and a literal `\#123` gets its backslash escaped.
+		// Captured in a UTF-8 locale: `\001` and invalid UTF-8 escape, valid
+		// UTF-8, tab, and DEL pass, and a literal `\#123` gets its backslash
+		// escaped.
 		let utf8 = || LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() };
 		let (logger, out, _) = client(utf8());
 		logger.rprintf(LogCode::Info, b"a\x01b\n");
@@ -1096,7 +1097,8 @@ mod tests {
 			out.bytes(),
 			b">f+++++++++ \\#303\\#274n\\#303\\#257 c\\#303\\#270d\\#303\\#251.txt\n".to_vec()
 		);
-		let (logger, out, _) = client(LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() });
+		let (logger, out, _) =
+			client(LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, name);
 		assert_eq!(out.bytes(), name.to_vec());
 		let (logger, out, _) = client(LogConfig { eight_bit_output: true, ..LogConfig::default() });
@@ -1113,7 +1115,8 @@ mod tests {
 		let (logger, out, _) = client(LogConfig { charset: latin1, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"caf\xe9\n");
 		assert_eq!(out.bytes(), b"caf\xe9\n".to_vec());
-		let (logger, out, _) = client(LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() });
+		let (logger, out, _) =
+			client(LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"caf\xe9\n");
 		assert_eq!(out.bytes(), b"caf\\#351\n".to_vec());
 	}

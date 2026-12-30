@@ -1617,7 +1617,12 @@ mod tests {
 		let (dir, tree) = scratch();
 		let path = dir.path().join("ro");
 		std::fs::write(&path, b"").unwrap();
-		if let Err(err) = tree.set_xattr(Path::new("ro"), bytes_os(&test_name("rsynctest.probe")).unwrap(), b"1", false) {
+		if let Err(err) = tree.set_xattr(
+			Path::new("ro"),
+			bytes_os(&test_name("rsynctest.probe")).unwrap(),
+			b"1",
+			false,
+		) {
 			eprintln!("skipped: no user xattrs on the temporary filesystem: {err}");
 			return;
 		}

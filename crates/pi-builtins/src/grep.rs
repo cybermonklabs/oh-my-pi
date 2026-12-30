@@ -71,7 +71,7 @@ pub(crate) struct RecordFormat {
 }
 
 impl RecordFormat {
-	fn write_path<W: Write + ?Sized>(&self, out: &mut W, path: &[u8]) -> io::Result<()> {
+	fn write_path<W: Write + ?Sized>(self, out: &mut W, path: &[u8]) -> io::Result<()> {
 		let Some(separator) = self.path_separator else {
 			return out.write_all(path);
 		};
@@ -91,7 +91,7 @@ impl RecordFormat {
 	/// absent fields; under `null_paths` NUL replaces the separator after the
 	/// path. Returns whether any field was written.
 	pub fn write_prefix<W: Write + ?Sized>(
-		&self,
+		self,
 		out: &mut W,
 		path: Option<&[u8]>,
 		line_number: Option<u64>,
@@ -122,14 +122,18 @@ impl RecordFormat {
 	/// by NUL under `null_paths`, else by `summary_term`. An unnamed input
 	/// prints only `summary_term`, and nothing under `null_paths`.
 	pub fn write_path_record<W: Write + ?Sized>(
-		&self,
+		self,
 		out: &mut W,
 		path: Option<&[u8]>,
 	) -> io::Result<()> {
 		match path {
 			Some(path) => {
 				self.write_path(out, path)?;
-				out.write_all(&[if self.null_paths { b'\0' } else { self.summary_term }])
+				out.write_all(&[if self.null_paths {
+					b'\0'
+				} else {
+					self.summary_term
+				}])
 			},
 			None if self.null_paths => Ok(()),
 			None => out.write_all(&[self.summary_term]),
@@ -139,7 +143,7 @@ impl RecordFormat {
 	/// Writes a `-c` record: the optional `PATH:` prefix, then `count`, ended
 	/// by `summary_term`.
 	pub fn write_count_record<W: Write + ?Sized>(
-		&self,
+		self,
 		out: &mut W,
 		path: Option<&[u8]>,
 		count: u64,
@@ -192,7 +196,9 @@ pub(crate) fn line_text<'a, M: Matcher>(
 	if searcher.multi_line_with_matcher(matcher) {
 		return line;
 	}
-	line.strip_suffix(searcher.line_terminator().as_bytes()).unwrap_or(line)
+	line
+		.strip_suffix(searcher.line_terminator().as_bytes())
+		.unwrap_or(line)
 }
 
 #[derive(Parser, Debug)]
@@ -1083,7 +1089,8 @@ struct FileSearch {
 	matched:   io::Result<bool>,
 }
 
-/// What one search worker reuses across files: its searcher, read buffer, output buffer, and the opener of a walked tree's files.
+/// What one search worker reuses across files: its searcher, read buffer,
+/// output buffer, and the opener of a walked tree's files.
 struct Worker {
 	searcher: Searcher,
 	buf:      Vec<u8>,
@@ -1176,13 +1183,16 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			searcher: self.searcher.build(),
 			buf:      vec![0u8; READ_CHUNK],
 			out:      Vec::new(),
-			opener:   self.listed.as_ref().and_then(|listed| match listed.files.root_dir() {
-				Some(root) => Some(Opener::Beneath(listed.layer.session(), Arc::clone(root))),
-				None => listed
-					.layer
-					.is_native()
-					.then(|| Opener::Path(FileOpener::new(&listed.layer))),
-			}),
+			opener:   self
+				.listed
+				.as_ref()
+				.and_then(|listed| match listed.files.root_dir() {
+					Some(root) => Some(Opener::Beneath(listed.layer.session(), Arc::clone(root))),
+					None => listed
+						.layer
+						.is_native()
+						.then(|| Opener::Path(FileOpener::new(&listed.layer))),
+				}),
 			path:     PathBuf::new(),
 			display:  PathBuf::new(),
 		}
@@ -1259,7 +1269,12 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	/// Otherwise a native tree's file opens through the worker's by-path
 	/// opener, and anything that fails there (a special file, an error)
 	/// through `fs`, which reports it as a standalone open would.
-	async fn open(&self, worker: &mut Worker, rel: Option<&[u8]>, path: &Path) -> io::Result<Option<Input>> {
+	async fn open(
+		&self,
+		worker: &mut Worker,
+		rel: Option<&[u8]>,
+		path: &Path,
+	) -> io::Result<Option<Input>> {
 		match (&mut worker.opener, rel) {
 			(Some(Opener::Beneath(session, root)), Some(rel)) => {
 				return match session.open_file_beneath(root, rel).await {
@@ -1285,7 +1300,9 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			},
 			_ => {},
 		}
-		stdio::Source::open(&self.fs, path).await.map(|source| Some(Input::Source(source)))
+		stdio::Source::open(&self.fs, path)
+			.await
+			.map(|source| Some(Input::Source(source)))
 	}
 
 	/// Searches the `index`th listed file, its paths built in the worker's
@@ -1348,7 +1365,12 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		display_path: &Path,
 	) -> FileSearch {
 		match self.open(worker, rel, path).await {
-			Ok(None) => FileSearch { out: Vec::new(), err: Vec::new(), had_error: false, matched: Ok(false) },
+			Ok(None) => FileSearch {
+				out:       Vec::new(),
+				err:       Vec::new(),
+				had_error: false,
+				matched:   Ok(false),
+			},
 			Ok(Some(mut input)) => {
 				if self.opts.refuse_output_file && self.is_output_file(&input).await {
 					return self.refused(display_path);
@@ -1939,122 +1961,126 @@ impl AsyncUtility for Grep {
 		}));
 	}
 
-	let max_count = match resolve_max_count(&cli) {
-		Ok(max_count) => max_count,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	let rules = match build_path_rules(host, &cli, &matches).await {
-		Ok(rules) => rules,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	let matcher = match build_matcher(
-		host,
-		&patterns,
-		&cli,
-		resolve_match_mode(&matches),
-		resolve_ignore_case(&matches),
-	) {
-		Ok(matcher) => matcher,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "grep: {error}");
-			return 2;
-		},
-	};
-	// A search that selects no record never writes to the file it reads, so
-	// that file is not its own output and the refusal below must stay off. An
-	// empty pattern file leaves nothing to match, and an inverted empty
-	// pattern matches every record and so selects none. `-x` and `-w`
-	// constrain the empty pattern, so they can still select records.
-	let zero_patterns = patterns.is_empty();
-	let inverted_empty_pattern = cli.invert
-		&& !cli.line_regexp
-		&& !cli.word
-		&& !zero_patterns
-		&& patterns.iter().all(|pattern| pattern.is_empty());
-	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
-	patterns.clear();
-
-	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
-	let suppress_context =
-		cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
-	let (before, after) = if suppress_context {
-		(0, 0)
-	} else {
-		resolve_context(&cli, &matches)
-	};
-	let prefix_filename = resolve_filename_prefix(&matches)
-		.unwrap_or(directory_action == DirectoryAction::Recurse || files.len() > 1);
-	// GNU grep refuses to search the file its own output lands in: the matches
-	// it writes would be read back and matched again, so the file grows
-	// without bound. It exempts the modes that write at most one line per file
-	// (`-q`, `-c`, `-l`, `-L`) and the bounded `-m1`, which stop before their
-	// output can feed back into the search, and the searches that select no
-	// record at all.
-	let refuse_output_file = !cli.quiet
-		&& !cli.count
-		&& !files_with_matches
-		&& !files_without_match
-		&& max_count.is_none_or(|count| count > 1)
-		&& !selects_no_record;
-	let opts = Options {
-		line_number: cli.line_number,
-		byte_offset: cli.byte_offset,
-		count: cli.count,
-		files_with_matches,
-		files_without_match,
-		only_matching: cli.only_matching,
-		before,
-		after,
-		no_messages: cli.no_messages,
-		quiet: cli.quiet,
-		prefix_filename,
-		initial_tab: cli.initial_tab,
-		record: RecordFormat {
-			path_separator: None,
-			null_paths:     cli.null_paths,
-			terminator:     if cli.null_data { b'\0' } else { b'\n' },
-			summary_term:   b'\n',
-		},
-		group_separator: resolve_group_separator(&cli, &matches),
-		line_buffered: cli.line_buffered,
-		binary_files: resolve_binary_files(&cli, &matches),
-		refuse_output_file,
-	};
-	let follow_links = resolve_follow_links(&cli, &matches);
-
-	match matcher {
-		Engine::Rust(matcher) => execute_search(
+		let max_count = match resolve_max_count(&cli) {
+			Ok(max_count) => max_count,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		let rules = match build_path_rules(host, &cli, &matches).await {
+			Ok(rules) => rules,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		let matcher = match build_matcher(
 			host,
+			&patterns,
 			&cli,
-			&matcher,
-			&files,
-			directory_action,
-			follow_links,
-			&rules,
-			&opts,
-			max_count,
-		)
-		.await,
-		Engine::Pcre(matcher) => execute_search(
-			host,
-			&cli,
-			&matcher,
-			&files,
-			directory_action,
-			follow_links,
-			&rules,
-			&opts,
-			max_count,
-		)
-		.await,
+			resolve_match_mode(&matches),
+			resolve_ignore_case(&matches),
+		) {
+			Ok(matcher) => matcher,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "grep: {error}");
+				return 2;
+			},
+		};
+		// A search that selects no record never writes to the file it reads, so
+		// that file is not its own output and the refusal below must stay off. An
+		// empty pattern file leaves nothing to match, and an inverted empty
+		// pattern matches every record and so selects none. `-x` and `-w`
+		// constrain the empty pattern, so they can still select records.
+		let zero_patterns = patterns.is_empty();
+		let inverted_empty_pattern = cli.invert
+			&& !cli.line_regexp
+			&& !cli.word
+			&& !zero_patterns
+			&& patterns.iter().all(|pattern| pattern.is_empty());
+		let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
+		patterns.clear();
+
+		let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
+		let suppress_context =
+			cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
+		let (before, after) = if suppress_context {
+			(0, 0)
+		} else {
+			resolve_context(&cli, &matches)
+		};
+		let prefix_filename = resolve_filename_prefix(&matches)
+			.unwrap_or_else(|| directory_action == DirectoryAction::Recurse || files.len() > 1);
+		// GNU grep refuses to search the file its own output lands in: the
+		// matches it writes would be read back and matched again, so the file
+		// grows without bound. It exempts the modes that write at most one line
+		// per file (`-q`, `-c`, `-l`, `-L`) and the bounded `-m1`, which stop
+		// before their output can feed back into the search, and the searches
+		// that select no record at all.
+		let refuse_output_file = !cli.quiet
+			&& !cli.count
+			&& !files_with_matches
+			&& !files_without_match
+			&& max_count.is_none_or(|count| count > 1)
+			&& !selects_no_record;
+		let opts = Options {
+			line_number: cli.line_number,
+			byte_offset: cli.byte_offset,
+			count: cli.count,
+			files_with_matches,
+			files_without_match,
+			only_matching: cli.only_matching,
+			before,
+			after,
+			no_messages: cli.no_messages,
+			quiet: cli.quiet,
+			prefix_filename,
+			initial_tab: cli.initial_tab,
+			record: RecordFormat {
+				path_separator: None,
+				null_paths:     cli.null_paths,
+				terminator:     if cli.null_data { b'\0' } else { b'\n' },
+				summary_term:   b'\n',
+			},
+			group_separator: resolve_group_separator(&cli, &matches),
+			line_buffered: cli.line_buffered,
+			binary_files: resolve_binary_files(&cli, &matches),
+			refuse_output_file,
+		};
+		let follow_links = resolve_follow_links(&cli, &matches);
+
+		match matcher {
+			Engine::Rust(matcher) => {
+				execute_search(
+					host,
+					&cli,
+					&matcher,
+					&files,
+					directory_action,
+					follow_links,
+					&rules,
+					&opts,
+					max_count,
+				)
+				.await
+			},
+			Engine::Pcre(matcher) => {
+				execute_search(
+					host,
+					&cli,
+					&matcher,
+					&files,
+					directory_action,
+					follow_links,
+					&rules,
+					&opts,
+					max_count,
+				)
+				.await
+			},
+		}
 	}
-}
 }
 
 #[cfg(test)]
@@ -2092,7 +2118,11 @@ mod tests {
 			!pi_vfs::is_virtual_path(path)
 		}
 
-		async fn open(&self, path: &Path, _options: &pi_vfs::OpenOptions) -> io::Result<pi_vfs::File> {
+		async fn open(
+			&self,
+			path: &Path,
+			_options: &pi_vfs::OpenOptions,
+		) -> io::Result<pi_vfs::File> {
 			if path != Path::new("mem://d/f") {
 				return Err(io::ErrorKind::NotFound.into());
 			}
@@ -2249,7 +2279,10 @@ mod tests {
 		let root_arg = tree.root.to_str().unwrap();
 		let (code, out, err) = run(&["-r", "needle", root_arg], "").await;
 		assert!(tree.swapped(), "the swap ran");
-		assert_eq!((code, out, err), (0, format!("{root_arg}/sub/other.txt:needle other\n"), String::new()));
+		assert_eq!(
+			(code, out, err),
+			(0, format!("{root_arg}/sub/other.txt:needle other\n"), String::new())
+		);
 		let (_, followed, _) = run(&["-R", "needle", root_arg], "").await;
 		assert!(followed.contains("needle outside"), "-R follows the link: {followed:?}");
 	}

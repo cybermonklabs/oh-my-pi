@@ -63,8 +63,8 @@ pub mod matchers {
 		use crate::host::strip_errno;
 
 		/// `-delete`. An entry that a walk following no symlink below its root
-		/// listed is removed below that root's handle, with no symlink followed on
-		/// the way ([`pi_walker::fs::Session::remove_file_beneath`]), so a
+		/// listed is removed below that root's handle, with no symlink followed
+		/// on the way ([`pi_walker::fs::Session::remove_file_beneath`]), so a
 		/// directory swapped for a symlink since the listing fails the removal
 		/// instead of letting it reach outside the tree. The walk root itself,
 		/// provider trees, and `-L` walks remove by path. A symlink is removed
@@ -108,7 +108,8 @@ pub mod matchers {
 				// This is a quirk in find's traditional semantics probably due to
 				// POSIX rmdir() not accepting "." (EINVAL). GNU find skips only the
 				// operand spelled exactly `.`, which the display path spells (a
-				// string compare: `./`, `.//` and `./.` fail with EINVAL, as GNU's).
+				// string compare: `./`, `.//` and `./.` fail with EINVAL, as
+				// GNU's).
 				let shown = file_info.display_path();
 				if shown.as_os_str() == "." {
 					return true;
@@ -122,7 +123,8 @@ pub mod matchers {
 						// GNU find's wording and exit status for a failed removal.
 						matcher_io.set_exit_code(1);
 						let stderr = &mut matcher_io.host().stderr;
-						let _ = writeln!(stderr, "find: cannot delete {}: {}", shown.quote(), strip_errno(&e));
+						let _ =
+							writeln!(stderr, "find: cannot delete {}: {}", shown.quote(), strip_errno(&e));
 						false
 					},
 				}
@@ -379,9 +381,9 @@ pub mod matchers {
 			/// matches against (e.g. `find .` -> `./a`). `None` falls back to `path()`.
 			display: Option<PathBuf>,
 			/// The open root of the native walk that listed this entry, when that
-			/// walk follows no symlink below it, and the byte offset in `path` where
-			/// the walk-relative path starts (see [`Self::below_root`]).
-			beneath: Option<(std::sync::Arc<pi_walker::fs::Dir>, usize)>,
+			/// walk follows no symlink below it, and the byte offset in `path`
+			/// where the walk-relative path starts (see [`Self::below_root`]).
+			beneath:    Option<(std::sync::Arc<pi_walker::fs::Dir>, usize)>,
 		}
 
 		impl WalkEntry {
@@ -394,7 +396,16 @@ pub mod matchers {
 			) -> Self {
 				let path = path.into();
 				let display = forward_slash_display(&path);
-				Self { fs, path, depth, follow, meta: OnceCell::new(), known_type: None, display, beneath: None }
+				Self {
+					fs,
+					path,
+					depth,
+					follow,
+					meta: OnceCell::new(),
+					known_type: None,
+					display,
+					beneath: None,
+				}
 			}
 
 			/// Record that a native walk following no symlink below its open
@@ -404,12 +415,19 @@ pub mod matchers {
 			/// without copying `rel`. The root itself (`rel` empty) is not
 			/// recorded.
 			#[must_use]
-			pub fn below_root(mut self, root: &std::sync::Arc<pi_walker::fs::Dir>, rel: &[u8]) -> Self {
+			pub fn below_root(
+				mut self,
+				root: &std::sync::Arc<pi_walker::fs::Dir>,
+				rel: &[u8],
+			) -> Self {
 				let path = self.path.as_os_str().as_encoded_bytes();
 				if !rel.is_empty() && path.len() > rel.len() {
 					let start = path.len() - rel.len();
 					debug_assert!(
-						path[start..].iter().zip(rel).all(|(&a, &b)| a == b || (b == b'/' && a == b'\\')),
+						path[start..]
+							.iter()
+							.zip(rel)
+							.all(|(&a, &b)| a == b || (b == b'/' && a == b'\\')),
 						"the walk's path ends with its walk-relative path",
 					);
 					self.beneath = Some((std::sync::Arc::clone(root), start));
@@ -765,7 +783,7 @@ pub mod matchers {
 				let fixed = self.args.len();
 				// The file ranges still to run, the next one last: a refused
 				// range gives way to its halves.
-				let mut pending = vec![fixed..args.len()];
+				let mut pending: Vec<_> = std::iter::once(fixed..args.len()).collect();
 				while let Some(files) = pending.pop() {
 					let argv = std::iter::once(command.get_program())
 						.chain(args[..fixed].iter().copied())
@@ -773,9 +791,9 @@ pub mod matchers {
 						.map(OsString::from)
 						.collect();
 					// `-exec ... +` runs in find's (the shell's) working directory;
-					// `-execdir` batches carry their directory. Only a refusal of the
-					// line as too long comes back as an error, to be split; any other
-					// is the shell's diagnostic and status 126.
+					// `-execdir` batches carry their directory. Only a refusal of
+					// the line as too long comes back as an error, to be split; any
+					// other is the shell's diagnostic and status 126.
 					let mut shell_command = ShellCommand::new(argv).too_long_as_error();
 					let line = line_bytes(shell_command.args());
 					if let Some(dir) = command.get_current_dir() {
@@ -795,7 +813,9 @@ pub mod matchers {
 								matcher_io.set_exit_code(1);
 							}
 						},
-						Err(e) if files.len() > 1 && too_long(&e, command, line, matcher_io.host().cwd()) => {
+						Err(e)
+							if files.len() > 1 && too_long(&e, command, line, matcher_io.host().cwd()) =>
+						{
 							let middle = files.start + files.len() / 2;
 							pending.push(middle..files.end);
 							pending.push(files.start..middle);
@@ -833,8 +853,15 @@ pub mod matchers {
 		/// Whether `error` is the system refusing `command`'s line of `line`
 		/// bytes as too long ([`command_line_too_long`]), for a command find
 		/// runs from `cwd`: in it, or in the directory of its `-execdir` batch.
-		fn too_long(error: &std::io::Error, command: &argmax::Command, line: usize, cwd: &Path) -> bool {
-			let dir = command.get_current_dir().map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
+		fn too_long(
+			error: &std::io::Error,
+			command: &argmax::Command,
+			line: usize,
+			cwd: &Path,
+		) -> bool {
+			let dir = command
+				.get_current_dir()
+				.map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
 			command_line_too_long(error, Path::new(command.get_program()), line, &dir)
 		}
 
@@ -4974,7 +5001,8 @@ pub mod matchers {
 									let utf8 = crate::locale::ctype_is_utf8(host);
 									let quoted = crate::locale::gnu_quote(utf8, args[i + 1]);
 									return Err(From::from(format!(
-										"find: I cannot figure out how to interpret {quoted} as a date or time"
+										"find: I cannot figure out how to interpret {quoted} as a date or \
+										 time"
 									)));
 								};
 								i += 1;
@@ -5321,9 +5349,10 @@ async fn process_dir_walk_request(
 			while let Some(event) = tree.next().await {
 				match event {
 					pi_walker::walk::Event::Entry(entry) => {
-						let mut walk_entry =
+						let walk_entry =
 							WalkEntry::new(Arc::clone(&fs), entry.abs.to_path_buf(), entry.depth, config.follow)
 								.with_listed_type(entry.file_type);
+						let mut walk_entry = walk_entry;
 						// A native walk that follows no symlink below the root
 						// reaches its entries below the root's handle (`-delete`).
 						if let Some(root) = entry.root_dir.filter(|_| layer.is_native()) {
@@ -5634,7 +5663,9 @@ mod tests {
 		fs::read_dir("/proc/self/fd")
 			.expect("/proc/self/fd")
 			.flatten()
-			.filter(|fd| fs::metadata(fd.path()).is_ok_and(|m| m.dev() == file.dev() && m.ino() == file.ino()))
+			.filter(|fd| {
+				fs::metadata(fd.path()).is_ok_and(|m| m.dev() == file.dev() && m.ino() == file.ino())
+			})
 			.count()
 	}
 
@@ -5659,9 +5690,11 @@ mod tests {
 		let (_dir, root) = fixture();
 		let target_path = root.join("out");
 		let target = target_path.to_string_lossy().into_owned();
-		// SAFETY: a fresh path below the temporary test directory.
 		assert_eq!(
-			unsafe { libc::mkfifo(std::ffi::CString::new(target.as_bytes()).unwrap().as_ptr(), 0o600) },
+			// SAFETY: a fresh path below the temporary test directory.
+			unsafe {
+				libc::mkfifo(std::ffi::CString::new(target.as_bytes()).unwrap().as_ptr(), 0o600)
+			},
 			0
 		);
 		use std::os::unix::fs::OpenOptionsExt;
@@ -5670,7 +5703,10 @@ mod tests {
 			.custom_flags(libc::O_NONBLOCK)
 			.open(&target_path)
 			.unwrap();
-		let mut writer = fs::OpenOptions::new().write(true).open(&target_path).unwrap();
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.open(&target_path)
+			.unwrap();
 		// SAFETY: F_GETPIPE_SZ takes no argument; `writer` owns this fd.
 		let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
 		let capacity = usize::try_from(capacity).expect("F_GETPIPE_SZ");
@@ -5678,9 +5714,12 @@ mod tests {
 		let (done, finished) = channel();
 		let action = action.to_owned();
 		let label = action.clone();
-		let fifo = target_path.clone();
+		let fifo = target_path;
 		std::thread::spawn(move || {
-			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap();
 			let result = runtime.block_on(async {
 				let args = vec![".".to_string(), action, target];
 				let run = run(&root, &args);
@@ -5734,7 +5773,9 @@ mod tests {
 		let _chain = crate::deep_tree::RemoveTree(root.join("deep"));
 		let depth = 200;
 		crate::deep_tree::dir_chain(&root.join("deep"), depth);
-		let leaf = (0..depth).fold(PathBuf::from("deep"), |path, _| path.join("d")).join("f");
+		let leaf = (0..depth)
+			.fold(PathBuf::from("deep"), |path, _| path.join("d"))
+			.join("f");
 		fs::write(root.join(&leaf), b"x").unwrap();
 
 		let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -5860,8 +5901,23 @@ mod tests {
 	/// stderr, and the files of each line, in order
 	/// ([`crate::host::lines_run`]).
 	#[cfg(target_os = "linux")]
-	async fn files_run(root: &std::path::Path, env: &[(&str, &str)]) -> (i32, String, Vec<Vec<String>>) {
-		let argv = ["find", "many", "-type", "f", "-exec", "/bin/sh", "-c", crate::host::SHOW_ARGS, "sh", "{}", "+"];
+	async fn files_run(
+		root: &std::path::Path,
+		env: &[(&str, &str)],
+	) -> (i32, String, Vec<Vec<String>>) {
+		let argv = [
+			"find",
+			"many",
+			"-type",
+			"f",
+			"-exec",
+			"/bin/sh",
+			"-c",
+			crate::host::SHOW_ARGS,
+			"sh",
+			"{}",
+			"+",
+		];
 		let (code, out, err) = crate::host::run_extra(&argv, "", root, env).await;
 		let ran = crate::host::lines_run(&out)
 			.into_iter()
@@ -5892,15 +5948,20 @@ mod tests {
 		let (_dir, root) = fixture();
 		fs::create_dir(root.join("many")).unwrap();
 		// More file arguments, of about 260 bytes each, than one line holds.
+		// SAFETY: `sysconf` reads a system limit and has no preconditions.
 		let count = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize / 250;
 		for i in 0..count {
 			fs::write(root.join("many").join(format!("{i:06}{}", "f".repeat(240))), b"").unwrap();
 		}
 		// The lines find builds, from `echo`, which runs in-process: no exec
 		// limit refuses it.
-		let (code, out, err) =
-			crate::host::run_extra(&["find", "many", "-type", "f", "-exec", "echo", "{}", "+"], "", &root, &[])
-				.await;
+		let (code, out, err) = crate::host::run_extra(
+			&["find", "many", "-type", "f", "-exec", "echo", "{}", "+"],
+			"",
+			&root,
+			&[],
+		)
+		.await;
 		assert_eq!((code, err.as_str()), (0, ""));
 		let echoed: Vec<Vec<&str>> = out.lines().map(|line| line.split(' ').collect()).collect();
 		// A full line for this command holds as many files, or one fewer: its
@@ -5924,44 +5985,43 @@ mod tests {
 		// Past libtest's capture, so a passing run's log says which it saw.
 		use std::io::Write as _;
 		let mut said = std::io::stderr().lock();
-		match crate::host::exec_refusal(&line, &env, &root) {
-			Some(errno) => {
-				assert!(
-					ran[0].len() + 1 < full,
-					"{limits}: the kernel refuses the full line, which was not split: {} of about {full} files ran first",
-					ran[0].len()
-				);
-				let mut pieces = 0;
-				assert!(
-					ran.iter().any(|line| {
-						pieces += line.len();
-						pieces + 1 >= full && pieces <= full
-					}),
-					"the first lines run are not the pieces of the refused one"
-				);
-				let _ = writeln!(
-					said,
-					"{limits}: the kernel refused the full line of {full} files ({strings} bytes of strings, with a \
-					 {}-byte variable find does not count) with {}, and find ran it as halves",
-					pad.len(),
-					std::io::Error::from_raw_os_error(errno)
-				);
-			},
-			None => {
-				assert!(
-					ran[0].len() + 1 >= full,
-					"{limits}: the kernel runs the full line, so find must run it whole: {} of about {full} files ran \
-					 first",
-					ran[0].len()
-				);
-				let _ = writeln!(
-					said,
-					"{limits}: the kernel ran the full line of {full} files ({strings} bytes of strings, with a \
-					 {}-byte variable find does not count) whole: it counts less than find does (gVisor counts the \
-					 environment apart and no pointers), so nothing was split",
-					pad.len()
-				);
-			},
+		if let Some(errno) = crate::host::exec_refusal(&line, &env, &root) {
+			assert!(
+				ran[0].len() + 1 < full,
+				"{limits}: the kernel refuses the full line, which was not split: {} of about {full} \
+				 files ran first",
+				ran[0].len()
+			);
+			let mut pieces = 0;
+			assert!(
+				ran.iter().any(|line| {
+					pieces += line.len();
+					pieces + 1 >= full && pieces <= full
+				}),
+				"the first lines run are not the pieces of the refused one"
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel refused the full line of {full} files ({strings} bytes of \
+				 strings, with a {}-byte variable find does not count) with {}, and find ran it as \
+				 halves",
+				pad.len(),
+				std::io::Error::from_raw_os_error(errno)
+			);
+		} else {
+			assert!(
+				ran[0].len() + 1 >= full,
+				"{limits}: the kernel runs the full line, so find must run it whole: {} of about \
+				 {full} files ran first",
+				ran[0].len()
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel ran the full line of {full} files ({strings} bytes of strings, \
+				 with a {}-byte variable find does not count) whole: it counts less than find does \
+				 (gVisor counts the environment apart and no pointers), so nothing was split",
+				pad.len()
+			);
 		}
 	}
 
@@ -5973,11 +6033,13 @@ mod tests {
 		fs::create_dir(root.join("many")).unwrap();
 		fs::write(root.join("many/only"), b"").unwrap();
 		// An environment as large as the whole limit leaves no room for any line.
+		// SAFETY: `sysconf` reads a system limit and has no preconditions.
 		let pad = "x".repeat(unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize);
 		let (code, err, ran) = files_run(&root, &[("FIND_TEST_PAD", &pad)]).await;
 		assert_eq!((code, ran.len()), (1, 0), "{err}");
 		// `E2BIG`'s words, or `ENAMETOOLONG`'s, which GKE Sandbox (gVisor) says.
-		let refused = err.matches("Argument list too long").count() + err.matches("File name too long").count();
+		let refused =
+			err.matches("Argument list too long").count() + err.matches("File name too long").count();
 		assert_eq!(refused, 1, "{err}");
 	}
 
@@ -5988,7 +6050,11 @@ mod tests {
 	/// 4,100 bytes comes before the files, so every line is longer than
 	/// `_POSIX_ARG_MAX`.
 	#[cfg(unix)]
-	async fn refused_above(most: usize, errno: i32, pad: bool) -> (i32, String, Vec<usize>, Vec<String>) {
+	async fn refused_above(
+		most: usize,
+		errno: i32,
+		pad: bool,
+	) -> (i32, String, Vec<usize>, Vec<String>) {
 		let (_dir, root) = fixture();
 		fs::create_dir(root.join("many")).unwrap();
 		for n in 1..=10 {
@@ -6004,7 +6070,9 @@ mod tests {
 		let (code, _, err) =
 			crate::host::run_extra_with(&argv, "", &root, &[], |_, _, _, _| Box::new(runner)).await;
 		let mut seen = std::mem::take(&mut *seen.lock());
-		seen.ran.sort_by_key(|path| path["many/".len()..].parse::<u32>().unwrap());
+		seen
+			.ran
+			.sort_by_key(|path| path["many/".len()..].parse::<u32>().unwrap());
 		(code, err, seen.tried, seen.ran)
 	}
 
@@ -6024,7 +6092,11 @@ mod tests {
 			assert_eq!(ran, files, "errno {errno}, pad {pad}");
 		}
 		let (code, err, tried, ran) = refused_above(3, libc::ENAMETOOLONG, false).await;
-		assert_eq!((code, err.as_str(), tried.as_slice()), (1, "", &[10][..]), "a short line's ENAMETOOLONG");
+		assert_eq!(
+			(code, err.as_str(), tried.as_slice()),
+			(1, "", &[10][..]),
+			"a short line's ENAMETOOLONG"
+		);
 		assert!(ran.is_empty(), "{ran:?}");
 	}
 
@@ -6057,7 +6129,8 @@ mod tests {
 			let argv = ["find", "one", "-type", "f", "-exec", "true", "{}", "+"];
 			let env = [("LC_ALL", locale)];
 			let (code, _, err) =
-				crate::host::run_extra_with(&argv, "", &root, &env, |_, _, _, _| Box::new(runner)).await;
+				crate::host::run_extra_with(&argv, "", &root, &env, |_, _, _, _| Box::new(runner))
+					.await;
 			let said = format!("find: {open}true{close}: Argument list too long\n");
 			assert_eq!((code, err), (1, said), "LC_ALL={locale}");
 			let (code, _, err) =
@@ -6411,14 +6484,18 @@ mod tests {
 		let err = capture.err();
 		assert!(tree.swapped(), "the swap ran");
 		assert!(tree.outside.join("decoy.txt").exists(), "removed through the swapped link: {err:?}");
-		assert!(tree.parked.join("decoy.txt").exists(), "removed the listed file another way: {err:?}");
+		assert!(
+			tree.parked.join("decoy.txt").exists(),
+			"removed the listed file another way: {err:?}"
+		);
 		// The swapped directory is refused as a symlink (`ELOOP`) or, opened
 		// as a directory without following it, as not one (`ENOTDIR`).
 		let refused = ["Not a directory", "Too many levels of symbolic links"]
 			.map(|reason| format!("find: cannot delete 'root/sub/decoy.txt': {reason}\n"));
 		assert!(code == 1 && refused.contains(&err), "{code} {err:?}");
 		let (code, capture) =
-			run_async_util::<Find>(&["-L", "root", "-name", "decoy.txt", "-delete"], "", &tree.base).await;
+			run_async_util::<Find>(&["-L", "root", "-name", "decoy.txt", "-delete"], "", &tree.base)
+				.await;
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		assert!(!tree.outside.join("decoy.txt").exists(), "-L removes through the link");
 	}
@@ -6474,10 +6551,14 @@ mod tests {
 			}
 		}
 		eprintln!(
-			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping root: {escapes} removed a file outside the tree",
+			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping root: {escapes} removed a \
+			 file outside the tree",
 			piece + 1
 		);
-		assert_eq!(escapes, 0, "find -delete removed files outside the operand through a swapped root");
+		assert_eq!(
+			escapes, 0,
+			"find -delete removed files outside the operand through a swapped root"
+		);
 	}
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]

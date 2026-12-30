@@ -39,8 +39,8 @@ use uucore::{
 
 use crate::{
 	file_backup::{
-		backup_display, backup_is_source, backup_path, determine_backup_mode, determine_backup_suffix, same_entry,
-		same_file, source_is_destination_backup,
+		backup_display, backup_is_source, backup_path, determine_backup_mode,
+		determine_backup_suffix, same_entry, same_file, source_is_destination_backup,
 	},
 	host::{Host, Utility, format_usage, matches_parser, strip_errno},
 	progress::stderr_draw_target,
@@ -300,9 +300,10 @@ impl CopyDebug {
 		reflink:          OffloadReflinkDebug::Yes,
 		sparse_detection: SparseDebug::Unknown,
 	};
+
 	/// A copy that failed before it moved any data: GNU reports what it
 	/// never reached as unknown, and a refused clone as unsupported.
-	fn failed(clone_refused: bool, reflink_mode: ReflinkMode) -> Self {
+	const fn failed(clone_refused: bool, reflink_mode: ReflinkMode) -> Self {
 		Self {
 			offload:          OffloadReflinkDebug::Unknown,
 			reflink:          match reflink_mode {
@@ -750,8 +751,11 @@ fn cp_main(matches: &ArgMatches, host: &mut Host) -> CopyResult<()> {
 
 	// -T makes the last operand the destination itself, a directory too; the
 	// copy then decides what a directory there takes (`copy.c`).
-	let target_type =
-		if options.no_target_dir { TargetType::File } else { TargetType::determine(host, &sources, &target) };
+	let target_type = if options.no_target_dir {
+		TargetType::File
+	} else {
+		TargetType::determine(host, &sources, &target)
+	};
 	options.two_operands = matches!(target_type, TargetType::File);
 	copy(host, &sources, &target, target_type, &options)
 }
@@ -1138,7 +1142,7 @@ impl Options {
 
 	/// Whether each existing destination is removed before it is opened,
 	/// with or without `-i`, as GNU's `--remove-destination` does.
-	fn remove_destination(&self) -> bool {
+	const fn remove_destination(&self) -> bool {
 		matches!(
 			self.overwrite,
 			OverwriteMode::Clobber(ClobberMode { remove_destination: true, .. })
@@ -1148,7 +1152,7 @@ impl Options {
 
 	/// `-f`: whether a destination that cannot be opened is removed and
 	/// opened again.
-	fn unlink_after_failed_open(&self) -> bool {
+	const fn unlink_after_failed_open(&self) -> bool {
 		matches!(
 			self.overwrite,
 			OverwriteMode::Clobber(ClobberMode { force: true, .. })
@@ -1454,8 +1458,7 @@ fn copy_operand(
 	options: &Options,
 ) -> CopyResult<()> {
 	let filesystem = host.fs().clone();
-	let dest_path = construct_dest_path(host, source, target, target_type, options);
-	let dest = dest_path.as_deref().unwrap_or(target).to_path_buf();
+	let dest = construct_dest_path(host, source, target, target_type, options);
 	let dest_fs = host.resolve(&dest);
 	let source_fs = host.resolve(source);
 
@@ -1478,7 +1481,7 @@ fn copy_operand(
 		}
 	}
 
-	copy_source(host, state, source, target, dest_path, options)?;
+	copy_source(host, state, source, target, dest.clone(), options)?;
 	state.copied_destinations.insert(dest);
 	Ok(())
 }
@@ -1508,10 +1511,10 @@ fn construct_dest_path(
 	target: &Path,
 	target_type: TargetType,
 	options: &Options,
-) -> CopyResult<PathBuf> {
+) -> PathBuf {
 	let target_is_dir = host.fs().is_dir(host.resolve(target));
 
-	Ok(match target_type {
+	match target_type {
 		TargetType::Directory => {
 			if options.parents {
 				join_path(target, &parents_relative(source))
@@ -1526,7 +1529,7 @@ fn construct_dest_path(
 			}
 		},
 		TargetType::File => target.to_path_buf(),
-	})
+	}
 }
 
 /// Copies `source` into `target`: a directory recursively, anything else as
@@ -1536,7 +1539,7 @@ fn copy_source(
 	state: &mut CopyState,
 	source: &Path,
 	target: &Path,
-	dest: CopyResult<PathBuf>,
+	dest: PathBuf,
 	options: &Options,
 ) -> CopyResult<()> {
 	let filesystem = host.fs().clone();
@@ -1547,8 +1550,11 @@ fn copy_source(
 		return copy_directory(host, state, source, target, options);
 	}
 
-	let dest = dest?;
-	let created = if options.parents { make_parent_dirs(host, state, source, &dest, options)? } else { Vec::new() };
+	let created = if options.parents {
+		make_parent_dirs(host, state, source, &dest, options)?
+	} else {
+		Vec::new()
+	};
 	let result = copy_file(host, state, source, &dest, options, true, None);
 	if options.parents {
 		for (x, y) in aligned_ancestors(source, &dest) {
@@ -1728,11 +1734,12 @@ fn copy_extended_attrs(
 
 	let readonly = if written.is_none() && !owner_privileges() {
 		let metadata = filesystem.symlink_metadata(dest)?;
-		Some(metadata.permissions()).filter(|permissions| !metadata.is_symlink() && permissions.readonly())
+		Some(metadata.permissions())
+			.filter(|permissions| !metadata.is_symlink() && permissions.readonly())
 	} else {
 		None
 	};
-	if let Some(mut permissions) = readonly.clone() {
+	if let Some(mut permissions) = readonly {
 		permissions.set_readonly(false);
 		filesystem.set_permissions(dest, permissions)?;
 	}
@@ -1746,24 +1753,29 @@ fn copy_extended_attrs(
 
 	let copied = names.iter().try_for_each(|name| {
 		match filesystem.get_xattr(source, name, follow_source)? {
-			Some(value) => match written.and_then(|file| set_handle_xattr(file, name, &value)) {
-				Some(set) => set,
-				None => filesystem.set_xattr(dest, name, &value, false),
+			Some(value) => {
+				#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+				if let Some(file) = written {
+					return set_handle_xattr(file, name, &value);
+				}
+				filesystem.set_xattr(dest, name, &value, false)
 			},
 			None => Ok(()),
 		}
 	});
 
-	let mut restored = Ok(());
-	if readonly.is_some() {
-		restored = filesystem.symlink_metadata(dest).and_then(|metadata| {
+	let mut restored = if readonly.is_some() {
+		filesystem.symlink_metadata(dest).and_then(|metadata| {
 			let mut permissions = metadata.permissions();
 			permissions.set_readonly(true);
 			filesystem.set_permissions(dest, permissions)
-		});
-	}
+		})
+	} else {
+		Ok(())
+	};
 	if let (Some(file), Some(mode)) = (written, written_mode) {
-		restored = restored.and(set_handle_mode(file, mode));
+		let given_back = set_handle_mode(file, mode);
+		restored = restored.and(given_back);
 	}
 
 	copied.and(restored)
@@ -1787,31 +1799,29 @@ fn owned_read_only_mode(file: &std::fs::File) -> io::Result<Option<u32>> {
 }
 
 /// Sets the extended attribute `name` of the host file `file` through its
-/// descriptor (`fsetxattr`), as GNU's `attr_copy_fd` does; `None` where the
-/// platform has no such call, for the caller to set it by name.
-fn set_handle_xattr(file: &std::fs::File, name: &std::ffi::OsStr, value: &[u8]) -> Option<io::Result<()>> {
-	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-	{
-		use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
+/// descriptor (`fsetxattr`), as GNU's `attr_copy_fd` does, where the
+/// platform has such a call; elsewhere the caller sets it by name.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn set_handle_xattr(file: &std::fs::File, name: &std::ffi::OsStr, value: &[u8]) -> io::Result<()> {
+	use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
 
-		let name = match std::ffi::CString::new(name.as_bytes()) {
-			Ok(name) => name,
-			Err(error) => return Some(Err(io::Error::from(error))),
-		};
-		// SAFETY: the descriptor is borrowed from a live file, `name` is
-		// NUL-terminated, and `value` is valid for `value.len()` bytes; the
-		// kernel retains none of them.
-		#[cfg(any(target_os = "linux", target_os = "android"))]
-		let set = unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
-		// SAFETY: as above; position 0 and no options.
-		#[cfg(target_os = "macos")]
-		let set = unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
-		Some(if set == 0 { Ok(()) } else { Err(io::Error::last_os_error()) })
-	}
-	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-	{
-		let _ = (file, name, value);
-		None
+	let name = std::ffi::CString::new(name.as_bytes())?;
+	// SAFETY: the descriptor is borrowed from a live file, `name` is
+	// NUL-terminated, and `value` is valid for `value.len()` bytes; the
+	// kernel retains none of them.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	let set = unsafe {
+		libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+	};
+	// SAFETY: as above; position 0 and no options.
+	#[cfg(target_os = "macos")]
+	let set = unsafe {
+		libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0)
+	};
+	if set == 0 {
+		Ok(())
+	} else {
+		Err(io::Error::last_os_error())
 	}
 }
 
@@ -1931,8 +1941,15 @@ fn copy_attributes(
 	// special file made anew gets no mode past it, as GNU's `copy_internal`
 	// returns there, and only its times (GNU sets them first).
 	let xattrs = handle_preserve(host, attributes.xattr, || {
-		copy_extended_attrs(&filesystem, &source_fs, &dest_fs, follow_source, skip_selinux_xattr, dest_facts.written)
-			.map_err(|e| CpError::IoErrContext(e, format!("setting attributes for {}", dest.quote())))
+		copy_extended_attrs(
+			&filesystem,
+			&source_fs,
+			&dest_fs,
+			follow_source,
+			skip_selinux_xattr,
+			dest_facts.written,
+		)
+		.map_err(|e| CpError::IoErrContext(e, format!("setting attributes for {}", dest.quote())))
 	});
 	if !dest_facts.stops_at_attributes || xattrs.is_ok() {
 		set_then_mode(&filesystem, &dest_fs);
@@ -1940,12 +1957,19 @@ fn copy_attributes(
 		handle_preserve(host, mode, || {
 			// The seam where a test makes the mode fail.
 			#[cfg(all(test, unix))]
-			crate::host::fault(&dest_fs)
-				.map_err(|e| CpError::IoErrContext(e, format!("preserving permissions for {}", dest.quote())))?;
+			crate::host::fault(&dest_fs).map_err(|e| {
+				CpError::IoErrContext(e, format!("preserving permissions for {}", dest.quote()))
+			})?;
 			// chmod cannot change a symbolic link, and every link has the same
 			// permissions anyway.
 			if !dest_is_symlink && !mode_in_place {
-				set_mode(&filesystem, &dest_fs, dest, source_metadata.permissions(), dest_facts.written)?;
+				set_mode(
+					&filesystem,
+					&dest_fs,
+					dest,
+					source_metadata.permissions(),
+					dest_facts.written,
+				)?;
 			}
 			Ok(())
 		})
@@ -2063,7 +2087,9 @@ fn symlink_file(
 ) -> CopyResult<()> {
 	let filesystem = host.fs().clone();
 	let dest_fs = host.resolve(dest);
-	link_over(&filesystem, &dest_fs, replace, |at| filesystem.symlink_with(target, at, kind)).map_err(|e| {
+	let linked =
+		link_over(&filesystem, &dest_fs, replace, |at| filesystem.symlink_with(target, at, kind));
+	linked.map_err(|e| {
 		CpError::IoErrContext(
 			e,
 			format!("cannot create symbolic link {} to {}", dest.quote(), target.quote()),
@@ -2090,7 +2116,9 @@ fn link_over(
 		Err(error) if replace && error.kind() == io::ErrorKind::AlreadyExists => {},
 		made => return made,
 	}
-	let dir = parent_path(dest_fs).filter(|parent| !parent.is_empty()).unwrap_or_else(|| Path::new("."));
+	let dir = parent_path(dest_fs)
+		.filter(|parent| !parent.is_empty())
+		.unwrap_or_else(|| Path::new("."));
 	let options = pi_vfs::TempOptions::new().prefix("Cu").random_len(16);
 	for _ in 0..100 {
 		// The file `create_temp` makes reserves a name no entry has; the link
@@ -2099,7 +2127,7 @@ fn link_over(
 		file.close()?;
 		filesystem.remove_file(&temp)?;
 		match make(&temp) {
-			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(error) => return Err(error),
 			Ok(()) => {
 				let renamed = filesystem.rename(&temp, dest_fs);
@@ -2119,14 +2147,22 @@ fn context_for(src: &Path, dest: &Path) -> String {
 
 /// Names beside `path` for a new entry that will be renamed over it.
 fn names_beside(path: &Path) -> impl Iterator<Item = PathBuf> {
-	let dir = parent_path(path).unwrap_or(Path::new(".")).to_path_buf();
-	(0..100).map(move |attempt| child_path(&dir, format!(".cp-backup.{}.{attempt}", std::process::id()).as_ref()))
+	let dir = parent_path(path)
+		.unwrap_or_else(|| Path::new("."))
+		.to_path_buf();
+	(0..100).map(move |attempt| {
+		child_path(&dir, format!(".cp-backup.{}.{attempt}", std::process::id()).as_ref())
+	})
 }
 
 /// Makes an entry at `path` with `make`: at `path` itself when nothing is
 /// there, else at a name beside it, renamed over what `path` holds, so that
 /// is replaced, never written through.
-fn replace_entry(filesystem: &BlockingFs, path: &Path, make: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+fn replace_entry(
+	filesystem: &BlockingFs,
+	path: &Path,
+	make: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
 	match make(path) {
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 		made => return made,
@@ -2181,7 +2217,10 @@ fn back_up_own_entry(
 	let source_fs = host.resolve(source);
 	let follow = options.dereference(source_in_command_line);
 	let shown = backup_display(dest, backup);
-	if filesystem.symlink_metadata(backup).is_ok_and(|metadata| metadata.is_dir()) {
+	if filesystem
+		.symlink_metadata(backup)
+		.is_ok_and(|metadata| metadata.is_dir())
+	{
 		return Err(overwrite_directory(&shown, source));
 	}
 	let refuse_same_file = |follow_backup: bool| {
@@ -2209,15 +2248,20 @@ fn back_up_own_entry(
 			} else {
 				source_fs.clone()
 			};
-			replace_entry(&filesystem, backup, |at| filesystem.hard_link(&original, at)).map_err(|e| {
-				CpError::IoErrContext(
-					e,
-					format!("cannot create hard link {} to {}", shown.quote(), source.quote()),
-				)
-			})?;
+			replace_entry(&filesystem, backup, |at| filesystem.hard_link(&original, at)).map_err(
+				|e| {
+					CpError::IoErrContext(
+						e,
+						format!("cannot create hard link {} to {}", shown.quote(), source.quote()),
+					)
+				},
+			)?;
 		},
 		CopyMode::SymLink => {
-			if !source.is_absolute() && !is_virtual_path(source) && !dest_in_working_directory(host, &shown) {
+			if !source.is_absolute()
+				&& !is_virtual_path(source)
+				&& !dest_in_working_directory(host, &shown)
+			{
 				return Err(CpError::Error(format!(
 					"{}: can make relative symbolic links only in current directory",
 					shown.maybe_quote()
@@ -2247,8 +2291,9 @@ fn back_up_own_entry(
 			let target = filesystem.read_link(&source_fs).map_err(|e| {
 				CpError::IoErrContext(e, format!("cannot read symbolic link {}", source.quote()))
 			})?;
-			replace_entry(&filesystem, backup, |at| filesystem.symlink(&target, at))
-				.map_err(|e| CpError::IoErrContext(e, format!("cannot create symbolic link {}", shown.quote())))?;
+			replace_entry(&filesystem, backup, |at| filesystem.symlink(&target, at)).map_err(|e| {
+				CpError::IoErrContext(e, format!("cannot create symbolic link {}", shown.quote()))
+			})?;
 			// `-p` gives the copied link the link's own times, as `copy_link`
 			// does for any link it copies.
 			copy_attributes(
@@ -2294,7 +2339,8 @@ fn copy_into_backup(
 ) -> CopyResult<()> {
 	let filesystem = host.fs().clone();
 	let shown = backup_display(dest, backup);
-	let cannot_create = |e| CpError::IoErrContext(e, format!("cannot create regular file {}", shown.quote()));
+	let cannot_create =
+		|e| CpError::IoErrContext(e, format!("cannot create regular file {}", shown.quote()));
 	let source_file = filesystem.open(host.resolve(source)).map_err(|e| {
 		CpError::IoErrContext(e, format!("cannot open {} for reading", source.quote()))
 	})?;
@@ -2302,7 +2348,9 @@ fn copy_into_backup(
 		.metadata()
 		.map_err(|e| CpError::IoErrContext(e, format!("cannot stat {}", source.quote())))?;
 	let mode = source_metadata.permissions().mode() & 0o777;
-	let create = |at: &Path| filesystem.open_with(at, OpenOptions::new().write(true).create_new(true).mode(mode));
+	let create = |at: &Path| {
+		filesystem.open_with(at, OpenOptions::new().write(true).create_new(true).mode(mode))
+	};
 	let existing = filesystem.symlink_metadata(backup);
 	// GNU refuses a link at `a~` that leads to a directory or nowhere, and
 	// reports any other failure to read where it leads (`cannot stat`), with
@@ -2356,7 +2404,10 @@ fn copy_into_backup(
 					Ok(()) => {},
 					Err(error) if error.kind() == io::ErrorKind::NotFound => {},
 					Err(error) => {
-						return Err(CpError::IoErrContext(error, format!("cannot remove {}", shown.quote())));
+						return Err(CpError::IoErrContext(
+							error,
+							format!("cannot remove {}", shown.quote()),
+						));
 					},
 				}
 				(create(backup).map_err(cannot_create)?, None)
@@ -2371,13 +2422,18 @@ fn copy_into_backup(
 				}
 				match filesystem.open_with(backup, &open) {
 					Ok(file) => (file, None),
-					Err(error) if !options.unlink_after_failed_open() => return Err(cannot_create(error)),
+					Err(error) if !options.unlink_after_failed_open() => {
+						return Err(cannot_create(error));
+					},
 					Err(_) => {
 						match filesystem.remove_file(backup) {
 							Ok(()) => {},
 							Err(error) if error.kind() == io::ErrorKind::NotFound => {},
 							Err(error) => {
-								return Err(CpError::IoErrContext(error, format!("cannot remove {}", shown.quote())));
+								return Err(CpError::IoErrContext(
+									error,
+									format!("cannot remove {}", shown.quote()),
+								));
 							},
 						}
 						// The seam where a test puts an entry back at the backup
@@ -2399,7 +2455,8 @@ fn copy_into_backup(
 	};
 	let made = written
 		.and_then(|()| {
-			file.close()
+			file
+				.close()
 				.map_err(|e| CpError::IoErrContext(e, format!("failed to close {}", shown.quote())))
 		})
 		.and_then(|()| match &temp {
@@ -2493,7 +2550,13 @@ fn is_symlink_loop(filesystem: &BlockingFs, path: &Path) -> bool {
 /// names the same string, and a destination `stat` reads as a regular file.
 /// A FIFO, a device or a link to nothing that is its own destination is not
 /// turned.
-fn converts_to_backup(filesystem: &BlockingFs, source: &Path, dest: &Path, dest_fs: &Path, options: &Options) -> bool {
+fn converts_to_backup(
+	filesystem: &BlockingFs,
+	source: &Path,
+	dest: &Path,
+	dest_fs: &Path,
+	options: &Options,
+) -> bool {
 	options.two_operands
 		&& options.backup != BackupMode::None
 		&& options.unlink_after_failed_open()
@@ -2520,7 +2583,8 @@ fn renames_the_followed_source(
 	options: &Options,
 	source_in_command_line: bool,
 ) -> bool {
-	(options.backup != BackupMode::None && !converts_to_backup(filesystem, source, dest, dest_fs, options)
+	(options.backup != BackupMode::None
+		&& !converts_to_backup(filesystem, source, dest, dest_fs, options)
 		|| options.backup == BackupMode::None && options.remove_destination())
 		&& options.dereference(source_in_command_line)
 		&& filesystem.is_symlink(source_fs)
@@ -2541,7 +2605,15 @@ fn loses_the_followed_source(
 	source_in_command_line: bool,
 ) -> bool {
 	options.copy_mode != CopyMode::SymLink
-		&& renames_the_followed_source(filesystem, source, dest, source_fs, dest_fs, options, source_in_command_line)
+		&& renames_the_followed_source(
+			filesystem,
+			source,
+			dest,
+			source_fs,
+			dest_fs,
+			options,
+			source_in_command_line,
+		)
 }
 
 /// Decide whether source and destination files are the same and
@@ -2560,8 +2632,8 @@ fn is_forbidden_to_copy_to_same_file(
 ) -> bool {
 	let source_is_symlink = filesystem.is_symlink(source_fs);
 	let dest_is_symlink = filesystem.is_symlink(dest_fs);
-	// only disable dereference if both source and dest is symlink and dereference
-	// flag is disabled
+	// only disable dereference if both source and dest is symlink and
+	// dereference flag is disabled
 	let dereference_to_compare =
 		options.dereference(source_in_command_line) || (!source_is_symlink || !dest_is_symlink);
 	if !paths_refer_to_same_file(filesystem, source_fs, dest_fs, dereference_to_compare) {
@@ -2574,8 +2646,15 @@ fn is_forbidden_to_copy_to_same_file(
 		// `d/a`, are the same file.
 		if source.as_os_str() != dest.as_os_str()
 			&& same_entry(filesystem, source_fs, dest_fs)
-			&& !renames_the_followed_source(filesystem, source, dest, source_fs, dest_fs, options, source_in_command_line)
-		{
+			&& !renames_the_followed_source(
+				filesystem,
+				source,
+				dest,
+				source_fs,
+				dest_fs,
+				options,
+				source_in_command_line,
+			) {
 			return true;
 		}
 		// `-f` makes that backup, with or without `-i`, as GNU's does, where
@@ -2590,8 +2669,15 @@ fn is_forbidden_to_copy_to_same_file(
 		if options.unlink_after_failed_open()
 			&& source.as_os_str() == dest.as_os_str()
 			&& options.copy_mode != CopyMode::Link
-			&& !loses_the_followed_source(filesystem, source, dest, source_fs, dest_fs, options, source_in_command_line)
-		{
+			&& !loses_the_followed_source(
+				filesystem,
+				source,
+				dest,
+				source_fs,
+				dest_fs,
+				options,
+				source_in_command_line,
+			) {
 			return true;
 		}
 		if source_is_symlink && !options.dereference(source_in_command_line) {
@@ -2613,7 +2699,8 @@ fn is_forbidden_to_copy_to_same_file(
 	// this check.
 	if options.backup == BackupMode::None && options.remove_destination() {
 		if dest_is_symlink
-			&& (options.dereference(source_in_command_line) || !same_entry(filesystem, source_fs, dest_fs))
+			&& (options.dereference(source_in_command_line)
+				|| !same_entry(filesystem, source_fs, dest_fs))
 		{
 			return false;
 		}
@@ -2710,8 +2797,11 @@ fn handle_existing_dest(
 	// a backup is asked for. It backs up no directory in copy mode, so the
 	// create then fails on it (`copy.c`).
 	if own_backup.is_none() && !options.move_mode {
-		let existing =
-			if dest_by_lstat { filesystem.symlink_metadata(&dest_fs) } else { filesystem.metadata(&dest_fs) };
+		let existing = if dest_by_lstat {
+			filesystem.symlink_metadata(&dest_fs)
+		} else {
+			filesystem.metadata(&dest_fs)
+		};
 		if existing.is_ok_and(|metadata| metadata.is_dir()) {
 			if options.backup == BackupMode::None {
 				return Err(overwrite_directory(dest, source));
@@ -2719,9 +2809,21 @@ fn handle_existing_dest(
 			return Ok((None, false));
 		}
 	}
-	if loses_the_followed_source(&filesystem, source, dest, &source_fs, &dest_fs, options, source_in_command_line) {
+	if loses_the_followed_source(
+		&filesystem,
+		source,
+		dest,
+		&source_fs,
+		&dest_fs,
+		options,
+		source_in_command_line,
+	) {
 		return Err(CpError::Error(if options.copy_mode == CopyMode::Link {
-			format!("cannot create hard link {} to {}: No such file or directory", dest.quote(), source.quote())
+			format!(
+				"cannot create hard link {} to {}: No such file or directory",
+				dest.quote(),
+				source.quote()
+			)
 		} else {
 			format!("cannot open {} for reading: No such file or directory", source.quote())
 		}));
@@ -2769,7 +2871,12 @@ fn handle_existing_dest(
 		// to when cp follows it, would replace what cp is about to read.
 		// Another hard link of the source is another entry and is replaced,
 		// as GNU cp replaces it.
-		if backup_is_source(&filesystem, &source_fs, options.dereference(source_in_command_line), backup) {
+		if backup_is_source(
+			&filesystem,
+			&source_fs,
+			options.dereference(source_in_command_line),
+			backup,
+		) {
 			return Err(CpError::Error(format!(
 				"backing up {} might destroy source;  {} not copied",
 				dest.quote(),
@@ -2777,8 +2884,15 @@ fn handle_existing_dest(
 			)));
 		}
 		if same_entry(&filesystem, &source_fs, &dest_fs)
-			&& !renames_the_followed_source(&filesystem, source, dest, &source_fs, &dest_fs, options, source_in_command_line)
-		{
+			&& !renames_the_followed_source(
+				&filesystem,
+				source,
+				dest,
+				&source_fs,
+				&dest_fs,
+				options,
+				source_in_command_line,
+			) {
 			if !options.unlink_after_failed_open() {
 				// Without `-f` GNU backs the destination up by renaming it,
 				// which renames the source it follows: it then cannot open it,
@@ -2827,11 +2941,17 @@ fn handle_existing_dest(
 /// Returns the error to report. Where the rename back fails too, GNU reports
 /// the copy's error first and then `cannot un-backup`, so both are reported
 /// here, in that order, and an already reported failure is returned.
-fn un_backup(host: &mut Host, options: &Options, dest: &Path, backup: &Path, error: CpError) -> CpError {
+fn un_backup(
+	host: &mut Host,
+	options: &Options,
+	dest: &Path,
+	backup: &Path,
+	error: CpError,
+) -> CpError {
 	let dest_fs = host.resolve(dest);
 	let renamed = host.fs().rename(backup, &dest_fs);
 	match renamed {
-		Ok(_) => {
+		Ok(()) => {
 			if options.verbose {
 				let _ = writeln!(
 					host.stdout,
@@ -2844,7 +2964,10 @@ fn un_backup(host: &mut Host, options: &Options, dest: &Path, backup: &Path, err
 		},
 		Err(rename_error) => {
 			show_error_if_needed(host, &error);
-			show_error(host, CpError::IoErrContext(rename_error, format!("cannot un-backup {}", dest.quote())));
+			show_error(
+				host,
+				CpError::IoErrContext(rename_error, format!("cannot un-backup {}", dest.quote())),
+			);
 			CpError::NotAllFilesCopied
 		},
 	}
@@ -2924,13 +3047,19 @@ fn removed_before_written(
 		|| matches!(options.copy_mode, CopyMode::Link | CopyMode::SymLink)
 		|| options.backup != BackupMode::None
 		|| options.remove_destination();
-	let dest_metadata = if use_lstat { filesystem.symlink_metadata(&dest_fs) } else { filesystem.metadata(&dest_fs) };
+	let dest_metadata = if use_lstat {
+		filesystem.symlink_metadata(&dest_fs)
+	} else {
+		filesystem.metadata(&dest_fs)
+	};
 	let Ok(dest_metadata) = dest_metadata else {
 		return false;
 	};
 	// A hard link `-l` would make again to the same file is left as it is, as
 	// GNU returns before its removal (`copy.c` 9.4, lines 1758-1761).
-	if options.copy_mode == CopyMode::Link && are_hardlinks_to_same_file(filesystem, &source_fs, &dest_fs) {
+	if options.copy_mode == CopyMode::Link
+		&& are_hardlinks_to_same_file(filesystem, &source_fs, &dest_fs)
+	{
 		return false;
 	}
 	let never_follows = !options.dereference && !options.cli_dereference;
@@ -3065,12 +3194,13 @@ fn dest_in_working_directory(host: &Host, dest: &Path) -> bool {
 /// GNU's refusal of a relative `-s` link made outside the working directory
 /// (`copy.c`); `None` where the link can be made.
 fn relative_link_refused(host: &Host, source: &Path, dest: &Path) -> Option<CpError> {
-	(!source.is_absolute() && !is_virtual_path(source) && !dest_in_working_directory(host, dest)).then(|| {
-		CpError::Error(format!(
-			"{}: can make relative symbolic links only in current directory",
-			dest.maybe_quote()
-		))
-	})
+	(!source.is_absolute() && !is_virtual_path(source) && !dest_in_working_directory(host, dest))
+		.then(|| {
+			CpError::Error(format!(
+				"{}: can make relative symbolic links only in current directory",
+				dest.maybe_quote()
+			))
+		})
 }
 
 /// `-u`/`--update` on an existing destination, read as `existing` (stat or
@@ -3141,14 +3271,15 @@ fn handle_copy_mode(
 			} else {
 				source_fs
 			};
-			let replace =
-				options.unlink_after_failed_open() || matches!(options.overwrite, OverwriteMode::Interactive(_));
-			link_over(&filesystem, &dest_fs, replace, |at| filesystem.hard_link(&original, at)).map_err(|e| {
-				CpError::IoErrContext(
-					e,
-					format!("cannot create hard link {} to {}", dest.quote(), source.quote()),
-				)
-			})?;
+			let replace = options.unlink_after_failed_open()
+				|| matches!(options.overwrite, OverwriteMode::Interactive(_));
+			link_over(&filesystem, &dest_fs, replace, |at| filesystem.hard_link(&original, at))
+				.map_err(|e| {
+					CpError::IoErrContext(
+						e,
+						format!("cannot create hard link {} to {}", dest.quote(), source.quote()),
+					)
+				})?;
 		},
 		CopyMode::Copy => {
 			return copy_helper(host, state, source, dest, options, source_metadata, dest_metadata);
@@ -3157,7 +3288,14 @@ fn handle_copy_mode(
 			if let Some(refused) = relative_link_refused(host, source, dest) {
 				return Err(refused);
 			}
-			symlink_file(host, state, source, dest, SymlinkKind::Auto, options.unlink_after_failed_open())?;
+			symlink_file(
+				host,
+				state,
+				source,
+				dest,
+				SymlinkKind::Auto,
+				options.unlink_after_failed_open(),
+			)?;
 		},
 		CopyMode::AttrOnly => {
 			// GNU makes a link, and under -R without --copy-contents a FIFO,
@@ -3182,7 +3320,9 @@ fn handle_copy_mode(
 			}
 			let cannot_create =
 				|e| CpError::IoErrContext(e, format!("cannot create regular file {}", dest.quote()));
-			let file = filesystem.open_with(&dest_fs, &create).map_err(cannot_create)?;
+			let file = filesystem
+				.open_with(&dest_fs, &create)
+				.map_err(cannot_create)?;
 			// Its attributes go through this descriptor, as GNU's do.
 			state.written = keep_written(&file, dest)?;
 			file.close().map_err(cannot_create)?;
@@ -3197,7 +3337,8 @@ fn handle_copy_mode(
 /// for a provider's file. A descriptor that cannot be duplicated fails the
 /// copy rather than leaving those to be set by name.
 fn keep_written(file: &File, dest: &Path) -> CopyResult<Option<std::fs::File>> {
-	file.native()
+	file
+		.native()
 		.map(|file| {
 			file.try_clone().map_err(|e| {
 				CpError::IoErrContext(e, format!("cannot set the attributes of {}", dest.quote()))
@@ -3218,7 +3359,9 @@ fn link_replacing(filesystem: &BlockingFs, original: &Path, link: &Path) -> io::
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => error,
 		Err(error) => return Err(error),
 	};
-	let (Ok(there), Ok(wanted)) = (filesystem.symlink_metadata(link), filesystem.symlink_metadata(original)) else {
+	let (Ok(there), Ok(wanted)) =
+		(filesystem.symlink_metadata(link), filesystem.symlink_metadata(original))
+	else {
 		return Err(error);
 	};
 	if there.same_file(&wanted) {
@@ -3266,7 +3409,7 @@ enum DestFate {
 	/// Created by the copy where there was none, with `mode` (permission
 	/// bits) in place when known, and owned by `owner` (uid, gid) when the
 	/// copy looked: only ownership preservation needs it. `through`: made
-	/// through a symbolic link that led nowhere (POSIXLY_CORRECT), so the
+	/// through a symbolic link that led nowhere (`POSIXLY_CORRECT`), so the
 	/// file is the one the link leads to.
 	Created { mode: Option<u32>, owner: Option<(u32, u32)>, through: bool },
 }
@@ -3276,19 +3419,20 @@ enum DestFate {
 struct DestFacts<'a> {
 	/// Whether it is a symlink; `None` looks.
 	symlink: Option<bool>,
+
 	/// Its permission bits, when this copy created it.
-	mode:      Option<u32>,
+	mode:                Option<u32>,
 	/// Its owner and group, when this copy created it and looked.
-	owner:     Option<(u32, u32)>,
+	owner:               Option<(u32, u32)>,
 	/// The mode a new file gets when no preserved mode sets it, set once its
 	/// owner is, as GNU's `copy_reg` sets it.
-	then_mode: Option<u32>,
+	then_mode:           Option<u32>,
 	/// It is a symbolic link the copy wrote through: its attributes go to
 	/// the file it leads to.
-	through:   bool,
+	through:             bool,
 	/// The host file the copy wrote, by its own descriptor: its owner, mode
 	/// and times are set through it, not by its name.
-	written:   Option<&'a std::fs::File>,
+	written:             Option<&'a std::fs::File>,
 	/// It is a directory, a symbolic link or a special file made anew, not a
 	/// file whose data the copy wrote: past a failure to set its extended
 	/// attributes it gets its times but no mode, as GNU's `copy_internal`
@@ -3405,7 +3549,9 @@ fn copy_file(
 						)));
 					}
 				},
-				Err(error) => return Err(CpError::IoErrContext(error, format!("cannot stat {}", dest.quote()))),
+				Err(error) => {
+					return Err(CpError::IoErrContext(error, format!("cannot stat {}", dest.quote())));
+				},
 			}
 		}
 	}
@@ -3414,7 +3560,9 @@ fn copy_file(
 	// to be removed or backed up first, as GNU's are; GNU decides whether the
 	// two are the same file either way (`same_file_ok`).
 	let check_existing_dest = initial_dest_metadata.is_some()
-		&& (!options.attributes_only || options.remove_destination() || options.backup != BackupMode::None);
+		&& (!options.attributes_only
+			|| options.remove_destination()
+			|| options.backup != BackupMode::None);
 	// `-n` and `--update=none[-fail]` leave an existing destination, as GNU
 	// reads it, alone before anything else is decided, the same-file check
 	// too (`copy.c`).
@@ -3431,7 +3579,10 @@ fn copy_file(
 			// GNU does nothing where the two are one file as lstat reads them
 			// (`same_file_ok`); a link at `dest` that leads to the source
 			// link is another file, which -P replaces.
-			if source_is_symlink && !dereference && paths_refer_to_same_file(&filesystem, &source_fs, &dest_fs, false) {
+			if source_is_symlink
+				&& !dereference
+				&& paths_refer_to_same_file(&filesystem, &source_fs, &dest_fs, false)
+			{
 				return Ok(());
 			}
 			if !dest_is_symlink
@@ -3473,18 +3624,25 @@ fn copy_file(
 	// GNU turns `cp -fb a a`, the same name of an existing regular destination
 	// with `-f`, into a copy of `a` to its backup name without a backup
 	// (`cp.c`), so `-u` and `-i` look at the backup name, as `stat` reads it.
-	let own_backup = if check_existing_dest && converts_to_backup(&filesystem, source, dest, &dest_fs, options) {
-		backup_path(&filesystem, options.backup, &dest_fs, &options.backup_suffix, true).ok().flatten()
-	} else {
-		None
-	};
+	let own_backup =
+		if check_existing_dest && converts_to_backup(&filesystem, source, dest, &dest_fs, options) {
+			backup_path(&filesystem, options.backup, &dest_fs, &options.backup_suffix, true)
+				.ok()
+				.flatten()
+		} else {
+			None
+		};
 	let (update_fs, update_shown) = match &own_backup {
 		Some(backup) => (backup.clone(), backup_display(dest, backup)),
-		None => (dest_fs.to_path_buf(), dest.to_path_buf()),
+		None => (dest_fs.clone(), dest.to_path_buf()),
 	};
 	// The converted copy makes no backup, so its `-u` reads the backup name
 	// as the rest of the command reads a destination.
-	let update_by_lstat = if own_backup.is_some() { lstat_without_backup } else { dest_by_lstat };
+	let update_by_lstat = if own_backup.is_some() {
+		lstat_without_backup
+	} else {
+		dest_by_lstat
+	};
 	let update_dest = if update_by_lstat {
 		filesystem.symlink_metadata(&update_fs)
 	} else {
@@ -3501,9 +3659,20 @@ fn copy_file(
 		&& !(matches!(options.copy_mode, CopyMode::Copy | CopyMode::AttrOnly)
 			&& options.dereference(source_in_command_line))
 		&& same_entry(&filesystem, &source_fs, &dest_fs)
-		&& !renames_the_followed_source(&filesystem, source, dest, &source_fs, &dest_fs, options, source_in_command_line)
-	{
-		return Err(CpError::Error(format!("{} and {} are the same file", source.quote(), dest.quote())));
+		&& !renames_the_followed_source(
+			&filesystem,
+			source,
+			dest,
+			&source_fs,
+			&dest_fs,
+			options,
+			source_in_command_line,
+		) {
+		return Err(CpError::Error(format!(
+			"{} and {} are the same file",
+			source.quote(),
+			dest.quote()
+		)));
 	}
 	// `-u`/`--update` decides in every mode (`-l`, `-s`, `--attributes-only`
 	// and a copy alike) before anything is backed up or removed, and `-i`
@@ -3516,8 +3685,11 @@ fn copy_file(
 	// `--attributes-only` leaves the destination where it is, but GNU asks
 	// about it under `-i` all the same (`copy.c`).
 	if !check_existing_dest && options.attributes_only && initial_dest_metadata.is_some() {
-		let existing =
-			if dest_by_lstat { filesystem.symlink_metadata(&dest_fs) } else { filesystem.metadata(&dest_fs) };
+		let existing = if dest_by_lstat {
+			filesystem.symlink_metadata(&dest_fs)
+		} else {
+			filesystem.metadata(&dest_fs)
+		};
 		if let Ok(existing) = existing {
 			if options.update != UpdateMode::IfOlder {
 				options.overwrite.verify(host, dest, options.debug)?;
@@ -3532,8 +3704,7 @@ fn copy_file(
 	let mut backup = None;
 	if check_existing_dest {
 		let own_entry;
-		(backup, own_entry) =
-			handle_existing_dest(
+		(backup, own_entry) = handle_existing_dest(
 			host,
 			state,
 			source,
@@ -3628,7 +3799,9 @@ fn copy_file(
 	// copy, saying `removed` under `-v` (`copy.c`).
 	if source_metadata.is_symlink()
 		&& options.copy_mode == CopyMode::Copy
-		&& dest_metadata.as_ref().is_some_and(|metadata| !metadata.is_dir())
+		&& dest_metadata
+			.as_ref()
+			.is_some_and(|metadata| !metadata.is_dir())
 	{
 		delete_path(host, state, dest, options)?;
 		dest_metadata = None;
@@ -3681,9 +3854,7 @@ fn copy_file(
 	// `copy_attributes` sets after the owner (GNU's `copy_reg`); like GNU, an
 	// error setting it is not reported.
 	let mode_set_later = matches!(options.attributes.mode, Preserve::Yes { .. }) && !source_is_stream;
-	let kept = dest_metadata
-		.as_ref()
-		.filter(|_| fate == DestFate::Kept);
+	let kept = dest_metadata.as_ref().filter(|_| fate == DestFate::Kept);
 	let mut then_mode = None;
 	if copied_data && !mode_set_later && kept.is_none() {
 		let mode = new_dest_mode(&source_metadata, options, host.umask());
@@ -3707,14 +3878,15 @@ fn copy_file(
 		then_mode,
 		through,
 		written: written.as_ref(),
-		stops_at_attributes: source_metadata.is_symlink() || (written.is_none() && !source_metadata.is_file()),
+		stops_at_attributes: source_metadata.is_symlink()
+			|| (written.is_none() && !source_metadata.is_file()),
 	};
 
 	// Some stream files may not exist after we have copied them, like
 	// anonymous pipes or a FIFO whose writer removed its name: what cp read of
 	// the source before stands for it, as GNU's `copy_reg` uses its `fstat`.
 	// The owner, then the final mode, are set through the descriptor cp wrote.
-	if !(source_is_stream && !filesystem.exists(&source_fs)) {
+	if !source_is_stream || filesystem.exists(&source_fs) {
 		copy_attributes(
 			host,
 			source,
@@ -3754,15 +3926,18 @@ fn copy_file(
 				set_mode(&filesystem, &dest_fs, dest, source_metadata.permissions(), Some(file))
 			})?;
 			handle_preserve(host, options.attributes.timestamps, || {
-				let modified = source_metadata
-					.modified()
-					.map_err(|e| CpError::IoErrContext(e, format!("preserving times for {}", dest.quote())))?;
+				let modified = source_metadata.modified().map_err(|e| {
+					CpError::IoErrContext(e, format!("preserving times for {}", dest.quote()))
+				})?;
 				let times = std::fs::FileTimes::new().set_modified(modified);
-				file.set_times(match source_metadata.accessed() {
-					Ok(accessed) => times.set_accessed(accessed),
-					Err(_) => times,
-				})
-				.map_err(|e| CpError::IoErrContext(e, format!("preserving times for {}", dest.quote())))
+				file
+					.set_times(match source_metadata.accessed() {
+						Ok(accessed) => times.set_accessed(accessed),
+						Err(_) => times,
+					})
+					.map_err(|e| {
+						CpError::IoErrContext(e, format!("preserving times for {}", dest.quote()))
+					})
 			})?;
 		}
 	}
@@ -3857,7 +4032,15 @@ fn copy_helper(
 		copy_link(host, state, source, dest, options, source_metadata)?;
 		return Ok(DestFate::Kept);
 	}
-	let (copy_debug, fate) = match copy_data(host, state, source, dest, options, source_metadata, dest_metadata) {
+	let (copy_debug, fate) = match copy_data(
+		host,
+		state,
+		source,
+		dest,
+		options,
+		source_metadata,
+		dest_metadata,
+	) {
 		Ok(done) => done,
 		Err(error) => {
 			// GNU's `--debug` reports a copy that failed too (`copy.c`).
@@ -3878,7 +4061,7 @@ fn copy_helper(
 /// "Copies" a FIFO, socket, or device node by creating a new one with `mode`
 /// at `dest`; its contents are not copied (see `--copy-contents`).
 fn copy_special(
-	host: &mut Host,
+	host: &Host, // shared: the node is made through the host's filesystem
 	dest: &Path,
 	kind: NodeKind,
 	mode: u32,
@@ -3939,10 +4122,14 @@ fn copy_link(
 	// (`copy.c`); `-s` names its target too.
 	// Under `-f` a name still there (taken as new after a backup that left
 	// it) is replaced, as GNU's `force_symlinkat` does.
-	symlink_file(host, state, &link, dest, kind, options.unlink_after_failed_open()).map_err(|error| match error {
-		CpError::IoErrContext(e, _) => CpError::IoErrContext(e, format!("cannot create symbolic link {}", dest.quote())),
-		other => other,
-	})?;
+	symlink_file(host, state, &link, dest, kind, options.unlink_after_failed_open()).map_err(
+		|error| match error {
+			CpError::IoErrContext(e, _) => {
+				CpError::IoErrContext(e, format!("cannot create symbolic link {}", dest.quote()))
+			},
+			other => other,
+		},
+	)?;
 	copy_attributes(
 		host,
 		source,
@@ -4049,9 +4236,16 @@ fn copy_data(
 	let source_file = filesystem.open(&source_fs).map_err(|e| {
 		CpError::IoErrContext(e, format!("cannot open {} for reading", source.quote()))
 	})?;
-	let opened = source_file.metadata().ok().and_then(|metadata| metadata.file_id());
-	let replaced =
-		|| CpError::Error(format!("skipping file {}, as it was replaced while being copied", source.quote()));
+	let opened = source_file
+		.metadata()
+		.ok()
+		.and_then(|metadata| metadata.file_id());
+	let replaced = || {
+		CpError::Error(format!(
+			"skipping file {}, as it was replaced while being copied",
+			source.quote()
+		))
+	};
 	if let (Some(before), Some(now)) = (source_metadata.file_id(), opened)
 		&& now.is_native() == before.is_native()
 		&& now != before
@@ -4102,7 +4296,11 @@ fn copy_data(
 					if !matches!(options.attributes.timestamps, Preserve::Yes { .. }) {
 						let now = std::time::SystemTime::now();
 						clone
-							.set_times(std::fs::FileTimes::new().set_accessed(now).set_modified(now))
+							.set_times(
+								std::fs::FileTimes::new()
+									.set_accessed(now)
+									.set_modified(now),
+							)
 							.map_err(|e| CpError::IoErrContext(e, context_for(source, dest)))?;
 					}
 					state.written = Some(clone);
@@ -4158,10 +4356,12 @@ fn copy_data(
 		// (see `Fs::with_creation_mask`), unless the parent directory has a
 		// default ACL; see the fstat below for when that matters.
 		Ok(file) if dest_metadata.is_none() && native => {
-			(file, DestFate::Created { mode: Some(create_mode & !host.umask()), owner: None, through: false })
+			let mode = Some(create_mode & !host.umask());
+			(file, DestFate::Created { mode, owner: None, through: false })
 		},
 		Ok(file) if dangling => {
-			(file, DestFate::Created { mode: native.then(|| create_mode & !host.umask()), owner: None, through: true })
+			let mode = native.then(|| create_mode & !host.umask());
+			(file, DestFate::Created { mode, owner: None, through: true })
 		},
 		Ok(file) => (file, DestFate::Kept),
 		// The exclusive create of a new destination met a name that appeared
@@ -4169,18 +4369,34 @@ fn copy_data(
 		// there is "not writing through dangling symlink", which
 		// POSIXLY_CORRECT opens through instead.
 		Err(error) if dest_metadata.is_none() && error.kind() == io::ErrorKind::AlreadyExists => {
-			if !filesystem.symlink_metadata(&dest_fs).is_ok_and(|now| now.is_symlink()) {
+			if !filesystem
+				.symlink_metadata(&dest_fs)
+				.is_ok_and(|now| now.is_symlink())
+			{
 				return Err(cannot_create(error));
 			}
 			if host.var("POSIXLY_CORRECT").is_none() {
-				return Err(CpError::Error(format!("not writing through dangling symlink {}", dest.quote())));
+				return Err(CpError::Error(format!(
+					"not writing through dangling symlink {}",
+					dest.quote()
+				)));
 			}
 			// The file the link leads to is new to cp as it is to GNU: made with
 			// the same mode, and given its final mode and owner as one is.
 			let mut through = OpenOptions::new();
-			through.write(true).create(true).truncate(!source_is_stream).mode(create_mode);
-			let file = filesystem.open_with(&dest_fs, &through).map_err(cannot_create)?;
-			(file, DestFate::Created { mode: native.then(|| create_mode & !host.umask()), owner: None, through: true })
+			through
+				.write(true)
+				.create(true)
+				.truncate(!source_is_stream)
+				.mode(create_mode);
+			let file = filesystem
+				.open_with(&dest_fs, &through)
+				.map_err(cannot_create)?;
+			(file, DestFate::Created {
+				mode:    native.then(|| create_mode & !host.umask()),
+				owner:   None,
+				through: true,
+			})
 		},
 		// `-f`: remove a destination that cannot be opened, and try again.
 		Err(_) if options.unlink_after_failed_open() && filesystem.symlink_metadata(&dest_fs).is_ok() => {
@@ -4201,7 +4417,9 @@ fn copy_data(
 	let always_cloned = if options.reflink_mode == ReflinkMode::Always {
 		#[cfg(any(target_os = "linux", target_os = "android", windows))]
 		let answer = match (source_file.native(), dest_file.native()) {
-			(Some(source_native), Some(dest_native)) => pi_iso::cow::clone_open(source_native, dest_native),
+			(Some(source_native), Some(dest_native)) => {
+				pi_iso::cow::clone_open(source_native, dest_native)
+			},
 			_ => Err(operation_not_supported()),
 		};
 		#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
@@ -4328,7 +4546,9 @@ fn copy_data(
 	// preserved mode relies on it to skip the chmod: a plain copy, like GNU
 	// cp's, keeps whatever mode the open gave it.
 	let fate = match fate {
-		DestFate::Created { through, .. } if matches!(options.attributes.ownership, Preserve::Yes { .. }) => {
+		DestFate::Created { through, .. }
+			if matches!(options.attributes.ownership, Preserve::Yes { .. }) =>
+		{
 			match dest_file.metadata() {
 				Ok(metadata) => DestFate::Created {
 					mode: Some(metadata.permissions().mode() & 0o7777),
@@ -4338,7 +4558,9 @@ fn copy_data(
 				Err(_) => DestFate::Created { mode: None, owner: None, through },
 			}
 		},
-		DestFate::Created { owner, through, .. } if matches!(options.attributes.mode, Preserve::Yes { .. }) => {
+		DestFate::Created { owner, through, .. }
+			if matches!(options.attributes.mode, Preserve::Yes { .. }) =>
+		{
 			DestFate::Created { mode: None, owner, through }
 		},
 		fate => fate,
@@ -4479,7 +4701,13 @@ fn copy_directory(
 	// a/b -> d/a/b
 	let target: PathBuf = match parent_path(root) {
 		Some(parent) if options.parents && !parent.is_empty() => {
-			let _created = make_parent_dirs(host, state, root, &join_path(target, &parents_relative(root)), options)?;
+			let _created = make_parent_dirs(
+				host,
+				state,
+				root,
+				&join_path(target, &parents_relative(root)),
+				options,
+			)?;
 			join_path(target, &parents_relative(parent))
 		},
 		_ => target.to_path_buf(),
@@ -4510,7 +4738,10 @@ fn copy_directory(
 		},
 		// A link there that leads to no directory (to nothing, or into a
 		// directory nobody may search) is a non-directory, as GNU reads it.
-		Err(_) if options.backup == BackupMode::None && filesystem.symlink_metadata(host.resolve(&target)).is_ok() => {
+		Err(_)
+			if options.backup == BackupMode::None
+				&& filesystem.symlink_metadata(host.resolve(&target)).is_ok() =>
+		{
 			return Err(CpError::Error(format!(
 				"cannot overwrite non-directory {} with directory {}",
 				target.quote(),
@@ -4654,7 +4885,10 @@ fn copy_entry(
 				}
 			},
 			Some(Err(error)) => {
-				show_error(host, CpError::IoErrContext(error, format!("cannot access {}", dir.source.quote())));
+				show_error(
+					host,
+					CpError::IoErrContext(error, format!("cannot access {}", dir.source.quote())),
+				);
 				walk.failed = true;
 			},
 			None => {
@@ -4758,7 +4992,10 @@ fn enter_entry(
 		Some(pushed) => {
 			match filesystem.read_dir(&source_fs) {
 				Err(error) => {
-					show_error(host, CpError::IoErrContext(error, format!("cannot access {}", source.quote())));
+					show_error(
+						host,
+						CpError::IoErrContext(error, format!("cannot access {}", source.quote())),
+					);
 					walk.failed = true;
 				},
 				// GNU reads a directory with `savedir` sorted by inode number
@@ -4768,7 +5005,10 @@ fn enter_entry(
 				Ok(entries) => {
 					let mut entries: Vec<_> = entries.collect();
 					entries.sort_by_key(|entry| entry.as_ref().ok().and_then(entry_inode));
-					names = entries.into_iter().map(|entry| entry.map(|entry| entry.file_name())).collect();
+					names = entries
+						.into_iter()
+						.map(|entry| entry.map(|entry| entry.file_name()))
+						.collect();
 				},
 			}
 			pushed
@@ -4803,7 +5043,11 @@ fn leave_dir(host: &mut Host, walk: &mut Walk<'_>, dir: DirCopy) -> CopyResult<(
 		true,
 		options.set_selinux_context,
 		(!dir.entry_is_symlink).then_some(&dir.metadata),
-		DestFacts { symlink: dir.created.then_some(false), stops_at_attributes: true, ..DestFacts::default() },
+		DestFacts {
+			symlink: dir.created.then_some(false),
+			stops_at_attributes: true,
+			..DestFacts::default()
+		},
 	)
 }
 
@@ -5034,8 +5278,8 @@ mod linux {
 			// Without the offload GNU reads and writes, and says so.
 			SparseMode::Auto | SparseMode::Never if !offload => (
 				CopyDebug {
-					offload: OffloadReflinkDebug::Avoided,
-					reflink: OffloadReflinkDebug::No,
+					offload:          OffloadReflinkDebug::Avoided,
+					reflink:          OffloadReflinkDebug::No,
 					sparse_detection: SparseDebug::No,
 				},
 				read_write_copy(source, dest),
@@ -5223,9 +5467,10 @@ mod tests {
 	/// root:
 	/// - a copy that works leaves the new `b` and the old data in `b~`;
 	/// - with `--preserve=links` (`-a`), the second name of a file is a hard
-	///   link to the first copy; where that link fails (here across
-	///   filesystems, `--parents` going through a link to `/dev/shm`), `b`
-	///   comes back with its data and no `b~` is left;
+	///   link to the first copy; where that link fails (here across filesystems,
+	///   `--parents` going through a link to `/dev/shm`), `b` comes back with
+	///   its data and no `b~` is left;
+	///
 	/// The rename back that fails is
 	/// [`a_rename_back_that_fails_is_reported_after_the_copy`].
 	#[test]
@@ -5259,10 +5504,18 @@ mod tests {
 					run_util::<Cp>(&["--parents", "-a", "-b", "x", "m/y", "t"], "", fixture.path());
 				assert_eq!(
 					(code, capture.err()),
-					(1, "cp: cannot create hard link 't/m/y' to 't/x': Invalid cross-device link\n".to_owned()),
+					(
+						1,
+						"cp: cannot create hard link 't/m/y' to 't/x': Invalid cross-device link\n"
+							.to_owned()
+					),
 					"the hard link across filesystems"
 				);
-				assert_eq!(fs::read(shm.path().join("y")).ok().as_deref(), Some(&b"old"[..]), "y lost its data");
+				assert_eq!(
+					fs::read(shm.path().join("y")).ok().as_deref(),
+					Some(&b"old"[..]),
+					"y lost its data"
+				);
 				assert!(!shm.path().join("y~").exists(), "y is left under its backup name");
 			},
 			_ => eprintln!("skipped: /dev/shm and the temporary directory are not two filesystems"),
@@ -5309,7 +5562,7 @@ mod tests {
 	/// Where the rename back fails too, as GNU 9.4 and 9.7 do as uid 1000 and
 	/// root, on runc and gVisor: once cp has renamed `b` to `b~` and waits for
 	/// the FIFO's writer, a directory is made at `b`. The new `b` is created
-	/// with O_EXCL, as GNU creates it after a backup, so its error is "File
+	/// with `O_EXCL`, as GNU creates it after a backup, so its error is "File
 	/// exists" (a create that read the name again would see the directory and
 	/// say "Is a directory"); then `cannot un-backup 'b'`, and `b~` keeps the
 	/// data. Its own test, so the root arm of the Jobs runs it by name.
@@ -5332,9 +5585,14 @@ mod tests {
 		// let cp go on. A cp that waits on the FIFO before the backup is seen
 		// waiting in the kernel (`fifo_open`), and fails the row.
 		let waits_on_a_fifo = || {
-			fs::read_dir("/proc/self/task").into_iter().flatten().flatten().any(|task| {
-				fs::read_to_string(task.path().join("wchan")).is_ok_and(|wchan| wchan.trim() == "fifo_open")
-			})
+			fs::read_dir("/proc/self/task")
+				.into_iter()
+				.flatten()
+				.flatten()
+				.any(|task| {
+					fs::read_to_string(task.path().join("wchan"))
+						.is_ok_and(|wchan| wchan.trim() == "fifo_open")
+				})
 		};
 		while !dir.path().join("b~").exists() {
 			if waits_on_a_fifo() && !dir.path().join("b~").exists() {
@@ -5352,14 +5610,17 @@ mod tests {
 		let (code, err, out) = copy.join().unwrap();
 		assert_eq!(
 			(code, err.as_str()),
-			(1, "cp: cannot create regular file 'b': File exists\ncp: cannot un-backup 'b': Is a directory\n"),
+			(
+				1,
+				"cp: cannot create regular file 'b': File exists\ncp: cannot un-backup 'b': Is a \
+				 directory\n"
+			),
 			"the rename back fails"
 		);
 		assert_eq!(out, "'p' -> 'b' (backup: 'b~')\n");
 		assert!(dir.path().join("b").is_dir(), "the directory made at b stays");
 		assert_eq!(fs::read(dir.path().join("b~")).unwrap(), b"old", "b~ keeps the data");
 	}
-
 
 	/// A backup that leaves the destination's name in place, as GNU 9.4 and
 	/// 9.7 answer it as uid 1000 and as root: a copy backup (pi backs up by
@@ -5377,20 +5638,22 @@ mod tests {
 	#[cfg(unix)]
 	fn a_backup_that_leaves_the_name_is_replaced_as_gnu_does() {
 		let shown = |dir: &std::path::Path| {
-			let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+			let mut names: Vec<_> = fs::read_dir(dir)
+				.unwrap()
+				.map(|e| e.unwrap().file_name())
+				.collect();
 			names.sort();
 			names
 				.iter()
 				.map(|name| {
 					let path = dir.join(name);
 					let name = name.to_string_lossy();
-					match fs::read_link(&path) {
-						Ok(target) => format!("{name}=link:{}", target.display()),
-						Err(_) => {
-							use std::os::unix::fs::MetadataExt as _;
-							let links = fs::metadata(&path).unwrap().nlink();
-							format!("{name}={}#{links}", fs::read_to_string(&path).unwrap())
-						},
+					if let Ok(target) = fs::read_link(&path) {
+						format!("{name}=link:{}", target.display())
+					} else {
+						use std::os::unix::fs::MetadataExt as _;
+						let links = fs::metadata(&path).unwrap().nlink();
+						format!("{name}={}#{links}", fs::read_to_string(&path).unwrap())
 					}
 				})
 				.collect::<Vec<_>>()
@@ -5403,14 +5666,27 @@ mod tests {
 		fs::hard_link(probe.path().join("x"), probe.path().join("y")).unwrap();
 		fs::rename(probe.path().join("x"), probe.path().join("y")).unwrap();
 		let rename_removes = !probe.path().join("x").exists();
-		// (arguments, setup with `dest~` another link of `dest`, exit, stderr, entries after)
+		// (arguments, setup with `dest~` another link of `dest`, exit, stderr,
+		// entries after)
 		let rows: [(&[&str], bool, i32, &str, &str); 10] = [
 			(&["-P", "-f", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
 			(&["-P", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
 			(&["-R", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
 			(&["-R", "-f", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
-			(&["-P", "--remove-destination", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
-			(&["-P", "-f", "--remove-destination", "-b", "l", "a"], false, 0, "", "a=link:a a~=A#1 l=link:a"),
+			(
+				&["-P", "--remove-destination", "-b", "l", "a"],
+				false,
+				0,
+				"",
+				"a=link:a a~=A#1 l=link:a",
+			),
+			(
+				&["-P", "-f", "--remove-destination", "-b", "l", "a"],
+				false,
+				0,
+				"",
+				"a=link:a a~=A#1 l=link:a",
+			),
 			(&["-P", "-fb", "l", "dest"], true, 0, "", "a=A#1 dest=link:a dest~=old#1 l=link:a"),
 			(&["-R", "-fb", "l", "dest"], true, 0, "", "a=A#1 dest=link:a dest~=old#1 l=link:a"),
 			(
@@ -5455,7 +5731,7 @@ mod tests {
 	/// The exclusive create fails on it: "File exists", or "not writing
 	/// through dangling symlink" for the link, `-f` or not (its
 	/// remove-and-retry is only for a destination cp found), and the backup
-	/// is put back over it. Under POSIXLY_CORRECT cp writes through the link,
+	/// is put back over it. Under `POSIXLY_CORRECT` cp writes through the link,
 	/// and the file it makes there has the source's permissions (604 for a
 	/// FIFO of mode 604, and as root 440 for one of mode 440, not
 	/// owner-writable), as GNU's has; with `--reflink=always` the clone then
@@ -5474,19 +5750,44 @@ mod tests {
 		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0, "mkfifo");
 		fs::write(probe.path().join("f"), b"").unwrap();
 		let clone = pi_iso::cow::clone_open(
-			&fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap(),
-			&fs::OpenOptions::new().write(true).open(probe.path().join("f")).unwrap(),
+			&fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&fifo)
+				.unwrap(),
+			&fs::OpenOptions::new()
+				.write(true)
+				.open(probe.path().join("f"))
+				.unwrap(),
 		)
 		.expect_err("a clone from a FIFO");
-		let clone_err = format!("cp: failed to clone 'b' from 'p': {}\n", crate::host::strip_errno(&clone));
-		// (what appears, POSIXLY_CORRECT, --reflink=always, the FIFO's mode, exit, stderr, the
-		// entries after). The last row is root's: a FIFO of mode 440 is written only by root, and
-		// GNU then leaves the file it makes through the link with 440, not owner-writable.
-		// SAFETY: `geteuid` has no preconditions.
+		let clone_err =
+			format!("cp: failed to clone 'b' from 'p': {}\n", crate::host::strip_errno(&clone));
+		// (what appears, POSIXLY_CORRECT, --reflink=always, the FIFO's mode,
+		// exit, stderr, the entries after). The last row is root's: a FIFO of
+		// mode 440 is written only by root, and GNU then leaves the file it makes
+		// through the link with 440, not owner-writable. SAFETY: `geteuid` has no
+		// preconditions.
 		let as_root = unsafe { libc::geteuid() } == 0;
 		let mut rows = vec![
-			("file", false, false, 0o604, 1, "cp: cannot create regular file 'b': File exists\n", "b=old#644"),
-			("link", false, false, 0o604, 1, "cp: not writing through dangling symlink 'b'\n", "b=old#644"),
+			(
+				"file",
+				false,
+				false,
+				0o604,
+				1,
+				"cp: cannot create regular file 'b': File exists\n",
+				"b=old#644",
+			),
+			(
+				"link",
+				false,
+				false,
+				0o604,
+				1,
+				"cp: not writing through dangling symlink 'b'\n",
+				"b=old#644",
+			),
 			("link", true, false, 0o604, 0, "", "b=link:none b~=old#644 none=F#604"),
 			("link", true, true, 0o604, 1, clone_err.as_str(), "b=old#644 none=#604"),
 		];
@@ -5511,8 +5812,11 @@ mod tests {
 				if posix {
 					host.set_test_var("POSIXLY_CORRECT", "1");
 				}
-				let args: &[&str] =
-					if reflink { &["cp", "-f", "-b", "--reflink=always", "p", "b"] } else { &["cp", "-f", "-b", "p", "b"] };
+				let args: &[&str] = if reflink {
+					&["cp", "-f", "-b", "--reflink=always", "p", "b"]
+				} else {
+					&["cp", "-f", "-b", "p", "b"]
+				};
 				let parsed = <Cp as clap::Parser>::try_parse_from(args).unwrap();
 				let code = parsed.run(&mut host);
 				(code, capture.err())
@@ -5536,7 +5840,10 @@ mod tests {
 			feed_until_read(&fifo, &copy);
 			let (got, got_err) = copy.join().unwrap();
 			assert_eq!((got, got_err.as_str()), (code, err), "{case}");
-			let mut names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+			let mut names: Vec<_> = fs::read_dir(dir.path())
+				.unwrap()
+				.map(|e| e.unwrap().file_name())
+				.collect();
 			names.sort();
 			let found = names
 				.iter()
@@ -5571,7 +5878,11 @@ mod tests {
 		use std::os::unix::ffi::OsStrExt as _;
 
 		let flags: [&[&str]; 7] =
-			[&["-P"], &["-R"], &["-d"], &["-P", "-f"], &["-P", "-v"], &["-P", "-f", "-v"], &["-P", "--remove-destination", "-v"]];
+			[&["-P"], &["-R"], &["-d"], &["-P", "-f"], &["-P", "-v"], &["-P", "-f", "-v"], &[
+				"-P",
+				"--remove-destination",
+				"-v",
+			]];
 		for kind in ["fifo", "socket", "device"] {
 			for flag in flags {
 				let dir = tempdir().unwrap();
@@ -5583,8 +5894,12 @@ mod tests {
 					// SAFETY: `name` is NUL-terminated and outlives the call.
 					"fifo" => (unsafe { libc::mkfifo(name.as_ptr(), 0o644) }) == 0,
 					"socket" => std::os::unix::net::UnixListener::bind(&b).is_ok(),
-					// SAFETY: as above.
-					_ => (unsafe { libc::mknod(name.as_ptr(), libc::S_IFCHR | 0o644, libc::makedev(1, 3)) }) == 0,
+					_ => {
+						// SAFETY: as above.
+						(unsafe {
+							libc::mknod(name.as_ptr(), libc::S_IFCHR | 0o644, libc::makedev(1, 3))
+						}) == 0
+					},
 				};
 				if !made {
 					assert_eq!(kind, "device", "making the {kind}");
@@ -5595,9 +5910,21 @@ mod tests {
 				args.extend(["l", "b"]);
 				let (code, capture) = run_util::<Cp>(&args, "", dir.path());
 				let case = format!("cp {} onto a {kind}", args.join(" "));
-				let out = if flag.contains(&"-v") { "removed 'b'\n'l' -> 'b'\n" } else { "" };
-				assert_eq!((code, capture.err(), capture.out()), (0, String::new(), out.to_owned()), "{case}");
-				assert_eq!(fs::read_link(&b).ok(), Some(std::path::PathBuf::from("a")), "{case}: b is not the link");
+				let out = if flag.contains(&"-v") {
+					"removed 'b'\n'l' -> 'b'\n"
+				} else {
+					""
+				};
+				assert_eq!(
+					(code, capture.err(), capture.out()),
+					(0, String::new(), out.to_owned()),
+					"{case}"
+				);
+				assert_eq!(
+					fs::read_link(&b).ok(),
+					Some(std::path::PathBuf::from("a")),
+					"{case}: b is not the link"
+				);
 			}
 		}
 	}
@@ -5609,7 +5936,7 @@ mod tests {
 	/// attributes are copied without root's privileges. Its final mode is set
 	/// after its owner: the source's under a preserved mode, 666 less the umask
 	/// under `--no-preserve=mode`, else the source's less the umask. A link
-	/// that leads nowhere before cp starts (POSIXLY_CORRECT) makes such a new
+	/// that leads nowhere before cp starts (`POSIXLY_CORRECT`) makes such a new
 	/// file, which gets its final mode and owner too. GNU 9.4 and 9.7 give
 	/// these, as uid 1000 and as root, on runc and gVisor. From a FIFO the
 	/// test reads the mode and owner while cp waits for its data; as root the
@@ -5629,7 +5956,15 @@ mod tests {
 		let as_root = uid == 0;
 		let umask = crate::host::process_umask();
 		let source_owner = if as_root { (1000, 1000) } else { (uid, gid) };
-		let flags = ["", "-p", "--preserve=ownership", "--preserve=mode", "--no-preserve=mode", "--preserve=xattr", "--preserve=all"];
+		let flags = [
+			"",
+			"-p",
+			"--preserve=ownership",
+			"--preserve=mode",
+			"--no-preserve=mode",
+			"--preserve=xattr",
+			"--preserve=all",
+		];
 		// GNU's modes for (flag, source mode): while cp copies, and after.
 		let expected = |flag: &str, mode: u32| {
 			let owner_kept = matches!(flag, "-p" | "--preserve=ownership" | "--preserve=all");
@@ -5682,7 +6017,11 @@ mod tests {
 					};
 					let case = format!(
 						"cp {flag} p b, a FIFO of mode {mode:o}{}",
-						if through { ", b a link to nothing (POSIXLY_CORRECT)" } else { "" }
+						if through {
+							", b a link to nothing (POSIXLY_CORRECT)"
+						} else {
+							""
+						}
 					);
 					let cwd = dir.path().to_owned();
 					let copy = std::thread::spawn(move || {
@@ -5752,7 +6091,8 @@ mod tests {
 					let name = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).unwrap();
 					// SAFETY: `name` is NUL-terminated and outlives the call.
 					assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0, "mkfifo");
-					// Held read-write, so cp's open does not wait; written before cp reads.
+					// Held read-write, so cp's open does not wait; written before cp
+					// reads.
 					let mut writer = fs::OpenOptions::new()
 						.read(true)
 						.write(true)
@@ -5771,14 +6111,18 @@ mod tests {
 				{
 					let (read, seen) = (made.clone(), Arc::clone(&seen));
 					crate::host::hook_at(made.clone(), move || {
-						*seen.lock().unwrap() = fs::metadata(&read).ok().map(|metadata| metadata.permissions().mode() & 0o7777);
+						*seen.lock().unwrap() = fs::metadata(&read)
+							.ok()
+							.map(|metadata| metadata.permissions().mode() & 0o7777);
 					});
 				}
 				let case = format!("cp {flag} a b from a {}", if fifo { "FIFO" } else { "file" });
 				let cwd = dir.path().to_owned();
 				let copy = std::thread::spawn(move || {
 					let (mut host, capture) = Host::for_test(Cp::NAME, "", &cwd);
-					let code = <Cp as clap::Parser>::try_parse_from(["cp", flag, "a", "b"]).unwrap().run(&mut host);
+					let code = <Cp as clap::Parser>::try_parse_from(["cp", flag, "a", "b"])
+						.unwrap()
+						.run(&mut host);
 					(code, capture.err())
 				});
 				if fifo {
@@ -5796,8 +6140,13 @@ mod tests {
 					Some(format!("{:o}", 0o600 & !umask)),
 					"{case}: the mode just before the owner is set"
 				);
-				// A preserved mode is the source's; else the source's less the umask.
-				let after = if flag == "--preserve=ownership" { 0o640 & !umask } else { 0o640 };
+				// A preserved mode is the source's; else the source's less the
+				// umask.
+				let after = if flag == "--preserve=ownership" {
+					0o640 & !umask
+				} else {
+					0o640
+				};
 				assert_eq!(
 					format!("{:o}", fs::metadata(&made).unwrap().permissions().mode() & 0o7777),
 					format!("{after:o}"),
@@ -5841,7 +6190,9 @@ mod tests {
 			{
 				let (read, seen) = (made.clone(), Arc::clone(&seen));
 				crate::host::hook_at(made.clone(), move || {
-					*seen.lock().unwrap() = fs::metadata(&read).ok().map(|metadata| metadata.permissions().mode() & 0o7777);
+					*seen.lock().unwrap() = fs::metadata(&read)
+						.ok()
+						.map(|metadata| metadata.permissions().mode() & 0o7777);
 				});
 			}
 			let case = format!("cp {} a b", flags.join(" "));
@@ -5849,7 +6200,9 @@ mod tests {
 			let mut args = vec!["cp"];
 			args.extend(flags);
 			args.extend(["a", "b"]);
-			let code = <Cp as clap::Parser>::try_parse_from(args).unwrap().run(&mut host);
+			let code = <Cp as clap::Parser>::try_parse_from(args)
+				.unwrap()
+				.run(&mut host);
 			let err = capture.err();
 			if err.starts_with("cp: failed to clone") {
 				eprintln!("{case}: skipped, this filesystem does not clone ({})", err.trim_end());
@@ -5857,11 +6210,18 @@ mod tests {
 			}
 			assert_eq!((code, err.as_str()), (0, ""), "{case}");
 			assert_eq!(
-				seen.lock().unwrap().map(|mode| format!("{:o}", mode & 0o077)),
+				seen
+					.lock()
+					.unwrap()
+					.map(|mode| format!("{:o}", mode & 0o077)),
 				Some("0".to_owned()),
 				"{case}: the clone's group and other bits before its mode is set"
 			);
-			let after = if flags[1] == "--preserve=ownership" { 0o644 & !umask } else { 0o644 };
+			let after = if flags[1] == "--preserve=ownership" {
+				0o644 & !umask
+			} else {
+				0o644
+			};
 			assert_eq!(
 				format!("{:o}", fs::metadata(&made).unwrap().permissions().mode() & 0o7777),
 				format!("{after:o}"),
@@ -5896,11 +6256,13 @@ mod tests {
 					let path = |name: &str| dir.path().join(name);
 					let mut writer = None;
 					let shown = if source == "fifo" {
-						let name = std::ffi::CString::new(path("a").as_os_str().as_encoded_bytes()).unwrap();
+						let name =
+							std::ffi::CString::new(path("a").as_os_str().as_encoded_bytes()).unwrap();
 						// SAFETY: `name` is NUL-terminated and outlives the call.
 						assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
 						fs::set_permissions(path("a"), fs::Permissions::from_mode(0o640)).unwrap();
-						// Held read-write, so cp's open does not wait; written before cp reads.
+						// Held read-write, so cp's open does not wait; written before
+						// cp reads.
 						let mut fifo = fs::OpenOptions::new()
 							.read(true)
 							.write(true)
@@ -5927,13 +6289,21 @@ mod tests {
 					let cwd = dir.path().to_owned();
 					let copy = std::thread::spawn(move || {
 						let (mut host, capture) = Host::for_test(Cp::NAME, "", &cwd);
-						let code = <Cp as clap::Parser>::try_parse_from(["cp", flag, "--copy-contents", "-v", shown, "b"])
-							.unwrap()
-							.run(&mut host);
+						let code = <Cp as clap::Parser>::try_parse_from([
+							"cp",
+							flag,
+							"--copy-contents",
+							"-v",
+							shown,
+							"b",
+						])
+						.unwrap()
+						.run(&mut host);
 						(code, capture.out(), capture.err())
 					});
 					if let Some(fifo) = writer {
-						// cp has read `N` once it wrote it, wherever it wrote it; then the end.
+						// cp has read `N` once it wrote it, wherever it wrote it;
+						// then the end.
 						while fs::read(path("b")).ok().as_deref() != Some(b"N") {
 							assert!(!copy.is_finished(), "{case}: cp ended before it wrote the data");
 							std::thread::yield_now();
@@ -5990,10 +6360,16 @@ mod tests {
 		let set = |file: &fs::File| {
 			use std::os::fd::AsRawFd as _;
 			// SAFETY: the name is NUL-terminated and `file` is open.
-			unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0) }
+			unsafe {
+				libc::fsetxattr(file.as_raw_fd(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0)
+			}
 		};
-		if fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| release.contains("gvisor")) {
-			eprintln!("skipped: under gVisor an attribute set after the mode changed is refused in some runs");
+		if fs::read_to_string("/proc/sys/kernel/osrelease")
+			.is_ok_and(|release| release.contains("gvisor"))
+		{
+			eprintln!(
+				"skipped: under gVisor an attribute set after the mode changed is refused in some runs"
+			);
 			return;
 		}
 		if nix::unistd::geteuid().is_root() {
@@ -6005,11 +6381,20 @@ mod tests {
 		// The kernel's answer: an open file made read-only by name, as the
 		// test makes `b`, and writable again through its descriptor takes an
 		// attribute through it.
-		let probe = fs::OpenOptions::new().write(true).create_new(true).open(path("probe")).unwrap();
+		let probe = fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(path("probe"))
+			.unwrap();
 		fs::set_permissions(path("probe"), fs::Permissions::from_mode(0o444)).unwrap();
-		probe.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
+		probe
+			.set_permissions(fs::Permissions::from_mode(0o644))
+			.unwrap();
 		if set(&probe) != 0 {
-			eprintln!("skipped: {} for an attribute once the mode is writable again", std::io::Error::last_os_error());
+			eprintln!(
+				"skipped: {} for an attribute once the mode is writable again",
+				std::io::Error::last_os_error()
+			);
 			return;
 		}
 		fs::write(path("a"), b"A").unwrap();
@@ -6026,10 +6411,22 @@ mod tests {
 		assert_eq!((code, capture.err()), (0, String::new()));
 		let mut value = [0_u8; 4];
 		let name = std::ffi::CString::new(made.as_os_str().as_encoded_bytes()).unwrap();
-		// SAFETY: both strings are NUL-terminated, and `value` is valid for its length.
-		let got = unsafe { libc::getxattr(name.as_ptr(), c"user.cp_test".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+		// SAFETY: both strings are NUL-terminated, and `value` is valid for its
+		// length.
+		let got = unsafe {
+			libc::getxattr(
+				name.as_ptr(),
+				c"user.cp_test".as_ptr(),
+				value.as_mut_ptr().cast(),
+				value.len(),
+			)
+		};
 		assert_eq!(got, 1, "the attribute on b");
-		assert_eq!(fs::metadata(&made).unwrap().permissions().mode() & 0o7777, 0o444, "b's mode after");
+		assert_eq!(
+			fs::metadata(&made).unwrap().permissions().mode() & 0o7777,
+			0o444,
+			"b's mode after"
+		);
 	}
 
 	/// A file another user owns that cp may write (through its other bits)
@@ -6053,7 +6450,9 @@ mod tests {
 		let set = |file: &fs::File| {
 			use std::os::fd::AsRawFd as _;
 			// SAFETY: the name is NUL-terminated and `file` is open.
-			unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0) }
+			unsafe {
+				libc::fsetxattr(file.as_raw_fd(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0)
+			}
 		};
 		if let Some(dir) = std::env::var_os(CHILD) {
 			// The child, as uid 1000: the kernel's answer for such a file first.
@@ -6062,9 +6461,15 @@ mod tests {
 				eprintln!("CHILD skipped: uid 1000 cannot reach the test's directory: {e}");
 				return;
 			}
-			let probe = fs::OpenOptions::new().write(true).open(dir.join("probe")).unwrap();
+			let probe = fs::OpenOptions::new()
+				.write(true)
+				.open(dir.join("probe"))
+				.unwrap();
 			if set(&probe) != 0 {
-				eprintln!("CHILD skipped: {} for an attribute of another user's file", std::io::Error::last_os_error());
+				eprintln!(
+					"CHILD skipped: {} for an attribute of another user's file",
+					std::io::Error::last_os_error()
+				);
 				return;
 			}
 			let (code, capture) = run_util::<Cp>(&["--preserve=xattr", "a", "b"], "", &dir);
@@ -6092,7 +6497,12 @@ mod tests {
 		// The child answers on stderr: with one test thread libtest writes the
 		// test's name to stdout, with no line end, before the test runs.
 		let child = std::process::Command::new(std::env::current_exe().unwrap())
-			.args(["cp::tests::a_file_another_user_owns_gets_its_attributes_as_it_is", "--exact", "--nocapture", "--test-threads=1"])
+			.args([
+				"cp::tests::a_file_another_user_owns_gets_its_attributes_as_it_is",
+				"--exact",
+				"--nocapture",
+				"--test-threads=1",
+			])
 			.env(CHILD, dir.path())
 			.uid(1000)
 			.gid(1000)
@@ -6118,8 +6528,16 @@ mod tests {
 		assert_eq!(fs::read(path("b")).unwrap(), b"A");
 		let mut value = [0_u8; 4];
 		let name = std::ffi::CString::new(path("b").as_os_str().as_encoded_bytes()).unwrap();
-		// SAFETY: both strings are NUL-terminated, and `value` is valid for its length.
-		let got = unsafe { libc::getxattr(name.as_ptr(), c"user.cp_test".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+		// SAFETY: both strings are NUL-terminated, and `value` is valid for its
+		// length.
+		let got = unsafe {
+			libc::getxattr(
+				name.as_ptr(),
+				c"user.cp_test".as_ptr(),
+				value.as_mut_ptr().cast(),
+				value.len(),
+			)
+		};
 		assert_eq!(got, 1, "the attribute on b");
 	}
 
@@ -6180,16 +6598,22 @@ mod tests {
 		fs::remove_file(path("probe")).unwrap();
 		let (code, capture) = run_util::<Cp>(&["-alvT", "S", "D"], "", dir.path());
 		assert_eq!((code, capture.err()), (0, String::new()), "the first copy");
-		let inodes = || {
-			["D/f", "D/p", "D/l"].map(|name| fs::symlink_metadata(path(name)).unwrap().ino())
-		};
+		let inodes =
+			|| ["D/f", "D/p", "D/l"].map(|name| fs::symlink_metadata(path(name)).unwrap().ino());
 		let before = inodes();
 		for flags in ["-alvT", "-lPRvT"] {
 			let (code, capture) = run_util::<Cp>(&[flags, "S", "D"], "", dir.path());
-			assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()), "cp {flags} S D again");
+			assert_eq!(
+				(code, capture.out(), capture.err()),
+				(0, String::new(), String::new()),
+				"cp {flags} S D again"
+			);
 			assert_eq!(inodes(), before, "cp {flags} S D again: the same entries");
 		}
-		assert_eq!(fs::metadata(path("D/p")).unwrap().ino(), fs::metadata(path("S/p")).unwrap().ino());
+		assert_eq!(
+			fs::metadata(path("D/p")).unwrap().ino(),
+			fs::metadata(path("S/p")).unwrap().ino()
+		);
 	}
 
 	/// An extended attribute that cannot be set under `--preserve=xattr`
@@ -6208,29 +6632,55 @@ mod tests {
 		let path = |name: &str| dir.path().join(name);
 		let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
 		fs::write(path("a"), b"A").unwrap();
-		fs::File::options().write(true).open(path("a")).unwrap().set_modified(old).unwrap();
+		fs::File::options()
+			.write(true)
+			.open(path("a"))
+			.unwrap()
+			.set_modified(old)
+			.unwrap();
 		fs::set_permissions(path("a"), fs::Permissions::from_mode(0o555)).unwrap();
 		{
 			let source = path("a");
 			crate::host::hook_at(path("b"), move || fs::remove_file(&source).unwrap());
 		}
-		let (code, capture) = run_util::<Cp>(&["--preserve=timestamps,xattr", "a", "b"], "", dir.path());
+		let (code, capture) =
+			run_util::<Cp>(&["--preserve=timestamps,xattr", "a", "b"], "", dir.path());
 		assert_eq!(code, 1);
-		assert!(capture.err().starts_with("cp: setting attributes for 'b': "), "{:?}", capture.err());
+		assert!(
+			capture
+				.err()
+				.starts_with("cp: setting attributes for 'b': "),
+			"{:?}",
+			capture.err()
+		);
 		let made = fs::metadata(path("b")).unwrap();
-		assert_eq!(made.permissions().mode() & 0o7777, 0o555 & !crate::host::process_umask(), "b's mode");
+		assert_eq!(
+			made.permissions().mode() & 0o7777,
+			0o555 & !crate::host::process_umask(),
+			"b's mode"
+		);
 		assert_eq!(made.modified().unwrap(), old, "b's times");
 
 		fs::create_dir(path("d")).unwrap();
-		fs::File::open(path("d")).unwrap().set_modified(old).unwrap();
+		fs::File::open(path("d"))
+			.unwrap()
+			.set_modified(old)
+			.unwrap();
 		fs::set_permissions(path("d"), fs::Permissions::from_mode(0o555)).unwrap();
 		{
 			let source = path("d");
 			crate::host::hook_at(path("e"), move || fs::remove_dir(&source).unwrap());
 		}
-		let (code, capture) = run_util::<Cp>(&["-R", "--preserve=mode,timestamps,xattr", "d", "e"], "", dir.path());
+		let (code, capture) =
+			run_util::<Cp>(&["-R", "--preserve=mode,timestamps,xattr", "d", "e"], "", dir.path());
 		assert_eq!(code, 1);
-		assert!(capture.err().starts_with("cp: setting attributes for 'e': "), "{:?}", capture.err());
+		assert!(
+			capture
+				.err()
+				.starts_with("cp: setting attributes for 'e': "),
+			"{:?}",
+			capture.err()
+		);
 		let made = fs::metadata(path("e")).unwrap();
 		assert_ne!(made.permissions().mode() & 0o7777, 0o555, "e's mode is set past the failure");
 		assert_eq!(made.modified().unwrap(), old, "e's times");
@@ -6292,7 +6742,9 @@ mod tests {
 		let cwd = dir.path().to_owned();
 		let copy = std::thread::spawn(move || {
 			let (mut host, capture) = Host::for_test(Cp::NAME, "", &cwd);
-			let code = <Cp as clap::Parser>::try_parse_from(["cp", "-p", "a", "b"]).unwrap().run(&mut host);
+			let code = <Cp as clap::Parser>::try_parse_from(["cp", "-p", "a", "b"])
+				.unwrap()
+				.run(&mut host);
 			(code, capture.err())
 		});
 		while fs::read(path("b")).ok().as_deref() != Some(b"N") {
@@ -6345,16 +6797,28 @@ mod tests {
 			});
 			while !copy.is_finished() {
 				// cp reading the FIFO: a writer that opens and closes ends it.
-				if let Ok(writer) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path("p")) {
+				if let Ok(writer) = fs::OpenOptions::new()
+					.write(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(path("p"))
+				{
 					drop(writer);
 				}
 				std::thread::sleep(std::time::Duration::from_millis(10));
 			}
-			assert_eq!(copy.join().unwrap(), (want_code, want_out.to_owned(), want_err.to_owned()), "{case}");
+			assert_eq!(
+				copy.join().unwrap(),
+				(want_code, want_out.to_owned(), want_err.to_owned()),
+				"{case}"
+			);
 			let made = fs::symlink_metadata(path("b")).unwrap();
 			if want_code == 0 {
 				assert!(made.file_type().is_fifo(), "{case}: b is not a FIFO");
-				let mode = if flags == ["-a"] { 0o662 } else { 0o662 & !umask };
+				let mode = if flags == ["-a"] {
+					0o662
+				} else {
+					0o662 & !umask
+				};
 				assert_eq!(made.permissions().mode() & 0o7777, mode, "{case}: b's mode");
 			} else {
 				assert!(made.is_symlink(), "{case}: b is not the link");
@@ -6370,7 +6834,7 @@ mod tests {
 	/// place: a link to another file, and, as root copying uid 1000's file, a
 	/// file of root's own, the one a by-name `lchown` would hand to uid 1000.
 	/// Neither changes. The rows: a new file, a file made through a link to
-	/// nothing (POSIXLY_CORRECT), `--attributes-only` onto an existing file,
+	/// nothing (`POSIXLY_CORRECT`), `--attributes-only` onto an existing file,
 	/// `--reflink=always` where the filesystem clones (elsewhere that row
 	/// says it is skipped), `--preserve=xattr` from a read-only source (its
 	/// attributes set before its read-only mode, as GNU sets them, so it is
@@ -6398,9 +6862,15 @@ mod tests {
 		let xattr = |path: &std::path::Path| -> Option<Vec<u8>> {
 			let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
 			let mut value = [0_u8; 16];
-			// SAFETY: both strings are NUL-terminated, and `value` is valid for its length.
+			// SAFETY: both strings are NUL-terminated, and `value` is valid for
+			// its length.
 			let got = unsafe {
-				libc::lgetxattr(path.as_ptr(), c"user.cp_test".as_ptr(), value.as_mut_ptr().cast(), value.len())
+				libc::lgetxattr(
+					path.as_ptr(),
+					c"user.cp_test".as_ptr(),
+					value.as_mut_ptr().cast(),
+					value.len(),
+				)
 			};
 			usize::try_from(got).ok().map(|len| value[..len].to_vec())
 		};
@@ -6423,18 +6893,22 @@ mod tests {
 			(&["--reflink=always", "-p"], "new", "640"),
 			(&["--preserve=ownership"], "new", "fifo"),
 		];
-		let swaps: &[&str] = if as_root { &["link", "file"] } else { &["link"] };
+		let swaps: &[&str] = if as_root {
+			&["link", "file"]
+		} else {
+			&["link"]
+		};
 		for (flags, at, kind) in rows {
 			for &swap in swaps {
 				let dir = tempdir().unwrap();
 				let source = dir.path().join("a");
 				let source_mode = if kind == "440" { 0o440 } else { 0o640 };
-				let mut writer = None;
-				if kind == "fifo" {
+				let writer = if kind == "fifo" {
 					let name = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).unwrap();
 					// SAFETY: `name` is NUL-terminated and outlives the call.
 					assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
-					// Held read-write, so cp's open does not wait; written before cp reads.
+					// Held read-write, so cp's open does not wait; written before cp
+					// reads.
 					let mut fifo = fs::OpenOptions::new()
 						.read(true)
 						.write(true)
@@ -6442,27 +6916,44 @@ mod tests {
 						.open(&source)
 						.unwrap();
 					fifo.write_all(b"A").unwrap();
-					writer = Some(fifo);
+					Some(fifo)
 				} else {
 					fs::write(&source, b"A").unwrap();
-					fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
-				}
+					fs::File::options()
+						.write(true)
+						.open(&source)
+						.unwrap()
+						.set_modified(old)
+						.unwrap();
+					None
+				};
 				if as_root {
 					std::os::unix::fs::chown(&source, Some(1000), Some(1000)).unwrap();
 				}
-				let case = format!("cp {} a b from a {kind} source, b {at}, {swap} put in its place", flags.join(" "));
+				let case = format!(
+					"cp {} a b from a {kind} source, b {at}, {swap} put in its place",
+					flags.join(" ")
+				);
 				if flags.contains(&"--preserve=xattr") {
 					let name = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).unwrap();
-					// SAFETY: both strings are NUL-terminated, and the value is valid for its length.
+					// SAFETY: both strings are NUL-terminated, and the value is
+					// valid for its length.
 					let set = unsafe {
-						libc::setxattr(name.as_ptr(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0)
+						libc::setxattr(
+							name.as_ptr(),
+							c"user.cp_test".as_ptr(),
+							b"v".as_ptr().cast(),
+							1,
+							0,
+						)
 					};
 					if set != 0 {
 						eprintln!("{case}: skipped, no user extended attributes here");
 						continue;
 					}
 				}
-				// Set after the attribute: a read-only file takes none from its owner.
+				// Set after the attribute: a read-only file takes none from its
+				// owner.
 				fs::set_permissions(&source, fs::Permissions::from_mode(source_mode)).unwrap();
 				let victim = dir.path().join("victim");
 				fs::write(&victim, b"V").unwrap();
@@ -6486,7 +6977,8 @@ mod tests {
 							continue;
 						}
 						fs::write(dir.path().join("b"), b"OLD").unwrap();
-						fs::set_permissions(dir.path().join("b"), fs::Permissions::from_mode(0o440)).unwrap();
+						fs::set_permissions(dir.path().join("b"), fs::Permissions::from_mode(0o440))
+							.unwrap();
 						dir.path().join("b")
 					},
 					_ => dir.path().join("b"),
@@ -6494,7 +6986,8 @@ mod tests {
 				let moved = written.with_extension("real");
 				let swapped = Arc::new(AtomicBool::new(false));
 				{
-					let (name, moved, victim, swapped) = (written.clone(), moved.clone(), victim.clone(), Arc::clone(&swapped));
+					let (name, moved, victim, swapped) =
+						(written.clone(), moved.clone(), victim.clone(), Arc::clone(&swapped));
 					crate::host::hook_at(written.clone(), move || {
 						fs::rename(&name, &moved).unwrap();
 						if swap == "link" {
@@ -6515,7 +7008,9 @@ mod tests {
 					let mut args = vec!["cp"];
 					args.extend(flags);
 					args.extend(["a", "b"]);
-					let code = <Cp as clap::Parser>::try_parse_from(args).unwrap().run(&mut host);
+					let code = <Cp as clap::Parser>::try_parse_from(args)
+						.unwrap()
+						.run(&mut host);
 					(code, capture.err())
 				});
 				if let Some(fifo) = writer {
@@ -6533,10 +7028,17 @@ mod tests {
 					continue;
 				}
 				assert_eq!((code, err.as_str()), (0, ""), "{case}");
-				assert!(swapped.load(Ordering::SeqCst), "{case}: the seam did not run; the test saw nothing");
+				assert!(
+					swapped.load(Ordering::SeqCst),
+					"{case}: the seam did not run; the test saw nothing"
+				);
 				// What was put in the name's place keeps its mode, owner,
 				// times, data and attributes.
-				let (target, kept) = if swap == "link" { (victim.clone(), b"V".to_vec()) } else { (written.clone(), b"X".to_vec()) };
+				let (target, kept) = if swap == "link" {
+					(victim, b"V".to_vec())
+				} else {
+					(written, b"X".to_vec())
+				};
 				let after = fs::symlink_metadata(&target).unwrap();
 				let want = if swap == "link" {
 					(before.mode() & 0o7777, before.uid(), before.gid(), before.mtime())
@@ -6544,33 +7046,77 @@ mod tests {
 					(0o600, 0, 0, after.mtime())
 				};
 				assert_eq!(
-					(format!("{:o}", after.mode() & 0o7777), after.uid(), after.gid(), after.mtime(), fs::read(&target).unwrap(), xattr(&target)),
+					(
+						format!("{:o}", after.mode() & 0o7777),
+						after.uid(),
+						after.gid(),
+						after.mtime(),
+						fs::read(&target).unwrap(),
+						xattr(&target)
+					),
 					(format!("{:o}", want.0), want.1, want.2, want.3, kept, None),
 					"{case}: what was put in its place changed"
 				);
 				if swap == "file" {
-					assert_ne!(after.mtime(), 1_000_000_000, "{case}: what was put in its place got the source's times");
+					assert_ne!(
+						after.mtime(),
+						1_000_000_000,
+						"{case}: what was put in its place got the source's times"
+					);
 				}
 				// The written file gets them.
 				let real = fs::metadata(&moved).unwrap();
-				let data: &[u8] = if at.starts_with("existing") { b"OLD" } else { b"A" };
+				let data: &[u8] = if at.starts_with("existing") {
+					b"OLD"
+				} else {
+					b"A"
+				};
 				assert_eq!(fs::read(&moved).unwrap(), data, "{case}");
-				let preserved_mode = flags.iter().any(|flag| matches!(*flag, "-p" | "--preserve=mode"));
+				let preserved_mode = flags
+					.iter()
+					.any(|flag| matches!(*flag, "-p" | "--preserve=mode"));
 				if at == "existing-ro" && !preserved_mode {
 					// Root sets its attributes with no change of its mode.
-					assert_eq!(format!("{:o}", real.mode() & 0o7777), "440", "{case}: the mode of the written file");
+					assert_eq!(
+						format!("{:o}", real.mode() & 0o7777),
+						"440",
+						"{case}: the mode of the written file"
+					);
 				} else if at != "existing" || preserved_mode {
-					let mode = if preserved_mode { source_mode } else { source_mode & !umask };
-					assert_eq!(format!("{:o}", real.mode() & 0o7777), format!("{mode:o}"), "{case}: the mode of the written file");
+					let mode = if preserved_mode {
+						source_mode
+					} else {
+						source_mode & !umask
+					};
+					assert_eq!(
+						format!("{:o}", real.mode() & 0o7777),
+						format!("{mode:o}"),
+						"{case}: the mode of the written file"
+					);
 				}
-				if flags.iter().any(|flag| matches!(*flag, "-p" | "--preserve=timestamps")) {
+				if flags
+					.iter()
+					.any(|flag| matches!(*flag, "-p" | "--preserve=timestamps"))
+				{
 					assert_eq!(real.mtime(), 1_000_000_000, "{case}: the times of the written file");
 				}
-				if as_root && flags.iter().any(|flag| matches!(*flag, "-p" | "--preserve=ownership")) {
-					assert_eq!((real.uid(), real.gid()), (1000, 1000), "{case}: the owner of the written file");
+				if as_root
+					&& flags
+						.iter()
+						.any(|flag| matches!(*flag, "-p" | "--preserve=ownership"))
+				{
+					assert_eq!(
+						(real.uid(), real.gid()),
+						(1000, 1000),
+						"{case}: the owner of the written file"
+					);
 				}
 				if flags.contains(&"--preserve=xattr") {
-					assert_eq!(xattr(&moved), Some(b"v".to_vec()), "{case}: the attributes of the written file");
+					assert_eq!(
+						xattr(&moved),
+						Some(b"v".to_vec()),
+						"{case}: the attributes of the written file"
+					);
 				}
 			}
 		}
@@ -6593,7 +7139,9 @@ mod tests {
 		};
 
 		use parking_lot::Mutex;
-		use pi_vfs::{FileSystem, FileTime, Metadata, OpenOptions, Permissions, ReadDir, SymlinkKind};
+		use pi_vfs::{
+			FileSystem, FileTime, Metadata, OpenOptions, Permissions, ReadDir, SymlinkKind,
+		};
 
 		use crate::host::{Host, Utility as _};
 
@@ -6668,7 +7216,10 @@ mod tests {
 			}
 
 			async fn set_permissions(&self, path: &Path, permissions: Permissions) -> io::Result<()> {
-				self.calls.lock().push(format!("chmod {:o}", permissions.mode() & 0o7777));
+				self
+					.calls
+					.lock()
+					.push(format!("chmod {:o}", permissions.mode() & 0o7777));
 				self.inner.set_permissions(path, permissions).await
 			}
 
@@ -6682,7 +7233,13 @@ mod tests {
 				self.inner.set_times(path, accessed, modified, follow).await
 			}
 
-			async fn chown(&self, _path: &Path, uid: Option<u32>, gid: Option<u32>, _follow: bool) -> io::Result<()> {
+			async fn chown(
+				&self,
+				_path: &Path,
+				uid: Option<u32>,
+				gid: Option<u32>,
+				_follow: bool,
+			) -> io::Result<()> {
 				self.calls.lock().push(format!("chown {uid:?} {gid:?}"));
 				Ok(())
 			}
@@ -6699,7 +7256,9 @@ mod tests {
 			let recorder = Recorder { inner: pi_vfs::Fs::native(), calls: Arc::clone(&calls) };
 			let (mut host, capture) = Host::for_test(Cp::NAME, "", dir.path());
 			host.set_test_fs(&pi_vfs::Fs::new(Arc::new(recorder)));
-			let code = <Cp as clap::Parser>::try_parse_from(["cp", flag, "a", "b"]).unwrap().run(&mut host);
+			let code = <Cp as clap::Parser>::try_parse_from(["cp", flag, "a", "b"])
+				.unwrap()
+				.run(&mut host);
 			assert_eq!((code, capture.err().as_str()), (0, ""), "cp {flag} a b");
 			assert_eq!(
 				*calls.lock(),
@@ -6718,17 +7277,29 @@ mod tests {
 		let recorder = Recorder { inner: pi_vfs::Fs::native(), calls: Arc::clone(&calls) };
 		let (mut host, capture) = Host::for_test(Cp::NAME, "", dir.path());
 		host.set_test_fs(&pi_vfs::Fs::new(Arc::new(recorder)));
-		let code = <Cp as clap::Parser>::try_parse_from(["cp", "--preserve=mode,xattr", "a", "b"]).unwrap().run(&mut host);
+		let code = <Cp as clap::Parser>::try_parse_from(["cp", "--preserve=mode,xattr", "a", "b"])
+			.unwrap()
+			.run(&mut host);
 		assert_eq!(code, 1, "cp --preserve=mode,xattr a b");
-		assert!(capture.err().starts_with("cp: setting attributes for 'b': "), "{:?}", capture.err());
-		assert!(calls.lock().contains(&"chmod 640".to_owned()), "the mode past the attributes' failure: {:?}", calls.lock());
+		assert!(
+			capture
+				.err()
+				.starts_with("cp: setting attributes for 'b': "),
+			"{:?}",
+			capture.err()
+		);
+		assert!(
+			calls.lock().contains(&"chmod 640".to_owned()),
+			"the mode past the attributes' failure: {:?}",
+			calls.lock()
+		);
 	}
 
 	/// `--attributes-only` refuses a non-directory over a directory with
-	/// GNU 9.7's message (9.4's leaves out the source): `cp -T --attributes-only a d`,
-	/// and in a tree (`-RT --attributes-only S D`) from a file and from a link
-	/// at `S/l`, with `D/l` a directory. The status is 1 and the directory is
-	/// kept.
+	/// GNU 9.7's message (9.4's leaves out the source): `cp -T --attributes-only
+	/// a d`, and in a tree (`-RT --attributes-only S D`) from a file and from a
+	/// link at `S/l`, with `D/l` a directory. The status is 1 and the directory
+	/// is kept.
 	#[test]
 	#[cfg(unix)]
 	fn attributes_only_refuses_a_non_directory_over_a_directory() {
@@ -6754,8 +7325,10 @@ mod tests {
 			}
 			fs::create_dir_all(dir.path().join("D/l")).unwrap();
 			fs::write(dir.path().join("D/l/x"), b"X").unwrap();
-			let (code, capture) = run_util::<Cp>(&["-RT", "--attributes-only", "S", "D"], "", dir.path());
-			let case = format!("cp -RT --attributes-only S D, S/l a {}", if link { "link" } else { "file" });
+			let (code, capture) =
+				run_util::<Cp>(&["-RT", "--attributes-only", "S", "D"], "", dir.path());
+			let case =
+				format!("cp -RT --attributes-only S D, S/l a {}", if link { "link" } else { "file" });
 			assert_eq!(
 				(code, capture.err()),
 				(1, "cp: cannot overwrite directory 'D/l' with non-directory 'S/l'\n".to_owned()),
@@ -6814,10 +7387,15 @@ mod tests {
 			fs::create_dir(dir.path().join("D")).unwrap();
 			fs::write(dir.path().join("D/h1"), b"D1").unwrap();
 			fs::write(dir.path().join("D/h2"), b"D2").unwrap();
-			let (got, capture) = run_util::<Cp>(&["-a", flag, "--attributes-only", "-T", "S", "D"], stdin, dir.path());
+			let (got, capture) =
+				run_util::<Cp>(&["-a", flag, "--attributes-only", "-T", "S", "D"], stdin, dir.path());
 			let case = format!("cp -a {flag} --attributes-only -T S D");
 			// The order of the two prompts follows the directory's order.
-			let mut prompts: Vec<_> = capture.err().split_inclusive("? ").map(str::to_owned).collect();
+			let mut prompts: Vec<_> = capture
+				.err()
+				.split_inclusive("? ")
+				.map(str::to_owned)
+				.collect();
 			prompts.sort();
 			let mut want: Vec<_> = err.split_inclusive("? ").map(str::to_owned).collect();
 			want.sort();
@@ -6829,14 +7407,27 @@ mod tests {
 		fs::write(dir.path().join("a"), b"A").unwrap();
 		fs::set_permissions(dir.path().join("a"), fs::Permissions::from_mode(0o640)).unwrap();
 		fs::create_dir(dir.path().join("d")).unwrap();
-		let (got, capture) = run_util::<Cp>(&["-n", "-T", "--attributes-only", "a", "d"], "", dir.path());
-		assert_eq!((got, capture.err()), (0, String::new()), "cp -n -T --attributes-only a d, d a directory");
+		let (got, capture) =
+			run_util::<Cp>(&["-n", "-T", "--attributes-only", "a", "d"], "", dir.path());
+		assert_eq!(
+			(got, capture.err()),
+			(0, String::new()),
+			"cp -n -T --attributes-only a d, d a directory"
+		);
 		fs::write(dir.path().join("b"), b"B").unwrap();
 		fs::set_permissions(dir.path().join("b"), fs::Permissions::from_mode(0o604)).unwrap();
-		let (got, capture) = run_util::<Cp>(&["-n", "--attributes-only", "-p", "a", "b"], "", dir.path());
+		let (got, capture) =
+			run_util::<Cp>(&["-n", "--attributes-only", "-p", "a", "b"], "", dir.path());
 		assert_eq!((got, capture.err()), (0, String::new()), "cp -n --attributes-only -p a b");
 		assert_eq!(
-			format!("{:o}", fs::metadata(dir.path().join("b")).unwrap().permissions().mode() & 0o7777),
+			format!(
+				"{:o}",
+				fs::metadata(dir.path().join("b"))
+					.unwrap()
+					.permissions()
+					.mode()
+					& 0o7777
+			),
 			"604",
 			"cp -n --attributes-only -p a b: b's mode"
 		);
@@ -6864,15 +7455,30 @@ mod tests {
 		let (got, capture) = run_util::<Cp>(&["-aTfv", "S", "D"], "", dir.path());
 		let case = "cp -aTfv S D, two names of 240 bytes";
 		assert_eq!((got, capture.err()), (0, String::new()), "{case}");
-		let ino = |name: &str| fs::symlink_metadata(dir.path().join("D").join(name)).unwrap().ino();
+		let ino = |name: &str| {
+			fs::symlink_metadata(dir.path().join("D").join(name))
+				.unwrap()
+				.ino()
+		};
 		assert_eq!(ino(&first), ino(&long), "{case}: one file");
 		let out = capture.out();
 		let lines: Vec<_> = out.lines().collect();
-		// Whichever name comes second in the directory's order is the one replaced.
-		let second = lines.iter().rposition(|line| line.contains(" -> ")).unwrap();
+		// Whichever name comes second in the directory's order is the one
+		// replaced.
+		let second = lines
+			.iter()
+			.rposition(|line| line.contains(" -> "))
+			.unwrap();
 		assert_eq!(
 			lines.get(second + 1).copied(),
-			Some(lines[second].rsplit(" -> ").next().map(|dest| format!("removed {dest}")).unwrap().as_str()),
+			Some(
+				lines[second]
+					.rsplit(" -> ")
+					.next()
+					.map(|dest| format!("removed {dest}"))
+					.unwrap()
+					.as_str()
+			),
 			"{case}: {out}"
 		);
 	}
@@ -6933,8 +7539,11 @@ mod tests {
 				std::ffi::CString::new(s.join("sl1").as_os_str().as_encoded_bytes()).unwrap(),
 				std::ffi::CString::new(s.join("sl2").as_os_str().as_encoded_bytes()).unwrap(),
 			);
-			// SAFETY: both paths are NUL-terminated and outlive the call.
-			assert_eq!(unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), 0) }, 0);
+			assert_eq!(
+				// SAFETY: both paths are NUL-terminated and outlive the call.
+				unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), 0) },
+				0
+			);
 			let (code, capture) = run_util::<Cp>(&["-aT", "S", "D"], "", dir.path());
 			assert_eq!((code, capture.err()), (0, String::new()), "the first cp -aT S D");
 			let mut args = flags.to_vec();
@@ -6942,7 +7551,11 @@ mod tests {
 			let (code, capture) = run_util::<Cp>(&args, "", dir.path());
 			let case = format!("cp {} S D onto its copy", args[..args.len() - 2].join(" "));
 			assert_eq!((code, capture.err()), (0, String::new()), "{case}");
-			let ino = |name: &str| fs::symlink_metadata(dir.path().join("D").join(name)).unwrap().ino();
+			let ino = |name: &str| {
+				fs::symlink_metadata(dir.path().join("D").join(name))
+					.unwrap()
+					.ino()
+			};
 			assert_eq!(ino("h1"), ino("h2"), "{case}: D/h1 and D/h2");
 			assert_eq!(ino("sl1"), ino("sl2"), "{case}: D/sl1 and D/sl2");
 			assert_eq!(fs::read(dir.path().join("D/h2")).unwrap(), b"H", "{case}");
@@ -6989,7 +7602,7 @@ mod tests {
 	}
 
 	/// A regular file copied through a link that leads nowhere before cp
-	/// starts (POSIXLY_CORRECT) is new to cp, as it is to GNU 9.4 and 9.7:
+	/// starts (`POSIXLY_CORRECT`) is new to cp, as it is to GNU 9.4 and 9.7:
 	/// the file the link leads to gets the final mode and owner a new file
 	/// gets (see [`a_new_file_is_private_until_its_owner_is_set`]).
 	#[test]
@@ -7002,7 +7615,13 @@ mod tests {
 		// SAFETY: `geteuid` has no preconditions.
 		let as_root = unsafe { libc::geteuid() } == 0;
 		let umask = crate::host::process_umask();
-		let own = if as_root { (0, 0) } else { unsafe { (libc::geteuid(), libc::getegid()) } };
+		let own = if as_root {
+			(0, 0)
+		} else {
+			// SAFETY: `geteuid` and `getegid` have no preconditions and cannot
+			// fail.
+			unsafe { (libc::geteuid(), libc::getegid()) }
+		};
 		let source_owner = if as_root { (1000, 1000) } else { own };
 		for mode in [0o440, 0o640, 0o604] {
 			for flag in ["", "-p", "--preserve=ownership", "--preserve=mode", "--no-preserve=mode"] {
@@ -7018,8 +7637,11 @@ mod tests {
 				let mut args = vec!["cp"];
 				args.extend((!flag.is_empty()).then_some(flag));
 				args.extend(["a", "b"]);
-				let code = <Cp as clap::Parser>::try_parse_from(args).unwrap().run(&mut host);
-				let case = format!("POSIXLY_CORRECT cp {flag} a b, a of mode {mode:o}, b a link to nothing");
+				let code = <Cp as clap::Parser>::try_parse_from(args)
+					.unwrap()
+					.run(&mut host);
+				let case =
+					format!("POSIXLY_CORRECT cp {flag} a b, a of mode {mode:o}, b a link to nothing");
 				assert_eq!((code, capture.err().as_str()), (0, ""), "{case}");
 				let made = fs::metadata(dir.path().join("none")).unwrap();
 				let mode_after = match flag {
@@ -7027,14 +7649,21 @@ mod tests {
 					"--no-preserve=mode" => 0o666 & !umask,
 					_ => mode & !umask,
 				};
-				let owner_after =
-					if matches!(flag, "-p" | "--preserve=ownership") { source_owner } else { own };
+				let owner_after = if matches!(flag, "-p" | "--preserve=ownership") {
+					source_owner
+				} else {
+					own
+				};
 				assert_eq!(
 					format!("{:o} {:?}", made.mode() & 0o7777, (made.uid(), made.gid())),
 					format!("{mode_after:o} {owner_after:?}"),
 					"{case}: mode and owner of the file the link leads to"
 				);
-				assert_eq!(fs::read_link(dir.path().join("b")).unwrap(), std::path::Path::new("none"), "{case}");
+				assert_eq!(
+					fs::read_link(dir.path().join("b")).unwrap(),
+					std::path::Path::new("none"),
+					"{case}"
+				);
 			}
 		}
 	}
@@ -7076,8 +7705,16 @@ mod tests {
 				args.extend(["S", "D"]);
 				let (got, capture) = run_util::<Cp>(&args, stdin, dir.path());
 				let case = format!("cp {}", args.join(" "));
-				assert_eq!((got, capture.err(), capture.out()), (code, err.to_owned(), String::new()), "{case}");
-				assert_eq!(fs::read_to_string(dir.path().join("D/l/x")).unwrap(), "X", "{case}: D/l is not kept");
+				assert_eq!(
+					(got, capture.err(), capture.out()),
+					(code, err.to_owned(), String::new()),
+					"{case}"
+				);
+				assert_eq!(
+					fs::read_to_string(dir.path().join("D/l/x")).unwrap(),
+					"X",
+					"{case}: D/l is not kept"
+				);
 				assert!(!dir.path().join("D/l~").exists(), "{case}: D/l was backed up");
 			}
 			// `-i` answered no onto any other kind fails too.
@@ -7098,7 +7735,11 @@ mod tests {
 					},
 				}
 				let (got, capture) = run_util::<Cp>(&[mode, "-i", "S", "D"], "n\n", dir.path());
-				assert_eq!((got, capture.err()), (1, "cp: overwrite 'D/l'? ".to_owned()), "cp {mode} -i onto a {kind}");
+				assert_eq!(
+					(got, capture.err()),
+					(1, "cp: overwrite 'D/l'? ".to_owned()),
+					"cp {mode} -i onto a {kind}"
+				);
 			}
 		}
 		let onto_dir: [Row; 7] = [
@@ -7107,7 +7748,12 @@ mod tests {
 			(&["-n"], "", 0, ""),
 			(&["-u"], "", 0, ""),
 			(&["-i"], "n\n", 1, "cp: overwrite 'b'? "),
-			(&["-i"], "y\n", 1, "cp: overwrite 'b'? cp: cannot overwrite directory 'b' with non-directory 'l'\n"),
+			(
+				&["-i"],
+				"y\n",
+				1,
+				"cp: overwrite 'b'? cp: cannot overwrite directory 'b' with non-directory 'l'\n",
+			),
 			(&["-b"], "", 1, "cp: cannot create symbolic link 'b': File exists\n"),
 		];
 		for (flags, stdin, code, err) in onto_dir {
@@ -7130,30 +7776,53 @@ mod tests {
 			args.extend(["l", "b"]);
 			let (got, capture) = run_util::<Cp>(&args, stdin, dir.path());
 			let case = format!("cp {}, b a directory", args.join(" "));
-			assert_eq!((got, capture.err(), capture.out()), (code, err.to_owned(), String::new()), "{case}");
-			assert_eq!(fs::read_to_string(dir.path().join("b/x")).unwrap(), "X", "{case}: b is not kept");
+			assert_eq!(
+				(got, capture.err(), capture.out()),
+				(code, err.to_owned(), String::new()),
+				"{case}"
+			);
+			assert_eq!(
+				fs::read_to_string(dir.path().join("b/x")).unwrap(),
+				"X",
+				"{case}: b is not kept"
+			);
 		}
 		for flag in ["-P", "-R", "-d"] {
 			let dir = tempdir().unwrap();
 			fs::write(dir.path().join("a"), b"A").unwrap();
 			std::os::unix::fs::symlink("a", dir.path().join("l")).unwrap();
-			set_link_times(&dir.path().join("l"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+			set_link_times(
+				&dir.path().join("l"),
+				std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+			);
 			std::os::unix::fs::symlink("missing", dir.path().join("b")).unwrap();
 			let (got, capture) = run_util::<Cp>(&[flag, "-u", "l", "b"], "", dir.path());
 			let case = format!("cp {flag} -u l b, b a newer link to nothing");
 			assert_eq!((got, capture.err()), (0, String::new()), "{case}");
-			assert_eq!(fs::read_link(dir.path().join("b")).unwrap(), std::path::Path::new("missing"), "{case}");
+			assert_eq!(
+				fs::read_link(dir.path().join("b")).unwrap(),
+				std::path::Path::new("missing"),
+				"{case}"
+			);
 		}
 	}
 
 	/// Sets the times of the link `path` itself.
 	#[cfg(unix)]
 	fn set_link_times(path: &std::path::Path, time: SystemTime) {
-		let secs = time.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
-		let times = [libc::timespec { tv_sec: secs, tv_nsec: 0 }, libc::timespec { tv_sec: secs, tv_nsec: 0 }];
+		let secs = time
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_secs() as libc::time_t;
+		let times = [libc::timespec { tv_sec: secs, tv_nsec: 0 }, libc::timespec {
+			tv_sec:  secs,
+			tv_nsec: 0,
+		}];
 		let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
 		// SAFETY: `name` is NUL-terminated, and `times` holds two timespecs.
-		let rc = unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+		let rc = unsafe {
+			libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+		};
 		assert_eq!(rc, 0, "lutimes {}", path.display());
 	}
 
@@ -7181,7 +7850,9 @@ mod tests {
 				.open(probe.path().join("y"))
 				.unwrap(),
 		);
-		for (src_len, dst_len) in [(3, 5), (BLOCK + 5, 2 * BLOCK), (BLOCK, 2 * BLOCK), (2 * BLOCK + 7, 5)] {
+		for (src_len, dst_len) in
+			[(3, 5), (BLOCK + 5, 2 * BLOCK), (BLOCK, 2 * BLOCK), (2 * BLOCK + 7, 5)]
+		{
 			let case = format!("{src_len} bytes onto {dst_len}");
 			let (new, old) = (vec![b'A'; src_len], vec![b'B'; dst_len]);
 			let dir = tempdir().unwrap();
@@ -7196,7 +7867,10 @@ mod tests {
 					&new
 				},
 				Err(error) => {
-					let message = format!("cp: failed to clone 'b' from 'a': {}\n", crate::host::strip_errno(error));
+					let message = format!(
+						"cp: failed to clone 'b' from 'a': {}\n",
+						crate::host::strip_errno(error)
+					);
 					assert_eq!((code, capture.err()), (1, message), "{case}");
 					&old
 				},
@@ -7204,7 +7878,11 @@ mod tests {
 			for name in ["b", "c"] {
 				assert!(fs::read(path(name)).unwrap() == *data, "{case}: {name} holds what is due");
 			}
-			assert_eq!(fs::metadata(path("b")).unwrap().ino(), fs::metadata(path("c")).unwrap().ino(), "{case}: one file");
+			assert_eq!(
+				fs::metadata(path("b")).unwrap().ino(),
+				fs::metadata(path("c")).unwrap().ino(),
+				"{case}: one file"
+			);
 			let mut names: Vec<_> = fs::read_dir(dir.path())
 				.unwrap()
 				.map(|entry| entry.unwrap().file_name())
@@ -7272,10 +7950,18 @@ mod tests {
 			let probe = fixture.path().join("probe");
 			let answer = pi_iso::cow::clone_open(
 				&fs::File::open(&source).unwrap(),
-				&fs::OpenOptions::new().write(true).create_new(true).open(&probe).unwrap(),
+				&fs::OpenOptions::new()
+					.write(true)
+					.create_new(true)
+					.open(&probe)
+					.unwrap(),
 			);
 			fs::remove_file(&probe).unwrap();
-			let shown = if case == "one directory" { "a".to_owned() } else { source.display().to_string() };
+			let shown = if case == "one directory" {
+				"a".to_owned()
+			} else {
+				source.display().to_string()
+			};
 			let dest = fixture.path().join("b");
 			for (flags, before, backup) in ways {
 				// The socket row covers the stream path's `-f` removal; a
@@ -7311,8 +7997,10 @@ mod tests {
 						}
 					},
 					Err(error) => {
-						let message =
-							format!("cp: failed to clone 'b' from '{shown}': {}\n", crate::host::strip_errno(error));
+						let message = format!(
+							"cp: failed to clone 'b' from '{shown}': {}\n",
+							crate::host::strip_errno(error)
+						);
 						assert_eq!((code, capture.err()), (1, message), "{case}");
 						assert_eq!(capture.out(), verbose("\n'b~' -> 'b' (unbackup)"), "{case}");
 						match before {
@@ -7428,7 +8116,12 @@ mod tests {
 		let (code, capture) = run_util::<Cp>(&["source", "fresh"], "", fixture.path());
 		assert_eq!(code, 0, "{}", capture.err());
 
-		let modified = |name: &str| fs::metadata(fixture.path().join(name)).unwrap().modified().unwrap();
+		let modified = |name: &str| {
+			fs::metadata(fixture.path().join(name))
+				.unwrap()
+				.modified()
+				.unwrap()
+		};
 		assert_eq!(modified("kept"), past);
 		assert_ne!(modified("fresh"), past);
 	}
@@ -7466,7 +8159,11 @@ mod tests {
 		for (flag, dest) in [("-p", "shared/all"), ("--preserve=mode", "shared/mode")] {
 			let (code, capture) = run_util::<Cp>(&[flag, "source", dest], "", fixture.path());
 			assert_eq!(code, 0, "{}", capture.err());
-			assert_eq!(fs::metadata(path(dest)).unwrap().permissions().mode() & 0o7777, 0o644, "{flag}");
+			assert_eq!(
+				fs::metadata(path(dest)).unwrap().permissions().mode() & 0o7777,
+				0o644,
+				"{flag}"
+			);
 		}
 	}
 
@@ -7534,7 +8231,11 @@ mod tests {
 		fs::create_dir(&outside).unwrap();
 		fs::write(outside.join("kept"), b"k").unwrap();
 		crate::deep_tree::file_chain(&fixture.path().join("src"), 20);
-		let at_level_ten = |top: &str| (0..10).fold(fixture.path().join(top), |path, _| path.join("d")).join("link");
+		let at_level_ten = |top: &str| {
+			(0..10)
+				.fold(fixture.path().join(top), |path, _| path.join("d"))
+				.join("link")
+		};
 		std::os::unix::fs::symlink(&outside, at_level_ten("src")).unwrap();
 		for (flag, dest) in [("-r", "plain"), ("-rH", "command-line")] {
 			let (code, capture) = run_util::<Cp>(&[flag, "src", dest], "", fixture.path());
@@ -7543,7 +8244,11 @@ mod tests {
 		}
 		let (code, capture) = run_util::<Cp>(&["-rL", "src", "followed"], "", fixture.path());
 		assert_eq!((code, capture.err().as_str()), (0, ""));
-		assert!(fs::symlink_metadata(at_level_ten("followed")).unwrap().is_dir());
+		assert!(
+			fs::symlink_metadata(at_level_ten("followed"))
+				.unwrap()
+				.is_dir()
+		);
 		assert_eq!(fs::read(at_level_ten("followed").join("kept")).unwrap(), b"k");
 	}
 
@@ -7591,7 +8296,8 @@ mod tests {
 	#[test]
 	fn numbered_backups_count_every_entry_at_a_backup_name() {
 		crate::file_backup::tests::check_numbered_backups(|dir, control| {
-			let (code, capture) = run_util::<Cp>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
+			let (code, capture) =
+				run_util::<Cp>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
 			(code, capture.err())
 		});
 	}
@@ -7621,7 +8327,10 @@ mod tests {
 		for control in ["-b", "--backup=existing"] {
 			for dangling_first in [false, true] {
 				let what = format!("{control}, dangling .~1~: {dangling_first}");
-				let dir = case(&format!("{}-{dangling_first}", control.trim_start_matches('-')), dangling_first);
+				let dir = case(
+					&format!("{}-{dangling_first}", control.trim_start_matches('-')),
+					dangling_first,
+				);
 				let (code, capture) = run_util::<Cp>(&[control, "dest~", "dest"], "", &dir);
 				assert_eq!(
 					(code, capture.err()),
@@ -7629,7 +8338,11 @@ mod tests {
 					"{what}"
 				);
 				assert_eq!(fs::read(dir.join("dest")).unwrap(), b"old", "{what}: dest replaced");
-				assert_eq!(fs::read(dir.join("dest~")).unwrap(), b"payload", "{what}: the source changed");
+				assert_eq!(
+					fs::read(dir.join("dest~")).unwrap(),
+					b"payload",
+					"{what}: the source changed"
+				);
 			}
 		}
 		for (dangling_first, backup) in [(false, "dest.~4~"), (true, "dest.~2~")] {
@@ -7718,43 +8431,42 @@ mod tests {
 	/// - Where `dest` is another entry of the source's file, it is renamed to
 	///   the backup name and the copy makes a new `dest`. Where that name is
 	///   another link of the same file, the rename does nothing, and GNU's
-	///   create of `dest` then fails where it creates a regular file or a
-	///   FIFO ("cannot create regular file 'dest': File exists", with `-f`
-	///   and `--remove-destination` too) and, without `-f`, a link ("cannot
-	///   create hard link 'dest' to 'a'", "cannot create symbolic link
-	///   'dest'"), status 1, nothing changed; with `-f` a link replaces
-	///   `dest`, and the backup name keeps the old contents.
-	/// - Where `dest` is the source's own entry (`cp -fb a a`), the backup is
-	///   a copy, refused where the backup name is the source's file ("'a' and
-	///   'a~' are the same file"). A symbolic link at the backup name is
-	///   replaced, never written through: a link to an unrelated `u` is
-	///   replaced and `u` kept. GNU writes through it, losing `u`'s contents
-	///   (`a~=link:u u=A#1`): a stated difference. A regular file there is
-	///   written as GNU writes it
-	///   ([`a_backup_copy_into_a_regular_file_is_written_as_gnu_writes_it`]).
-	///   In each mode the backup is a copy of the source as that mode copies:
-	///   `cp -l -fb a a` makes `a~` a link of `a`'s file; `cp -s -fb` makes
-	///   `a~` a symbolic link to the source and keeps `a` (refused where `a~`
-	///   is `a`'s file by its own lstat, so a link `a~ -> a` is replaced, and
-	///   refused for a relative source outside the current directory, as GNU
-	///   refuses any relative link there); `cp -P -fb l l` copies the link `l`
-	///   to `l~`; `cp -fb l l` copies the file `l` leads to; `--attributes-only`
-	///   makes an empty `a~`, or keeps the one there. A data copy refuses a
-	///   dangling `a~` ("not writing through dangling symlink") and one that
-	///   leads to a directory, and every mode refuses a directory at `a~`, with
-	///   GNU 9.7's message (9.4's leaves out the source). Without `-f` GNU makes
-	///   none of these: `-l` does nothing, `cp -b l l` cannot open the source it
-	///   renamed and renames it back, and the others refuse the same file.
+	///   create of `dest` then fails where it creates a regular file or a FIFO
+	///   ("cannot create regular file 'dest': File exists", with `-f` and
+	///   `--remove-destination` too) and, without `-f`, a link ("cannot create
+	///   hard link 'dest' to 'a'", "cannot create symbolic link 'dest'"), status
+	///   1, nothing changed; with `-f` a link replaces `dest`, and the backup
+	///   name keeps the old contents.
+	/// - Where `dest` is the source's own entry (`cp -fb a a`), the backup is a
+	///   copy, refused where the backup name is the source's file ("'a' and 'a~'
+	///   are the same file"). A symbolic link at the backup name is replaced,
+	///   never written through: a link to an unrelated `u` is replaced and `u`
+	///   kept. GNU writes through it, losing `u`'s contents (`a~=link:u u=A#1`):
+	///   a stated difference. A regular file there is written as GNU writes it
+	///   ([`a_backup_copy_into_a_regular_file_is_written_as_gnu_writes_it`]). In
+	///   each mode the backup is a copy of the source as that mode copies: `cp
+	///   -l -fb a a` makes `a~` a link of `a`'s file; `cp -s -fb` makes `a~` a
+	///   symbolic link to the source and keeps `a` (refused where `a~` is `a`'s
+	///   file by its own lstat, so a link `a~ -> a` is replaced, and refused for
+	///   a relative source outside the current directory, as GNU refuses any
+	///   relative link there); `cp -P -fb l l` copies the link `l` to `l~`; `cp
+	///   -fb l l` copies the file `l` leads to; `--attributes-only` makes an
+	///   empty `a~`, or keeps the one there. A data copy refuses a dangling `a~`
+	///   ("not writing through dangling symlink") and one that leads to a
+	///   directory, and every mode refuses a directory at `a~`, with GNU 9.7's
+	///   message (9.4's leaves out the source). Without `-f` GNU makes none of
+	///   these: `-l` does nothing, `cp -b l l` cannot open the source it renamed
+	///   and renames it back, and the others refuse the same file.
 	/// - GNU makes that backup only where the two names are the same string
 	///   (`STREQ` in `cp.c`, not a comparison of path components): `cp -fb a
-	///   ./a`, `cp -fb <dir>/a a`, `cp -fb .//a ./a` and `cp -fb ././a ./a`
-	///   are the same file, and `cp -l -fb a ./a` does nothing. `cp -fb l
-	///   ./l`, `l` a link to `a`, fails as GNU's does, which backs `./l` up,
-	///   cannot open `l` and renames the backup back.
-	/// - `-l` reads `a~` with lstat, as GNU does, so `a~ -> a` is replaced by
-	///   a hard link of `a`.
-	/// - With `--attributes-only` a destination is backed up as in any copy,
-	///   and an empty one with the source's attributes made in its place.
+	///   ./a`, `cp -fb <dir>/a a`, `cp -fb .//a ./a` and `cp -fb ././a ./a` are
+	///   the same file, and `cp -l -fb a ./a` does nothing. `cp -fb l ./l`, `l`
+	///   a link to `a`, fails as GNU's does, which backs `./l` up, cannot open
+	///   `l` and renames the backup back.
+	/// - `-l` reads `a~` with lstat, as GNU does, so `a~ -> a` is replaced by a
+	///   hard link of `a`.
+	/// - With `--attributes-only` a destination is backed up as in any copy, and
+	///   an empty one with the source's attributes made in its place.
 	///
 	/// Before, the backup was a copy written through the backup name
 	/// whenever the source and `dest` were one file: with `dest~` a third
@@ -7766,8 +8478,9 @@ mod tests {
 		let same = "cp: 'a' and 'a~' are the same file\n";
 		let linked = "A>a old>dest dest=dest~ a@l";
 		let unchanged = " a=A#1 dest=old#2 dest~=old#2 l=link:a";
+		type Case<'a> = (&'a str, &'a str, &'a [&'a str], i32, &'a str, &'a str);
 		#[rustfmt::skip]
-		let cases: [(&str, &str, &[&str], i32, &str, &str); 58] = [
+		let cases: [Case<'_>; 58] = [
 			("three-links", "A>a a=dest a=dest~", &["-b", "a", "dest"], 1, exists, " a=A#3 dest=A#3 dest~=A#3"),
 			("three-links", "A>a a=dest a=dest~", &["--backup=simple", "a", "dest"], 1, exists, " a=A#3 dest=A#3 dest~=A#3"),
 			("three-links", "A>a a=dest a=dest~", &["--backup=existing", "a", "dest"], 1, exists, " a=A#3 dest=A#3 dest~=A#3"),
@@ -7855,8 +8568,11 @@ mod tests {
 				if let Some(name) = step.strip_prefix("dir:") {
 					fs::create_dir(dir.join(name)).unwrap();
 				} else if let Some(name) = step.strip_prefix("fifo:") {
-					let path = std::ffi::CString::new(dir.join(name).into_os_string().into_encoded_bytes()).unwrap();
-					// SAFETY: `path` is a NUL-terminated path that outlives the call.
+					let path =
+						std::ffi::CString::new(dir.join(name).into_os_string().into_encoded_bytes())
+							.unwrap();
+					// SAFETY: `path` is a NUL-terminated path that outlives the
+					// call.
 					assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0, "{case}: mkfifo");
 				} else if let Some((contents, name)) = step.split_once('>') {
 					fs::write(dir.join(name), contents).unwrap();
@@ -7877,7 +8593,8 @@ mod tests {
 		}
 		if !skipped.is_empty() {
 			eprintln!(
-				"skipped, the kernel's rename here removes a name onto another link of its file (the matrix's `rename:` rows hold them): {}",
+				"skipped, the kernel's rename here removes a name onto another link of its file (the \
+				 matrix's `rename:` rows hold them): {}",
 				skipped.join("; ")
 			);
 		}
@@ -7897,8 +8614,9 @@ mod tests {
 	fn a_fifo_is_not_backed_up_onto_itself() {
 		use std::os::unix::fs::OpenOptionsExt as _;
 		let same = "cp: 'p' and 'p' are the same file\n";
+		type Case<'a> = (&'a str, bool, &'a [&'a str], i32, &'a str, &'a str, bool);
 		#[rustfmt::skip]
-		let cases: [(&str, bool, &[&str], i32, &str, &str, bool); 7] = [
+		let cases: [Case<'_>; 7] = [
 			("own -R -fb", false, &["-R", "-fb", "p", "p"], 1, same, " p=fifo", false),
 			("own -fb", false, &["-fb", "p", "p"], 1, same, " p=fifo", false),
 			("own -l -fb", false, &["-l", "-fb", "p", "p"], 0, "", " p=fifo", false),
@@ -7913,13 +8631,18 @@ mod tests {
 			let dir = root.path().join(index.to_string());
 			fs::create_dir(&dir).unwrap();
 			let fifo = dir.join("p");
-			let path = std::ffi::CString::new(fifo.clone().into_os_string().into_encoded_bytes()).unwrap();
+			let path =
+				std::ffi::CString::new(fifo.clone().into_os_string().into_encoded_bytes()).unwrap();
 			// SAFETY: `path` is a NUL-terminated path that outlives the call.
 			assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0, "{case}: mkfifo");
 			// gVisor's gofer filesystem refuses a second link of a FIFO
 			// (EOPNOTSUPP); there the rows that need one are skipped, saying so.
 			if linked && let Err(error) = fs::hard_link(&fifo, dir.join("q")) {
-				assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{case}: link of the FIFO: {error}");
+				assert_eq!(
+					error.kind(),
+					std::io::ErrorKind::Unsupported,
+					"{case}: link of the FIFO: {error}"
+				);
 				eprintln!("{case}: skipped: this filesystem cannot link a FIFO ({error})");
 				continue;
 			}
@@ -7935,7 +8658,10 @@ mod tests {
 			while !cp.is_finished() {
 				// A writer opens without waiting only while a reader has it
 				// open; dropping it at once gives that reader end of file.
-				let writer = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+				let writer = fs::OpenOptions::new()
+					.write(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo);
 				if writer.is_ok() {
 					read = true;
 				} else {
@@ -8025,10 +8751,18 @@ mod tests {
 				}
 			}
 			let listed = crate::file_backup::tests::listing(&dir);
-			let found_modes = modes.iter().map(|&(name, _)| mode(&dir.join(name))).collect::<Vec<_>>();
+			let found_modes = modes
+				.iter()
+				.map(|&(name, _)| mode(&dir.join(name)))
+				.collect::<Vec<_>>();
 			let expected_modes = modes.iter().map(|&(_, bits)| bits).collect::<Vec<_>>();
-			if (got, capture.err(), listed.clone(), &found_modes) != (code, at(err), at(after), &expected_modes) {
-				let octal = found_modes.iter().map(|bits| format!("{bits:o}")).collect::<Vec<_>>();
+			if (got, capture.err(), listed.clone(), &found_modes)
+				!= (code, at(err), at(after), &expected_modes)
+			{
+				let octal = found_modes
+					.iter()
+					.map(|bits| format!("{bits:o}"))
+					.collect::<Vec<_>>();
 				failures.push(format!("{case}: {got} {:?} {listed:?} modes {octal:?}", capture.err()));
 			}
 		}
@@ -8152,7 +8886,12 @@ mod tests {
 			let a = dir.path().join("a");
 			fs::write(&a, "A").unwrap();
 			fs::set_permissions(&a, fs::Permissions::from_mode(0o640)).unwrap();
-			fs::File::options().write(true).open(&a).unwrap().set_modified(at(1_600_000_000)).unwrap();
+			fs::File::options()
+				.write(true)
+				.open(&a)
+				.unwrap()
+				.set_modified(at(1_600_000_000))
+				.unwrap();
 			if existing {
 				fs::write(dir.path().join("a~"), "old").unwrap();
 				fs::set_permissions(dir.path().join("a~"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -8179,7 +8918,14 @@ mod tests {
 			let times = [time, time];
 			// SAFETY: `path` is NUL-terminated and `times` holds two values,
 			// both outliving the call.
-			let set = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+			let set = unsafe {
+				libc::utimensat(
+					libc::AT_FDCWD,
+					path.as_ptr(),
+					times.as_ptr(),
+					libc::AT_SYMLINK_NOFOLLOW,
+				)
+			};
 			assert_eq!(set, 0, "utimensat");
 		};
 		#[rustfmt::skip]
@@ -8194,10 +8940,18 @@ mod tests {
 			let dir = tempdir().unwrap();
 			let a = dir.path().join("a");
 			fs::write(&a, "A").unwrap();
-			fs::File::options().write(true).open(&a).unwrap().set_modified(at(1_500_000_000)).unwrap();
+			fs::File::options()
+				.write(true)
+				.open(&a)
+				.unwrap()
+				.set_modified(at(1_500_000_000))
+				.unwrap();
 			std::os::unix::fs::symlink("a", dir.path().join("l")).unwrap();
 			set_link_time(&dir.path().join("l"), 1_000_000_000);
-			let args = args.iter().map(|arg| arg.replace("<W>", &dir.path().display().to_string())).collect::<Vec<_>>();
+			let args = args
+				.iter()
+				.map(|arg| arg.replace("<W>", &dir.path().display().to_string()))
+				.collect::<Vec<_>>();
 			let args = args.iter().map(String::as_str).collect::<Vec<_>>();
 			let (code, capture) = run_util::<Cp>(&args, "", dir.path());
 			let made = fs::symlink_metadata(dir.path().join(backup));
@@ -8209,7 +8963,11 @@ mod tests {
 					None => mtime.is_some_and(|mtime| mtime != 1_000_000_000),
 				};
 			if !ok {
-				failures.push(format!("cp {}: {code} {:?} link {is_link} mtime {mtime:?}", args.join(" "), capture.err()));
+				failures.push(format!(
+					"cp {}: {code} {:?} link {is_link} mtime {mtime:?}",
+					args.join(" "),
+					capture.err()
+				));
 			}
 		}
 		assert!(failures.is_empty(), "rows that differ from GNU:\n{}", failures.join("\n"));
@@ -8262,10 +9020,20 @@ mod tests {
 		for (backup_time, after) in cases {
 			let dir = tempdir().unwrap();
 			fs::write(dir.path().join("a"), "A").unwrap();
-			fs::File::options().write(true).open(dir.path().join("a")).unwrap().set_modified(at(1_500_000_000)).unwrap();
+			fs::File::options()
+				.write(true)
+				.open(dir.path().join("a"))
+				.unwrap()
+				.set_modified(at(1_500_000_000))
+				.unwrap();
 			if let Some(time) = backup_time {
 				fs::write(dir.path().join("a~"), "old").unwrap();
-				fs::File::options().write(true).open(dir.path().join("a~")).unwrap().set_modified(at(time)).unwrap();
+				fs::File::options()
+					.write(true)
+					.open(dir.path().join("a~"))
+					.unwrap()
+					.set_modified(at(time))
+					.unwrap();
 			}
 			let (got, capture) = run_util::<Cp>(&["-u", "-fb", "a", "a"], "", dir.path());
 			let found = (got, capture.err(), crate::file_backup::tests::listing(dir.path()));
@@ -8291,9 +9059,9 @@ mod tests {
 	/// - `cp -fb l ./l` (`l` a link cp follows) asks and compares before it
 	///   cannot open `l`, and names `l` as it was given (`.//l`), and so does
 	///   `cp -fb l l` where `l` leads to a FIFO (`stat` reads no regular file,
-	///   so nothing is turned into a copy, and the destination's lstat, a
-	///   link, is another file than the FIFO cp follows); `-P` or `-R` reads
-	///   `l` itself, which is the same file.
+	///   so nothing is turned into a copy, and the destination's lstat, a link,
+	///   is another file than the FIFO cp follows); `-P` or `-R` reads `l`
+	///   itself, which is the same file.
 	///
 	/// Rows ending in `(stated)` differ from GNU, as stated in the CHANGELOG:
 	/// a link at `a~` is replaced, where GNU writes through it.
@@ -8309,8 +9077,9 @@ mod tests {
 		let same_p = "cp: 'p' and 'p' are the same file\n";
 		let open_l = "cp: cannot open 'l' for reading: No such file or directory\n";
 		let dangling = "cp: not writing through dangling symlink 'a~'\n";
+		type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, i32, &'a str, &'a str);
 		#[rustfmt::skip]
-		let cases: [(&str, &str, &[&str], &str, i32, &str, &str); 36] = [
+		let cases: [Case<'_>; 36] = [
 			("fifo -i y", "fifo:p old>p~", &["-R", "-i", "-fb", "p", "p"], "y\n", 1, same_p, " p=fifo p~=old#1"),
 			("fifo -i n", "fifo:p old>p~", &["-R", "-i", "-fb", "p", "p"], "n\n", 1, same_p, " p=fifo p~=old#1"),
 			("fifo -i none", "fifo:p", &["-R", "-i", "-fb", "p", "p"], "", 1, same_p, " p=fifo"),
@@ -8357,9 +9126,13 @@ mod tests {
 			time.tv_sec = secs;
 			let times = [time, time];
 			let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-			// SAFETY: `path` is NUL-terminated and `times` holds two values,
-			// both outliving the call.
-			assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) }, 0, "utimensat");
+			assert_eq!(
+				// SAFETY: `path` is NUL-terminated and `times` holds two values,
+				// both outliving the call.
+				unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) },
+				0,
+				"utimensat"
+			);
 		};
 		let root = tempdir().unwrap();
 		let mut failures = Vec::new();
@@ -8368,8 +9141,11 @@ mod tests {
 			fs::create_dir(&dir).unwrap();
 			for step in setup.split(' ') {
 				if let Some(name) = step.strip_prefix("fifo:") {
-					let path = std::ffi::CString::new(dir.join(name).into_os_string().into_encoded_bytes()).unwrap();
-					// SAFETY: `path` is a NUL-terminated path that outlives the call.
+					let path =
+						std::ffi::CString::new(dir.join(name).into_os_string().into_encoded_bytes())
+							.unwrap();
+					// SAFETY: `path` is a NUL-terminated path that outlives the
+					// call.
 					assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0, "{case}: mkfifo");
 				} else if let Some(rest) = step.strip_prefix("lt:") {
 					let (name, secs) = rest.split_once('=').unwrap();
@@ -8385,17 +9161,25 @@ mod tests {
 			}
 			// The write end opens without waiting only while something has the
 			// FIFO open for reading, which here only cp can do.
-			let fifos: Vec<_> = setup.split(' ').filter_map(|step| step.strip_prefix("fifo:")).map(|name| dir.join(name)).collect();
+			let fifos: Vec<_> = setup
+				.split(' ')
+				.filter_map(|step| step.strip_prefix("fifo:"))
+				.map(|name| dir.join(name))
+				.collect();
 			let (row_done, done) = std::sync::mpsc::channel::<()>();
 			let guard = (!fifos.is_empty()).then(|| {
 				std::thread::spawn(move || {
 					use std::os::unix::fs::OpenOptionsExt as _;
 					let mut read = false;
-					while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-						done.recv_timeout(std::time::Duration::from_millis(100))
+					while done.recv_timeout(std::time::Duration::from_millis(100))
+						== Err(std::sync::mpsc::RecvTimeoutError::Timeout)
 					{
 						for fifo in &fifos {
-							read |= fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(fifo).is_ok();
+							read |= fs::OpenOptions::new()
+								.write(true)
+								.custom_flags(libc::O_NONBLOCK)
+								.open(fifo)
+								.is_ok();
 						}
 					}
 					read
@@ -8407,7 +9191,8 @@ mod tests {
 			let found = (got, capture.err(), crate::file_backup::tests::listing(&dir));
 			if read_fifo {
 				failures.push(format!(
-					"{case}: cp {}: cp opened the FIFO for reading and waited for a writer (the test closed a write end to end the wait): {found:?}",
+					"{case}: cp {}: cp opened the FIFO for reading and waited for a writer (the test \
+					 closed a write end to end the wait): {found:?}",
 					args.join(" ")
 				));
 			} else if found != (code, err.to_owned(), after.to_owned()) {
@@ -8434,8 +9219,9 @@ mod tests {
 		let same = |a: &str, b: &str| format!("cp: '{a}' and '{b}' are the same file\n");
 		let open_l = "cp: cannot open 'l' for reading: No such file or directory\n".to_owned();
 		let rd = "--remove-destination";
+		type Case<'a> = (&'a str, &'a str, &'a [&'a str], i32, String, &'a str);
 		#[rustfmt::skip]
-		let cases: [(&str, &str, &[&str], i32, String, &str); 30] = [
+		let cases: [Case<'_>; 30] = [
 			("own ./a", "A>a", &[rd, "a", "./a"], 1, same("a", "./a"), " a=A#1"),
 			("own .", "A>a", &[rd, "a", "."], 1, same("a", "./a"), " a=A#1"),
 			("own absolute", "A>a", &[rd, "<D>/a", "a"], 1, same("<D>/a", "a"), " a=A#1"),
@@ -8475,7 +9261,10 @@ mod tests {
 			for step in setup.split(' ') {
 				if let Some(name) = step.strip_prefix("dir:") {
 					fs::create_dir(dir.join(name)).unwrap();
-				} else if let Some((from, to)) = step.strip_prefix("ln:").and_then(|link| link.split_once('=')) {
+				} else if let Some((from, to)) = step
+					.strip_prefix("ln:")
+					.and_then(|link| link.split_once('='))
+				{
 					fs::hard_link(dir.join(from), dir.join(to)).unwrap();
 				} else if let Some((contents, name)) = step.split_once('>') {
 					fs::write(dir.join(name), contents).unwrap();
@@ -8573,8 +9362,9 @@ mod tests {
 	const MATRIX_PIECES: usize = 4;
 
 	/// The rows of the probe matrix whose place in the file is `piece` of
-	/// [`MATRIX_PIECES`], run as [`cp_does_what_gnu_does_across_the_probe_matrix_1`]
-	/// and its three siblings do. Every row runs in exactly one piece
+	/// [`MATRIX_PIECES`], run as
+	/// [`cp_does_what_gnu_does_across_the_probe_matrix_1`] and its three
+	/// siblings do. Every row runs in exactly one piece
 	/// (`the_probe_matrix_pieces_run_every_row_exactly_once`).
 	#[cfg(target_os = "linux")]
 	fn probe_matrix_piece(piece: usize) {
@@ -8608,7 +9398,9 @@ mod tests {
 			text.replace("\\n", "\n")
 		}
 		fn parse(line: &str) -> Row {
-			let [id, setup, args, input, code, err, out, after] = line.split('\t').collect::<Vec<_>>()[..] else {
+			let [id, setup, args, input, code, err, out, after] =
+				line.split('\t').collect::<Vec<_>>()[..]
+			else {
 				panic!("row {line:?}");
 			};
 			Row {
@@ -8626,13 +9418,22 @@ mod tests {
 			time.tv_sec = secs;
 			let times = [time, time];
 			let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-			// SAFETY: `path` is NUL-terminated and `times` holds two values,
-			// both outliving the call.
-			assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) }, 0, "utimensat");
+			assert_eq!(
+				// SAFETY: `path` is NUL-terminated and `times` holds two values,
+				// both outliving the call.
+				unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) },
+				0,
+				"utimensat"
+			);
 		}
 		// Every entry below `dir`, as `find | sort` names it, each directory
 		// made searchable first, its mode as it was kept in `modes`.
-		fn entries(dir: &Path, rel: &Path, out: &mut Vec<std::path::PathBuf>, modes: &mut HashMap<std::path::PathBuf, u32>) {
+		fn entries(
+			dir: &Path,
+			rel: &Path,
+			out: &mut Vec<std::path::PathBuf>,
+			modes: &mut HashMap<std::path::PathBuf, u32>,
+		) {
 			for entry in fs::read_dir(dir.join(rel)).unwrap() {
 				let name = rel.join(entry.unwrap().file_name());
 				let path = dir.join(&name);
@@ -8715,12 +9516,19 @@ mod tests {
 		// Lets a feeder still waiting in its open go: a reader that does not
 		// wait opens the FIFO.
 		fn release(path: &Path) {
-			let _ = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+			let _ = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(path);
 		}
 		// Runs one row in `dir`: this cp's exit status, standard error, standard
 		// output and the entries after it.
 		fn run(row: &Row, dir: &Path) -> (i32, String, String, String) {
-			let steps: Vec<&str> = row.setup.split(' ').filter(|step| !step.is_empty()).collect();
+			let steps: Vec<&str> = row
+				.setup
+				.split(' ')
+				.filter(|step| !step.is_empty())
+				.collect();
 			for step in &steps {
 				if step.starts_with("T:") || step.starts_with("mode:") || step.starts_with("feed:") {
 				} else if let Some(name) = step.strip_prefix("dir:") {
@@ -8731,7 +9539,10 @@ mod tests {
 					let path = std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
 					// SAFETY: `path` is NUL-terminated and outlives the call.
 					assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0, "mkfifo");
-				} else if let Some((from, to)) = step.strip_prefix("ln:").and_then(|link| link.split_once('=')) {
+				} else if let Some((from, to)) = step
+					.strip_prefix("ln:")
+					.and_then(|link| link.split_once('='))
+				{
 					fs::hard_link(dir.join(from), dir.join(to)).unwrap();
 				} else if let Some((contents, name)) = step.split_once('>') {
 					fs::write(dir.join(name), contents).unwrap();
@@ -8749,9 +9560,15 @@ mod tests {
 			let mut feeders = Vec::new();
 			let stop = Arc::new(AtomicBool::new(false));
 			for step in &steps {
-				if let Some((name, secs)) = step.strip_prefix("T:").and_then(|step| step.split_once('=')) {
+				if let Some((name, secs)) = step
+					.strip_prefix("T:")
+					.and_then(|step| step.split_once('='))
+				{
 					set_time(&dir.join(name), secs.parse().unwrap(), true);
-				} else if let Some((mode, name)) = step.strip_prefix("mode:").and_then(|step| step.split_once('=')) {
+				} else if let Some((mode, name)) = step
+					.strip_prefix("mode:")
+					.and_then(|step| step.split_once('='))
+				{
 					let mode = u32::from_str_radix(mode, 8).unwrap();
 					fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
 				} else if let Some(name) = step.strip_prefix("feed:") {
@@ -8759,10 +9576,18 @@ mod tests {
 				}
 			}
 			let shown = dir.to_str().unwrap();
-			let argv: Vec<String> =
-				row.args.split(' ').filter(|arg| !arg.is_empty()).map(|arg| arg.replace("<D>", shown)).collect();
+			let argv: Vec<String> = row
+				.args
+				.split(' ')
+				.filter(|arg| !arg.is_empty())
+				.map(|arg| arg.replace("<D>", shown))
+				.collect();
 			let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-			let answer = if row.input.is_empty() { String::new() } else { format!("{}\n", row.input) };
+			let answer = if row.input.is_empty() {
+				String::new()
+			} else {
+				format!("{}\n", row.input)
+			};
 			let (code, capture) = run_util::<Cp>(&argv, &answer, dir);
 			stop.store(true, Ordering::Relaxed);
 			for (feeder, fifo) in feeders {
@@ -8773,7 +9598,12 @@ mod tests {
 				feeder.join().unwrap();
 			}
 			let timed = !steps.iter().any(|step| step.starts_with("feed:"));
-			(code, capture.err().replace(shown, "<D>"), capture.out().replace(shown, "<D>"), listing(dir, timed))
+			(
+				code,
+				capture.err().replace(shown, "<D>"),
+				capture.out().replace(shown, "<D>"),
+				listing(dir, timed),
+			)
 		}
 
 		// The answers this kernel and filesystem give where the ones the rows
@@ -8796,22 +9626,33 @@ mod tests {
 			let file = dir.join("probe-file");
 			fs::write(&file, b"").unwrap();
 			// A clone from a FIFO: EINVAL on Linux, EOPNOTSUPP under gVisor.
-			let source = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+			let source = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&fifo)
+				.unwrap();
 			let target = fs::OpenOptions::new().write(true).open(&file).unwrap();
 			match pi_iso::cow::clone_open(&source, &target).map_err(|error| error.raw_os_error()) {
 				Err(Some(libc::EINVAL)) => {},
 				Err(Some(libc::EOPNOTSUPP)) => {
 					answers.insert("clone");
 				},
-				other => panic!("probe `clone` (a clone from a FIFO) answered {other:?}: neither Linux's nor gVisor's"),
+				other => panic!(
+					"probe `clone` (a clone from a FIFO) answered {other:?}: neither Linux's nor \
+					 gVisor's"
+				),
 			}
-			// A hard link of a FIFO: made on Linux, EOPNOTSUPP under gVisor's v9fs.
+			// A hard link of a FIFO: made on Linux, EOPNOTSUPP under gVisor's
+			// v9fs.
 			match fs::hard_link(&fifo, dir.join("probe-link")).map_err(|error| error.raw_os_error()) {
 				Ok(()) => {},
 				Err(Some(libc::EOPNOTSUPP)) => {
 					answers.insert("link");
 				},
-				other => panic!("probe `link` (a hard link of a FIFO) answered {other:?}: neither Linux's nor gVisor's"),
+				other => panic!(
+					"probe `link` (a hard link of a FIFO) answered {other:?}: neither Linux's nor \
+					 gVisor's"
+				),
 			}
 			// A rename onto another link of the same file: does nothing on Linux
 			// (both names stay), removes the old name on gVisor's overlay.
@@ -8823,23 +9664,34 @@ mod tests {
 				(false, true) => {
 					answers.insert("rename");
 				},
-				other => panic!("probe `rename` (onto another link of the same file) left {other:?}: neither Linux's nor gVisor's"),
+				other => panic!(
+					"probe `rename` (onto another link of the same file) left {other:?}: neither \
+					 Linux's nor gVisor's"
+				),
 			}
 			// A device node: as root, at a new name, made on Linux and EPERM
 			// under gVisor; as another user, where a name is, EEXIST on Linux
 			// and EPERM under gVisor (it checks the permission first).
 			// SAFETY: `geteuid` has no preconditions.
 			let as_root = unsafe { libc::geteuid() } == 0;
-			let node = if as_root { dir.join("probe-node") } else { file };
+			let node = if as_root {
+				dir.join("probe-node")
+			} else {
+				file
+			};
 			let node_name = std::ffi::CString::new(node.as_os_str().as_bytes()).unwrap();
 			// SAFETY: `node_name` is NUL-terminated and outlives the call.
-			let made = unsafe { libc::mknod(node_name.as_ptr(), libc::S_IFCHR | 0o644, libc::makedev(1, 3)) };
+			let made =
+				unsafe { libc::mknod(node_name.as_ptr(), libc::S_IFCHR | 0o644, libc::makedev(1, 3)) };
 			match (as_root, made, std::io::Error::last_os_error().raw_os_error()) {
 				(true, 0, _) | (false, -1, Some(libc::EEXIST)) => {},
 				(_, -1, Some(libc::EPERM)) => {
 					answers.insert("mknod");
 				},
-				other => panic!("probe `mknod` (a device node; root, made, errno) answered {other:?}: neither Linux's nor gVisor's"),
+				other => panic!(
+					"probe `mknod` (a device node; root, made, errno) answered {other:?}: neither \
+					 Linux's nor gVisor's"
+				),
 			}
 			// A clone between two regular files of `dir`: made where the
 			// filesystem can clone (XFS with reflink, btrfs), refused where it
@@ -8848,13 +9700,19 @@ mod tests {
 			fs::write(dir.join("probe-clone-a"), b"A").unwrap();
 			fs::write(dir.join("probe-clone-b"), b"").unwrap();
 			let source = fs::File::open(dir.join("probe-clone-a")).unwrap();
-			let target = fs::OpenOptions::new().write(true).open(dir.join("probe-clone-b")).unwrap();
+			let target = fs::OpenOptions::new()
+				.write(true)
+				.open(dir.join("probe-clone-b"))
+				.unwrap();
 			match pi_iso::cow::clone_open(&source, &target).map_err(|error| error.raw_os_error()) {
 				Ok(()) => {
 					answers.insert("reflink");
 				},
 				Err(Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOTTY)) => {},
-				other => panic!("probe `reflink` (a clone between two files) answered {other:?}: neither a clone nor a refusal"),
+				other => panic!(
+					"probe `reflink` (a clone between two files) answered {other:?}: neither a clone \
+					 nor a refusal"
+				),
 			}
 			answers
 		}
@@ -8873,34 +9731,52 @@ mod tests {
 			unsafe { libc::umask(0o022) };
 			// SAFETY: `geteuid` has no preconditions.
 			let as_root = unsafe { libc::geteuid() } == 0;
-			let mut rows: Vec<Row> = decode(include_bytes!("cp-gnu-matrix.txt.zst")).lines().map(parse).collect();
+			let mut rows: Vec<Row> = decode(include_bytes!("cp-gnu-matrix.txt.zst"))
+				.lines()
+				.map(parse)
+				.collect();
 			assert!(!rows.is_empty(), "the matrix has no rows");
 			// GNU's answers as the files hold them, before the root rows and the
 			// overlays apply: a stated row shows its row's beside this cp's.
-			let gnu_rows: HashMap<String, (i32, String, String, String)> =
-				rows.iter().map(|row| (row.id.clone(), row.want.clone())).collect();
+			let gnu_rows: HashMap<String, (i32, String, String, String)> = rows
+				.iter()
+				.map(|row| (row.id.clone(), row.want.clone()))
+				.collect();
 			let gnu_root: HashMap<String, (i32, String, String, String)> =
-				decode(include_bytes!("cp-gnu-matrix-root.txt.zst")).lines().map(parse).map(|row| (row.id, row.want)).collect();
-			let mut gnu_overlays: HashMap<(bool, String, String), (i32, String, String, String)> = HashMap::new();
-			for text in [decode(include_bytes!("cp-gnu-matrix-gvisor.txt.zst")), decode(include_bytes!("cp-gnu-matrix-reflink.txt.zst"))] {
+				decode(include_bytes!("cp-gnu-matrix-root.txt.zst"))
+					.lines()
+					.map(parse)
+					.map(|row| (row.id, row.want))
+					.collect();
+			// GNU's answer to a row: its status, stderr, stdout and the tree
+			// after.
+			type Answer = (i32, String, String, String);
+			let mut gnu_overlays: HashMap<(bool, String, String), Answer> = HashMap::new();
+			for text in [
+				decode(include_bytes!("cp-gnu-matrix-gvisor.txt.zst")),
+				decode(include_bytes!("cp-gnu-matrix-reflink.txt.zst")),
+			] {
 				for line in text.lines() {
 					let (for_root, line) = match line.strip_prefix("root:") {
 						Some(line) => (true, line),
 						None => (false, line),
 					};
-					let (family, line) = line.split_once(':').expect("an overlay row without a family");
+					let (family, line) = line
+						.split_once(':')
+						.expect("an overlay row without a family");
 					let row = parse(line);
 					gnu_overlays.insert((for_root, family.to_owned(), row.id), row.want);
 				}
 			}
 			if as_root {
-				let root_rows: HashMap<String, Row> = decode(include_bytes!("cp-gnu-matrix-root.txt.zst"))
-					.lines()
-					.map(|line| {
-						let row = parse(line);
-						(row.id.clone(), row)
-					})
-					.collect();
+				let root_rows: HashMap<String, Row> =
+					decode(include_bytes!("cp-gnu-matrix-root.txt.zst"))
+						.lines()
+						.map(|line| {
+							let row = parse(line);
+							(row.id.clone(), row)
+						})
+						.collect();
 				let mut used = 0;
 				for row in &mut rows {
 					if let Some(root_row) = root_rows.get(&row.id) {
@@ -8930,8 +9806,10 @@ mod tests {
 			// family no longer apply (below).
 			let mut cloned_rows = BTreeSet::new();
 			{
-				let overlays =
-					[decode(include_bytes!("cp-gnu-matrix-gvisor.txt.zst")), decode(include_bytes!("cp-gnu-matrix-reflink.txt.zst"))];
+				let overlays = [
+					decode(include_bytes!("cp-gnu-matrix-gvisor.txt.zst")),
+					decode(include_bytes!("cp-gnu-matrix-reflink.txt.zst")),
+				];
 				let overlay: Vec<(bool, String, Row)> = overlays
 					.iter()
 					.flat_map(|text| text.lines())
@@ -8940,18 +9818,28 @@ mod tests {
 							Some(line) => (true, line),
 							None => (false, line),
 						};
-						let (family, line) = line.split_once(':').expect("an overlay row without a family");
+						let (family, line) = line
+							.split_once(':')
+							.expect("an overlay row without a family");
 						(for_root, family.to_owned(), parse(line))
 					})
 					.collect();
-				let index: HashMap<String, usize> =
-					rows.iter().enumerate().map(|(index, row)| (row.id.clone(), index)).collect();
+				let index: HashMap<String, usize> = rows
+					.iter()
+					.enumerate()
+					.map(|(index, row)| (row.id.clone(), index))
+					.collect();
 				for pass_root in [false, true] {
 					for (for_root, family, row) in &overlay {
-						if *for_root != pass_root || (*for_root && !as_root) || !answers.contains(family.as_str()) {
+						if *for_root != pass_root
+							|| (*for_root && !as_root)
+							|| !answers.contains(family.as_str())
+						{
 							continue;
 						}
-						let at = *index.get(&row.id).expect("an overlay row names no row of the matrix");
+						let at = *index
+							.get(&row.id)
+							.expect("an overlay row names no row of the matrix");
 						rows[at].want = row.want.clone();
 						overlaid += 1;
 						if family == "reflink" {
@@ -8960,7 +9848,10 @@ mod tests {
 					}
 				}
 			}
-			eprintln!("answers unlike the rows' own (gVisor's, a filesystem that clones): {answers:?}; {overlaid} rows from the overlays");
+			eprintln!(
+				"answers unlike the rows' own (gVisor's, a filesystem that clones): {answers:?}; \
+				 {overlaid} rows from the overlays"
+			);
 			// The stated rows: id, then this cp's exit status, standard error,
 			// standard output and entries, GNU's four, and the reason.
 			// A row whose id starts with `root:` holds root's answer, where root's
@@ -8972,8 +9863,11 @@ mod tests {
 			// where the reflink overlay replaced GNU's row (GNU's copy clones
 			// there), only a `reflink:` row states one.
 			let mut stated: HashMap<&str, (i32, String, String, String)> = HashMap::new();
-			let mut ordered: [Vec<(&str, (i32, String, String, String))>; 4] = Default::default();
-			for line in include_str!("cp-gnu-matrix-stated.txt").lines().filter(|line| !line.starts_with('#')) {
+			let mut ordered: [Vec<(&str, Answer)>; 4] = Default::default();
+			for line in include_str!("cp-gnu-matrix-stated.txt")
+				.lines()
+				.filter(|line| !line.starts_with('#'))
+			{
 				let [id, code, err, out, after, gnu_code, gnu_err, gnu_out, gnu_after, reason] =
 					line.split('\t').collect::<Vec<_>>()[..]
 				else {
@@ -8986,21 +9880,42 @@ mod tests {
 					None => (false, id),
 				};
 				let (family, id) = match id.split_once(':') {
-					Some((family, id)) if ["clone", "link", "mknod", "rename", "reflink"].contains(&family) => (Some(family), id),
+					Some((family, id))
+						if ["clone", "link", "mknod", "rename", "reflink"].contains(&family) =>
+					{
+						(Some(family), id)
+					},
 					_ => (None, id),
 				};
 				// GNU's answer it shows is the matrix's for its user and family.
-				let mut gnu = gnu_rows.get(id).unwrap_or_else(|| panic!("stated row {line:?} names no row of the matrix")).clone();
-				if for_root && let Some(root) = gnu_root.get(id) {
-					gnu = root.clone();
-				}
-				for overlay_root in [false, true].into_iter().filter(|overlay_root| !overlay_root || for_root) {
-					if let Some(over) = family.and_then(|family| gnu_overlays.get(&(overlay_root, family.to_owned(), id.to_owned()))) {
+				let row = gnu_rows
+					.get(id)
+					.unwrap_or_else(|| panic!("stated row {line:?} names no row of the matrix"));
+				let mut gnu = if for_root && let Some(root) = gnu_root.get(id) {
+					root.clone()
+				} else {
+					row.clone()
+				};
+				for overlay_root in [false, true]
+					.into_iter()
+					.filter(|overlay_root| !overlay_root || for_root)
+				{
+					if let Some(over) = family.and_then(|family| {
+						gnu_overlays.get(&(overlay_root, family.to_owned(), id.to_owned()))
+					}) {
 						gnu = over.clone();
 					}
 				}
-				let shown = (gnu_code.parse().unwrap(), unescape(gnu_err), unescape(gnu_out), gnu_after.to_owned());
-				assert_eq!(shown, gnu, "stated row {line:?}: GNU's answer it shows is not the matrix's");
+				let shown = (
+					gnu_code.parse().unwrap(),
+					unescape(gnu_err),
+					unescape(gnu_out),
+					gnu_after.to_owned(),
+				);
+				assert_eq!(
+					shown, gnu,
+					"stated row {line:?}: GNU's answer it shows is not the matrix's"
+				);
 				if for_root && !as_root
 					|| family.is_some_and(|family| !answers.contains(family))
 					|| family.is_none() && cloned_rows.contains(id)
@@ -9022,7 +9937,10 @@ mod tests {
 			}
 			assert_eq!(stated_rows, stated.len(), "a stated row names no row of the matrix");
 
-			rows.into_iter().map(|row| (row.id, row.setup, row.args, row.input, row.want)).collect()
+			rows
+				.into_iter()
+				.map(|row| (row.id, row.setup, row.args, row.input, row.want))
+				.collect()
 		});
 		let whole = prepared.len();
 		let rows: Vec<Row> = prepared
@@ -9040,7 +9958,9 @@ mod tests {
 		let total = rows.len();
 		eprintln!("piece {} of {MATRIX_PIECES}: {total} of {whole} rows", piece + 1);
 		static IN_TURN: Mutex<()> = Mutex::new(());
-		let _turn = IN_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let _turn = IN_TURN
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
 		let root = tempdir().unwrap();
 		let rows = Arc::new(rows);
 		let next = Arc::new(Mutex::new(0_usize));
@@ -9056,8 +9976,13 @@ mod tests {
 		// pieces than the binary has test threads.
 		let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
 		for _ in 0..threads {
-			let (rows, next, running, done, base) =
-				(Arc::clone(&rows), Arc::clone(&next), Arc::clone(&running), done.clone(), root.path().to_owned());
+			let (rows, next, running, done, base) = (
+				Arc::clone(&rows),
+				Arc::clone(&next),
+				Arc::clone(&running),
+				done.clone(),
+				root.path().to_owned(),
+			);
 			std::thread::spawn(move || {
 				loop {
 					let index = {
@@ -9072,7 +9997,8 @@ mod tests {
 					fs::create_dir(&dir).unwrap();
 					let found = run(row, &dir);
 					fs::remove_dir_all(&dir).unwrap();
-					let failure = (found != row.want).then(|| format!("{}: cp {}: {found:?}", row.id, row.args));
+					let failure =
+						(found != row.want).then(|| format!("{}: cp {}: {found:?}", row.id, row.args));
 					running.lock().unwrap().remove(&index);
 					if done.send(failure).is_err() {
 						return;
@@ -9083,21 +10009,33 @@ mod tests {
 		drop(done);
 		let mut failures = Vec::new();
 		for _ in 0..total {
-			match results.recv_timeout(Duration::from_secs(120)) {
-				Ok(failure) => failures.extend(failure),
-				Err(_) => {
-					let running: Vec<String> =
-						running.lock().unwrap().iter().map(|&index| format!("{} (cp {})", rows[index].id, rows[index].args)).collect();
-					panic!("no row ended for two minutes; still running: {}", running.join(", "));
-				},
+			if let Ok(failure) = results.recv_timeout(Duration::from_secs(120)) {
+				failures.extend(failure);
+			} else {
+				let running: Vec<String> = running
+					.lock()
+					.unwrap()
+					.iter()
+					.map(|&index| format!("{} (cp {})", rows[index].id, rows[index].args))
+					.collect();
+				panic!("no row ended for two minutes; still running: {}", running.join(", "));
 			}
 		}
 		failures.sort();
 		for failure in &failures {
 			eprintln!("differs: {failure}");
 		}
-		let shown = failures.iter().take(300).cloned().collect::<Vec<_>>().join("\n");
-		assert!(failures.is_empty(), "{} of {total} rows differ from GNU (the first 300 by id):\n{shown}", failures.len());
+		let shown = failures
+			.iter()
+			.take(300)
+			.cloned()
+			.collect::<Vec<_>>()
+			.join("\n");
+		assert!(
+			failures.is_empty(),
+			"{} of {total} rows differ from GNU (the first 300 by id):\n{shown}",
+			failures.len()
+		);
 	}
 
 	/// The four tests and the pieces they run, from one declaration: the
@@ -9131,20 +10069,39 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn the_probe_matrix_pieces_run_every_row_exactly_once() {
-		let text = String::from_utf8(zstd::decode_all(&include_bytes!("cp-gnu-matrix.txt.zst")[..]).unwrap()).unwrap();
-		let ids: Vec<&str> = text.lines().map(|line| line.split('\t').next().expect("a row with no id")).collect();
+		let text =
+			String::from_utf8(zstd::decode_all(&include_bytes!("cp-gnu-matrix.txt.zst")[..]).unwrap())
+				.unwrap();
+		let ids: Vec<&str> = text
+			.lines()
+			.map(|line| line.split('\t').next().expect("a row with no id"))
+			.collect();
 		assert!(!ids.is_empty(), "the matrix has no rows");
 		let mut seen: Vec<usize> = MATRIX_PIECE_OF_TEST.to_vec();
 		seen.sort_unstable();
-		assert_eq!(seen, (0..MATRIX_PIECES).collect::<Vec<_>>(), "the tests do not run every piece, each once: {MATRIX_PIECE_OF_TEST:?}");
+		assert_eq!(
+			seen,
+			(0..MATRIX_PIECES).collect::<Vec<_>>(),
+			"the tests do not run every piece, each once: {MATRIX_PIECE_OF_TEST:?}"
+		);
 		let mut ran: Vec<&str> = Vec::new();
 		for &piece in MATRIX_PIECE_OF_TEST {
-			let of_piece: Vec<&str> =
-				ids.iter().enumerate().filter(|(place, _)| place % MATRIX_PIECES == piece).map(|(_, id)| *id).collect();
+			let of_piece: Vec<&str> = ids
+				.iter()
+				.enumerate()
+				.filter(|(place, _)| place % MATRIX_PIECES == piece)
+				.map(|(_, id)| *id)
+				.collect();
 			assert!(!of_piece.is_empty(), "piece {} of {MATRIX_PIECES} has no row", piece + 1);
 			ran.extend(of_piece);
 		}
-		assert_eq!(ran.len(), ids.len(), "the pieces hold {} rows, the file {}", ran.len(), ids.len());
+		assert_eq!(
+			ran.len(),
+			ids.len(),
+			"the pieces hold {} rows, the file {}",
+			ran.len(),
+			ids.len()
+		);
 		let mut sorted = ran.clone();
 		sorted.sort_unstable();
 		let before = sorted.len();
@@ -9190,7 +10147,8 @@ mod tests {
 			let args: Vec<String> = args.iter().map(|arg| arg.replace("<D>", shown)).collect();
 			let args: Vec<&str> = args.iter().map(String::as_str).collect();
 			let (got, capture) = run_util::<Cp>(&args, "", &dir);
-			let found = (got, capture.err().replace(shown, "<D>"), crate::file_backup::tests::listing(&dir));
+			let found =
+				(got, capture.err().replace(shown, "<D>"), crate::file_backup::tests::listing(&dir));
 			if found != (code, err, after.to_owned()) {
 				failures.push(format!("cp {}: {found:?}", args.join(" ")));
 			}
@@ -9213,7 +10171,10 @@ mod tests {
 		match (device("/dev/shm".as_ref()), device(root.path())) {
 			(Some(shm), Some(temp)) if shm != temp => {},
 			(shm, temp) => {
-				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				eprintln!(
+					"skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two \
+					 file systems"
+				);
 				return;
 			},
 		}
@@ -9221,7 +10182,8 @@ mod tests {
 		let source = from.path().join("a");
 		fs::write(&source, "A").unwrap();
 		let shown = source.to_str().unwrap();
-		let crossing = format!("cp: cannot create hard link 'b' to '{shown}': Invalid cross-device link\n");
+		let crossing =
+			format!("cp: cannot create hard link 'b' to '{shown}': Invalid cross-device link\n");
 		#[rustfmt::skip]
 		let cases: [(&[&str], &str, String); 3] = [
 			(&["-l", "-f"], "", crossing.clone()),
@@ -9233,7 +10195,12 @@ mod tests {
 			let args: Vec<&str> = flags.iter().copied().chain([shown, "b"]).collect();
 			let (code, capture) = run_util::<Cp>(&args, answer, root.path());
 			assert_eq!((code, capture.err()), (1, err), "cp {}", args.join(" "));
-			assert_eq!(fs::read_to_string(root.path().join("b")).unwrap(), "B", "cp {}: the destination", args.join(" "));
+			assert_eq!(
+				fs::read_to_string(root.path().join("b")).unwrap(),
+				"B",
+				"cp {}: the destination",
+				args.join(" ")
+			);
 		}
 	}
 
@@ -9330,8 +10297,11 @@ mod tests {
 			fs::write(dir.join("b"), "B").unwrap();
 			let (operand, name) = match source {
 				"fifo" => {
-					let path = std::ffi::CString::new(dir.join("p").into_os_string().into_encoded_bytes()).unwrap();
-					// SAFETY: `path` is a NUL-terminated path that outlives the call.
+					let path =
+						std::ffi::CString::new(dir.join("p").into_os_string().into_encoded_bytes())
+							.unwrap();
+					// SAFETY: `path` is a NUL-terminated path that outlives the
+					// call.
 					assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0, "mkfifo");
 					("p", "p")
 				},
@@ -9358,17 +10328,24 @@ mod tests {
 				},
 				_ => dst,
 			};
-			let args: Vec<&str> = flags.iter().copied().chain([operand, target.as_str()]).collect();
+			let args: Vec<&str> = flags
+				.iter()
+				.copied()
+				.chain([operand, target.as_str()])
+				.collect();
 			let (row_done, done) = std::sync::mpsc::channel::<()>();
 			let fifo = dir.join("p");
 			let guard = (source == "fifo").then(|| {
 				std::thread::spawn(move || {
-					while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-						done.recv_timeout(std::time::Duration::from_millis(10))
+					while done.recv_timeout(std::time::Duration::from_millis(10))
+						== Err(std::sync::mpsc::RecvTimeoutError::Timeout)
 					{
 						// Opens without waiting only once cp has the FIFO open
 						// for reading; closing it at once gives cp end-of-file.
-						let _ = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+						let _ = fs::OpenOptions::new()
+							.write(true)
+							.custom_flags(libc::O_NONBLOCK)
+							.open(&fifo);
 					}
 				})
 			});
@@ -9400,8 +10377,10 @@ mod tests {
 		fs::hard_link(&original, &dest).unwrap();
 		let filesystem = pi_vfs::BlockingFs::native();
 		super::link_over(&filesystem, &dest, true, |at| filesystem.hard_link(&original, at)).unwrap();
-		let mut names: Vec<_> =
-			fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+		let mut names: Vec<_> = fs::read_dir(dir.path())
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.collect();
 		names.sort();
 		assert_eq!(names, ["a", "b"], "the entries after link_over");
 		assert_eq!(fs::metadata(&dest).unwrap().len(), 1, "b");
@@ -9471,8 +10450,9 @@ mod tests {
 	fn a_source_chain_through_the_backup_is_not_copied_over_it() {
 		use std::os::unix::fs::symlink;
 		let root = tempdir().unwrap();
+		type Case<'a> = (&'a str, bool, &'a [&'a str], i32, &'a str, &'a str);
 		#[rustfmt::skip]
-		let cases: [(&str, bool, &[&str], i32, &str, &str); 3] = [
+		let cases: [Case<'_>; 3] = [
 			("chain", true, &["-b", "x", "dest"], 1,
 				"cp: backing up 'dest' might destroy source;  'x' not copied\n",
 				" a=payload#1 dest=old#1 dest~=link:a x=link:dest~"),

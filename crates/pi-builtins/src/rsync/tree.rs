@@ -962,7 +962,11 @@ impl Tree {
 		}
 		let path = self.path_of(rel)?;
 		if self.inner.fs.symlink_metadata(&path)?.is_symlink() {
-			return Err(if link { err::unsupported() } else { err::looped() });
+			return Err(if link {
+				err::unsupported()
+			} else {
+				err::looped()
+			});
 		}
 		self.inner.fs.set_permissions(&path, Permissions::from_mode(mode & 0o7777))
 	}
@@ -1227,7 +1231,12 @@ impl Tree {
 /// `fchmodat(AT_SYMLINK_NOFOLLOW)`. On macOS a FIFO is never opened (that
 /// would make us a reader); an ungrantable setgid is retried without it.
 #[cfg(unix)]
-fn chmod_nofollow(dir: BorrowedFd<'_>, name: &std::ffi::CStr, mode: u32, link: bool) -> io::Result<()> {
+fn chmod_nofollow(
+	dir: BorrowedFd<'_>,
+	name: &std::ffi::CStr,
+	mode: u32,
+	link: bool,
+) -> io::Result<()> {
 	let st = sys::fstatat(Some(dir), name, true)?;
 	if sys::is_lnk(&st) {
 		if !link {
@@ -1614,10 +1623,17 @@ mod tests {
 			std::fs::set_permissions(base.join("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
 			symlink("file", base.join("link")).unwrap();
 			std::fs::create_dir(base.join("dir")).unwrap();
-			std::fs::set_permissions(base.join("dir"), std::fs::Permissions::from_mode(0o755)).unwrap();
+			std::fs::set_permissions(base.join("dir"), std::fs::Permissions::from_mode(0o755))
+				.unwrap();
 			symlink("dir", base.join("dirlink")).unwrap();
 			let tree = open_tree(&base, &TreeOpts::default());
-			let mode = |rel: &str| std::fs::metadata(base.join(rel)).unwrap().permissions().mode() & 0o7777;
+			let mode = |rel: &str| {
+				std::fs::metadata(base.join(rel))
+					.unwrap()
+					.permissions()
+					.mode()
+					& 0o7777
+			};
 			// A symlink where a file's or directory's mode is to be set (a -K
 			// directory symlink) is refused with ELOOP, as upstream's
 			// do_chmod_atfd refuses it, and its target is left alone.
@@ -1631,7 +1647,10 @@ mod tests {
 			for link in ["link", "dirlink"] {
 				if let Err(err) = tree.lchmod(Path::new(link), 0o700) {
 					let unsupported = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS];
-					assert!(err.raw_os_error().is_some_and(|e| unsupported.contains(&e)), "lchmod {link}: {err}");
+					assert!(
+						err.raw_os_error().is_some_and(|e| unsupported.contains(&e)),
+						"lchmod {link}: {err}"
+					);
 				}
 			}
 			assert_eq!((mode("file"), mode("dir")), (0o600, 0o755));
@@ -1656,9 +1675,12 @@ mod tests {
 			assert!(base.join("disk/x").is_dir());
 			// A root that refuses our symlink's owner (the trust seam) is refused.
 			// A seam trusting only root would trust it when the tests run as root.
-			let owner = std::fs::symlink_metadata(base.join("backup")).unwrap().uid();
+			let owner = std::fs::symlink_metadata(base.join("backup"))
+				.unwrap()
+				.uid();
 			let strict = |uid: u32| uid != owner;
-			let err = paths::open_operator_dir(&base.join("backup"), false, None, &strict).unwrap_err();
+			let err =
+				paths::open_operator_dir(&base.join("backup"), false, None, &strict).unwrap_err();
 			assert!(paths::is_untrusted_symlink(&err));
 			// --confine-root refuses a root outside it.
 			let confined = TreeOpts { confine: Some(base.join("elsewhere")), ..opts };

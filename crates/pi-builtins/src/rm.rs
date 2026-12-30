@@ -24,7 +24,7 @@ use pi_vfs::{Metadata, child_path, is_virtual_path, normalize_lexically, parent_
 use thiserror::Error;
 use uucore::{display::Quotable, parser::shortcut_value_parser::ShortcutValueParser};
 
-use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes, strip_errno};
+use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes};
 
 macro_rules! show_error {
 	($host:expr, $($args:tt)+) => {{
@@ -70,111 +70,127 @@ mod platform {
 // the injected filesystem confirms are native host paths; every other path
 // goes through the provider operations in the parent module.
 
+	use std::{
+		collections::HashSet,
+		ffi::{OsStr, OsString},
+		os::unix::ffi::OsStrExt,
+		path::{Path, PathBuf},
+	};
 
-use std::{
-	collections::HashSet,
-	ffi::{OsStr, OsString},
-	os::unix::ffi::OsStrExt,
-	path::{Path, PathBuf},
-};
+	use indicatif::ProgressBar;
+	use uucore::{
+		display::Quotable,
+		safe_traversal::{DirFd, SymlinkBehavior},
+	};
 
-use indicatif::ProgressBar;
-use uucore::{display::Quotable, safe_traversal::{DirFd, SymlinkBehavior}};
+	use super::{
+		Host, InteractiveMode, Options, is_dir_empty, is_missing_under_force, prompt_descend,
+		remove_dir_with_special_cases, remove_file, remove_unreadable_dir, report_unless_missing,
+		show_removal_error, verbose_removed_directory, verbose_removed_file,
+	};
 
-use super::{
-	Host,
-	InteractiveMode, Options, is_dir_empty, is_missing_under_force, prompt_descend,
-	remove_dir_with_special_cases, remove_file, remove_unreadable_dir, report_unless_missing,
-	show_removal_error, verbose_removed_directory, verbose_removed_file,
-};
-
-#[inline]
-fn mode_readable(mode: libc::mode_t) -> bool {
-	(mode & libc::S_IRUSR) != 0
-}
-
-#[inline]
-fn mode_writable(mode: libc::mode_t) -> bool {
-	(mode & libc::S_IWUSR) != 0
-}
-
-/// File prompt that reuses existing stat data to avoid extra statx calls
-fn prompt_file_with_stat(host: &mut Host, path: &Path, stat: &libc::stat, options: &Options) -> bool {
-	if options.interactive == InteractiveMode::Never {
-		return true;
+	#[inline]
+	const fn mode_readable(mode: libc::mode_t) -> bool {
+		(mode & libc::S_IRUSR) != 0
 	}
 
-	let is_symlink = ((stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFLNK;
-	let writable = mode_writable(stat.st_mode as libc::mode_t);
-	let len = stat.st_size as u64;
-	let stdin_ok = options.__presume_input_tty.unwrap_or(false);
+	#[inline]
+	const fn mode_writable(mode: libc::mode_t) -> bool {
+		(mode & libc::S_IWUSR) != 0
+	}
 
-	// Match original behaviour:
-	// - Interactive::Always: always prompt; use non-protected wording when
-	//   writable, otherwise fall through to protected wording.
-	if options.interactive == InteractiveMode::Always {
-		if is_symlink {
-			return prompt_yes!(host, "remove symbolic link {}?", path.quote());
+	/// File prompt that reuses existing stat data to avoid extra statx calls
+	fn prompt_file_with_stat(
+		host: &mut Host,
+		path: &Path,
+		stat: &libc::stat,
+		options: &Options,
+	) -> bool {
+		if options.interactive == InteractiveMode::Never {
+			return true;
 		}
-		if writable {
-			return if len == 0 {
-				prompt_yes!(host, "remove regular empty file {}?", path.quote())
-			} else {
-				prompt_yes!(host, "remove file {}?", path.quote())
-			};
+
+		let is_symlink = ((stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFLNK;
+		let writable = mode_writable(stat.st_mode as libc::mode_t);
+		let len = stat.st_size as u64;
+		let stdin_ok = options.__presume_input_tty.unwrap_or(false);
+
+		// Match original behaviour:
+		// - Interactive::Always: always prompt; use non-protected wording when
+		//   writable, otherwise fall through to protected wording.
+		if options.interactive == InteractiveMode::Always {
+			if is_symlink {
+				return prompt_yes!(host, "remove symbolic link {}?", path.quote());
+			}
+			if writable {
+				return if len == 0 {
+					prompt_yes!(host, "remove regular empty file {}?", path.quote())
+				} else {
+					prompt_yes!(host, "remove file {}?", path.quote())
+				};
+			}
+			// Not writable: use protected wording below
 		}
-		// Not writable: use protected wording below
+
+		// Interactive::Once or ::PromptProtected (and non-writable Always) paths
+		match (stdin_ok, writable, len == 0) {
+			(false, ..) if options.interactive == InteractiveMode::PromptProtected => true,
+			(_, true, _) => true,
+			(_, false, true) => {
+				prompt_yes!(host, "remove write-protected regular empty file {}?", path.quote())
+			},
+			_ => prompt_yes!(host, "remove write-protected regular file {}?", path.quote()),
+		}
 	}
 
-	// Interactive::Once or ::PromptProtected (and non-writable Always) paths
-	match (stdin_ok, writable, len == 0) {
-		(false, ..) if options.interactive == InteractiveMode::PromptProtected => true,
-		(_, true, _) => true,
-		(_, false, true) => {
-			prompt_yes!(host, "remove write-protected regular empty file {}?", path.quote())
-		},
-		_ => prompt_yes!(host, "remove write-protected regular file {}?", path.quote()),
+	/// Directory prompt that reuses existing stat data to avoid extra statx
+	/// calls
+	fn prompt_dir_with_mode(
+		host: &mut Host,
+		path: &Path,
+		mode: libc::mode_t,
+		options: &Options,
+	) -> bool {
+		if options.interactive == InteractiveMode::Never {
+			return true;
+		}
+
+		let readable = mode_readable(mode as libc::mode_t);
+		let writable = mode_writable(mode as libc::mode_t);
+		let stdin_ok = options.__presume_input_tty.unwrap_or(false);
+
+		match (stdin_ok, readable, writable, options.interactive) {
+			(false, _, _, InteractiveMode::PromptProtected) => true,
+			(false, false, false, InteractiveMode::Never) => true,
+			(_, false, false, _) => {
+				prompt_yes!(host, "attempt removal of inaccessible directory {}?", path.quote())
+			},
+			(_, false, true, InteractiveMode::Always) => {
+				prompt_yes!(host, "attempt removal of inaccessible directory {}?", path.quote())
+			},
+			(_, true, false, _) => {
+				prompt_yes!(host, "remove write-protected directory {}?", path.quote())
+			},
+			(_, _, _, InteractiveMode::Always) => {
+				prompt_yes!(host, "remove directory {}?", path.quote())
+			},
+			(..) => true,
+		}
 	}
-}
 
-/// Directory prompt that reuses existing stat data to avoid extra statx calls
-fn prompt_dir_with_mode(host: &mut Host, path: &Path, mode: libc::mode_t, options: &Options) -> bool {
-	if options.interactive == InteractiveMode::Never {
-		return true;
+	/// Returns true when `-i` fallback removal is declined and descent was not
+	/// already approved. Other interactive modes need no fallback prompt.
+	fn native_fallback_removal_declined(
+		host: &mut Host,
+		path: &Path,
+		mode: libc::mode_t,
+		options: &Options,
+		descent_approved: bool,
+	) -> bool {
+		!descent_approved
+			&& options.interactive == InteractiveMode::Always
+			&& !prompt_dir_with_mode(host, path, mode, options)
 	}
-
-	let readable = mode_readable(mode as libc::mode_t);
-	let writable = mode_writable(mode as libc::mode_t);
-	let stdin_ok = options.__presume_input_tty.unwrap_or(false);
-
-	match (stdin_ok, readable, writable, options.interactive) {
-		(false, _, _, InteractiveMode::PromptProtected) => true,
-		(false, false, false, InteractiveMode::Never) => true,
-		(_, false, false, _) => {
-			prompt_yes!(host, "attempt removal of inaccessible directory {}?", path.quote())
-		},
-		(_, false, true, InteractiveMode::Always) => {
-			prompt_yes!(host, "attempt removal of inaccessible directory {}?", path.quote())
-		},
-		(_, true, false, _) => prompt_yes!(host, "remove write-protected directory {}?", path.quote()),
-		(_, _, _, InteractiveMode::Always) => prompt_yes!(host, "remove directory {}?", path.quote()),
-		(..) => true,
-	}
-}
-
-/// Returns true when `-i` fallback removal is declined and descent was not
-/// already approved. Other interactive modes need no fallback prompt.
-fn native_fallback_removal_declined(
-	host: &mut Host,
-	path: &Path,
-	mode: libc::mode_t,
-	options: &Options,
-	descent_approved: bool,
-) -> bool {
-	!descent_approved
-		&& options.interactive == InteractiveMode::Always
-		&& !prompt_dir_with_mode(host, path, mode, options)
-}
 
 /// The host directory containing `path` and the entry name within it, when the
 /// injected filesystem confirms the resolved operand is a native host path.
@@ -204,19 +220,19 @@ pub fn safe_remove_file(host: &mut Host,
 	let (parent, file_name) = native_entry(host, path)?;
 	let dir_fd = DirFd::open(&parent, SymlinkBehavior::Follow).ok()?;
 
-	match dir_fd.unlink_at(&file_name, false) {
-		Ok(_) => {
-			// Update progress bar for file removal
-			if let Some(pb) = progress_bar {
-				pb.inc(1);
-			}
-			verbose_removed_file(host, path, options);
-			Some(false)
-		},
-		Err(e) if is_missing_under_force(&e, options) => Some(false),
-		Err(e) => Some(show_removal_error(host, e, path)),
+		match dir_fd.unlink_at(&file_name, false) {
+			Ok(()) => {
+				// Update progress bar for file removal
+				if let Some(pb) = progress_bar {
+					pb.inc(1);
+				}
+				verbose_removed_file(host, path, options);
+				Some(false)
+			},
+			Err(e) if is_missing_under_force(&e, options) => Some(false),
+			Err(e) => Some(show_removal_error(host, e, path)),
+		}
 	}
-}
 
 /// Remove an empty directory using safe traversal.
 ///
@@ -230,152 +246,157 @@ pub fn safe_remove_empty_dir(host: &mut Host,
 	let (parent, dir_name) = native_entry(host, path)?;
 	let dir_fd = DirFd::open(&parent, SymlinkBehavior::Follow).ok()?;
 
-	match dir_fd.unlink_at(&dir_name, true) {
-		Ok(_) => {
-			// Update progress bar for directory removal
-			if let Some(pb) = progress_bar {
-				pb.inc(1);
-			}
-			verbose_removed_directory(host, path, options);
-			Some(false)
-		},
-		Err(e) if is_missing_under_force(&e, options) => Some(false),
-		Err(e) => Some(show_removal_error(host, e, path)),
-	}
-}
-
-/// Helper to handle unlink operation with error reporting
-fn handle_unlink(host: &mut Host,
-	dir_fd: &DirFd,
-	entry_name: &OsStr,
-	entry_path: &Path,
-	is_dir: bool,
-	options: &Options,
-) -> bool {
-	if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
-		return report_unless_missing(host, e, entry_path, options);
-	}
-	if is_dir {
-		verbose_removed_directory(host, entry_path, options);
-	} else {
-		verbose_removed_file(host, entry_path, options);
-	}
-	false
-}
-
-/// Removes a native host directory tree with descriptor-relative traversal.
-///
-/// Callers MUST have confirmed that `path` resolves to a native host path.
-///
-/// `descent_approved` is true only if the user approved the descent prompt for
-/// `path`. It does not replace the normal final-removal prompt.
-pub fn safe_remove_dir_recursive(host: &mut Host, 
-	path: &Path,
-	options: &Options,
-	progress_bar: Option<&ProgressBar>,
-	descent_approved: bool,
-) -> bool {
-	if host.is_cancelled() {
-		return true;
-	}
-
-	let path_fs = host.resolve(path);
-	// Base case 1: this is a file or a symbolic link.
-	// Use lstat to avoid race condition between check and use
-	let (initial_mode, initial_id) = match host.fs().symlink_metadata(&path_fs) {
-		Ok(metadata) if !metadata.is_dir() => {
-			return remove_file(host, path, options, progress_bar);
-		},
-		Ok(metadata) => (metadata.permissions().mode(), metadata.dev().zip(metadata.ino())),
-		Err(e) if is_missing_under_force(&e, options) => return false,
-		Err(e) => {
-			return show_removal_error(host, e, path);
-		},
-	};
-
-	// Open the operand as the directory the lstat found, not following a
-	// symlink there: anything swapped in since the lstat, a symlink or another
-	// directory, is refused (`ENOTDIR`) and kept, an empty directory too. One
-	// that cannot be opened or listed is removed if it is empty, as GNU rm
-	// does.
-	#[cfg(test)]
-	crate::host::run_hook(path);
-	let dir_fd = match open_stat_dir(&path_fs, initial_id) {
-		Ok(fd) => fd,
-		Err(e) if is_missing_under_force(&e, options) => return false,
-		// Not the directory the lstat found: nothing at this name is rm's to
-		// remove.
-		Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return show_removal_error(host, e, path),
-		Err(e) => {
-			if native_fallback_removal_declined(
-				host,
-				path,
-				initial_mode as libc::mode_t,
-				options,
-				descent_approved,
-			) {
-				return false;
-			}
-			let removal = host.fs().remove_dir(&path_fs);
-			return remove_unreadable_dir(host, path, options, e, removal);
-		},
-	};
-	let entries = match dir_fd.read_dir() {
-		Ok(entries) => entries,
-		Err(e) if is_missing_under_force(&e, options) => return false,
-		Err(e) => {
-			drop(dir_fd);
-			if native_fallback_removal_declined(
-				host,
-				path,
-				initial_mode as libc::mode_t,
-				options,
-				descent_approved,
-			) {
-				return false;
-			}
-			let removal = host.fs().remove_dir(&path_fs);
-			return remove_unreadable_dir(host, path, options, e, removal);
-		},
-	};
-
-	let error = safe_remove_dir_recursive_impl(host, path, dir_fd, entries, options);
-
-	// After processing all children, remove the directory itself
-	if error {
-		error
-	} else {
-		// Ask user permission if needed
-		if options.interactive == InteractiveMode::Always
-			&& !prompt_dir_with_mode(host, path, initial_mode as libc::mode_t, options)
-		{
-			return false;
+		match dir_fd.unlink_at(&dir_name, true) {
+			Ok(()) => {
+				// Update progress bar for directory removal
+				if let Some(pb) = progress_bar {
+					pb.inc(1);
+				}
+				verbose_removed_directory(host, path, options);
+				Some(false)
+			},
+			Err(e) if is_missing_under_force(&e, options) => Some(false),
+			Err(e) => Some(show_removal_error(host, e, path)),
 		}
+	}
 
-		// Before trying to remove the directory, check if it's actually empty
-		// This handles the case where some children weren't removed due to user "no"
-		// responses
-		if !is_dir_empty(host, path) {
-			// Directory is not empty, so we can't/shouldn't remove it
-			// In interactive mode, this might be expected if user said "no" to some
-			// children In non-interactive mode, this indicates an error (some children
-			// couldn't be removed)
-			if options.interactive == InteractiveMode::Always {
-				return false;
-			}
-			// Try to remove the directory anyway and let the system tell us why it failed
-			// Use false for error_occurred since this is the main error we want to report
-			return remove_dir_with_special_cases(host, path, options, false);
+	/// Helper to handle unlink operation with error reporting
+	fn handle_unlink(
+		host: &mut Host,
+		dir_fd: &DirFd,
+		entry_name: &OsStr,
+		entry_path: &Path,
+		is_dir: bool,
+		options: &Options,
+	) -> bool {
+		if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
+			return report_unless_missing(host, e, entry_path, options);
 		}
-
-		// Directory is empty and user approved removal
-		if let Some(result) = safe_remove_empty_dir(host, path, options, progress_bar) {
-			result
+		if is_dir {
+			verbose_removed_directory(host, entry_path, options);
 		} else {
-			remove_dir_with_special_cases(host, path, options, error)
+			verbose_removed_file(host, entry_path, options);
+		}
+		false
+	}
+
+	/// Removes a native host directory tree with descriptor-relative traversal.
+	///
+	/// Callers MUST have confirmed that `path` resolves to a native host path.
+	///
+	/// `descent_approved` is true only if the user approved the descent prompt
+	/// for `path`. It does not replace the normal final-removal prompt.
+	pub fn safe_remove_dir_recursive(
+		host: &mut Host,
+		path: &Path,
+		options: &Options,
+		progress_bar: Option<&ProgressBar>,
+		descent_approved: bool,
+	) -> bool {
+		if host.is_cancelled() {
+			return true;
+		}
+
+		let path_fs = host.resolve(path);
+		// Base case 1: this is a file or a symbolic link.
+		// Use lstat to avoid race condition between check and use
+		let (initial_mode, initial_id) = match host.fs().symlink_metadata(&path_fs) {
+			Ok(metadata) if !metadata.is_dir() => {
+				return remove_file(host, path, options, progress_bar);
+			},
+			Ok(metadata) => (metadata.permissions().mode(), metadata.dev().zip(metadata.ino())),
+			Err(e) if is_missing_under_force(&e, options) => return false,
+			Err(e) => {
+				return show_removal_error(host, e, path);
+			},
+		};
+
+		// Open the operand as the directory the lstat found, not following a
+		// symlink there: anything swapped in since the lstat, a symlink or
+		// another directory, is refused (`ENOTDIR`) and kept, an empty directory
+		// too. One that cannot be opened or listed is removed if it is empty, as
+		// GNU rm does.
+		#[cfg(test)]
+		crate::host::run_hook(path);
+		let dir_fd = match open_stat_dir(&path_fs, initial_id) {
+			Ok(fd) => fd,
+			Err(e) if is_missing_under_force(&e, options) => return false,
+			// Not the directory the lstat found: nothing at this name is rm's to
+			// remove.
+			Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+				return show_removal_error(host, e, path);
+			},
+			Err(e) => {
+				if native_fallback_removal_declined(
+					host,
+					path,
+					initial_mode as libc::mode_t,
+					options,
+					descent_approved,
+				) {
+					return false;
+				}
+				let removal = host.fs().remove_dir(&path_fs);
+				return remove_unreadable_dir(host, path, options, e, removal);
+			},
+		};
+		let entries = match dir_fd.read_dir() {
+			Ok(entries) => entries,
+			Err(e) if is_missing_under_force(&e, options) => return false,
+			Err(e) => {
+				drop(dir_fd);
+				if native_fallback_removal_declined(
+					host,
+					path,
+					initial_mode as libc::mode_t,
+					options,
+					descent_approved,
+				) {
+					return false;
+				}
+				let removal = host.fs().remove_dir(&path_fs);
+				return remove_unreadable_dir(host, path, options, e, removal);
+			},
+		};
+
+		let error = safe_remove_dir_recursive_impl(host, path, dir_fd, entries, options);
+
+		// After processing all children, remove the directory itself
+		if error {
+			error
+		} else {
+			// Ask user permission if needed
+			if options.interactive == InteractiveMode::Always
+				&& !prompt_dir_with_mode(host, path, initial_mode as libc::mode_t, options)
+			{
+				return false;
+			}
+
+			// Before trying to remove the directory, check if it's actually empty
+			// This handles the case where some children weren't removed due to
+			// user "no" responses
+			if !is_dir_empty(host, path) {
+				// Directory is not empty, so we can't/shouldn't remove it
+				// In interactive mode, this might be expected if user said "no" to
+				// some children In non-interactive mode, this indicates an error
+				// (some children couldn't be removed)
+				if options.interactive == InteractiveMode::Always {
+					return false;
+				}
+				// Try to remove the directory anyway and let the system tell us why
+				// it failed Use false for error_occurred since this is the main
+				// error we want to report
+				return remove_dir_with_special_cases(host, path, options, false);
+			}
+
+			// Directory is empty and user approved removal
+			if let Some(result) = safe_remove_empty_dir(host, path, options, progress_bar) {
+				result
+			} else {
+				remove_dir_with_special_cases(host, path, options, error)
+			}
 		}
 	}
-}
 
 /// A directory suspended while one of its entries is being emptied. Together
 /// with the directory being walked, only the deepest [`OPEN_DIR_FDS`] keep
@@ -414,56 +435,56 @@ fn path_push(buf: &mut Vec<u8>, name: &OsStr) {
 	buf.extend_from_slice(name.as_bytes());
 }
 
-/// Whether `name` is an empty directory in `dir_fd`, asked through the
-/// descriptor rather than the path: past `PATH_MAX` a path-based check fails,
-/// and a failure counts as non-empty. An unreadable directory still counts as
-/// non-empty, and so does one that is not the directory `id` (see
-/// [`open_stat_subdir`]).
-#[cfg(not(target_os = "redox"))]
-fn is_subdir_empty(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> bool {
-	open_stat_subdir(dir_fd, name, id)
-		.and_then(|fd| fd.read_dir())
-		.is_ok_and(|entries| entries.is_empty())
-}
-
-/// Opens the operand `path` without following a symlink that is its final
-/// component, kept only as the directory `id` (device, inode) that `lstat`
-/// found: anything else there is `ENOTDIR`. The identity is compared as well
-/// because gVisor before release-20261109.0 follows a final symlink to a
-/// directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set (see
-/// [`open_stat_subdir`]). `id` is `None` when the `lstat` gave no identity,
-/// and then nothing is kept.
-fn open_stat_dir(path: &Path, id: Option<(u64, u64)>) -> std::io::Result<DirFd> {
-	let fd = DirFd::open(path, SymlinkBehavior::NoFollow)?;
-	let info = fd.metadata()?.file_info();
-	if Some((info.device(), info.inode())) == id {
-		Ok(fd)
-	} else {
-		Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+	/// Whether `name` is an empty directory in `dir_fd`, asked through the
+	/// descriptor rather than the path: past `PATH_MAX` a path-based check
+	/// fails, and a failure counts as non-empty. An unreadable directory still
+	/// counts as non-empty, and so does one that is not the directory `id` (see
+	/// [`open_stat_subdir`]).
+	#[cfg(not(target_os = "redox"))]
+	fn is_subdir_empty(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> bool {
+		open_stat_subdir(dir_fd, name, id)
+			.and_then(|fd| fd.read_dir())
+			.is_ok_and(|entries| entries.is_empty())
 	}
-}
 
-/// Opens the subdirectory `name` of `dir_fd`, without following a symlink
-/// there, as the directory `id` (device, inode) that `stat_at` found at the
-/// name: anything else there is `ENOTDIR`, Linux's refusal of a symlink at a
-/// directory open. `open_subdir` opens with `O_DIRECTORY | O_NOFOLLOW`, and
-/// gVisor before release-20261109.0 (GKE Sandbox's among them) follows a
-/// final symlink to a directory despite `O_NOFOLLOW` when `O_DIRECTORY` is
-/// set (google/gvisor#14786), so a directory swapped for a symlink since the
-/// stat would take the walk off the tree. gnulib's fts makes this comparison
-/// only for `..` and for walks that follow links (`fts_safe_changedir`); GNU
-/// rm's physical walk relies on `O_NOFOLLOW` instead, which those gVisor
-/// releases do not honour here.
-#[cfg(not(target_os = "redox"))]
-fn open_stat_subdir(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> std::io::Result<DirFd> {
-	let fd = dir_fd.open_subdir(name, SymlinkBehavior::NoFollow)?;
-	let info = fd.metadata()?.file_info();
-	if (info.device(), info.inode()) == id {
-		Ok(fd)
-	} else {
-		Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+	/// Opens the operand `path` without following a symlink that is its final
+	/// component, kept only as the directory `id` (device, inode) that `lstat`
+	/// found: anything else there is `ENOTDIR`. The identity is compared as well
+	/// because gVisor before release-20261109.0 follows a final symlink to a
+	/// directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set (see
+	/// [`open_stat_subdir`]). `id` is `None` when the `lstat` gave no identity,
+	/// and then nothing is kept.
+	fn open_stat_dir(path: &Path, id: Option<(u64, u64)>) -> std::io::Result<DirFd> {
+		let fd = DirFd::open(path, SymlinkBehavior::NoFollow)?;
+		let info = fd.metadata()?.file_info();
+		if Some((info.device(), info.inode())) == id {
+			Ok(fd)
+		} else {
+			Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+		}
 	}
-}
+
+	/// Opens the subdirectory `name` of `dir_fd`, without following a symlink
+	/// there, as the directory `id` (device, inode) that `stat_at` found at the
+	/// name: anything else there is `ENOTDIR`, Linux's refusal of a symlink at a
+	/// directory open. `open_subdir` opens with `O_DIRECTORY | O_NOFOLLOW`, and
+	/// gVisor before release-20261109.0 (GKE Sandbox's among them) follows a
+	/// final symlink to a directory despite `O_NOFOLLOW` when `O_DIRECTORY` is
+	/// set (google/gvisor#14786), so a directory swapped for a symlink since the
+	/// stat would take the walk off the tree. gnulib's fts makes this comparison
+	/// only for `..` and for walks that follow links (`fts_safe_changedir`); GNU
+	/// rm's physical walk relies on `O_NOFOLLOW` instead, which those gVisor
+	/// releases do not honour here.
+	#[cfg(not(target_os = "redox"))]
+	fn open_stat_subdir(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> std::io::Result<DirFd> {
+		let fd = dir_fd.open_subdir(name, SymlinkBehavior::NoFollow)?;
+		let info = fd.metadata()?.file_info();
+		if (info.device(), info.inode()) == id {
+			Ok(fd)
+		} else {
+			Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+		}
+	}
 
 /// GNU's warning for a directory that is its own ancestor.
 #[cfg(not(target_os = "redox"))]
@@ -490,251 +511,267 @@ fn reopen_parent(child_fd: &DirFd, dev: u64, ino: u64) -> std::io::Result<DirFd>
 	}
 }
 
-/// Empties the directory open as `cur_fd`, whose path is `path` and whose
-/// listing is `entries`, leaving the directory itself for the caller. Returns
-/// whether any error occurred.
-///
-/// Walks with an explicit stack: recursing once per level overflows the
-/// thread's stack on a tree tens of thousands of levels deep, and that kills
-/// the whole process rather than failing the command.
-#[cfg(not(target_os = "redox"))]
-pub fn safe_remove_dir_recursive_impl(
-	host: &mut Host,
-	path: &Path,
-	mut cur_fd: DirFd,
-	entries: Vec<OsString>,
-	options: &Options,
-) -> bool {
-	let (mut dev, mut ino) = match cur_fd.metadata() {
-		Ok(metadata) => {
-			let info = metadata.file_info();
-			(info.device(), info.inode())
-		},
-		Err(e) => return show_removal_error(host, e, path),
-	};
-	let mut entries = entries.into_iter();
+	/// Empties the directory open as `cur_fd`, whose path is `path` and whose
+	/// listing is `entries`, leaving the directory itself for the caller.
+	/// Returns whether any error occurred.
+	///
+	/// Walks with an explicit stack: recursing once per level overflows the
+	/// thread's stack on a tree tens of thousands of levels deep, and that kills
+	/// the whole process rather than failing the command.
+	#[cfg(not(target_os = "redox"))]
+	pub fn safe_remove_dir_recursive_impl(
+		host: &mut Host,
+		path: &Path,
+		mut cur_fd: DirFd,
+		entries: Vec<OsString>,
+		options: &Options,
+	) -> bool {
+		let (mut dev, mut ino) = match cur_fd.metadata() {
+			Ok(metadata) => {
+				let info = metadata.file_info();
+				(info.device(), info.inode())
+			},
+			Err(e) => return show_removal_error(host, e, path),
+		};
+		let mut entries = entries.into_iter();
 
-	let mut error = false;
-	let mut path_buf = path.as_os_str().as_bytes().to_vec();
-	let mut stack: Vec<Frame> = Vec::new();
-	// Identities of the directories on the walk's path: a directory that is
-	// its own ancestor (a bind mount inside itself) would otherwise be walked
-	// until memory runs out, since descriptors let the walk pass PATH_MAX.
-	let mut ancestors = HashSet::from([(dev, ino)]);
+		let mut error = false;
+		let mut path_buf = path.as_os_str().as_bytes().to_vec();
+		let mut stack: Vec<Frame> = Vec::new();
+		// Identities of the directories on the walk's path: a directory that is
+		// its own ancestor (a bind mount inside itself) would otherwise be walked
+		// until memory runs out, since descriptors let the walk pass PATH_MAX.
+		let mut ancestors = HashSet::from([(dev, ino)]);
 
-	loop {
-		if host.is_cancelled() {
-			return true;
-		}
+		loop {
+			if host.is_cancelled() {
+				return true;
+			}
 
-		let Some(entry_name) = entries.next() else {
-			// This directory is done: resume its parent, which removes it.
-			let Some(parent) = stack.pop() else {
-				return error;
+			let Some(entry_name) = entries.next() else {
+				// This directory is done: resume its parent, which removes it.
+				let Some(parent) = stack.pop() else {
+					return error;
+				};
+				cur_fd = if let Some(fd) = parent.dir_fd {
+					fd
+				} else {
+					match reopen_parent(&cur_fd, parent.dev, parent.ino) {
+						Ok(fd) => fd,
+						Err(e) => {
+							// Name the parent, not the entry we came up from.
+							path_buf.truncate(parent.path_len);
+							return show_removal_error(host, e, path_of(&path_buf));
+						},
+					}
+				};
+				let child_error = error;
+				ancestors.remove(&(dev, ino));
+				(dev, ino, entries) = (parent.dev, parent.ino, parent.entries);
+				error = parent.error | child_error;
+
+				// Ask user permission if needed for this subdirectory, then remove
+				// the now-empty subdirectory using safe unlinkat.
+				if !child_error
+					&& (options.interactive != InteractiveMode::Always
+						|| prompt_dir_with_mode(host, path_of(&path_buf), parent.entry_mode, options))
+				{
+					error |= handle_unlink(
+						host,
+						&cur_fd,
+						&parent.entry_name,
+						path_of(&path_buf),
+						true,
+						options,
+					);
+				}
+				path_buf.truncate(parent.path_len);
+				continue;
 			};
-			cur_fd = if let Some(fd) = parent.dir_fd {
-				fd
-			} else {
-				match reopen_parent(&cur_fd, parent.dev, parent.ino) {
-					Ok(fd) => fd,
+
+			let parent_len = path_buf.len();
+			path_push(&mut path_buf, &entry_name);
+			let descended = 'entry: {
+				// Get metadata for the entry using fstatat
+				let entry_stat = match cur_fd.stat_at(&entry_name, SymlinkBehavior::NoFollow) {
+					Ok(stat) => stat,
 					Err(e) => {
-						// Name the parent, not the entry we came up from.
-						path_buf.truncate(parent.path_len);
-						return show_removal_error(host, e, path_of(&path_buf));
+						error |= report_unless_missing(host, e, path_of(&path_buf), options);
+						break 'entry false;
 					},
-				}
-			};
-			let child_error = error;
-			ancestors.remove(&(dev, ino));
-			(dev, ino, entries) = (parent.dev, parent.ino, parent.entries);
-			error = parent.error | child_error;
+				};
 
-			// Ask user permission if needed for this subdirectory, then remove
-			// the now-empty subdirectory using safe unlinkat.
-			if !child_error
-				&& (options.interactive != InteractiveMode::Always
-					|| prompt_dir_with_mode(host, path_of(&path_buf), parent.entry_mode, options))
-			{
-				error |= handle_unlink(host, &cur_fd, &parent.entry_name, path_of(&path_buf), true, options);
-			}
-			path_buf.truncate(parent.path_len);
-			continue;
-		};
-
-		let parent_len = path_buf.len();
-		path_push(&mut path_buf, &entry_name);
-		let descended = 'entry: {
-			// Get metadata for the entry using fstatat
-			let entry_stat = match cur_fd.stat_at(&entry_name, SymlinkBehavior::NoFollow) {
-				Ok(stat) => stat,
-				Err(e) => {
-					error |= report_unless_missing(host, e, path_of(&path_buf), options);
-					break 'entry false;
-				},
-			};
-
-			let is_dir = ((entry_stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFDIR;
-			if !is_dir {
-				// Remove file - check if user wants to remove it first
-				if prompt_file_with_stat(host, path_of(&path_buf), &entry_stat, options) {
-					error |= handle_unlink(host, &cur_fd, &entry_name, path_of(&path_buf), false, options);
-				}
-				break 'entry false;
-			}
-
-			// st_dev's type varies by platform (i32 on macOS, u64 on Linux).
-			#[allow(clippy::unnecessary_cast)]
-			let entry_id = (entry_stat.st_dev as u64, entry_stat.st_ino as u64);
-			if ancestors.contains(&entry_id) {
-				show_cycle_error(host, path_of(&path_buf));
-				error = true;
-				break 'entry false;
-			}
-
-			// Ask user if they want to descend into this directory
-			let descent_approved = options.interactive == InteractiveMode::Always
-				&& !is_subdir_empty(&cur_fd, &entry_name, entry_id);
-			if descent_approved && !prompt_descend(host, path_of(&path_buf)) {
-				break 'entry false;
-			}
-
-			// Open the just-stat'd subdirectory as that directory, not
-			// following a symlink: anything swapped in since the stat, a
-			// symlink or another directory, makes the open fail (`ENOTDIR`)
-			// instead of taking the walk off the tree, and is kept, an empty
-			// directory too. One that cannot be opened or listed is removed if
-			// it is empty, as GNU rm does.
-			#[cfg(test)]
-			crate::host::run_hook(path_of(&path_buf));
-			let child_fd = match open_stat_subdir(&cur_fd, &entry_name, entry_id) {
-				Ok(fd) => fd,
-				Err(e) if is_missing_under_force(&e, options) => break 'entry false,
-				// Not the directory the stat found: nothing at this name is
-				// rm's to remove.
-				Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-					error |= show_removal_error(host, e, path_of(&path_buf));
-					break 'entry false;
-				},
-				Err(e) => {
-					if native_fallback_removal_declined(
-						host,
-						path_of(&path_buf),
-						entry_stat.st_mode as libc::mode_t,
-						options,
-						descent_approved,
-					) {
-						break 'entry false;
+				let is_dir = ((entry_stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFDIR;
+				if !is_dir {
+					// Remove file - check if user wants to remove it first
+					if prompt_file_with_stat(host, path_of(&path_buf), &entry_stat, options) {
+						error |=
+							handle_unlink(host, &cur_fd, &entry_name, path_of(&path_buf), false, options);
 					}
-					let removal = cur_fd.unlink_at(&entry_name, true);
-					error |= remove_unreadable_dir(host, path_of(&path_buf), options, e, removal);
 					break 'entry false;
-				},
-			};
+				}
 
-			let child_entries = match child_fd.read_dir() {
-				Ok(child_entries) => child_entries.into_iter(),
-				Err(e) if is_missing_under_force(&e, options) => break 'entry false,
-				Err(e) => {
-					drop(child_fd);
-					if native_fallback_removal_declined(
-						host,
-						path_of(&path_buf),
-						entry_stat.st_mode as libc::mode_t,
-						options,
-						descent_approved,
-					) {
+				// st_dev's type varies by platform (i32 on macOS, u64 on Linux).
+				#[allow(clippy::unnecessary_cast, reason = "st_dev is i32 on macOS and u64 on Linux")]
+				let entry_id = (entry_stat.st_dev as u64, entry_stat.st_ino as u64);
+				if ancestors.contains(&entry_id) {
+					show_cycle_error(host, path_of(&path_buf));
+					error = true;
+					break 'entry false;
+				}
+
+				// Ask user if they want to descend into this directory
+				let descent_approved = options.interactive == InteractiveMode::Always
+					&& !is_subdir_empty(&cur_fd, &entry_name, entry_id);
+				if descent_approved && !prompt_descend(host, path_of(&path_buf)) {
+					break 'entry false;
+				}
+
+				// Open the just-stat'd subdirectory as that directory, not
+				// following a symlink: anything swapped in since the stat, a
+				// symlink or another directory, makes the open fail (`ENOTDIR`)
+				// instead of taking the walk off the tree, and is kept, an empty
+				// directory too. One that cannot be opened or listed is removed if
+				// it is empty, as GNU rm does.
+				#[cfg(test)]
+				crate::host::run_hook(path_of(&path_buf));
+				let child_fd = match open_stat_subdir(&cur_fd, &entry_name, entry_id) {
+					Ok(fd) => fd,
+					Err(e) if is_missing_under_force(&e, options) => break 'entry false,
+					// Not the directory the stat found: nothing at this name is
+					// rm's to remove.
+					Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+						error |= show_removal_error(host, e, path_of(&path_buf));
 						break 'entry false;
-					}
-					let removal = cur_fd.unlink_at(&entry_name, true);
-					error |= remove_unreadable_dir(host, path_of(&path_buf), options, e, removal);
-					break 'entry false;
-				},
-			};
+					},
+					Err(e) => {
+						if native_fallback_removal_declined(
+							host,
+							path_of(&path_buf),
+							entry_stat.st_mode as libc::mode_t,
+							options,
+							descent_approved,
+						) {
+							break 'entry false;
+						}
+						let removal = cur_fd.unlink_at(&entry_name, true);
+						error |= remove_unreadable_dir(host, path_of(&path_buf), options, e, removal);
+						break 'entry false;
+					},
+				};
 
-			// Suspend this directory and empty the subdirectory first.
-			stack.push(Frame {
-				dir_fd: Some(std::mem::replace(&mut cur_fd, child_fd)),
-				dev,
-				ino,
-				entries: std::mem::replace(&mut entries, child_entries),
-				error: std::mem::replace(&mut error, false),
-				entry_name,
-				entry_mode: entry_stat.st_mode as libc::mode_t,
-				path_len: parent_len,
-			});
-			if let Some(closable) = stack.len().checked_sub(OPEN_DIR_FDS) {
-				stack[closable].dir_fd = None;
+				let child_entries = match child_fd.read_dir() {
+					Ok(child_entries) => child_entries.into_iter(),
+					Err(e) if is_missing_under_force(&e, options) => break 'entry false,
+					Err(e) => {
+						drop(child_fd);
+						if native_fallback_removal_declined(
+							host,
+							path_of(&path_buf),
+							entry_stat.st_mode as libc::mode_t,
+							options,
+							descent_approved,
+						) {
+							break 'entry false;
+						}
+						let removal = cur_fd.unlink_at(&entry_name, true);
+						error |= remove_unreadable_dir(host, path_of(&path_buf), options, e, removal);
+						break 'entry false;
+					},
+				};
+
+				// Suspend this directory and empty the subdirectory first.
+				stack.push(Frame {
+					dir_fd: Some(std::mem::replace(&mut cur_fd, child_fd)),
+					dev,
+					ino,
+					entries: std::mem::replace(&mut entries, child_entries),
+					error: std::mem::replace(&mut error, false),
+					entry_name,
+					entry_mode: entry_stat.st_mode as libc::mode_t,
+					path_len: parent_len,
+				});
+				if let Some(closable) = stack.len().checked_sub(OPEN_DIR_FDS) {
+					stack[closable].dir_fd = None;
+				}
+				ancestors.insert(entry_id);
+				(dev, ino) = entry_id;
+				true
+			};
+			if !descended {
+				path_buf.truncate(parent_len);
 			}
-			ancestors.insert(entry_id);
-			(dev, ino) = entry_id;
-			true
-		};
-		if !descended {
-			path_buf.truncate(parent_len);
 		}
 	}
-}
 
-#[cfg(target_os = "redox")]
-pub fn safe_remove_dir_recursive_impl(
-	host: &mut Host,
-	_path: &Path,
-	_dir_fd: DirFd,
-	_entries: Vec<OsString>,
-	_options: &Options,
-) -> bool {
-	// safe_traversal stat_at is not supported on Redox
-	// This shouldn't be called on Redox, but provide a stub for compilation
-	true // Return error
-}
-
-/// The device-and-inode checks on their own, on any kernel: a real directory
-/// at the name that is not the one `stat_at` or `lstat` found is refused, for
-/// the descent, for `-i`'s emptiness listing, and for the operand.
-#[cfg(all(test, not(target_os = "redox")))]
-mod stat_subdir_tests {
-	use std::{ffi::OsStr, os::unix::fs::MetadataExt};
-
-	use uucore::safe_traversal::{DirFd, SymlinkBehavior};
-
-	use super::{is_subdir_empty, open_stat_dir, open_stat_subdir};
-
-	#[test]
-	fn a_subdirectory_that_is_not_the_one_stat_at_found_is_refused() {
-		let tmp = tempfile::tempdir().unwrap();
-		std::fs::create_dir(tmp.path().join("sub")).unwrap();
-		std::fs::create_dir(tmp.path().join("other")).unwrap();
-		let id = |name: &str| {
-			let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
-			(meta.dev(), meta.ino())
-		};
-		let dir = DirFd::open(tmp.path(), SymlinkBehavior::NoFollow).unwrap();
-		let sub = OsStr::new("sub");
-		assert!(open_stat_subdir(&dir, sub, id("sub")).is_ok(), "the directory stat_at found");
-		let err = open_stat_subdir(&dir, sub, id("other")).err().expect("another directory's id was accepted");
-		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
-		assert!(is_subdir_empty(&dir, sub, id("sub")), "the empty directory stat_at found");
-		assert!(!is_subdir_empty(&dir, sub, id("other")), "-i listed a directory stat_at did not find");
+	#[cfg(target_os = "redox")]
+	pub fn safe_remove_dir_recursive_impl(
+		host: &mut Host,
+		_path: &Path,
+		_dir_fd: DirFd,
+		_entries: Vec<OsString>,
+		_options: &Options,
+	) -> bool {
+		// safe_traversal stat_at is not supported on Redox
+		// This shouldn't be called on Redox, but provide a stub for compilation
+		true // Return error
 	}
 
-	#[test]
-	fn an_operand_that_is_not_the_directory_lstat_found_is_refused() {
-		let tmp = tempfile::tempdir().unwrap();
-		std::fs::create_dir(tmp.path().join("sub")).unwrap();
-		std::fs::create_dir(tmp.path().join("other")).unwrap();
-		let id = |name: &str| {
-			let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
-			Some((meta.dev(), meta.ino()))
-		};
-		let sub = tmp.path().join("sub");
-		assert!(open_stat_dir(&sub, id("sub")).is_ok(), "the directory lstat found");
-		let err = open_stat_dir(&sub, id("other")).err().expect("another directory's id was accepted");
-		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
-		let err = open_stat_dir(&sub, None).err().expect("an operand with no identity was accepted");
-		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
-	}
-}
+	/// The device-and-inode checks on their own, on any kernel: a real directory
+	/// at the name that is not the one `stat_at` or `lstat` found is refused,
+	/// for the descent, for `-i`'s emptiness listing, and for the operand.
+	#[cfg(all(test, not(target_os = "redox")))]
+	mod stat_subdir_tests {
+		use std::{ffi::OsStr, os::unix::fs::MetadataExt};
 
+		use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+		use super::{is_subdir_empty, open_stat_dir, open_stat_subdir};
+
+		#[test]
+		fn a_subdirectory_that_is_not_the_one_stat_at_found_is_refused() {
+			let tmp = tempfile::tempdir().unwrap();
+			std::fs::create_dir(tmp.path().join("sub")).unwrap();
+			std::fs::create_dir(tmp.path().join("other")).unwrap();
+			let id = |name: &str| {
+				let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
+				(meta.dev(), meta.ino())
+			};
+			let dir = DirFd::open(tmp.path(), SymlinkBehavior::NoFollow).unwrap();
+			let sub = OsStr::new("sub");
+			assert!(open_stat_subdir(&dir, sub, id("sub")).is_ok(), "the directory stat_at found");
+			let err = open_stat_subdir(&dir, sub, id("other"))
+				.err()
+				.expect("another directory's id was accepted");
+			assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+			assert!(is_subdir_empty(&dir, sub, id("sub")), "the empty directory stat_at found");
+			assert!(
+				!is_subdir_empty(&dir, sub, id("other")),
+				"-i listed a directory stat_at did not find"
+			);
+		}
+
+		#[test]
+		fn an_operand_that_is_not_the_directory_lstat_found_is_refused() {
+			let tmp = tempfile::tempdir().unwrap();
+			std::fs::create_dir(tmp.path().join("sub")).unwrap();
+			std::fs::create_dir(tmp.path().join("other")).unwrap();
+			let id = |name: &str| {
+				let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
+				Some((meta.dev(), meta.ino()))
+			};
+			let sub = tmp.path().join("sub");
+			assert!(open_stat_dir(&sub, id("sub")).is_ok(), "the directory lstat found");
+			let err = open_stat_dir(&sub, id("other"))
+				.err()
+				.expect("another directory's id was accepted");
+			assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+			let err = open_stat_dir(&sub, None)
+				.err()
+				.expect("an operand with no identity was accepted");
+			assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+		}
+	}
 }
 #[cfg(all(unix, not(target_os = "redox")))]
 use platform::{safe_remove_dir_recursive, safe_remove_empty_dir, safe_remove_file};
@@ -787,10 +824,11 @@ fn verbose_removed_directory(host: &mut Host, path: &Path, options: &Options) {
 /// `error`; a filesystem's permission refusal that carries no OS error reads
 /// as EACCES does. Returns the error status, `true`.
 fn show_removal_error(host: &mut Host, error: io::Error, path: &Path) -> bool {
-	let reason = if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none() {
+	let reason = if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+	{
 		"Permission denied".to_owned()
 	} else {
-		strip_errno(&error)
+		crate::host::strip_errno(&error)
 	};
 	show_error!(host, "cannot remove {}: {reason}", path.quote());
 	true
@@ -813,7 +851,8 @@ fn show_permission_denied_error(host: &mut Host, path: &Path) -> bool {
 fn is_missing_under_force(e: &io::Error, options: &Options) -> bool {
 	options.force
 		&& !matches!(options.interactive, InteractiveMode::Always | InteractiveMode::Once)
-		&& (matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) || names_no_file(e))
+		&& (matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+			|| names_no_file(e))
 }
 
 /// GNU's `nonexistent_file_errno` (remove.c) also counts EINVAL and EILSEQ: a
@@ -1543,8 +1582,12 @@ fn is_writable_metadata(_metadata: &Metadata) -> bool {
 /// filesystems copied with this, as GNU mv removes with rm's code.
 #[cfg(all(feature = "util.mv", unix, not(target_os = "redox")))]
 pub(crate) fn remove_moved(host: &mut Host, path: &Path, verbose: bool) -> bool {
-	let options =
-		Options { recursive: true, interactive: InteractiveMode::Never, verbose, ..Options::default() };
+	let options = Options {
+		recursive: true,
+		interactive: InteractiveMode::Never,
+		verbose,
+		..Options::default()
+	};
 	remove_dir_recursive(host, path, &options, None)
 }
 
@@ -1586,7 +1629,8 @@ fn remove_dir_recursive(host: &mut Host,
 fn remove_dir_tree(host: &mut Host, path: &Path, options: &Options, progress_bar: Option<&ProgressBar>) -> bool {
 	// Base case 2: this is a non-empty directory, but the user
 	// doesn't want to descend into it.
-	let descent_approved = options.interactive == InteractiveMode::Always && !is_dir_empty(host, path);
+	let descent_approved =
+		options.interactive == InteractiveMode::Always && !is_dir_empty(host, path);
 	if descent_approved && !prompt_descend(host, path) {
 		return false;
 	}
@@ -1634,7 +1678,10 @@ fn remove_dir_recursive_with_provider(
 	let entries = match filesystem.read_dir(&fs_path) {
 		Ok(entries) => entries,
 		Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-			if !descent_approved && options.interactive == InteractiveMode::Always && !prompt_dir(host, path, options) {
+			if !descent_approved
+				&& options.interactive == InteractiveMode::Always
+				&& !prompt_dir(host, path, options)
+			{
 				return false;
 			}
 			// An unreadable directory may still be empty and removable.
@@ -2104,8 +2151,8 @@ mod tests {
 			}
 		}
 		eprintln!(
-			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping {swapped}: {escapes} removed a file outside the \
-			 tree, {refusals} refused the swapped directory",
+			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping {swapped}: {escapes} removed \
+			 a file outside the tree, {refusals} refused the swapped directory",
 			piece + 1
 		);
 		escapes
@@ -2182,8 +2229,16 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn force_ignores_what_gnu_counts_as_nonexistent() {
-		let force = super::Options { force: true, interactive: super::InteractiveMode::Never, ..super::Options::default() };
-		let plain = super::Options { force: false, interactive: super::InteractiveMode::Never, ..super::Options::default() };
+		let force = super::Options {
+			force: true,
+			interactive: super::InteractiveMode::Never,
+			..super::Options::default()
+		};
+		let plain = super::Options {
+			force: false,
+			interactive: super::InteractiveMode::Never,
+			..super::Options::default()
+		};
 		for (errno, ignored) in [
 			(libc::ENOENT, true),
 			(libc::ENOTDIR, true),
@@ -2214,7 +2269,8 @@ mod tests {
 		let other = cwd.path().join("other");
 		std::fs::create_dir(&other).unwrap();
 		let ran = std::sync::Arc::new(AtomicBool::new(false));
-		let (sub, parked, seen) = (tree.join("sub"), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+		let (sub, parked, seen) =
+			(tree.join("sub"), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
 		crate::host::hook_at(Path::new(TREE).join("sub"), move || {
 			std::fs::rename(&sub, &parked).unwrap();
 			std::fs::rename(&other, &sub).unwrap();
@@ -2223,9 +2279,15 @@ mod tests {
 		let (code, capture) = run_util::<Rm>(&["-r", TREE], "", cwd.path());
 		let err = capture.err();
 		assert!(ran.load(Ordering::SeqCst), "the swap at rm's seam did not run: ({code}, {err:?})");
-		assert!(tree.join("sub").is_dir(), "removed a directory that was not the one it stat'd: ({code}, {err:?})");
+		assert!(
+			tree.join("sub").is_dir(),
+			"removed a directory that was not the one it stat'd: ({code}, {err:?})"
+		);
 		assert_eq!(code, 1, "{err}");
-		assert!(err.starts_with("rm: cannot remove 'rm-seam-empty-swap/sub': Not a directory"), "{err}");
+		assert!(
+			err.starts_with("rm: cannot remove 'rm-seam-empty-swap/sub': Not a directory"),
+			"{err}"
+		);
 	}
 
 	/// The same for the operand: rm -r keeps an empty directory put in its
@@ -2245,7 +2307,8 @@ mod tests {
 			let other = cwd.path().join("other");
 			std::fs::create_dir(&other).unwrap();
 			let ran = std::sync::Arc::new(AtomicBool::new(false));
-			let (moved, parked, seen) = (operand.clone(), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+			let (moved, parked, seen) =
+				(operand.clone(), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
 			crate::host::hook_at(Path::new(OPERAND).to_path_buf(), move || {
 				std::fs::rename(&moved, &parked).unwrap();
 				std::fs::rename(&other, &moved).unwrap();
@@ -2253,9 +2316,18 @@ mod tests {
 			});
 			let (code, capture) = run_util::<Rm>(&[flags, OPERAND], "", cwd.path());
 			let err = capture.err();
-			assert!(ran.load(Ordering::SeqCst), "{flags}: the swap at rm's seam did not run: ({code}, {err:?})");
-			assert!(operand.is_dir(), "{flags}: removed a directory that was not the one it lstat'd: ({code}, {err:?})");
-			assert!(cwd.path().join("parked/in").exists(), "{flags}: touched the directory it lstat'd: ({code}, {err:?})");
+			assert!(
+				ran.load(Ordering::SeqCst),
+				"{flags}: the swap at rm's seam did not run: ({code}, {err:?})"
+			);
+			assert!(
+				operand.is_dir(),
+				"{flags}: removed a directory that was not the one it lstat'd: ({code}, {err:?})"
+			);
+			assert!(
+				cwd.path().join("parked/in").exists(),
+				"{flags}: touched the directory it lstat'd: ({code}, {err:?})"
+			);
 			assert_eq!((code, err.trim_end()), (want_code, want_err), "{flags}");
 		}
 	}
@@ -2374,7 +2446,11 @@ mod tests {
 	#[cfg(unix)]
 	#[async_trait::async_trait]
 	impl pi_vfs::FileSystem for ListingFailureFs {
-		async fn open(&self, path: &Path, options: &pi_vfs::OpenOptions) -> std::io::Result<pi_vfs::File> {
+		async fn open(
+			&self,
+			path: &Path,
+			options: &pi_vfs::OpenOptions,
+		) -> std::io::Result<pi_vfs::File> {
 			self.native.open_with(path, options)
 		}
 
@@ -2410,17 +2486,26 @@ mod tests {
 	#[test]
 	fn interactive_provider_permission_failure_requires_confirmation() {
 		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
-			for (fail_probe, answer, removed) in [(false, "n\n", false), (false, "y\n", true), (true, "y\n", true)] {
+			for (fail_probe, answer, removed) in
+				[(false, "n\n", false), (false, "y\n", true), (true, "y\n", true)]
+			{
 				let cwd = tempdir().unwrap();
 				let target = cwd.path().join(unreadable);
 				std::fs::create_dir_all(&target).unwrap();
-				let provider = std::sync::Arc::new(ListingFailureFs::new(target.clone(), libc::EACCES, fail_probe));
+				let provider =
+					std::sync::Arc::new(ListingFailureFs::new(target.clone(), libc::EACCES, fail_probe));
 				// Approve the parent's descent, but keep it at its final
 				// prompt so only the target's answer determines its fate.
-				let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+				let stdin = if operand == unreadable {
+					answer.to_owned()
+				} else {
+					format!("y\n{answer}n\n")
+				};
 				let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
 				host.set_test_fs(&pi_vfs::Fs::new(provider.clone()));
-				let code = Rm::try_parse_from(["rm", "-ri", operand]).unwrap().run(&mut host);
+				let code = Rm::try_parse_from(["rm", "-ri", operand])
+					.unwrap()
+					.run(&mut host);
 				let err = capture.err();
 				assert_eq!(code, 0, "{operand}, {fail_probe}, {answer:?}: {err}");
 				assert_eq!(!target.exists(), removed, "{operand}, {fail_probe}, {answer:?}: {err}");
@@ -2428,8 +2513,16 @@ mod tests {
 				assert_eq!(capture.out(), "");
 				assert!(!err.contains("cannot remove"), "{err}");
 				assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
-				assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), fail_probe, "{err}");
-				assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+				assert_eq!(
+					err.contains(format!("descend into directory '{unreadable}'?").as_str()),
+					fail_probe,
+					"{err}"
+				);
+				assert_eq!(
+					err.matches('?').count(),
+					if operand == unreadable { 1 } else { 3 },
+					"{err}"
+				);
 			}
 		}
 	}
@@ -2439,7 +2532,9 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn provider_nonpermission_listing_failure_does_not_attempt_removal() {
-		for (errno, reason) in [(libc::EIO, "Input/output error"), (libc::EMFILE, "Too many open files")] {
+		for (errno, reason) in
+			[(libc::EIO, "Input/output error"), (libc::EMFILE, "Too many open files")]
+		{
 			for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
 				let cwd = tempdir().unwrap();
 				let target = cwd.path().join(unreadable);
@@ -2449,13 +2544,18 @@ mod tests {
 				// remove the target instead of reporting the listing error.
 				let (mut host, capture) = Host::for_test(Rm::NAME, "y\ny\n", cwd.path());
 				host.set_test_fs(&pi_vfs::Fs::new(provider.clone()));
-				let code = Rm::try_parse_from(["rm", "-ri", operand]).unwrap().run(&mut host);
+				let code = Rm::try_parse_from(["rm", "-ri", operand])
+					.unwrap()
+					.run(&mut host);
 				let err = capture.err();
 				assert_eq!(provider.removals.load(Ordering::SeqCst), 0, "{operand}, {errno}: {err}");
 				assert!(target.is_dir(), "{operand}, {errno}: {err}");
 				assert_eq!(code, 1, "{operand}, {errno}: {err}");
 				assert_eq!(capture.out(), "");
-				assert!(err.ends_with(&format!("rm: cannot remove '{unreadable}': {reason}\n")), "{err}");
+				assert!(
+					err.ends_with(&format!("rm: cannot remove '{unreadable}': {reason}\n")),
+					"{err}"
+				);
 				assert!(!err.contains(format!("'{unreadable}'?").as_str()), "{err}");
 				assert_eq!(err.matches('?').count(), usize::from(operand != unreadable), "{err}");
 			}
@@ -2475,11 +2575,9 @@ mod tests {
 		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
 		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
 			for spare_fds in [0, 1] {
-				for (answer, removed, descended) in [
-					("n\n", false, false),
-					("y\n", true, false),
-					("y\n", true, true),
-				] {
+				for (answer, removed, descended) in
+					[("n\n", false, false), ("y\n", true, false), ("y\n", true, true)]
+				{
 					let cwd = tempdir().unwrap();
 					let target = cwd.path().join(unreadable);
 					std::fs::create_dir_all(&target).unwrap();
@@ -2487,7 +2585,11 @@ mod tests {
 					if descended {
 						std::fs::write(&child, b"").unwrap();
 					}
-					let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+					let stdin = if operand == unreadable {
+						answer.to_owned()
+					} else {
+						format!("y\n{answer}n\n")
+					};
 					let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
 					let rm = Rm::try_parse_from(["rm", "-ri", operand]).unwrap();
 					let ran = std::sync::Arc::new(AtomicBool::new(false));
@@ -2502,7 +2604,10 @@ mod tests {
 						// the runner may leave gaps below an open descriptor.
 						// SAFETY: F_GETFD only reads flags; unused fds fail.
 						let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-						let unavailable = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(spare_fds).unwrap();
+						let unavailable = (0..libc::c_int::MAX)
+							.filter(|&fd| !open(fd))
+							.nth(spare_fds)
+							.unwrap();
 						crate::deep_tree::limit_descriptors(unavailable as libc::rlim_t);
 						seen.store(true, Ordering::SeqCst);
 					});
@@ -2512,12 +2617,24 @@ mod tests {
 					let err = capture.err();
 					assert!(ran.load(Ordering::SeqCst), "the descriptor limit did not change: {err}");
 					assert_eq!(code, 0, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
-					assert_eq!(!target.exists(), removed, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
+					assert_eq!(
+						!target.exists(),
+						removed,
+						"{operand}, {spare_fds}, {answer:?}, {descended}: {err}"
+					);
 					assert_eq!(capture.out(), "");
 					assert!(!err.contains("cannot remove"), "{err}");
 					assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
-					assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), descended, "{err}");
-					assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+					assert_eq!(
+						err.contains(format!("descend into directory '{unreadable}'?").as_str()),
+						descended,
+						"{err}"
+					);
+					assert_eq!(
+						err.matches('?').count(),
+						if operand == unreadable { 1 } else { 3 },
+						"{err}"
+					);
 				}
 			}
 		}
@@ -2800,7 +2917,10 @@ mod tests {
 			Some((code, capture.err()))
 		};
 		let Some((code, err)) = run("-rf") else {
-			eprintln!("skipped: this user writes into a directory of mode 555 (root), so nothing is unremovable");
+			eprintln!(
+				"skipped: this user writes into a directory of mode 555 (root), so nothing is \
+				 unremovable"
+			);
 			return;
 		};
 
@@ -2830,7 +2950,10 @@ mod tests {
 				assert_eq!(run(&[flags, operand]), (0, String::new()), "{flags} {operand}");
 			}
 		}
-		assert_eq!(run(&["missing"]), (1, "rm: cannot remove 'missing': No such file or directory\n".to_owned()));
+		assert_eq!(
+			run(&["missing"]),
+			(1, "rm: cannot remove 'missing': No such file or directory\n".to_owned())
+		);
 		assert_eq!(run(&["file/x"]), (1, "rm: cannot remove 'file/x': Not a directory\n".to_owned()));
 		assert!(cwd.path().join("file").is_file());
 	}
@@ -2853,11 +2976,15 @@ mod tests {
 		std::fs::write(cwd.path().join("tree/full/f"), b"").unwrap();
 		let set_mode = |mode| {
 			for dir in dirs {
-				let _ = std::fs::set_permissions(cwd.path().join(dir), std::fs::Permissions::from_mode(mode));
+				let _ = std::fs::set_permissions(
+					cwd.path().join(dir),
+					std::fs::Permissions::from_mode(mode),
+				);
 			}
 		};
 		set_mode(0o000);
-		// A privileged user searches and reads them regardless; nothing to test then.
+		// A privileged user searches and reads them regardless; nothing to test
+		// then.
 		if std::fs::symlink_metadata(cwd.path().join("locked/x")).is_ok() {
 			set_mode(0o755);
 			eprintln!("skipped: this user may search a directory of mode 000");
@@ -2867,12 +2994,18 @@ mod tests {
 			let (code, capture) = run_util::<Rm>(args, "", cwd.path());
 			(code, capture.err())
 		};
-		let lookups = [&["-f", "locked/x"][..], &["-rf", "locked/x"], &["-r", "locked/x"], &["locked/x"]].map(run);
+		let lookups =
+			[&["-f", "locked/x"][..], &["-rf", "locked/x"], &["-r", "locked/x"], &["locked/x"]]
+				.map(run);
 		let tree = run(&["-rf", "tree"]);
 		set_mode(0o755);
 
 		for (args, result) in ["-f", "-rf", "-r", "(none)"].iter().zip(lookups) {
-			assert_eq!(result, (1, "rm: cannot remove 'locked/x': Permission denied\n".to_owned()), "{args}");
+			assert_eq!(
+				result,
+				(1, "rm: cannot remove 'locked/x': Permission denied\n".to_owned()),
+				"{args}"
+			);
 		}
 		assert!(cwd.path().join("locked/x").exists());
 		assert_eq!(tree, (1, "rm: cannot remove 'tree/full': Permission denied\n".to_owned()));
@@ -2894,7 +3027,8 @@ mod tests {
 		let cwd = tempdir().unwrap();
 		// A chain deeper than the descriptors left below: the walk holds one
 		// for each level it has entered, and one more while it lists one.
-		let deepest = (0..12).fold(cwd.path().join("tree"), |dir, level| dir.join(format!("d{level}")));
+		let deepest =
+			(0..12).fold(cwd.path().join("tree"), |dir, level| dir.join(format!("d{level}")));
 		std::fs::create_dir_all(&deepest).unwrap();
 		std::fs::write(deepest.join("f"), b"").unwrap();
 		let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
@@ -2907,7 +3041,10 @@ mod tests {
 		// SAFETY: F_GETFD only reads a descriptor's flags, and fails (EBADF)
 		// for one that is not open.
 		let open = |fd: libc::c_int| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-		let fifth_free = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(4).unwrap();
+		let fifth_free = (0..libc::c_int::MAX)
+			.filter(|&fd| !open(fd))
+			.nth(4)
+			.unwrap();
 		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
 		// SAFETY: getrlimit and setrlimit only read and write `limit`.
 		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
@@ -2927,7 +3064,10 @@ mod tests {
 			.strip_prefix("rm: cannot remove '")
 			.and_then(|rest| rest.strip_suffix("': Too many open files\n"));
 		assert!(named.is_some_and(|path| path.starts_with("tree/d0/")), "{err}");
-		assert!(deepest.join("f").exists(), "the removal went on below the directory it could not open");
+		assert!(
+			deepest.join("f").exists(),
+			"the removal went on below the directory it could not open"
+		);
 	}
 
 	/// GNU rm -f reports a mount point it cannot remove (EBUSY) under that
@@ -2956,7 +3096,10 @@ mod tests {
 		let (code, capture) = run_util::<Rm>(&["-rf", "tree"], "", cwd.path());
 		let unmounted = std::process::Command::new("umount").arg(&point).status();
 
-		assert_eq!((code, capture.err().as_str()), (1, "rm: cannot remove 'tree/point': Device or resource busy\n"));
+		assert_eq!(
+			(code, capture.err().as_str()),
+			(1, "rm: cannot remove 'tree/point': Device or resource busy\n")
+		);
 		assert!(point.is_dir());
 		assert!(!cwd.path().join("tree/other").exists());
 		assert!(unmounted.is_ok_and(|status| status.success()));

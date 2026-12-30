@@ -486,12 +486,16 @@ mod tests {
 	/// `en_US.UTF-8`. `fold` counts bytes in a locale the system cannot load,
 	/// so a missing one is reported by name rather than as a byte mismatch.
 	fn utf8_locale() -> &'static str {
-		let name = if cfg!(target_os = "linux") { "C.UTF-8" } else { "en_US.UTF-8" };
+		let name = if cfg!(target_os = "linux") {
+			"C.UTF-8"
+		} else {
+			"en_US.UTF-8"
+		};
 		#[cfg(unix)]
 		assert!(
 			crate::locale::locale_loadable(name, libc::LC_CTYPE_MASK),
-			"the UTF-8 cases need the {name} locale, which this system cannot load (`locale -a` lists \
-			 the installed ones)"
+			"the UTF-8 cases need the {name} locale, which this system cannot load (`locale -a` \
+			 lists the installed ones)"
 		);
 		name
 	}
@@ -506,13 +510,25 @@ mod tests {
 		// The C locale counts bytes as columns and may split characters.
 		assert_eq!(ok("你\n".as_bytes(), &["-w", "2"], "C"), b"\xe4\xbd\n\xa0\n");
 		// Combining marks are zero width; invalid bytes pass through as width 1.
-		assert_eq!(ok("ab\u{e9}\u{301}cd\n".as_bytes(), &["-w", "3"], utf8), "ab\u{e9}\u{301}\ncd\n".as_bytes());
+		assert_eq!(
+			ok("ab\u{e9}\u{301}cd\n".as_bytes(), &["-w", "3"], utf8),
+			"ab\u{e9}\u{301}\ncd\n".as_bytes()
+		);
 		assert_eq!(ok(b"\xe4\xbda\n", &["-w", "1"], utf8), b"\xe4\n\xbd\na\n");
 		// Backspace after a wide character wraps the unsigned column like GNU.
-		assert_eq!(ok("a你\x08\x08xyz\n".as_bytes(), &["-w", "10"], utf8), "a你\x08\n\x08xyz\n".as_bytes());
+		assert_eq!(
+			ok("a你\x08\x08xyz\n".as_bytes(), &["-w", "10"], utf8),
+			"a你\x08\n\x08xyz\n".as_bytes()
+		);
 		// No-break space is not a break point; ideographic space is.
-		assert_eq!(ok("a\u{a0}b c\n".as_bytes(), &["-s", "-w", "3"], utf8), "a\u{a0}b\n c\n".as_bytes());
-		assert_eq!(ok("a\u{3000}bcd\n".as_bytes(), &["-s", "-w", "3"], utf8), "a\u{3000}\nbcd\n".as_bytes());
+		assert_eq!(
+			ok("a\u{a0}b c\n".as_bytes(), &["-s", "-w", "3"], utf8),
+			"a\u{a0}b\n c\n".as_bytes()
+		);
+		assert_eq!(
+			ok("a\u{3000}bcd\n".as_bytes(), &["-s", "-w", "3"], utf8),
+			"a\u{3000}\nbcd\n".as_bytes()
+		);
 	}
 
 	#[test]

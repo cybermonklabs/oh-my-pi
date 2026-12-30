@@ -30,7 +30,9 @@ pub(crate) fn own_process() -> bool {
 	let test = current
 		.name()
 		.filter(|name| name.contains("::"))
-		.unwrap_or_else(|| panic!("own_process must be called on a test's own thread, not on {:?}", current.name()));
+		.unwrap_or_else(|| {
+			panic!("own_process must be called on a test's own thread, not on {:?}", current.name())
+		});
 	if std::env::var_os(OWN_PROCESS).is_some_and(|name| name == test) {
 		return true;
 	}
@@ -98,7 +100,10 @@ mod tests {
 	fn a_call_off_the_test_thread_fails() {
 		let joined = std::thread::spawn(own_process).join();
 		let message = joined.expect_err("own_process ran off the test thread");
-		let message = message.downcast_ref::<String>().cloned().unwrap_or_default();
+		let message = message
+			.downcast_ref::<String>()
+			.cloned()
+			.unwrap_or_default();
 		assert!(message.contains("must be called on a test's own thread"), "{message}");
 	}
 

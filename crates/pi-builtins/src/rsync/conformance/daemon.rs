@@ -25,7 +25,7 @@ const READY_DEADLINE: Duration = Duration::from_secs(30);
 /// - `auth`: `w/src`, user `alice` with password `sekrit` (`{BIN}/pw`);
 /// - `hidden`: `w/src`, unlisted.
 pub(in crate::rsync) struct Daemon {
-	child: Child,
+	child:                     Child,
 	/// The port it listens on.
 	pub(in crate::rsync) port: u16,
 }
@@ -57,10 +57,14 @@ impl Daemon {
 		// root names a `gid`: rsyncd calls setgroups(2) for it, which fails for
 		// any other user.
 		let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
-		let ids = if uid.is_root() { format!("uid = {uid}\ngid = {gid}\n") } else { String::new() };
+		let ids = if uid.is_root() {
+			format!("uid = {uid}\ngid = {gid}\n")
+		} else {
+			String::new()
+		};
 		let (d, w) = (dir.display(), w.display());
 		let conf = format!(
-			"{ids}pid file = {d}/pid\nlog file = {d}/log\nmotd file = {d}/motd\nuse chroot = no\n\
+			"pid file = {d}/pid\nlog file = {d}/log\nmotd file = {d}/motd\nuse chroot = no\n\
 			 munge symlinks = no\n\n\
 			 [rw]\n\tpath = {w}/rw\n\tcomment = read-write module\n\tread only = no\n\n\
 			 [ro]\n\tpath = {w}/src\n\tcomment = read-only module\n\n\
@@ -68,6 +72,7 @@ impl Daemon {
 			 \tsecrets file = {d}/secrets\n\n\
 			 [hidden]\n\tpath = {w}/src\n\tlist = no\n"
 		);
+		let conf = format!("{ids}{conf}");
 		let config = dir.join("rsyncd.conf");
 		fs::write(&config, conf).unwrap();
 		Self::serve(reference, dir, &config)

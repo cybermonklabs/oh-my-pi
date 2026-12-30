@@ -7992,17 +7992,17 @@ fn re_or_saved_re<'a>(
 	}
 }
 
-#[cfg(unix)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("sh");
-	c.arg("-c").arg(cmd);
-	// `output()` captures the child's stdio instead of inheriting the TUI's.
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	// On Linux `sh` gets the OOM adjustment of tool processes.
-	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
-	Ok(c)
-}
+	#[cfg(unix)]
+	fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
+		let mut c = ProcessCommand::new("sh");
+		c.arg("-c").arg(cmd);
+		// `output()` captures the child's stdio instead of inheriting the TUI's.
+		c.current_dir(host.native_cwd()?);
+		c.env_clear().envs(host.env());
+		// On Linux `sh` gets the OOM adjustment of tool processes.
+		crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
+		Ok(c)
+	}
 
 #[cfg(windows)]
 fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
@@ -9449,15 +9449,16 @@ mod tests {
 	#[test]
 	fn builtin_execute_substitution_sets_tool_oom_score() {
 		let score = "/proc/self/oom_score_adj";
-		let Some(before) =
-			crate::host::below_tool_score(module_path!(), "builtin_execute_substitution_sets_tool_oom_score")
-		else {
+		let Some(before) = crate::host::below_tool_score(
+			module_path!(),
+			"builtin_execute_substitution_sets_tool_oom_score",
+		) else {
 			return;
 		};
 		let (code, capture) = crate::host::run_util::<Sed>(
 			&["s/^run //e"],
-			"run read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
-			 /bin/cat /proc/self/oom_score_adj; :\n",
+			"run read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
+			 /proc/self/oom_score_adj; :\n",
 			"/",
 		);
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);

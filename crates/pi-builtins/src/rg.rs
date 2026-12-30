@@ -30,19 +30,6 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
 	BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
 };
-use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
-	process::{Child, ChildStdout},
-	task::JoinHandle,
-};
-
-use crate::grep::{
-	MAX_LINE_BYTES, RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
-	describe_search_error, exit_status, for_each_nonempty_match, line_text,
-};
-use crate::host::{AsyncUtility, Host, StdoutFile, forward_slash_display};
-use crate::stdio;
-
 use ignore::{
 	Match,
 	overrides::{Override, OverrideBuilder},
@@ -55,6 +42,20 @@ use pi_walker::{
 	ignore::{Match as RuleMatch, Rules},
 	walk,
 };
+use tokio::{
+	io::{AsyncReadExt, AsyncWriteExt},
+	process::{Child, ChildStdout},
+	task::JoinHandle,
+};
+
+use super::{
+	grep::{
+		MAX_LINE_BYTES, RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
+		describe_search_error, exit_status, for_each_nonempty_match, line_text,
+	},
+	host::{AsyncUtility, Host, StdoutFile, forward_slash_display},
+};
+use crate::stdio;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1033,9 +1034,9 @@ fn search_options(cli: &Rg) -> SearchOptions {
 		// applied in run() once paths are known.
 		record: RecordFormat {
 			path_separator: None,
-			null_paths:     cli.null,
+			null_paths: cli.null,
 			terminator,
-			summary_term:   terminator,
+			summary_term: terminator,
 		},
 		no_messages: cli.no_messages && !cli.messages,
 		replacement: cli
@@ -1404,6 +1405,7 @@ struct Decompressor {
 
 impl Decompressor {
 	/// Spawns `command` with piped output and, when `piped_stdin`, a piped stdin to feed.
+	///
 	/// On Linux the decompressor gets the OOM adjustment of tool processes.
 	fn spawn(mut command: std::process::Command, piped_stdin: bool) -> io::Result<Self> {
 		crate::host::tool_process(&mut command, None, crate::host::ToolEnv::Inherited);
@@ -1819,7 +1821,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	clippy::too_many_arguments,
 	reason = "gathers the shared state of one operand's searches"
 )]
-async fn dir_search<M: Clone>(
+async fn dir_search<M: Clone + Sync>(
 	host: &Host,
 	cli: &Rg,
 	matcher: &M,
@@ -1878,8 +1880,10 @@ async fn search_dir<M: Matcher<Captures: Send> + Clone + Send + Sync + 'static, 
 	let line_buffered = cli.line_buffered && !cli.no_line_buffered;
 	let workers = if line_buffered { 1 } else { parallelism };
 	let halt = HaltOnDrop::new();
-	let shared =
-		dir_search(host, cli, matcher, searcher, operand, root, show_names, opts, &halt, false, walk_root).await;
+	let shared = dir_search(
+		host, cli, matcher, searcher, operand, root, show_names, opts, &halt, false, walk_root,
+	)
+	.await;
 	let mut any_match = false;
 	let mut failed = None;
 	let mut pace = host.output_pace();
@@ -2299,92 +2303,96 @@ impl AsyncUtility for Rg {
 
 	async fn run(self, host: &mut Host) -> i32 {
 		let cli = self;
-	let mut opts = search_options(&cli);
-	match parse_path_separator(cli.path_separator.as_deref()) {
-		Ok(separator) => opts.record.path_separator = separator,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "rg: {error}");
-			return 2;
-		},
-	}
-	if opts.json
-		&& (cli.files
-			|| cli.type_list
-			|| opts.count
-			|| opts.count_matches
-			|| opts.files_with_matches
-			|| opts.files_without_match
-			|| opts.quiet
-			|| cli.only_matching
-			|| cli.vimgrep)
-	{
-		let _ = writeln!(host.stderr, "rg: --json cannot be combined with summary modes");
-		return 2;
-	}
-	// Every mode writes through the async stdout sink. A raw writer over
-	// `host.stdout` blocks on a provider file (an engine pipe), which panics on
-	// a current-thread runtime. `--line-buffered` output is delivered after each
-	// file and each chunk of standard input, as grep's is, and whole, also to a
-	// regular file, which a 64 KiB batch would keep back.
-	if cli.line_buffered && !cli.no_line_buffered {
-		host.line_buffer_output();
-	}
-	let mut out = host.stdout_writer();
-	let (patterns, mut paths) = match resolve_patterns(host, &cli).await {
-		Ok(resolved) => resolved,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "{error}");
-			return 2;
-		},
-	};
-	if cli.type_list {
-		return match print_type_list(&cli, &mut out) {
-			Ok(()) => 0,
+		let mut opts = search_options(&cli);
+		match parse_path_separator(cli.path_separator.as_deref()) {
+			Ok(separator) => opts.record.path_separator = separator,
 			Err(error) => {
 				let _ = writeln!(host.stderr, "rg: {error}");
-				2
+				return 2;
+			},
+		}
+		if opts.json
+			&& (cli.files
+				|| cli.type_list
+				|| opts.count
+				|| opts.count_matches
+				|| opts.files_with_matches
+				|| opts.files_without_match
+				|| opts.quiet
+				|| cli.only_matching
+				|| cli.vimgrep)
+		{
+			let _ = writeln!(host.stderr, "rg: --json cannot be combined with summary modes");
+			return 2;
+		}
+		// Every mode writes through the async stdout sink. A raw writer over
+		// `host.stdout` blocks on a provider file (an engine pipe), which panics
+		// on a current-thread runtime. `--line-buffered` output is delivered
+		// after each file and each chunk of standard input, as grep's is, and
+		// whole, also to a regular file, which a 64 KiB batch would keep back.
+		if cli.line_buffered && !cli.no_line_buffered {
+			host.line_buffer_output();
+		}
+		let mut out = host.stdout_writer();
+		let (patterns, mut paths) = match resolve_patterns(host, &cli).await {
+			Ok(resolved) => resolved,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "{error}");
+				return 2;
 			},
 		};
+		if cli.type_list {
+			return match print_type_list(&cli, &mut out) {
+				Ok(()) => 0,
+				Err(error) => {
+					let _ = writeln!(host.stderr, "rg: {error}");
+					2
+				},
+			};
+		}
+		let pattern_stdin_consumed = cli.pattern_files.iter().any(|file| file == OsStr::new("-"));
+		default_paths(
+			&mut paths,
+			!cli.files && !pattern_stdin_consumed && host.stdin_is_search_input(),
+		);
+		opts.line_number = effective_line_number(&cli);
+		if cli.files {
+			// ripgrep ends each `--files` path with `\n` under --null-data too.
+			let record = RecordFormat { summary_term: b'\n', ..opts.record };
+			let outcome = list_files(host, &cli, &paths, &record, &mut out).await;
+			let _ = out.flush();
+			return exit_status(false, outcome.any_match, outcome.had_error);
+		}
+		if patterns.is_empty() {
+			return 1;
+		}
+		let matcher = match build_matcher(host, &patterns, &cli) {
+			Ok(matcher) => matcher,
+			Err(error) => {
+				let _ = writeln!(host.stderr, "rg: {error}");
+				return 2;
+			},
+		};
+		match &matcher {
+			Engine::Rust(matcher) => {
+				execute_search(host, &cli, matcher, &paths, &opts, &mut out).await
+			},
+			Engine::Pcre(matcher) => {
+				execute_search(host, &cli, matcher, &paths, &opts, &mut out).await
+			},
+		}
 	}
-	let pattern_stdin_consumed = cli.pattern_files.iter().any(|file| file == OsStr::new("-"));
-	default_paths(
-		&mut paths,
-		!cli.files && !pattern_stdin_consumed && host.stdin_is_search_input(),
-	);
-	opts.line_number = effective_line_number(&cli);
-	if cli.files {
-		// ripgrep ends each `--files` path with `\n` under --null-data too.
-		let record = RecordFormat { summary_term: b'\n', ..opts.record };
-		let outcome = list_files(host, &cli, &paths, &record, &mut out).await;
-		let _ = out.flush();
-		return exit_status(false, outcome.any_match, outcome.had_error);
-	}
-	if patterns.is_empty() {
-		return 1;
-	}
-	let matcher = match build_matcher(host, &patterns, &cli) {
-		Ok(matcher) => matcher,
-		Err(error) => {
-			let _ = writeln!(host.stderr, "rg: {error}");
-			return 2;
-		},
-	};
-	match &matcher {
-		Engine::Rust(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
-		Engine::Pcre(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
-	}
-}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(unix)]
+	use crate::host::{SwapTree, tree_with_sparse_file};
 	use crate::{
 		host::{Host, run_async_util, run_caught_async},
 		openfile::OpenFile,
 	};
-	#[cfg(unix)]
-	use crate::host::{SwapTree, tree_with_sparse_file};
 
 	/// Failure mode: a decompressor rg starts, its child included, keeps Oh
 	/// My Pi's OOM adjustment, so the kernel, picking one process to kill for
@@ -2394,20 +2402,27 @@ mod tests {
 	#[tokio::test]
 	async fn decompressor_and_its_child_inherit_tool_oom_score() {
 		let score = "/proc/self/oom_score_adj";
-		let Some(before) =
-			crate::host::below_tool_score(module_path!(), "decompressor_and_its_child_inherit_tool_oom_score")
-		else {
+		let Some(before) = crate::host::below_tool_score(
+			module_path!(),
+			"decompressor_and_its_child_inherit_tool_oom_score",
+		) else {
 			return;
 		};
 		let mut command = std::process::Command::new("/bin/sh");
 		command.args([
 			"-c",
-			"read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
-			 /bin/cat /proc/self/oom_score_adj; :",
+			"read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
+			 /proc/self/oom_score_adj; :",
 		]);
 		let mut child = Decompressor::spawn(command, false).unwrap();
 		let mut output = Vec::new();
-		child.stdout.as_mut().unwrap().read_to_end(&mut output).await.unwrap();
+		child
+			.stdout
+			.as_mut()
+			.unwrap()
+			.read_to_end(&mut output)
+			.await
+			.unwrap();
 		child.close(true).await.unwrap();
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
 		assert_eq!(output, b"1000\n1000\n");
@@ -2462,11 +2477,15 @@ mod tests {
 		let Some(tree) = gzip_tree() else {
 			for script in ["#!/nonexistent/interpreter\n", "echo decompressed needle\n"] {
 				let tree = plain_gz_with_gzip(script);
-				on_gzip_path("a_decompressor_that_cannot_exec_leaves_the_undecoded_bytes_searched", tree.path());
+				on_gzip_path(
+					"a_decompressor_that_cannot_exec_leaves_the_undecoded_bytes_searched",
+					tree.path(),
+				);
 			}
 			return;
 		};
-		let (code, capture) = run_async_util::<Rg>(&["--search-zip", "needle", "sample.gz"], "", &tree).await;
+		let (code, capture) =
+			run_async_util::<Rg>(&["--search-zip", "needle", "sample.gz"], "", &tree).await;
 		let err = capture.err();
 		assert_eq!((code, err.as_str()), (0, ""), "{:?}", gzip_of(&tree));
 		assert_eq!(capture.out(), "plain needle\n", "{:?}", gzip_of(&tree));
@@ -2494,8 +2513,8 @@ mod tests {
 		assert!(followed.contains("needle outside"), "-L follows the link: {followed:?}");
 	}
 
-	/// Both explicit buffering flags must keep output in AsyncOut until the
-	/// host drains it. Their old raw StreamWriter wrote from this runtime
+	/// Both explicit buffering flags must keep output in `AsyncOut` until the
+	/// host drains it. Their old raw `StreamWriter` wrote from this runtime
 	/// worker and blocked before the reader below could run; the reader
 	/// drains once the write is seen waiting for room and has gone on
 	/// waiting for half a second with the runtime free
@@ -2570,7 +2589,10 @@ mod tests {
 		let (done, finished) = channel();
 		let root = dir.path().to_path_buf();
 		std::thread::spawn(move || {
-			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap();
 			let status = runtime.block_on(async {
 				let (mut host, _) = Host::for_test_async("rg", "", root);
 				host.set_test_stdout(OpenFile::from(out));
@@ -2594,7 +2616,12 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(10));
 		}
 		drop(stdin_writer);
-		assert_eq!(finished.recv_timeout(Duration::from_secs(5)).expect("rg ended"), 0);
+		assert_eq!(
+			finished
+				.recv_timeout(Duration::from_secs(5))
+				.expect("rg ended"),
+			0
+		);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2728,12 +2755,7 @@ mod tests {
 			),
 			(
 				"[a-z]|[0-9]$",
-				concat!(
-					"<stdin>:1:1:a1\0",
-					"<stdin>:1:2:a1\0",
-					"<stdin>:2:1:b2\0",
-					"<stdin>:2:2:b2\0"
-				),
+				concat!("<stdin>:1:1:a1\0", "<stdin>:1:2:a1\0", "<stdin>:2:1:b2\0", "<stdin>:2:2:b2\0"),
 				concat!("f:1:1:a1\0", "f:1:2:a1\0", "f:2:1:b2\0", "f:2:2:b2\0"),
 			),
 		] {

@@ -15,7 +15,6 @@
 //! way a build without ICONV_OPTION does (options already refuse `--iconv`).
 
 use std::io;
-use std::sync::Arc;
 
 use crate::rsync::exit::{RERR_UNSUPPORTED, RsyncError};
 
@@ -62,7 +61,7 @@ fn ascii_codeset() -> &'static str {
 }
 
 /// How the bytes of a message are checked before they are printed, derived
-/// from the locale charset: upstream's `ic_chck`, which setup_iconv opens as
+/// from the locale charset: upstream's `ic_chck`, which `setup_iconv` opens as
 /// `iconv_open(defset, defset)` for a client that escapes, and log.c's
 /// `rwrite` runs every message through — each byte the charset cannot
 /// represent is printed as `\#ddd`, the rest as it is.
@@ -72,10 +71,11 @@ pub(crate) enum MsgCharset {
 	/// no byte above 0x7F converts, so every one of them is escaped.
 	#[default]
 	Ascii,
-	/// A UTF-8 locale: valid sequences pass, each byte of an invalid one is escaped.
+	/// A UTF-8 locale: valid sequences pass, each byte of an invalid one is
+	/// escaped.
 	Utf8,
 	/// Any other charset, checked through iconv like upstream.
-	Other(Arc<MsgCheck>),
+	Other(std::sync::Arc<MsgCheck>),
 	/// `iconv_open` refused the charset (upstream `ic_chck == (iconv_t)-1`):
 	/// the caller falls back to escaping by printability.
 	Bytes,
@@ -91,7 +91,7 @@ impl MsgCharset {
 		if is("UTF-8") || is("UTF8") {
 			return Self::Utf8;
 		}
-		MsgCheck::open(charset).map_or(Self::Bytes, |check| Self::Other(Arc::new(check)))
+		MsgCheck::open(charset).map_or(Self::Bytes, |check| Self::Other(std::sync::Arc::new(check)))
 	}
 }
 
@@ -103,10 +103,13 @@ pub(crate) struct MsgCheck {
 }
 
 impl MsgCheck {
-	/// None when `iconv_open` refuses the charset (or the platform has no iconv).
+	/// None when `iconv_open` refuses the charset (or the platform has no
+	/// iconv).
 	fn open(charset: &str) -> Option<Self> {
 		#[cfg(unix)]
-		return sys::Converter::open(charset, charset).ok().map(|conv| Self { conv });
+		return sys::Converter::open(charset, charset)
+			.ok()
+			.map(|conv| Self { conv });
 		#[cfg(not(unix))]
 		{
 			let _ = charset;

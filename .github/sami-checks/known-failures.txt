@@ -29,8 +29,24 @@
 # the other user, and a unit with any other self-skip (not passed as the other user) is UNKNOWN.
 # An entry whose test ran without skipping itself, or printed no line that starts so, is listed
 # for removal.
+# A builtins-lint entry names a finding's identity in its unit (clippy or rustfmt), with no line or
+# column (sc.py rustfmt_identity, clippy_identity): its file and, for rustfmt, every line of its
+# place's run, each removed and added line whole and in order; for clippy, its lint, its message and
+# every line of each primary span, whole. A tab in a line is written ⇥, a run's or span's lines are
+# joined by ⏎ and a finding's spans by ¦. A run or span that moved keeps its identity; one that grew
+# or lost a line, or holds a line whose text differs (inner spaces or leading whitespace), does not.
+# An entry gives its reason only to a fork finding that is a finding of the upstream base, still at
+# its place or moved (the unit's at_base). A base finding on lines the fork kept is only the finding
+# the tree still reports with its identity where its lines map through the fork's diff (unchanged
+# lines may move it; lines the fork added or replaced before the line a rustfmt run that only adds
+# lines goes before leave that run where it was); one the tree no longer reports there gives
+# nothing to a finding elsewhere. One on lines the fork rewrote gives nothing. One on lines the
+# fork only removed may have moved: it is one fork finding with its identity anywhere. Any other
+# fork finding reads NEW whatever the list says. The reason says why the fork's place is left as it
+# is and how many upstream lines formatting it would change. An entry that no fork finding of its
+# unit at the base has is listed for removal.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].
-# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy (sc.py ROWS).
+# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy, builtins-lint (sc.py ROWS).
 # Source: runs 45245119907 (509a2d77) and 45245136412 (a72018dd); red at both trees.
 set-root	root	pi-shell::zsh_comp_pty	ambiguous_prefix_with_listambiguous	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:116): a harness assumption in zsh mode; no fix planned
 set-root	root	pi-shell::zsh_comp_pty	ambiguous_prefix_without_autolist	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:116): a harness assumption in zsh mode; no fix planned
@@ -209,3 +225,8 @@ gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_read_only_file_cp_wr
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_clone_is_private_until_its_mode_is_set	skips: gVisor's filesystem does not clone (FICLONE: Operation not supported)	cp --reflink=always {} a b: skipped, this filesystem does not clone
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_backup_of_the_sources_own_file_is_made_as_gnu_makes_it	skips: on gVisor, rename onto another link of the same file removes a name (POSIX: it does nothing)	skipped, the kernel's rename here removes a name onto another link of its file
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::the_attributes_go_to_the_written_file_not_a_link_put_in_its_place	skips: gVisor's filesystem does not clone (FICLONE: Operation not supported)	cp --reflink=always -p a b from a 640 source, b new, {} put in its place: skipped, this filesystem does not clone
+# builtins-lint: the fork's findings that are a finding of the upstream base, still at its place, left as they are; read from cargo fmt --check
+# and cargo clippy of the lifted crate at this commit and at the upstream base 9058ab9d2296.
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs: +⇥/// A copy that streamed through read and write calls. ⏎ +⇥const STREAMED: Self = Self { ⏎ +⇥⇥offload:          OffloadReflinkDebug::Unsupported, ⏎ +⇥⇥reflink:          OffloadReflinkDebug::Unsupported, ⏎ +⇥⇥sparse_detection: SparseDebug::Unsupported, ⏎ +⇥};	upstream block not rustfmt-formatted, and the base has this run: it adds these 6 lines here too
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/grep.rs: +⇥use crate::{ ⏎ +⇥⇥host::{Host, run_async_util, run_caught_async}, ⏎ +⇥⇥openfile as openfiles, ⏎ +⇥};	upstream block not rustfmt-formatted, and the base has this run: it adds these 4 lines here too
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/log.rs: +⇥flists::lock,	upstream block not rustfmt-formatted, and the base has this run: it adds this 1 line here too

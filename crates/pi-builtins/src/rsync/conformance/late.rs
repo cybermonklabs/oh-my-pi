@@ -19,16 +19,18 @@
 //! frames that both implementations have. The comparison against a reference
 //! run on the same host covers them (parent module). To record a text again:
 //! run the scenario's arguments with the reference rsync 3.5.1 in its fixture
-//! and `LC_ALL=C.UTF-8`, and replace the summary's rate with `#`; the late order
-//! comes in nearly every run under gVisor and in about 1 run in 10 natively.
+//! and `LC_ALL=C.UTF-8`, and replace the summary's rate with `#`; the late
+//! order comes in nearly every run under gVisor and in about 1 run in 10
+//! natively.
 
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
-use super::{Bench, Client, Mode, cases, late_side_match, messages_earlier, race_only, split_summary};
+use super::{
+	Bench, Client, Mode, cases, late_side_match, messages_earlier, race_only, split_summary,
+};
 
-/// `delete` and `dry_run` (which prints the same), late: `*deleting   sub/extra2`
-/// after the top-level items.
+/// `delete` and `dry_run` (which prints the same), late: `*deleting
+/// sub/extra2` after the top-level items.
 const DELETE_LATE: &str = r"*deleting   extradir/x.txt
 *deleting   extradir/
 *deleting   junk.o
@@ -367,7 +369,13 @@ total size is 2,063,417  speedup is 1.00
 /// stdout's lines but the byte-count summary, and whether it has one.
 fn lines(out: &[u8]) -> (bool, Vec<String>) {
 	let (summary, lines) = split_summary(out);
-	(summary.is_some(), lines.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect())
+	(
+		summary.is_some(),
+		lines
+			.iter()
+			.map(|line| String::from_utf8_lossy(line).into_owned())
+			.collect(),
+	)
 }
 
 /// Ours prints the reference's early order in its own order and the reference's
@@ -382,7 +390,10 @@ fn ours_prints_both_orders_of_the_reference() {
 		("delete_v", DELETE_V_EARLY, DELETE_V_LATE),
 		("safe_links_v", SAFE_LINKS_V_EARLY, SAFE_LINKS_V_LATE),
 	] {
-		let case = cases::LOCAL.iter().find(|c| c.name == name).expect("the scenario");
+		let case = cases::LOCAL
+			.iter()
+			.find(|c| c.name == name)
+			.expect("the scenario");
 		let dir = tempfile::tempdir().unwrap();
 		let base = fs::canonicalize(dir.path()).unwrap();
 		// A local scenario never runs the reference.
@@ -390,9 +401,20 @@ fn ours_prints_both_orders_of_the_reference() {
 		let own = bench.run(case, "own", Client::Ours);
 		let late = bench.run(case, "late", Client::OursLate);
 		assert_eq!((own.code, late.code), (case.exit, case.exit), "{name}: exit codes");
-		assert_eq!(lines(&own.out), lines(early.as_bytes()), "{name}: ours' own order is not the reference's early one");
-		assert_eq!(lines(&late.out), lines(late_order.as_bytes()), "{name}: ours with a late receiver is not the reference's late order");
-		assert!(messages_earlier(&own, &late), "{name}: ours' two orders differ by more than the race");
+		assert_eq!(
+			lines(&own.out),
+			lines(early.as_bytes()),
+			"{name}: ours' own order is not the reference's early one"
+		);
+		assert_eq!(
+			lines(&late.out),
+			lines(late_order.as_bytes()),
+			"{name}: ours with a late receiver is not the reference's late order"
+		);
+		assert!(
+			messages_earlier(&own, &late),
+			"{name}: ours' two orders differ by more than the race"
+		);
 		assert!(!race_only(&late, &late), "{name}: an outcome is not the early side of itself");
 	}
 }
@@ -402,38 +424,62 @@ fn ours_prints_both_orders_of_the_reference() {
 /// bytes sent and 4 fewer received.
 #[test]
 fn race_only_takes_the_race_and_nothing_else() {
-	let case = cases::LOCAL.iter().find(|c| c.name == "delete_v").expect("the scenario");
+	let case = cases::LOCAL
+		.iter()
+		.find(|c| c.name == "delete_v")
+		.expect("the scenario");
 	let dir = tempfile::tempdir().unwrap();
 	let base = fs::canonicalize(dir.path()).unwrap();
 	let bench = Bench::new(&base, Path::new("rsync"), Mode::Local, case.locale);
 	let late = bench.run(case, "late", Client::OursLate);
 	let late_text = String::from_utf8(late.out.clone()).unwrap();
 	let (sent, received) = split_summary(&late.out).0.expect("a summary");
-	let summary = |sent: u64, received: u64| format!("sent {sent} bytes  received {received} bytes  # bytes/sec");
-	let late_summary = late_text.lines().find(|line| line.starts_with("sent ")).expect("the summary line").to_owned();
+	let summary = |sent: u64, received: u64| {
+		format!("sent {sent} bytes  received {received} bytes  # bytes/sec")
+	};
+	let late_summary = late_text
+		.lines()
+		.find(|line| line.starts_with("sent "))
+		.expect("the summary line")
+		.to_owned();
 	// Ours' own order with its stdout replaced: the late stdout with `line`
 	// moved before `before` and the summary given.
 	let own_with = |side: &str, line: &str, before: &str, sent: u64, received: u64| {
 		let mut own = bench.run(case, side, Client::Ours);
 		let text = late_text.replacen(&format!("{line}\n"), "", 1);
 		let text = text.replacen(&format!("{before}\n"), &format!("{line}\n{before}\n"), 1);
-		own.out = text.replacen(&late_summary, &summary(sent, received), 1).into_bytes();
+		own.out = text
+			.replacen(&late_summary, &summary(sent, received), 1)
+			.into_bytes();
 		own
 	};
 	let own = bench.run(case, "own", Client::Ours);
-	assert!(messages_earlier(&own, &late), "ours' real own order is the race's difference in its lines");
+	assert!(
+		messages_earlier(&own, &late),
+		"ours' real own order is the race's difference in its lines"
+	);
 	let race = own_with("race", "deleting sub/extra2", "./", sent, received - 4);
 	assert!(race_only(&race, &late), "the race's difference built by hand");
 	for (what, line, before, own_sent, own_received) in [
 		("an item line earlier", "-dash", "./", sent, received - 4),
 		("a message later", "deleting extra.txt", "emptydir/", sent, received - 4),
-		("the message ahead of earlier messages", "deleting sub/extra2", "deleting extradir/x.txt", sent, received - 4),
+		(
+			"the message ahead of earlier messages",
+			"deleting sub/extra2",
+			"deleting extradir/x.txt",
+			sent,
+			received - 4,
+		),
 		("the same bytes received", "deleting sub/extra2", "./", sent, received),
 		("8 bytes fewer received", "deleting sub/extra2", "./", sent, received - 8),
 		("more bytes sent", "deleting sub/extra2", "./", sent + 4, received - 4),
 	] {
 		let changed = own_with(what, line, before, own_sent, own_received);
-		assert!(!race_only(&changed, &late), "race_only took {what}:\n{}", String::from_utf8_lossy(&changed.out));
+		assert!(
+			!race_only(&changed, &late),
+			"race_only took {what}:\n{}",
+			String::from_utf8_lossy(&changed.out)
+		);
 	}
 }
 
@@ -444,14 +490,21 @@ fn race_only_takes_the_race_and_nothing_else() {
 /// taken.
 #[test]
 fn the_late_side_fallback_needs_no_early_side_in_the_reference() {
-	let case = cases::LOCAL.iter().find(|c| c.name == "delete_v").expect("the scenario");
+	let case = cases::LOCAL
+		.iter()
+		.find(|c| c.name == "delete_v")
+		.expect("the scenario");
 	let dir = tempfile::tempdir().unwrap();
 	let base = fs::canonicalize(dir.path()).unwrap();
 	let bench = Bench::new(&base, Path::new("rsync"), Mode::Local, case.locale);
 	let late_run = bench.run(case, "late", Client::OursLate);
 	let late_text = String::from_utf8(late_run.out.clone()).unwrap();
 	let (sent, received) = split_summary(&late_run.out).0.expect("a summary");
-	let late_summary = late_text.lines().find(|line| line.starts_with("sent ")).expect("the summary line").to_owned();
+	let late_summary = late_text
+		.lines()
+		.find(|line| line.starts_with("sent "))
+		.expect("the summary line")
+		.to_owned();
 	// An outcome of a real run with its stdout replaced: the late stdout with
 	// `line` moved before `before` (when given) and the summary given.
 	let outcome = |side: &str, moved: Option<(&str, &str)>, sent: u64, received: u64| {
@@ -465,15 +518,20 @@ fn the_late_side_fallback_needs_no_early_side_in_the_reference() {
 		outcome.out = text.replacen(&late_summary, &summary, 1).into_bytes();
 		outcome
 	};
-	let early_at = |side: &str, before: &str| outcome(side, Some(("deleting sub/extra2", before)), sent, received - 4);
+	let early_at = |side: &str, before: &str| {
+		outcome(side, Some(("deleting sub/extra2", before)), sent, received - 4)
+	};
 	// Each outcome comes from a run in a work directory of its own.
 	let late = vec![outcome("l", None, sent, received)];
 	// The reference took the late side in every run, once with the sender's
 	// frame variant: the fallback takes ours' own order.
-	let seen = vec![outcome("r1", None, sent, received), outcome("r2", None, sent + 4, received + 4)];
+	let seen =
+		vec![outcome("r1", None, sent, received), outcome("r2", None, sent + 4, received + 4)];
 	assert!(late_side_match(case, &[early_at("o1", "./")], &late, &seen).is_some());
 	// The same with ours' message ahead of the earlier deletions: not the race.
-	assert!(late_side_match(case, &[early_at("o2", "deleting extradir/x.txt")], &late, &seen).is_none());
+	assert!(
+		late_side_match(case, &[early_at("o2", "deleting extradir/x.txt")], &late, &seen).is_none()
+	);
 	// The reference showed the early side once: the fallback is off, even for
 	// ours' own order at the right place; only an exact match passes.
 	let seen = vec![outcome("r3", None, sent, received), early_at("r4", "./")];
