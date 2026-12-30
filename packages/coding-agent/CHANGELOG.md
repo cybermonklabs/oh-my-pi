@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent Client Protocol sessions deliver extension messages parked behind pooled work on the next client prompt, and debug logs show why extension messages are waiting.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
